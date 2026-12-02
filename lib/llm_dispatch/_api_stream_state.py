@@ -278,83 +278,74 @@ def _settle_stream_result(slot, usage, *, latency, ttft, state,
             getattr(getattr(stream_result, 'state', None), 'value', '') or '')
     if not raw_stream_state and isinstance(usage, dict):
         raw_stream_state = str(usage.get('_stream_state') or '')
-    verified_complete = raw_stream_state in {'', 'provider_finished'}
-    client_aborted = raw_stream_state == 'client_aborted'
+    from lib.llm_dispatch import _rust_bridge as _bridge
+    completed_at_unix_ns = _unix_time_ns()
+    safe_ttft = None
+    if ttft is not None:
+        try:
+            cand_ttft = float(ttft)
+            if math.isfinite(cand_ttft) and cand_ttft >= 0:
+                safe_ttft = cand_ttft
+        except (TypeError, ValueError):
+            safe_ttft = None
+    settlement = _bridge.call('policy_stream_settlement', {
+        'raw_stream_state': raw_stream_state,
+        'missing_done': bool(usage.get('_missing_done')) if isinstance(usage, dict) else False,
+        'latency_ms': float(latency or 0.0),
+        'ttft_ms': safe_ttft,
+        'completed_at_unix_ns': int(completed_at_unix_ns),
+        'attempt_started_ns': int(attempt_started_ns) if attempt_started_ns is not None else None,
+        'hard_attempts': int(state.hard_attempts),
+        'count_429': int(state._429_count),
+        'queue_wait_ms': float(getattr(state, 'queue_wait_ms', 0.0) or 0.0),
+        'route_selection_ms': float(getattr(state, 'route_selection_ms', 0.0) or 0.0),
+    })
+    verified_complete = bool(settlement['verified_complete'])
     if stream_result is not None:
-        # Name the minting Deployment of any encrypted Responses state this
-        # message carries, so later dispatches replay it only there. On a
-        # gateway that pools accounts behind one Deployment, the affinity
-        # lineage selects the account that minted the ciphertext.
         from lib.llm.responses_state_origin import stamp_state_origin
         stamp_state_origin(getattr(stream_result, 'message', None),
                            getattr(slot, 'route_deployment_id', ''),
                            lineage=_affinity_scope_for_settlement(usage))
-    if verified_complete:
-        slot.record_success(
-            latency, ttft_ms=ttft, output_tokens=_out_tokens)
+    health_action = settlement['health_action']
+    if health_action == 'record_success':
+        slot.record_success(latency, ttft_ms=ttft, output_tokens=_out_tokens)
         if getattr(state, 'quota', None) is not None:
             state.settle_quota_probe(served=True)
         if admitted_at is not None:
-            _note_shared_contention_recovered(
-                dispatcher, slot, tag, admitted_at=admitted_at)
+            _note_shared_contention_recovered(dispatcher, slot, tag, admitted_at=admitted_at)
         observe_settlement(slot, ttft_ms=ttft,
                            queue_wait_ms=getattr(state, 'queue_wait_ms', 0.0))
-    elif client_aborted:
+    elif health_action == 'release':
         slot.release()
     else:
-        _cool_slot_on_premature_close(
-            slot, usage, stream_state=raw_stream_state)
+        _cool_slot_on_premature_close(slot, usage, stream_state=raw_stream_state)
     if isinstance(usage, dict):
-        completed_at_unix_ns = _unix_time_ns()
-        latency_ms = max(0.0, float(latency or 0))
-        ttft_ms = None
-        if ttft is not None:
-            candidate_ttft = float(ttft)
-            if math.isfinite(candidate_ttft) and candidate_ttft >= 0:
-                ttft_ms = candidate_ttft
-        # tb21 v12: a premature-close attempt left ``ttft_ms=None`` inside
-        # persisted ``round_usage`` evidence and failed formal projection.
-        # Persisted evidence must be well-formed for EVERY dispatch outcome,
-        # including streams that closed before first content. Fall back to
-        # the full latency as the conservative upper bound and stamp the
-        # provenance so downstream analysis never reads it as measured.
-        ttft_measurement = ('dispatcher_attempt_to_first_output_callback'
-                            if ttft_ms is not None else 'unobserved_stream')
-        if ttft_ms is None and not verified_complete:
-            ttft_ms = latency_ms
-            ttft_measurement = 'unobserved_stream_upper_bound'
         usage['_dispatch'] = {
             'key': slot.key_name, 'model': slot.model,
             'logical_model': getattr(slot, 'logical_model', '') or slot.model,
             'key_tail': (slot.api_key or '')[-4:],
             'key_hint': secret_hint(slot.api_key or '')[:64],
-            'provider_id': (getattr(slot, 'routing_provider_id', '')
-                            or slot.provider_id),
+            'provider_id': (getattr(slot, 'routing_provider_id', '') or slot.provider_id),
             **slot.subscription_attribution(),
             'route_snapshot': (route_trace.snapshot() if route_trace is not None
                                else dict(getattr(slot, 'route_snapshot', {}) or {})),
             **({'offering_actual_pricing': copy.deepcopy(slot.route_actual_pricing)}
                if getattr(slot, 'route_actual_pricing', None) is not None else {}),
             'protocol': slot.protocol or 'openai',
-            'responses_profile': getattr(
-                slot, 'responses_profile', '') or '',
-            'latency_ms': round(latency_ms),
-            'ttft_ms': round(ttft_ms, 3) if ttft_ms is not None else None,
-            'ttft_measurement': ttft_measurement,
+            'responses_profile': getattr(slot, 'responses_profile', '') or '',
+            'latency_ms': int(settlement['latency_ms_rounded']),
+            'ttft_ms': settlement['ttft_ms_rounded'],
+            'ttft_measurement': str(settlement['ttft_measurement']),
             **({'attempt_started_at_unix_ns': attempt_started_ns}
                if attempt_started_ns is not None else {}),
-            'stream_started_at_unix_ns': (
-                completed_at_unix_ns - round(latency_ms * 1_000_000)),
-            'first_content_at_unix_ns': (
-                completed_at_unix_ns
-                - round((latency_ms - ttft_ms) * 1_000_000)
-                if ttft_ms is not None else None),
-            'stream_completed_at_unix_ns': completed_at_unix_ns,
-            'attempt': state.hard_attempts + 1,
-            '429_retries': state._429_count,
-            'queue_wait_ms': round(getattr(state, 'queue_wait_ms', 0.0), 3),
+            'stream_started_at_unix_ns': int(settlement['stream_started_at_unix_ns']),
+            'first_content_at_unix_ns': settlement['first_content_at_unix_ns'],
+            'stream_completed_at_unix_ns': int(settlement['stream_completed_at_unix_ns']),
+            'attempt': int(settlement['attempt']),
+            '429_retries': int(settlement['429_retries']),
+            'queue_wait_ms': float(settlement['queue_wait_ms']),
             'queue_wait_measurement': 'dispatcher_backpressure_only',
-            'route_selection_ms': round(getattr(state, 'route_selection_ms', 0.0), 3),
+            'route_selection_ms': float(settlement['route_selection_ms']),
         }
     if cache_conv_id and verified_complete:
         try:

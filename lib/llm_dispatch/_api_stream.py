@@ -68,30 +68,12 @@ class ProviderReportedNetworkError(Exception):
 
 
 def _provider_reported_network_failure(stream_result, msg, finish) -> bool:
-    """True only for the observed provider-signalled transport failure shape.
-
-    zai-class providers can terminate an otherwise well-formed SSE stream with
-    an explicit ``finish_reason='network_error'`` (observed in tb21 v11
-    evidence: 230 bytes, 2 SSE frames, finish+DONE both seen, zero content).
-    Accepting it promoted an upstream transport failure into a successful
-    empty answer and silently ended the agent turn. Only the zero-actionable
-    -content shape is retryable here: a turn that already streamed content or
-    tool calls keeps its historical handling, since retrying partial output
-    would change production semantics for a case not observed failing.
-    """
-    if str(finish or '') != 'network_error':
-        return False
-    if not isinstance(msg, dict):
-        return False
-    if msg.get('tool_calls'):
-        return False
-    content = msg.get('content')
-    if isinstance(content, str) and content.strip():
-        return False
-    if isinstance(content, (list, tuple)) and any(
-            str(part or '').strip() for part in content):
-        return False
-    return True
+    """True only for the observed provider-signalled transport failure shape (Rust-backed)."""
+    from lib.llm_dispatch import _rust_bridge as _bridge
+    return bool(_bridge.call('policy_provider_reported_network_failure', {
+        'msg': msg if isinstance(msg, dict) else None,
+        'finish': str(finish or ''),
+    }))
 
 
 def _stream_wait_notifier(on_waiting, slot, tag, on_retry=None, strict_model=True):
@@ -200,34 +182,20 @@ def _hold_for_warm_sticky_key(state, dispatcher, *, prefer_model, abort_check,
                         exclude_keys=state.eff_exclude_keys() or set(),
                         exclude_pairs=state.eff_exclude_pairs() or set())
                     if _hold is not None:
+                        from lib.llm_dispatch import _rust_bridge as _bridge
                         _remaining_s, _warm_key = _hold
-                        # Escalating ceiling: the flat budget (default 1.5s)
-                        # only covers a transient sub-second 429 nudge. A
-                        # concurrent sibling can cool the conv's SOLE warm
-                        # key for longer; wait that contention window out
-                        # (up to sticky_hold_max_ms, default 8s) rather than
-                        # cold-rebind and destroy the prefix. A genuinely
-                        # long error/quota backoff (remaining > ceiling, e.g.
-                        # 300s) still falls through to the cold rebind — and
-                        # sticky_cooldown_remaining_s already returns None
-                        # for an excluded/disabled key, so failover is intact
-                        # (this is NOT a hard pin). One hold per dispatch
-                        # call (_warm_held), and we wait the FULL remaining
-                        # so the next pick actually finds the warm key
-                        # eligible.
-                        _budget_s = sticky_hold_budget_ms() / 1000.0
-                        _ceiling_s = sticky_hold_max_ms() / 1000.0
-                        if 0 < _remaining_s <= _ceiling_s:
-                            _wait = min(_remaining_s + 0.05, _ceiling_s)
-                            _kind = ('short 429 cooldown'
-                                     if _remaining_s <= _budget_s
-                                     else 'contention on sole warm key '
-                                          '(escalated hold)')
+                        _plan = _bridge.call('policy_check_warm_sticky_hold', {
+                            'remaining_s': float(_remaining_s),
+                            'budget_ms': float(sticky_hold_budget_ms()),
+                            'max_ms': float(sticky_hold_max_ms()),
+                        })
+                        if _plan.get('hold'):
+                            _wait = float(_plan['wait_s'])
                             logger.info(
                                 '%s dispatch_stream: holding %.2fs for '
                                 'conv=%s warm key %s (%s) to keep prompt '
                                 'cache warm',
-                                log_prefix, _wait, _conv, _warm_key, _kind)
+                                log_prefix, _wait, _conv, _warm_key, str(_plan['kind']))
                             if abort_check and abort_check():
                                 from lib.llm import AbortedError as _AE
                                 raise _AE('Aborted during warm-key hold')
@@ -239,7 +207,7 @@ def _hold_for_warm_sticky_key(state, dispatcher, *, prefer_model, abort_check,
                                 '%s dispatch_stream: warm key %s cooldown '
                                 '%.1fs exceeds hold ceiling %.1fs — genuine '
                                 'backoff, rebinding cold', log_prefix,
-                                _warm_key, _remaining_s, _ceiling_s)
+                                _warm_key, _remaining_s, float(_plan['ceiling_s']))
         except ImportError as _imp_err:
             logger.debug('%s warm-key hold unavailable: %s',
                          log_prefix, _imp_err)

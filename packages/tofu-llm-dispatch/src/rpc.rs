@@ -1,0 +1,1463 @@
+//! Unified stateful JSON-lines RPC dispatcher for `tofu-llm-dispatch-cli`
+//! and in-process Rust callers.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use serde_json::{json, Map, Value};
+
+use crate::cache_settle::{self, CodexWaitRequest, GenericWaitRequest};
+use crate::catalog_sync;
+use crate::config;
+use crate::contention::{self, ContentionConfig, GateEntry};
+use crate::conv_affinity::{self, AffinityKey, ConvAffinityStore};
+use crate::discovery;
+use crate::dispatch_policy::{self, QuotaWaitingSlotInput, StreamSettlementInput};
+use crate::dispatcher::{self, BenchmarkSlotInput, CandidateSlotView, SelectSlotRequest};
+use crate::model_policy;
+use crate::outage::{
+    self, CredentialSlotInfo, RouteAttemptTraceState, RouteSlotRef,
+    MAX_ROUTE_SNAPSHOT_BYTES_DEFAULT,
+};
+use crate::provider_face;
+use crate::quota_watch::{self, LaneRefInput, QuotaWatchEngine};
+use crate::retry_i18n::{self, RetryPhaseEventBudget};
+use crate::retry_state::{self, AccountSlotRef, BadRequestSlotRef, PermissionSlotRef};
+use crate::slot::{self, SlotErrorInput, SlotScoreInput, SlotSuccessInput, SlotTruncationInput};
+use crate::url;
+
+#[derive(Clone, Debug)]
+pub struct RpcError {
+    pub error_type: String,
+    pub message: String,
+}
+
+impl RpcError {
+    pub fn value_error(msg: impl Into<String>) -> Self {
+        Self {
+            error_type: "ValueError".to_owned(),
+            message: msg.into(),
+        }
+    }
+
+    pub fn to_response_map(&self) -> Map<String, Value> {
+        let mut obj = Map::new();
+        obj.insert("ok".into(), Value::Bool(false));
+        obj.insert("error".into(), Value::String(self.message.clone()));
+        obj.insert("error_type".into(), Value::String(self.error_type.clone()));
+        obj
+    }
+
+    pub fn to_json_string(&self) -> String {
+        serde_json::to_string(&Value::Object(self.to_response_map()))
+            .unwrap_or_else(|_| self.message.clone())
+    }
+}
+
+#[derive(Default)]
+pub struct RpcState {
+    next_handle: u64,
+    pub conv_affinity: ConvAffinityStore,
+    pub quota_watches: HashMap<u64, QuotaWatchEngine>,
+    pub retry_budgets: HashMap<u64, RetryPhaseEventBudget>,
+    pub route_traces: HashMap<u64, RouteAttemptTraceState>,
+}
+
+impl RpcState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn alloc_handle(&mut self) -> u64 {
+        self.next_handle += 1;
+        self.next_handle
+    }
+}
+
+fn str_field<'a>(p: &'a Value, key: &str) -> &'a str {
+    p.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn opt_str_field<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
+    p.get(key).and_then(Value::as_str)
+}
+
+fn f64_field(p: &Value, key: &str, default: f64) -> f64 {
+    p.get(key).and_then(Value::as_f64).unwrap_or(default)
+}
+
+fn opt_f64_field(p: &Value, key: &str) -> Option<f64> {
+    p.get(key).and_then(Value::as_f64)
+}
+
+fn i64_field(p: &Value, key: &str, default: i64) -> i64 {
+    p.get(key).and_then(Value::as_i64).unwrap_or(default)
+}
+
+fn bool_field(p: &Value, key: &str, default: bool) -> bool {
+    p.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn string_vec(p: &Value, key: &str) -> Vec<String> {
+    p.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn string_set(p: &Value, key: &str) -> BTreeSet<String> {
+    string_vec(p, key).into_iter().collect()
+}
+
+fn pair_vec(p: &Value, key: &str) -> Vec<(String, String)> {
+    p.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let a = item.as_array()?;
+                    if a.len() == 2 {
+                        Some((a[0].as_str()?.to_owned(), a[1].as_str()?.to_owned()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn cidrs_field(p: &Value, key: &str) -> Vec<url::Cidr> {
+    url::parse_cidr_slice(&string_vec(p, key))
+}
+
+fn parse_typed<T: serde::de::DeserializeOwned>(v: &Value, label: &str) -> Result<T, RpcError> {
+    serde_json::from_value(v.clone())
+        .map_err(|e| RpcError::value_error(format!("invalid {label}: {e}")))
+}
+
+pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Value, RpcError> {
+    match op {
+        "version" => Ok(json!({
+            "crate": "tofu-llm-dispatch",
+            "version": env!("CARGO_PKG_VERSION"),
+            "engine": "pure-rust",
+            "capabilities": [
+                "url", "config", "discovery", "model_policy", "provider_face",
+                "retry_i18n", "outage", "cache_settle", "conv_affinity",
+                "quota_watch", "slot", "contention", "dispatcher",
+                "catalog_sync", "dispatch_policy", "retry_state"
+            ],
+        })),
+
+        // ── URL & locality ──
+        "url_hostname" => Ok(json!(url::hostname(str_field(payload, "url")))),
+        "url_normalize_base" => Ok(json!(url::normalize_base_url(str_field(payload, "url")))),
+        "url_parse_cidrs_csv" => {
+            let (valid, invalid) = url::parse_cidrs_csv(str_field(payload, "raw"));
+            let canonical: Vec<String> = valid.iter().map(ToString::to_string).collect();
+            Ok(json!({"cidrs": canonical, "invalid": invalid}))
+        }
+        "url_is_local_endpoint" => Ok(json!(url::is_local_endpoint(
+            str_field(payload, "url"),
+            &cidrs_field(payload, "cidrs")
+        ))),
+        "url_is_raw_ip_host" => Ok(json!(url::is_raw_ip_host(str_field(payload, "url")))),
+        "url_should_bypass_proxy" => Ok(json!(url::should_bypass_proxy(
+            str_field(payload, "url"),
+            &cidrs_field(payload, "cidrs")
+        ))),
+        "url_is_local_inference" => Ok(json!(url::is_local_inference(
+            str_field(payload, "protocol"),
+            str_field(payload, "credential_kind"),
+            str_field(payload, "brand"),
+            str_field(payload, "base_url"),
+            &cidrs_field(payload, "cidrs")
+        ))),
+        "url_network_endpoint" => {
+            let ep = url::network_endpoint(str_field(payload, "url"));
+            Ok(match ep {
+                Some((h, p)) => json!([h, p]),
+                None => Value::Null,
+            })
+        }
+        "url_port_key" => Ok(json!(url::port_key(
+            str_field(payload, "host"),
+            i64_field(payload, "port", 0).clamp(0, 65535) as u16
+        ))),
+        "url_parse_host_port" => {
+            let (h, p) = url::parse_host_port(
+                str_field(payload, "raw"),
+                i64_field(payload, "default_port", 80).clamp(0, 65535) as u16,
+            );
+            Ok(json!([h, p]))
+        }
+        "url_normalise_ephemeral_syntax" => {
+            url::normalise_ephemeral_base_url_syntax(str_field(payload, "url"))
+                .map(|s| json!(s))
+                .map_err(RpcError::value_error)
+        }
+        "url_plan_models" => {
+            let planned = url::plan_models_url(
+                str_field(payload, "base_url"),
+                str_field(payload, "models_path"),
+                str_field(payload, "protocol"),
+            );
+            Ok(match planned {
+                Some((models_url, effective_base)) => json!({
+                    "ok": true,
+                    "models_url": models_url,
+                    "effective_base": effective_base,
+                }),
+                None => json!({
+                    "ok": false,
+                    "effective_base": url::normalize_base_url(str_field(payload, "base_url")),
+                }),
+            })
+        }
+        "url_bare_origin_v1_fallback" => {
+            let fb = url::bare_origin_v1_fallback(
+                str_field(payload, "effective_base"),
+                str_field(payload, "models_path"),
+            );
+            Ok(match fb {
+                Some((alt_base, alt_url)) => json!([alt_base, alt_url]),
+                None => Value::Null,
+            })
+        }
+        "url_origin" => Ok(json!(url::origin_of(str_field(payload, "base_url")))),
+
+        // ── Config & Pricing ──
+        "config_default_slots" => Ok(Value::Object(config::default_slot_configs_map())),
+        "config_model_alias_groups" => {
+            let groups: Vec<Vec<&str>> = config::MODEL_ALIAS_GROUPS
+                .iter()
+                .map(|g| g.to_vec())
+                .collect();
+            Ok(json!(groups))
+        }
+        "config_pricing_tiers" => {
+            let rows: Vec<Value> = config::PRICING_TIERS
+                .iter()
+                .map(|(t, i, o)| json!([t, i, o]))
+                .collect();
+            Ok(Value::Array(rows))
+        }
+        "config_tier_matches" => {
+            let in_max = f64_field(payload, "in_max", 0.0);
+            let out_max = f64_field(payload, "out_max", 0.0);
+            let inp = opt_f64_field(payload, "input_price");
+            let out = opt_f64_field(payload, "output_price");
+            let fallback = opt_f64_field(payload, "fallback_cost_per_1k");
+            Ok(json!(config::tier_matches(
+                in_max, out_max, inp, out, fallback
+            )))
+        }
+        "config_compute_pricing_tiers" => {
+            let inp = opt_f64_field(payload, "input_price");
+            let out = opt_f64_field(payload, "output_price");
+            let fallback = opt_f64_field(payload, "fallback_cost_per_1k");
+            Ok(json!(config::compute_pricing_tiers(
+                inp,
+                out,
+                fallback,
+                &config::PRICING_TIERS
+            )))
+        }
+        "config_row_price_usd" => {
+            let row = payload.get("row").unwrap_or(&Value::Null);
+            let top_key = str_field(payload, "top_key");
+            let nested_key = str_field(payload, "nested_key");
+            let rate = f64_field(payload, "usd_cny_rate", config::DEFAULT_USD_CNY_RATE);
+            Ok(json!(config::row_price_usd(row, top_key, nested_key, rate)))
+        }
+        "config_reevaluate_pricing_tags" => {
+            let mut models = payload
+                .get("models")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut catalog_prices: BTreeMap<String, (Option<f64>, Option<f64>)> = BTreeMap::new();
+            if let Some(cp) = payload.get("catalog_prices").and_then(Value::as_object) {
+                for (k, v) in cp {
+                    let inp = v.get("input").and_then(Value::as_f64);
+                    let out = v.get("output").and_then(Value::as_f64);
+                    catalog_prices.insert(k.clone(), (inp, out));
+                }
+            }
+            let strip_unpriced = bool_field(payload, "strip_unpriced", true);
+            let rate = f64_field(payload, "usd_cny_rate", config::DEFAULT_USD_CNY_RATE);
+            let non_chat = if payload.get("non_chat_caps").is_some() {
+                string_set(payload, "non_chat_caps")
+            } else {
+                config::default_non_chat_caps()
+            };
+            let summary = config::reevaluate_pricing_tags(
+                &mut models,
+                &catalog_prices,
+                strip_unpriced,
+                rate,
+                &non_chat,
+            );
+            Ok(json!({
+                "models": models,
+                "summary": summary,
+            }))
+        }
+
+        // ── Discovery ──
+        "discovery_detect_brand" => {
+            let (brand, display) = discovery::detect_brand(
+                str_field(payload, "base_url"),
+                &cidrs_field(payload, "cidrs"),
+            );
+            Ok(json!([brand, display]))
+        }
+        "discovery_is_chat_template_kwargs_engine" => {
+            let models = payload
+                .get("models")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(json!(discovery::is_chat_template_kwargs_engine(models)))
+        }
+        "discovery_detect_thinking_format" => {
+            let models = payload
+                .get("models")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(json!(discovery::detect_thinking_format(
+                models,
+                str_field(payload, "brand")
+            )))
+        }
+        "discovery_task_capability" => Ok(json!(discovery::task_capability(str_field(
+            payload, "model_id"
+        )))),
+        "discovery_infer_capabilities" => {
+            let meta = payload.get("model_meta").filter(|v| !v.is_null());
+            let tiers = string_vec(payload, "pricing_tiers");
+            Ok(json!(discovery::infer_capabilities(
+                str_field(payload, "model_id"),
+                meta,
+                &tiers
+            )))
+        }
+        "discovery_infer_rpm" => {
+            let caps = string_vec(payload, "capabilities");
+            Ok(json!(discovery::infer_rpm(
+                str_field(payload, "model_id"),
+                &caps
+            )))
+        }
+        "discovery_infer_cost" => {
+            let caps = string_vec(payload, "capabilities");
+            Ok(json!(discovery::infer_cost(
+                str_field(payload, "model_id"),
+                &caps,
+                opt_f64_field(payload, "pricing_input"),
+                opt_f64_field(payload, "pricing_output")
+            )))
+        }
+        "discovery_supported_endpoint_faces" => {
+            let val = payload.get("value").unwrap_or(&Value::Null);
+            Ok(json!(discovery::supported_endpoint_faces(val)))
+        }
+        "discovery_catalog_profile_metadata" => {
+            let row = payload.get("row").unwrap_or(&Value::Null);
+            Ok(discovery::build_catalog_profile_metadata(row))
+        }
+        "discovery_build_headers" => {
+            let extra = payload.get("extra_headers").and_then(Value::as_object);
+            Ok(Value::Object(discovery::build_discovery_headers(
+                str_field(payload, "protocol"),
+                str_field(payload, "api_key"),
+                extra,
+            )))
+        }
+        "discovery_parse_model_rows" => {
+            let raw_models = payload
+                .get("raw_models")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut entries = Vec::new();
+            for row in raw_models {
+                if let Some(parsed) = discovery::parse_discovered_model_base(row) {
+                    entries.push(json!({"entry": parsed, "raw": row}));
+                }
+            }
+            Ok(Value::Array(entries))
+        }
+        "discovery_match_openrouter_pricing" => {
+            let models = payload
+                .get("models")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let or_models = payload
+                .get("or_models")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let (out, updated) = discovery::match_openrouter_pricing(models, or_models);
+            Ok(json!({"models": out, "updated": updated}))
+        }
+        "discovery_summarize_probe" => {
+            let models = payload
+                .get("models")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(discovery::summarize_probe_models(models))
+        }
+
+        // ── Model Policy ──
+        "model_entry_clean" => Ok(json!(model_policy::clean_ids(payload.get("values")))),
+        "model_entry_has_explicit_pool" => {
+            let entry = payload.get("entry").unwrap_or(&Value::Null);
+            Ok(json!(model_policy::has_explicit_pool(entry)))
+        }
+        "model_entry_resolve_request_ids" => {
+            let entry = payload.get("entry").unwrap_or(&Value::Null);
+            let cell = payload.get("cell").filter(|v| !v.is_null());
+            Ok(json!(model_policy::resolve_request_ids(entry, cell)))
+        }
+        "model_entry_routing_group" => {
+            let entry = payload.get("entry").unwrap_or(&Value::Null);
+            let grp: Vec<String> = model_policy::routing_group(entry).into_iter().collect();
+            Ok(json!(grp))
+        }
+        "openai_is_official_provider" => {
+            let prov = payload.get("provider").unwrap_or(&Value::Null);
+            Ok(json!(model_policy::is_official_openai_provider(prov)))
+        }
+        "openai_normalize_official_provider" => {
+            let prov = payload.get("provider").unwrap_or(&Value::Null);
+            Ok(model_policy::normalize_official_openai_provider(prov))
+        }
+        "compaction_native_mode" => Ok(json!(model_policy::native_compaction_mode_for_route(
+            str_field(payload, "protocol"),
+            str_field(payload, "model"),
+            str_field(payload, "responses_profile"),
+            str_field(payload, "base_url"),
+            str_field(payload, "oauth"),
+            bool_field(payload, "is_official_gpt56", false),
+        ))),
+        "measured_speed_evidence" => {
+            let mut samples = Vec::new();
+            if let Some(arr) = payload.get("samples").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(a) = item.as_array() {
+                        if a.len() == 2 {
+                            if let (Some(id), Some(tp)) = (a[0].as_str(), a[1].as_f64()) {
+                                samples.push((id.to_owned(), tp));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(model_policy::measured_speed_evidence(&samples))
+        }
+
+        // ── Provider Face ──
+        "face_provider_faces" => {
+            let prov = payload.get("provider").unwrap_or(&Value::Null);
+            Ok(Value::Object(provider_face::provider_faces(prov)))
+        }
+        "face_anthropic_face" => {
+            let faces = payload
+                .get("faces")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            Ok(json!(provider_face::anthropic_face(&faces)))
+        }
+        "face_discover_dual_hosts" => {
+            let templates = payload
+                .get("templates")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(json!(provider_face::discover_dual_face_hosts(templates)))
+        }
+        "face_resolve" => {
+            let prov = payload.get("provider").unwrap_or(&Value::Null);
+            let entry = payload.get("model_entry").unwrap_or(&Value::Null);
+            let hosts = string_set(payload, "dual_face_hosts");
+            let wire_id = str_field(payload, "wire_id");
+            let is_claude = bool_field(payload, "is_claude_entry", false);
+            Ok(provider_face::resolve_face(
+                prov, entry, &hosts, wire_id, is_claude,
+            ))
+        }
+        "face_account_namespace_map" => {
+            let providers = payload
+                .get("providers")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(json!(provider_face::account_namespace_map(providers)))
+        }
+        "face_merge_duplicate_accounts" => {
+            let providers = payload
+                .get("providers")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let (changed, merged, dropped) =
+                provider_face::merge_duplicate_account_faces(providers);
+            Ok(json!({
+                "changed": changed,
+                "providers": merged,
+                "dropped": dropped,
+            }))
+        }
+
+        // ── Retry i18n & Budget ──
+        "retry_cooldown_wait_label" => {
+            let causes = string_set(payload, "causes");
+            let (reason, status) = retry_i18n::cooldown_wait_label(&causes);
+            Ok(json!([reason, status]))
+        }
+        "retry_phase_fields" => Ok(retry_i18n::retry_phase_fields(
+            str_field(payload, "model"),
+            i64_field(payload, "attempt", 0),
+            str_field(payload, "reason"),
+            i64_field(payload, "status_code", 0),
+            str_field(payload, "legacy_detail"),
+        )),
+        "retry_budget_create" => {
+            let max_sig = i64_field(
+                payload,
+                "max_signatures",
+                RetryPhaseEventBudget::DEFAULT_MAX_SIGNATURES as i64,
+            )
+            .max(1) as usize;
+            let max_ev = i64_field(
+                payload,
+                "max_events_per_signature",
+                RetryPhaseEventBudget::DEFAULT_MAX_EVENTS_PER_SIGNATURE as i64,
+            )
+            .max(1) as usize;
+            let handle = state.alloc_handle();
+            state
+                .retry_budgets
+                .insert(handle, RetryPhaseEventBudget::new(max_sig, max_ev));
+            Ok(json!({"handle": handle}))
+        }
+        "retry_budget_drop" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            state.retry_budgets.remove(&handle);
+            Ok(json!(true))
+        }
+        "retry_budget_should_emit" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let sig = str_field(payload, "signature");
+            let b = state
+                .retry_budgets
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown retry_budget handle"))?;
+            Ok(json!(b.should_emit(sig)))
+        }
+        "retry_budget_should_emit_wait" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let sig = str_field(payload, "signature");
+            let b = state
+                .retry_budgets
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown retry_budget handle"))?;
+            Ok(json!(b.should_emit_wait(sig)))
+        }
+        "retry_budget_complete_wait" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let sig = str_field(payload, "signature");
+            let b = state
+                .retry_budgets
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown retry_budget handle"))?;
+            Ok(json!(b.complete_wait(sig)))
+        }
+        "retry_budget_step" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let sig = str_field(payload, "signature");
+            let advance = i64_field(payload, "advance", 0).max(0) as usize;
+            let wait_mode = bool_field(payload, "wait_mode", false);
+            let b = state
+                .retry_budgets
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown retry_budget handle"))?;
+            Ok(b.step_emit(sig, advance, wait_mode))
+        }
+
+        // ── Outage & Route Trace & Hygiene ──
+        "route_trace_create" => {
+            let handle = state.alloc_handle();
+            state
+                .route_traces
+                .insert(handle, RouteAttemptTraceState::new());
+            Ok(json!({"handle": handle}))
+        }
+        "route_trace_drop" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            state.route_traces.remove(&handle);
+            Ok(json!(true))
+        }
+        "route_trace_note_cause" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let cause = str_field(payload, "cause");
+            let t = state
+                .route_traces
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown route_trace handle"))?;
+            t.note_cause(cause);
+            Ok(json!(t.pending_cause))
+        }
+        "route_trace_start" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let now_epoch = f64_field(payload, "now", 0.0);
+            let max_bytes = i64_field(
+                payload,
+                "max_bytes",
+                MAX_ROUTE_SNAPSHOT_BYTES_DEFAULT as i64,
+            )
+            .max(1) as usize;
+            let template = payload.get("template").filter(|v| !v.is_null());
+            let t = state
+                .route_traces
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown route_trace handle"))?;
+            Ok(t.start(template, now_epoch, max_bytes))
+        }
+        "route_trace_snapshot" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let t = state
+                .route_traces
+                .get(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown route_trace handle"))?;
+            Ok(json!({
+                "snapshot": t.snapshot,
+                "pending_cause": t.pending_cause,
+            }))
+        }
+        "outage_backoff_delay" => {
+            let count = i64_field(payload, "count", 0).max(0) as usize;
+            Ok(json!(outage::backoff_delay(count)))
+        }
+        "outage_route_unavailable_reason" => Ok(json!(outage::route_unavailable_reason(
+            str_field(payload, "gateway_message"),
+            str_field(payload, "error_str"),
+        ))),
+        "outage_matching_route_pairs" => {
+            let slot: RouteSlotRef =
+                parse_typed(payload.get("slot").unwrap_or(&Value::Null), "slot")?;
+            let pool: Vec<RouteSlotRef> =
+                parse_typed(payload.get("pool").unwrap_or(&json!([])), "pool")?;
+            Ok(json!(outage::matching_route_pairs(&slot, &pool)))
+        }
+        "outage_matching_endpoint_pairs" => {
+            let slot: RouteSlotRef =
+                parse_typed(payload.get("slot").unwrap_or(&Value::Null), "slot")?;
+            let pool: Vec<RouteSlotRef> =
+                parse_typed(payload.get("pool").unwrap_or(&json!([])), "pool")?;
+            let default_base = str_field(payload, "default_base_url");
+            let (ep, pairs) = outage::matching_endpoint_pairs(&slot, &pool, default_base);
+            Ok(json!({
+                "endpoint": ep.map(|(h, p)| json!([h, p])),
+                "pairs": pairs,
+            }))
+        }
+        "outage_credential_shares_source" => {
+            let slot: CredentialSlotInfo =
+                parse_typed(payload.get("slot").unwrap_or(&Value::Null), "slot")?;
+            let failed: CredentialSlotInfo =
+                parse_typed(payload.get("failed").unwrap_or(&Value::Null), "failed")?;
+            Ok(json!(outage::shares_credential_source(&slot, &failed)))
+        }
+        "outage_credential_impact" => {
+            let failed: CredentialSlotInfo =
+                parse_typed(payload.get("failed").unwrap_or(&Value::Null), "failed")?;
+            let pool: Vec<CredentialSlotInfo> =
+                parse_typed(payload.get("pool").unwrap_or(&json!([])), "pool")?;
+            let owner = payload.get("owner").and_then(Value::as_i64);
+            Ok(outage::compute_credential_outage_impact(
+                &failed, &pool, owner,
+            ))
+        }
+        "hygiene_advance_credential_anomaly" => {
+            let (next, exhausted, limit) = outage::advance_credential_delivery_anomaly(
+                bool_field(payload, "is_anomaly", false),
+                i64_field(payload, "attempts", 0),
+            );
+            Ok(json!({"attempts": next, "exhausted": exhausted, "limit": limit}))
+        }
+        "hygiene_classify_unusable_stream" => Ok(json!(outage::is_unusable_stream_state(
+            str_field(payload, "stream_state"),
+            bool_field(payload, "missing_done", false),
+        ))),
+        "budget_provider_hold_seconds" => Ok(json!(outage::provider_hold_seconds(
+            opt_f64_field(payload, "error_retry_after"),
+            opt_f64_field(payload, "signal_retry_after"),
+            payload.get("signal_remaining").and_then(Value::as_i64),
+            opt_f64_field(payload, "signal_reset_s"),
+        ))),
+
+        // ── Cache Settle ──
+        "cache_settle_estimate_prefix_tokens" => Ok(json!(cache_settle::estimate_prefix_tokens(
+            payload.get("body_or_messages").unwrap_or(&Value::Null)
+        ))),
+        "cache_settle_is_cold_write" => Ok(json!(cache_settle::is_cold_write(
+            i64_field(payload, "cache_write", 0),
+            i64_field(payload, "cache_read", 0),
+        ))),
+        "cache_settle_generic_write_pending" => {
+            Ok(json!(cache_settle::generic_cache_write_pending(
+                i64_field(payload, "cache_write", 0),
+                i64_field(payload, "cache_read", 0),
+                bool_field(payload, "has_raw_creation_key", false),
+                payload.get("raw_creation").and_then(Value::as_i64),
+                bool_field(payload, "raw_creation_invalid", false),
+                i64_field(payload, "uncached_input", 0),
+                i64_field(payload, "total_input", 0),
+                i64_field(payload, "warm_write_tokens", 4096),
+            )))
+        }
+        "cache_settle_codex_write_pending" => Ok(json!(cache_settle::codex_cache_write_pending(
+            i64_field(payload, "input_tokens", 0),
+            i64_field(payload, "cache_read", 0),
+            i64_field(payload, "codex_warm_write_tokens", 8192),
+        ))),
+        "cache_settle_compute_generic_wait" => {
+            let req: GenericWaitRequest = parse_typed(payload, "GenericWaitRequest")?;
+            let (wait_s, elapsed, window_s) = cache_settle::compute_generic_wait(&req);
+            Ok(json!([wait_s, elapsed, window_s]))
+        }
+        "cache_settle_compute_codex_wait" => {
+            let req: CodexWaitRequest = parse_typed(payload, "CodexWaitRequest")?;
+            let (wait_s, reason) = cache_settle::compute_codex_wait(&req);
+            Ok(json!([wait_s, reason]))
+        }
+        "cache_settle_observe_codex" => {
+            let prev = payload.get("previous").and_then(Value::as_object);
+            let input_tokens = payload.get("input_tokens").and_then(Value::as_i64);
+            let cache_read = payload.get("cache_read").and_then(Value::as_i64);
+            let wire_bytes = payload.get("wire_bytes").filter(|v| !v.is_null());
+            let wire_region = payload.get("wire_region").filter(|v| !v.is_null());
+            let wire_routing = payload.get("wire_routing").filter(|v| !v.is_null());
+            let now = f64_field(payload, "now", 0.0);
+            let (result, health) = cache_settle::observe_codex_cache(
+                prev,
+                input_tokens,
+                cache_read,
+                wire_bytes,
+                wire_region,
+                wire_routing,
+                now,
+            );
+            Ok(json!({"result": result, "health": health}))
+        }
+        "cache_settle_keys_to_prune" => {
+            let mut entries = BTreeMap::new();
+            if let Some(obj) = payload.get("entries").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    entries.insert(k.clone(), v.as_f64().unwrap_or(0.0));
+                }
+            }
+            let now = f64_field(payload, "now", 0.0);
+            let ttl_s = f64_field(payload, "ttl_s", cache_settle::ENTRY_TTL_S);
+            let max_entries =
+                i64_field(payload, "max_entries", cache_settle::MAX_ENTRIES as i64).max(0) as usize;
+            Ok(json!(cache_settle::keys_to_prune(
+                &entries,
+                now,
+                ttl_s,
+                max_entries
+            )))
+        }
+
+        // ── Conv Affinity (stateful) ──
+        "conv_affinity_hash_key" => Ok(json!(conv_affinity::hash_key(opt_str_field(
+            payload, "key_name"
+        )))),
+        "conv_affinity_pick_decision" => Ok(conv_affinity::build_pick_decision(
+            opt_str_field(payload, "preferred_key"),
+            opt_str_field(payload, "chosen_key"),
+            bool_field(payload, "fell_back", false),
+            opt_f64_field(payload, "cooldown_remaining_s"),
+        )),
+        "conv_affinity_get_preferred" => Ok(json!(state.conv_affinity.get_preferred_key(
+            str_field(payload, "conv_id"),
+            str_field(payload, "route_key"),
+            f64_field(payload, "now", 0.0),
+            f64_field(payload, "ttl_s", 1800.0),
+        ))),
+        "conv_affinity_record" => {
+            state.conv_affinity.record_conv_key(
+                str_field(payload, "conv_id"),
+                str_field(payload, "key_name"),
+                str_field(payload, "route_key"),
+                f64_field(payload, "now", 0.0),
+                f64_field(payload, "ttl_s", 1800.0),
+            );
+            Ok(json!(true))
+        }
+        "conv_affinity_clear_scope" => {
+            state
+                .conv_affinity
+                .clear_scope(str_field(payload, "scope_id"));
+            Ok(json!(true))
+        }
+        "conv_affinity_clear" => {
+            state.conv_affinity.clear();
+            Ok(json!(true))
+        }
+        "conv_affinity_len" => Ok(json!(state.conv_affinity.len())),
+        "conv_affinity_items" => Ok(Value::Array(state.conv_affinity.items_json())),
+        "conv_affinity_get_raw" => {
+            let key = AffinityKey::from_json_key(payload.get("key").unwrap_or(&Value::Null));
+            Ok(match key.and_then(|k| state.conv_affinity.get_raw(&k)) {
+                Some((v, ts)) => json!([v, ts]),
+                None => Value::Null,
+            })
+        }
+        "conv_affinity_set_raw" => {
+            let key = AffinityKey::from_json_key(payload.get("key").unwrap_or(&Value::Null))
+                .ok_or_else(|| RpcError::value_error("invalid affinity key"))?;
+            state.conv_affinity.set_raw(
+                key,
+                str_field(payload, "key_name").to_owned(),
+                f64_field(payload, "ts", 0.0),
+            );
+            Ok(json!(true))
+        }
+        "conv_affinity_del_raw" => {
+            let key = AffinityKey::from_json_key(payload.get("key").unwrap_or(&Value::Null))
+                .ok_or_else(|| RpcError::value_error("invalid affinity key"))?;
+            let existed = state.conv_affinity.remove_raw(&key).is_some();
+            Ok(json!(existed))
+        }
+
+        // ── Quota Watch (stateful) ──
+        "quota_watch_minute_limit" => Ok(json!(quota_watch::minute_limit(str_field(
+            payload, "message"
+        )))),
+        "quota_watch_extract_tail" => Ok(json!(quota_watch::extract_masked_appid_tail(str_field(
+            payload, "message"
+        )))),
+        "quota_watch_create" => {
+            let handle = state.alloc_handle();
+            let has_scheduler = bool_field(payload, "has_scheduler", false);
+            state
+                .quota_watches
+                .insert(handle, QuotaWatchEngine::new(has_scheduler));
+            Ok(json!({"handle": handle}))
+        }
+        "quota_watch_drop" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            state.quota_watches.remove(&handle);
+            Ok(json!(true))
+        }
+        "quota_watch_observe" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let lane_ref: LaneRefInput =
+                parse_typed(payload.get("lane_ref").unwrap_or(&Value::Null), "lane_ref")?;
+            let now = f64_field(payload, "now", 0.0);
+            let owner = payload.get("owner").and_then(Value::as_i64);
+            let limit = opt_str_field(payload, "limit").map(ToOwned::to_owned);
+            let queue_wait_ms = f64_field(payload, "queue_wait_ms", 0.0);
+            let ttft_ms = opt_f64_field(payload, "ttft_ms");
+            let retry_after_s = opt_f64_field(payload, "retry_after_s");
+            let reporter = str_field(payload, "reporter");
+            let window_s = f64_field(payload, "window_s", quota_watch::WINDOW_S);
+            let watch = state
+                .quota_watches
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown quota_watch handle"))?;
+            let out = watch.observe(
+                &lane_ref,
+                now,
+                owner,
+                limit,
+                queue_wait_ms,
+                ttft_ms,
+                retry_after_s,
+                reporter,
+                window_s,
+            );
+            Ok(json!({
+                "transitions": out.transitions,
+                "arm_timers": out.arm_timers,
+            }))
+        }
+        "quota_watch_open_appids" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let now = f64_field(payload, "now", 0.0);
+            let reporter = str_field(payload, "reporter");
+            let watch = state
+                .quota_watches
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown quota_watch handle"))?;
+            let (appids, out) = watch.open_appids(now, reporter);
+            Ok(json!({
+                "appids": appids,
+                "transitions": out.transitions,
+                "arm_timers": out.arm_timers,
+            }))
+        }
+        "quota_watch_settle" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let now = f64_field(payload, "now", 0.0);
+            let reporter = str_field(payload, "reporter");
+            let watch = state
+                .quota_watches
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown quota_watch handle"))?;
+            let out = watch.settle(now, reporter);
+            Ok(json!({
+                "transitions": out.transitions,
+                "arm_timers": out.arm_timers,
+            }))
+        }
+        "quota_watch_on_timer" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let at = f64_field(payload, "at", 0.0);
+            let now = f64_field(payload, "now", 0.0);
+            let reporter = str_field(payload, "reporter");
+            let watch = state
+                .quota_watches
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown quota_watch handle"))?;
+            let out = watch.on_timer(at, now, reporter);
+            Ok(json!({
+                "transitions": out.transitions,
+                "arm_timers": out.arm_timers,
+            }))
+        }
+        "quota_watch_snapshot" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let now = f64_field(payload, "now", 0.0);
+            let reporter = str_field(payload, "reporter");
+            let window_s = f64_field(payload, "window_s", quota_watch::WINDOW_S);
+            let watch = state
+                .quota_watches
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown quota_watch handle"))?;
+            let (rows, out) = watch.snapshot(now, reporter, window_s);
+            Ok(json!({
+                "rows": rows,
+                "transitions": out.transitions,
+                "arm_timers": out.arm_timers,
+            }))
+        }
+
+        // ── Slot ──
+        "slot_key_stats_namespace" => Ok(json!(slot::key_stats_namespace(
+            i64_field(payload, "routing_owner_user_id", 0),
+            str_field(payload, "provider_id"),
+        ))),
+        "slot_score" => {
+            let inp: SlotScoreInput = parse_typed(payload, "SlotScoreInput")?;
+            let s = slot::compute_slot_score(&inp);
+            Ok(if s.is_infinite() {
+                Value::Null
+            } else {
+                json!(s)
+            })
+        }
+        "slot_record_success" => {
+            let inp: SlotSuccessInput = parse_typed(payload, "SlotSuccessInput")?;
+            Ok(slot::apply_slot_success(&inp))
+        }
+        "slot_record_truncation" => {
+            let inp: SlotTruncationInput = parse_typed(payload, "SlotTruncationInput")?;
+            Ok(slot::apply_slot_truncation(&inp))
+        }
+        "slot_record_error" => {
+            let inp: SlotErrorInput = parse_typed(payload, "SlotErrorInput")?;
+            Ok(slot::apply_slot_error(&inp))
+        }
+
+        // ── Contention ──
+        "contention_probe_spacing_s" => {
+            let cfg: ContentionConfig = match payload.get("config") {
+                Some(v) if !v.is_null() => parse_typed(v, "ContentionConfig")?,
+                _ => ContentionConfig::default(),
+            };
+            Ok(json!(contention::probe_spacing_s_with_config(
+                i64_field(payload, "strikes", 1),
+                &cfg,
+            )))
+        }
+        "contention_expire" => {
+            let entries: Vec<GateEntry> =
+                parse_typed(payload.get("entries").unwrap_or(&json!([])), "entries")?;
+            let cfg: ContentionConfig = match payload.get("config") {
+                Some(v) if !v.is_null() => parse_typed(v, "ContentionConfig")?,
+                _ => ContentionConfig::default(),
+            };
+            let now = f64_field(payload, "now", 0.0);
+            let (map, opened) =
+                contention::expire_gates(contention::entries_to_map(&entries), now, &cfg);
+            Ok(json!({
+                "opened_gates": opened,
+                "entries": contention::map_to_entries(&map),
+            }))
+        }
+        "contention_rejecting_past_window" => {
+            let entries: Vec<GateEntry> =
+                parse_typed(payload.get("entries").unwrap_or(&json!([])), "entries")?;
+            let cfg: ContentionConfig = match payload.get("config") {
+                Some(v) if !v.is_null() => parse_typed(v, "ContentionConfig")?,
+                _ => ContentionConfig::default(),
+            };
+            let now = f64_field(payload, "now", 0.0);
+            let (map, opened) =
+                contention::expire_gates(contention::entries_to_map(&entries), now, &cfg);
+            let past = contention::rejecting_past_window(
+                &map,
+                str_field(payload, "provider"),
+                str_field(payload, "credential"),
+                str_field(payload, "model"),
+                now,
+                &cfg,
+            );
+            Ok(json!({
+                "past_window": past,
+                "opened_gates": opened,
+                "entries": contention::map_to_entries(&map),
+            }))
+        }
+        "contention_note" => {
+            let entries: Vec<GateEntry> =
+                parse_typed(payload.get("entries").unwrap_or(&json!([])), "entries")?;
+            let mut cfg: ContentionConfig = match payload.get("config") {
+                Some(v) if !v.is_null() => parse_typed(v, "ContentionConfig")?,
+                _ => ContentionConfig::default(),
+            };
+            if let Some(mg) = payload.get("max_gates").and_then(Value::as_i64) {
+                cfg.max_gates = mg.max(1) as usize;
+            }
+            Ok(contention::note_shared_contention(
+                &entries,
+                str_field(payload, "provider"),
+                str_field(payload, "credential"),
+                str_field(payload, "model"),
+                bool_field(payload, "per_credential", false),
+                opt_f64_field(payload, "retry_after_s"),
+                f64_field(payload, "now", 0.0),
+                &cfg,
+            ))
+        }
+        "contention_reserve_probe" => {
+            let entries: Vec<GateEntry> =
+                parse_typed(payload.get("entries").unwrap_or(&json!([])), "entries")?;
+            let cfg: ContentionConfig = match payload.get("config") {
+                Some(v) if !v.is_null() => parse_typed(v, "ContentionConfig")?,
+                _ => ContentionConfig::default(),
+            };
+            Ok(contention::reserve_probe(
+                &entries,
+                str_field(payload, "provider"),
+                str_field(payload, "credential"),
+                str_field(payload, "model"),
+                f64_field(payload, "now", 0.0),
+                &cfg,
+            ))
+        }
+        "contention_reserve_probe_now" => {
+            let entries: Vec<GateEntry> =
+                parse_typed(payload.get("entries").unwrap_or(&json!([])), "entries")?;
+            let cfg: ContentionConfig = match payload.get("config") {
+                Some(v) if !v.is_null() => parse_typed(v, "ContentionConfig")?,
+                _ => ContentionConfig::default(),
+            };
+            Ok(contention::reserve_probe_now(
+                &entries,
+                str_field(payload, "provider"),
+                str_field(payload, "credential"),
+                str_field(payload, "model"),
+                f64_field(payload, "now", 0.0),
+                &cfg,
+            ))
+        }
+        "contention_note_success" => {
+            let entries: Vec<GateEntry> =
+                parse_typed(payload.get("entries").unwrap_or(&json!([])), "entries")?;
+            let cfg: ContentionConfig = match payload.get("config") {
+                Some(v) if !v.is_null() => parse_typed(v, "ContentionConfig")?,
+                _ => ContentionConfig::default(),
+            };
+            Ok(contention::note_shared_success(
+                &entries,
+                str_field(payload, "provider"),
+                str_field(payload, "credential"),
+                str_field(payload, "model"),
+                f64_field(payload, "admitted_at", 0.0),
+                f64_field(payload, "now", 0.0),
+                &cfg,
+            ))
+        }
+        "contention_info" => {
+            let entries: Vec<GateEntry> =
+                parse_typed(payload.get("entries").unwrap_or(&json!([])), "entries")?;
+            let cfg: ContentionConfig = match payload.get("config") {
+                Some(v) if !v.is_null() => parse_typed(v, "ContentionConfig")?,
+                _ => ContentionConfig::default(),
+            };
+            Ok(contention::shared_contention_info(
+                &entries,
+                f64_field(payload, "now", 0.0),
+                &cfg,
+            ))
+        }
+
+        // ── Dispatcher ──
+        "dispatcher_build_logical_index" => {
+            let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+            if let Some(arr) = payload.get("entry_groups").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(a) = item.as_array() {
+                        if a.len() == 2 {
+                            let mid = a[0].as_str().unwrap_or("").to_owned();
+                            let names = a[1]
+                                .as_array()
+                                .map(|na| {
+                                    na.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(ToOwned::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            groups.push((mid, names));
+                        }
+                    }
+                }
+            }
+            Ok(dispatcher::build_logical_index(&groups))
+        }
+        "dispatcher_route_logical" => {
+            let index: BTreeMap<String, String> = parse_typed(
+                payload.get("logical_index").unwrap_or(&json!({})),
+                "logical_index",
+            )?;
+            let direct = string_set(payload, "direct_models");
+            Ok(json!(dispatcher::route_logical(
+                str_field(payload, "model"),
+                &index,
+                &direct
+            )))
+        }
+        "dispatcher_plan_benchmark" => {
+            let slots: Vec<BenchmarkSlotInput> =
+                parse_typed(payload.get("slots").unwrap_or(&json!([])), "slots")?;
+            let data = payload.get("data").unwrap_or(&Value::Null);
+            Ok(dispatcher::plan_benchmark_updates(&slots, data))
+        }
+        "dispatcher_is_chat_compatible" => Ok(json!(config::is_chat_compatible(&string_vec(
+            payload,
+            "capabilities"
+        )))),
+        "dispatcher_select_slot" => {
+            let req: SelectSlotRequest = parse_typed(payload, "SelectSlotRequest")?;
+            Ok(dispatcher::select_slot(&req))
+        }
+        "dispatcher_pick_top_n" => {
+            let scope: Vec<CandidateSlotView> =
+                parse_typed(payload.get("scope").unwrap_or(&json!([])), "scope")?;
+            let index: BTreeMap<String, String> = parse_typed(
+                payload.get("logical_index").unwrap_or(&json!({})),
+                "logical_index",
+            )?;
+            let direct = string_set(payload, "direct_models");
+            Ok(json!(dispatcher::pick_top_n(
+                &scope,
+                i64_field(payload, "n", 2).max(0) as usize,
+                str_field(payload, "capability"),
+                opt_str_field(payload, "prefer_model"),
+                &string_vec(payload, "exclude_models"),
+                &index,
+                &direct,
+            )))
+        }
+        "dispatcher_has_capable_slots" => {
+            let scope: Vec<CandidateSlotView> =
+                parse_typed(payload.get("scope").unwrap_or(&json!([])), "scope")?;
+            let index: BTreeMap<String, String> = parse_typed(
+                payload.get("logical_index").unwrap_or(&json!({})),
+                "logical_index",
+            )?;
+            let direct = string_set(payload, "direct_models");
+            Ok(json!(dispatcher::has_capable_slots(
+                &scope,
+                str_field(payload, "capability"),
+                opt_str_field(payload, "prefer_model"),
+                &string_vec(payload, "exclude_models"),
+                &string_vec(payload, "exclude_keys"),
+                &pair_vec(payload, "exclude_pairs"),
+                &index,
+                &direct,
+            )))
+        }
+        "dispatcher_responses_state_binding" => {
+            let scope: Vec<CandidateSlotView> =
+                parse_typed(payload.get("scope").unwrap_or(&json!([])), "scope")?;
+            let index: BTreeMap<String, String> = parse_typed(
+                payload.get("logical_index").unwrap_or(&json!({})),
+                "logical_index",
+            )?;
+            let direct = string_set(payload, "direct_models");
+            Ok(json!(dispatcher::responses_state_binding(
+                &scope,
+                &string_vec(payload, "origin_deployments"),
+                opt_str_field(payload, "prefer_model"),
+                &index,
+                &direct,
+            )))
+        }
+        "dispatcher_cooling_cause_summary" => {
+            let scope: Vec<CandidateSlotView> =
+                parse_typed(payload.get("scope").unwrap_or(&json!([])), "scope")?;
+            let causes = dispatcher::cooling_cause_summary(
+                &scope,
+                str_field(payload, "capability"),
+                &string_vec(payload, "exclude_models"),
+                &string_vec(payload, "exclude_keys"),
+                &pair_vec(payload, "exclude_pairs"),
+                f64_field(payload, "now", 0.0),
+            );
+            let dominant = dispatcher::dominant_cooldown_cause(&causes);
+            Ok(json!({"causes": causes, "dominant": dominant}))
+        }
+        "dispatcher_dominant_cause" => {
+            let causes = string_vec(payload, "causes");
+            Ok(json!(dispatcher::dominant_cooldown_cause(&causes)))
+        }
+        "dispatcher_provider_hold" => {
+            let scope: Vec<CandidateSlotView> =
+                parse_typed(payload.get("scope").unwrap_or(&json!([])), "scope")?;
+            let index: BTreeMap<String, String> = parse_typed(
+                payload.get("logical_index").unwrap_or(&json!({})),
+                "logical_index",
+            )?;
+            let direct = string_set(payload, "direct_models");
+            Ok(dispatcher::provider_hold(
+                &scope,
+                str_field(payload, "capability"),
+                opt_str_field(payload, "prefer_model"),
+                &string_vec(payload, "exclude_models"),
+                &string_vec(payload, "exclude_keys"),
+                &pair_vec(payload, "exclude_pairs"),
+                &index,
+                &direct,
+                f64_field(payload, "now", 0.0),
+            ))
+        }
+        "dispatcher_sticky_cooldown_remaining" => {
+            let scope: Vec<CandidateSlotView> =
+                parse_typed(payload.get("scope").unwrap_or(&json!([])), "scope")?;
+            let index: BTreeMap<String, String> = parse_typed(
+                payload.get("logical_index").unwrap_or(&json!({})),
+                "logical_index",
+            )?;
+            let direct = string_set(payload, "direct_models");
+            Ok(dispatcher::sticky_cooldown_remaining(
+                &scope,
+                str_field(payload, "sticky_affinity"),
+                opt_str_field(payload, "prefer_model"),
+                &string_vec(payload, "exclude_keys"),
+                &pair_vec(payload, "exclude_pairs"),
+                &index,
+                &direct,
+                f64_field(payload, "now", 0.0),
+            ))
+        }
+
+        // ── Catalog Sync / Local Auto-Discovery / Local Health ──
+        "catalog_stable_id" => Ok(json!(catalog_sync::stable_csync_id(
+            str_field(payload, "kind"),
+            &string_vec(payload, "parts")
+        ))),
+        "catalog_sanitize_capabilities" => Ok(json!(catalog_sync::sanitize_capabilities(
+            payload.get("raw").unwrap_or(&Value::Null)
+        ))),
+        "catalog_normalized_state" => Ok(catalog_sync::normalized_catalog_sync_state(
+            payload.get("value").unwrap_or(&Value::Null),
+        )),
+        "catalog_eligible_targets" => Ok(Value::Array(catalog_sync::eligible_catalog_targets(
+            payload.get("document").unwrap_or(&Value::Null),
+            &cidrs_field(payload, "cidrs"),
+        ))),
+        "catalog_known_model_ids" => {
+            let ids: Vec<String> = catalog_sync::known_model_ids(
+                payload.get("document").unwrap_or(&Value::Null),
+                str_field(payload, "access_id"),
+            )
+            .into_iter()
+            .collect();
+            Ok(json!(ids))
+        }
+        "catalog_reconcile_deleted" => Ok(catalog_sync::reconcile_deleted_synced_models(
+            payload.get("document").unwrap_or(&Value::Null),
+            payload.get("state").unwrap_or(&Value::Null),
+        )),
+        "catalog_withdraw_ineligible" => Ok(catalog_sync::apply_withdraw_ineligible_synced(
+            payload.get("working").unwrap_or(&Value::Null),
+            str_field(payload, "access_id"),
+            &string_set(payload, "model_ids"),
+        )),
+        "autodiscover_candidates" => Ok(Value::Array(catalog_sync::local_candidates(str_field(
+            payload,
+            "ollama_host",
+        )))),
+        "autodiscover_covered_port_keys" => Ok(json!(catalog_sync::covered_port_keys(
+            &string_vec(payload, "urls")
+        ))),
+        "autodiscover_normalized_state" => Ok(catalog_sync::normalized_autodiscover_state(
+            payload.get("value").unwrap_or(&Value::Null),
+        )),
+        "autodiscover_reconcile_deleted" => Ok(catalog_sync::reconcile_deleted_auto_providers(
+            &string_set(payload, "provider_ids"),
+            &string_set(payload, "covered"),
+            payload.get("state").unwrap_or(&Value::Null),
+        )),
+        "health_local_targets" => Ok(Value::Array(catalog_sync::local_health_targets(
+            payload.get("document").unwrap_or(&Value::Null),
+            &cidrs_field(payload, "cidrs"),
+        ))),
+
+        // ── Dispatch Policy & Retry State ──
+        "policy_provider_reported_network_failure" => {
+            Ok(json!(dispatch_policy::provider_reported_network_failure(
+                payload.get("msg").unwrap_or(&Value::Null),
+                str_field(payload, "finish"),
+            )))
+        }
+        "policy_group_by_capability" => {
+            let slots = payload
+                .get("slots_info")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(dispatch_policy::group_by_capability(slots))
+        }
+        "policy_sanitize_attempt_label" => Ok(json!(dispatch_policy::sanitize_attempt_label(
+            str_field(payload, "value"),
+            i64_field(payload, "limit", 160).max(0) as usize,
+        ))),
+        "policy_seed_ephemeral_defaults" => Ok(dispatch_policy::seed_ephemeral_defaults(
+            str_field(payload, "model_id"),
+            payload.get("extra_configs").and_then(Value::as_object),
+        )),
+        "policy_check_warm_sticky_hold" => Ok(dispatch_policy::check_warm_sticky_hold(
+            f64_field(payload, "remaining_s", 0.0),
+            f64_field(payload, "budget_ms", 1500.0),
+            f64_field(payload, "max_ms", 8000.0),
+        )),
+        "policy_stream_settlement" => {
+            let inp: StreamSettlementInput = parse_typed(payload, "StreamSettlementInput")?;
+            Ok(dispatch_policy::compute_stream_settlement(&inp))
+        }
+        "policy_quota_recovery_reject" => Ok(dispatch_policy::compute_quota_recovery_reject(
+            f64_field(payload, "now", 0.0),
+            f64_field(payload, "seconds", 0.0),
+            bool_field(payload, "billing", false),
+            bool_field(payload, "subscription", false),
+            opt_f64_field(payload, "previous_retry_at"),
+            payload
+                .get("previous_step")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize),
+            bool_field(payload, "previous_provider_named", false),
+        )),
+        "policy_quota_recovery_waiting" => {
+            let slots: Vec<QuotaWaitingSlotInput> =
+                parse_typed(payload.get("slots").unwrap_or(&json!([])), "slots")?;
+            Ok(dispatch_policy::compute_quota_recovery_waiting(
+                &slots,
+                f64_field(payload, "now", 0.0),
+            ))
+        }
+        "retry_account_exclusion_keys" => {
+            let slot: AccountSlotRef =
+                parse_typed(payload.get("slot").unwrap_or(&Value::Null), "slot")?;
+            let pool: Vec<AccountSlotRef> =
+                parse_typed(payload.get("pool").unwrap_or(&json!([])), "pool")?;
+            Ok(json!(retry_state::account_exclusion_keys(&slot, &pool)))
+        }
+        "retry_bad_request_route_pairs" => {
+            let slot: BadRequestSlotRef =
+                parse_typed(payload.get("slot").unwrap_or(&Value::Null), "slot")?;
+            let pool: Vec<BadRequestSlotRef> =
+                parse_typed(payload.get("pool").unwrap_or(&json!([])), "pool")?;
+            let bound = pair_vec(payload, "state_bound_pairs");
+            Ok(json!(retry_state::bad_request_route_pairs(
+                &slot, &pool, &bound
+            )))
+        }
+        "retry_evaluate_permission_pair" => {
+            let pool: Vec<PermissionSlotRef> =
+                parse_typed(payload.get("pool").unwrap_or(&json!([])), "pool")?;
+            Ok(retry_state::evaluate_permission_pair(
+                str_field(payload, "key_name"),
+                str_field(payload, "model"),
+                &pair_vec(payload, "existing_durable_pairs"),
+                &pool,
+                str_field(payload, "capability"),
+            ))
+        }
+        "retry_unrepresentable_route_pairs" => {
+            let slot: RouteSlotRef =
+                parse_typed(payload.get("slot").unwrap_or(&Value::Null), "slot")?;
+            let pool: Vec<RouteSlotRef> =
+                parse_typed(payload.get("pool").unwrap_or(&json!([])), "pool")?;
+            Ok(json!(retry_state::unrepresentable_route_pairs(
+                &slot, &pool
+            )))
+        }
+        "retry_minute_limit_elapsed" => Ok(json!(retry_state::minute_limit_window_elapsed(
+            f64_field(payload, "since", 0.0),
+            f64_field(payload, "now", 0.0),
+            f64_field(payload, "window_s", quota_watch::WINDOW_S),
+        ))),
+
+        _ => Err(RpcError::value_error(format!("unknown operation: {op}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_version_and_core_ops_roundtrip() {
+        let mut st = RpcState::new();
+        let ver = dispatch_op(&mut st, "version", &json!({})).unwrap();
+        assert_eq!(ver["crate"], json!("tofu-llm-dispatch"));
+
+        let norm = dispatch_op(
+            &mut st,
+            "url_normalize_base",
+            &json!({"url": "http://10.0.0.5:8080/v1/chat/completions"}),
+        )
+        .unwrap();
+        assert_eq!(norm, json!("http://10.0.0.5:8080/v1"));
+
+        let b = dispatch_op(&mut st, "retry_budget_create", &json!({})).unwrap();
+        let h = b["handle"].as_u64().unwrap();
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "retry_budget_should_emit",
+                &json!({"handle": h, "signature": "a"})
+            )
+            .unwrap(),
+            json!(true)
+        );
+        dispatch_op(&mut st, "retry_budget_drop", &json!({"handle": h})).unwrap();
+    }
+}

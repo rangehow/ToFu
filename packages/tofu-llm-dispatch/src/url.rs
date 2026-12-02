@@ -1,14 +1,12 @@
-//! URL normalization and local-endpoint classification, ported from
-//! `lib/llm_dispatch/discovery/_url.py`.
+//! URL normalization, endpoint parsing, and local-endpoint classification.
 //!
-//! The native path accepts ASCII URLs; the Python owner keeps non-ASCII input
-//! and its CIDR environment parsing/cache. Classification mirrors CPython
-//! 3.12 `ipaddress.is_private/is_loopback/is_link_local` plus the operator
-//! `TOFU_LOCAL_CIDRS` escape hatch.
+//! Classification mirrors CPython 3.12 `ipaddress.is_private/is_loopback/
+//! is_link_local` plus the operator `TOFU_LOCAL_CIDRS` escape hatch.
 
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-const CHAT_SUFFIXES: [&str; 5] = [
+pub const CHAT_SUFFIXES: [&str; 5] = [
     "/responses",
     "/messages",
     "/chat/completions",
@@ -52,6 +50,12 @@ pub struct Cidr {
     pub prefix: u8,
 }
 
+impl fmt::Display for Cidr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
 fn mask_v4(addr: u32, prefix: u8) -> u32 {
     if prefix == 0 {
         0
@@ -70,9 +74,13 @@ fn mask_v6(addr: u128, prefix: u8) -> u128 {
 
 /// Parse one `ip_network(value, strict=False)` entry.
 pub fn parse_cidr(value: &str) -> Option<Cidr> {
-    let (host, prefix) = match value.split_once('/') {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (host, prefix) = match trimmed.split_once('/') {
         Some((host, prefix)) => (host, Some(prefix)),
-        None => (value, None),
+        None => (trimmed, None),
     };
     let addr: IpAddr = host.parse().ok()?;
     let max = if addr.is_ipv4() { 32 } else { 128 };
@@ -88,6 +96,27 @@ pub fn parse_cidr(value: &str) -> Option<Cidr> {
         IpAddr::V6(addr) => IpAddr::V6(Ipv6Addr::from(mask_v6(u128::from(addr), prefix))),
     };
     Some(Cidr { addr, prefix })
+}
+
+/// Parse comma-separated `TOFU_LOCAL_CIDRS`, returning `(valid_cidrs, invalid_tokens)`.
+pub fn parse_cidrs_csv(raw: &str) -> (Vec<Cidr>, Vec<String>) {
+    let mut valid = Vec::new();
+    let mut invalid = Vec::new();
+    for tok in raw.split(',') {
+        let tok = tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        match parse_cidr(tok) {
+            Some(c) => valid.push(c),
+            None => invalid.push(tok.to_owned()),
+        }
+    }
+    (valid, invalid)
+}
+
+pub fn parse_cidr_slice(values: &[String]) -> Vec<Cidr> {
+    values.iter().filter_map(|v| parse_cidr(v)).collect()
 }
 
 pub fn cidr_contains(cidr: Cidr, addr: IpAddr) -> bool {
@@ -141,45 +170,107 @@ pub fn is_link_local(addr: IpAddr) -> bool {
     }
 }
 
-fn is_local_ip(addr: IpAddr, cidrs: &[Cidr]) -> bool {
+pub fn is_local_ip(addr: IpAddr, cidrs: &[Cidr]) -> bool {
     is_private(addr)
         || is_loopback(addr)
         || is_link_local(addr)
         || cidrs.iter().any(|cidr| cidr_contains(*cidr, addr))
 }
 
-/// Python `urlparse(url).hostname` for the ASCII forms dispatch accepts.
-pub fn hostname(url: &str) -> Option<String> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedUrl {
+    pub scheme: String,
+    pub netloc: String,
+    pub hostname: Option<String>,
+    pub port: Option<u16>,
+    pub port_invalid: bool,
+    pub path: String,
+}
+
+/// CPython `urllib.parse.urlsplit` compatible parser for scheme/netloc/host/port/path.
+pub fn parse_url(url: &str) -> ParsedUrl {
     let trimmed = url.trim_matches(|c: char| u32::from(c) <= 0x20);
-    let cleaned = trimmed
+    let cleaned: String = trimmed
         .chars()
         .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
-        .collect::<String>();
-    let rest = if let Some(rest) = cleaned.strip_prefix("//") {
-        rest
-    } else {
-        let colon = cleaned.find(':')?;
-        let scheme = &cleaned[..colon];
-        let mut chars = scheme.chars();
+        .collect();
+
+    let (scheme, after_scheme) = if let Some(colon) = cleaned.find(':') {
+        let cand = &cleaned[..colon];
+        let mut chars = cand.chars();
         let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
             && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-        if !valid || !cleaned[colon + 1..].starts_with("//") {
-            return None;
+        if valid {
+            (cand.to_ascii_lowercase(), &cleaned[colon + 1..])
+        } else {
+            (String::new(), cleaned.as_str())
         }
-        &cleaned[colon + 3..]
+    } else {
+        (String::new(), cleaned.as_str())
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    if host_port.is_empty() {
+
+    let (netloc, rest) = if let Some(after_slashes) = after_scheme.strip_prefix("//") {
+        let end = after_slashes
+            .find(['/', '?', '#'])
+            .unwrap_or(after_slashes.len());
+        (&after_slashes[..end], &after_slashes[end..])
+    } else {
+        ("", after_scheme)
+    };
+
+    let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let path = rest[..path_end].to_owned();
+
+    let host_port = netloc.rsplit('@').next().unwrap_or(netloc);
+    let (hostname, port_str) = if host_port.is_empty() {
+        (None, None)
+    } else if let Some(bracket_rest) = host_port.strip_prefix('[') {
+        if let Some(end) = bracket_rest.find(']') {
+            let h = &bracket_rest[..end];
+            let after = &bracket_rest[end + 1..];
+            let p = after.strip_prefix(':');
+            ((!h.is_empty()).then(|| h.to_lowercase()), p)
+        } else {
+            (None, None)
+        }
+    } else if let Some((h, p)) = host_port.split_once(':') {
+        ((!h.is_empty()).then(|| h.to_lowercase()), Some(p))
+    } else {
+        (Some(host_port.to_lowercase()), None)
+    };
+
+    let mut port = None;
+    let mut port_invalid = false;
+    if let Some(ps) = port_str {
+        if !ps.is_empty() {
+            if ps.bytes().all(|b| b.is_ascii_digit()) {
+                match ps.parse::<u16>() {
+                    Ok(v) => port = Some(v),
+                    Err(_) => port_invalid = true,
+                }
+            } else {
+                port_invalid = true;
+            }
+        }
+    }
+
+    ParsedUrl {
+        scheme,
+        netloc: netloc.to_owned(),
+        hostname,
+        port,
+        port_invalid,
+        path,
+    }
+}
+
+/// Python `urlparse(url).hostname` for all URL forms dispatch accepts.
+pub fn hostname(url: &str) -> Option<String> {
+    let parsed = parse_url(url);
+    if parsed.netloc.is_empty() {
         return None;
     }
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
-        let end = rest.find(']')?;
-        &rest[..end]
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    parsed.hostname
 }
 
 pub fn is_local_endpoint(url: &str, cidrs: &[Cidr]) -> bool {
@@ -212,11 +303,13 @@ pub fn normalize_base_url(url: &str) -> String {
         return String::new();
     }
     let mut cleaned = url.trim_end_matches(['/', ' ']).to_owned();
-    let lower = cleaned.to_ascii_lowercase();
     for suffix in CHAT_SUFFIXES {
-        if lower.ends_with(suffix) {
-            cleaned.truncate(cleaned.len() - suffix.len());
-            break;
+        if cleaned.len() >= suffix.len() {
+            let start = cleaned.len() - suffix.len();
+            if cleaned.is_char_boundary(start) && cleaned[start..].eq_ignore_ascii_case(suffix) {
+                cleaned.truncate(start);
+                break;
+            }
         }
     }
     cleaned.trim_end_matches('/').to_owned()
@@ -236,6 +329,158 @@ pub fn is_local_inference(
         return false;
     }
     !base_url.is_empty() && should_bypass_proxy(base_url, cidrs)
+}
+
+/// `(host, port)` that a connection to `url` opens; `None` if unnamed or invalid port.
+/// Mirrors `lib/llm_dispatch/_endpoint_outage.py::network_endpoint`.
+pub fn network_endpoint(url: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = parse_url(trimmed);
+    if parsed.port_invalid {
+        return None;
+    }
+    let host = parsed.hostname?;
+    if host.is_empty() {
+        return None;
+    }
+    let default_port = match parsed.scheme.as_str() {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        _ => None,
+    };
+    let port = match parsed.port {
+        Some(0) | None => default_port,
+        Some(p) => Some(p),
+    };
+    Some((host, port))
+}
+
+/// Canonical `host:port` identity — all loopback spellings fold to `127.0.0.1`.
+/// Mirrors `lib/llm_dispatch/autodiscover_local.py::_port_key`.
+pub fn port_key(host: &str, port: u16) -> String {
+    let mut h = host.trim().to_ascii_lowercase();
+    if matches!(h.as_str(), "" | "localhost" | "::1" | "0.0.0.0" | "::") {
+        h = "127.0.0.1".to_owned();
+    }
+    format!("{h}:{port}")
+}
+
+/// Parse `'host[:port]'` / `'scheme://host[:port]'` -> `(host, port)`. `("", 0)` on garbage.
+/// Mirrors `lib/llm_dispatch/autodiscover_local.py::_parse_host_port`.
+pub fn parse_host_port(raw: &str, default_port: u16) -> (String, u16) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), 0);
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = parse_url(&candidate);
+    if parsed.port_invalid {
+        return (String::new(), 0);
+    }
+    let host = parsed.hostname.unwrap_or_default().trim().to_owned();
+    if host.is_empty() {
+        return (String::new(), 0);
+    }
+    let port = match parsed.port {
+        Some(0) | None => default_port,
+        Some(p) => p,
+    };
+    (host, port)
+}
+
+/// Lightweight URL syntax normalization for ephemeral slots (`ephemeral.py::_normalise_base_url`).
+pub fn normalise_ephemeral_base_url_syntax(raw: &str) -> Result<String, String> {
+    let cleaned = raw.trim().trim_end_matches('/');
+    if cleaned.is_empty() {
+        return Err("base_url is empty".to_owned());
+    }
+    if !(cleaned.starts_with("http://") || cleaned.starts_with("https://")) {
+        return Err("base_url must start with http:// or https://".to_owned());
+    }
+    Ok(cleaned.to_owned())
+}
+
+/// Extract `scheme://netloc` origin of a URL.
+pub fn origin_of(base_url: &str) -> String {
+    let parsed = parse_url(base_url.trim_end_matches('/'));
+    format!("{}://{}", parsed.scheme, parsed.netloc)
+}
+
+/// Plan the `/models` URL and effective base URL for discovery.
+pub fn plan_models_url(
+    base_url: &str,
+    models_path: &str,
+    protocol: &str,
+) -> Option<(String, String)> {
+    let mut normalized = normalize_base_url(base_url);
+    if !matches!(
+        protocol,
+        "openai" | "openai_responses" | "responses" | "anthropic" | "local"
+    ) {
+        return None;
+    }
+    if protocol == "anthropic" && models_path.is_empty() {
+        let parsed = parse_url(&normalized);
+        if parsed.path.is_empty() || parsed.path == "/" {
+            normalized.push_str("/v1");
+        }
+    }
+    let effective_base = normalized.trim_end_matches('/').to_owned();
+    let models_url = if !models_path.is_empty() {
+        let origin = origin_of(&effective_base);
+        if models_path.starts_with('/') {
+            format!("{origin}{models_path}")
+        } else {
+            format!("{effective_base}/{}", models_path.trim_start_matches('/'))
+        }
+    } else {
+        format!("{effective_base}/models")
+    };
+    Some((models_url, effective_base))
+}
+
+/// When a bare-origin URL returns HTTP 404 on `/models` with no custom `models_path`,
+/// return `(alt_base, alt_models_url)` under `/v1`.
+pub fn bare_origin_v1_fallback(
+    effective_base: &str,
+    models_path: &str,
+) -> Option<(String, String)> {
+    if !models_path.is_empty() {
+        return None;
+    }
+    let parsed = parse_url(effective_base);
+    if parsed.path.is_empty() || parsed.path == "/" {
+        let alt_base = format!("{effective_base}/v1");
+        let alt_url = format!("{alt_base}/models");
+        Some((alt_base, alt_url))
+    } else {
+        None
+    }
+}
+
+/// Percent-encode a single query parameter value (matching `urllib.parse.urlencode`).
+pub fn urlencode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push_str(&format!("{byte:02X}"));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -329,5 +574,24 @@ mod tests {
         );
         assert_eq!(normalize_base_url(""), "");
         assert_eq!(normalize_base_url("https://x/y/"), "https://x/y");
+    }
+
+    #[test]
+    fn network_endpoint_and_port_key() {
+        assert_eq!(
+            network_endpoint("https://api.example.com/v1"),
+            Some(("api.example.com".to_owned(), Some(443)))
+        );
+        assert_eq!(
+            network_endpoint("http://127.0.0.1:8080/v1"),
+            Some(("127.0.0.1".to_owned(), Some(8080)))
+        );
+        assert_eq!(network_endpoint("http://127.0.0.1:bad/v1"), None);
+        assert_eq!(port_key("localhost", 11434), "127.0.0.1:11434");
+        assert_eq!(port_key("::1", 8000), "127.0.0.1:8000");
+        assert_eq!(
+            parse_host_port("0.0.0.0:11434", 11434),
+            ("0.0.0.0".to_owned(), 11434)
+        );
     }
 }

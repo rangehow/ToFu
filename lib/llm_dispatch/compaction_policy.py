@@ -1,40 +1,23 @@
-"""Legacy native-compaction dialect capability facts, not policy selection.
-
-The local compactor owns all new rewrites. Wire adapters retain recognition of
-existing provider compaction items; declaring support never enables a second
-summarization policy. Subscription backends do not inherit public API fields.
-"""
+"""Legacy native-compaction dialect capability facts (Rust-backed)."""
 
 from __future__ import annotations
 
-from urllib.parse import urlparse
+from lib.llm_dispatch import _rust_bridge as _bridge
 
 OPENAI_RESPONSES_COMPACTION = 'openai_responses'
 ANTHROPIC_MESSAGES_COMPACTION = 'anthropic_messages'
 
 
 def _is_official_anthropic_api(base_url: str) -> bool:
-    try:
-        return (urlparse(str(base_url or '')).hostname or '').lower() == (
-            'api.anthropic.com')
-    except (TypeError, ValueError):
-        return False
+    return str(_bridge.call('url_hostname', {'url': str(base_url or '')})) == 'api.anthropic.com'
 
 
 def _supports_anthropic_compaction_model(model: str) -> bool:
-    """Match the model families in Anthropic's compaction compatibility row."""
-    normalized = str(model or '').lower().replace('.', '-')
-    supported_markers = (
-        'fable-5',
-        'mythos-5',
-        'opus-5',
-        'sonnet-5',
-        'opus-4-6',
-        'opus-4-7',
-        'opus-4-8',
-        'sonnet-4-6',
-    )
-    return any(marker in normalized for marker in supported_markers)
+    return bool(_bridge.call('compaction_native_mode', {
+        'protocol': 'anthropic',
+        'model': str(model or ''),
+        'base_url': 'https://api.anthropic.com',
+    }))
 
 
 def native_compaction_mode_for_route(
@@ -46,12 +29,7 @@ def native_compaction_mode_for_route(
     oauth: str = '',
     inference_profile=None,
 ) -> str:
-    """Return the native compaction dialect for one concrete wire route.
-
-    An empty string means local compaction remains authoritative.  The checks
-    are intentionally strict: an OpenAI-compatible or Anthropic-compatible
-    gateway does not inherit a vendor beta merely by copying the core wire.
-    """
+    """Return the native compaction dialect for one concrete wire route."""
     wire = str(protocol or 'openai').strip().lower()
     oauth_kind = str(oauth or '').strip().lower()
 
@@ -64,22 +42,20 @@ def native_compaction_mode_for_route(
                          protocol=wire, oauth=oauth_kind):
             return ANTHROPIC_MESSAGES_COMPACTION
         return ''
-    if oauth_kind:
-        return ''
 
-    if wire == 'responses':
+    is_official_gpt56 = False
+    if wire == 'responses' and not oauth_kind:
         from lib.model_info._openai_gpt56 import is_official_gpt56_model
+        is_official_gpt56 = bool(is_official_gpt56_model(str(model or '').lower()))
 
-        if (str(responses_profile or '').strip().lower() == 'openai'
-                and is_official_gpt56_model(str(model or '').lower())):
-            return OPENAI_RESPONSES_COMPACTION
-        return ''
-
-    if (wire == 'anthropic'
-            and _is_official_anthropic_api(base_url)
-            and _supports_anthropic_compaction_model(model)):
-        return ANTHROPIC_MESSAGES_COMPACTION
-    return ''
+    return str(_bridge.call('compaction_native_mode', {
+        'protocol': wire,
+        'model': str(model or ''),
+        'responses_profile': str(responses_profile or ''),
+        'base_url': str(base_url or ''),
+        'oauth': oauth_kind,
+        'is_official_gpt56': is_official_gpt56,
+    }))
 
 
 __all__ = [

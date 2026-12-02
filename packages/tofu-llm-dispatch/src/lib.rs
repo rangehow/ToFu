@@ -1,10 +1,25 @@
-//! Rust URL locality helpers for LLM dispatch.
+//! Pure-Rust LLM dispatch domain, slot scoring, contention, retry, cache-settle,
+//! quota-watch, discovery, catalog sync, and persistent JSON-lines RPC engine.
 //!
-//! `lib/llm_dispatch/discovery/_url.py` keeps the environment and CIDR cache;
-//! this crate owns the ASCII URL host parsing and CPython-compatible address
-//! classification. `lib/model_routing/serving_locality.py` delegates its
-//! fallback decision through the same module.
+//! Standalone `rlib` embeddable directly by `tofu-core-rs` / `tofu-engine`
+//! with zero `libpython` linkage, plus optional `--features python` bindings.
 
+pub mod cache_settle;
+pub mod catalog_sync;
+pub mod config;
+pub mod contention;
+pub mod conv_affinity;
+pub mod discovery;
+pub mod dispatch_policy;
+pub mod dispatcher;
+pub mod model_policy;
+pub mod outage;
+pub mod provider_face;
+pub mod quota_watch;
+pub mod retry_i18n;
+pub mod retry_state;
+pub mod rpc;
+pub mod slot;
 pub mod url;
 
 #[cfg(feature = "python")]

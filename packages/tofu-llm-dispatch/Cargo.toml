@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Rust URL locality helpers for Tofu LLM dispatch (Phase 5)"
+description = "Pure-Rust LLM dispatch planning, slot scoring, contention, retry, cache-settle, quota, discovery, and CLI engine (Phase 5)"
 publish = false
 
 [workspace]
@@ -13,11 +13,20 @@ publish = false
 name = "tofu_llm_dispatch"
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "tofu-llm-dispatch-cli"
+path = "src/bin/tofu_llm_dispatch_cli.rs"
+
 [features]
 python = ["dep:pyo3"]
 
 [dependencies]
+hex = "0.4"
 pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
 
 [lints.rust]
 unsafe_code = "forbid"

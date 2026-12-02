@@ -23,14 +23,13 @@ import contextlib
 import hashlib
 import json
 import os
-import re
 import sys
 import time
 import tomllib
-from urllib.parse import urlsplit
 
 from lib.log import get_logger
 from lib.mcp.client._state import _pkg
+from lib.tool_results._rust_bridge import call as _rust_call
 from lib.tools.process_environment import inherited_child_environment, tool_cache_root
 
 logger = get_logger(__name__)
@@ -354,13 +353,7 @@ def _egress_identity() -> str:
             if value:
                 url = value
                 break
-    if not url:
-        return 'direct'
-    try:
-        parts = urlsplit(url)
-        return f'{parts.scheme}://{parts.hostname or ""}:{parts.port or ""}:{parts.username or ""}'
-    except ValueError:
-        return 'unparsed'
+    return str(_rust_call('mcp_vendor_egress_identity', {'url': url}))
 
 
 def _prewarm_unreachable_reason() -> str:
@@ -469,19 +462,8 @@ def _prewarm_note_warm(command: str) -> None:
         logger.debug('[MCP] could not persist pre-warm marker: %s', e)
 
 def _is_index_unreachable(text: str) -> bool:
-    """True when a ``uv`` warm failure is an index-reachability failure.
-
-    Only this shape is negative-cached: a DNS/egress failure to the package
-    index hits EVERY vendored launcher identically and does not self-heal
-    within a boot cycle. A single server's own resolution error is specific
-    to that server and is deliberately NOT cached.
-    """
-    low = (text or '').lower()
-    dns = ('dns error' in low
-           or 'name or service not known' in low
-           or 'temporary failure in name resolution' in low
-           or 'could not resolve host' in low)
-    return dns and ('pypi' in low or 'simple' in low)
+    """True when a ``uv`` warm failure is an index-reachability failure."""
+    return bool(_rust_call('mcp_vendor_is_index_unreachable', {'text': text or ''}))
 
 
 def _npx_rebuild_pending(npm_cache: str, cutoff: str) -> int:
@@ -670,11 +652,6 @@ def _reload_vendored_if_changed() -> None:
                         len(added), ', '.join(sorted(added)))
 
 
-# ── Vendored-snapshot staleness detection (+ opt-in auto-vendor) ──
-#
-# Mirror scripts/vendor_mcp.sh's EXCLUDES so the comparison matches exactly
-# what a real vendor would copy — otherwise __pycache__/egg-info would make a
-# freshly-vendored snapshot look "stale" forever.
 _VENDOR_EXCLUDE_DIRS = frozenset({
     '.git', '__pycache__', '.pytest_cache', '.ruff_cache', 'build', 'dist',
     '.tofu', '.tofu_trash', '.chatui', '.oa-skills-ref', '.venv', 'venv',
@@ -682,24 +659,15 @@ _VENDOR_EXCLUDE_DIRS = frozenset({
 
 
 def _vendor_excluded_dir(name: str) -> bool:
-    return name in _VENDOR_EXCLUDE_DIRS or name.endswith('.egg-info')
+    return bool(_rust_call('mcp_vendor_excluded_dir', {'name': name}))
 
 
 def _vendor_excluded_file(name: str) -> bool:
-    return (
-        name.endswith('.pyc')
-        or name.endswith('.egg-link')
-        or name in {'JOURNAL.md', 'citadel (1).zip'}
-    )
+    return bool(_rust_call('mcp_vendor_excluded_file', {'name': name}))
 
 
 def _vendor_tree_signature(base: str) -> dict[str, tuple[int, int]]:
-    """Map relpath → (size, int(mtime)) for vendor-relevant files under ``base``.
-
-    Honours the same excludes as vendor_mcp.sh. ``rsync -a`` preserves size +
-    mtime, so a faithful vendored snapshot has an identical signature; any
-    difference (added/removed/edited file) means drift.
-    """
+    """Map relpath -> (size, int(mtime)) for vendor-relevant files under ``base``."""
     sig: dict[str, tuple[int, int]] = {}
     for dirpath, dirnames, filenames in os.walk(base):
         dirnames[:] = [d for d in dirnames if not _vendor_excluded_dir(d)]
@@ -724,17 +692,10 @@ def _snapshot_stale_reason(sibling: str, snapshot: str) -> str:
     snap = _vendor_tree_signature(snapshot)
     if sib == snap:
         return ''
-    missing = sorted(set(sib) - set(snap))      # in sibling, absent from snapshot
-    extra = sorted(set(snap) - set(sib))        # in snapshot, deleted from sibling
-    changed = sorted(r for r in (set(sib) & set(snap)) if sib[r] != snap[r])
-    parts = []
-    if missing:
-        parts.append(f'{len(missing)} new/missing (e.g. {", ".join(missing[:3])})')
-    if changed:
-        parts.append(f'{len(changed)} changed (e.g. {", ".join(changed[:3])})')
-    if extra:
-        parts.append(f'{len(extra)} stale-extra (e.g. {", ".join(extra[:3])})')
-    return '; '.join(parts) or 'content differs'
+    return str(_rust_call('mcp_vendor_snapshot_diff', {
+        'sibling': {k: list(v) for k, v in sib.items()},
+        'snapshot': {k: list(v) for k, v in snap.items()},
+    }))
 
 
 def _auto_vendor_enabled() -> bool:
@@ -918,34 +879,20 @@ def vendored_launch_argv(command: str) -> list[str] | None:
     return [*argv, command]
 
 
-_EXACT_PIN = re.compile(
-    r'^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[[^\]]*\])?\s*'
-    r'===?\s*[^\s,*]+\s*$')
-
-
 def _exact_pin_exemptions(sources: list[str]) -> list[str]:
-    """Normalized names of the exact ``==`` dependency pins of vendored sources.
-
-    ``UV_EXCLUDE_NEWER`` makes FLOATING launcher resolution reproducible. An
-    exact pin in a repository-reviewed manifest already is, so the cutoff
-    must not make it unsatisfiable (measured 2026-11-16: uv refused
-    ``overleaf-mcp-plus==0.3.2``, uploaded 2026-11-15, under the 2026-08-14
-    cutoff). uv 0.12 has no environment form of ``--exclude-newer-package``,
-    so the exemption travels in argv. Transitive dependencies stay capped.
-    """
-    names: set[str] = set()
+    """Normalized names of the exact ``==`` dependency pins of vendored sources."""
+    dependencies: list[str] = []
     for source in sources:
         try:
             with open(os.path.join(source, 'pyproject.toml'), 'rb') as f:
-                dependencies = tomllib.load(f).get('project', {}).get('dependencies', [])
+                deps = tomllib.load(f).get('project', {}).get('dependencies', [])
+                dependencies.extend(str(r) for r in deps)
         except (OSError, tomllib.TOMLDecodeError) as e:
             logger.warning('[MCP] cannot read dependency pins of %s: %s', source, e)
             continue
-        for requirement in dependencies:
-            match = _EXACT_PIN.match(str(requirement).split(';', 1)[0])
-            if match:
-                names.add(re.sub(r'[-_.]+', '-', match.group(1)).lower())
-    return sorted(names)
+    return list(_rust_call('mcp_vendor_exact_pin_exemptions', {
+        'dependencies': dependencies,
+    }))
 
 
 # The existing bound of one uv warm; a cold dependency resolution fits in it.

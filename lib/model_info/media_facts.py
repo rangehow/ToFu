@@ -1,17 +1,7 @@
 """lib/model_info/media_facts.py — media Model facts: shape checks and maintained catalog.
 
-Responsibility: validate the two media fact objects a Model may carry —
-``media_pricing`` (official prices in the media units of
-:data:`capability_taxonomy.MEDIA_PRICE_UNITS`) and ``media_profile``
-(documented generation/recognition constraints) — and read the
-developer-maintained official facts in ``media_model_facts.json``.
-
-Entry points: validate_media_pricing, validate_media_profile,
-media_pricing_unit_issues, maintained_media_facts, effective_media_profile.
-Dependencies: the generated model-routing contract for field shapes (the
-authority is contracts/model_routing_v2.schema.json, ``mediaPricing`` and
-``mediaProfile``) and capability_taxonomy for kinds and units. No network,
-credentials or persistence; the catalog is read once per process.
+Admission and media pricing unit checks delegate to the pure-Rust
+``tofu-mcp-and-tooling-cli`` engine via :mod:`lib.tool_results._rust_bridge`.
 """
 
 from __future__ import annotations
@@ -19,29 +9,17 @@ from __future__ import annotations
 import copy
 import json
 import math
-from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Mapping
-from urllib.parse import urlsplit
 
 from lib.log import get_logger
-from lib.model_info.capability_taxonomy import (
-    MODEL_KINDS,
-    is_media_kind,
-    media_price_units_for,
-)
+from lib.tool_results import _rust_bridge
 
 logger = get_logger(__name__)
 
 CATALOG_CONTRACT = 'tofu.media-model-facts/v1'
 _CATALOG = Path(__file__).with_name('media_model_facts.json')
-_ENTRY_FIELDS = frozenset({
-    'creator_id', 'model_id', 'kind', 'media_pricing', 'media_profile',
-    'checked_at', 'source_urls', 'notes'})
-_KIND_CAPABILITIES = {
-    str(kind['id']): tuple(kind['capabilities'])  # type: ignore[arg-type]
-    for kind in MODEL_KINDS}
 
 
 class MediaFactError(ValueError):
@@ -70,8 +48,6 @@ def _all_finite(node: Any) -> bool:
 
 
 def _validated(value: Any, definition: str, field: str) -> dict:
-    # jsonschema messages echo the invalid value; facts are inspectable
-    # routing metadata, so the error names only the field.
     if (not _all_finite(value)
             or next(_validator(definition).iter_errors(value), None) is not None):
         raise MediaFactError(f'{field}: invalid {definition}', field=field)
@@ -90,78 +66,38 @@ def validate_media_profile(value: Any, *, field: str = 'media_profile') -> dict:
 
 def media_pricing_unit_issues(pricing: Mapping | None,
                               capabilities: Iterable[str] | None) -> list[str]:
-    """Units of *pricing* that no kind of a model with *capabilities* bills in.
-
-    An image model may price per image, a recognizer per minute; a chat
-    model declares no media units at all, so every rate it carries is stray.
-    """
+    """Units of *pricing* that no kind of a model with *capabilities* bills in."""
     if not pricing:
         return []
-    allowed = media_price_units_for(capabilities)
-    return sorted({str(rate['unit']) for rate in pricing['rates']} - allowed)
-
-
-def _admit_entry(row: Any, index: int) -> tuple[tuple[str, str], dict]:
-    field = f'models[{index}]'
-    if not isinstance(row, dict) or set(row) - _ENTRY_FIELDS:
-        raise MediaFactError(f'{field}: unknown or malformed entry', field=field)
-    creator_id, model_id, kind = row.get('creator_id'), row.get('model_id'), row.get('kind')
-    if not all(isinstance(value, str) and value.strip() == value and value
-               for value in (creator_id, model_id, kind)):
-        raise MediaFactError(f'{field}: creator_id, model_id and kind are required', field=field)
-    if not is_media_kind(kind):
-        raise MediaFactError(f'{field}.kind must be a media kind', field=f'{field}.kind')
-    entry: dict[str, Any] = {'kind': kind}
-    if 'media_pricing' in row:
-        pricing = validate_media_pricing(row['media_pricing'], field=f'{field}.media_pricing')
-        stray = media_pricing_unit_issues(pricing, _KIND_CAPABILITIES[kind])
-        if stray:
-            raise MediaFactError(
-                f'{field}.media_pricing units {stray} are not {kind} units',
-                field=f'{field}.media_pricing')
-        entry['media_pricing'] = pricing
-    if 'media_profile' in row:
-        entry['media_profile'] = validate_media_profile(
-            row['media_profile'], field=f'{field}.media_profile')
-    if len(entry) == 1:
-        raise MediaFactError(f'{field}: declares no media fact', field=field)
-    checked = row.get('checked_at')
-    urls = row.get('source_urls')
-    try:
-        if not isinstance(checked, str) or len(checked) != 10:
-            raise ValueError
-        date.fromisoformat(checked)
-        if (not isinstance(urls, list) or not 1 <= len(urls) <= 8
-                or len(set(urls)) != len(urls)):
-            raise ValueError
-        for url in urls:
-            parsed = urlsplit(url) if isinstance(url, str) else None
-            if not parsed or parsed.scheme != 'https' or not parsed.hostname:
-                raise ValueError
-    except ValueError:
-        raise MediaFactError(
-            f'{field}: requires checked_at and 1-8 unique HTTPS source_urls',
-            field=field) from None
-    if 'notes' in row and (not isinstance(row['notes'], str) or len(row['notes']) > 512):
-        raise MediaFactError(f'{field}.notes must be a short string', field=f'{field}.notes')
-    return (creator_id, model_id), entry
+    return list(
+        _rust_bridge.call(
+            'mi_media_pricing_unit_issues',
+            {
+                'pricing': dict(pricing),
+                'capabilities': list(capabilities) if capabilities else [],
+            },
+            sanitize=True,
+        )
+    )
 
 
 def admit_media_fact_catalog(raw: Any) -> dict[tuple[str, str], dict]:
     """Validate a maintained catalog document; index facts by Model identity."""
-    if not isinstance(raw, dict) or raw.get('contract_version') != CATALOG_CONTRACT:
-        raise MediaFactError(f'contract_version must be {CATALOG_CONTRACT!r}',
-                             field='contract_version')
-    rows = raw.get('models')
-    if not isinstance(rows, list):
-        raise MediaFactError('models must be a list', field='models')
+    entries = _rust_bridge.call(
+        'mi_admit_media_fact_catalog', {'raw': raw}, sanitize=True
+    )
+    rows = raw.get('models') if isinstance(raw, dict) else []
     catalog: dict[tuple[str, str], dict] = {}
-    for index, row in enumerate(rows):
-        key, entry = _admit_entry(row, index)
-        if key in catalog:
-            raise MediaFactError(f'duplicate media facts for {key[0]}/{key[1]}',
-                                 field=f'models[{index}]')
-        catalog[key] = entry
+    for index, (creator_id, model_id, entry) in enumerate(entries):
+        field = f'models[{index}]'
+        raw_row = rows[index] if index < len(rows) and isinstance(rows[index], dict) else {}
+        if 'media_pricing' in entry:
+            entry['media_pricing'] = validate_media_pricing(
+                raw_row.get('media_pricing'), field=f'{field}.media_pricing')
+        if 'media_profile' in entry:
+            entry['media_profile'] = validate_media_profile(
+                raw_row.get('media_profile'), field=f'{field}.media_profile')
+        catalog[(str(creator_id), str(model_id))] = entry
     return catalog
 
 
@@ -170,18 +106,11 @@ def _catalog() -> dict[tuple[str, str], dict]:
     try:
         return admit_media_fact_catalog(json.loads(_CATALOG.read_text(encoding='utf-8')))
     except (OSError, ValueError) as exc:
-        # The catalog is developer-maintained and pinned by tests; a broken
-        # checkout loses maintained facts, never the routing authority.
         logger.error('[MediaFacts] maintained catalog rejected: %s', exc)
         return {}
 
 
 def effective_media_profile(model: Mapping) -> dict | None:
-    """A Model row's registered ``media_profile``, else its maintained one.
-
-    Registered facts win exactly as ``media_pricing`` wins over the
-    maintained price; None when neither documents the Model.
-    """
     profile = model.get('media_profile')
     if isinstance(profile, Mapping):
         return copy.deepcopy(dict(profile))
@@ -191,17 +120,10 @@ def effective_media_profile(model: Mapping) -> dict | None:
 
 
 def maintained_media_identities() -> list[tuple[str, str]]:
-    """Every exact Creator/Model identity with maintained official media facts."""
     return sorted(_catalog())
 
 
 def maintained_media_facts(creator_id: str, model_id: str) -> dict | None:
-    """Official media facts for one exact Creator/Model identity, else None.
-
-    Returns a detached ``{'kind', 'media_pricing'?, 'media_profile'?}``.
-    Identity is exact: a dated snapshot or another spelling has no borrowed
-    media facts.
-    """
     entry = _catalog().get((creator_id, model_id))
     return copy.deepcopy(entry) if entry is not None else None
 

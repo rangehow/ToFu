@@ -24,7 +24,7 @@ NOTE for tests: ``probe_cell_multi`` / ``run_cell_probe_task`` call
 the re-exported name) takes effect. Same for ``probe_cache_path``.
 """
 
-import hashlib
+import base64
 import io
 import json
 import re
@@ -45,6 +45,7 @@ from lib.llm.llm_errors import _is_route_missing_error
 from lib.log import get_logger
 from lib.model_info.capability_taxonomy import is_chat_model as _is_chat_model
 from lib.provider.provider_probe_policy import resolve_provider_probe_budget
+from lib.tool_results import _rust_bridge
 
 # Verdict for cells whose capabilities have no probe surface we implement
 # (anything outside image_gen / embedding / transcription). Chat-probing a
@@ -372,44 +373,21 @@ def probe_one_cell(base_url, api_key, model_id, extra_headers, timeout,
 
 
 def _redact_probe_text(body, secret_values=()):
-    text = str(body or '')
-    for secret in secret_values or ():
-        secret = str(secret or '')
-        if len(secret) >= 6:
-            text = text.replace(secret, '***')
-    # Provider errors sometimes echo credential-like application ids even
-    # when the exact value is not available at cache-normalization time.
-    text = re.sub(
-        r'(?i)(\bapp(?:lication)?[ _-]?id\b\s*[:=]?\s*)[A-Za-z0-9._-]{6,}',
-        r'\1***', text)
-    text = re.sub(r'(?i)(\bbearer\s+)[A-Za-z0-9._~+/-]{6,}', r'\1***', text)
-    return text
+    return str(_rust_bridge.call('prov_redact_probe_text', {
+        'body': str(body or ''),
+        'secret_values': [str(s or '') for s in (secret_values or ())],
+    }))
 
 
 def _classify_status(code: int, body: str):
-    """Map an HTTP status (+body excerpt) to a (verdict, detail) pair.
-
-    This only classifies the HTTP envelope. Callers must additionally validate
-    the payload before exposing ``ok``. The routing-rejection body sniff runs
-    first so gateways that encode a missing model as HTTP 200/400 still cannot
-    read as available.
-    """
-    body = _redact_probe_text(body)
-    if _is_route_missing_error(body):
-        return 'not_found', 'HTTP %d %.120s' % (code, body)
-    if 200 <= code < 300:
-        return 'ok', 'HTTP %d' % code
-    if code in (400, 409, 415, 422):
-        return 'bad_request', 'HTTP %d %.160s' % (code, body)
-    if code == 429 or code == 402:
-        return 'rate_limited', 'HTTP %d %.120s' % (code, body)
-    if code in (401, 403):
-        return 'unauthorized', 'HTTP %d %.120s' % (code, body)
-    if code == 404:
-        return 'not_found', 'HTTP %d %.120s' % (code, body)
-    if code in (500, 502, 503, 504, 529):
-        return 'unavailable', 'HTTP %d %.120s' % (code, body)
-    return 'error', 'HTTP %d %.120s' % (code, body)
+    """Map an HTTP status (+body excerpt) to a (verdict, detail) pair."""
+    redacted = _redact_probe_text(body)
+    status, detail = _rust_bridge.call('prov_classify_status', {
+        'code': int(code),
+        'body': redacted,
+        'route_missing': bool(_is_route_missing_error(redacted)),
+    })
+    return str(status), str(detail)
 
 
 def _json_or_none(body: str):
@@ -420,177 +398,25 @@ def _json_or_none(body: str):
         return None
 
 
-def _content_text(value) -> str:
-    """Extract user-visible text from a known response content value."""
-    if isinstance(value, str):
-        return value.strip()
-    if not isinstance(value, list):
-        return ''
-    out = []
-    for part in value:
-        if isinstance(part, str):
-            out.append(part)
-            continue
-        if not isinstance(part, dict):
-            continue
-        if part.get('type') in ('text', 'output_text'):
-            text = part.get('text')
-            if isinstance(text, str):
-                out.append(text)
-    return ''.join(out).strip()
-
-
-def _reasoning_text(value) -> str:
-    """Extract reasoning payload from a content-part list.
-
-    Thinking-native models under the tiny probe budget can spend EVERY token
-    on one thinking block (stop_reason 'max_tokens', no text part) — that
-    block is still generated output, so the cell provably routes,
-    authenticates and generates. 2026-09-08: 25/339 sankuai Anthropic-dialect
-    cells (glm / MiniMax / LongCat families) were falsely invalid_response
-    because only text parts counted.
-    """
-    if not isinstance(value, list):
-        return ''
-    for part in value:
-        if not isinstance(part, dict):
-            continue
-        ptype = part.get('type')
-        if ptype == 'redacted_thinking':
-            data = part.get('data')
-            if isinstance(data, str) and data.strip():
-                return data.strip()
-            continue
-        if ptype not in ('thinking', 'reasoning'):
-            continue
-        for key in ('thinking', 'reasoning', 'text'):
-            text = part.get(key)
-            if isinstance(text, str) and text.strip():
-                return text.strip()
-    return ''
-
-
 def _chat_json_text(parsed, protocol: str) -> str:
     """Extract generated text from OpenAI, Anthropic, or Responses JSON."""
-    if not isinstance(parsed, dict):
-        return ''
-
-    if protocol == 'anthropic':
-        content = parsed.get('content')
-        text = _content_text(content)
-        if text:
-            return text
-        text = _reasoning_text(content)
-        if text:
-            return text
-
-    if protocol == 'responses':
-        text = _content_text(parsed.get('output_text'))
-        if text:
-            return text
-        output = parsed.get('output')
-        if isinstance(output, list):
-            for item in output:
-                if not isinstance(item, dict):
-                    continue
-                text = _content_text(item.get('content'))
-                if text:
-                    return text
-            # Responses reasoning models (gpt-5/o-series) under the tiny
-            # probe budget emit ONLY a reasoning item; its id/encrypted
-            # payload is generated output even with an empty summary.
-            for item in output:
-                if not isinstance(item, dict):
-                    continue
-                if item.get('type') != 'reasoning':
-                    continue
-                for _proof in (item.get('id'), item.get('encrypted_content')):
-                    if isinstance(_proof, str) and _proof.strip():
-                        return _proof.strip()
-                summary = item.get('summary')
-                if isinstance(summary, list):
-                    for spart in summary:
-                        if isinstance(spart, dict):
-                            text = spart.get('text')
-                            if isinstance(text, str) and text.strip():
-                                return text.strip()
-
-    choices = parsed.get('choices')
-    if isinstance(choices, list):
-        for choice in choices:
-            if not isinstance(choice, dict):
-                continue
-            msg = choice.get('message')
-            if isinstance(msg, dict):
-                text = _content_text(msg.get('content'))
-                if text:
-                    return text
-                # Hybrid-reasoning models under the tiny probe budget can
-                # spend EVERY token thinking (finish_reason='length',
-                # content='') — reasoning_content/reasoning is still generated
-                # output, so the cell provably routes, authenticates and
-                # generates. 2026-08-18 incident: LongCat-2.0 / glm-5.2 /
-                # deepseek-v4 / kimi-k2.5 were all falsely invalid_response.
-                for _rkey in ('reasoning_content', 'reasoning'):
-                    text = _content_text(msg.get(_rkey))
-                    if text:
-                        return text
-                # Gateways that map thinking blocks into message content
-                # parts (type 'thinking'/'reasoning') — same proof.
-                text = _reasoning_text(msg.get('content'))
-                if text:
-                    return text
-            text = _content_text(choice.get('text'))
-            if text:
-                return text
-    return ''
+    return str(_rust_bridge.call('prov_chat_json_text', {
+        'parsed': parsed,
+        'protocol': str(protocol or 'openai'),
+    }, strict=False))
 
 
 def _sse_generated_text(raw: str) -> str:
     """Extract a text delta from a Responses/Anthropic SSE transcript."""
-    for line in (raw or '').splitlines():
-        if not line.startswith('data:'):
-            continue
-        payload = line[5:].strip()
-        if not payload or payload == '[DONE]':
-            continue
-        event = _json_or_none(payload)
-        if not isinstance(event, dict):
-            continue
-        # Responses API: response.output_text.delta; Anthropic Messages:
-        # content_block_delta with delta.text. Some compatible gateways put a
-        # plain string directly in ``delta``.
-        delta = event.get('delta')
-        if isinstance(delta, str) and delta.strip():
-            return delta.strip()
-        if isinstance(delta, dict):
-            text = delta.get('text')
-            if isinstance(text, str) and text.strip():
-                return text.strip()
-            # Anthropic content_block_delta carries reasoning as
-            # thinking_delta / signature_delta payloads.
-            for _dkey in ('thinking', 'signature'):
-                text = delta.get(_dkey)
-                if isinstance(text, str) and text.strip():
-                    return text.strip()
-        text = _chat_json_text(event, 'responses')
-        if text:
-            return text
-        response = event.get('response')
-        text = _chat_json_text(response, 'responses')
-        if text:
-            return text
-    return ''
+    return str(_rust_bridge.call('prov_sse_generated_text', {'raw': str(raw or '')}))
 
 
 def _validate_chat_response(parsed, raw, _raw_bytes, protocol):
-    if _chat_json_text(parsed, protocol):
-        return None
-    if _sse_generated_text(raw):
-        return None
-    if parsed is None:
-        return 'non-JSON/non-SSE response'
-    return 'no generated text in response'
+    return _rust_bridge.call('prov_validate_chat_response', {
+        'parsed': parsed,
+        'raw': str(raw or ''),
+        'protocol': str(protocol or 'openai'),
+    }, strict=False)
 
 
 def _classify_verified(code, body, *, validate, proof, surface,
@@ -657,26 +483,17 @@ _SILENCE_WAV: bytes | None = None
 
 
 def _silence_wav_bytes(duration_s: float = 0.3, rate: int = 16000) -> bytes:
-    """A minimal valid PCM WAV of digital silence (16-bit mono).
-
-    A transcription endpoint must accept it and answer 200 with an empty (or
-    whitespace) transcript — enough to prove the (key, model) routing works
-    without sending real speech. ~10 KB at the defaults.
-    """
+    """A minimal valid PCM WAV of digital silence (16-bit mono)."""
     global _SILENCE_WAV
-    if _SILENCE_WAV is None:
-        pcm = b'\x00\x00' * int(duration_s * rate)
-        hdr = (b'RIFF' + (36 + len(pcm)).to_bytes(4, 'little') + b'WAVE'
-               + b'fmt ' + (16).to_bytes(4, 'little')
-               + (1).to_bytes(2, 'little')          # PCM
-               + (1).to_bytes(2, 'little')          # mono
-               + rate.to_bytes(4, 'little')
-               + (rate * 2).to_bytes(4, 'little')   # byte rate
-               + (2).to_bytes(2, 'little')          # block align
-               + (16).to_bytes(2, 'little')         # bits/sample
-               + b'data' + len(pcm).to_bytes(4, 'little'))
-        _SILENCE_WAV = hdr + pcm
-    return _SILENCE_WAV
+    if duration_s == 0.3 and rate == 16000 and _SILENCE_WAV is not None:
+        return _SILENCE_WAV
+    data = base64.b64decode(_rust_bridge.call('prov_silence_wav_b64', {
+        'duration_s': float(duration_s),
+        'rate': int(rate),
+    }))
+    if duration_s == 0.3 and rate == 16000:
+        _SILENCE_WAV = data
+    return data
 
 
 def _auth_headers(api_key, extra_headers):
@@ -686,43 +503,30 @@ def _auth_headers(api_key, extra_headers):
     return headers
 
 
-def _validate_embedding(parsed, _raw, _raw_bytes):
-    try:
-        emb = (parsed or {}).get('data', [{}])[0].get('embedding')
-    except (AttributeError, IndexError, TypeError) as _e:
-        logger.debug('validate embedding: missing attribute/short/malformed/unexpected type (%s)', _e)
-        return 'no data[0].embedding'
-    return None if emb else 'empty embedding vector'
+def _validate_modality(kind: str, parsed, raw, raw_bytes):
+    return _rust_bridge.call('prov_validate_modality', {
+        'kind': kind,
+        'parsed': parsed,
+        'raw': str(raw or ''),
+        'raw_bytes_b64': (base64.b64encode(raw_bytes).decode('ascii')
+                          if isinstance(raw_bytes, (bytes, bytearray)) else None),
+    }, strict=False)
 
 
-def _validate_transcription(parsed, _raw, _raw_bytes):
-    if not isinstance(parsed, dict):
-        return 'non-JSON response'
-    return None if isinstance(parsed.get('text'), str) else 'missing text field'
+def _validate_embedding(parsed, raw, raw_bytes):
+    return _validate_modality('embedding', parsed, raw, raw_bytes)
 
 
-def _validate_images_api(parsed, _raw, _raw_bytes):
-    try:
-        item = (parsed or {}).get('data', [{}])[0]
-    except (AttributeError, IndexError, TypeError) as _e:
-        logger.debug('validate images api: missing attribute/short/malformed/unexpected type (%s)', _e)
-        return 'no data[0]'
-    if item.get('b64_json') or item.get('url'):
-        return None
-    return 'no image payload (b64_json/url)'
+def _validate_transcription(parsed, raw, raw_bytes):
+    return _validate_modality('transcription', parsed, raw, raw_bytes)
 
 
-def _validate_image_chat(parsed, _raw, _raw_bytes):
-    try:
-        content = (parsed or {})['choices'][0]['message'].get('content')
-    except (AttributeError, IndexError, KeyError, TypeError) as _e:
-        logger.debug('validate image chat: missing attribute/short/malformed/missing key/unexpected type (%s)', _e)
-        return 'no choices[0].message.content'
-    if isinstance(content, str):
-        return None if content.strip() else 'empty text content'
-    if isinstance(content, list):
-        return None if content else 'empty content parts'
-    return 'unexpected content type %s' % type(content).__name__
+def _validate_images_api(parsed, raw, raw_bytes):
+    return _validate_modality('images_api', parsed, raw, raw_bytes)
+
+
+def _validate_image_chat(parsed, raw, raw_bytes):
+    return _validate_modality('image_chat', parsed, raw, raw_bytes)
 
 
 def probe_embedding_cell(base_url, api_key, model_id, extra_headers, timeout,
@@ -793,30 +597,12 @@ def probe_image_cell(base_url, api_key, model_id, extra_headers, timeout,
 
 
 def _validate_tts(_parsed, raw, raw_bytes):
-    # /audio/speech answers with raw audio bytes (no JSON envelope). The
-    # _post_and_classify harness hands us resp.text (decoded, best-effort)
-    # — the container magic survives as ASCII/latin-1 chars.
-    data = raw_bytes
-    if not data and raw:
-        data = raw.encode('latin-1', errors='ignore')
-    if not data:
-        return 'empty body'
-    if data[:4] == b'RIFF' or data[:3] == b'ID3' or data[:4] in (b'fLaC', b'OggS'):
-        return None
-    if data[0] == 0xff:  # MP3 frame sync
-        return None
-    return 'non-audio payload'
+    return _validate_modality('tts', _parsed, raw, raw_bytes)
 
 
 def probe_tts_cell(base_url, api_key, model_id, extra_headers, timeout,
                    protocol='openai'):
-    """Probe a TTS model via ``POST /audio/speech`` (one word of input).
-
-    Voice resolution mirrors the app's own path (lib.tts.default_voice):
-    a configured deployment voice wins, otherwise the documented fallback
-    is used — a provider that rejects the voice answers 400, which the
-    classifier still counts as reachable (routing proven).
-    """
+    """Probe a TTS model via ``POST /audio/speech`` (one word of input)."""
     from lib.tts import default_voice
     url = base_url.rstrip('/') + '/audio/speech'
     payload = {'model': model_id, 'input': 'ping',
@@ -828,23 +614,16 @@ def probe_tts_cell(base_url, api_key, model_id, extra_headers, timeout,
 
 
 def nonchat_probe_fn(caps):
-    """Return the modality probe function for a non-chat caps list.
-
-    Priority when a model carries several non-chat caps: image_gen >
-    transcription > embedding. Returns None for capabilities with no
-    implemented surface (caller keeps the 'skipped' verdict).
-    """
+    """Return the modality probe function for a non-chat caps list."""
     if not caps:
         return None
-    if 'image_gen' in caps:
-        return probe_image_cell
-    if 'transcription' in caps:
-        return probe_transcription_cell
-    if 'tts' in caps:
-        return probe_tts_cell
-    if 'embedding' in caps:
-        return probe_embedding_cell
-    return None
+    surface = _rust_bridge.call('prov_nonchat_surface', {'caps': list(caps)}, strict=False)
+    return {
+        'image': probe_image_cell,
+        'transcription': probe_transcription_cell,
+        'tts': probe_tts_cell,
+        'embedding': probe_embedding_cell,
+    }.get(surface)
 
 
 # probe_fn → probe_surface stamp. Every cell records WHICH surface produced
@@ -929,10 +708,10 @@ _PROBE_DISABLE_STATUSES = {
 
 
 def _recommend_disable(status, detail) -> bool:
-    # Recommendation policy is separate from dispatch's transient health.
-    # A successful retry wins in probe_cell_multi; a final 429 is disabled
-    # regardless of whether its message describes a rolling rate window.
-    return status in _PROBE_DISABLE_STATUSES
+    return bool(_rust_bridge.call('prov_recommend_disable', {
+        'status': str(status or ''),
+        'detail': str(detail or ''),
+    }))
 
 
 def provider_probe_runtime_snapshot() -> dict[str, int | float | bool]:
@@ -1000,143 +779,24 @@ _PROOF_BY_SURFACE = {
 
 
 def _http_status_from_detail(detail) -> int | None:
-    match = _HTTP_STATUS_RE.search(str(detail or ''))
-    return int(match.group(1)) if match else None
+    return _rust_bridge.call('prov_http_status_from_detail', {'detail': str(detail or '')})
 
 
 def normalize_probe_snapshot(snapshot: dict) -> dict:
-    """Upgrade old probe snapshots to the strict v2 public contract.
-
-    The migration is deliberately read-time and non-destructive: persisted
-    files can be shared with an older process during a rolling deployment.
-    Legacy ``ok + HTTP 400`` cells become ``bad_request`` immediately; legacy
-    chat ``HTTP 200`` cells become neutral ``unverified`` until re-tested,
-    because version 1 never inspected their response payload. Existing
-    non-chat HTTP 200 cells did have modality shape validation, so their proof
-    can be inferred safely from ``probe_surface``.
-    """
+    """Upgrade old probe snapshots to the strict v2 public contract."""
     if not isinstance(snapshot, dict):
         return snapshot
-    try:
-        version = int(snapshot.get('probe_schema_version') or 1)
-    except (TypeError, ValueError) as exc:
-        logger.debug('[CellProbe] invalid probe schema version: %s', exc)
-        version = 1
-    out = dict(snapshot)
-    cells_out = {}
-    raw_cells = snapshot.get('cells')
-    if not isinstance(raw_cells, dict):
-        raw_cells = {}
-    for key, original in raw_cells.items():
-        if not isinstance(original, dict):
-            continue
-        cell = dict(original)
-        cell['detail'] = _redact_probe_text(cell.get('detail'))
-        status = str(cell.get('status') or '')
-        http_status = cell.get('http_status')
-        if not isinstance(http_status, int):
-            http_status = _http_status_from_detail(cell.get('detail'))
-        if http_status is not None:
-            cell['http_status'] = http_status
-
-        if status == 'ok' and http_status is not None and http_status >= 400:
-            status = ('bad_request' if http_status in (400, 409, 415, 422)
-                      else 'error')
-            cell['status'] = status
-            cell['recommend_disable'] = True
-            cell.pop('proof', None)
-            cell['detail'] = ('%s — legacy false-positive corrected; provider '
-                              'rejected the probe request' %
-                              (cell.get('detail') or 'HTTP %d' % http_status))
-        elif status == 'ok' and not cell.get('proof'):
-            surface = str(cell.get('probe_surface') or 'chat')
-            if version < PROBE_SCHEMA_VERSION and surface in ('chat', ''):
-                cell['status'] = 'unverified'
-                cell['recommend_disable'] = False
-                cell['detail'] = ('%s — legacy result did not validate generated '
-                                  'content; re-test required' %
-                                  (cell.get('detail') or 'HTTP 2xx'))
-            else:
-                proof = _PROOF_BY_SURFACE.get(surface)
-                if proof:
-                    cell['proof'] = proof
-        if cell.get('status') == 'rate_limited':
-            # Read-time policy upgrade also covers previously saved 429s.
-            cell['recommend_disable'] = True
-        if cell.get('deployment_enabled') is False:
-            # Historical discovery snapshots were non-actionable evidence.
-            # Retiring request-name enablement must not re-arm old failures;
-            # fresh probes no longer emit this legacy marker.
-            cell['recommend_disable'] = False
-        cells_out[key] = cell
-
-    out['cells'] = cells_out
-    out['probe_schema_version'] = PROBE_SCHEMA_VERSION
-    # Summaries are a view over cells, never trusted from an older schema.
-    n_ok = sum(1 for c in cells_out.values() if c.get('status') == 'ok')
-    n_disable = sum(1 for c in cells_out.values()
-                    if c.get('recommend_disable') is True)
-    n_skipped = sum(1 for c in cells_out.values()
-                    if c.get('status') == SKIPPED)
-    n_neutral = sum(1 for c in cells_out.values()
-                    if c.get('status') in ('not_logged_in', 'unverified'))
-    out['summary'] = {
-        'ok': n_ok,
-        'disable': n_disable,
-        'skipped': n_skipped,
-        'neutral': n_neutral,
-        'failed': max(0, len(cells_out) - n_ok - n_skipped - n_neutral),
-    }
-    return out
+    return dict(_rust_bridge.call('prov_normalize_probe_snapshot', {'snapshot': snapshot}, strict=False))
 
 
 def align_probe_snapshot(snapshot: dict, credential_ids) -> dict:
-    """Re-key persisted probe evidence to the CURRENT credential columns.
-
-    Cell keys are positional (``key_idx::wire``), so a credential that was
-    added, removed or reordered after the snapshot was written shifts every
-    later column onto a different key's evidence — a deleted key's 401
-    verdicts would then paint a healthy column as unauthorized. Cells record
-    the credential they were measured on; evidence whose credential no longer
-    exists is dropped instead of being re-attributed, and a snapshot too old
-    to name its columns cannot be attributed at all.
-    """
+    """Re-key persisted probe evidence to the CURRENT credential columns."""
     if not isinstance(snapshot, dict):
         return snapshot
-    current = [str(value) for value in (credential_ids or ())]
-    recorded = [str(value) for value in (snapshot.get('credential_ids') or ())]
-    out = dict(snapshot)
-    out['credential_ids'] = current
-    if not recorded:
-        # Legacy snapshot: column indices cannot be resolved to identities.
-        # Drop the evidence rather than paint it onto the wrong keys; the
-        # status stays as recorded so a running task keeps being polled.
-        out['cells'] = {}
-        return normalize_probe_snapshot(out)
-    index_by_id = {cid: idx for idx, cid in enumerate(current)}
-    cells = {}
-    for key, cell in (snapshot.get('cells') or {}).items():
-        if not isinstance(cell, dict):
-            continue
-        credential_id = str(cell.get('credential_id') or '')
-        if not credential_id:
-            try:
-                position = int(str(key).split('::', 1)[0])
-            except ValueError:
-                continue
-            if not 0 <= position < len(recorded):
-                continue
-            credential_id = recorded[position]
-        column = index_by_id.get(credential_id)
-        if column is None:
-            continue
-        wire = str(cell.get('model_id') or str(key).split('::', 1)[-1])
-        moved = dict(cell)
-        moved['key_idx'] = column
-        moved['credential_id'] = credential_id
-        cells[probe_cell_key(column, wire)] = moved
-    out['cells'] = cells
-    return normalize_probe_snapshot(out)
+    return dict(_rust_bridge.call('prov_align_probe_snapshot', {
+        'snapshot': snapshot,
+        'credential_ids': [str(v) for v in (credential_ids or ())],
+    }, strict=False))
 
 
 def build_probe_work(
@@ -1271,7 +931,7 @@ def build_probe_work(
 
 def probe_cache_path(provider_id: str) -> str:
     """Disk path for a provider's persisted probe snapshot."""
-    safe = hashlib.sha1((provider_id or '').encode('utf-8')).hexdigest()[:16]
+    safe = str(_rust_bridge.call('prov_probe_cache_hash', {'provider_id': str(provider_id or '')}))
     return _config_path('probe_cache', '%s.json' % safe)
 
 
@@ -1349,27 +1009,8 @@ def submit_provider_probe_task(
 
 
 def _recount_summary(task: dict):
-    """Recompute task['summary'] over ALL current cells.
-
-    Scoped probes (only=key/model) seed the task with the persisted snapshot's
-    other cells so their result MERGES into the full grid; the summary must
-    therefore reflect the merged set from the very first poll, not just the
-    cells completed in this run."""
-    cells = task['cells']
-    n_ok = sum(1 for c in cells.values() if c.get('status') == 'ok')
-    n_disable = sum(1 for c in cells.values()
-                    if c.get('recommend_disable') is True)
-    n_skipped = sum(1 for c in cells.values()
-                    if c.get('status') == SKIPPED)
-    n_neutral = sum(1 for c in cells.values()
-                    if c.get('status') in ('not_logged_in', 'unverified'))
-    task['summary'] = {
-        'ok': n_ok,
-        'disable': n_disable,
-        'skipped': n_skipped,
-        'neutral': n_neutral,
-        'failed': max(0, len(cells) - n_ok - n_skipped - n_neutral),
-    }
+    """Recompute task['summary'] over ALL current cells."""
+    task['summary'] = dict(_rust_bridge.call('prov_recount_summary', {'cells': task['cells']}, strict=False))
 
 
 def _credential_id_at(task: dict, key_idx: int) -> str:

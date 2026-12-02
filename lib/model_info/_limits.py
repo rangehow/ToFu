@@ -1,26 +1,14 @@
 # HOT_PATH — functions in this module are called per-request.
 """lib/model_info/_limits.py — Auto-learned model and route token limits.
 
-CRITICAL SHARED STATE — this module owns the SINGLE process-wide instances of:
-  • ``_LEARNED_MODEL_LIMITS`` — dict[model_id → max_tokens], mutated in place
-    by ``_learn_model_limit`` and rebound exactly ONCE (at module load, below)
-    to the dict returned by ``_load_learned_limits``.
-  • ``_LEARNED_ROUTE_LIMITS`` — route-identity → max_tokens evidence.
-  • ``_limits_lock`` — the threading.Lock guarding both dicts.
-
-Both are re-exported from ``lib.model_info`` BY REFERENCE. The module-load
-rebind (``_LEARNED_MODEL_LIMITS = _load_learned_limits()``) happens HERE and
-nowhere else, so every caller — ``lib.model_info._LEARNED_MODEL_LIMITS`` and
-``lib.model_info._limits._LEARNED_MODEL_LIMITS`` — sees the same object.
-
-Depends on ._max_output (_MODEL_MAX_OUTPUT, _DEFAULT_UNKNOWN_MAX_OUTPUT), which
-in turn depends only on ._family — the dependency direction stays acyclic.
+CRITICAL SHARED STATE — this module owns the SINGLE process-wide instances of
+``_LEARNED_MODEL_LIMITS``, ``_LEARNED_ROUTE_LIMITS``, and ``_limits_lock``.
+Pure sanitization, route-key hashing, and error-evidence parsing delegate to
+the pure-Rust ``tofu-mcp-and-tooling-cli`` engine.
 """
 
-import hashlib
 import json
 import os
-import re
 import threading
 from dataclasses import dataclass
 
@@ -29,13 +17,12 @@ from lib.model_info._max_output import (
     _DEFAULT_UNKNOWN_MAX_OUTPUT,
     _MODEL_MAX_OUTPUT,
 )
+from lib.tool_results import _rust_bridge
 
 logger = get_logger(__name__)
 
-
-# ── Auto-learned model limits (persisted to server_config.json) ──────────
 _limits_lock = threading.Lock()
-_LEARNED_MODEL_LIMITS: dict[str, int] = {}  # model_id → max_tokens
+_LEARNED_MODEL_LIMITS: dict[str, int] = {}
 _LEARNED_ROUTE_LIMITS: dict[str, int] = {}
 _MAX_MODEL_ID_CHARS = 256
 _MAX_ROUTE_KEY_CHARS = 80
@@ -49,31 +36,27 @@ def _sanitize_learned_limits(
     max_entries: int = _MAX_LEARNED_MODEL_ENTRIES,
     max_key_chars: int = _MAX_MODEL_ID_CHARS,
 ) -> tuple[dict[str, int], bool]:
-    """Return a bounded plain-map projection of persisted model limits.
-
-    ``model_limits`` predates per-entry metadata, so JSON/dict insertion order
-    is its only recency signal. Writers move fresh evidence to the end and the
-    sanitizer retains that newest tail when the shared capacity is reached.
-    """
-    source = raw_limits if isinstance(raw_limits, dict) else {}
-    cleaned: dict[str, int] = {}
-    for model, value in source.items():
-        if not (
-            isinstance(model, str)
-            and model
-            and model == model.strip()
-            and len(model) <= max_key_chars
-        ):
-            continue
-        try:
-            limit = int(value)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if 1 <= limit <= _MAX_LEARNED_MODEL_LIMIT:
-            cleaned[model] = limit
-    if len(cleaned) > max_entries:
-        cleaned = dict(list(cleaned.items())[-max_entries:])
-    return cleaned, not isinstance(raw_limits, dict) or cleaned != raw_limits
+    """Return a bounded plain-map projection of persisted model limits."""
+    had_non_str_key = False
+    payload_raw = raw_limits
+    if isinstance(raw_limits, dict):
+        filtered = {k: v for k, v in raw_limits.items() if isinstance(k, str)}
+        had_non_str_key = len(filtered) != len(raw_limits)
+        payload_raw = filtered
+    res = _rust_bridge.call(
+        'mi_sanitize_learned_limits',
+        {
+            'raw_limits': payload_raw,
+            'max_entries': max_entries,
+            'max_key_chars': max_key_chars,
+        },
+        sanitize=True,
+    )
+    cleaned = {str(k): int(v) for k, v in res['cleaned'].items()}
+    changed = bool(res['changed']) or had_non_str_key or (
+        isinstance(raw_limits, dict) and cleaned != raw_limits
+    )
+    return cleaned, changed
 
 
 def _repair_persisted_limits(cfg_path: str) -> None:
@@ -86,7 +69,8 @@ def _repair_persisted_limits(cfg_path: str) -> None:
         limits, _ = _sanitize_learned_limits(cfg.get('model_limits'))
         route_limits, _ = _sanitize_learned_limits(
             cfg.get('route_model_limits'),
-            max_key_chars=_MAX_ROUTE_KEY_CHARS)
+            max_key_chars=_MAX_ROUTE_KEY_CHARS,
+        )
         cfg['model_limits'] = limits
         cfg['route_model_limits'] = route_limits
         return cfg
@@ -102,14 +86,11 @@ def _load_learned_limits() -> dict:
         if os.path.isfile(cfg_path):
             with open(cfg_path) as f:
                 cfg = json.load(f)
-            limits, changed = _sanitize_learned_limits(
-                cfg.get('model_limits'))
+            limits, changed = _sanitize_learned_limits(cfg.get('model_limits'))
             if changed:
                 try:
                     _repair_persisted_limits(cfg_path)
                 except Exception as e:
-                    # A read-only/transiently unavailable config must not
-                    # discard the valid bounded projection we already loaded.
                     logger.warning(
                         '[ModelInfo] Failed to repair learned limits: %s', e)
             if limits:
@@ -121,9 +102,6 @@ def _load_learned_limits() -> dict:
     return {}
 
 
-# Initialize on module load — this is the ONE AND ONLY rebind of
-# _LEARNED_MODEL_LIMITS. __init__ re-exports the resulting object by reference;
-# it must NOT rebind again (that would create a divergent dict).
 _LEARNED_MODEL_LIMITS = _load_learned_limits()
 
 
@@ -137,7 +115,8 @@ def _load_learned_route_limits() -> dict[str, int]:
                 cfg = json.load(handle)
             limits, changed = _sanitize_learned_limits(
                 cfg.get('route_model_limits'),
-                max_key_chars=_MAX_ROUTE_KEY_CHARS)
+                max_key_chars=_MAX_ROUTE_KEY_CHARS,
+            )
             if changed:
                 _repair_persisted_limits(cfg_path)
             return limits
@@ -151,14 +130,6 @@ _LEARNED_ROUTE_LIMITS = _load_learned_route_limits()
 
 
 def _clamp_max_tokens(model: str, max_tokens: int) -> int:
-    """Clamp max_tokens to the model-specific API limit.
-
-    Checks both family-level limits (_MODEL_MAX_OUTPUT) and
-    auto-learned per-model limits (_LEARNED_MODEL_LIMITS).
-    Takes the minimum of all applicable limits. An unrecognised family is
-    clamped to _DEFAULT_UNKNOWN_MAX_OUTPUT so the first request doesn't
-    over-ask and get rejected.
-    """
     limit = _clamp_family_max_tokens(model, max_tokens)
     learned = _LEARNED_MODEL_LIMITS.get(model)
     if learned:
@@ -167,22 +138,13 @@ def _clamp_max_tokens(model: str, max_tokens: int) -> int:
 
 
 def _family_output_limit(model: str) -> int:
-    """Maintained family output ceiling; unknown families get the
-    conservative default so a first request never over-asks into a 400."""
     for _name, (check_fn, family_limit) in _MODEL_MAX_OUTPUT.items():
         if check_fn(model):
-            # family_limit can be an int or a callable(model) → int
             return family_limit(model) if callable(family_limit) else family_limit
     return _DEFAULT_UNKNOWN_MAX_OUTPUT
 
 
 def _clamp_family_max_tokens(model: str, max_tokens: int) -> int:
-    """Family (or unknown-family) output ceiling, without learned evidence."""
-    # Defense-in-depth: a caller that passes a missing/None/invalid max_tokens
-    # must never crash the clamp (``min(None, int)`` raises TypeError). Fall
-    # back to the conservative unknown-family ceiling and let the family
-    # limits below refine it. The upstream config resolver is the primary guard;
-    # this keeps every clamp total for every caller.
     if not isinstance(max_tokens, int) or max_tokens <= 0:
         max_tokens = _DEFAULT_UNKNOWN_MAX_OUTPUT
     return min(max_tokens, _family_output_limit(model))
@@ -195,14 +157,6 @@ def route_output_limit(
     declared_limit: int = 0,
     wire_model: str = '',
 ) -> int:
-    """The most output one request may ask of this route.
-
-    For a reasoning model the output allowance covers reasoning AND the
-    visible reply, so a caller whose reply is short but whose reasoning is
-    not (a review verdict) asks for this rather than a guessed reply size;
-    a smaller number only lets reasoning starve the reply. Same evidence as
-    :func:`_clamp_route_max_tokens`.
-    """
     return _clamp_route_max_tokens(
         model, _family_output_limit(model), route_key=route_key,
         declared_limit=declared_limit, wire_model=wire_model)
@@ -216,15 +170,6 @@ def _clamp_route_max_tokens(
     declared_limit: int = 0,
     wire_model: str = '',
 ) -> int:
-    """Clamp against family, declared Deployment and learned route limits.
-
-    ``model`` is the logical identity whose family knowledge applies.
-    Per-name learned limits are evidence about the request spelling that
-    provoked them, so only ``wire_model`` (default: ``model``) contributes
-    one: a limit learned where a Deployment's wire id equals the logical id
-    never clamps another gateway's spelling of that Model, and the wire
-    spelling never contributes a family guess.
-    """
     limit = _clamp_family_max_tokens(model, max_tokens)
     learned_name = _LEARNED_MODEL_LIMITS.get(wire_model or model)
     if learned_name:
@@ -245,18 +190,76 @@ def _route_output_limit_key(
     protocol: str,
     model: str,
 ) -> str:
-    """Return a collision-free, bounded identity for route-local evidence.
+    return str(
+        _rust_bridge.call(
+            'mi_route_output_limit_key',
+            {
+                'provider_id': provider_id,
+                'offering_id': offering_id,
+                'deployment_id': deployment_id,
+                'protocol': protocol,
+                'model': model,
+            },
+        )
+    )
 
-    A versioned digest avoids delimiter collisions while bounding the
-    persisted map. ``model`` is a compatibility discriminator for legacy
-    slots without deployment ids.
-    """
-    identity = json.dumps(
-        [provider_id, offering_id, deployment_id, protocol, model],
-        ensure_ascii=False,
-        separators=(',', ':'),
-    ).encode('utf-8')
-    return 'route:v1:' + hashlib.sha256(identity).hexdigest()
+
+def _persist_learned_entry(
+    target_map: dict[str, int],
+    cfg_key: str,
+    entry_key: str,
+    limit: int,
+    *,
+    max_key_chars: int,
+    audit_event: str,
+    audit_field: str,
+    log_warning: bool = False,
+) -> None:
+    with _limits_lock:
+        old = target_map.get(entry_key)
+        if old == limit:
+            return
+        target_map.pop(entry_key, None)
+        target_map[entry_key] = limit
+        sanitized, _ = _sanitize_learned_limits(
+            target_map, max_key_chars=max_key_chars)
+        target_map.clear()
+        target_map.update(sanitized)
+        if log_warning:
+            logger.warning(
+                '[ModelInfo] Auto-learned max_tokens for model=%s: %d (was: %s). '
+                'Persisting to config.', entry_key, limit, old or 'unknown')
+        try:
+            from lib.config_dir import config_path
+            from lib.json_store import update_json_atomic
+            cfg_path = config_path('server_config.json')
+
+            def _mutate(cfg):
+                if not isinstance(cfg, dict):
+                    cfg = {}
+                limits, _ = _sanitize_learned_limits(
+                    cfg.get(cfg_key), max_key_chars=max_key_chars)
+                limits.pop(entry_key, None)
+                limits[entry_key] = limit
+                limits, _ = _sanitize_learned_limits(
+                    limits, max_key_chars=max_key_chars)
+                cfg[cfg_key] = limits
+                return cfg
+
+            persisted = update_json_atomic(cfg_path, _mutate, default={})
+            persisted_limits, _ = _sanitize_learned_limits(
+                (persisted or {}).get(cfg_key), max_key_chars=max_key_chars)
+            target_map.clear()
+            target_map.update(persisted_limits)
+        except Exception as error:
+            logger.error(
+                '[ModelInfo] Failed to persist %s: %s',
+                cfg_key, error, exc_info=True)
+    try:
+        from lib.log import audit_log
+        audit_log(audit_event, **{audit_field: entry_key, 'max_tokens': limit, 'previous': old})
+    except Exception as audit_error:
+        logger.debug('[ModelInfo] %s audit failed: %s', audit_event, audit_error)
 
 
 def _learn_route_limit(route_key: str, limit: int) -> None:
@@ -272,64 +275,15 @@ def _learn_route_limit(route_key: str, limit: int) -> None:
     ):
         logger.warning('[ModelInfo] Ignoring invalid learned route limit')
         return
-    with _limits_lock:
-        old = _LEARNED_ROUTE_LIMITS.get(route_key)
-        if old == limit:
-            return
-        _LEARNED_ROUTE_LIMITS.pop(route_key, None)
-        _LEARNED_ROUTE_LIMITS[route_key] = limit
-        sanitized, _ = _sanitize_learned_limits(
-            _LEARNED_ROUTE_LIMITS, max_key_chars=_MAX_ROUTE_KEY_CHARS)
-        _LEARNED_ROUTE_LIMITS.clear()
-        _LEARNED_ROUTE_LIMITS.update(sanitized)
-        try:
-            from lib.config_dir import config_path
-            from lib.json_store import update_json_atomic
-            cfg_path = config_path('server_config.json')
-
-            def _mutate(cfg):
-                if not isinstance(cfg, dict):
-                    cfg = {}
-                limits, _ = _sanitize_learned_limits(
-                    cfg.get('route_model_limits'),
-                    max_key_chars=_MAX_ROUTE_KEY_CHARS)
-                limits.pop(route_key, None)
-                limits[route_key] = limit
-                limits, _ = _sanitize_learned_limits(
-                    limits, max_key_chars=_MAX_ROUTE_KEY_CHARS)
-                cfg['route_model_limits'] = limits
-                return cfg
-
-            persisted = update_json_atomic(cfg_path, _mutate, default={})
-            persisted_limits, _ = _sanitize_learned_limits(
-                (persisted or {}).get('route_model_limits'),
-                max_key_chars=_MAX_ROUTE_KEY_CHARS)
-            _LEARNED_ROUTE_LIMITS.clear()
-            _LEARNED_ROUTE_LIMITS.update(persisted_limits)
-        except Exception as error:
-            logger.error(
-                '[ModelInfo] Failed to persist route limit: %s', error,
-                exc_info=True)
-    try:
-        from lib.log import audit_log
-        audit_log(
-            'route_model_limit_learned', route_key=route_key,
-            max_tokens=limit, previous=old)
-    except Exception as audit_error:
-        logger.debug(
-            '[ModelInfo] route limit audit failed: %s', audit_error)
+    _persist_learned_entry(
+        _LEARNED_ROUTE_LIMITS, 'route_model_limits', route_key, limit,
+        max_key_chars=_MAX_ROUTE_KEY_CHARS,
+        audit_event='route_model_limit_learned', audit_field='route_key',
+    )
 
 
 def _learn_model_limit(model: str, limit: int, *, route_key: str = ''):
-    """Auto-learn and persist a model's max_tokens limit.
-
-    Updates the in-memory dict and writes to data/config/server_config.json
-    so the limit survives server restarts.
-
-    Args:
-        model: Model identifier (e.g. 'gpt-4.1-mini').
-        limit: Detected max_tokens upper bound.
-    """
+    """Auto-learn and persist a model's max_tokens limit."""
     if route_key:
         _learn_route_limit(route_key, limit)
         return
@@ -345,54 +299,12 @@ def _learn_model_limit(model: str, limit: int, *, route_key: str = ''):
         logger.warning(
             '[ModelInfo] Ignoring invalid learned model limit identity/value')
         return
-
-    with _limits_lock:
-        old = _LEARNED_MODEL_LIMITS.get(model)
-        if old == limit:
-            return  # already known
-        _LEARNED_MODEL_LIMITS.pop(model, None)
-        _LEARNED_MODEL_LIMITS[model] = limit
-        sanitized, _ = _sanitize_learned_limits(_LEARNED_MODEL_LIMITS)
-        _LEARNED_MODEL_LIMITS.clear()
-        _LEARNED_MODEL_LIMITS.update(sanitized)
-        logger.warning('[ModelInfo] ⚙️ Auto-learned max_tokens for model=%s: %d (was: %s). '
-                       'Persisting to config.', model, limit, old or 'unknown')
-        # Persist to server_config.json via the locked read-modify-write so
-        # a concurrent Settings save / context-limit learn doesn't clobber
-        # this model_limits update (and vice-versa).
-        try:
-            from lib.config_dir import config_path
-            from lib.json_store import update_json_atomic
-            cfg_path = config_path('server_config.json')
-
-            def _mutate(cfg):
-                if not isinstance(cfg, dict):
-                    cfg = {}
-                limits, _ = _sanitize_learned_limits(
-                    cfg.get('model_limits'))
-                # Refresh insertion order so finite-capacity eviction follows
-                # actual evidence rather than the model's first-ever sighting.
-                limits.pop(model, None)
-                limits[model] = limit
-                limits, _ = _sanitize_learned_limits(limits)
-                cfg['model_limits'] = limits
-                return cfg
-
-            persisted = update_json_atomic(cfg_path, _mutate, default={})
-            persisted_limits, _ = _sanitize_learned_limits(
-                (persisted or {}).get('model_limits'))
-            _LEARNED_MODEL_LIMITS.clear()
-            _LEARNED_MODEL_LIMITS.update(persisted_limits)
-            logger.info('[ModelInfo] Persisted model limit to %s', cfg_path)
-        except Exception as e:
-            logger.error('[ModelInfo] Failed to persist model limit for %s: %s',
-                         model, e, exc_info=True)
-    # Audit trail
-    try:
-        from lib.log import audit_log
-        audit_log('model_limit_learned', model=model, max_tokens=limit, previous=old)
-    except Exception as _audit_err:
-        logger.debug('[ModelInfo] audit_log for model_limit_learned failed: %s', _audit_err)
+    _persist_learned_entry(
+        _LEARNED_MODEL_LIMITS, 'model_limits', model, limit,
+        max_key_chars=_MAX_MODEL_ID_CHARS,
+        audit_event='model_limit_learned', audit_field='model',
+        log_warning=True,
+    )
 
 
 @dataclass(frozen=True)
@@ -413,64 +325,23 @@ def _parse_token_limit_evidence(
     model: str,
 ) -> TokenLimitEvidence | None:
     """Parse inclusive/exclusive output-token bounds from provider text."""
-    token_field = (
-        r'(?P<field>max_tokens|max_output_tokens|maxOutputTokens)'
+    res = _rust_bridge.call(
+        'mi_parse_token_limit_evidence',
+        {'error_text': error_text or ''},
     )
-    exclusive_patterns = [
-        token_field
-        + r'.*?range\s+is\s+from\s+\d+\s*\(?\s*inclusive\s*\)?'
-          r'\s+to\s+(?P<limit>\d+)\s*\(?\s*exclusive\s*\)?',
-        token_field
-        + r'.*?(?:less\s+than|below)\s+(?P<limit>\d+)',
-    ]
-    inclusive_patterns = [
-        token_field + r'.*?\[\s*\d+\s*,\s*(?P<limit>\d+)\s*\]',
-        token_field
-        + r'.*?(?:at\s+most|less\s+than\s+or\s+equal\s+to|no\s+more\s+than|'
-          r'cannot\s+exceed|must\s+not\s+exceed|up\s+to|maximum\s+of|'
-          r'maximum\s+is)\s+(?P<limit>\d+)',
-        token_field
-        + r'.*?between\s+\d+\s+and\s+(?P<limit>\d+)',
-    ]
-    for inclusive, patterns in (
-        (False, exclusive_patterns),
-        (True, inclusive_patterns),
-    ):
-        for pattern in patterns:
-            match = re.search(pattern, error_text, re.IGNORECASE)
-            if not match:
-                continue
-            boundary = int(match.group('limit'))
-            evidence = TokenLimitEvidence(
-                field=match.group('field'),
-                boundary=boundary,
-                inclusive=inclusive,
-            )
-            maximum = evidence.maximum_allowed
-            if 1 <= maximum <= _MAX_LEARNED_MODEL_LIMIT:
-                logger.debug(
-                    '[ModelInfo] Parsed output-token boundary=%d '
-                    'inclusive=%s maximum=%d for model=%s',
-                    boundary, inclusive, maximum, model)
-                return evidence
-    return None
+    if not res:
+        return None
+    evidence = TokenLimitEvidence(
+        field=str(res['field']),
+        boundary=int(res['boundary']),
+        inclusive=bool(res['inclusive']),
+    )
+    logger.debug(
+        '[ModelInfo] Parsed output-token boundary=%d inclusive=%s maximum=%d for model=%s',
+        evidence.boundary, evidence.inclusive, evidence.maximum_allowed, model)
+    return evidence
 
 
 def _parse_token_limit_from_error(error_text: str, model: str):
-    """Parse max_tokens upper bound from an API error message.
-
-    Recognizes common error message formats from various LLM API providers:
-      - "Range of max_tokens should be [1, 65536]"
-      - "max_tokens must be at most 65536"
-      - "max_tokens value must be between 1 and 65536"
-      - "max_output_tokens must be at most 65536"
-
-    Args:
-        error_text: The raw error response text (may include JSON wrapping).
-        model: Model identifier (for logging).
-
-    Returns:
-        Detected max_tokens limit (int), or None if not a token-limit error.
-    """
     evidence = _parse_token_limit_evidence(error_text, model)
     return evidence.maximum_allowed if evidence is not None else None

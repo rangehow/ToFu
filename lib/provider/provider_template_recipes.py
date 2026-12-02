@@ -30,6 +30,7 @@ except ImportError:
 
 from lib.log import get_logger
 from lib.model_registration import normalize_model_entry
+from lib.tool_results import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -126,53 +127,11 @@ def offering_recipes(template: Any, *, allow_legacy: bool = True) -> list[dict]:
 
 
 def probe_supply_recipes(template: dict, probed_models) -> list[dict]:
-    """The template's roster as one authenticated model listing reported it.
-
-    A subscription template is a cold-start baseline, so a successful listing
-    decides membership: a recipe survives only for the wire ids the provider
-    listed, narrowed to exactly those wire ids.
-
-    A listed row no recipe authors becomes a fact-less recipe only when the
-    row *declares* chat supply (``catalog_supply.declares_chat_supply``):
-    discovery capabilities inferred from an id are not a declaration, so an
-    undeclared or non-chat row never joins chat supply by staying silent.
-    Shared admission then decides whether the identity is a ready Model or a
-    non-callable draft, and the template supplies no facts for it.
-    """
-    from lib.model_info.catalog_supply import declares_chat_supply
-
-    rows = [row for row in probed_models or () if isinstance(row, dict)]
-    probed = {str(row.get('model_id') or '').strip() for row in rows} - {''}
-    recipes: list[dict] = []
-    authored: set[str] = set()
-    for recipe in template.get('offering_recipes') or []:
-        model_id = str(recipe.get('model_id') or '').strip()
-        if not model_id:
-            continue
-        wires = [str(wire).strip()
-                 for wire in (recipe.get('request_ids') or [model_id])
-                 if str(wire).strip()]
-        authored.add(model_id)
-        authored.update(wires)
-        listed = [wire for wire in wires if wire in probed]
-        if not listed:
-            continue
-        kept = copy.deepcopy(recipe)
-        if kept.get('request_ids'):
-            kept['request_ids'] = listed
-        faces = kept.get('request_faces')
-        if isinstance(faces, dict):
-            kept['request_faces'] = {
-                wire: face for wire, face in faces.items() if wire in listed}
-            if not kept['request_faces']:
-                kept.pop('request_faces')
-        recipes.append(kept)
-    recipes.extend(
-        {'model_id': str(row['model_id']).strip()}
-        for row in rows
-        if str(row.get('model_id') or '').strip() not in authored
-        and declares_chat_supply(row))
-    return recipes
+    """The template's roster as one authenticated model listing reported it."""
+    return list(_rust_bridge.call('prov_probe_supply_recipes', {
+        'template': template,
+        'probed_models': list(probed_models) if probed_models is not None else [],
+    }, strict=False))
 
 
 def _apply_contract_inference(recipes: list[dict], contract: Any) -> None:
@@ -208,59 +167,14 @@ def normalize_provider_template(
     allow_legacy: bool = True,
     include_legacy_models: bool = False,
 ) -> dict:
-    """Return one canonical template without mutating its input.
-
-    ``include_legacy_models`` is retained only for offline legacy-template
-    tooling. Runtime onboarding never persists that projection.
-    """
-    if not isinstance(raw, dict):
-        raise ProviderTemplateRecipeError('provider template must be an object')
-    key = str(raw.get('key') or '').strip()
-    if not key:
-        raise ProviderTemplateRecipeError('provider template key is required')
-    version = raw.get('recipe_version')
-    if version not in (None, RECIPE_VERSION):
-        raise ProviderTemplateRecipeError(
-            f'recipe_version must be {RECIPE_VERSION!r}')
-
-    category = raw.get('category', 'relay')
-    if category not in ('official', 'relay', 'local', 'subscription'):
-        raise ProviderTemplateRecipeError(
-            'category must be official, relay, local, or subscription')
-    plan = raw.get('subscription')
-    if category == 'subscription' or plan is not None:
-        console = plan.get('key_console_url') if isinstance(plan, dict) else None
-        parsed = urlparse(console) if isinstance(console, str) else None
-        if (category != 'subscription' or not isinstance(plan, dict)
-                or set(plan) != {'key_console_url'}
-                or parsed is None or parsed.scheme != 'https'
-                or not parsed.hostname or parsed.username or parsed.password
-                or len(console) > 2048):
-            raise ProviderTemplateRecipeError(
-                'a subscription template requires subscription.key_console_url '
-                '(an HTTPS URL) and nothing else')
-    catalog_mode = raw.get('catalog_mode', 'curated')
-    if catalog_mode not in ('curated', 'discovery'):
-        raise ProviderTemplateRecipeError('catalog_mode must be curated or discovery')
-    source = raw.get('catalog_source')
-    if source is not None:
-        if not isinstance(source, dict) or set(source) != {'url', 'checked_at'}:
-            raise ProviderTemplateRecipeError('catalog_source requires url and checked_at')
-        try:
-            url = source['url']
-            parsed = urlparse(url) if isinstance(url, str) else None
-            if (parsed is None or parsed.scheme != 'https' or not parsed.hostname
-                    or parsed.username or parsed.password or len(url) > 2048):
-                raise ValueError('invalid source URL')
-            checked = source['checked_at']
-            if not isinstance(checked, str) or date.fromisoformat(checked).isoformat() != checked:
-                raise ValueError('invalid source date')
-        except (ValueError, TypeError) as exc:
-            raise ProviderTemplateRecipeError('catalog_source requires an HTTPS URL and ISO date') from exc
-    if catalog_mode == 'discovery':
-        endpoint = urlparse(str(raw.get('base_url') or ''))
-        if endpoint.scheme != 'https' or not endpoint.hostname or endpoint.username or endpoint.password:
-            raise ProviderTemplateRecipeError('discovery template requires a public HTTPS endpoint')
+    """Return one canonical template without mutating its input."""
+    shell = _rust_bridge.call('prov_validate_template_shell', {
+        'raw': raw,
+        'allow_legacy': bool(allow_legacy),
+    }, strict=False)
+    key = shell['key']
+    category = shell['category']
+    catalog_mode = shell['catalog_mode']
     recipes = offering_recipes(raw, allow_legacy=allow_legacy)
     out = copy.deepcopy(raw)
 

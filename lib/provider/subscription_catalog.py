@@ -20,6 +20,7 @@ from lib.config_dir import config_path
 from lib.json_store import locked_path, read_json, write_json_atomic
 from lib.log import get_logger
 from lib.model_registration import ModelRegistrationError, normalize_model_entry
+from lib.tool_results import _rust_bridge
 
 if TYPE_CHECKING:
     from lib.model_routing import OwnerBoundary
@@ -36,8 +37,10 @@ def _utc_now() -> str:
 
 
 def _boundary_digest(boundary: OwnerBoundary) -> str:
-    identity = f'{boundary.owner_user_id}:{boundary.tenant_id}'.encode()
-    return hashlib.sha256(identity).hexdigest()
+    return str(_rust_bridge.call('prov_boundary_digest', {
+        'owner_user_id': boundary.owner_user_id,
+        'tenant_id': boundary.tenant_id,
+    }))
 
 
 def _snapshot_path(boundary: OwnerBoundary, provider_id: str, *, path: str | None = None) -> str:
@@ -49,28 +52,17 @@ def _snapshot_path(boundary: OwnerBoundary, provider_id: str, *, path: str | Non
 
 
 def _normalize_rows(rows) -> list[dict]:
-    if not isinstance(rows, list) or not rows or len(rows) > MAX_CATALOG_ROWS:
-        raise ValueError('subscription catalog must contain a bounded model list')
+    prepared = _rust_bridge.call('prov_subscription_prepare_rows', {
+        'rows': rows,
+        'max_rows': MAX_CATALOG_ROWS,
+    })
     result = {}
-    for raw in rows:
-        if not isinstance(raw, dict):
-            continue
-        row = copy.deepcopy(raw)
-        model_id = str(row.get('model_id') or row.get('id') or row.get('slug') or '').strip()
-        if not model_id or len(model_id) > 240 or any(ord(char) < 32 for char in model_id):
-            continue
-        row.pop('id', None)
-        row.pop('slug', None)
-        row['model_id'] = model_id
-        if not row.get('capabilities') and not row.get('capabilities_auto'):
-            row.pop('capabilities', None)
-            row['inherited_model_fields'] = sorted(set(
-                row.get('inherited_model_fields', [])) | {'capabilities', 'context_window'})
+    for row in prepared:
         try:
             normalized = normalize_model_entry(row)
         except ModelRegistrationError:
             continue
-        result[model_id] = normalized
+        result[row['model_id']] = normalized
     if not result:
         raise ValueError('subscription catalog has no usable model rows')
     return list(result.values())

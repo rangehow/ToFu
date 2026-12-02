@@ -35,6 +35,7 @@ from lib.http_transport.client import async_http_stream, close_async_http_client
 from lib.json_store import write_json_atomic
 from lib.log import get_logger
 from lib.model_registration import ModelRegistrationError, normalize_model_entry
+from lib.tool_results import _rust_bridge
 
 logger = get_logger(__name__)
 _CACHE_VERSION = 2
@@ -105,43 +106,24 @@ def _timestamp(value) -> float:
         return 0.0
 
 
-def _amount(value):
-    if isinstance(value, bool):
-        return None
-    try:
-        amount = float(value)
-        return amount if math.isfinite(amount) and amount >= 0 else None
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-
 def _seed_times(times, seeds: list[dict]) -> dict[str, float]:
     """Valid listing times of exactly these seeds; a missing, zero or invalid time is unknown."""
-    times = times if isinstance(times, dict) else {}
-    valid = {seed['model_id']: _timestamp(times.get(seed['model_id'])) for seed in seeds}
-    return {model_id: value for model_id, value in valid.items() if value}
+    return dict(_rust_bridge.call('prov_seed_times', {
+        'times': times if isinstance(times, dict) else None,
+        'seeds': seeds,
+    }, strict=False))
 
 
 def _listing_times(rows: list, seeds: list[dict]) -> dict[str, float]:
     """Each projected seed's ``created``; a duplicated ID keeps its newest time."""
-    newest: dict[str, float] = {}
-    for row in rows[:_MAX_SOURCE_ROWS]:
-        model_id = row.get('id') if isinstance(row, dict) else None
-        if isinstance(model_id, str):
-            model_id = model_id.strip()
-            newest[model_id] = max(newest.get(model_id, 0.0), _timestamp(row.get('created')))
-    return _seed_times(newest, seeds)
+    return dict(_rust_bridge.call('prov_listing_times', {
+        'rows': rows,
+        'seeds': seeds,
+    }, strict=False))
 
 
 def _unique_logical_seeds(rows: list[dict]) -> list[dict]:
-    """One seed per exact migration identity, with its own wire price intact.
-
-    Billing channels can resolve to the same ModelRef (e.g. a contributor
-    tier and the standard tier). V2 has one Offering price per ModelRef;
-    combining their wire pools would misbill one tier. Prefer the shortest
-    advertised spelling deterministically, not a fuzzy/date-stripped match.
-    Account discovery can expose additional deployments separately.
-    """
+    """One seed per exact migration identity, with its own wire price intact."""
     from lib.model_catalog._creator_identity import creator_family, strip_routing_decoration
 
     chosen = {}
@@ -159,91 +141,33 @@ def recipes_from_catalog(rows: list, *, template_key='openrouter') -> dict[str, 
     """Project exact wire IDs; never strip a vendor prefix into another API."""
     if template_key not in PUBLIC_CATALOGS:
         return {}
+    audio_tasks: dict[str, str] = {}
+    for row in rows[:_MAX_SOURCE_ROWS]:
+        if not isinstance(row, dict):
+            continue
+        arch = row.get('architecture')
+        if not isinstance(arch, dict):
+            continue
+        outs = arch.get('output_modalities') or ()
+        ins = arch.get('input_modalities') or ()
+        if isinstance(outs, list) and 'audio' in outs and (not isinstance(ins, list) or 'audio' not in ins):
+            mid = row.get('id')
+            if isinstance(mid, str) and mid.strip():
+                from lib.llm_dispatch.discovery import task_capability
+                task = task_capability(mid.strip())
+                if task:
+                    audio_tasks[mid.strip()] = task
+    projected = _rust_bridge.call('prov_project_catalog_feed_rows', {
+        'template_key': template_key,
+        'rows': rows,
+        'audio_tasks': audio_tasks,
+    }, strict=False)
     built = {}
-    # Public catalogs are not promised to be newest-first. Keep recent models
-    # inside the seed budget, then stable ordering for undated rows.
-    candidates = [r for r in rows[:_MAX_SOURCE_ROWS] if isinstance(r, dict)]
-    candidates.sort(key=lambda r: (-_timestamp(r.get('created')), str(r.get('id', ''))))
-    for row in candidates:
-        model_id = row.get('id')
-        if (not isinstance(model_id, str) or not model_id.strip()
-                or len(model_id) > 240 or model_id.startswith('~')
-                or ':' in model_id or any(ord(c) < 32 for c in model_id)):
-            continue
-        model_id = model_id.strip()
-        if model_id in built:
-            continue
-        if row.get('deprecated') is True:
-            continue
-        if template_key in ('sambanova', 'ovhcloud') and (
-                not _timestamp(row.get('max_completion_tokens'))
-                or not _timestamp(row.get('context_length'))
-                or row.get('owned_by') == 'qwen3guard'):
-            continue
-        architecture = row.get('architecture')
-        architecture = architecture if isinstance(architecture, dict) else {}
-        outputs = architecture.get('output_modalities') or ['text']
-        if not isinstance(outputs, list):
-            continue
-        inputs = architecture.get('input_modalities') or []
-        inputs = inputs if isinstance(inputs, list) else []
-        # A generated medium decides the kind, so a media producer that also
-        # emits text is never a chat route (tagging it 'text' put it in chat
-        # pickers and release review as a chat model). Image generation runs
-        # on this chat endpoint with an image output modality (lib/image_gen).
-        # Video and audio generation have no executor here: their seeds make
-        # the Models visible, priced and reviewable while chat pickers and
-        # probes skip their kind.
-        if 'video' in outputs:
-            caps = ['video_gen']
-        elif 'image' in outputs:
-            caps = ['image_gen']
-        elif 'audio' in outputs and 'audio' not in inputs:
-            # Audio made from no audio input is generation, not a chat reply.
-            # Whether it is music or speech, only an unmistakable id says.
-            from lib.llm_dispatch.discovery import task_capability
-            task = task_capability(model_id)
-            if task not in ('audio_gen', 'tts'):
-                continue
-            caps = [task]
-        elif 'text' not in outputs:
-            continue  # Neither a chat nor a media-generation route.
-        else:
-            parameters = row.get('supported_parameters') or []
-            caps = ['text']
-            if 'image' in inputs:
-                caps.append('vision')
-            if isinstance(parameters, list) and 'reasoning' in parameters:
-                caps.append('thinking')
-        recipe = {'model_id': model_id, 'capabilities': caps}
-        context = row.get('context_length')
-        if template_key == 'cerebras':
-            declared = row.get('capabilities') or {}
-            if isinstance(declared, dict) and 'text' in caps:
-                if declared.get('vision') is True:
-                    caps.append('vision')
-                if declared.get('reasoning') is True:
-                    caps.append('thinking')
-            limits = row.get('limits') or {}
-            if isinstance(limits, dict):
-                context = limits.get('max_context_length')
-        if type(context) is int and 0 < context <= 10_000_000:
-            recipe['context_window'] = context
-        pricing = row.get('pricing')
-        if isinstance(pricing, dict) and pricing.get('currency_unit', 'USD') == 'USD':
-            prompt, completion = _amount(pricing.get('prompt')), _amount(pricing.get('completion'))
-            if (prompt is not None and completion is not None
-                    and 0 < prompt + completion <= 1):
-                recipe['pricing'] = {
-                    'input': round(prompt * 1e6, 6), 'output': round(completion * 1e6, 6),
-                    'currency': 'USD', 'unit': 'per_million_tokens',
-                }
+    for recipe in projected:
         try:
-            built[model_id] = normalize_model_entry(recipe)
+            built[recipe['model_id']] = normalize_model_entry(recipe)
         except ModelRegistrationError:
             continue
-        if len(built) >= _MAX_FEED_ROWS_PER_TEMPLATE:
-            break
     return {template_key: _unique_logical_seeds(list(built.values()))} if built else {}
 
 
@@ -420,51 +344,23 @@ def maybe_refresh_async(feed=None, *, now=None, _spawn=None) -> bool:
 
 
 def merge_feed_recipes(templates, feed, *, now=None, excluded_keys=()):
-    """Replace public-source seeds, never another provider's offerings or user state.
-
-    When a complete public catalog is usable, disappeared seeds are not kept
-    indefinitely. Existing per-provider rpm/capability hints survive only for
-    exact IDs the source still lists. The feed's own prices/context win.
-    Listing times of the merged seeds go only to ``catalog_feed``.
-    """
+    """Replace public-source seeds, never another provider's offerings or user state."""
     if _disabled() or not isinstance(feed, dict) or feed.get('version') != _CACHE_VERSION:
         return templates
     current = time.time() if now is None else now
-    merged = []
-    for template in templates:
-        key = template['key']
-        spec = PUBLIC_CATALOGS.get(key)
-        source = feed.get('sources', {}).get(key, {})
-        rows = feed.get('templates', {}).get(key)
-        if (key in excluded_keys or not spec
-                or template.get('base_url', '').rstrip('/') != spec['base_url']
-                or source.get('url') != spec['url'] or not rows
-                or not 0 <= current - _timestamp(source.get('fetched_at')) <= _MAX_STALE_SECONDS):
-            merged.append(template)
-            continue
-        authored = {r['model_id']: r for r in template.get('offering_recipes', [])}
-        retired = set(template.get('retired_model_ids', []))
-        recipes = []
-        for row in rows[:_MAX_FEED_ROWS_PER_TEMPLATE]:
-            if row['model_id'] in retired:
-                continue
-            recipe = copy.deepcopy(row)
-            # The live catalog owns the wire name, price and context. Neither
-            # absent prices nor removed wire pools may fall back to old seeds.
-            recipe['request_ids'] = [row['model_id']]
-            hints = authored.get(row['model_id'], {})
-            if 'rpm' in hints:
-                recipe['rpm'] = hints['rpm']
-            if recipe.get('capabilities') == ['text'] and hints.get('capabilities'):
-                recipe['capabilities'] = copy.deepcopy(hints['capabilities'])
-            recipes.append(recipe)
-        out = copy.deepcopy(template)
-        out['offering_recipes'] = recipes
-        out['catalog_feed'] = {'url': spec['url'], 'fetched_at': source['fetched_at'],
-                               'stale': current - source['fetched_at'] >= _ttl_seconds(),
-                               'listed_at': _seed_times(source.get('listed_at'), recipes)}
-        merged.append(out)
-    return merged
+    items = list(templates)
+    overlays = _rust_bridge.call('prov_merge_feed_recipes', {
+        'templates': items,
+        'feed': feed,
+        'public_catalogs': PUBLIC_CATALOGS,
+        'now': current,
+        'ttl_seconds': _ttl_seconds(),
+        'excluded_keys': list(excluded_keys),
+    }, strict=False)
+    return [
+        orig if overlay is None else overlay
+        for orig, overlay in zip(items, overlays)
+    ]
 
 
 __all__ = ['PUBLIC_CATALOGS', 'load_cached_feed', 'maybe_refresh_async',

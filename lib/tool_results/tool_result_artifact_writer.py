@@ -27,6 +27,7 @@ from typing import Any, Mapping
 
 from lib.log import get_logger
 from lib.project_mod.config import MAX_COMMAND_OUTPUT
+from lib.tool_results import _rust_bridge as _bridge
 from runtime_guards import resolve_resource_budget
 
 logger = get_logger(__name__)
@@ -490,10 +491,16 @@ class ToolResultArtifactWriter:
         return "".join(self._tail_parts)
 
     def _preview_text(self) -> str:
-        return (
-            self._head_text()
-            + f"\n\n… [output truncated: {self._accepted_chars:,} chars total] …\n\n"
-            + self._tail_text())
+        return str(
+            _bridge.call(
+                'tr_format_preview_text',
+                {
+                    'head': self._head_text(),
+                    'tail': self._tail_text(),
+                    'accepted_chars': int(self._accepted_chars),
+                },
+            )
+        )
 
     def _repository_client(self) -> Any:
         if self._repository is not None:
@@ -579,32 +586,18 @@ def cleanup_abandoned_spools(
     max_age_seconds: float = 3600.0,
     now: float | None = None,
 ) -> int:
-    """Remove stale temp spool files left behind by a crashed process.
-
-    Only files matching this module's own ``SPOOL_FILE_PREFIX``/``SUFFIX`` in
-    the system temp directory are touched, so user projects and other
-    components are never at risk.
-    """
+    """Remove stale temp spool files left behind by a crashed process."""
     directory = spool_dir or tempfile.gettempdir()
-    cutoff = (now if now is not None else time.time()) - max(
-        0.0, float(max_age_seconds))
-    removed = 0
-    try:
-        names = os.listdir(directory)
-    except OSError:
-        return removed
-    for name in names:
-        if not (name.startswith(SPOOL_FILE_PREFIX)
-                and name.endswith(SPOOL_FILE_SUFFIX)):
-            continue
-        path = os.path.join(directory, name)
-        try:
-            if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
-                os.remove(path)
-                removed += 1
-        except OSError:
-            continue
-    return removed
+    return int(
+        _bridge.call(
+            'tr_cleanup_abandoned_spools',
+            {
+                'spool_dir': str(directory),
+                'max_age_seconds': float(max_age_seconds),
+                'now': float(now) if now is not None else None,
+            },
+        )
+    )
 
 
 __all__ = [

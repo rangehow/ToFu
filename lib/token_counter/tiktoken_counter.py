@@ -1,27 +1,13 @@
-"""Tier 2 tiktoken backend (OpenAI official tokenizer).
-
-Exact for: GPT-4o, GPT-4, GPT-3.5, o1/o3/o4.
-Close-enough for: Qwen, MiniMax, Doubao, GLM, Gemini (BPE with similar
-vocabularies — typically within ±10 %).
-
-Encoding choice:
-  ``o200k_base`` → GPT-4o, GPT-5, o-series
-  ``cl100k_base`` → GPT-4 / 3.5 / everything else
-
-Encoders load lazily from the vocabularies shipped with the install
-(``tiktoken_vocabulary``); counting never opens a network connection.
-"""
+"""Tier 2 tiktoken backend with Rust-owned encoding selection and digest cache."""
 
 from __future__ import annotations
 
 import json
-import re
 import threading
-from collections import OrderedDict
-from itertools import islice
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any, Optional
 
 from runtime_guards import resolve_resource_budget
@@ -30,6 +16,7 @@ from lib.conversation_sync.settled_rows import (
     SettledDict, memo_get, memo_put, settled_prefix, settled_run_length, store_settled_prefix,
 )
 from lib.log import get_logger
+from lib.tool_results import _rust_bridge
 from lib.utils import sha256_holding_gil, update_holding_gil
 
 from .base import (
@@ -48,60 +35,53 @@ from .heuristic import cheap_estimate_text as _cheap_estimate_text
 
 logger = get_logger(__name__)
 
-
 _encoders: dict[str, Any] = {}
 _available: Optional[bool] = None
-# Encoding name -> why loading its shipped vocabulary failed. A failed load is
-# not retried in this process: that encoding's counts fall through to the next
-# tier until the install is repaired and the process restarts.
 _failed_encodings: dict[str, str] = {}
-# One lock per shipped vocabulary. Concurrent cold callers of an encoding share
-# its single load; cached hits and the other encoding never wait for it.
 _load_locks = {name: threading.Lock() for name in tiktoken_vocabulary.VOCABULARIES}
 
-# Repeated model rounds count byte-identical tool-schema and compaction blocks.
-# Keep only a cryptographic digest and integer exact/heuristic results:
-# prompt/schema text never becomes resident cache state. The launch-time
-# resource profile bounds the entry count for personal and distributed
-# deployments, with a hard ceiling at this consumer boundary.
 _TEXT_COUNT_CACHE_MIN_CHARS = 4_096
 _TEXT_COUNT_REUSABLE_MIN_CHARS = 512
 _TEXT_COUNT_CACHE_CAPACITY = resolve_resource_budget(
     'TOFU_TOKEN_COUNT_CACHE_CAPACITY', maximum=4_096)
+_HEURISTIC_CACHE_SCOPE = 'entropy-heuristic/v1'
+_TOKENIZER_CACHE_SCOPES = ('o200k_base', 'cl100k_base')
 
 
 @dataclass(frozen=True, slots=True)
 class _TextCountCacheEntry:
-    """Content-free exact/heuristic counts for one reusable text digest."""
-
     exact_tokens: int | None = None
     heuristic_tokens: int | None = None
 
 
-_TextCountCacheKey = tuple[str, int, bytes]
-_HEURISTIC_CACHE_SCOPE = 'entropy-heuristic/v1'
-# ``encoding_for_model`` has exactly these two outputs. Listing them here lets
-# the model-independent entropy estimator reuse whichever tokenizer-scoped
-# entry was touched immediately before it, without a second cache or index.
-_TOKENIZER_CACHE_SCOPES = ('o200k_base', 'cl100k_base')
-_text_count_cache: OrderedDict[
-    _TextCountCacheKey, _TextCountCacheEntry
-] = OrderedDict()
-_text_count_cache_lock = threading.Lock()
-_text_count_cache_metrics = {
-    'hits': 0,
-    'misses': 0,
-    'heuristicHits': 0,
-    'heuristicMisses': 0,
-    'evictions': 0,
-}
+class _RustTextCountCacheView:
+    """Content-free view over the pure-Rust LRU text-count digest cache."""
+
+    def _keys(self) -> list[tuple[str, int, bytes]]:
+        rows = _rust_bridge.call('tc_text_cache_keys')
+        return [(str(s), int(n), bytes.fromhex(h)) for s, n, h in rows]
+
+    def __len__(self) -> int:
+        return len(self._keys())
+
+    def __bool__(self) -> bool:
+        return len(self) > 0
+
+    def __iter__(self):
+        return iter(self._keys())
+
+    def __repr__(self) -> str:
+        return f'_RustTextCountCacheView({self._keys()!r})'
+
+
+_text_count_cache = _RustTextCountCacheView()
 
 
 def _get_encoder(name: str):
     """Return a loaded encoder, or None if tiktoken is missing or ``name`` failed to load."""
     global _available
     from .native import scoped_native_encoder
-    native=scoped_native_encoder(name)
+    native = scoped_native_encoder(name)
     if native is not None:
         return native
     encoder = _encoders.get(name)
@@ -133,158 +113,58 @@ def _get_encoder(name: str):
 
 def encoding_for_model(model: str) -> str:
     """Pick the best tiktoken encoding for a model id."""
-    m = (model or '').lower()
-    if 'gpt-4o' in m or 'gpt-5' in m or re.search(r'\bo[134]\b', m):
-        return 'o200k_base'
-    return 'cl100k_base'
+    return str(_rust_bridge.call('tc_encoding_for_model', {'model': model or ''}))
 
 
 def _text_digest(text: str) -> bytes:
-    """SHA-256 of the text's code points; equal digests mean equal texts.
-
-    UTF-8 with surrogates passed through encodes every ``str`` injectively.
-    Digests are derived for every history text on each count; hashlib would
-    hand the GIL away once per text (see lib/utils.py).
-    """
-    return sha256_holding_gil(
-        text.encode('utf-8', errors='surrogatepass')).digest()
+    return sha256_holding_gil(text.encode('utf-8', errors='surrogatepass')).digest()
 
 
-def _text_count_cache_key(
-    text: str,
-    encoding: str,
-    *,
-    reusable: bool,
-    digest: bytes | None = None,
-) -> _TextCountCacheKey | None:
-    cache_min_chars = (
-        _TEXT_COUNT_REUSABLE_MIN_CHARS
-        if reusable else _TEXT_COUNT_CACHE_MIN_CHARS
-    )
-    if len(text) < cache_min_chars:
+def _cache_params(text: str, *, reusable: bool, digest: bytes | None = None) -> tuple[int, str] | None:
+    min_chars = _TEXT_COUNT_REUSABLE_MIN_CHARS if reusable else _TEXT_COUNT_CACHE_MIN_CHARS
+    if len(text) < min_chars:
         return None
-    return (
-        encoding,
-        len(text),
-        _text_digest(text) if digest is None else digest,
-    )
-
-
-def _put_text_count_cache_locked(
-    cache_key: _TextCountCacheKey,
-    entry: _TextCountCacheEntry,
-) -> None:
-    """Publish one entry while holding ``_text_count_cache_lock``."""
-    _text_count_cache[cache_key] = entry
-    _text_count_cache.move_to_end(cache_key)
-    capacity = max(1, int(_TEXT_COUNT_CACHE_CAPACITY))
-    while len(_text_count_cache) > capacity:
-        _text_count_cache.popitem(last=False)
-        _text_count_cache_metrics['evictions'] += 1
-
-
-def _heuristic_cache_candidates(
-    cache_key: _TextCountCacheKey,
-) -> tuple[_TextCountCacheKey, ...]:
-    """Return every bounded scope that can carry this model-free estimate."""
-    _scope, char_count, digest = cache_key
-    return tuple(
-        (scope, char_count, digest)
-        for scope in (*_TOKENIZER_CACHE_SCOPES, _HEURISTIC_CACHE_SCOPE)
-    )
-
-
-def _find_heuristic_entry_locked(
-    cache_key: _TextCountCacheKey,
-) -> tuple[_TextCountCacheKey | None, int | None]:
-    """Find the shared heuristic value while holding the cache lock."""
-    first_existing_key = None
-    for candidate in _heuristic_cache_candidates(cache_key):
-        entry = _text_count_cache.get(candidate)
-        if entry is None:
-            continue
-        if first_existing_key is None:
-            first_existing_key = candidate
-        if entry.heuristic_tokens is not None:
-            return candidate, entry.heuristic_tokens
-    return first_existing_key, None
-
-
-def _put_exact_count_locked(
-    cache_key: _TextCountCacheKey,
-    exact_tokens: int,
-) -> None:
-    """Merge an exact result with any model-independent heuristic entry."""
-    existing = _text_count_cache.get(cache_key)
-    heuristic_tokens = (
-        existing.heuristic_tokens if existing is not None else None)
-    if heuristic_tokens is None:
-        _heuristic_key, heuristic_tokens = _find_heuristic_entry_locked(
-            cache_key)
-
-    # A standalone heuristic scan may have created the neutral carrier first.
-    # The tokenizer-scoped exact entry supersedes it, keeping one capacity slot.
-    neutral_key = (
-        _HEURISTIC_CACHE_SCOPE, cache_key[1], cache_key[2])
-    neutral = _text_count_cache.get(neutral_key)
-    if (neutral_key != cache_key and neutral is not None
-            and neutral.exact_tokens is None):
-        _text_count_cache.pop(neutral_key, None)
-
-    _put_text_count_cache_locked(
-        cache_key,
-        _TextCountCacheEntry(
-            exact_tokens=exact_tokens,
-            heuristic_tokens=heuristic_tokens,
-        ),
-    )
+    d = _text_digest(text) if digest is None else digest
+    return len(text), d.hex()
 
 
 def count_text(text: str, model: str = '', *, reusable: bool = False) -> int:
-    """Exact-ish count for a single text blob (public API)."""
     if not text:
         return 0
     encoding = encoding_for_model(model)
-    cache_key = _text_count_cache_key(
-        text, encoding, reusable=reusable)
-    if cache_key is not None:
-        with _text_count_cache_lock:
-            cached = _text_count_cache.get(cache_key)
-            if cached is not None and cached.exact_tokens is not None:
-                _text_count_cache.move_to_end(cache_key)
-                _text_count_cache_metrics['hits'] += 1
-                return cached.exact_tokens
-            _text_count_cache_metrics['misses'] += 1
-
+    params = _cache_params(text, reusable=reusable)
+    if params is not None:
+        cached = _rust_bridge.call(
+            'tc_text_cache_lookup_exact',
+            {'scope': encoding, 'char_len': params[0], 'digest_hex': params[1]},
+        )
+        if cached is not None:
+            return int(cached)
     enc = _get_encoder(encoding)
     if enc is None:
-        return 0  # caller should fall back to heuristic
+        return 0
     try:
         from .native import NativeTextEncoder
-        result = (enc.count_text(text) if isinstance(enc,NativeTextEncoder)
+        result = (enc.count_text(text) if isinstance(enc, NativeTextEncoder)
                   else len(enc.encode(text, disallowed_special=())))
     except Exception as e:
         logger.debug('[TokenCounter] tiktoken encode failed: %s', e)
         return 0
-    if cache_key is not None:
-        with _text_count_cache_lock:
-            _put_exact_count_locked(cache_key, result)
+    if params is not None:
+        _rust_bridge.call(
+            'tc_text_cache_put_exact',
+            {
+                'scope': encoding,
+                'char_len': params[0],
+                'digest_hex': params[1],
+                'exact_tokens': result,
+                'capacity': max(1, int(_TEXT_COUNT_CACHE_CAPACITY)),
+            },
+        )
     return result
 
 
-def cached_cheap_estimate_text(
-    text: str,
-    *,
-    reusable: bool = False,
-) -> int:
-    """Return the entropy estimate, reusing the bounded text-digest cache.
-
-    The estimate is model-independent, so it can share either tokenizer scope.
-    Only the digest, length, and integer counts survive the call. ``reusable``
-    has the same caller-proof semantics and admission threshold as
-    :func:`count_text`. Inside ``RequestTextCountView.estimating()`` a ``str``
-    is answered by that owner's memo first; the value never changes.
-    """
+def cached_cheap_estimate_text(text: str, *, reusable: bool = False) -> int:
     if not text:
         return 0
     view = _ACTIVE_ESTIMATE_VIEW.get()
@@ -293,83 +173,56 @@ def cached_cheap_estimate_text(
     return _shared_cheap_estimate_text(text, reusable=reusable)
 
 
-def _shared_cheap_estimate_text(
-    text: str,
-    *,
-    reusable: bool,
-    digest: bytes | None = None,
-) -> int:
-    """``cheap_estimate_text`` through the shared digest cache only."""
+def _shared_cheap_estimate_text(text: str, *, reusable: bool,
+                                digest: bytes | None = None) -> int:
     if not text:
         return 0
-    neutral_key = _text_count_cache_key(
-        text, _HEURISTIC_CACHE_SCOPE, reusable=reusable, digest=digest)
-    if neutral_key is None:
+    params = _cache_params(text, reusable=reusable, digest=digest)
+    if params is None:
         return _cheap_estimate_text(text)
-
-    with _text_count_cache_lock:
-        cache_key, cached = _find_heuristic_entry_locked(neutral_key)
-        if cached is not None:
-            assert cache_key is not None
-            _text_count_cache.move_to_end(cache_key)
-            _text_count_cache_metrics['heuristicHits'] += 1
-            return cached
-        _text_count_cache_metrics['heuristicMisses'] += 1
-
+    cached = _rust_bridge.call(
+        'tc_text_cache_lookup_heuristic',
+        {'char_len': params[0], 'digest_hex': params[1]},
+    )
+    if cached is not None:
+        return int(cached)
     result = _cheap_estimate_text(text)
-    with _text_count_cache_lock:
-        # Re-select after computing outside the lock: a concurrent exact count
-        # may now offer the better carrier for the same content digest.
-        cache_key, raced = _find_heuristic_entry_locked(neutral_key)
-        if raced is not None:
-            return raced
-        target_key = cache_key or neutral_key
-        existing = _text_count_cache.get(target_key)
-        _put_text_count_cache_locked(
-            target_key,
-            _TextCountCacheEntry(
-                exact_tokens=(
-                    existing.exact_tokens if existing is not None else None),
-                heuristic_tokens=result,
-            ),
+    return int(
+        _rust_bridge.call(
+            'tc_text_cache_put_heuristic',
+            {
+                'char_len': params[0],
+                'digest_hex': params[1],
+                'heuristic_tokens': result,
+                'capacity': max(1, int(_TEXT_COUNT_CACHE_CAPACITY)),
+            },
         )
-    return result
+    )
 
 
 REQUEST_TEXT_VIEW = 'request'
-"""Default view: compaction's counts of the request with the task schema."""
-
-# Settled rows are deep-immutable, so a row's per-text results live in its own
-# memo slot as long as the row does, and need no digest.
 _SETTLED_TEXT_TOKENS_KEY = 'token-counter.text-tokens'
 _SETTLED_TEXT_ESTIMATES_KEY = ('token-counter.text-estimates',)
 _SETTLED_LEDGER_ENTRY_KEY = 'token-counter.ledger-entry'
-
+_COUNT_PREFIX_KEY = 'token-counter.count-prefix'
+_BATCH_SEPARATOR = '<|endoftext|>'
 _ACTIVE_ESTIMATE_VIEW: ContextVar['RequestTextCountView | None'] = ContextVar(
     'tofu_request_text_estimate_view', default=None)
 
 
 @dataclass(frozen=True, slots=True)
 class _ToolSchemaText:
-    """JSON text and digest of one ordered tuple of held tool-schema objects."""
-
     schemas: tuple[Any, ...]
     text: str
     digest: bytes
 
     def matches(self, tools: Any) -> bool:
         schemas = self.schemas
-        return (len(schemas) == len(tools)
-                and all(held is tool for held, tool in zip(schemas, tools)))
+        return len(schemas) == len(tools) and all(held is tool for held, tool in zip(schemas, tools))
 
 
 @dataclass(frozen=True, slots=True)
 class _ViewSnapshot:
-    """One view's latest counted request: digest -> (exact, entropy) counts.
-
-    Exact counts belong to ``encoding``; entropy estimates are model-free.
-    """
-
     encoding: str
     entries: dict[bytes, tuple[int | None, int | None]]
     tool_schema_text: _ToolSchemaText | None = None
@@ -379,50 +232,16 @@ _EMPTY_VIEW = _ViewSnapshot('', {})
 
 
 class RequestTextCounts:
-    """Content-free per-text counts of one owner's latest counted requests.
-
-    An agent loop counts the same append-mostly history several times per
-    round (compaction and its gate, prompt admission, selected-slot admission,
-    stream ingress, an Anthropic recount). Most of those texts are shorter than
-    the shared digest cache's admission floor, and a long history can exceed
-    that shared LRU, so without this memo every count re-tokenizes and
-    re-estimates the whole transcript. Each tokenizer call releases the GIL;
-    under a loaded server every re-acquisition can wait a full switch
-    interval, turning one round's ~1k calls into seconds of wall time.
-
-    Keys are the SHA-256 digest of each text's code points (UTF-8 with
-    surrogates passed through, an injective encoding), computed while holding
-    the GIL: a hit means an equal text, and no text is retained. A message's
-    count is the sum of its texts' counts, so per-text keys also reuse the
-    unchanged texts of an edited or re-projected message. Counts are kept per
-    view, one per projection of the request (see :meth:`view`); a view's count
-    replaces only that view's entries with exactly its request's texts, while
-    every view reads all of them, so alternating projections never evict each
-    other, the memo never outgrows one request per view, and texts compaction
-    removed drop out. The owner's lifetime bounds it; no capacity knob.
-    """
+    """Content-free per-text counts of one owner's latest counted requests."""
 
     __slots__ = ('_views', '_round_ledger')
 
     def __init__(self) -> None:
-        # Copy-on-write: each publication assigns a new dict whose snapshots
-        # are never mutated afterwards, so concurrent counts on one owner never
-        # pair one encoding's counts with another's label; a racing count only
-        # loses reuse.
         self._views: dict[str, _ViewSnapshot] = {}
         self._round_ledger: dict[int, tuple[str, bytes]] | None = None
 
     @contextmanager
     def shared_text_identities(self):
-        """Let every view created meanwhile share one identity ledger.
-
-        One owner round counts the same text objects in compaction, admission
-        and the provider body; sharing their digests hashes each object once
-        per round. The ledger holds the round's own text objects and leaves
-        the memo when the round that created it ends, so no text outlives the
-        round here. A scope entered meanwhile (a shallow task copy shares the
-        memo) joins that ledger and never restores one on exit.
-        """
         if self._round_ledger is not None:
             yield self
             return
@@ -434,19 +253,8 @@ class RequestTextCounts:
             if self._round_ledger is ledger:
                 self._round_ledger = None
 
-    def view(
-        self,
-        label: str = REQUEST_TEXT_VIEW,
-        *,
-        reuse_tool_schema_identity: bool = False,
-    ) -> 'RequestTextCountView':
-        """Return a fresh counting view of one projection of the request.
-
-        ``reuse_tool_schema_identity`` lets the view reuse the JSON text of a
-        tool list whose ordered schema objects are the same objects as before.
-        Only owners whose schema objects are copy-on-write values may set it;
-        provider bodies recount schemas from content.
-        """
+    def view(self, label: str = REQUEST_TEXT_VIEW, *,
+             reuse_tool_schema_identity: bool = False) -> 'RequestTextCountView':
         return RequestTextCountView(
             self, label, reuse_tool_schema_identity=reuse_tool_schema_identity,
             ledger=self._round_ledger)
@@ -458,23 +266,16 @@ class RequestTextCounts:
     @property
     def counts(self) -> dict[bytes, int]:
         entries = self._views.get(REQUEST_TEXT_VIEW, _EMPTY_VIEW).entries
-        return {digest: tokens for digest, (tokens, _estimate) in entries.items()
-                if tokens is not None}
+        return {d: tok for d, (tok, _est) in entries.items() if tok is not None}
 
     def __copy__(self) -> 'RequestTextCounts':
         return self
 
     def __deepcopy__(self, _memo: Any) -> 'RequestTextCounts':
-        # Request snapshots and copied task dicts share the owner's cache.
         return self
 
 
 def _dump_tool_schemas(tools: Any) -> str | None:
-    """Tool-schema text exactly as ``iter_message_texts`` derives it.
-
-    A list of settled schema rows is dumped once per surface: the same text
-    object then serves every round that sends those rows.
-    """
     try:
         if isinstance(tools, list):
             from lib.conversation_sync.settled_rows import rows_memo
@@ -487,14 +288,7 @@ def _dump_tool_schemas(tools: Any) -> str | None:
 
 
 class RequestTextCountView:
-    """One projection of an owner memo plus its live text identities.
-
-    ``label`` names the projection (compaction, admission, provider body, its
-    Anthropic translation). The identity ledger maps a live text object to its
-    digest and holds that object, so an identity is never reused while the
-    view lives; a view lives for one count call or one provider body, never
-    longer than the request it counts.
-    """
+    """One projection of an owner memo plus its live text identities."""
 
     __slots__ = ('memo', 'label', 'reuse_tool_schema_identity', '_ledger',
                  '_estimates', '_tool_schema_text', '_depth', '_snapshot_cache')
@@ -512,7 +306,6 @@ class RequestTextCountView:
         self._snapshot_cache: tuple[dict, tuple[_ViewSnapshot, ...]] | None = None
 
     def sibling(self, label: str) -> 'RequestTextCountView':
-        """Another projection of the same request, sharing text identities."""
         return RequestTextCountView(
             self.memo, label,
             reuse_tool_schema_identity=self.reuse_tool_schema_identity,
@@ -527,13 +320,10 @@ class RequestTextCountView:
     def _snapshots(self) -> tuple[_ViewSnapshot, ...]:
         views = self.memo._views
         cached = self._snapshot_cache
-        # Every publication assigns a new views dict, so its identity is the
-        # cache's version.
         if cached is not None and cached[0] is views:
             return cached[1]
         own = views.get(self.label)
-        others = tuple(snapshot for label, snapshot in views.items()
-                       if label != self.label)
+        others = tuple(s for lbl, s in views.items() if lbl != self.label)
         snapshots = others if own is None else (own, *others)
         self._snapshot_cache = (views, snapshots)
         return snapshots
@@ -550,38 +340,27 @@ class RequestTextCountView:
         return digest
 
     def hold_text_digest(self, text: str, digest: bytes) -> None:
-        """Record ``digest``, which must equal ``text_digest(text)``.
-
-        For callers that kept a digest beside an immutable text they hold
-        (a settled row's memo slot), so a later round does not hash it again.
-        """
         self._ledger[id(text)] = (text, digest)
 
     def tool_schema_text(self, tools: Any) -> str | None:
-        """The tools text of ``iter_message_texts``; ``None`` if it has none."""
         if not tools:
             return None
-        reuse = (self.reuse_tool_schema_identity
-                 and isinstance(tools, (list, tuple)))
+        reuse = self.reuse_tool_schema_identity and isinstance(tools, (list, tuple))
         if reuse:
             held = self._tool_schema_text
             if held is None or not held.matches(tools):
-                held = next((snapshot.tool_schema_text
-                             for snapshot in self._snapshots()
-                             if snapshot.tool_schema_text is not None
-                             and snapshot.tool_schema_text.matches(tools)), None)
+                held = next((s.tool_schema_text for s in self._snapshots()
+                             if s.tool_schema_text is not None and s.tool_schema_text.matches(tools)), None)
             if held is not None:
                 self._tool_schema_text = held
                 self._ledger[id(held.text)] = (held.text, held.digest)
                 return held.text
         text = _dump_tool_schemas(tools)
         if reuse and text is not None:
-            self._tool_schema_text = _ToolSchemaText(
-                tuple(tools), text, self.text_digest(text))
+            self._tool_schema_text = _ToolSchemaText(tuple(tools), text, self.text_digest(text))
         return text
 
     def head_texts(self, system: Any, tools: Any) -> list[str]:
-        """System and tool texts, in ``iter_message_texts`` order."""
         texts = list(iter_message_texts(None, system, None))
         tools_text = self.tool_schema_text(tools)
         if tools_text is not None:
@@ -590,11 +369,6 @@ class RequestTextCountView:
 
     @contextmanager
     def estimating(self):
-        """Answer ``cached_cheap_estimate_text`` from this view meanwhile.
-
-        Estimates gathered inside the outermost scope are published once at
-        its end, so a scope over many leaf estimates is one memo pass.
-        """
         token = _ACTIVE_ESTIMATE_VIEW.set(self)
         self._depth += 1
         try:
@@ -606,7 +380,6 @@ class RequestTextCountView:
                 self._publish_estimates()
 
     def cheap_estimate_text(self, text: str, *, reusable: bool = True) -> int:
-        """Exactly ``cheap_estimate_text(text)`` for a ``str``."""
         if not text:
             return 0
         digest = self.text_digest(text)
@@ -619,56 +392,40 @@ class RequestTextCountView:
                 estimate = entry[1]
                 break
         else:
-            estimate = _shared_cheap_estimate_text(
-                text, reusable=reusable, digest=digest)
+            estimate = _shared_cheap_estimate_text(text, reusable=reusable, digest=digest)
         self._estimates[digest] = estimate
         return estimate
 
-    def cheap_estimate(self, messages: list, system: Any = None,
-                       tools: Any = None) -> int:
-        """Exactly ``heuristic.cheap_estimate(messages, system, tools)``."""
+    def cheap_estimate(self, messages: list, system: Any = None, tools: Any = None) -> int:
         with self.estimating():
-            text_tokens = sum(self.cheap_estimate_text(text)
-                              for text in self.head_texts(system, tools))
+            text_tokens = sum(self.cheap_estimate_text(t) for t in self.head_texts(system, tools))
             for message in messages or ():
                 texts = iter_message_texts((message,))
                 if type(message) is not SettledDict:
-                    text_tokens += sum(self.cheap_estimate_text(text)
-                                       for text in texts)
+                    text_tokens += sum(self.cheap_estimate_text(t) for t in texts)
                     continue
                 estimates = memo_get(message, _SETTLED_TEXT_ESTIMATES_KEY)
                 if estimates is None:
                     estimates = memo_put(
                         message, _SETTLED_TEXT_ESTIMATES_KEY,
-                        tuple(self.cheap_estimate_text(text) for text in texts))
+                        tuple(self.cheap_estimate_text(t) for t in texts))
                 text_tokens += sum(estimates)
-        return (text_tokens + count_images(messages) * _IMAGE_TOKENS_DEFAULT
-                + _STRUCTURAL_OVERHEAD_TOKENS)
+        return text_tokens + count_images(messages) * _IMAGE_TOKENS_DEFAULT + _STRUCTURAL_OVERHEAD_TOKENS
 
     def _publish_estimates(self) -> None:
         estimates, self._estimates = self._estimates, {}
         if not estimates:
             return
         own = self.memo._views.get(self.label, _EMPTY_VIEW)
-        # Keep the latest exact request and this pass's texts: bounded by two
-        # requests however many estimate-only passes run between counts.
-        entries = {digest: entry for digest, entry in own.entries.items()
-                   if entry[0] is not None}
+        entries = {d: e for d, e in own.entries.items() if e[0] is not None}
         for digest, estimate in estimates.items():
             entry = entries.get(digest)
             entries[digest] = (None if entry is None else entry[0], estimate)
         self._publish(_ViewSnapshot(
-            own.encoding, entries,
-            self._tool_schema_text or own.tool_schema_text))
+            own.encoding, entries, self._tool_schema_text or own.tool_schema_text))
 
-    def _publish_counts(
-        self,
-        encoding: str,
-        entries: dict[bytes, tuple[int | None, int | None]],
-    ) -> None:
-        """Publish this view's request: exact counts with known estimates."""
-        gathered = self._estimates
-        for digest, estimate in gathered.items():
+    def _publish_counts(self, encoding: str, entries: dict[bytes, tuple[int | None, int | None]]) -> None:
+        for digest, estimate in self._estimates.items():
             entry = entries.get(digest)
             if entry is not None:
                 entries[digest] = (entry[0], estimate)
@@ -676,7 +433,6 @@ class RequestTextCountView:
 
 
 def request_text_count_view(value: Any) -> RequestTextCountView | None:
-    """A genuine view (or a memo's default view); anything else is ``None``."""
     if isinstance(value, RequestTextCountView):
         return value
     if isinstance(value, RequestTextCounts):
@@ -684,38 +440,18 @@ def request_text_count_view(value: Any) -> RequestTextCountView | None:
     return None
 
 
-# tiktoken encodes a special token only when it is explicitly allowed, and it
-# cuts the text at that token before regex pre-tokenization. A batch joined
-# with ``<|endoftext|>`` therefore encodes every text exactly as
-# ``encode(text, disallowed_special=())`` would, between separator tokens.
-_BATCH_SEPARATOR = '<|endoftext|>'
-
-
 def _encode_batch_counts(encoder: Any, texts: list[str]) -> list[int]:
-    """Exact per-text token counts from one tokenizer call.
-
-    ``Encoding.encode_batch`` starts an eight-thread pool per call and every
-    ``encode`` releases the GIL, so with other threads runnable each text
-    waited about a switch interval: ~400 short history texts took 0.8 s
-    instead of 8 ms. One call over the separator-joined batch releases the
-    GIL once. A text that spells the separator keeps its own call, where the
-    separator stays ordinary text. Encoders without that special token keep
-    ``encode_batch``; the borrowed native encoder counts its batch natively.
-    """
     from .native import NativeTextEncoder
     if isinstance(encoder, NativeTextEncoder):
         return encoder.count_batch(texts)
     separator_token = getattr(encoder, 'eot_token', None)
-    if (separator_token is None
-            or _BATCH_SEPARATOR not in getattr(encoder, 'special_tokens_set', ())):
-        return [len(tokens) for tokens in encoder.encode_batch(
-            texts, disallowed_special=())]
+    if separator_token is None or _BATCH_SEPARATOR not in getattr(encoder, 'special_tokens_set', ()):
+        return [len(tokens) for tokens in encoder.encode_batch(texts, disallowed_special=())]
     counts = [0] * len(texts)
-    joined = [index for index, text in enumerate(texts)
-              if _BATCH_SEPARATOR not in text]
+    joined = [i for i, t in enumerate(texts) if _BATCH_SEPARATOR not in t]
     if joined:
         tokens = encoder.encode(
-            _BATCH_SEPARATOR.join(texts[index] for index in joined),
+            _BATCH_SEPARATOR.join(texts[i] for i in joined),
             allowed_special={_BATCH_SEPARATOR}, disallowed_special=())
         start = 0
         for index in joined[:-1]:
@@ -723,9 +459,9 @@ def _encode_batch_counts(encoder: Any, texts: list[str]) -> list[int]:
             counts[index] = end - start
             start = end + 1
         counts[joined[-1]] = len(tokens) - start
-    for index, text in enumerate(texts):
-        if _BATCH_SEPARATOR in text:
-            counts[index] = len(encoder.encode(text, disallowed_special=()))
+    for i, t in enumerate(texts):
+        if _BATCH_SEPARATOR in t:
+            counts[i] = len(encoder.encode(t, disallowed_special=()))
     return counts
 
 
@@ -737,101 +473,80 @@ def _count_request_texts_with_cache(
     selected_text_token_counts: dict[int, int | None] | None = None,
     request_memo: RequestTextCounts | RequestTextCountView | None = None,
 ) -> int:
-    """Count one repeated request, batching short text and unique misses.
-
-    Request history proves that its large prefix is reusable across model
-    rounds. SHA-256 keys retain no prompt text after this call. Cache lookup and
-    fill take the existing bounded lock; hashing and tokenizer work do not.
-    """
     encoding = encoding_for_model(model)
     view = request_text_count_view(request_memo)
     if view is not None:
         return _count_texts_with_view(
-            texts,
-            encoding=encoding,
-            encoder=encoder,
-            selected_text_token_counts=selected_text_token_counts,
-            view=view,
+            texts, encoding=encoding, encoder=encoder,
+            selected_text_token_counts=selected_text_token_counts, view=view,
         )[0]
-    keyed_texts = [
-        (
-            text,
-            _text_count_cache_key(text, encoding, reusable=True),
-        )
-        for text in texts
-    ]
-    short_texts: list[str] = []
-    pending: OrderedDict[
-        _TextCountCacheKey, tuple[str, int, list[int]]
-    ] = OrderedDict()
-    total = 0
-    with _text_count_cache_lock:
-        for text, cache_key in keyed_texts:
-            text_identity = id(text)
-            selected_identity = (
-                text_identity
-                if (selected_text_token_counts is not None
-                    and text_identity in selected_text_token_counts)
-                else None
-            )
-            if cache_key is None:
-                short_texts.append(text)
-                continue
-            cached = _text_count_cache.get(cache_key)
-            if cached is not None and cached.exact_tokens is not None:
-                _text_count_cache.move_to_end(cache_key)
-                _text_count_cache_metrics['hits'] += 1
-                total += cached.exact_tokens
-                if selected_identity is not None:
-                    selected_text_token_counts[selected_identity] = (
-                        cached.exact_tokens)
-                continue
-            duplicate = pending.get(cache_key)
-            if duplicate is not None:
-                selected_identities = duplicate[2]
-                if selected_identity is not None:
-                    selected_identities.append(selected_identity)
-                pending[cache_key] = (
-                    duplicate[0], duplicate[1] + 1, selected_identities)
-                _text_count_cache_metrics['hits'] += 1
-                continue
-            pending[cache_key] = (
-                text,
-                1,
-                [selected_identity] if selected_identity is not None else [],
-            )
-            _text_count_cache_metrics['misses'] += 1
 
-    batch_texts = [
-        *short_texts,
-        *(text for text, _count, _selected in pending.values()),
-    ]
+    short_texts: list[str] = []
+    cacheable_indices: list[int] = []
+    cacheable_items: list[list[Any]] = []
+    for idx, text in enumerate(texts):
+        params = _cache_params(text, reusable=True)
+        if params is None:
+            short_texts.append(text)
+        else:
+            cacheable_indices.append(idx)
+            cacheable_items.append([params[0], params[1]])
+
+    total = 0
+    miss_slots: list[tuple[int, list[Any], list[int]]] = []
+    slot_by_cidx: dict[int, int] = {}
+    if cacheable_items:
+        lookup = _rust_bridge.call(
+            'tc_text_cache_batch_lookup',
+            {'scope': encoding, 'items': cacheable_items, 'dedup_misses': True},
+        )
+        for cidx, res in enumerate(lookup):
+            tidx = cacheable_indices[cidx]
+            tid = id(texts[tidx])
+            sel = tid if (selected_text_token_counts is not None and tid in selected_text_token_counts) else None
+            if isinstance(res, dict) and 'hit' in res:
+                cnt = int(res['hit'])
+                total += cnt
+                if sel is not None:
+                    selected_text_token_counts[sel] = cnt
+            elif isinstance(res, dict) and 'dup_of' in res:
+                first_slot = slot_by_cidx[int(res['dup_of'])]
+                occ, item_info, sel_ids = miss_slots[first_slot]
+                if sel is not None:
+                    sel_ids.append(sel)
+                miss_slots[first_slot] = (occ + 1, item_info, sel_ids)
+            else:
+                slot_by_cidx[cidx] = len(miss_slots)
+                miss_slots.append((1, [tidx, cacheable_items[cidx][0], cacheable_items[cidx][1]],
+                                   [sel] if sel is not None else []))
+
+    batch_texts = [*short_texts, *(texts[info[0]] for _, info, _ in miss_slots)]
     if not batch_texts:
         return total
     counts = _encode_batch_counts(encoder, batch_texts)
-    short_count = len(short_texts)
-    for text, count in zip(short_texts, counts[:short_count]):
+    short_n = len(short_texts)
+    for text, count in zip(short_texts, counts[:short_n]):
         total += count
-        text_identity = id(text)
-        if (selected_text_token_counts is not None
-                and text_identity in selected_text_token_counts):
-            selected_text_token_counts[text_identity] = count
+        tid = id(text)
+        if selected_text_token_counts is not None and tid in selected_text_token_counts:
+            selected_text_token_counts[tid] = count
 
-    pending_counts: list[tuple[_TextCountCacheKey, int]] = []
-    for (cache_key, (_text, occurrences, selected_identities)), count in zip(
-        pending.items(),
-        counts[short_count:],
-    ):
-        total += count * occurrences
+    to_put: list[list[Any]] = []
+    for (occ, info, sel_ids), count in zip(miss_slots, counts[short_n:]):
+        total += count * occ
         if selected_text_token_counts is not None:
-            for text_identity in selected_identities:
-                selected_text_token_counts[text_identity] = count
-        pending_counts.append((cache_key, count))
-
-    if pending_counts:
-        with _text_count_cache_lock:
-            for cache_key, count in pending_counts:
-                _put_exact_count_locked(cache_key, count)
+            for tid in sel_ids:
+                selected_text_token_counts[tid] = count
+        to_put.append([info[1], info[2], int(count)])
+    if to_put:
+        _rust_bridge.call(
+            'tc_text_cache_batch_put',
+            {
+                'scope': encoding,
+                'items': to_put,
+                'capacity': max(1, int(_TEXT_COUNT_CACHE_CAPACITY)),
+            },
+        )
     return total
 
 
@@ -843,14 +558,7 @@ def _count_texts_with_view(
     selected_text_token_counts: dict[int, int | None] | None,
     view: RequestTextCountView,
 ) -> tuple[int, dict[bytes, tuple[int | None, int | None]]]:
-    """Count texts, tokenizing only those no view of the owner has counted.
-
-    Returns the total and the published ``digest -> (exact, estimate)``
-    entries; publishes this view's latest request only after the tokenizer
-    succeeded.
-    """
-    remembered = [snapshot.entries for snapshot in view._snapshots()
-                  if snapshot.encoding == encoding]
+    remembered = [s.entries for s in view._snapshots() if s.encoding == encoding]
     digests = [view.text_digest(text) for text in texts]
     entries: dict[bytes, tuple[int | None, int | None]] = {}
     pending: dict[bytes, str] = {}
@@ -865,16 +573,13 @@ def _count_texts_with_view(
         else:
             pending[digest] = text
     if pending:
-        for digest, count in _count_new_request_texts(
-                pending, encoding=encoding, encoder=encoder).items():
+        for digest, count in _count_new_request_texts(pending, encoding=encoding, encoder=encoder).items():
             entries[digest] = (count, None)
-
     total = 0
     for text, digest in zip(texts, digests):
         count = entries[digest][0]
         total += count
-        if (selected_text_token_counts is not None
-                and id(text) in selected_text_token_counts):
+        if selected_text_token_counts is not None and id(text) in selected_text_token_counts:
             selected_text_token_counts[id(text)] = count
     view._publish_counts(encoding, entries)
     return total, entries
@@ -890,25 +595,11 @@ def _count_request_with_view(
     selected_text_token_counts: dict[int, int | None] | None,
     view: RequestTextCountView,
 ) -> tuple[int, int]:
-    """``(text tokens, images)`` of one request: settled rows from their
-    slots, the rest from the owner memo, new texts in one tokenizer call.
-
-    Every text is encoded on its own (``_encode_batch_counts`` equals one
-    ``encode`` per text), so the request's text tokens are the sum of its
-    texts' tokens: memoized texts plus the new tail plus system/tool parts.
-
-    Both sums are additive per message, so the running sums after each row
-    of the leading settled run are held (``settled_prefix``): a later count
-    of a list that starts with the same rows resumes after them and visits
-    only new or replaced rows. Call-local identity receipts
-    (``selected_text_token_counts``) need every row, so they skip the resume.
-    """
     messages = messages or ()
     texts = view.head_texts(system, tools)
     prefix_key = (_COUNT_PREFIX_KEY, encoding)
-    start = 0
+    start = settled_tokens = images = 0
     held = None
-    settled_tokens = images = 0
     if selected_text_token_counts is None:
         held, start = settled_prefix(messages, prefix_key)
         if start:
@@ -922,8 +613,7 @@ def _count_request_with_view(
             if slotted is not None:
                 settled_tokens += sum(slotted)
                 if selected_text_token_counts is not None:
-                    message_texts = iter_message_texts((message,))
-                    for text, count in zip(message_texts, slotted):
+                    for text, count in zip(iter_message_texts((message,)), slotted):
                         if id(text) in selected_text_token_counts:
                             selected_text_token_counts[id(text)] = count
                 continue
@@ -938,18 +628,13 @@ def _count_request_with_view(
             texts, encoding=encoding, encoder=encoder,
             selected_text_token_counts=selected_text_token_counts, view=view)
     for message, message_texts in unslotted:
-        memo_put(message, slot_key, tuple(
-            counts[view.text_digest(text)][0] for text in message_texts))
+        memo_put(message, slot_key, tuple(counts[view.text_digest(t)][0] for t in message_texts))
     if selected_text_token_counts is None:
         _hold_count_prefix(messages, start, held, prefix_key, slot_key)
     return settled_tokens + total, images
 
 
-_COUNT_PREFIX_KEY = 'token-counter.count-prefix'
-
-
 def _hold_count_prefix(messages, start, held, prefix_key, slot_key) -> None:
-    """Extend the held running sums over the settled run from ``start`` on."""
     end = settled_run_length(messages, start)
     if not end or (start and start == end):
         return
@@ -962,61 +647,45 @@ def _hold_count_prefix(messages, start, held, prefix_key, slot_key) -> None:
     store_settled_prefix(messages, prefix_key, tuple(states))
 
 
-def _count_new_request_texts(
-    pending: dict[bytes, str],
-    *,
-    encoding: str,
-    encoder: Any,
-) -> dict[bytes, int]:
-    """Exact counts for memo misses: shared digest cache, then one encode."""
-    shared_keys: dict[bytes, _TextCountCacheKey] = {}
+def _count_new_request_texts(pending: dict[bytes, str], *, encoding: str, encoder: Any) -> dict[bytes, int]:
+    shared_digests: list[bytes] = []
+    shared_items: list[list[Any]] = []
     for digest, text in pending.items():
-        shared_key = _text_count_cache_key(
-            text, encoding, reusable=True, digest=digest)
-        if shared_key is not None:
-            shared_keys[digest] = shared_key
+        params = _cache_params(text, reusable=True, digest=digest)
+        if params is not None:
+            shared_digests.append(digest)
+            shared_items.append([params[0], params[1]])
     counts: dict[bytes, int] = {}
-    if shared_keys:
-        with _text_count_cache_lock:
-            for digest, shared_key in shared_keys.items():
-                cached = _text_count_cache.get(shared_key)
-                if cached is not None and cached.exact_tokens is not None:
-                    _text_count_cache.move_to_end(shared_key)
-                    _text_count_cache_metrics['hits'] += 1
-                    counts[digest] = cached.exact_tokens
-                else:
-                    _text_count_cache_metrics['misses'] += 1
-    misses = [digest for digest in pending if digest not in counts]
+    if shared_items:
+        lookup = _rust_bridge.call(
+            'tc_text_cache_batch_lookup',
+            {'scope': encoding, 'items': shared_items, 'dedup_misses': False},
+        )
+        for digest, res in zip(shared_digests, lookup):
+            if isinstance(res, dict) and 'hit' in res:
+                counts[digest] = int(res['hit'])
+    misses = [d for d in pending if d not in counts]
     if not misses:
         return counts
-    encoded = _encode_batch_counts(
-        encoder, [pending[digest] for digest in misses])
+    encoded = _encode_batch_counts(encoder, [pending[d] for d in misses])
     counts.update(zip(misses, encoded))
-    published = [(shared_keys[digest], count)
-                 for digest, count in zip(misses, encoded)
-                 if digest in shared_keys]
-    if published:
-        with _text_count_cache_lock:
-            for shared_key, count in published:
-                _put_exact_count_locked(shared_key, count)
+    shared_map = dict(zip(shared_digests, shared_items))
+    to_put = [[shared_map[d][0], shared_map[d][1], int(c)]
+              for d, c in zip(misses, encoded) if d in shared_map]
+    if to_put:
+        _rust_bridge.call(
+            'tc_text_cache_batch_put',
+            {
+                'scope': encoding,
+                'items': to_put,
+                'capacity': max(1, int(_TEXT_COUNT_CACHE_CAPACITY)),
+            },
+        )
     return counts
 
 
 @dataclass(frozen=True, slots=True)
 class RequestLedger:
-    """Content-free per-message local counts of one counted request.
-
-    ``entries`` holds one ``(identity, local_tokens)`` pair for the tool-schema
-    text and one per message, in request order. A message identity is a
-    SHA-256 over its role, its counted texts' digests, its image count and
-    whether it replays opaque reasoning; its local tokens are exactly what
-    :class:`TiktokenCounter` charges for it. ``total`` adds the structural
-    overhead, so it equals the stateless local count of the same request.
-    ``opaque`` names the entries whose provider count includes reasoning the
-    local tokenizer cannot see; ``tool_tokens`` is the tool-schema entry's
-    local tokens (zero without one).
-    """
-
     encoding: str
     total: int
     entries: tuple[tuple[bytes, int], ...]
@@ -1024,20 +693,12 @@ class RequestLedger:
     tool_tokens: int = 0
 
 
-def request_ledger(messages: list, tools: Any, *, model: str,
-                   view: Any) -> RequestLedger | None:
-    """Ledger of the request ``view`` has just counted with this tier.
-
-    Reads only that count's results: the view's published per-text counts and
-    the settled rows' count slots. Returns ``None`` when any text was not
-    counted under ``model``'s encoding, so no caller pairs a partial ledger.
-    """
+def request_ledger(messages: list, tools: Any, *, model: str, view: Any) -> RequestLedger | None:
     view = request_text_count_view(view)
     if view is None:
         return None
     encoding = encoding_for_model(model)
-    known = [snapshot.entries for snapshot in view._snapshots()
-             if snapshot.encoding == encoding]
+    known = [s.entries for s in view._snapshots() if s.encoding == encoding]
 
     def counted(digest: bytes) -> int | None:
         for entries in known:
@@ -1056,8 +717,7 @@ def request_ledger(messages: list, tools: Any, *, model: str,
         tool_tokens = counted(digest)
         if tool_tokens is None:
             return None
-        entries.append((sha256_holding_gil(b'tools\0' + digest).digest(),
-                        tool_tokens))
+        entries.append((sha256_holding_gil(b'tools\0' + digest).digest(), tool_tokens))
         total += tool_tokens
     slot_key = (_SETTLED_LEDGER_ENTRY_KEY, encoding)
     for message in messages or ():
@@ -1074,26 +734,24 @@ def request_ledger(messages: list, tools: Any, *, model: str,
         total += tokens
         if replays:
             opaque.add(identity)
-    return RequestLedger(encoding, total, tuple(entries), frozenset(opaque),
-                         tool_tokens)
+    return RequestLedger(encoding, total, tuple(entries), frozenset(opaque), tool_tokens)
 
 
 def _message_ledger_entry(message, encoding, view, counted):
     texts = list(iter_message_texts((message,)))
-    digests = [view.text_digest(text) for text in texts]
+    digests = [view.text_digest(t) for t in texts]
     slotted = (memo_get(message, (_SETTLED_TEXT_TOKENS_KEY, encoding))
                if type(message) is SettledDict else None)
     if slotted is not None and len(slotted) == len(texts):
         counts = list(slotted)
     else:
-        counts = [counted(digest) for digest in digests]
-        if any(count is None for count in counts):
+        counts = [counted(d) for d in digests]
+        if any(c is None for c in counts):
             return None
     images = count_images((message,))
     replays = replays_opaque_reasoning(message)
     hasher = sha256_holding_gil(
-        b'message\0' + str(message.get('role') or '').encode(
-            'utf-8', errors='surrogatepass') + b'\0')
+        b'message\0' + str(message.get('role') or '').encode('utf-8', errors='surrogatepass') + b'\0')
     for digest in digests:
         update_holding_gil(hasher, digest)
     update_holding_gil(hasher, b'\0%d\0%d' % (images, replays))
@@ -1102,34 +760,28 @@ def _message_ledger_entry(message, encoding, view, counted):
 
 
 def text_count_cache_snapshot() -> dict[str, int]:
-    """Return bounded, content-free cache telemetry for diagnostics/tests."""
-    with _text_count_cache_lock:
-        return {
-            **_text_count_cache_metrics,
-            'entries': len(_text_count_cache),
-            'capacity': max(1, int(_TEXT_COUNT_CACHE_CAPACITY)),
-            'minChars': max(0, int(_TEXT_COUNT_CACHE_MIN_CHARS)),
-            'reusableMinChars': max(0, int(_TEXT_COUNT_REUSABLE_MIN_CHARS)),
-        }
+    return dict(
+        _rust_bridge.call(
+            'tc_text_cache_snapshot',
+            {
+                'capacity': max(1, int(_TEXT_COUNT_CACHE_CAPACITY)),
+                'min_chars': max(0, int(_TEXT_COUNT_CACHE_MIN_CHARS)),
+                'reusable_min_chars': max(0, int(_TEXT_COUNT_REUSABLE_MIN_CHARS)),
+            },
+        )
+    )
 
 
 def _reset_text_count_cache_for_tests() -> None:
-    with _text_count_cache_lock:
-        _text_count_cache.clear()
-        for key in _text_count_cache_metrics:
-            _text_count_cache_metrics[key] = 0
+    _rust_bridge.call('tc_text_cache_reset')
 
 
 class TiktokenCounter(TokenCounter):
-    """Local universal tokenizer (OpenAI-exact, rest ±10 %)."""
-
     name = 'tiktoken'
-    # ``confidence`` is refined per-model in ``count()``.
     confidence = 'good'
     needs_network = False
 
     def supports(self, model: str) -> bool:
-        # Loads only the encoding ``count`` uses for this model.
         return _get_encoder(encoding_for_model(model)) is not None
 
     def count(self, messages: list, *, model: str,
@@ -1142,53 +794,38 @@ class TiktokenCounter(TokenCounter):
         try:
             total = 0
             view = request_text_count_view(kwargs.get('text_count_memo'))
-            texts = (None if view is not None
-                     else list(iter_message_texts(messages, system, tools)))
+            texts = None if view is not None else list(iter_message_texts(messages, system, tools))
             measurement_out = kwargs.get('measurement_out')
             selected_text_token_counts = None
             if isinstance(measurement_out, dict):
                 selected_text_token_counts = {}
                 for message in messages or ():
-                    if (not isinstance(message, dict)
-                            or message.get('role') != 'tool'):
+                    if not isinstance(message, dict) or message.get('role') != 'tool':
                         continue
                     content = message.get('content')
                     if not isinstance(content, str):
                         continue
-                    if len(selected_text_token_counts) >= (
-                            REUSABLE_TEXT_TOKEN_COUNTS_BY_IDENTITY_MAX):
+                    if len(selected_text_token_counts) >= REUSABLE_TEXT_TOKEN_COUNTS_BY_IDENTITY_MAX:
                         break
                     selected_text_token_counts[id(content)] = None
             if view is not None:
                 text_tokens, images = _count_request_with_view(
-                    messages, system, tools,
-                    encoding=encoding,
-                    encoder=enc,
-                    selected_text_token_counts=selected_text_token_counts,
-                    view=view,
-                )
+                    messages, system, tools, encoding=encoding, encoder=enc,
+                    selected_text_token_counts=selected_text_token_counts, view=view)
                 total += text_tokens
             else:
                 if texts:
                     total += _count_request_texts_with_cache(
-                        texts,
-                        model=model,
-                        encoder=enc,
-                        selected_text_token_counts=selected_text_token_counts,
-                    )
+                        texts, model=model, encoder=enc,
+                        selected_text_token_counts=selected_text_token_counts)
                 images = count_images(messages)
             total += PER_MESSAGE_TOKENS * (len(messages) if messages else 0)
             total += images * _IMAGE_TOKENS_DEFAULT
             total += _STRUCTURAL_OVERHEAD_TOKENS
             if (selected_text_token_counts is not None
-                    and all(count is not None
-                            for count in selected_text_token_counts.values())):
-                measurement_out[
-                    REUSABLE_TEXT_TOKEN_COUNTS_BY_IDENTITY_KEY
-                ] = {
-                    identity: int(count)
-                    for identity, count in selected_text_token_counts.items()
-                    if count is not None
+                    and all(c is not None for c in selected_text_token_counts.values())):
+                measurement_out[REUSABLE_TEXT_TOKEN_COUNTS_BY_IDENTITY_KEY] = {
+                    identity: int(c) for identity, c in selected_text_token_counts.items() if c is not None
                 }
             return total
         except Exception as e:
@@ -1199,8 +836,6 @@ class TiktokenCounter(TokenCounter):
 __all__ = [
     'REQUEST_TEXT_VIEW', 'RequestLedger', 'RequestTextCountView',
     'RequestTextCounts', 'TiktokenCounter', 'count_text', 'request_ledger',
-    'cached_cheap_estimate_text',
-    'encoding_for_model',
-    'request_text_count_view',
-    'text_count_cache_snapshot',
+    'cached_cheap_estimate_text', 'encoding_for_model',
+    'request_text_count_view', 'text_count_cache_snapshot',
 ]

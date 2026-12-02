@@ -1,0 +1,40 @@
+[package]
+name = "tofu-mcp-and-tooling"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Standalone pure-Rust MCP domain, provider profiles/probing/catalogs, tool-input repair, model info, tool results, and token counter engine with CLI & persistent JSONL daemon for Tofu (Phase 5)"
+publish = false
+
+# Standalone pure-Rust crate (never joins the root Cargo workspace).
+[workspace]
+
+[lib]
+name = "tofu_mcp_and_tooling"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-mcp-and-tooling-cli"
+path = "src/bin/tofu_mcp_and_tooling_cli.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+fancy-regex = "0.17"
+hex = "0.4"
+indexmap = "2"
+percent-encoding = "2"
+regex = "1"
+rustc-hash = "2"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

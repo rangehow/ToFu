@@ -686,6 +686,167 @@ pub fn filter_clear_usage_entries(
     (kept, removed)
 }
 
+/// Validate HTTP status, response byte size (<= 1 MiB), and JSON object shape.
+pub fn validate_usage_json_response(
+    status: i64,
+    content_len: i64,
+    payload: Option<&Value>,
+    label: &str,
+) -> Result<Value, OAuthError> {
+    if status != 200 {
+        return Err(OAuthError::runtime_error(format!(
+            "Codex {label} request failed with HTTP {status}"
+        )));
+    }
+    if content_len > 1024 * 1024 {
+        return Err(OAuthError::runtime_error(format!(
+            "Codex {label} response exceeded 1 MiB"
+        )));
+    }
+    let Some(obj) = payload.and_then(Value::as_object) else {
+        return Err(OAuthError::runtime_error(format!(
+            "Codex {label} response was not an object"
+        )));
+    };
+    Ok(Value::Object(obj.clone()))
+}
+
+/// Build the refreshed usage-reset entry (available, none, not_reported, or failure fallback).
+pub fn build_usage_refresh_entry(
+    identity: &Map<String, Value>,
+    available_count: Option<i64>,
+    details: &[Value],
+    previous: Option<&Map<String, Value>>,
+    failed: bool,
+    now: i64,
+) -> Value {
+    if failed {
+        if let Some(prev) = previous {
+            if matches!(
+                prev.get("state").and_then(Value::as_str),
+                Some("available" | "none")
+            ) {
+                let mut entry = prev.clone();
+                entry.insert("refresh_failed_at".to_owned(), Value::from(now));
+                entry.insert(
+                    "next_retry_at".to_owned(),
+                    Value::from(now + CODEX_USAGE_RESET_FAILURE_RETRY_S),
+                );
+                return Value::Object(entry);
+            }
+        }
+        return build_unknown_entry(
+            identity,
+            "refresh_failed",
+            now,
+            now + CODEX_USAGE_RESET_FAILURE_RETRY_S,
+        );
+    }
+    match available_count {
+        None => build_unknown_entry(identity, "not_reported", now, now + CODEX_USAGE_RESET_TTL_S),
+        Some(0) => {
+            let mut entry = identity.clone();
+            entry.insert("state".to_owned(), json!("none"));
+            entry.insert("available_count".to_owned(), Value::from(0));
+            entry.insert("captured_at".to_owned(), Value::from(now));
+            Value::Object(entry)
+        }
+        Some(count) => build_available_entry(identity, count, details, previous, now),
+    }
+}
+
+/// Merge a newly refreshed entry with any existing `pending_redeem` and build write payload.
+pub fn merge_usage_entry_for_write(
+    entries: &Map<String, Value>,
+    cache_key: &str,
+    entry: &Value,
+    now: i64,
+) -> Value {
+    let mut updated_entries = entries.clone();
+    let mut entry_obj = entry.as_object().cloned().unwrap_or_default();
+    if let Some(pending) = updated_entries
+        .get(cache_key)
+        .and_then(Value::as_object)
+        .and_then(|e| e.get("pending_redeem"))
+        .and_then(Value::as_object)
+    {
+        entry_obj.insert("pending_redeem".to_owned(), Value::Object(pending.clone()));
+    }
+    let final_entry = Value::Object(entry_obj);
+    updated_entries.insert(cache_key.to_owned(), final_entry.clone());
+    let payload = prepare_entries_for_write(&updated_entries, Some(now));
+    json!({"payload": payload, "entry": final_entry})
+}
+
+/// Apply or clear `pending_redeem` for an identity and prepare the cache write document.
+pub fn apply_pending_redeem_for_write(
+    entries: &Map<String, Value>,
+    identity: &Map<String, Value>,
+    pending: Option<&Map<String, Value>>,
+    now: i64,
+) -> Value {
+    let cache_key = py_str_or_empty(identity.get("cache_key"));
+    let mut updated = entries.clone();
+    let mut entry = match updated.get(&cache_key).and_then(Value::as_object) {
+        Some(existing) => existing.clone(),
+        None => {
+            if pending.is_none() {
+                return json!({"write": false, "payload": Value::Null});
+            }
+            let mut synthesized = identity.clone();
+            synthesized.insert("state".to_owned(), json!("unknown"));
+            synthesized.insert("available_count".to_owned(), Value::Null);
+            synthesized.insert(
+                "captured_at".to_owned(),
+                Value::from((now - CODEX_USAGE_RESET_TTL_S - 1).max(1)),
+            );
+            synthesized
+        }
+    };
+    match pending {
+        None => {
+            entry.remove("pending_redeem");
+        }
+        Some(p) => {
+            entry.insert("pending_redeem".to_owned(), Value::Object(p.clone()));
+        }
+    }
+    updated.insert(cache_key, Value::Object(entry));
+    let payload = prepare_entries_for_write(&updated, Some(now));
+    json!({"write": true, "payload": payload})
+}
+
+/// Evaluate `codex_usage_reset_status` refresh triggers & status projection.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_usage_reset_status(
+    entry: Option<&Map<String, Value>>,
+    refresh_if_stale: bool,
+    quota_refresh_due: bool,
+    is_refreshing: bool,
+    now: i64,
+) -> Value {
+    let quota_due = quota_refresh_due
+        && entry.is_some_and(|e| now - entry_recency(e) >= CODEX_USAGE_QUOTA_FRESH_S);
+    let refresh_needed = refresh_if_stale && (needs_refresh(entry, now) || quota_due);
+    let mut projected = project_usage_reset(entry, now, is_refreshing, "not_checked");
+    if refresh_needed {
+        if let Some(obj) = projected.as_object_mut() {
+            let currently_refreshing = obj
+                .get("refreshing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !currently_refreshing && !obj.contains_key("retry_after_seconds") {
+                obj.insert("retry_after_seconds".to_owned(), Value::from(5));
+            }
+        }
+    }
+    json!({
+        "quota_due": quota_due,
+        "refresh_needed": refresh_needed,
+        "projected": projected,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

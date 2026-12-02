@@ -698,6 +698,95 @@ pub fn evaluate_creator_state(
     json!({"state": "active"})
 }
 
+/// Resolve actor role, project/coordinator fields, and refusals from live lookup facts.
+pub fn resolve_actor(facts: &Value) -> Result<Value, RpcError> {
+    let is_dispatch = facts.get("is_dispatch").is_some_and(json_truthy);
+    if is_dispatch {
+        if !facts.get("dispatch_valid").is_some_and(json_truthy) {
+            return Err(RpcError::refused(
+                "scheduler_grant_unavailable",
+                "This task has no project dispatch grant to schedule under. Ask your Coordinator to schedule it.",
+            ));
+        }
+        let mode = facts
+            .get("dispatch_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if mode == "project" {
+            let req = facts.get("dispatch_request").unwrap_or(&Value::Null);
+            let grant = facts.get("dispatch_grant").unwrap_or(&Value::Null);
+            let binding = facts.get("dispatch_binding").unwrap_or(&Value::Null);
+            let req_attempt = req
+                .get("delegation")
+                .and_then(|d| d.get("attemptId"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            return Ok(json!({
+                "role": "worker",
+                "project_path": req.get("projectPath").cloned().unwrap_or(Value::Null),
+                "coordinator_id": req.get("coordinatorId").cloned().unwrap_or(Value::Null),
+                "binding_revision": grant.get("bindingRevision").cloned().unwrap_or(Value::Null),
+                "assignment_id": binding.get("assignmentId").cloned().unwrap_or(Value::Null),
+                "code_execution": facts.get("dispatch_code_execution").is_some_and(json_truthy),
+                "request_attempt_id": req_attempt,
+                "override_conversation_id": Value::Null,
+                "keep_scope": false,
+                "keep_manual_detect": false,
+            }));
+        }
+        if mode != "coordinator" {
+            return Err(RpcError::refused(
+                "scheduler_role_unsupported",
+                format!(
+                    "A {mode} assignment cannot use the scheduler. Ask your Coordinator to schedule it."
+                ),
+            ));
+        }
+    }
+    let scope = facts.get("coordinator_scope").filter(|v| json_truthy(v));
+    let Some(scope_obj) = scope.and_then(Value::as_object) else {
+        return Ok(json!({
+            "role": "owner",
+            "project_path": Value::Null,
+            "coordinator_id": Value::Null,
+            "binding_revision": Value::Null,
+            "assignment_id": Value::Null,
+            "code_execution": false,
+            "request_attempt_id": Value::Null,
+            "override_conversation_id": Value::Null,
+            "keep_scope": false,
+            "keep_manual_detect": facts.get("manual_detect_valid").is_some_and(json_truthy),
+        }));
+    };
+    if facts.get("is_watchdog").is_some_and(json_truthy) {
+        return Err(RpcError::refused(
+            "scheduler_role_unsupported",
+            "The Watchdog arms its re-checks with watchdog_schedule_recheck.",
+        ));
+    }
+    let role = if facts.get("is_router").is_some_and(json_truthy) {
+        "router"
+    } else {
+        "coordinator"
+    };
+    let conv_id = scope_obj
+        .get("conversation_id")
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok(json!({
+        "role": role,
+        "project_path": scope_obj.get("project_path").cloned().unwrap_or(Value::Null),
+        "coordinator_id": conv_id,
+        "binding_revision": scope_obj.get("binding_revision").cloned().unwrap_or(Value::Null),
+        "assignment_id": Value::Null,
+        "code_execution": facts.get("coordinator_code_execution").is_some_and(json_truthy),
+        "request_attempt_id": Value::Null,
+        "override_conversation_id": conv_id,
+        "keep_scope": true,
+        "keep_manual_detect": false,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

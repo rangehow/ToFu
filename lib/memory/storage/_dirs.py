@@ -1,4 +1,4 @@
-"""lib/memory/storage/_dirs.py — path resolution, per-root migrations, shared latches."""
+"""lib/memory/storage/_dirs.py — path resolution, per-root migrations, shared latches (Rust-backed)."""
 
 import os
 import shutil
@@ -18,8 +18,7 @@ PROJECT_SKILLS_SUBDIR = os.path.join('.tofu', 'skills')
 MIN_DESCRIPTION_LENGTH = 20
 GLOBAL_MEMORY_DIR = None
 
-_PROJECT_ROOT = os.path.dirname(os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 SERVER_GLOBAL_MEMORY_SUBPATH = os.path.join('memories', 'global')
 SERVER_GLOBAL_SKILLS_SUBPATH = os.path.join('skills', 'global')
 
@@ -37,8 +36,7 @@ def _server_data_dir():
         from lib.runtime.runtime_paths import data_root
         return data_root()
     except Exception as e:  # pragma: no cover — defensive
-        logger.warning('[Memory] runtime_paths.data_root() unavailable, '
-                       'falling back to in-tree data/: %s', e)
+        logger.warning('[Memory] runtime_paths.data_root() unavailable, falling back to in-tree data/: %s', e)
         return os.environ.get('TOFU_DATA_DIR') or os.path.join(_PROJECT_ROOT, 'data')
 
 
@@ -55,29 +53,22 @@ def _get_global_memory_dir(project_path):
 
 
 def resolve_target_dir(scope, project_path):
-    if scope == 'global':
-        target = _server_global_memory_dir()
-        _ensure_dir(target)
-        return target
-    if not project_path:
-        raise ValueError('project_path required for project-scoped memory storage')
-    return os.path.join(project_path, PROJECT_MEMORY_SUBDIR)
+    return _rb.call('storage', {
+        'action': 'resolve_storage_dir', 'scope': scope, 'kind': 'memory',
+        'server_dir': _server_global_memory_dir(), 'project_path': project_path or None,
+    })
 
 
 def resolve_skills_dir(scope, project_path):
-    if scope == 'global':
-        target = _server_global_skills_dir()
-        _ensure_dir(target)
-        return target
-    if not project_path:
-        raise ValueError('project_path required for project-scoped skill storage')
-    return os.path.join(project_path, PROJECT_SKILLS_SUBDIR)
+    return _rb.call('storage', {
+        'action': 'resolve_storage_dir', 'scope': scope, 'kind': 'skills',
+        'server_dir': _server_global_skills_dir(), 'project_path': project_path or None,
+    })
 
 
 def _iter_roots(project_path, extra_paths):
     return _rb.call('storage', {
-        'action': 'iter_roots',
-        'project_path': project_path or None,
+        'action': 'iter_roots', 'project_path': project_path or None,
         'extra_paths': [p for p in (extra_paths or []) if isinstance(p, str)],
     })
 
@@ -94,15 +85,18 @@ def _iter_memory_store_dirs(project_path, extra_paths=None):
         yield directory, store_scope
 
 
+def _emit_logs(entries):
+    for row in entries:
+        getattr(logger, row.get('level', 'info'))('%s', row.get('message', ''))
+
+
 def _migrate_one_root_globals(root):
     legacy_dir = _get_global_memory_dir(root)
     if not legacy_dir or not os.path.isdir(legacy_dir):
         return
     server_dir = _server_global_memory_dir()
     _ensure_dir(server_dir)
-    for entry in sorted(os.listdir(legacy_dir)):
-        if entry.startswith('.'):
-            continue
+    for entry in sorted(e for e in os.listdir(legacy_dir) if not e.startswith('.')):
         src = os.path.join(legacy_dir, entry)
         if os.path.isfile(src) and entry.endswith('.md'):
             dst = os.path.join(server_dir, entry)
@@ -128,52 +122,14 @@ def _migrate_one_root_globals(root):
 
 
 def _migrate_project_flat_memories(root):
-    legacy_dir = os.path.join(root, LEGACY_PROJECT_MEMORY_SUBDIR)
-    if not os.path.isdir(legacy_dir):
-        return
-    target_dir = os.path.join(root, PROJECT_MEMORY_SUBDIR)
-    for entry in sorted(os.listdir(legacy_dir)):
-        if entry.startswith('.') or not entry.endswith('.md'):
-            continue
-        src = os.path.join(legacy_dir, entry)
-        if not os.path.isfile(src):
-            continue
-        dst = os.path.join(target_dir, entry)
-        if os.path.exists(dst):
-            logger.warning('[Memory] split-migration collision: %s exists in both %s and %s — keeping both (new location wins)',
-                           entry, legacy_dir, target_dir)
-            continue
-        try:
-            _ensure_dir(target_dir)
-            shutil.move(src, dst)
-            logger.info('[Memory] split-migrated project memory %s → %s', entry, target_dir)
-        except OSError as e:
-            logger.warning('[Memory] split-migration failed for %s: %s (left in legacy location, still readable)', src, e)
+    _emit_logs(_rb.call('storage', {'action': 'migrate_project_flat_memories', 'root': root}))
 
 
 def _migrate_server_store_packages():
-    mem_dir = _server_global_memory_dir()
-    try:
-        with os.scandir(mem_dir) as entries:
-            packages = sorted(entry.name for entry in entries
-                              if not entry.name.startswith('.') and entry.is_dir())
-    except (FileNotFoundError, NotADirectoryError):
-        return
-    for entry in packages:
-        src = os.path.join(mem_dir, entry)
-        if not os.path.isfile(os.path.join(src, 'SKILL.md')):
-            continue
-        skills_dir = _server_global_skills_dir()
-        dst = os.path.join(skills_dir, entry)
-        if os.path.exists(dst):
-            logger.warning('[Memory] split-migration collision: package %s exists in both server stores — keeping both (skills store wins)', entry)
-            continue
-        try:
-            _ensure_dir(skills_dir)
-            shutil.move(src, dst)
-            logger.info('[Memory] split-migrated global skill package %s → %s', entry, skills_dir)
-        except OSError as e:
-            logger.warning('[Memory] split-migration failed for package %s: %s (left in memory store, still readable)', src, e)
+    _emit_logs(_rb.call('storage', {
+        'action': 'migrate_server_store_packages',
+        'mem_dir': _server_global_memory_dir(), 'skills_dir': _server_global_skills_dir(),
+    }))
 
 
 def run_storage_migrations(project_path, extra_paths=None):

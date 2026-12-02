@@ -13,7 +13,6 @@ from lib.channels.store import ChannelStore
 from lib.log import get_logger
 
 logger = get_logger(__name__)
-
 _LOCKS: dict[int, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
 
@@ -38,9 +37,8 @@ def ingest(owner: int, event: ChannelEvent, *, store: ChannelStore | None = None
                         advance_watermark=advance_watermark)[0]
 
 
-def ingest_batch(owner: int, events: list[ChannelEvent], *,
-                 store: ChannelStore | None = None, media: MediaPort | None = None,
-                 lookup: quotes.MessageLookup | None = None,
+def ingest_batch(owner: int, events: list[ChannelEvent], *, store: ChannelStore | None = None,
+                 media: MediaPort | None = None, lookup: quotes.MessageLookup | None = None,
                  advance_watermark: bool = True) -> list[IngestResult]:
     store = store or ChannelStore(owner)
     with _owner_lock(store.owner):
@@ -62,15 +60,36 @@ def apply_change(owner: int, change: ChannelChange, *, store: ChannelStore | Non
     return IngestResult(change.change_id, outcome)
 
 
+def _echo_item(store: ChannelStore, event: ChannelEvent, owner_uid: str, account: dict[str, Any] | None) -> str | None:
+    from lib.channels import outbox
+    marker_exists = bool(event.outbox_marker and owner_uid and event.sender_id == owner_uid
+                         and store.outbox_item(outbox.split_marker(event.outbox_marker)[0])[0] is not None)
+    stored = (store.echo_item(event.channel, external_id=event.external_id, client_id=event.client_id)
+              if owner_uid and event.sender_id == owner_uid else None)
+    r_thread = policy.robot_thread(account)
+    is_robot_echo = bool(owner_uid and event.sender_id != owner_uid and r_thread == str(event.thread)
+                         and outbox.robot_echo(store, event))
+    res = _rust('channels.ingress.echo_classify', {
+        'owner_uid': owner_uid, 'sender_id': event.sender_id, 'outbox_marker': event.outbox_marker,
+        'marker_exists': marker_exists, 'stored_echo': stored or '', 'host_sent': event.host_sent,
+        'own_connection': event.own_connection, 'robot_echo': is_robot_echo,
+    })
+    if res['log'] == 'unknown_marker':
+        logger.info('[Channels] %s %s carries the Tofu marker %r of no outbox item: echo',
+                    event.thread, event.external_id, event.outbox_marker)
+    elif res['log'] == 'host_sent':
+        logger.info('[Channels] %s %s was sent as the account by another engine process: echo',
+                    event.thread, event.external_id)
+        store.remember_echo(event.channel, '-', external_id=event.external_id, client_id=event.client_id)
+    return res['echo']
+
+
 def _ingest_locked(store: ChannelStore, events: list[ChannelEvent], media: MediaPort | None,
                    lookup: quotes.MessageLookup | None, advance_watermark: bool) -> list[IngestResult]:
     from lib.channels import outbox
     results: list[IngestResult] = []
     routable: list[tuple[ChannelEvent, str]] = []
-    delivered: dict[str, list[dict[str, Any]]] = {}
-    threads: dict[str, dict[str, Any]] = {}
-    advance: dict[str, list[ChannelEvent]] = {}
-    accounts: dict[str, dict[str, Any] | None] = {}
+    delivered, threads, advance, accounts = {}, {}, {}, {}
     for event in events:
         if event.channel not in accounts:
             accounts[event.channel] = store.account(event.channel)
@@ -85,14 +104,15 @@ def _ingest_locked(store: ChannelStore, events: list[ChannelEvent], media: Media
             results.append(IngestResult(event.event_id, 'echo'))
             continue
         key = str(event.thread)
-        if key not in threads:
-            threads[key] = store.thread(event.thread) or {}
-        record = threads[key]
+        record = threads.setdefault(key, store.thread(event.thread) or {})
         mode = policy.effective_mode(event.thread, record, account)
-        record['_effectiveMode'] = mode
-        record['_effectiveReplyPolicy'] = policy.effective_reply_policy(record)
+        record['_effectiveMode'], record['_effectiveReplyPolicy'] = mode, policy.effective_reply_policy(record)
         if mode == 'ignore':
-            _touch_ignored(store, event, record)
+            title = event.thread_title or record.get('title') or ''
+            if not (record.get('key') and record.get('title') == title):
+                record.update(store.update_thread(event.thread, lambda v: _rust('channels.ingress.touch_ignored', {
+                    'current': v, 'title': title, 'sent_at_ms': event.sent_at_ms,
+                })['record']))
             results.append(IngestResult(event.event_id, 'ignored'))
             continue
         robot_chat = policy.robot_thread(account) == key
@@ -115,84 +135,27 @@ def _ingest_locked(store: ChannelStore, events: list[ChannelEvent], media: Media
         delivered[event.event_id] = list(claimed.get('deliveries') or [])
         results.append(IngestResult(event.event_id, 'recorded', disposition))
     if routable:
-        quoted = {}
-        for event, _ in routable:
-            quote = quotes.resolve(store, event, owner_uid=policy.owner_uid(accounts[event.channel]), lookup=lookup)
-            if quote is not None:
-                quoted[event.event_id] = quote
+        quoted = {e.event_id: q for e, _ in routable
+                  if (q := quotes.resolve(store, e, owner_uid=policy.owner_uid(accounts[e.channel]), lookup=lookup))}
         _route(store, accounts, routable, threads, delivered, quoted)
         for result in results:
             result.deliveries = delivered.get(result.event_id, result.deliveries)
     for processed in advance.values():
-        _advance_watermark(store, processed, move=advance_watermark)
+        newest = max(processed, key=lambda item: int(item.external_id))
+        title = next((e.thread_title for e in reversed(processed) if e.thread_title), '')
+        store.update_thread(newest.thread, lambda v: _rust('channels.ingress.advance_watermark', {
+            'current': v, 'newest_external_id': newest.external_id,
+            'max_sent_at_ms': max(e.sent_at_ms for e in processed), 'title': title, 'move': advance_watermark,
+        })['record'])
     return results
-
-
-def _echo_item(store: ChannelStore, event: ChannelEvent, owner_uid: str,
-               account: dict[str, Any] | None) -> str | None:
-    from lib.channels import outbox
-    if not owner_uid:
-        return None
-    if event.sender_id != owner_uid:
-        robot_thread = policy.robot_thread(account)
-        if robot_thread and robot_thread == str(event.thread) and outbox.robot_echo(store, event):
-            return outbox.ROBOT_ECHO
-        return None
-    if event.outbox_marker:
-        item, _ = store.outbox_item(outbox.split_marker(event.outbox_marker)[0])
-        if item is not None:
-            return event.outbox_marker
-    found = store.echo_item(event.channel, external_id=event.external_id, client_id=event.client_id)
-    if found:
-        return found
-    if event.outbox_marker:
-        logger.info('[Channels] %s %s carries the Tofu marker %r of no outbox item: sent by another Tofu '
-                    'path as the account, not by the owner: echo', event.thread, event.external_id,
-                    event.outbox_marker)
-        return '-'
-    if event.host_sent:
-        logger.info('[Channels] %s %s was sent as the account by another engine process of this '
-                    'server, not by the owner: echo', event.thread, event.external_id)
-        store.remember_echo(event.channel, '-', external_id=event.external_id, client_id=event.client_id)
-        return '-'
-    return '-' if event.own_connection else None
-
-
-def _touch_ignored(store: ChannelStore, event: ChannelEvent, record: dict[str, Any]) -> None:
-    title = event.thread_title or record.get('title') or ''
-    if record.get('key') and record.get('title') == title:
-        return
-
-    def change(value):
-        value['title'] = title
-        value['lastEventAtMs'] = max(int(value.get('lastEventAtMs') or 0), event.sent_at_ms)
-        return value
-    record.update(store.update_thread(event.thread, change))
-
-
-def _advance_watermark(store: ChannelStore, processed: list[ChannelEvent], *, move: bool) -> None:
-    newest = max(processed, key=lambda item: int(item.external_id))
-    title = next((e.thread_title for e in reversed(processed) if e.thread_title), '')
-    max_sent = max(e.sent_at_ms for e in processed)
-    store.update_thread(newest.thread, lambda value: _rust('channels.ingress.advance_watermark', {
-        'current': value, 'newest_external_id': newest.external_id,
-        'max_sent_at_ms': max_sent, 'title': title, 'move': move,
-    })['record'])
-
-
-def _has_delivery(delivered: dict[str, list[dict[str, Any]]], event: ChannelEvent,
-                  conversation_id: str, kind: str) -> bool:
-    return any(isinstance(item, dict) and item.get('conversationId') == conversation_id
-               and item.get('kind') == kind for item in delivered.get(event.event_id, ()))
 
 
 def _accept(store: ChannelStore, delivered: dict[str, list[dict[str, Any]]],
             events: list[tuple[ChannelEvent, str]], conversation_id: str, kind: str,
             dispatch: str | None = None) -> None:
     for event, disposition in events:
-        entry = {'conversationId': conversation_id, 'kind': kind, 'disposition': disposition}
-        if dispatch is not None:
-            entry['dispatch'] = dispatch
+        entry = {'conversationId': conversation_id, 'kind': kind, 'disposition': disposition,
+                 **({'dispatch': dispatch} if dispatch is not None else {})}
         delivered[event.event_id] = store.record_delivery(event, entry)
 
 
@@ -216,44 +179,38 @@ def _route(store: ChannelStore, accounts: dict[str, dict[str, Any] | None],
             continue
         if not unit_events:
             continue
-        first = unit_events[0][0]
-        conv_id = unit['conversation_id']
+        first, conv_id = unit_events[0][0], unit['conversation_id']
         if unit['human']:
             title = threads.get(str(first.thread), {}).get('title') or first.thread_title
             outcome = delivery.deliver_command(owner, conv_id, first, title=title, quote=quoted.get(first.event_id))
         else:
-            review = (accounts.get(first.channel) or {}) if conv_id == router_id else None
             outcome = delivery.deliver(owner, conv_id, unit_events, threads=threads,
                                        owner_uid=owner_uids.get(first.channel, ''),
-                                       review_account=review, store=store, quotes=quoted)
+                                       review_account=(accounts.get(first.channel) or {}) if conv_id == router_id else None,
+                                       store=store, quotes=quoted)
         if not outcome.accepted:
             if outcome.disposition == 'target_missing' and conv_id != router_id:
-                _drop_missing_subscriber(store, conv_id, unit_events, router, threads, owner_uids,
-                                         delivered, accounts, quoted)
+                logger.warning('[Channels] subscriber %s is gone; unsubscribing', conv_id)
+                for th in {str(e.thread) for e, _ in unit_events}:
+                    threads[th] = store.unsubscribe(ThreadKey.parse(th), conv_id)
+                idxs = _rust('channels.ingress.missing_subscriber_candidates', {
+                    'events': [{'event_id': e.event_id, 'disposition': d} for e, d in unit_events],
+                    'delivered': delivered, 'router_id': router_id,
+                })['indices']
+                cands = [unit_events[i] for i in idxs]
+                if cands:
+                    out2 = delivery.deliver(owner, router_id, cands, threads=threads,
+                                            owner_uid=owner_uids.get(cands[0][0].channel, ''),
+                                            review_account=accounts.get(cands[0][0].channel) or {},
+                                            store=store, quotes=quoted)
+                    if not out2.accepted:
+                        raise delivery.DeliveryFailed(router_id, out2.disposition)
+                    _accept(store, delivered, cands, router_id, 'turn', out2.disposition)
                 continue
             raise delivery.DeliveryFailed(conv_id, outcome.disposition)
         _accept(store, delivered, unit_events, conv_id, 'human' if unit['human'] else 'turn', outcome.disposition)
     for event, _ in routable:
         store.mark_routed(event)
-
-
-def _drop_missing_subscriber(store, conv_id: str, unit_events, router, threads, owner_uids,
-                             delivered, accounts, quoted) -> None:
-    logger.warning('[Channels] subscriber %s is gone; unsubscribing', conv_id)
-    for thread in {str(event.thread) for event, _ in unit_events}:
-        threads[thread] = store.unsubscribe(ThreadKey.parse(thread), conv_id)
-    router_id = router['conversationId']
-    candidates = [(e, d) for e, d in unit_events
-                  if d == 'candidate' and not _has_delivery(delivered, e, router_id, 'turn')]
-    if not candidates:
-        return
-    first = candidates[0][0]
-    outcome = delivery.deliver(store.owner, router_id, candidates, threads=threads,
-                               owner_uid=owner_uids.get(first.channel, ''),
-                               review_account=accounts.get(first.channel) or {}, store=store, quotes=quoted)
-    if not outcome.accepted:
-        raise delivery.DeliveryFailed(router_id, outcome.disposition)
-    _accept(store, delivered, candidates, router_id, 'turn', outcome.disposition)
 
 
 __all__ = ['IngestResult', 'apply_change', 'ingest', 'ingest_batch']

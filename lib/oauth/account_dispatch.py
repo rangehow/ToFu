@@ -1,22 +1,17 @@
 """Private Codex outbound resolution for one immutable account generation."""
 from contextlib import contextmanager
 from contextvars import ContextVar
-import secrets
 
 from lib.agent_core.storage_errors import StorageError
 from lib.llm.llm_errors import SubscriptionCredentialUnavailableError
-from lib.model_routing.domain import ModelRoutingError
-from lib.model_routing.repository import ModelRoutingRepository
 from lib.oauth._rust_bridge import call as call_rust
-from lib.oauth.accounts import SubscriptionAccounts
 
 _scope = ContextVar('issued_codex_account', default=None)
 
 
 @contextmanager
 def scoped_account_dispatch(slot):
-    account = getattr(slot, 'subscription_account', None)
-    token = _scope.set(account)
+    token = _scope.set(getattr(slot, 'subscription_account', None))
     try:
         yield
     finally:
@@ -32,19 +27,20 @@ def current_account_dispatch():
     return _scope.get()
 
 
+def _unavailable():
+    return SubscriptionCredentialUnavailableError(
+        reason='credential_source_binding', credential_source='tofu_oauth', transient=False)
+
+
 def require_codex_destination(endpoint):
-    if not isinstance(endpoint, str) or not call_rust(
-        'validate_codex_destination', {'endpoint': endpoint}
-    ):
+    if not isinstance(endpoint, str) or not call_rust('validate_codex_destination', {'endpoint': endpoint}):
         raise _unavailable()
 
 
-def _unavailable():
-    return SubscriptionCredentialUnavailableError(reason='credential_source_binding',
-                                                  credential_source='tofu_oauth', transient=False)
-
-
 def reject_bound_account(scoped):
+    from lib.model_routing.domain import ModelRoutingError
+    from lib.oauth.accounts import SubscriptionAccounts
+
     binding, repository = scoped
     accounts = SubscriptionAccounts(repository)
     for _ in range(3):
@@ -63,6 +59,9 @@ def reject_bound_account(scoped):
 
 
 def revalidate_codex_account(binding, repository):
+    from lib.model_routing.domain import ModelRoutingError
+    from lib.oauth.accounts import SubscriptionAccounts
+
     try:
         return SubscriptionAccounts(repository).revalidate(binding)
     except ModelRoutingError:
@@ -70,17 +69,18 @@ def revalidate_codex_account(binding, repository):
 
 
 def resolve_codex_account_snapshot(binding, *, repository=None):
-    from lib.oauth.codex import _access_snapshot, account_fingerprint
+    from lib.model_routing.domain import ModelRoutingError
+    from lib.model_routing.repository import ModelRoutingRepository
+    from lib.oauth.accounts import SubscriptionAccounts
+    from lib.oauth.codex import CodexAccessTokenSnapshot
 
     try:
         account = SubscriptionAccounts(repository if repository is not None else ModelRoutingRepository())
         token = account.resolve(binding)
-        snapshot = _access_snapshot(token)
-        if snapshot is None or not snapshot.bearer_account_id or snapshot.account_id != snapshot.bearer_account_id:
-            raise ValueError('Invalid Codex account credential')
-        subject = account_fingerprint(snapshot.bearer_account_id)
-        if not secrets.compare_digest(subject, account.revalidate(binding)):
-            raise ValueError('Invalid Codex account credential')
-        return snapshot
+        expected = account.revalidate(binding)
+        snap = call_rust('validate_codex_account_snapshot', {
+            'stored': token if isinstance(token, dict) else None, 'expected_subject': expected,
+        }, sanitize=True)
+        return CodexAccessTokenSnapshot(snap['access_token'], snap['account_id'], snap['bearer_account_id'])
     except (ModelRoutingError, ValueError, TypeError):
         raise _unavailable() from None

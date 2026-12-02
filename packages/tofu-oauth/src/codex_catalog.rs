@@ -4,13 +4,15 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::cloaking::{CODEX_CLIENT_VERSION, CODEX_USER_AGENT};
 use crate::error::OAuthError;
 use crate::json_util::{as_exact_i64, py_str_or_empty, safe_expiry_f64};
-use crate::providers::TOKEN_REFRESH_BUFFER_SECS;
+use crate::jwt::{account_fingerprint, codex_access_token_account_id};
+use crate::providers::{percent_encode_component, TOKEN_REFRESH_BUFFER_SECS};
 
 pub const CODEX_CATALOG_TTL_S: f64 = 3600.0;
 pub const CODEX_CATALOG_REFRESH_INTERVAL_S: f64 = 180.0;
@@ -470,6 +472,317 @@ pub fn codex_user_agent_for_version(resolved: &str) -> String {
     } else {
         CODEX_USER_AGENT.replace(CODEX_CLIENT_VERSION, resolved)
     }
+}
+
+fn header_ci(headers: &Map<String, Value>, name: &str) -> String {
+    let wanted = name.to_ascii_lowercase();
+    for (k, v) in headers {
+        if k.to_ascii_lowercase() == wanted {
+            return py_str_or_empty(Some(v));
+        }
+    }
+    String::new()
+}
+
+/// Evaluate and normalize an on-disk Codex models cache document.
+pub fn evaluate_codex_catalog_cache(
+    cached: &Value,
+    current_account: bool,
+    wanted_fingerprint: &str,
+    client_version: &str,
+) -> Value {
+    let Some(obj) = cached.as_object() else {
+        return json!({});
+    };
+    if obj.get("schema_version").and_then(Value::as_i64) != Some(1) {
+        return json!({});
+    }
+    let mut account_degraded = false;
+    if current_account {
+        let cached_account = py_str_or_empty(obj.get("account_fingerprint"));
+        if !wanted_fingerprint.is_empty()
+            && !cached_account.is_empty()
+            && wanted_fingerprint != cached_account
+        {
+            return json!({});
+        }
+        if wanted_fingerprint.is_empty() && !cached_account.is_empty() {
+            account_degraded = true;
+        }
+    }
+    let Ok(models) = normalise_codex_models(cached) else {
+        return json!({});
+    };
+    let mut out = obj.clone();
+    out.insert("models".to_owned(), Value::Array(models));
+    out.insert(
+        "client_version_stale".to_owned(),
+        Value::Bool(obj.get("client_version").and_then(Value::as_str) != Some(client_version)),
+    );
+    if account_degraded {
+        out.insert("account_degraded".to_owned(), Value::Bool(true));
+    }
+    Value::Object(out)
+}
+
+/// Build a schema-v1 Codex models cache document with UTC RFC3339 timestamp.
+pub fn build_codex_catalog_cache_doc(
+    rows: &[Value],
+    etag: &str,
+    account_fp: &str,
+    client_version: &str,
+    now: f64,
+) -> Value {
+    let secs = if now.is_finite() && now >= 0.0 {
+        now.trunc() as i64
+    } else {
+        0
+    };
+    let nanos = if now.is_finite() && now >= 0.0 {
+        ((now.fract()) * 1_000_000_000.0).clamp(0.0, 999_999_999.0) as u32
+    } else {
+        0
+    };
+    let fetched_at = DateTime::<Utc>::from_timestamp(secs, nanos)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned());
+    json!({
+        "schema_version": 1,
+        "fetched_at": fetched_at,
+        "fetched_at_unix": now,
+        "etag": etag,
+        "client_version": client_version,
+        "account_fingerprint": account_fp,
+        "models": rows,
+    })
+}
+
+/// Shape normalized Codex catalog rows into provider models + profile metadata inputs.
+pub fn shape_codex_provider_models(rows: &[Value]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows.iter().filter_map(Value::as_object) {
+        let slug = py_str_or_empty(row.get("slug"));
+        let modalities: HashSet<&str> = row
+            .get("input_modalities")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let levels: Vec<String> = row
+            .get("supported_reasoning_levels")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_object)
+                    .filter_map(|x| x.get("effort").and_then(Value::as_str))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut capabilities = vec![json!("text")];
+        if modalities.contains("image") {
+            capabilities.push(json!("vision"));
+        }
+        if !levels.is_empty() {
+            capabilities.push(json!("thinking"));
+        }
+
+        let mut profile_meta = row.clone();
+        if !levels.is_empty() {
+            profile_meta.insert("thinking_format".to_owned(), json!("reasoning_effort"));
+            let def_level = row.get("default_reasoning_level").and_then(Value::as_str);
+            if !def_level.is_some_and(|d| levels.iter().any(|l| l == d)) {
+                profile_meta.remove("default_reasoning_level");
+            }
+        }
+
+        let display_name = row
+            .get("display_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&slug)
+            .to_owned();
+        let description = row
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let visibility = row
+            .get("visibility")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("hide")
+            .to_owned();
+        let priority = row.get("priority").cloned().unwrap_or_else(|| json!(0));
+        let supported_in_api = row
+            .get("supported_in_api")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let default_reasoning_level = row
+            .get("default_reasoning_level")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+
+        let mut model = Map::new();
+        model.insert("model_id".to_owned(), Value::String(slug));
+        model.insert("display_name".to_owned(), Value::String(display_name));
+        model.insert("description".to_owned(), Value::String(description));
+        model.insert("capabilities".to_owned(), Value::Array(capabilities));
+        model.insert("thinking_default".to_owned(), Value::Bool(!levels.is_empty()));
+        model.insert("catalog_visibility".to_owned(), Value::String(visibility));
+        model.insert("catalog_priority".to_owned(), priority);
+        model.insert("supported_in_api".to_owned(), Value::Bool(supported_in_api));
+        model.insert(
+            "default_reasoning_level".to_owned(),
+            Value::String(default_reasoning_level),
+        );
+        model.insert("supported_reasoning_levels".to_owned(), json!(levels));
+        if let Some(cw) = row.get("context_window") {
+            model.insert("context_window".to_owned(), cw.clone());
+        }
+        let inherited = row
+            .get("inherited_model_fields")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| {
+                if row.contains_key("context_window") {
+                    Vec::new()
+                } else {
+                    vec![json!("context_window")]
+                }
+            });
+        model.insert("inherited_model_fields".to_owned(), Value::Array(inherited));
+
+        out.push(json!({
+            "model": Value::Object(model),
+            "profile_metadata": Value::Object(profile_meta),
+        }));
+    }
+    out
+}
+
+/// Prepare conditional headers, fingerprint, and query URL for fetching Codex `/models`.
+pub fn prepare_codex_catalog_request(
+    endpoint: &str,
+    headers: &Map<String, Value>,
+    token: &str,
+    cache: &Map<String, Value>,
+    client_version: &str,
+) -> Value {
+    let mut out_headers = headers.clone();
+    let account_id = header_ci(headers, "chatgpt-account-id");
+    let full_fp = account_fingerprint(&account_id);
+    let fp16 = if full_fp.len() >= 16 {
+        full_fp[..16].to_owned()
+    } else {
+        full_fp
+    };
+    out_headers.insert(
+        "Authorization".to_owned(),
+        Value::String(format!("Bearer {token}")),
+    );
+    out_headers.insert("Accept".to_owned(), json!("application/json"));
+
+    let cached_etag = py_str_or_empty(cache.get("etag"));
+    let version_matches = cache.get("client_version").and_then(Value::as_str) == Some(client_version);
+    let revalidate = !cached_etag.is_empty()
+        && version_matches
+        && !fp16.is_empty()
+        && cache.get("account_fingerprint").and_then(Value::as_str) == Some(fp16.as_str());
+    if revalidate {
+        out_headers.insert("If-None-Match".to_owned(), Value::String(cached_etag));
+    }
+    let url = format!(
+        "{endpoint}?client_version={}",
+        percent_encode_component(client_version)
+    );
+    json!({
+        "url": url,
+        "headers": Value::Object(out_headers),
+        "account_id": account_id,
+        "fingerprint": fp16,
+        "revalidate": revalidate,
+    })
+}
+
+/// Validate and normalize a Codex `/models` HTTP response + registration evidence.
+#[allow(clippy::too_many_arguments)]
+pub fn parse_codex_catalog_response(
+    status_code: i64,
+    content_len: i64,
+    payload: Option<&Value>,
+    cache: &Map<String, Value>,
+    revalidate: bool,
+    fingerprint: &str,
+    resp_headers: &Map<String, Value>,
+    allow_evidence: bool,
+    token: &str,
+    account_id: &str,
+) -> Result<Value, OAuthError> {
+    if status_code == 304 {
+        let cached_models = cache.get("models").and_then(Value::as_array);
+        if cached_models.is_none_or(Vec::is_empty) || !revalidate {
+            return Err(OAuthError::runtime_error(
+                "Codex catalogue returned 304 without a matching client-version cache",
+            ));
+        }
+        return Ok(json!({
+            "rows": cached_models.unwrap(),
+            "etag": py_str_or_empty(cache.get("etag")),
+            "not_modified": true,
+            "account_fingerprint": fingerprint,
+            "evidence": Value::Null,
+        }));
+    }
+    if status_code != 200 {
+        return Err(OAuthError::runtime_error(format!(
+            "Codex catalogue request failed with HTTP {status_code}"
+        )));
+    }
+    if content_len > 4 * 1024 * 1024 {
+        return Err(OAuthError::runtime_error(
+            "Codex catalogue response exceeded 4 MiB",
+        ));
+    }
+    let body = payload.unwrap_or(&Value::Null);
+    let rows = normalise_codex_models(body)?;
+    let evidence = if allow_evidence
+        && !account_id.is_empty()
+        && codex_access_token_account_id(token) == account_id
+    {
+        evaluate_registration_evidence(body, &rows, &account_fingerprint(account_id))
+    } else {
+        None
+    };
+    Ok(json!({
+        "rows": rows,
+        "etag": header_ci(resp_headers, "etag"),
+        "not_modified": false,
+        "account_fingerprint": fingerprint,
+        "evidence": evidence.unwrap_or(Value::Null),
+    }))
+}
+
+/// Validate npm `@openai/codex/latest` HTTP response and return validated semver.
+pub fn parse_npm_codex_version(status_code: i64, payload: Option<&Value>) -> Result<String, OAuthError> {
+    if status_code != 200 {
+        return Err(OAuthError::runtime_error(format!(
+            "npm latest-version request failed with HTTP {status_code}"
+        )));
+    }
+    let version = payload
+        .and_then(Value::as_object)
+        .map(|o| py_str_or_empty(o.get("version")))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if !validate_codex_version_string(&version) {
+        return Err(OAuthError::runtime_error(format!(
+            "npm latest-version payload invalid: {version:?}"
+        )));
+    }
+    Ok(version)
 }
 
 #[cfg(test)]

@@ -1,21 +1,10 @@
-"""Fetch-cache admission, provenance and existing bounded retention.
-
-Only guarded anonymous HTTP sends can certify a shared cache entry. A scoped
-capture joins the adapter's actual sends to Requests' complete redirect
-history; readers and browser/credential providers cannot manufacture that
-history merely by returning a string. The caller certifies each successful
-response whose content contributed to the entry, including an alternate.
-
-This is a cache boundary, not a request guard: every actual send still goes
-through the existing per-hop URL and SSRF checks in fetch.utils.
-"""
+"""Fetch-cache admission, provenance and bounded retention (protocol checks in Rust)."""
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, replace
 import hashlib
 import hmac
 import json
-import re
 import threading
 import time
 from weakref import WeakKeyDictionary
@@ -38,23 +27,17 @@ _proofs_lock = threading.Lock()
 
 
 def current_blocked_url(url, cfg=None):
-    """Apply the canonical ban matcher to call-bound and live process policy.
-
-    The deployment list is mirrored into the package global config; a worker's
-    captured call config may be older. Neither list may weaken the other.
-    """
+    """Apply the canonical ban matcher to call-bound and live process policy."""
     if cfg is None:
         cfg = get_config()
     try:
         call_bans = cfg.skip_domains
-        if (type(call_bans) not in (set, frozenset, list, tuple)
-                or any(type(entry) is not str for entry in call_bans)):
+        if type(call_bans) not in (set, frozenset, list, tuple) or any(type(e) is not str for e in call_bans):
             return 'policy_unavailable'
         from tofu_search import config as config_module
         with config_module._lock:
             deployment = config_module._global_config.skip_domains
-            if (type(deployment) not in (set, frozenset, list, tuple)
-                    or any(type(entry) is not str for entry in deployment)):
+            if type(deployment) not in (set, frozenset, list, tuple) or any(type(e) is not str for e in deployment):
                 return 'policy_unavailable'
             deployment = tuple(deployment)
         return blocked_url(url, call_bans) or blocked_url(url, deployment)
@@ -63,12 +46,6 @@ def current_blocked_url(url, cfg=None):
 
 
 def _policy_identity(cfg=None):
-    """Freeze every config field exactly; unsupported values safely miss.
-
-    Callable ports are compared by object identity and retained strongly for
-    the lifetime of the bounded entry, preventing object-id reuse. No custom
-    equality, deepcopy or string conversion is run on config-owned objects.
-    """
     if cfg is None:
         cfg = get_config()
     refs = []
@@ -79,23 +56,22 @@ def _policy_identity(cfg=None):
         if type(value) in (list, tuple):
             return [freeze(item) for item in value]
         if type(value) in (set, frozenset):
-            items = [freeze(item) for item in value]
-            return sorted(items, key=lambda item: json.dumps(item, sort_keys=True))
-        if type(value) is dict and all(type(key) is str for key in value):
-            return {key: freeze(item) for key, item in value.items()}
+            return sorted((freeze(i) for i in value), key=lambda i: json.dumps(i, sort_keys=True))
+        if type(value) is dict and all(type(k) is str for k in value):
+            return {k: freeze(v) for k, v in value.items()}
         if callable(value):
             refs.append(value)
             return {'callable_ref': len(refs) - 1}
         raise TypeError('unsupported policy identity')
 
     try:
-        data = {field.name: freeze(getattr(cfg, field.name)) for field in fields(cfg)}
+        data = {f.name: freeze(getattr(cfg, f.name)) for f in fields(cfg)}
         from tofu_search import config as config_module
         with config_module._lock:
-            deployment_bans = config_module._global_config.skip_domains
-            if type(deployment_bans) not in (set, frozenset, list, tuple):
+            dep = config_module._global_config.skip_domains
+            if type(dep) not in (set, frozenset, list, tuple):
                 return None
-            data['_deployment_skip_domains'] = freeze(deployment_bans)
+            data['_deployment_skip_domains'] = freeze(dep)
         encoded = json.dumps(data, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
         return hashlib.sha256(encoded).digest(), tuple(refs)
     except Exception:
@@ -108,14 +84,11 @@ def _same_policy(a, b):
 
 
 def _wire_url(url):
-    """Compare Requests-prepared destinations, not a second ban matcher."""
     if not isinstance(url, str) or not url:
         return None
     try:
-        parsed = urlsplit(url)
-        if parsed.scheme.lower() not in ('http', 'https') or not parsed.hostname:
-            return None
-        if parsed.username is not None or parsed.password is not None:
+        p = urlsplit(url)
+        if p.scheme.lower() not in ('http', 'https') or not p.hostname or p.username is not None or p.password is not None:
             return None
         return urldefrag(requests.Request('GET', url).prepare().url).url
     except Exception:
@@ -123,15 +96,10 @@ def _wire_url(url):
 
 
 def _directives(response):
-    """Parse HTTP quoted directive values via pure Rust."""
-    return _rb.call('readers', {
-        'action': 'parse_cache_control',
-        'header': response.headers.get('Cache-Control', '') or '',
-    })
+    return _rb.call('readers', {'action': 'parse_cache_control', 'header': response.headers.get('Cache-Control', '') or ''})
 
 
 def _valid_head_range(response, request, wire_bytes):
-    """Accept only an explicit, coherent zero-based head byte range via pure Rust."""
     return bool(_rb.call('readers', {
         'action': 'valid_head_range',
         'range': request.headers.get('Range', '') or '',
@@ -142,26 +110,13 @@ def _valid_head_range(response, request, wire_bytes):
 
 
 def _complete_body(response, observed_bytes, *, raw_position, consumed_at_send):
-    """Return (proven complete, encoded byte count) for the consumed response.
-
-    Requests yields decoded bytes. Content-Length and Content-Range instead
-    count the encoded representation, so a compressed response also needs a
-    known urllib3 decoder at EOF. Opaque decoders and close-delimited bodies
-    are readable but do not certify a reusable entry.
-    """
     if response._content_consumed is not True:
         return False, None
     length = response.headers.get('Content-Length')
-    if length is not None:
-        if not isinstance(length, str) or not re.fullmatch(r'[0-9]+', length):
-            return False, None
-        length = int(length)
-    transfer = response.headers.get('Transfer-Encoding', '').strip().lower()
-    # urllib3 permits EOF before the final trailer terminator and does not
-    # expose which ending occurred. Its chunk counter also excludes framing.
-    # Close-delimited and chunked bodies therefore remain readable but cannot
-    # currently certify complete cache entries, even when they look normal.
-    if transfer or length is None:
+    if not isinstance(length, str) or not length.isascii() or not length.isdigit():
+        return False, None
+    length = int(length)
+    if response.headers.get('Transfer-Encoding', '').strip().lower():
         return False, None
     raw = response.raw
     if observed_bytes is None and isinstance(response._content, bytes):
@@ -172,29 +127,22 @@ def _complete_body(response, observed_bytes, *, raw_position, consumed_at_send):
     if encoding in ('', 'identity'):
         return observed_bytes == length, observed_bytes
     if (encoding not in ('gzip', 'deflate') or type(raw) is not HTTPResponse
-            or type(raw_position) is not int or raw_position != 0
-            or consumed_at_send is not False):
+            or type(raw_position) is not int or raw_position != 0 or consumed_at_send is not False):
         return False, None
     if (raw.headers.get('Content-Encoding', '').strip().lower() != encoding
             or raw.headers.get('Content-Length') != response.headers.get('Content-Length')):
         return False, None
-    # These decoder details are deliberately optional cache evidence. If a
-    # supported urllib3 release changes them, certify() catches the failure and
-    # skips reuse without breaking package import or the live fetch result.
     from urllib3.response import DeflateDecoder, GzipDecoder
     decoder = raw._decoder
     expected_type = GzipDecoder if encoding == 'gzip' else DeflateDecoder
     if (type(decoder) is not expected_type or not decoder._obj.eof
             or decoder._obj.unused_data or decoder.has_unconsumed_tail):
         return False, None
-    # tell() counts encoded representation bytes for non-chunked reads.
-    # Never compare decoded bytes with an encoded Content-Length.
     wire_bytes = raw.tell()
     return type(wire_bytes) is int and wire_bytes == length, wire_bytes
 
 
 def _freshness(response, received_at):
-    """Return (admitted, expiry) under the origin's stated HTTP freshness via pure Rust."""
     payload = {
         'action': 'evaluate_http_freshness',
         'cache_control': response.headers.get('Cache-Control', '') or '',
@@ -225,7 +173,6 @@ class _ProofData:
 
 
 class FetchCacheProvenance:
-    """Identity-only certificate: copying fields cannot manufacture evidence."""
     __slots__ = ('__weakref__',)
 
     def __init__(self, seal=None):
@@ -266,132 +213,109 @@ class _Send:
 
 class FetchCacheCapture:
     def __init__(self, request_url, rewrite_url, kind):
-        self.request_url = request_url
-        self.rewrite_url = rewrite_url
-        self.kind = kind
+        self.request_url, self.rewrite_url, self.kind = request_url, rewrite_url, kind
         self.policy = _policy_identity()
         self._id = object()
-        self._secret = hmac.digest(
-            b'tofu-fetch-cache-capture', repr(self._id).encode(), 'sha256')
-        self._sends = []
-        self._open = True
+        self._secret = hmac.digest(b'tofu-fetch-cache-capture', repr(self._id).encode(), 'sha256')
+        self._sends, self._open = [], True
 
     def _finish(self, request, response, url, headers, method, body):
         if self._open and isinstance(response, requests.Response):
             raw = response.raw
             try:
-                position = raw.tell() if type(raw) is HTTPResponse else None
+                pos = raw.tell() if type(raw) is HTTPResponse else None
             except Exception:
-                position = None
-            self._sends.append(_Send(request, response, url, headers, response.url,
-                                     response.status_code, tuple(sorted(response.headers.items())),
-                                     raw, position, response._content_consumed,
-                                     method, body, time.time()))
+                pos = None
+            self._sends.append(_Send(
+                request, response, url, headers, response.url, response.status_code,
+                tuple(sorted(response.headers.items())), raw, pos, response._content_consumed,
+                method, body, time.time()))
 
     def certify(self, response, *, start_url=None, kind=None, observed_bytes=None):
-        """Fail closed if an unusual response cannot establish provenance."""
         try:
-            return self._certify(response, start_url=start_url, kind=kind,
-                                 observed_bytes=observed_bytes)
+            return self._certify(response, start_url=start_url, kind=kind, observed_bytes=observed_bytes)
         except Exception:
             return None
 
     def _certify(self, response, *, start_url=None, kind=None, observed_bytes=None):
-        """Certify one response/history against this scope's actual sends.
-
-        ``start_url`` names the alternate for a second contributing request;
-        it defaults to the rewritten document URL. The last response must
-        explicitly permit shared caching. No response from a credentialed,
-        browser, reader, partial-page or unobserved transport is admitted.
-        """
         kind = kind or self.kind
         if (not self._open or _capture.get() is not self or self.kind not in ('page', 'head')
-                or kind not in (self.kind, 'head')
-                or not _same_policy(self.policy, _policy_identity())):
-            return None
-        if not _wire_url(self.request_url) or not _wire_url(self.rewrite_url):
+                or kind not in (self.kind, 'head') or not _same_policy(self.policy, _policy_identity())):
             return None
         start_url = start_url or self.rewrite_url
-        if not isinstance(response, requests.Response) or not _wire_url(start_url):
+        if not (_wire_url(self.request_url) and _wire_url(self.rewrite_url) and _wire_url(start_url)):
             return None
-        history = response.history
-        if not isinstance(history, (list, tuple)):
+        if not isinstance(response, requests.Response) or not isinstance(response.history, (list, tuple)):
             return None
-        chain = [*history, response]
+        chain = [*response.history, response]
         records = []
         for item in chain:
-            candidates = [record for record in self._sends if record.response is item]
-            if len(candidates) != 1:
+            matches = [r for r in self._sends if r.response is item]
+            if len(matches) != 1:
                 return None
-            records.append(candidates[0])
-        # A detached / reordered / incomplete response history is not proof.
-        indices = [self._sends.index(record) for record in records]
+            records.append(matches[0])
+        indices = [self._sends.index(r) for r in records]
         if indices != list(range(indices[0], indices[0] + len(indices))):
             return None
         if indices[0]:
-            previous = self._sends[indices[0] - 1]
-            location = next((value for name, value in previous.response_headers
-                             if name.lower() == 'location'), None)
-            if (previous.response_status in (301, 302, 303, 307, 308) and location
-                    and _wire_url(urljoin(previous.response_url, location)) == _wire_url(records[0].url)):
+            prev = self._sends[indices[0] - 1]
+            loc = next((v for k, v in prev.response_headers if k.lower() == 'location'), None)
+            if (prev.response_status in (301, 302, 303, 307, 308) and loc
+                    and _wire_url(urljoin(prev.response_url, loc)) == _wire_url(records[0].url)):
                 return None
         if _wire_url(start_url) != _wire_url(records[0].url):
             return None
-        # Only the final representation contributes content. Redirect bodies
-        # are not extracted, but every hop remains checked for source/policy.
         last = records[-1]
         complete, wire_bytes = _complete_body(
-            response, observed_bytes, raw_position=last.raw_position,
-            consumed_at_send=last.consumed_at_send)
+            response, observed_bytes, raw_position=last.raw_position, consumed_at_send=last.consumed_at_send)
         if not complete or last.raw is not response.raw:
             return None
-        urls = []
-        expiries = []
-        for index, (item, record) in enumerate(zip(chain, records)):
-            if (not isinstance(item, requests.Response) or item.request is not record.request
-                    or _wire_url(record.url) != _wire_url(item.url)
-                    or _wire_url(record.url) != _wire_url(record.request.url)
-                    or _wire_url(record.response_url) != _wire_url(item.url)
-                    or record.response_status != item.status_code
-                    or tuple(sorted(item.headers.items())) != record.response_headers
-                    or not _wire_url(record.url)):
+        hops = []
+        for idx, (item, rec) in enumerate(zip(chain, records)):
+            w_rec = _wire_url(rec.url)
+            if (not isinstance(item, requests.Response) or item.request is not rec.request or not w_rec
+                    or w_rec != _wire_url(item.url) or w_rec != _wire_url(rec.request.url)
+                    or _wire_url(rec.response_url) != _wire_url(item.url)
+                    or rec.response_status != item.status_code
+                    or tuple(sorted(item.headers.items())) != rec.response_headers
+                    or rec.method != 'GET' or rec.body is not None
+                    or rec.request.method != rec.method or rec.request.body != rec.body
+                    or tuple(sorted(rec.request.headers.items())) != rec.headers):
                 return None
-            if (record.method != 'GET' or record.body is not None
-                    or record.request.method != record.method or record.request.body != record.body
-                    or tuple(sorted(record.request.headers.items())) != record.headers):
-                return None
-            names = {str(name).lower() for name, _value in record.headers}
-            safe_headers = {'user-agent', 'accept', 'accept-language', 'accept-encoding', 'connection'}
-            if kind == 'head':
-                safe_headers.add('range')
-            if names - safe_headers:
-                return None
-            allowed, expiry = _freshness(item, record.received_at)
-            if not allowed:
-                return None
-            if expiry is not None:
-                expiries.append(expiry)
-            # A coherent 206 may represent only the explicitly requested
-            # head, never a complete page or a different byte interval.
-            head_range = (kind == 'head' and index == len(chain) - 1
-                          and item.status_code == 206
-                          and _valid_head_range(item, record.request, wire_bytes))
-            if 'Content-Range' in item.headers and not head_range:
-                return None
-            urls.append(record.url)
-            if index < len(chain) - 1:
-                location = item.headers.get('Location')
-                if (item.status_code not in (301, 302, 303, 307, 308) or not location
-                        or _wire_url(urljoin(item.url, location)) != _wire_url(records[index + 1].url)):
-                    return None
-            elif item.status_code != 200 and not head_range:
-                return None
-        directives = _directives(response)
-        if 'public' not in directives or directives['public'] is not None:
+            hop = {
+                'url': rec.url,
+                'status': int(item.status_code),
+                'request_headers': [[str(k), str(v)] for k, v in rec.headers],
+                'cache_control': item.headers.get('Cache-Control', '') or '',
+                'has_set_cookie': 'Set-Cookie' in item.headers,
+                'has_vary': 'Vary' in item.headers,
+                'received_at': float(rec.received_at),
+                'has_content_range': 'Content-Range' in item.headers,
+                'req_range': rec.request.headers.get('Range', '') or '',
+                'resp_content_range': item.headers.get('Content-Range', '') or '',
+                'resp_content_length': item.headers.get('Content-Length', '') or '',
+            }
+            if 'Age' in item.headers:
+                hop['age'] = str(item.headers.get('Age'))
+            if item.headers.get('Date'):
+                hop['date'] = str(item.headers.get('Date'))
+            if item.headers.get('Expires'):
+                hop['expires'] = str(item.headers.get('Expires'))
+            if idx + 1 < len(chain):
+                loc = item.headers.get('Location') or ''
+                hop['location'] = loc
+                hop['expected_next_wire'] = _wire_url(urljoin(item.url, loc)) or '' if loc else ''
+                hop['actual_next_wire'] = _wire_url(records[idx + 1].url) or ''
+            hops.append(hop)
+        verdict = _rb.call('fetch_ops', {
+            'action': 'verify_cache_certify_chain', 'kind': kind,
+            'wire_bytes': int(wire_bytes) if isinstance(wire_bytes, int) else -1, 'hops': hops,
+        })
+        if not verdict.get('ok'):
             return None
-        return self._mint(_ProofData(self.request_url, self.rewrite_url, tuple(urls),
-                                     kind, self.policy, self._id,
-                                     min(expiries) if expiries else None))
+        return self._mint(_ProofData(
+            self.request_url, self.rewrite_url, tuple(verdict['urls']),
+            kind, self.policy, self._id, verdict.get('valid_until')))
 
     def _mint(self, data):
         proof = _mint_proof(data)
@@ -400,32 +324,23 @@ class FetchCacheCapture:
         return proof
 
     def combine(self, *proofs):
-        """Join independently certified document and alternate chains."""
-        if not self._open or _capture.get() is not self or not proofs or any(not self._owns(proof) for proof in proofs):
+        if not self._open or _capture.get() is not self or not proofs or any(not self._owns(p) for p in proofs):
             return None
         with _proofs_lock:
-            parts = [_secrets.get(proof) for proof in proofs]
-        if (any(part is None for part in parts)
-                or not hmac.compare_digest(self._secret, parts[0])
-                or not all(hmac.compare_digest(parts[0], part) for part in parts)):
+            parts = [_secrets.get(p) for p in proofs]
+        if (any(p is None for p in parts) or not hmac.compare_digest(self._secret, parts[0])
+                or not all(hmac.compare_digest(parts[0], p) for p in parts)):
             return None
-        data = [_proof_data(proof) for proof in proofs]
-        urls = tuple(url for item in data for url in item.source_urls)
-        expiries = [item.valid_until for item in data if item.valid_until is not None]
-        return self._mint(_ProofData(self.request_url, self.rewrite_url, urls,
-                                     self.kind, self.policy, self._id,
-                                     min(expiries) if expiries else None))
+        data = [_proof_data(p) for p in proofs]
+        urls = tuple(u for d in data for u in d.source_urls)
+        expiries = [d.valid_until for d in data if d.valid_until is not None]
+        return self._mint(_ProofData(
+            self.request_url, self.rewrite_url, urls, self.kind, self.policy, self._id,
+            min(expiries) if expiries else None))
 
     def bind_result(self, proof, content):
-        """Bind one admitted extracted text to the observed source proof.
-
-        The source extractor is responsible for deriving this text from the
-        proved response(s); subsequent cache writes cannot substitute another
-        result, even in the same capture.
-        """
         data = _proof_data(proof)
-        if (not self._open or _capture.get() is not self or not self._owns(proof)
-                or not isinstance(content, str) or not content):
+        if not self._open or _capture.get() is not self or not self._owns(proof) or not isinstance(content, str) or not content:
             return None
         return self._mint(replace(data, content_digest=hashlib.sha256(
             content.encode('utf-8', errors='surrogatepass')).digest()))
@@ -433,13 +348,11 @@ class FetchCacheCapture:
     def _owns(self, proof):
         data = _proof_data(proof)
         return (data is not None and data.capture_id is self._id
-                and data.kind in (self.kind, 'head')
-                and _same_policy(data.policy, self.policy))
+                and data.kind in (self.kind, 'head') and _same_policy(data.policy, self.policy))
 
 
 @contextmanager
 def capture_fetch_cache(request_url, rewrite_url, *, kind='page'):
-    """Scope guarded sends for one page/head and its declared alternate."""
     capture = FetchCacheCapture(request_url, rewrite_url, kind)
     token = _capture.set(capture)
     try:
@@ -451,12 +364,10 @@ def capture_fetch_cache(request_url, rewrite_url, *, kind='page'):
 
 
 def begin_cache_send(request):
-    """Snapshot one authorized prepared request just before the transport."""
     capture = _capture.get()
     if capture is None or not capture._open:
         return None
-    return (capture, request, request.url, tuple(sorted(request.headers.items())),
-            request.method, request.body)
+    return (capture, request, request.url, tuple(sorted(request.headers.items())), request.method, request.body)
 
 
 def finish_cache_send(ticket, response):
@@ -476,9 +387,7 @@ class _Entry:
 def _key_url(key):
     if isinstance(key, str):
         return key
-    if isinstance(key, tuple) and key and isinstance(key[0], str):
-        return key[0]
-    return None
+    return key[0] if isinstance(key, tuple) and key and isinstance(key[0], str) else None
 
 
 def _admitted(proof, key, request_url, kind):
@@ -490,23 +399,16 @@ def _admitted(proof, key, request_url, kind):
             or not _same_policy(data.policy, _policy_identity(cfg))):
         return False
     urls = (request_url, data.request_url, data.rewrite_url, *data.source_urls)
-    if any(not _wire_url(url) for url in urls):
+    if any(not _wire_url(u) or urlsplit(u).query for u in urls):
         return False
-    # Any query can itself be a revocable bearer capability, regardless of
-    # its parameter names or an origin's public cache header. The request is
-    # still fetched normally; only process-shared result reuse is refused.
-    if any(urlsplit(url).query for url in urls):
-        return False
-    return not any(current_blocked_url(url, cfg) for url in urls)
+    return not any(current_blocked_url(u, cfg) for u in urls)
 
 
 class _FetchCache:
-    """The existing TTL/capacity cache, with certified public entries only."""
     def __init__(self, ttl=600, max_size=200, name='fetch'):
         self._data, self._lock = {}, threading.Lock()
         self._ttl, self._max, self._name = ttl, max_size, name
-        self._hits = self._misses = self._ttl_expirations = 0
-        self._capacity_evictions = self._puts = 0
+        self._hits = self._misses = self._ttl_expirations = self._capacity_evictions = self._puts = 0
 
     def get(self, url, *, request_url=None, kind='page', diagnostics=None):
         request_url = request_url or _key_url(url)
@@ -516,16 +418,13 @@ class _FetchCache:
                 self._ttl_expirations += 1
                 self._data.pop(url, None)
                 entry = None
-        # Never execute configuration or policy code while holding the cache
-        # lock: even a host-supplied policy value must not deadlock this cache.
         allowed = isinstance(entry, _Entry) and _admitted(entry.provenance, url, request_url, kind)
         with self._lock:
-            if (allowed and self._data.get(url) is entry and entry.expires > time.time()):
+            if allowed and self._data.get(url) is entry and entry.expires > time.time():
                 self._hits += 1
                 if diagnostics is not None:
                     diagnostics.update(dict(entry.diagnostics))
                 return entry.content
-            # Old, superseded or otherwise unverifiable entries are misses.
             self._misses += 1
             return None
 
@@ -539,33 +438,25 @@ class _FetchCache:
                     content.encode('utf-8', errors='surrogatepass')).digest())
                 or not _admitted(provenance, url, proof.request_url, proof.kind)):
             return
-        # Only PDF's existing budget-specific key can retain a partial
-        # extraction, and its partial status must survive every cache hit.
-        partial = bool((diagnostics or {}).get('truncated')
-                       or content.endswith('\n[…truncated]')
-                       or re.search(r'\[\.\.\.truncated at [^\]]+\]\s*$', content))
-        pdf_budget = (isinstance(url, tuple) and len(url) == 3 and url[1] == 'pdf')
-        if partial and not pdf_budget:
+        d = diagnostics or {}
+        decision = _rb.call('fetch_ops', {
+            'action': 'check_cache_put', 'content': content,
+            'diag_truncated': bool(d.get('truncated')),
+            'pdf_budget': isinstance(url, tuple) and len(url) == 3 and url[1] == 'pdf',
+            'strategy': d.get('strategy'), 'alternate_url': d.get('alternate_url'),
+            'now': time.time(), 'ttl': float(self._ttl), 'valid_until': proof.valid_until,
+        })
+        if not decision['admit']:
             return
-        retained_values = {key: diagnostics[key] for key in ('strategy', 'alternate_url')
-                           if diagnostics is not None and key in diagnostics}
-        if partial:
-            retained_values['truncated'] = True
-        retained = tuple(retained_values.items())
-        expiry_at = time.time() + self._ttl
-        if proof.valid_until is not None:
-            expiry_at = min(expiry_at, proof.valid_until)
-        if expiry_at <= time.time():
-            return
+        retained = tuple((k, v) for k, v in decision['retained'])
         with self._lock:
             self._puts += 1
             if len(self._data) >= self._max:
-                def expiry(key):
-                    entry = self._data[key]
-                    return entry.expires if isinstance(entry, _Entry) else 0
-                self._data.pop(min(self._data, key=expiry), None)
+                self._data.pop(
+                    min(self._data, key=lambda k: self._data[k].expires if isinstance(self._data[k], _Entry) else 0),
+                    None)
                 self._capacity_evictions += 1
-            self._data[url] = _Entry(content, expiry_at, provenance, retained)
+            self._data[url] = _Entry(content, decision['expiry_at'], provenance, retained)
 
     @property
     def size(self):

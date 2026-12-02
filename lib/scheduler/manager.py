@@ -1,11 +1,4 @@
-"""Owner-scoped task scheduling backed by the storage Sidecar and pure-Rust
-`tofu-scheduler` engine.
-
-All pure validation, schedule checking, due-task batch evaluation, CRUD payload
-shaping, built-in specifications, and result formatting run exclusively in Rust
-(`tofu-scheduler-cli`). Python owns only worker threads, storage Sidecar I/O,
-and in-process service/process/LLM callbacks.
-"""
+"""Owner-scoped task scheduling backed by storage Sidecar + pure-Rust `tofu-scheduler-cli`."""
 
 from __future__ import annotations
 
@@ -22,19 +15,13 @@ from lib.conversation_sync.execution_identity import ManualDetectAdmission
 from lib.identity import PrincipalContext, require_user_id
 from lib.log import audit_log, get_logger, task_log_tag
 from lib.scheduler.contract import DUE_CLAIM_INTERVAL_SECONDS
-from lib.scheduler.cron import (
-    cron_matches as _default_cron_matches,
-    scheduled_occurrence,
-)
+from lib.scheduler.cron import cron_matches as _default_cron_matches, scheduled_occurrence
 from lib.scheduler.process_runner import run_bounded_process
 
 from ._rust_bridge import call as _rust_call
 
 cron_matches = _default_cron_matches
-
 logger = get_logger(__name__)
-
-_CODE_EXEC_TASK_TYPES = frozenset({'command', 'python'})
 
 
 def _scheduler_client(*, write: bool = False):
@@ -43,7 +30,6 @@ def _scheduler_client(*, write: bool = False):
 
 
 def _scheduler_wire_task(task):
-    """Keep the historical manager contract (tools_config is JSON text)."""
     task = dict(task)
     if isinstance(task.get('tools_config'), (dict, list)):
         task['tools_config'] = json.dumps(task['tools_config'], ensure_ascii=False)
@@ -51,25 +37,17 @@ def _scheduler_wire_task(task):
 
 
 def with_attribution(task: dict, *, user_id: int) -> dict:
-    """Add an agent-created task's creator, purpose and creator state for the owner's views."""
     from lib.scheduler.authority import attribution, creator_state
-
     described = attribution(task)
-    if described is None:
-        return task
-    return {**task, **described, 'creator_state': creator_state(int(user_id), task)}
+    return task if described is None else {**task, **described, 'creator_state': creator_state(int(user_id), task)}
 
 
 def _claim_column(task: dict) -> str:
-    return str(_rust_call('manager.claim_column', {
-        'task': {'task_type': task.get('task_type')},
-    }))
+    return str(_rust_call('manager.claim_column', {'task': {'task_type': task.get('task_type')}}))
 
 
 def _task_owner_user_id(task: dict) -> int:
-    return int(_rust_call('manager.task_owner_user_id', {
-        'task': {'user_id': task.get('user_id')} if 'user_id' in task else {},
-    }))
+    return int(_rust_call('manager.task_owner_user_id', {'task': {'user_id': task.get('user_id')} if 'user_id' in task else {}}))
 
 
 def _allow_code_exec() -> bool:
@@ -83,8 +61,7 @@ def _require_agent_command(command) -> None:
 
 def _require_code_exec_allowed(task_type) -> None:
     _rust_call('manager.require_code_exec_allowed', {
-        'task_type': '' if task_type is None else str(task_type),
-        'allow_code_exec': _allow_code_exec(),
+        'task_type': '' if task_type is None else str(task_type), 'allow_code_exec': _allow_code_exec(),
     })
 
 
@@ -97,34 +74,22 @@ def _require_schedulable_type_change(current_type, new_type) -> None:
 
 
 def validate_schedule(schedule) -> None:
-    """Refuse a malformed/past ``once:`` or a cron matching no date within a year."""
     if not isinstance(schedule, str):
         raise ValueError('Invalid schedule: must be a string')
-    _rust_call('manager.validate_schedule', {
-        'schedule': schedule,
-        'now_iso': datetime.now().isoformat(),
-    })
+    _rust_call('manager.validate_schedule', {'schedule': schedule, 'now_iso': datetime.now().isoformat()})
 
 
 def _task_process_principal(
-    task: dict, *, system_scope: str | None = None,
-    process_principal: PrincipalContext | None = None,
+    task: dict, *, system_scope: str | None = None, process_principal: PrincipalContext | None = None,
 ) -> PrincipalContext:
-    owner_user_id = _task_owner_user_id(task)
-    tenant_id = process_principal.tenant_id if process_principal is not None else None
-    if system_scope is not None:
-        return PrincipalContext.system(
-            subject_id=f'scheduler.{system_scope}',
-            owner_user_id=owner_user_id,
-            tenant_id=tenant_id,
-            scopes={system_scope},
-        )
-    return PrincipalContext.user(
-        subject_id=f'scheduled-user:{owner_user_id}',
-        owner_user_id=owner_user_id,
-        tenant_id=tenant_id,
-        scopes={'agents:scheduler'},
-    )
+    spec = _rust_call('manager.task_principal_spec', {
+        'task': {'user_id': task.get('user_id')} if 'user_id' in task else {},
+        'system_scope': system_scope,
+        'process_tenant_id': process_principal.tenant_id if process_principal is not None else None,
+    })
+    ctor = PrincipalContext.system if spec['kind'] == 'system' else PrincipalContext.user
+    return ctor(subject_id=spec['subject_id'], owner_user_id=spec['owner_user_id'],
+                tenant_id=spec['tenant_id'], scopes=set(spec['scopes']))
 
 
 def _validated_scheduler_process_principal(principal: PrincipalContext) -> PrincipalContext:
@@ -141,9 +106,7 @@ def _application_managed_storage_backups_enabled() -> bool:
     try:
         return resolve_deployment_mode() == 'personal'
     except RuntimeError as exc:
-        logger.error(
-            '[Scheduler] Database backup mode is invalid; disabling '
-            'application-managed backups: %s', exc)
+        logger.error('[Scheduler] Database backup mode is invalid; disabling application-managed backups: %s', exc)
         return False
 
 
@@ -155,44 +118,24 @@ def _storage_backup_timeout_seconds() -> int:
     return storage_backup_timeout_seconds()
 
 
-def _service_router_watchdog_review(task):
-    from lib.router.watchdog.review import run_scheduled_review
-    return run_scheduled_review(task)
-
-
-def _service_proactive_digest(task):
-    from lib.router.proactive.digest import run_digest
-    return run_digest(task)
-
-
-def _service_router_portfolio_review(task):
-    from lib.router.portfolio.review import run_portfolio_review
-    return run_portfolio_review(task)
+def _invoke_service_handler(module_name: str, attr: str, task: dict):
+    import importlib
+    fn = getattr(importlib.import_module(module_name), attr)
+    return fn(task)
 
 
 def _service_proactive_quiet_release(task):
     from lib.router.proactive.held import release_held
-    _released, summary = release_held(int(task['user_id']))
-    return True, summary
-
-
-def _service_project_wake(task):
-    from lib.scheduler.project_wake import run_project_wake
-    return run_project_wake(task)
-
-
-def _service_coordinator_commitment_due(task):
-    from lib.conversations.coordinator_commitments import run_commitment_due
-    return run_commitment_due(task)
+    return True, release_held(int(task['user_id']))[1]
 
 
 _SERVICE_TASK_HANDLERS = {
-    'router_watchdog_review': _service_router_watchdog_review,
-    'proactive_digest': _service_proactive_digest,
-    'router_portfolio_review': _service_router_portfolio_review,
+    'router_watchdog_review': lambda t: _invoke_service_handler('lib.router.watchdog.review', 'run_scheduled_review', t),
+    'proactive_digest': lambda t: _invoke_service_handler('lib.router.proactive.digest', 'run_digest', t),
+    'router_portfolio_review': lambda t: _invoke_service_handler('lib.router.portfolio.review', 'run_portfolio_review', t),
     'proactive_quiet_release': _service_proactive_quiet_release,
-    'project_wake': _service_project_wake,
-    'coordinator_commitment_due': _service_coordinator_commitment_due,
+    'project_wake': lambda t: _invoke_service_handler('lib.scheduler.project_wake', 'run_project_wake', t),
+    'coordinator_commitment_due': lambda t: _invoke_service_handler('lib.conversations.coordinator_commitments', 'run_commitment_due', t),
 }
 _SERVICE_META = _rust_call('manager.service_task_metadata', {})
 _SERVICE_TASK_FAILURES = dict(_SERVICE_META['failures'])
@@ -211,15 +154,11 @@ def _dispatch_service_task(task):
         return False, _SERVICE_TASK_FAILURES.get(task_type, f'{task_type} failed (see logs)')
 
 
-def _run_daily_report_backfill(
-    task: dict, *, process_principal: PrincipalContext | None = None,
-) -> tuple[bool, str]:
+def _run_daily_report_backfill(task: dict, *, process_principal: PrincipalContext | None = None) -> tuple[bool, str]:
     try:
         from lib.daily_report import _backfill_yesterday_if_missing
         summary = _backfill_yesterday_if_missing(
-            principal=_task_process_principal(
-                task, system_scope='reports:maintain', process_principal=process_principal),
-        )
+            principal=_task_process_principal(task, system_scope='reports:maintain', process_principal=process_principal))
         ok, text = _rust_call('manager.daily_report_result', {'summary': summary})
         return bool(ok), str(text)
     except Exception as e:
@@ -249,158 +188,82 @@ class ScheduledTaskManager:
         return _validated_scheduler_process_principal(principal)
 
     def _ensure_default_task(
-        self,
-        *,
-        system_key: str,
-        name: str,
-        schedule: str,
-        command: str,
-        task_type: str,
-        description: str,
-        max_runtime: int,
-        enabled: bool = True,
-        reconcile_enabled: bool = False,
+        self, *, system_key: str, name: str, schedule: str, command: str, task_type: str,
+        description: str, max_runtime: int, enabled: bool = True, reconcile_enabled: bool = False,
     ) -> tuple[dict, bool]:
-        owner_user_id = self._background_principal().require_owner(
-            context='built-in scheduler task')
+        owner = self._background_principal().require_owner(context='built-in scheduler task')
         return self._ensure_keyed_task(
-            owner_user_id, system_key=system_key, name=name, schedule=schedule,
-            command=command, task_type=task_type, description=description,
-            max_runtime=max_runtime, enabled=enabled,
-            reconcile_enabled=reconcile_enabled)
+            owner, system_key=system_key, name=name, schedule=schedule, command=command,
+            task_type=task_type, description=description, max_runtime=max_runtime,
+            enabled=enabled, reconcile_enabled=reconcile_enabled)
 
     def ensure_owner_task(self, *, principal: PrincipalContext, **definition) -> tuple[dict, bool]:
         if not isinstance(principal, PrincipalContext):
             raise TypeError('keyed task installation requires PrincipalContext')
-        owner_user_id = principal.require_owner(context='keyed scheduler task')
+        owner = principal.require_owner(context='keyed scheduler task')
         if not principal.has_scope('agents:scheduler'):
             raise PermissionError('keyed task installation requires agents:scheduler scope')
-        return self._ensure_keyed_task(owner_user_id, **definition)
+        return self._ensure_keyed_task(owner, **definition)
 
     def _ensure_keyed_task(
-        self,
-        owner_user_id: int,
-        *,
-        system_key: str,
-        name: str,
-        schedule: str,
-        command: str,
-        task_type: str,
-        description: str,
-        max_runtime: int,
-        enabled: bool = True,
+        self, owner_user_id: int, *, system_key: str, name: str, schedule: str, command: str,
+        task_type: str, description: str, max_runtime: int, enabled: bool = True,
         reconcile_enabled: bool = False,
     ) -> tuple[dict, bool]:
-        now = datetime.now().isoformat()
-        result = _scheduler_client(write=True).command(
-            'scheduler.task.ensure',
-            {
-                'system_key': system_key,
-                'task_id': f'system-{owner_user_id}-{system_key}',
-                'user_id': owner_user_id,
-                'name': name,
-                'schedule': schedule,
-                'task_type': task_type,
-                'command': command,
-                'description': description,
-                'enabled': bool(enabled),
-                'reconcile_enabled': bool(reconcile_enabled),
-                'notify_on_failure': True,
-                'notify_on_success': False,
-                'max_runtime': max_runtime,
-                'created_at': now,
-                'updated_at': now,
-                'tools_config': {},
-                'condition_kind': 'llm',
-            },
-            f'scheduler.ensure:{system_key}:{uuid.uuid4().hex}',
-        )
+        req = _rust_call('manager.prepare_ensure_keyed_task', {
+            'owner_user_id': int(owner_user_id), 'system_key': system_key, 'name': name,
+            'schedule': schedule, 'command': command, 'task_type': task_type,
+            'description': description, 'max_runtime': int(max_runtime),
+            'enabled': bool(enabled), 'reconcile_enabled': bool(reconcile_enabled),
+            'now_iso': datetime.now().isoformat(), 'cmd_suffix': uuid.uuid4().hex,
+        })
+        result = _scheduler_client(write=True).command(req['operation'], req['payload'], req['command_id'])
         return _scheduler_wire_task(result['task']), bool(result['created'])
 
     def _claim_due_task(self, task: dict, now: datetime) -> bool:
         claimant = self.__dict__.setdefault('_claimant_id', uuid.uuid4().hex)
-        operation, payload, command_id = _rust_call('manager.claim_request', {
-            'task': {'id': task['id'], 'user_id': task['user_id'],
-                     'task_type': task.get('task_type', '')},
-            'now_text': now.isoformat(),
-            'claimant': claimant,
+        op, payload, cmd_id = _rust_call('manager.claim_request', {
+            'task': {'id': task['id'], 'user_id': task['user_id'], 'task_type': task.get('task_type', '')},
+            'now_text': now.isoformat(), 'claimant': claimant,
             'minimum_interval': DUE_CLAIM_INTERVAL_SECONDS,
         })
-        result = _scheduler_client(write=True).command(operation, payload, command_id)
-        return bool(_rust_call('manager.claim_outcome', {'result': result or {}}))
+        res = _scheduler_client(write=True).command(op, payload, cmd_id)
+        return bool(_rust_call('manager.claim_outcome', {'result': res or {}}))
 
     def create_task(
-        self,
-        name,
-        schedule,
-        command,
-        *,
-        principal: PrincipalContext,
-        task_type='command',
-        description='',
-        notify_on_failure=True,
-        notify_on_success=False,
-        max_runtime=300,
-        target_conv_id='',
-        source_conv_id='',
-        tools_config=None,
-        max_executions=0,
-        expires_at='',
-        condition_command='',
-        condition_regex='',
-        task_id=None,
-        creator_grant=None,
+        self, name, schedule, command, *, principal: PrincipalContext, task_type='command',
+        description='', notify_on_failure=True, notify_on_success=False, max_runtime=300,
+        target_conv_id='', source_conv_id='', tools_config=None, max_executions=0,
+        expires_at='', condition_command='', condition_regex='', task_id=None, creator_grant=None,
     ):
-        """Create a new scheduled task."""
         if not isinstance(principal, PrincipalContext):
             raise TypeError('scheduled task creation requires PrincipalContext')
         user_id = principal.require_owner(context='scheduled task creation')
         if not principal.has_scope('agents:scheduler'):
             raise PermissionError('scheduled task creation requires agents:scheduler scope')
-
         task_id = task_id or str(uuid.uuid4())[:12]
         payload = _rust_call('manager.prepare_create_task', {
-            'user_id': int(user_id),
-            'task_id': str(task_id),
-            'name': str(name),
-            'schedule': str(schedule),
-            'command': str(command or ''),
-            'task_type': str(task_type),
-            'description': str(description or ''),
-            'notify_on_failure': bool(notify_on_failure),
-            'notify_on_success': bool(notify_on_success),
-            'max_runtime': int(max_runtime),
-            'target_conv_id': str(target_conv_id or ''),
-            'source_conv_id': str(source_conv_id or ''),
-            'tools_config': dict(tools_config or {}),
-            'max_executions': int(max_executions),
-            'expires_at': str(expires_at or ''),
-            'condition_command': str(condition_command or ''),
-            'condition_regex': str(condition_regex or ''),
-            'creator_grant': creator_grant,
-            'allow_code_exec': _allow_code_exec(),
-            'now_iso': datetime.now().isoformat(),
+            'user_id': int(user_id), 'task_id': str(task_id), 'name': str(name),
+            'schedule': str(schedule), 'command': str(command or ''), 'task_type': str(task_type),
+            'description': str(description or ''), 'notify_on_failure': bool(notify_on_failure),
+            'notify_on_success': bool(notify_on_success), 'max_runtime': int(max_runtime),
+            'target_conv_id': str(target_conv_id or ''), 'source_conv_id': str(source_conv_id or ''),
+            'tools_config': dict(tools_config or {}), 'max_executions': int(max_executions),
+            'expires_at': str(expires_at or ''), 'condition_command': str(condition_command or ''),
+            'condition_regex': str(condition_regex or ''), 'creator_grant': creator_grant,
+            'allow_code_exec': _allow_code_exec(), 'now_iso': datetime.now().isoformat(),
         })
-        result = _scheduler_client(write=True).command('scheduler.task.create', payload, task_id)
-        task = _scheduler_wire_task(result['task'])
-
+        task = _scheduler_wire_task(
+            _scheduler_client(write=True).command('scheduler.task.create', payload, task_id)['task'])
         from lib.scheduler.authority import creator_fields
-        audit_log(
-            'scheduled_task_created',
-            task_id=task_id,
-            task_type=task_type,
-            principal_kind=principal.kind,
-            principal_subject_id=principal.subject_id,
-            owner_user_id=user_id,
-            tenant_id=principal.tenant_id,
-            **creator_fields(task),
-        )
+        audit_log('scheduled_task_created', task_id=task_id, task_type=task_type,
+                  principal_kind=principal.kind, principal_subject_id=principal.subject_id,
+                  owner_user_id=user_id, tenant_id=principal.tenant_id, **creator_fields(task))
         logger.info('✅ Created task "%s" (id=%s, type=%s, schedule=%s, target_conv=%s)',
                     name, task_id, task_type, schedule, target_conv_id or 'N/A')
         return task
 
     def settle_execution(self, execution_task_id, *, user_id, status, now):
-        """Atomically settle only records still naming this owner/executor."""
         from lib.storage import StorageError
         try:
             _rust_call('manager.validate_settle_execution', {'status': status, 'now': now})
@@ -410,95 +273,66 @@ class ScheduledTaskManager:
             'user_id': int(user_id), 'execution_task_id': execution_task_id,
         })
         try:
-            short_circuit = _rust_call('manager.validate_execution_lookup', {'lookup': lookup})
+            plan = _rust_call('manager.finalize_settle_execution', {
+                'user_id': int(user_id), 'execution_task_id': execution_task_id,
+                'status': status, 'now': now, 'lookup': lookup, 'cmd_suffix': uuid.uuid4().hex,
+            })
         except ValueError as exc:
             raise StorageError('database_protocol_error', str(exc)) from exc
-        if short_circuit:
-            return {'changed': 0}
-        return _scheduler_client(write=True).command(
-            'scheduler.task.settle_execution',
-            {'user_id': int(user_id), 'execution_task_id': execution_task_id,
-             'status': status, 'now': now},
-            f'scheduler.settle:{user_id}:{execution_task_id}:{uuid.uuid4().hex}',
-        )
+        if plan['short_circuit']:
+            return plan['result']
+        return _scheduler_client(write=True).command(plan['operation'], plan['payload'], plan['command_id'])
 
     def list_tasks(self, *, user_id: int, include_disabled=False):
-        """List all tasks with Rust-computed next_run, schedule_human, and attribution."""
         from lib.scheduler.authority import creator_state
-
-        rows = _scheduler_client().query(
-            'scheduler.task.list',
-            {'user_id': int(user_id), 'limit': 0, 'enabled_only': not include_disabled},
-        )
-        rows = [_scheduler_wire_task(row) for row in rows]
-        enriched = _rust_call('manager.enrich_listed_tasks', {
-            'rows': rows,
-            'now_iso': datetime.now().isoformat(),
-        })
-        tasks = []
-        for item in enriched:
-            t = item['task']
-            described = item.get('attribution')
-            if described is not None:
-                t = {**t, **described, 'creator_state': creator_state(int(user_id), t)}
-            tasks.append(t)
-        return tasks
+        rows = [_scheduler_wire_task(r) for r in _scheduler_client().query(
+            'scheduler.task.list', {'user_id': int(user_id), 'limit': 0, 'enabled_only': not include_disabled})]
+        enriched = _rust_call('manager.enrich_listed_tasks', {'rows': rows, 'now_iso': datetime.now().isoformat()})
+        return [
+            {**item['task'], **item['attribution'], 'creator_state': creator_state(int(user_id), item['task'])}
+            if item.get('attribution') is not None else item['task']
+            for item in enriched
+        ]
 
     def get_task(self, task_id, *, user_id: int):
-        row = _scheduler_client().query(
-            'scheduler.task.get', {'task_id': task_id, 'user_id': int(user_id)})
+        row = _scheduler_client().query('scheduler.task.get', {'task_id': task_id, 'user_id': int(user_id)})
         return _scheduler_wire_task(row) if row else None
 
     def update_task(self, task_id, *, user_id: int, **kwargs):
-        current = (self.get_task(task_id, user_id=user_id)
-                   if ('command' in kwargs or 'task_type' in kwargs) else None)
+        current = self.get_task(task_id, user_id=user_id) if ('command' in kwargs or 'task_type' in kwargs) else None
         updates = _rust_call('manager.prepare_update_task', {
-            'task_id': str(task_id),
-            'user_id': int(user_id),
-            'kwargs': kwargs,
-            'current': current,
-            'allow_code_exec': _allow_code_exec(),
-            'now_iso': datetime.now().isoformat(),
+            'task_id': str(task_id), 'user_id': int(user_id), 'kwargs': kwargs,
+            'current': current, 'allow_code_exec': _allow_code_exec(), 'now_iso': datetime.now().isoformat(),
         })
         if not updates:
             return False
-        return bool(
-            _scheduler_client(write=True)
-            .command('scheduler.task.update', updates, f'scheduler.update:{task_id}:{uuid.uuid4().hex}')
-            .get('changed')
-        )
+        return bool(_scheduler_client(write=True).command(
+            'scheduler.task.update', updates, f'scheduler.update:{task_id}:{uuid.uuid4().hex}').get('changed'))
 
     def control_task(self, task_id, *, user_id: int, action: str, via: str):
-        """The owner's pause (``disable``), resume (``enable``) or stop (``delete``), audited."""
         from lib.scheduler.authority import creator_fields
-
         if action not in ('disable', 'enable', 'delete'):
             raise ValueError(f'unknown owner control: {action!r}')
         row = self.get_task(task_id, user_id=user_id)
         if row is None:
             return False
         plan = _rust_call('manager.prepare_control_task', {'action': action, 'row': row})
-        scope = plan['scope']
         if plan['mode'] == 'delete':
             changed = self.delete_task(task_id, user_id=user_id)
         elif plan['mode'] == 'update_with_config':
-            changed = self.update_task(
-                task_id, user_id=user_id, enabled=plan['enabled'],
-                tools_config=plan['tools_config'])
+            changed = self.update_task(task_id, user_id=user_id, enabled=plan['enabled'], tools_config=plan['tools_config'])
         else:
             changed = self.update_task(task_id, user_id=user_id, enabled=plan['enabled'])
         if changed:
             audit_log('scheduled_task_controlled', action=action, role='owner',
-                      owner_user_id=int(user_id), task_id=task_id, row_scope=scope,
+                      owner_user_id=int(user_id), task_id=task_id, row_scope=plan['scope'],
                       via=via, outcome='applied', **creator_fields(row))
         return bool(changed)
 
     def delete_task(self, task_id, *, user_id: int):
         changed = _scheduler_client(write=True).command(
-            'scheduler.task.delete',
-            {'task_id': task_id, 'user_id': int(user_id)},
-            f'scheduler.delete:{task_id}:{uuid.uuid4().hex}',
-        )
+            'scheduler.task.delete', {'task_id': task_id, 'user_id': int(user_id)},
+            f'scheduler.delete:{task_id}:{uuid.uuid4().hex}')
         logger.info('🗑️ Deleted task %s', task_id)
         return bool(changed.get('deleted'))
 
@@ -507,205 +341,164 @@ class ScheduledTaskManager:
         if current is None:
             return None
         value = not bool(current.get('enabled')) if enabled is None else bool(enabled)
-        changed = self.update_task(task_id, user_id=user_id, enabled=int(value))
-        return value if changed else None
+        return value if self.update_task(task_id, user_id=user_id, enabled=int(value)) else None
 
     def get_execution_log(self, *, user_id: int, limit=20):
         with self._log_lock:
-            visible = [
-                entry for entry in self._execution_log
-                if int(entry.get('user_id') or 0) == int(user_id)
-            ]
-            return list(visible[-limit:])
+            entries = list(self._execution_log)
+        return _rust_call('manager.filter_execution_log', {
+            'entries': entries, 'user_id': int(user_id), 'limit': int(limit),
+        })
 
     def get_task_history(self, task_id: str, *, user_id: int, limit: int = 20) -> list[dict]:
         if self.get_task(task_id, user_id=user_id) is None:
             return []
-        entries = self.get_execution_log(user_id=user_id, limit=max(1, int(limit)) * 5)
-        return [entry for entry in entries if entry.get('task_id') == task_id][-max(1, int(limit)):]
+        with self._log_lock:
+            entries = list(self._execution_log)
+        return _rust_call('manager.filter_execution_log', {
+            'entries': entries, 'user_id': int(user_id), 'task_id': task_id, 'limit': max(1, int(limit)),
+        })
 
-    # ── Task Execution ──
-
-    def _daily_probe_principal(
-        self, task: dict, *, caller: PrincipalContext | None = None,
-    ) -> PrincipalContext:
+    def _daily_probe_principal(self, task: dict, *, caller: PrincipalContext | None = None) -> PrincipalContext:
         worker = self._background_principal()
         owner = worker.require_owner(context='scheduled provider probe')
         if require_user_id(task.get('user_id'), context='provider probe row') != owner:
             raise PermissionError('provider probe row does not belong to the scheduler owner')
-        if caller is not None:
-            if (caller.kind != 'user' or caller.owner_user_id != owner
-                    or caller.tenant_id != worker.tenant_id):
-                raise PermissionError('provider probe caller does not match the scheduler owner and tenant')
+        if caller is not None and (caller.kind != 'user' or caller.owner_user_id != owner or caller.tenant_id != worker.tenant_id):
+            raise PermissionError('provider probe caller does not match the scheduler owner and tenant')
         return _task_process_principal(task, system_scope='providers', process_principal=worker)
 
-    def _execute_task(self, task, *, detect_principal: PrincipalContext | None = None,
-                      detect_cancel_event=None):
-        """Execute a single task. Returns (success, result_text)."""
+    def _execute_task(self, task, *, detect_principal: PrincipalContext | None = None, detect_cancel_event=None):
+        import lib as _lib
         from lib.project_mod.command_log import command_identity, command_log_fields
+        from lib.scheduler.authority import read_grant
 
-        task_type = task['task_type']
-        command = task['command']
-        max_runtime = task.get('max_runtime', 300)
-        process_principal = getattr(self, '_process_principal', None)
+        task_type, command, max_runtime = task['task_type'], task['command'], task.get('max_runtime', 300)
+        pp = getattr(self, '_process_principal', None)
+        logger.info('[Scheduler] Executing task id=%s type=%s %s', task.get('id', '?'), task_type, command_log_fields(command))
 
-        logger.info('[Scheduler] Executing task id=%s type=%s %s',
-                    task.get('id', '?'), task_type, command_log_fields(command))
-
-        if task_type == 'storage_backup' and not _application_managed_storage_backups_enabled():
-            logger.warning(
-                '[Scheduler] Blocked application-managed database maintenance '
-                'task type=%s id=%s on this deployment', task_type, task.get('id', '?'))
-            return (False, 'Blocked: application-managed database backups are unavailable on this deployment.')
-
-        if task_type in _CODE_EXEC_TASK_TYPES:
-            if not _allow_code_exec():
-                logger.warning('[Scheduler] Blocked %s task "%s" — SCHEDULER_ALLOW_CODE_EXEC is off',
-                               task_type, task.get('name', '?'))
-                return False, 'Blocked: code execution disabled on this deployment.'
-            command_bytes, command_sha256 = command_identity(command)
-            audit_log('scheduled_code_exec', task_id=task.get('id', '?'),
-                      task_name=task.get('name', '?'), task_type=task_type,
-                      command_bytes=command_bytes, command_sha256=command_sha256)
-            from lib.scheduler.authority import read_grant
-            grant = read_grant(task)
-            cwd = grant.get('workspace') if grant is not None else None
-            if cwd is not None and not os.path.isdir(cwd):
-                return False, (
-                    f'The creator\'s workspace {cwd} no longer exists; nothing ran. The owner or '
-                    'the creator\'s lead can delete this task, or an agent holding code execution '
-                    'can schedule it again from its own project.')
+        grant = read_grant(task) if task_type in ('command', 'python') else None
+        cwd = grant.get('workspace') if grant is not None else None
+        plan = _rust_call('manager.plan_task_execution', {
+            'task_type': str(task_type), 'task_id': str(task.get('id', '?')), 'task_name': str(task.get('name', '?')),
+            'allow_code_exec': _allow_code_exec(),
+            'backups_enabled': _application_managed_storage_backups_enabled() if task_type == 'storage_backup' else True,
+            'optimizer_enabled': bool(getattr(_lib, 'OPTIMIZER_ENABLED', True)),
+            'grant_workspace': cwd, 'workspace_exists': True if cwd is None else os.path.isdir(cwd),
+            'service_task_types': list(_SERVICE_TASK_HANDLERS),
+        })
+        action = plan['action']
+        if action == 'return':
+            if plan.get('log_message'):
+                getattr(logger, plan.get('log_level', 'info'))('%s', plan['log_message'])
+            return bool(plan['ok']), str(plan['text'])
+        if action == 'code_exec':
+            cbytes, csha = command_identity(command)
+            audit_log('scheduled_code_exec', task_id=task.get('id', '?'), task_name=task.get('name', '?'),
+                      task_type=task_type, command_bytes=cbytes, command_sha256=csha)
             try:
-                if task_type == 'command':
-                    from lib.compat import get_shell_args
-                    argv = get_shell_args(command)
-                else:
-                    argv = [sys.executable, '-c', command]
-                execution = run_bounded_process(
-                    argv, max_runtime=max_runtime, job_id=str(task.get('id') or ''),
-                    job_type=task_type,
-                    principal=_task_process_principal(task, process_principal=process_principal),
-                    cwd=cwd, cancel_event=getattr(self, '_stop_event', None),
-                )
+                from lib.compat import get_shell_args
+                argv = get_shell_args(command) if task_type == 'command' else [sys.executable, '-c', command]
+                ex = run_bounded_process(
+                    argv, max_runtime=max_runtime, job_id=str(task.get('id') or ''), job_type=task_type,
+                    principal=_task_process_principal(task, process_principal=pp),
+                    cwd=cwd, cancel_event=getattr(self, '_stop_event', None))
                 ok, text = _rust_call('manager.format_code_output', {
-                    'task_type': task_type,
-                    'stdout': execution.stdout or '',
-                    'stderr': execution.stderr or '',
-                    'returncode': -1 if execution.returncode is None else int(execution.returncode),
-                    'error': execution.error or None,
+                    'task_type': task_type, 'stdout': ex.stdout or '', 'stderr': ex.stderr or '',
+                    'returncode': -1 if ex.returncode is None else int(ex.returncode), 'error': ex.error or None,
                 })
                 return bool(ok), str(text)
             except Exception as e:
-                logger.error('[Scheduler] %s task failed %s: %s',
-                             task_type.capitalize(), command_log_fields(command), e, exc_info=True)
-                return (False, 'Command execution error (see logs)'
-                        if task_type == 'command' else 'Python execution error (see logs)')
-
-        if task_type == 'prompt':
+                logger.error('[Scheduler] %s task failed %s: %s', task_type.capitalize(), command_log_fields(command), e, exc_info=True)
+                return False, str(plan['error_text'])
+        if action == 'prompt':
             try:
                 from lib.llm_dispatch import smart_chat
-                content, _usage = smart_chat(
-                    messages=[{'role': 'user', 'content': command}],
-                    max_tokens=4096,
-                    owner_user_id=_task_owner_user_id(task),
-                    log_prefix='[Scheduler]',
-                )
+                content, _ = smart_chat(messages=[{'role': 'user', 'content': command}], max_tokens=4096,
+                                        owner_user_id=_task_owner_user_id(task), log_prefix='[Scheduler]')
                 return True, content
             except Exception as e:
-                logger.error('[Scheduler] Prompt task failed %s: %s',
-                             command_log_fields(command), e, exc_info=True)
+                logger.error('[Scheduler] Prompt task failed %s: %s', command_log_fields(command), e, exc_info=True)
                 return False, 'Prompt execution error (see logs)'
-
-        if task_type == 'storage_backup':
+        if action == 'storage_backup':
             try:
                 summary = _scheduler_client().maintenance('system.backup', deadline=float(max_runtime))
-                result = str(_rust_call('manager.format_storage_backup', {'summary': summary}))
-                logger.info(
-                    '[Scheduler] storage backup published: %s; durable_sequence=%s elapsed_ms=%s',
-                    result, summary.get('durable_sequence'), summary.get('elapsed_ms'))
-                return True, result
+                res = str(_rust_call('manager.format_storage_backup', {'summary': summary}))
+                logger.info('[Scheduler] storage backup published: %s; durable_sequence=%s elapsed_ms=%s',
+                            res, summary.get('durable_sequence'), summary.get('elapsed_ms'))
+                return True, res
             except Exception as e:
                 logger.error('[Scheduler] storage backup task failed: %s', e, exc_info=True)
                 return False, f'Storage backup error: {e}'
-
-        if task_type == 'storage_reclaim':
+        if action == 'storage_reclaim':
             try:
-                result = _scheduler_client(write=True).command(
-                    'system.reclaim', {}, None, priority='maintenance', deadline=float(max_runtime))
-                return True, str(_rust_call('manager.format_storage_reclaim', {'result': result}))
+                raw = _scheduler_client(write=True).command('system.reclaim', {}, None, priority='maintenance', deadline=float(max_runtime))
+                return True, str(_rust_call('manager.format_storage_reclaim', {'result': raw}))
             except Exception as e:
                 logger.error('[Scheduler] storage reclaim task failed: %s', e, exc_info=True)
                 return False, f'Storage reclaim error: {e}'
-
-        if task_type == 'provider_probe_daily':
+        if action == 'provider_probe_daily':
             try:
-                principal = detect_principal or self._daily_probe_principal(task)
                 from lib.model_routing.probe_automation import run_daily_probe
                 summary = run_daily_probe(
-                    principal=principal, max_runtime=max_runtime,
+                    principal=detect_principal or self._daily_probe_principal(task), max_runtime=max_runtime,
                     cancel_event=detect_cancel_event or getattr(self, '_stop_event', None))
                 return True, str(_rust_call('manager.sorted_json_result', {'summary': summary}))
             except Exception:
                 logger.exception('[Scheduler] daily provider probe failed')
                 return False, 'Daily provider probe failed; recommendations not applied (see logs)'
-
-        if task_type == 'model_intelligence_daily':
+        if action == 'model_intelligence_daily':
             try:
                 from lib.model_catalog.auto_update import run_model_intelligence_update
                 summary = run_model_intelligence_update(
-                    principal=_task_process_principal(
-                        task, system_scope='providers', process_principal=process_principal),
+                    principal=_task_process_principal(task, system_scope='providers', process_principal=pp),
                     max_runtime=max_runtime)
                 return True, str(_rust_call('manager.sorted_json_result', {'summary': summary}))
             except Exception:
                 logger.exception('[Scheduler] model intelligence update failed')
                 return False, 'Model intelligence update failed (see logs)'
-
-        if task_type == 'daily_report_backfill':
-            return _run_daily_report_backfill(task, process_principal=process_principal)
-
-        if task_type == 'reserve_reclaim':
+        if action == 'daily_report_backfill':
+            return _run_daily_report_backfill(task, process_principal=pp)
+        if action == 'reserve_reclaim':
             try:
                 from lib.billing.wallet_janitor import sweep_stale_reserves
-                summary = sweep_stale_reserves()
-                return True, str(_rust_call('manager.format_reserve_reclaim', {'result': summary}))
+                return True, str(_rust_call('manager.format_reserve_reclaim', {'result': sweep_stale_reserves()}))
             except Exception as e:
                 logger.error('[Scheduler] reserve_reclaim task failed: %s', e, exc_info=True)
                 return False, 'Reserve reclaim error (see logs)'
-
-        if task_type == 'optimizer':
+        if action == 'optimizer':
             try:
-                import lib as _lib
-                if not getattr(_lib, 'OPTIMIZER_ENABLED', True):
-                    logger.info('[Scheduler] Optimizer task skipped — OPTIMIZER_ENABLED=False')
-                    return True, 'skipped (optimizer disabled in Settings)'
                 from lib.optimizer import run_once
-                summary = run_once(
-                    principal=_task_process_principal(
-                        task, system_scope='optimizer:maintain', process_principal=process_principal),
-                    dry_run=False)
+                summary = run_once(principal=_task_process_principal(task, system_scope='optimizer:maintain', process_principal=pp), dry_run=False)
                 return True, str(_rust_call('manager.format_optimizer_summary', {'summary': summary}))
             except Exception as e:
                 logger.error('[Scheduler] Optimizer task failed: %s', e, exc_info=True)
                 return False, 'Optimizer execution error (see logs)'
+        return _dispatch_service_task(task)
 
-        if task_type in _SERVICE_TASK_HANDLERS:
-            return _dispatch_service_task(task)
+    def _record_run(self, task_ref: dict, success: bool, result: str, now_text: str, log_fmt: str) -> None:
+        rec = _rust_call('manager.prepare_run_record', {
+            'task': task_ref, 'success': bool(success), 'result': result, 'now_text': now_text,
+        })
+        _scheduler_client(write=True).command(rec['operation'], rec['payload'], rec['command_id'])
+        logger.info(log_fmt, '✅' if success else '❌', task_ref['name'], rec['preview'])
+        self._append_execution_log(rec['log_entry'])
 
-        return False, f'Unknown task type: {task_type}'
-
-    def run_task_now(self, task_id, *, user_id: int, principal: PrincipalContext | None = None,
-                     manual_detect_admission: ManualDetectAdmission | None = None,
-                     detect_only=False, detect_cancel_event=None):
-        """Manually trigger a task; Detect also requires exact action admission."""
+    def run_task_now(
+        self, task_id, *, user_id: int, principal: PrincipalContext | None = None,
+        manual_detect_admission: ManualDetectAdmission | None = None, detect_only=False, detect_cancel_event=None,
+    ):
         task = self.get_task(task_id, user_id=user_id)
         if not task:
             return None, 'Task not found'
-
-        detect = task['task_type'] == 'provider_probe_daily'
-        if detect_only and (not detect or task.get('system_key') != 'daily-provider-probe'):
+        plan = _rust_call('manager.plan_run_task_now', {
+            'task': {'task_type': task['task_type'], 'system_key': task.get('system_key')},
+            'detect_only': bool(detect_only), 'now_iso': datetime.now().isoformat(),
+        })
+        if not plan['found']:
             return None, 'Task not found'
-        if detect:
+        detect_principal = None
+        if plan['detect']:
             if (not isinstance(principal, PrincipalContext)
                     or not isinstance(manual_detect_admission, ManualDetectAdmission)
                     or manual_detect_admission.principal != principal):
@@ -715,62 +508,40 @@ class ScheduledTaskManager:
                 detect_principal = self._daily_probe_principal(task, caller=principal)
             except (PermissionError, RuntimeError, ValueError):
                 return None, 'Task not found'
-
-        logger.info('▶️ Running task "%s" (manual trigger)', task['name'])
-        # One owner-triggered run is its own occurrence: a second click must
-        # execute again even inside the cron slot a scheduled run used.
-        task['_occurrence'] = 'manual:' + datetime.now().isoformat()
-        if detect:
             if detect_cancel_event is not None and detect_cancel_event.is_set():
                 return None, 'Task not found'
-            kwargs = {'detect_cancel_event': detect_cancel_event} if detect_cancel_event is not None else {}
-            success, result = self._execute_task(task, detect_principal=detect_principal, **kwargs)
+        logger.info('▶️ Running task "%s" (manual trigger)', task['name'])
+        task['_occurrence'] = plan['occurrence']
+        if plan['detect']:
+            kw = {'detect_cancel_event': detect_cancel_event} if detect_cancel_event is not None else {}
+            success, result = self._execute_task(task, detect_principal=detect_principal, **kw)
         else:
             success, result = self._execute_task(task)
-
-        now = datetime.now().isoformat()
-        client = _scheduler_client(write=True)
         if detect_cancel_event is not None and detect_cancel_event.is_set():
             return False, 'Detect relay authority ended; no scheduler result recorded.'
-        task_ref = {'id': task_id, 'user_id': int(user_id), 'name': task['name']}
-        op, payload, cmd_id = _rust_call('manager.run_result_request', {
-            'task': task_ref, 'success': bool(success), 'result': result, 'now_text': now,
-        })
-        client.command(op, payload, cmd_id)
-        logger.info('%s Task "%s" → %s', '✅' if success else '❌', task['name'], result[:200])
-        entry = _rust_call('manager.execution_log_entry', {
-            'task': task_ref, 'success': bool(success), 'result': result, 'now_text': now,
-        })
-        self._append_execution_log(entry)
+        self._record_run({'id': task_id, 'user_id': int(user_id), 'name': task['name']},
+                         success, result, datetime.now().isoformat(), '%s Task "%s" → %s')
         return success, result
 
-    # ── Background Scheduler ──
-
     def _queue_startup_task(self, task_id: str) -> None:
-        maintenance_lock = getattr(self, '_maintenance_lock', None)
-        if maintenance_lock is None:
-            maintenance_lock = self._maintenance_lock = threading.Lock()
-        with maintenance_lock:
-            if not hasattr(self, '_startup_task_ids'):
-                self._startup_task_ids = set()
-            self._startup_task_ids.add(str(task_id))
+        lock = self.__dict__.setdefault('_maintenance_lock', threading.Lock())
+        with lock:
+            self.__dict__.setdefault('_startup_task_ids', set()).add(str(task_id))
 
     def _take_startup_tasks(self) -> set[str]:
-        maintenance_lock = getattr(self, '_maintenance_lock', None)
-        if maintenance_lock is None:
+        lock = getattr(self, '_maintenance_lock', None)
+        if lock is None:
             return set()
-        with maintenance_lock:
+        with lock:
             return set(getattr(self, '_startup_task_ids', set()))
 
     def _complete_startup_task(self, task_id: str) -> None:
-        maintenance_lock = getattr(self, '_maintenance_lock', None)
-        if maintenance_lock is None:
-            return
-        with maintenance_lock:
-            getattr(self, '_startup_task_ids', set()).discard(str(task_id))
+        lock = getattr(self, '_maintenance_lock', None)
+        if lock is not None:
+            with lock:
+                getattr(self, '_startup_task_ids', set()).discard(str(task_id))
 
     def _dispatch_claimed_task(self, task: dict) -> bool:
-        """Run one claimed occurrence on its task's own thread, single-flight."""
         task_id = str(task['id'])
         with self._maintenance_lock:
             existing = self._run_threads.get(task_id)
@@ -780,129 +551,79 @@ class ScheduledTaskManager:
                 return False
 
             def run_until_no_rerun() -> None:
-                occurrence = dict(task)
+                occ = dict(task)
                 while True:
                     try:
-                        self._run_claimed_task(occurrence)
+                        self._run_claimed_task(occ)
                     except Exception as exc:
-                        logger.error('[Scheduler] scheduled task %s failed outside result recording: %s',
-                                     task_id, exc, exc_info=True)
+                        logger.error('[Scheduler] scheduled task %s failed outside result recording: %s', task_id, exc, exc_info=True)
                     with self._maintenance_lock:
-                        occurrence = self._pending_reruns.pop(task_id, None)
-                        if occurrence is None or self._stop_event.is_set():
+                        occ = self._pending_reruns.pop(task_id, None)
+                        if occ is None or self._stop_event.is_set():
                             if self._run_threads.get(task_id) is threading.current_thread():
                                 self._run_threads.pop(task_id, None)
-                            if occurrence is not None:
+                            if occ is not None:
                                 logger.info('[Scheduler] task %s rerun dropped: the scheduler is stopping', task_id)
                             return
 
-            tname = str(_rust_call('manager.thread_name', {'task_id': task_id}))
-            thread = threading.Thread(target=run_until_no_rerun, name=tname, daemon=True)
-            self._run_threads[task_id] = thread
-            thread.start()
+            t = threading.Thread(target=run_until_no_rerun, name=str(_rust_call('manager.thread_name', {'task_id': task_id})), daemon=True)
+            self._run_threads[task_id] = t
+            t.start()
             return True
 
     def _run_claimed_task(self, task: dict) -> None:
         kind = _rust_call('manager.run_claimed_kind', {'task_type': str(task.get('task_type') or '')})
-        if kind == 'proactive':
-            self._run_proactive_poll(task)
-        else:
-            self._run_and_record(task)
+        (self._run_proactive_poll if kind == 'proactive' else self._run_and_record)(task)
 
     def _check_and_run_due_tasks(self):
-        """Check all enabled tasks via Rust batch evaluation and dispatch due work."""
         now = datetime.now()
-        tasks = _scheduler_client().query('scheduler.task.list_all', {'limit': 0, 'enabled_only': True})
-        tasks = [dict(_scheduler_wire_task(task)) for task in tasks]
-        startup_task_ids = self._take_startup_tasks()
+        tasks = [dict(_scheduler_wire_task(t)) for t in _scheduler_client().query('scheduler.task.list_all', {'limit': 0, 'enabled_only': True})]
         actions = _rust_call('manager.evaluate_due_tasks', {
-            'tasks': [
-                {
-                    'id': t.get('id'),
-                    'schedule': t.get('schedule', ''),
-                    'task_type': t.get('task_type', ''),
-                    'run_count': t.get('run_count', 0),
-                    'last_run': t.get('last_run'),
-                    'last_poll_at': t.get('last_poll_at'),
-                }
-                for t in tasks
-            ],
-            'startup_task_ids': sorted(startup_task_ids),
-            'now_iso': now.isoformat(),
+            'tasks': [{k: t.get(k) for k in ('id', 'schedule', 'task_type', 'run_count', 'last_run', 'last_poll_at')} for t in tasks],
+            'startup_task_ids': sorted(self._take_startup_tasks()), 'now_iso': now.isoformat(),
         })
         if cron_matches is not _default_cron_matches:
-            patched_actions = [a for a in actions if a['kind'] not in ('cron_due', 'cron_invalid')]
-            handled = {a['index'] for a in patched_actions}
-            for idx, task in enumerate(tasks):
-                if idx in handled:
-                    continue
-                sched = str(task.get('schedule') or '')
-                if sched.startswith('once:'):
+            patched = [a for a in actions if a['kind'] not in ('cron_due', 'cron_invalid')]
+            handled = {a['index'] for a in patched}
+            for idx, t in enumerate(tasks):
+                sched = str(t.get('schedule') or '')
+                if idx in handled or sched.startswith('once:'):
                     continue
                 try:
                     if cron_matches(sched, now):
-                        patched_actions.append({'index': idx, 'kind': 'cron_due'})
+                        patched.append({'index': idx, 'kind': 'cron_due'})
                 except Exception as exc:
-                    patched_actions.append({
-                        'index': idx, 'kind': 'cron_invalid', 'schedule': sched, 'error': str(exc),
-                    })
-            patched_actions.sort(key=lambda item: item['index'])
-            actions = patched_actions
+                    patched.append({'index': idx, 'kind': 'cron_invalid', 'schedule': sched, 'error': str(exc)})
+            actions = sorted(patched, key=lambda item: item['index'])
         for action in actions:
-            task = tasks[action['index']]
-            kind = action['kind']
+            task, kind = tasks[action['index']], action['kind']
             try:
-                if kind == 'startup_claim':
-                    claimed = self._claim_due_task(task, now)
-                    self._complete_startup_task(str(task['id']))
-                    if claimed:
-                        task['_occurrence'] = scheduled_occurrence(
-                            task["schedule"], now)
-                        self._dispatch_claimed_task(task)
-                elif kind == 'once_invalid':
-                    logger.warning('[Scheduler] invalid once: schedule for task %s: %s — skipping',
-                                   task.get('id', '?'), action.get('schedule', ''))
-                elif kind == 'once_due':
-                    if self._claim_due_task(task, now):
-                        task['_occurrence'] = scheduled_occurrence(
-                            task['schedule'], now)
-                        self._dispatch_claimed_task(task)
-                        self.toggle_task(task['id'], user_id=int(task['user_id']), enabled=False)
+                if kind == 'once_invalid':
+                    logger.warning('[Scheduler] invalid once: schedule for task %s: %s — skipping', task.get('id', '?'), action.get('schedule', ''))
                 elif kind == 'cron_invalid':
-                    logger.debug('[Scheduler] invalid cron expression for task %s: %s (%s)',
-                                 task.get('id', '?'), action.get('schedule', ''), action.get('error', ''))
-                elif kind == 'cron_due':
-                    if self._claim_due_task(task, now):
-                        task['_occurrence'] = scheduled_occurrence(
-                            task['schedule'], now)
+                    logger.debug('[Scheduler] invalid cron expression for task %s: %s (%s)', task.get('id', '?'), action.get('schedule', ''), action.get('error', ''))
+                else:
+                    claimed = self._claim_due_task(task, now)
+                    if kind == 'startup_claim':
+                        self._complete_startup_task(str(task['id']))
+                    if claimed:
+                        task['_occurrence'] = action.get('occurrence') or scheduled_occurrence(task['schedule'], now)
                         self._dispatch_claimed_task(task)
+                        if kind == 'once_due':
+                            self.toggle_task(task['id'], user_id=int(task['user_id']), enabled=False)
             except Exception as error:
                 from lib.storage import StorageError
                 if isinstance(error, StorageError) and error.retryable:
-                    logger.warning(
-                        '[Scheduler] due task %s failed on a transient storage '
-                        'error; continuing with the remaining due tasks: %s: %s',
-                        task.get('id', '?'), type(error).__name__, error)
+                    logger.warning('[Scheduler] due task %s failed on a transient storage error; continuing with the remaining due tasks: %s: %s',
+                                   task.get('id', '?'), type(error).__name__, error)
                 else:
-                    logger.error(
-                        '[Scheduler] due task %s failed; continuing with the '
-                        'remaining due tasks: %s', task.get('id', '?'), error, exc_info=True)
+                    logger.error('[Scheduler] due task %s failed; continuing with the remaining due tasks: %s', task.get('id', '?'), error, exc_info=True)
 
     def _run_and_record(self, task):
-        """Run task and record result in DB."""
         logger.info('▶️ Running scheduled task "%s"', task['name'])
         success, result = self._execute_task(task)
-        now = datetime.now().isoformat()
-        task_ref = {'id': task['id'], 'user_id': task['user_id'], 'name': task.get('name', '')}
-        op, payload, cmd_id = _rust_call('manager.run_result_request', {
-            'task': task_ref, 'success': bool(success), 'result': str(result), 'now_text': now,
-        })
-        _scheduler_client(write=True).command(op, payload, cmd_id)
-        logger.info('%s "%s" → %s', '✅' if success else '❌', task['name'], str(result)[:200])
-        entry = _rust_call('manager.execution_log_entry', {
-            'task': task_ref, 'success': bool(success), 'result': str(result), 'now_text': now,
-        })
-        self._append_execution_log(entry)
+        self._record_run({'id': task['id'], 'user_id': task['user_id'], 'name': task.get('name', '')},
+                         success, str(result), datetime.now().isoformat(), '%s "%s" → %s')
 
     def _append_execution_log(self, entry):
         with self._log_lock:
@@ -911,86 +632,71 @@ class ScheduledTaskManager:
                 self._execution_log = self._execution_log[-50:]
 
     def _run_proactive_poll(self, task):
-        """Run the proactive agent poll→decide→execute cycle for task_type='agent'."""
         from lib.scheduler.proactive import (
             apply_reconcile_poll, evaluate_condition_predicate, execute_proactive_task,
             gather_system_status, is_task_executing, poll_decision, predicate_status,
             record_poll, should_auto_disable,
         )
-
-        task_id = task['id']
-        user_id = int(task['user_id'])
+        task_id, user_id = task['id'], int(task['user_id'])
         pfx = f'[Proactive:{task_log_tag(task_id)}]'
-
         if should_auto_disable(task):
             self.update_task(task_id, user_id=user_id, enabled=False)
             logger.info('%s Auto-disabled (max_executions or expired)', pfx)
             return
         if is_task_executing(task):
-            logger.debug('%s Skipping poll — previous execution still running (task_id=%s)',
-                         pfx, task.get('last_execution_task_id', '?'))
+            logger.debug('%s Skipping poll — previous execution still running (task_id=%s)', pfx, task.get('last_execution_task_id', '?'))
             return
-
         kind = task.get('condition_kind', 'llm')
         logger.info('%s Starting poll #%d (kind=%s)', pfx, task.get('poll_count', 0) + 1, kind)
         status_snapshot = gather_system_status(task)
-        pred = None
-        if kind in ('code', 'hybrid'):
-            pred = evaluate_condition_predicate(task)
+        pred = evaluate_condition_predicate(task) if kind in ('code', 'hybrid') else None
+        if pred is not None:
             status_snapshot += predicate_status(pred)
-
-        tier, predicate_matched, llm_agreed = 'llm', -1, -1
-        tokens_used = 0
+        outcome, llm_act, llm_reason, tokens_used = None, False, '', 0
         if kind == 'code':
             outcome = apply_reconcile_poll(task, pred, llm_ready=None, llm_available=False)
-            should_act, reason = outcome.authoritative_ready, outcome.note
-            tier, predicate_matched, llm_agreed = outcome.tier, outcome.predicate_matched, outcome.llm_agreed
         else:
-            should_act, reason, tokens_used = poll_decision(task, status_snapshot=status_snapshot)
+            llm_act, llm_reason, tokens_used = poll_decision(task, status_snapshot=status_snapshot)
             if kind == 'hybrid':
-                llm_ok = not str(reason).startswith(('Parse error', 'LLM error'))
-                outcome = apply_reconcile_poll(task, pred, llm_ready=should_act, llm_available=llm_ok)
-                should_act = outcome.authoritative_ready
-                reason = f'{reason} [{outcome.note}]'
-                tier, predicate_matched, llm_agreed = outcome.tier, outcome.predicate_matched, outcome.llm_agreed
-
-        decision = 'act' if should_act else 'skip'
+                llm_ok = not str(llm_reason).startswith(('Parse error', 'LLM error'))
+                outcome = apply_reconcile_poll(task, pred, llm_ready=llm_act, llm_available=llm_ok)
         now = datetime.now().isoformat()
         current = self.get_task(task_id, user_id=user_id) or {}
-        poll_fields = _rust_call('proactive.poll_update_fields', {
-            'decision': decision, 'reason': reason, 'now_text': now,
-            'current': {'poll_count': current.get('poll_count', 0)},
+        fin = _rust_call('proactive.finalize_proactive_poll', {
+            'task_id': task_id, 'user_id': user_id, 'kind': kind,
+            'reconcile_outcome': outcome.__dict__ if outcome is not None else None,
+            'llm_should_act': bool(llm_act), 'llm_reason': str(llm_reason),
+            'tokens_used': int(tokens_used), 'status_snapshot': status_snapshot,
+            'now_iso': now, 'current_poll_count': int(current.get('poll_count', 0) or 0),
         })
-        self.update_task(task_id, user_id=user_id, **poll_fields)
+        self.update_task(task_id, user_id=user_id, **fin['poll_fields'])
         logger.info('%s Poll decision: %s — reason: %s (tokens=%d, tier=%s)',
-                    pfx, decision, reason[:100], tokens_used, tier)
-
-        if not should_act:
-            record_poll(task_id, 'skip', reason, 'cheap', tokens_used, status_snapshot,
-                        tier=tier, predicate_matched=predicate_matched, llm_agreed=llm_agreed,
-                        user_id=user_id)
+                    pfx, fin['decision'], fin['reason_100'], tokens_used, fin['tier'])
+        if not fin['should_act']:
+            record_poll(task_id, 'skip', fin['reason'], 'cheap', tokens_used, status_snapshot,
+                        tier=fin['tier'], predicate_matched=fin['predicate_matched'],
+                        llm_agreed=fin['llm_agreed'], user_id=user_id)
             return
-
-        exec_task_id = execute_proactive_task(task)
-        if exec_task_id:
-            current = self.get_task(task_id, user_id=user_id) or {}
-            exec_fields = _rust_call('proactive.execution_update_fields', {
-                'execution_task_id': exec_task_id, 'now_text': now,
-                'current': {'execution_count': current.get('execution_count', 0)},
-            })
-            self.update_task(task_id, user_id=user_id, **exec_fields)
-            record_poll(task_id, 'act', reason, 'cheap', tokens_used, status_snapshot,
-                        execution_task_id=exec_task_id, tier=tier,
-                        predicate_matched=predicate_matched, llm_agreed=llm_agreed,
-                        user_id=user_id)
-            logger.info('%s 🚀 Execution started: agentic_task=%s', pfx, task_log_tag(exec_task_id))
+        exec_id = execute_proactive_task(task)
+        cur_exec = (self.get_task(task_id, user_id=user_id) or {}).get('execution_count', 0) if exec_id else 0
+        efin = _rust_call('proactive.finalize_proactive_execution', {
+            'task_id': task_id, 'user_id': user_id, 'exec_task_id': exec_id or None,
+            'reason': fin['reason'], 'tokens_used': int(tokens_used), 'status_snapshot': status_snapshot,
+            'tier': fin['tier'], 'predicate_matched': fin['predicate_matched'], 'llm_agreed': fin['llm_agreed'],
+            'now_iso': now, 'current_exec_count': int(cur_exec or 0),
+        })
+        if efin['started']:
+            self.update_task(task_id, user_id=user_id, **efin['exec_fields'])
+            record_poll(task_id, 'act', fin['reason'], 'cheap', tokens_used, status_snapshot,
+                        execution_task_id=exec_id, tier=fin['tier'],
+                        predicate_matched=fin['predicate_matched'], llm_agreed=fin['llm_agreed'], user_id=user_id)
+            logger.info('%s 🚀 Execution started: agentic_task=%s', pfx, task_log_tag(exec_id))
         else:
-            record_poll(task_id, 'act_failed', reason, 'cheap', tokens_used, status_snapshot,
-                        tier=tier, predicate_matched=predicate_matched, llm_agreed=llm_agreed,
-                        user_id=user_id)
+            record_poll(task_id, 'act_failed', fin['reason'], 'cheap', tokens_used, status_snapshot,
+                        tier=fin['tier'], predicate_matched=fin['predicate_matched'],
+                        llm_agreed=fin['llm_agreed'], user_id=user_id)
             logger.error('%s ❌ Execution failed to start', pfx)
-            audit_log('proactive_exec_failed', task_id=task_id,
-                      task_name=task.get('name', '?'), reason=str(reason)[:200])
+            audit_log('proactive_exec_failed', task_id=task_id, task_name=task.get('name', '?'), reason=efin['audit_reason'])
 
     def _ensure_builtin(self, spec_key: str, **overrides) -> tuple[dict, bool]:
         spec = _rust_call('manager.builtin_task_spec', {'key': spec_key})
@@ -1011,11 +717,7 @@ class ScheduledTaskManager:
     def _ensure_default_storage_backup_task(self):
         from lib.storage.generated_v2_semantics import NATIVE_ONLINE_BACKUP_SCHEDULER_SYSTEM_KEY
         try:
-            task, created = self._ensure_builtin(
-                'storage-backup',
-                system_key=NATIVE_ONLINE_BACKUP_SCHEDULER_SYSTEM_KEY,
-                max_runtime=_storage_backup_timeout_seconds(),
-            )
+            task, created = self._ensure_builtin('storage-backup', system_key=NATIVE_ONLINE_BACKUP_SCHEDULER_SYSTEM_KEY, max_runtime=_storage_backup_timeout_seconds())
             if created:
                 logger.info('[Scheduler] Auto-registered Storage Backup task id=%s', task.get('id'))
         except Exception as e:
@@ -1027,8 +729,7 @@ class ScheduledTaskManager:
         try:
             if load_deployment_configuration().storage_backend != 'tofudb':
                 return
-            task, created = self._ensure_builtin(
-                'storage-reclaim', system_key=NATIVE_ONLINE_GC_SCHEDULER_SYSTEM_KEY)
+            task, created = self._ensure_builtin('storage-reclaim', system_key=NATIVE_ONLINE_GC_SCHEDULER_SYSTEM_KEY)
             if created:
                 logger.info('[Scheduler] Auto-registered Storage Reclaim task id=%s', task.get('id'))
         except Exception as e:
@@ -1040,16 +741,14 @@ class ScheduledTaskManager:
 
     def _ensure_default_model_intelligence_task(self):
         from lib.model_catalog.auto_update import MODEL_INTELLIGENCE_UPDATE_MAX_RUNTIME
-        return self._ensure_builtin('model-intelligence-update',
-                                    max_runtime=MODEL_INTELLIGENCE_UPDATE_MAX_RUNTIME)[0]
+        return self._ensure_builtin('model-intelligence-update', max_runtime=MODEL_INTELLIGENCE_UPDATE_MAX_RUNTIME)[0]
 
     def _ensure_default_daily_report_task(self):
         try:
             task, created = self._ensure_builtin('daily-report-backfill')
-            owner_user_id = _task_owner_user_id(task)
             from lib.daily_report.storage import _load_report
             yesterday = (datetime.now().date() - timedelta(days=1)).isoformat()
-            if _load_report(yesterday, owner_user_id=owner_user_id) is None:
+            if _load_report(yesterday, owner_user_id=_task_owner_user_id(task)) is None:
                 self._queue_startup_task(str(task['id']))
             if created:
                 logger.info('[Scheduler] Auto-registered Daily Report Backfill task id=%s', task.get('id'))
@@ -1066,12 +765,12 @@ class ScheduledTaskManager:
         return self._ensure_default_task(**REVIEW_TASK, enabled=True)[0]
 
     def _ensure_default_router_health_checks(self):
-        owner_user_id = self._background_principal().require_owner(context='built-in scheduler task')
+        owner = self._background_principal().require_owner(context='built-in scheduler task')
         from lib.router.binding import global_router
-        if global_router(owner_user_id, create=False)['availability'] != 'available':
+        if global_router(owner, create=False)['availability'] != 'available':
             return None
         from lib.router.watchdog.review import ensure_health_checks
-        return ensure_health_checks(owner_user_id)
+        return ensure_health_checks(owner)
 
     def _ensure_default_proactive_quiet_release_task(self):
         return self._ensure_builtin('proactive-quiet-release')[0]
@@ -1082,20 +781,17 @@ class ScheduledTaskManager:
             enabled = reserve_reclaim_enabled()
             task, created = self._ensure_builtin('billing-reserve-reclaim', enabled=enabled)
             if created:
-                logger.info('[Scheduler] Auto-registered Billing Reserve Reclaim task id=%s enabled=%s',
-                            task.get('id'), enabled)
+                logger.info('[Scheduler] Auto-registered Billing Reserve Reclaim task id=%s enabled=%s', task.get('id'), enabled)
         except Exception as e:
             logger.debug('[Scheduler] Could not auto-register Billing Reserve Reclaim: %s', e)
 
-    def start(self, *, principal: PrincipalContext,
-              startup_tasks: tuple[Callable[[], object], ...] = ()) -> bool:
+    def start(self, *, principal: PrincipalContext, startup_tasks: tuple[Callable[[], object], ...] = ()) -> bool:
         principal = _validated_scheduler_process_principal(principal)
         if self._thread is not None and self._thread.is_alive():
             if self._process_principal != principal:
                 raise RuntimeError('running scheduler principal cannot be replaced')
             return False
-        self._process_principal = principal
-        self._running = True
+        self._process_principal, self._running = principal, True
         self._stop_event.clear()
 
         def _loop():
@@ -1115,8 +811,7 @@ class ScheduledTaskManager:
                     from lib.storage import StorageError
                     from lib.storage.errors import is_transient_storage_error
                     if (isinstance(e, StorageError) and e.retryable) or is_transient_storage_error(e):
-                        logger.warning('[Scheduler] Transient DB error in check loop (will retry in 30s): %s: %s',
-                                       type(e).__name__, e)
+                        logger.warning('[Scheduler] Transient DB error in check loop (will retry in 30s): %s: %s', type(e).__name__, e)
                     else:
                         logger.error('[Scheduler] Error in scheduler check loop: %s', e, exc_info=True)
                 for label, fn in (
@@ -1161,32 +856,26 @@ class ScheduledTaskManager:
         deliver_restart_notices()
 
     def stop(self, timeout: float = 2.0) -> bool:
+        from ._rust_bridge import json_safe_raw
         self._running = False
         self._stop_event.set()
         thread = self._thread
-        try:
-            wait_seconds = max(0.0, float(timeout))
-        except (TypeError, ValueError, OverflowError) as exc:
-            logger.debug('[Scheduler] invalid stop timeout; using 2.0: %s', exc)
-            wait_seconds = 2.0
-        deadline = time.monotonic() + wait_seconds
+        parsed = _rust_call('manager.parse_stop_timeout', {'timeout': json_safe_raw(timeout)})
+        deadline = time.monotonic() + float(parsed['seconds'])
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
         scheduler_stopped = thread is None or not thread.is_alive()
         if scheduler_stopped and self._thread is thread:
             self._thread = None
-        maintenance_lock = getattr(self, '_maintenance_lock', None)
-        if maintenance_lock is None:
-            run_threads = []
-        else:
-            with maintenance_lock:
+        lock = getattr(self, '_maintenance_lock', None)
+        run_threads = []
+        if lock is not None:
+            with lock:
                 run_threads = list(getattr(self, '_run_threads', {}).values())
-        for run_thread in run_threads:
-            if run_thread is threading.current_thread():
-                continue
-            run_thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        runs_stopped = all(not item.is_alive() for item in run_threads)
-        if not scheduler_stopped or not runs_stopped:
+        for rt in run_threads:
+            if rt is not threading.current_thread():
+                rt.join(timeout=max(0.0, deadline - time.monotonic()))
+        if not scheduler_stopped or not all(not rt.is_alive() for rt in run_threads):
             return False
         logger.info('Stopped')
         return True
@@ -1197,7 +886,6 @@ _manager_lock = threading.Lock()
 
 
 def get_scheduler():
-    """Get or create the singleton ScheduledTaskManager."""
     global _manager
     if _manager is None:
         with _manager_lock:
@@ -1207,45 +895,32 @@ def get_scheduler():
 
 
 def start_scheduler_worker(*, principal: PrincipalContext):
-    """Start the background scheduler thread and resume active timers."""
-    import os as _os
-
     principal = _validated_scheduler_process_principal(principal)
-    if _os.environ.get('TOFU_DISABLE_SCHEDULER', '').lower() in ('1', 'true', 'yes'):
+    if os.environ.get('TOFU_DISABLE_SCHEDULER', '').lower() in ('1', 'true', 'yes'):
         logger.info('[Scheduler] Background worker disabled (TOFU_DISABLE_SCHEDULER set)')
         return get_scheduler()
-
     mgr = get_scheduler()
-    bootstraps = []
-    if principal.owner_user_id is not None:
-        bootstraps.extend([
-            mgr._ensure_default_daily_report_task,
-            mgr._ensure_default_provider_probe_task,
-            mgr._ensure_default_model_intelligence_task,
-            mgr._ensure_default_optimizer_task,
-        ])
-        if _application_managed_storage_backups_enabled():
-            bootstraps.extend([
-                mgr._ensure_default_storage_backup_task,
-                mgr._ensure_default_storage_reclaim_task,
-            ])
-        else:
-            logger.info(
-                '[Scheduler] Skipping application-managed database backup '
-                'tasks; the deployment platform owns PostgreSQL backup/PITR')
-        bootstraps.extend([
-            mgr._ensure_default_reserve_reclaim_task,
-            mgr._ensure_default_proactive_digest_task,
-            mgr._ensure_default_proactive_quiet_release_task,
-            mgr._ensure_default_router_portfolio_review_task,
-            mgr._ensure_default_router_health_checks,
-        ])
-    else:
-        logger.info(
-            '[Scheduler] Distributed scheduler has no implicit owner; personal '
-            'built-in tasks and project/peer sweeps are disabled')
-
-    mgr.start(principal=principal, startup_tasks=tuple(bootstraps))
+    has_owner = principal.owner_user_id is not None
+    backups = _application_managed_storage_backups_enabled() if has_owner else False
+    if has_owner and not backups:
+        logger.info('[Scheduler] Skipping application-managed database backup tasks; the deployment platform owns PostgreSQL backup/PITR')
+    elif not has_owner:
+        logger.info('[Scheduler] Distributed scheduler has no implicit owner; personal built-in tasks and project/peer sweeps are disabled')
+    dispatch = {
+        'daily_report': '_ensure_default_daily_report_task',
+        'provider_probe': '_ensure_default_provider_probe_task',
+        'model_intelligence': '_ensure_default_model_intelligence_task',
+        'optimizer': '_ensure_default_optimizer_task',
+        'storage_backup': '_ensure_default_storage_backup_task',
+        'storage_reclaim': '_ensure_default_storage_reclaim_task',
+        'reserve_reclaim': '_ensure_default_reserve_reclaim_task',
+        'proactive_digest': '_ensure_default_proactive_digest_task',
+        'proactive_quiet_release': '_ensure_default_proactive_quiet_release_task',
+        'router_portfolio_review': '_ensure_default_router_portfolio_review_task',
+        'router_health_checks': '_ensure_default_router_health_checks',
+    }
+    plan = _rust_call('manager.bootstrap_plan', {'has_owner': has_owner, 'backups_enabled': backups})
+    mgr.start(principal=principal, startup_tasks=tuple(getattr(mgr, dispatch[k]) for k in plan))
     logger.info('[Scheduler] Background scheduler worker started')
     try:
         from lib.scheduler.timer import resume_active_timers
@@ -1260,9 +935,7 @@ def start_scheduler_worker(*, principal: PrincipalContext):
 def stop_scheduler_worker(timeout: float = 2.0) -> bool:
     with _manager_lock:
         manager = _manager
-    if manager is None:
-        return True
-    return manager.stop(timeout=timeout)
+    return True if manager is None else manager.stop(timeout=timeout)
 
 
 def ensure_daily_report_schedule(*, principal: PrincipalContext) -> bool:
@@ -1275,16 +948,9 @@ def ensure_daily_report_schedule(*, principal: PrincipalContext) -> bool:
     if manager is None or not manager._running:
         logger.debug('[Scheduler] daily report compatibility start deferred: scheduler worker is not running')
         return False
-    scheduler_owner = manager._background_principal().require_owner(context='daily report schedule')
-    if scheduler_owner != owner_user_id:
+    if manager._background_principal().require_owner(context='daily report schedule') != owner_user_id:
         raise PermissionError('daily report owner does not match scheduler owner')
     return manager._ensure_default_daily_report_task() is not None
 
 
-__all__ = [
-    'ScheduledTaskManager',
-    'get_scheduler',
-    'ensure_daily_report_schedule',
-    'start_scheduler_worker',
-    'stop_scheduler_worker',
-]
+__all__ = ['ScheduledTaskManager', 'get_scheduler', 'ensure_daily_report_schedule', 'start_scheduler_worker', 'stop_scheduler_worker']

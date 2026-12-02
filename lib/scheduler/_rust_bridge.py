@@ -1,16 +1,8 @@
-"""Persistent JSON-lines bridge to the pure-Rust `tofu-scheduler-cli` engine.
+"""Fork-safe, GC-safe persistent JSON-lines bridge to pure-Rust `tofu-scheduler-cli`.
 
-Discovery order (zero new environment variables):
-  1. Explicit programmatic override via `set_cli_bin(path)`.
-  2. `tofu-scheduler-cli` on `PATH` (`shutil.which`).
-  3. Bundled sibling executable (`lib/scheduler/_bin/tofu-scheduler-cli`).
-  4. Package build outputs (`packages/tofu-scheduler/target/release|debug/tofu-scheduler-cli`).
-  5. Automatic offline `cargo build --locked --offline --no-default-features --bin tofu-scheduler-cli`
-     into a cached temp target directory when `cargo` and `packages/tofu-scheduler/Cargo.toml`
-     are present.
-
-Fails closed with `RuntimeError` if no Rust binary is available — there is no
-duplicate Python fallback implementation.
+Fails closed with `RuntimeError` if no Rust binary is available (zero fallbacks,
+zero new env knobs, zero `__del__` bridge calls). `_lock` is held strictly around
+pipe I/O and daemon lifecycle — never across JSON serialization/deserialization.
 """
 
 from __future__ import annotations
@@ -21,7 +13,9 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX platforms
     fcntl = None  # type: ignore[assignment]
 import hashlib
+import itertools
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -31,21 +25,37 @@ import tempfile
 import threading
 from typing import Any
 
-from lib.log import get_logger
-
-logger = get_logger(__name__)
-
 _PKG_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _PKG_DIR.parent.parent
 _RUST_DIR = _REPO_ROOT / 'packages' / 'tofu-scheduler'
 _BIN_NAME = 'tofu-scheduler-cli.exe' if sys.platform == 'win32' else 'tofu-scheduler-cli'
 
+_JSON_DUMPS = json.dumps
+_JSON_LOADS = json.loads
+_SUBPROCESS_POPEN = subprocess.Popen
+
 _lock = threading.Lock()
+_req_ids = itertools.count(1)
 _explicit_bin: str = ''
 _cached_auto_bin: str = ''
 _daemon_bin: str = ''
-_daemon_proc: subprocess.Popen | None = None
-_next_req_id = 0
+_daemon_pid: int = 0
+_daemon_gen: int = 0
+_daemon_proc: subprocess.Popen[str] | None = None
+
+_ERROR_MAP: dict[str, type[Exception]] = {
+    'TypeError': TypeError,
+    'KeyError': KeyError,
+    'RuntimeError': RuntimeError,
+    'PermissionError': PermissionError,
+    'AttributeError': AttributeError,
+}
+
+
+def daemon_generation() -> int:
+    """Monotonic generation counter bumped every time the Rust daemon starts."""
+    with _lock:
+        return _daemon_gen
 
 
 def _is_exec(path: Path) -> bool:
@@ -119,21 +129,9 @@ def _auto_build_cli() -> str:
                 _cached_auto_bin = fresh
                 return _cached_auto_bin
             proc = subprocess.run(
-                [
-                    cargo,
-                    'build',
-                    '--locked',
-                    '--offline',
-                    '--no-default-features',
-                    '--target-dir',
-                    str(cache_dir),
-                    '--bin',
-                    'tofu-scheduler-cli',
-                ],
-                cwd=str(_RUST_DIR),
-                capture_output=True,
-                text=True,
-                check=False,
+                [cargo, 'build', '--locked', '--offline', '--no-default-features',
+                 '--target-dir', str(cache_dir), '--bin', 'tofu-scheduler-cli'],
+                cwd=str(_RUST_DIR), capture_output=True, text=True, check=False,
             )
             if proc.returncode == 0 and _is_exec(debug_candidate):
                 _cached_auto_bin = str(debug_candidate)
@@ -150,9 +148,7 @@ def resolve_cli_bin() -> str:
         p = Path(_explicit_bin).expanduser()
         if _is_exec(p):
             return str(p)
-        raise RuntimeError(
-            f'Explicit tofu-scheduler-cli binary is not executable: {_explicit_bin!r}'
-        )
+        raise RuntimeError(f'Explicit tofu-scheduler-cli binary is not executable: {_explicit_bin!r}')
     sources_mtime = _rust_sources_mtime()
     on_path = shutil.which('tofu-scheduler-cli')
     if on_path and _is_fresh(Path(on_path), sources_mtime):
@@ -176,17 +172,15 @@ def resolve_cli_bin() -> str:
         if _is_exec(bundled):
             return str(bundled)
     raise RuntimeError(
-        'Rust tofu-scheduler-cli binary not found on PATH or in '
-        'packages/tofu-scheduler/target'
+        'Rust tofu-scheduler-cli binary not found on PATH or in packages/tofu-scheduler/target'
     )
 
 
 def _close_daemon_locked() -> None:
-    global _daemon_proc, _daemon_bin
-    proc = _daemon_proc
-    _daemon_proc = None
-    _daemon_bin = ''
-    if proc is not None:
+    global _daemon_proc, _daemon_bin, _daemon_pid
+    proc, pid = _daemon_proc, _daemon_pid
+    _daemon_proc, _daemon_bin, _daemon_pid = None, '', 0
+    if proc is not None and pid == os.getpid():
         try:
             if proc.stdin:
                 proc.stdin.close()
@@ -194,8 +188,19 @@ def _close_daemon_locked() -> None:
         except Exception:
             try:
                 proc.kill()
-            except Exception:
+            except OSError:
                 pass
+
+
+def _reset_after_fork() -> None:
+    """Discard inherited parent lock and pipe references in forked children."""
+    global _lock, _daemon_proc, _daemon_bin, _daemon_pid
+    _lock = threading.Lock()
+    _daemon_proc, _daemon_bin, _daemon_pid = None, '', 0
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 @atexit.register
@@ -204,22 +209,24 @@ def _shutdown_daemon() -> None:
         _close_daemon_locked()
 
 
-def _ensure_daemon_locked() -> subprocess.Popen:
-    global _daemon_proc, _daemon_bin
-    binary = resolve_cli_bin()
-    if _daemon_proc is not None and _daemon_proc.poll() is None and _daemon_bin == binary:
+def _ensure_daemon_locked(binary: str) -> subprocess.Popen[str]:
+    global _daemon_proc, _daemon_bin, _daemon_pid, _daemon_gen
+    pid = os.getpid()
+    if (
+        _daemon_proc is not None
+        and _daemon_pid == pid
+        and _daemon_proc.poll() is None
+        and _daemon_bin == binary
+    ):
         return _daemon_proc
     _close_daemon_locked()
-    _daemon_proc = subprocess.Popen(
+    _daemon_proc = _SUBPROCESS_POPEN(
         [binary, 'jsonl'],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        encoding='utf-8',
-        bufsize=1,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, encoding='utf-8', bufsize=1,
     )
-    _daemon_bin = binary
+    _daemon_bin, _daemon_pid = binary, pid
+    _daemon_gen += 1
     return _daemon_proc
 
 
@@ -229,38 +236,18 @@ def _raise_rpc_error(resp: dict[str, Any], op: str) -> None:
     if error_type == 'SchedulerRefused':
         from lib.scheduler.authority import SchedulerRefused
         raise SchedulerRefused(str(resp.get('code') or 'scheduler_refused'), message)
-    if error_type == 'TypeError':
-        raise TypeError(message)
-    if error_type == 'KeyError':
-        raise KeyError(message)
-    if error_type == 'RuntimeError':
-        raise RuntimeError(message)
-    if error_type == 'PermissionError':
-        raise PermissionError(message)
-    if error_type == 'AttributeError':
-        raise AttributeError(message)
     if error_type == 'JSONDecodeError':
         raise json.JSONDecodeError(message, '', 0)
-    raise ValueError(message)
+    raise _ERROR_MAP.get(error_type, ValueError)(message)
 
 
-def call(op: str, payload: dict[str, Any] | None = None) -> Any:
-    """Execute one pure-Rust `tofu-scheduler-cli jsonl` operation."""
-    global _next_req_id
-    with _lock:
-        _next_req_id += 1
-        req_id = _next_req_id
-        line = json.dumps(
-            {'id': req_id, 'op': op, 'payload': payload or {}},
-            ensure_ascii=False,
-        )
-        # Validate UTF-8 so lone surrogates fail fast like PyO3 string conversion.
-        line.encode('utf-8')
-        for attempt in range(2):
-            proc = _ensure_daemon_locked()
+def _exchange_pipe(binary: str, wire_line: str, op: str) -> str:
+    for attempt in range(2):
+        with _lock:
+            proc = _ensure_daemon_locked(binary)
             assert proc.stdin is not None and proc.stdout is not None
             try:
-                proc.stdin.write(line + '\n')
+                proc.stdin.write(wire_line)
                 proc.stdin.flush()
                 raw = proc.stdout.readline()
             except (BrokenPipeError, OSError):
@@ -273,11 +260,44 @@ def call(op: str, payload: dict[str, Any] | None = None) -> Any:
                 if attempt == 0:
                     continue
                 raise RuntimeError(f'tofu-scheduler-cli exited while executing op={op}')
-            resp = json.loads(raw)
-            if not resp.get('ok'):
-                _raise_rpc_error(resp, op)
-            return resp.get('result')
+            return raw
     raise RuntimeError(f'tofu-scheduler-cli failed for op={op}')
+
+
+def call(op: str, payload: dict[str, Any] | None = None) -> Any:
+    """Execute one pure-Rust `tofu-scheduler-cli jsonl` operation."""
+    binary = resolve_cli_bin()
+    line = _JSON_DUMPS({'id': next(_req_ids), 'op': op, 'payload': payload or {}}, ensure_ascii=False)
+    line.encode('utf-8')
+    raw = _exchange_pipe(binary, line + '\n', op)
+    resp = _JSON_LOADS(raw)
+    if not resp.get('ok'):
+        _raise_rpc_error(resp, op)
+    return resp.get('result')
+
+
+def json_safe_raw(val: Any) -> Any:
+    """Coerce non-JSON Python scalars (NaN/Inf/custom objects) for Rust numeric parsers."""
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else repr(val)
+    return repr(val)
+
+
+def json_safe_dict(mapping: Any) -> dict[str, Any]:
+    """Keep only JSON-serializable finite entries from a string-keyed mapping."""
+    if not isinstance(mapping, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in mapping.items():
+        if isinstance(k, str):
+            try:
+                _JSON_DUMPS(v, allow_nan=False)
+                out[k] = v
+            except (TypeError, ValueError):
+                continue
+    return out
 
 
 bridge = sys.modules[__name__]

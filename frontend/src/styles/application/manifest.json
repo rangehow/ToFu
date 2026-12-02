@@ -3,41 +3,93 @@
   "responsibility": "Ordered authoring sections for the generated application stylesheet.",
   "output": "static/styles.css",
   "sections": [
-    { "path": "34-working-facts.css", "responsibility": "On-demand source-bound working facts and task impact", "featureEntry": "frontend/src/features/working-facts/dialog.ts" },
-    { "path": "03-rich-surfaces.css", "responsibility": "Composable native response surfaces" },
-    { "path": "18-artifact-review.css", "responsibility": "Version-bound owner review within the artifact panel" },
-    { "path": "18-artifact-file-card.css", "responsibility": "Published attachment card and presentation page preview within the artifact panel" },
-    { "path": "33-project-coordination.css", "responsibility": "Demand-loaded project coordinator workspace", "featureEntry": "frontend/src/features/project-coordination.ts" },
-
-    { "path": "03-rich-response.css" },
-
-    { "path": "03-rich-choices.css", "responsibility": "Owner-bound human guidance layout" },
-
-    { "path": "03-rich-citations.css", "responsibility": "Supplied-source citation chips and preview dialogs" },
-
-    { "path": "03-data-chart.css", "responsibility": "Native bounded numeric data charts" },
+    {
+      "path": "34-working-facts.css",
+      "responsibility": "On-demand source-bound working facts and task impact",
+      "featureEntry": "frontend/src/features/working-facts/dialog.ts"
+    },
+    {
+      "path": "03-rich-surfaces.css",
+      "responsibility": "Composable native response surfaces"
+    },
+    {
+      "path": "18-artifact-review.css",
+      "responsibility": "Version-bound owner review within the artifact panel"
+    },
+    {
+      "path": "18-artifact-file-card.css",
+      "responsibility": "Published attachment card and presentation page preview within the artifact panel"
+    },
+    {
+      "path": "33-project-coordination.css",
+      "responsibility": "Demand-loaded project coordinator workspace",
+      "featureEntry": "frontend/src/features/project-coordination.ts"
+    },
+    {
+      "path": "03-rich-response.css"
+    },
+    {
+      "path": "03-rich-choices.css",
+      "responsibility": "Owner-bound human guidance layout"
+    },
+    {
+      "path": "03-rich-citations.css",
+      "responsibility": "Supplied-source citation chips and preview dialogs"
+    },
+    {
+      "path": "03-data-chart.css",
+      "responsibility": "Native bounded numeric data charts"
+    },
     {
       "path": "00-design-tokens.css"
     },
     {
       "path": "01-shell-navigation.css"
     },
-    { "path": "01-workspace-dock.css", "responsibility": "World workspace shell grid: the office scene with the conversation column docked beside it" },
-    { "path": "38-devices-pill.css", "responsibility": "Sidebar Devices status pill and the Devices workspace shell rules" },
-    { "path": "39-welcome-browser-install.css", "responsibility": "Welcome screen browser-extension install recommendation" },
-    { "path": "40-welcome-studio-launchpad.css", "responsibility": "Welcome screen Studio Launchpad 2x2 quick-start cards" },
-    { "path": "01-message-surfaces.css", "responsibility": "Avatar letter gradients, reading measure, message media, live translation and search result cards" },
-    { "path": "01-conversation-review.css", "responsibility": "Completed replies awaiting review in the conversation sidebar" },
-
+    {
+      "path": "01-workspace-dock.css",
+      "responsibility": "World workspace shell grid: the office scene with the conversation column docked beside it"
+    },
+    {
+      "path": "38-devices-pill.css",
+      "responsibility": "Sidebar Devices status pill and the Devices workspace shell rules"
+    },
+    {
+      "path": "39-welcome-browser-install.css",
+      "responsibility": "Welcome screen browser-extension install recommendation"
+    },
+    {
+      "path": "40-welcome-studio-launchpad.css",
+      "responsibility": "Welcome screen Studio Launchpad 2x2 quick-start cards"
+    },
+    {
+      "path": "01-message-surfaces.css",
+      "responsibility": "Avatar letter gradients, reading measure, message media, live translation and search result cards"
+    },
+    {
+      "path": "01-conversation-review.css",
+      "responsibility": "Completed replies awaiting review in the conversation sidebar"
+    },
     {
       "path": "31-folder-settings.css",
       "responsibility": "Sidebar folder settings workbench: default roots rail and searchable recents"
     },
-
-    { "path": "32-agent-sidebar-dock.css", "responsibility": "Keyed background-agent dock and responsive right-hand rail" },
-    { "path": "35-global-router.css", "responsibility": "Main coordinator (Global Router) card slot, its compact conversation header and the compact Router controls it hosts: Worker model, standing instructions and health checks" },
-    { "path": "35-router-watchdog.css", "responsibility": "Health checks (Router Watchdog) fold body in the main coordinator's header (one sentence and the way into its chat), and the Watchdog conversation header" },
-    { "path": "02-inspector-tool-anchors.css", "responsibility": "inspector tool anchors" },
+    {
+      "path": "32-agent-sidebar-dock.css",
+      "responsibility": "Keyed background-agent dock and responsive right-hand rail"
+    },
+    {
+      "path": "35-global-router.css",
+      "responsibility": "Main coordinator (Global Router) card slot, its compact conversation header and the compact Router controls it hosts: Worker model, standing instructions and health checks"
+    },
+    {
+      "path": "35-router-watchdog.css",
+      "responsibility": "Health checks (Router Watchdog) fold body in the main coordinator's header (one sentence and the way into its chat), and the Watchdog conversation header"
+    },
+    {
+      "path": "02-inspector-tool-anchors.css",
+      "responsibility": "inspector tool anchors"
+    },
     {
       "path": "02-composer-geometry.css",
       "responsibility": "composer geometry",
@@ -49,8 +101,7 @@
     },
     {
       "path": "02-composer-toolbar.css",
-      "responsibility": "composer toolbar",
-      "legacyTokenSha256": "ee129f7988313a2363c38691afb5ed2eee9face9f4e0fb538bf335909c9468c1"
+      "responsibility": "composer toolbar"
     },
     {
       "path": "02-shell-actions.css",
@@ -62,23 +113,19 @@
     },
     {
       "path": "02-update-steps.css",
-      "responsibility": "update steps",
-      "legacyTokenSha256": "f734789cf7900517be47a8ce267d5903091591d5e9ad4e851d20e10ebe4c6938"
+      "responsibility": "update steps"
     },
     {
       "path": "02-update-log.css",
-      "responsibility": "update log",
-      "legacyTokenSha256": "5b49dc870188df7c44026b3b167ec8f82e982d50abc66400d0cd48652532330e"
+      "responsibility": "update log"
     },
     {
       "path": "02-composer-controls.css",
-      "responsibility": "composer controls",
-      "legacyTokenSha256": "4dbda3360bdf0eef6044e4737b3ae4e2598b5b02e9908ead5740f8c0bcb962c3"
+      "responsibility": "composer controls"
     },
     {
       "path": "02-composer-capability.css",
-      "responsibility": "composer capability",
-      "legacyTokenSha256": "85ff4573d3302d1681cba589d9bea70fac41e8cc38d1d07045bd613f2821edd3"
+      "responsibility": "composer capability"
     },
     {
       "path": "02-composer-menus.css",
@@ -90,13 +137,11 @@
     },
     {
       "path": "02-composer-workflows.css",
-      "responsibility": "composer workflows",
-      "legacyTokenSha256": "a4a8dc05ba13844c79a4d84b5d3c87dffb65b6f112d0e7518779aa2a70471e0a"
+      "responsibility": "composer workflows"
     },
     {
       "path": "02-composer-footer.css",
-      "responsibility": "composer footer",
-      "legacyTokenSha256": "53fad04081d87b67a54b814141bd3ef81e80d102cd7cc1d9875babc155a70de4"
+      "responsibility": "composer footer"
     },
     {
       "path": "02-image-toolbar.css",
@@ -186,8 +231,7 @@
     },
     {
       "path": "08-preview-modal.css",
-      "responsibility": "Image and text attachment preview",
-      "legacyTokenSha256": "7d235dae07efd003da53158e71412798bae7cfd8c0f66536850e09b38709b1a6"
+      "responsibility": "Image and text attachment preview"
     },
     {
       "path": "08-scheduler-panel.css",
@@ -249,8 +293,7 @@
     },
     {
       "path": "08-tool-row-attribution.css",
-      "responsibility": "Workspace root attribution",
-      "legacyTokenSha256": "69644b9464b6e9d80db3a408857da2006ba765bf69df1492bb7fbc934e77de78"
+      "responsibility": "Workspace root attribution"
     },
     {
       "path": "08-tool-row-artifacts.css",
@@ -258,8 +301,7 @@
     },
     {
       "path": "08-tool-row-progress.css",
-      "responsibility": "Batch item progress",
-      "legacyTokenSha256": "e2747c955f3ef20de72b2494074ea9222fdeacc39ddf3851b2ef23814e285991"
+      "responsibility": "Batch item progress"
     },
     {
       "path": "08-tool-row-compaction.css",
@@ -267,8 +309,7 @@
     },
     {
       "path": "08-tool-search-diagnostics.css",
-      "responsibility": "Empty search diagnostic evidence",
-      "legacyTokenSha256": "47dfe1274fa9480c52d788da7b94968d82b68a494d205907d8c82a91bcfb3ae6"
+      "responsibility": "Empty search diagnostic evidence"
     },
     {
       "path": "08-tool-search-catalog.css",
@@ -277,8 +318,7 @@
     },
     {
       "path": "08-tool-search-results.css",
-      "responsibility": "Expandable search result bodies",
-      "legacyTokenSha256": "af00500fbbff38bba13e8086b4abf8419ee6d4482a262c68e2ed5abccbe4fc57"
+      "responsibility": "Expandable search result bodies"
     },
     {
       "path": "08-tool-search-queries.css",
@@ -292,8 +332,7 @@
     },
     {
       "path": "09-tool-terminal-details.css",
-      "responsibility": "Command header and outcome states",
-      "legacyTokenSha256": "54781fbdb269db8cbc400518b3bdc7128715ff5d30319c3d67ba7dc278079daa"
+      "responsibility": "Command header and outcome states"
     },
     {
       "path": "09-command-controls.css",
@@ -302,8 +341,7 @@
     },
     {
       "path": "09-command-output.css",
-      "responsibility": "Command description, timing, output and fold controls",
-      "legacyTokenSha256": "ce4b5d2c6393457db6943b4e0d120e2786a63801eda8c6a4a34d08cbd49b52a2"
+      "responsibility": "Command description, timing, output and fold controls"
     },
     {
       "path": "09-tool-approval.css",
@@ -390,18 +428,15 @@
     },
     {
       "path": "10-project-apply.css",
-      "responsibility": "Project application progress",
-      "legacyTokenSha256": "82059b6da5777fd094fb84c87ba316f1e427653310d27ca91e5f709c32a490c5"
+      "responsibility": "Project application progress"
     },
     {
       "path": "10-tooltips.css",
-      "responsibility": "Shared positioned tooltip",
-      "legacyTokenSha256": "b1872eebf4f127256b32b4be1c19b1accfc8d53d204f08286fedd42372c33a09"
+      "responsibility": "Shared positioned tooltip"
     },
     {
       "path": "10-project-modal-shell.css",
-      "responsibility": "Project chooser shell and responsive panes",
-      "legacyTokenSha256": "f66fcc76051eab0908e0db2288c7032b9dc74d596b8fc1d64ca3addebc5980bd"
+      "responsibility": "Project chooser shell and responsive panes"
     },
     {
       "path": "10-project-roots.css",
@@ -422,8 +457,7 @@
     },
     {
       "path": "10-file-change-modal.css",
-      "responsibility": "File-change comparison overlay",
-      "legacyTokenSha256": "7d1232d90ccfb5d660f819189abe7187d9582f57b3a8dcf93760ecc9ccfb733c"
+      "responsibility": "File-change comparison overlay"
     },
     {
       "path": "10-optimizer-preview.css",
@@ -468,7 +502,10 @@
     {
       "path": "13-tofu-theme-composer-tools.css"
     },
-    { "path": "14-selection-popup.css", "responsibility": "Selection actions and composer quote previews" },
+    {
+      "path": "14-selection-popup.css",
+      "responsibility": "Selection actions and composer quote previews"
+    },
     {
       "path": "14-browser-setup.css",
       "responsibility": "Browser setup instructions and desktop capability state",

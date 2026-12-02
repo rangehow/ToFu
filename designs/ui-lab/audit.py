@@ -8,9 +8,9 @@ and writes a structured JSON audit report (theme coherence, WCAG contrast,
 duplicate chrome actions, mobile overflow, and CSS/HTML architecture debt).
 
 Usage:
-  .venv/bin/python3 scripts/ui_inspect.py
-  .venv/bin/python3 scripts/ui_inspect.py --scenes shell-welcome,settings --themes tofu,dark
-  .venv/bin/python3 scripts/ui_inspect.py --out "$TMPDIR/ui-after" --compare "$TMPDIR/ui-before/audit.json"
+  .venv/bin/python3 designs/ui-lab/audit.py
+  .venv/bin/python3 designs/ui-lab/audit.py --scenes shell-welcome,settings --themes tofu,dark
+  .venv/bin/python3 designs/ui-lab/audit.py --out "$TMPDIR/ui-after" --compare "$TMPDIR/ui-before/audit.json"
 """
 from __future__ import annotations
 
@@ -35,7 +35,17 @@ if str(ROOT) not in sys.path:
 
 from chromium_env import chromium_executable, ensure_chromium_env  # noqa: E402
 
-DEFAULT_SCENES = ("shell-welcome", "shell-active", "settings", "onboarding", "paper-empty", "world-empty")
+DEFAULT_SCENES = (
+    "shell-welcome",
+    "shell-active",
+    "settings",
+    "settings-subpanels",
+    "onboarding",
+    "onboarding-api",
+    "context-cards",
+    "paper-empty",
+    "world-empty",
+)
 DEFAULT_THEMES = ("tofu", "dark", "light")
 MOBILE_SCENES = ("shell-welcome", "onboarding")
 
@@ -102,11 +112,13 @@ def _measure_architecture_debt(repo_root: Path) -> dict:
     surfaces_dir = repo_root / "frontend/src/surfaces"
     surface_dirs = sorted(p.name for p in surfaces_dir.iterdir() if p.is_dir()) if surfaces_dir.is_dir() else []
 
+    app_runtime = repo_root / "frontend/src/runtime/app-runtime.js"
     return {
         "stylesCssBytes": styles_css.stat().st_size if styles_css.is_file() else 0,
         "stylesCssBudget": 1_500_000,
         "settingsCssBytes": settings_css.stat().st_size if settings_css.is_file() else 0,
         "settingsCssBudget": 300_000,
+        "appRuntimeJsBytes": app_runtime.stat().st_size if app_runtime.is_file() else 0,
         "indexHtmlLines": index_html.read_text(encoding="utf-8").count("\n") if index_html.is_file() else 0,
         "themeOverridesOutsideTokens": theme_overrides,
         "importantCount": important_count,
@@ -199,7 +211,8 @@ def _print_summary(report: dict, compare_path: Path | None) -> None:
     print(f"UI Lab audit completed in {report['elapsedSeconds']}s ({len(report['captures'])} captures)")
     print(f"  styles.css:   {arch['stylesCssBytes']:,} / {arch['stylesCssBudget']:,} B")
     print(f"  settings.css: {arch['settingsCssBytes']:,} / {arch['settingsCssBudget']:,} B")
-    print(f"  CSS debt:     {arch['themeOverridesOutsideTokens']} [data-theme] overrides, {arch['importantCount']} !important")
+    print(f"  app-runtime:  {arch['appRuntimeJsBytes']:,} B (eager)")
+    print(f"  CSS debt:     {arch['themeOverridesOutsideTokens']} [data-theme] overrides, {arch['importantCount']} !important, {arch['rawHexOutsideTokens']} raw hex")
     print(f"  Surfaces:     {arch['declarativeSurfaces'] or '(none yet)'}")
     print(f"  Warnings:     {report['warningCount']}")
     for w in report["warnings"]:
@@ -212,8 +225,10 @@ def _print_summary(report: dict, compare_path: Path | None) -> None:
         for key, label in (
             ("stylesCssBytes", "styles.css bytes"),
             ("settingsCssBytes", "settings.css bytes"),
+            ("appRuntimeJsBytes", "app-runtime.js bytes"),
             ("themeOverridesOutsideTokens", "[data-theme] overrides"),
             ("importantCount", "!important count"),
+            ("rawHexOutsideTokens", "raw hex (non-token)"),
         ):
             if key in parch:
                 diff = arch[key] - parch[key]

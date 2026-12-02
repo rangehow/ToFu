@@ -1,0 +1,24 @@
+//! Pure-Rust motion-video domain modules (1:1 port of `lib/motion_video/`).
+
+pub mod assets;
+pub mod audio;
+pub mod audio_cues;
+pub mod concat;
+pub mod continuity;
+pub mod craft;
+pub mod creative_plan;
+pub mod engine_helpers;
+pub mod fill;
+pub mod fonts;
+pub mod gates;
+pub mod quality;
+pub mod recipe;
+pub mod render;
+pub mod runtime_assets;
+pub mod scene_author;
+pub mod shot_recipes;
+pub mod srt;
+pub mod storyboard;
+pub mod subtitle;
+pub mod template;
+pub mod timeline;

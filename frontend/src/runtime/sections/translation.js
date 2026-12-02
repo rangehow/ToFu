@@ -331,8 +331,22 @@ async function _rehydrateRunningTurnPreviews(convId) {
 /* Page/tab activation resumes tasks initiated in this browser lifetime and
  * re-reads live previews of running turns. Durable results converge
  * independently through Conversation Sync v3. */
+function _translationConversations() {
+  if (typeof runtimeScope !== 'undefined' && Array.isArray(runtimeScope.conversations)) {
+    return runtimeScope.conversations;
+  }
+  return (typeof conversations !== 'undefined' && Array.isArray(conversations)) ? conversations : [];
+}
+
+function _translationActiveConvId() {
+  if (typeof runtimeScope !== 'undefined' && runtimeScope.activeConvId !== undefined) {
+    return runtimeScope.activeConvId;
+  }
+  return (typeof activeConvId !== 'undefined') ? activeConvId : null;
+}
+
 async function _resumePendingTranslations(convId) {
-  const conv = conversations.find((item) => item?.id === convId);
+  const conv = _translationConversations().find((item) => item?.id === convId);
   if (!conv) return;
   const previews = _rehydrateRunningTurnPreviews(convId);
   const pending = [..._translationTasksByTurn.entries()]
@@ -366,70 +380,73 @@ async function _resumePendingTranslations(convId) {
   await previews;
 }
 
+async function _handleTranslatePushFrame(frame) {
+  try {
+    if (!frame?.convId || !frame.turnId) return;
+    const conv = _translationConversations().find((item) => item?.id === frame.convId);
+    if (!conv) return;
+    if (frame.status === 'running' || frame.type === 'running') {
+
+      _setTranslationActivity(
+        frame.convId, frame.turnId, _translationPendingActivity(frame),
+      );
+      return;
+    }
+    const currentTask = _translationTasksByTurn.get(
+      _translationTaskKey(frame.convId, frame.turnId));
+    if (currentTask?.taskId && frame.taskId && currentTask.taskId !== frame.taskId) return;
+    if (frame.status === 'done' || frame.type === 'done'
+        || frame.noop === true) {
+
+      if (currentTask?.translationWait) composerTranslationStatus.finish(
+        currentTask.translationWait, 'completed', frame.model);
+      _setTranslationActivity(frame.convId, frame.turnId, null);
+      _translationTasksByTurn.delete(
+        _translationTaskKey(frame.convId, frame.turnId),
+      );
+      await _hydrateTranslatedTurn(conv);
+      return;
+    }
+    if (frame.status === 'error' || frame.type === 'error') {
+
+      if (currentTask?.translationWait) composerTranslationStatus.finish(
+        currentTask.translationWait, 'failed');
+      _translationTasksByTurn.delete(
+        _translationTaskKey(frame.convId, frame.turnId),
+      );
+      const error = _translationErrorText(frame);
+      _setTranslationActivity(frame.convId, frame.turnId, {
+        status: 'failed', message: error, error,
+      });
+      return;
+    }
+    if (frame.status === 'aborted' || frame.type === 'aborted') {
+
+      if (currentTask?.translationWait) composerTranslationStatus.finish(
+        currentTask.translationWait, 'cancelled');
+      _translationTasksByTurn.delete(
+        _translationTaskKey(frame.convId, frame.turnId),
+      );
+      _setTranslationActivity(frame.convId, frame.turnId, null);
+    }
+  } catch (error) {
+    console.debug(
+      '[Translate] authority adoption failed:', error?.message || error,
+    );
+  }
+}
+
 (function wireServerTranslationProjection() {
   if (typeof pushSubscribe !== 'function'
       || runtimeScope.__translatePushWired) return;
   runtimeScope.__translatePushWired = true;
-  pushSubscribe('translate', '*', async (frame) => {
-    try {
-      if (!frame?.convId || !frame.turnId) return;
-      const conv = conversations.find((item) => item?.id === frame.convId);
-      if (!conv) return;
-      if (frame.status === 'running' || frame.type === 'running') {
-
-        _setTranslationActivity(
-          frame.convId, frame.turnId, _translationPendingActivity(frame),
-        );
-        return;
-      }
-      const currentTask = _translationTasksByTurn.get(
-        _translationTaskKey(frame.convId, frame.turnId));
-      if (currentTask?.taskId && frame.taskId && currentTask.taskId !== frame.taskId) return;
-      if (frame.status === 'done' || frame.type === 'done'
-          || frame.noop === true) {
-
-        if (currentTask?.translationWait) composerTranslationStatus.finish(
-          currentTask.translationWait, 'completed', frame.model);
-        _setTranslationActivity(frame.convId, frame.turnId, null);
-        _translationTasksByTurn.delete(
-          _translationTaskKey(frame.convId, frame.turnId),
-        );
-        await _hydrateTranslatedTurn(conv);
-        return;
-      }
-      if (frame.status === 'error' || frame.type === 'error') {
-
-        if (currentTask?.translationWait) composerTranslationStatus.finish(
-          currentTask.translationWait, 'failed');
-        _translationTasksByTurn.delete(
-          _translationTaskKey(frame.convId, frame.turnId),
-        );
-        const error = _translationErrorText(frame);
-        _setTranslationActivity(frame.convId, frame.turnId, {
-          status: 'failed', message: error, error,
-        });
-        return;
-      }
-      if (frame.status === 'aborted' || frame.type === 'aborted') {
-
-        if (currentTask?.translationWait) composerTranslationStatus.finish(
-          currentTask.translationWait, 'cancelled');
-        _translationTasksByTurn.delete(
-          _translationTaskKey(frame.convId, frame.turnId),
-        );
-        _setTranslationActivity(frame.convId, frame.turnId, null);
-      }
-    } catch (error) {
-      console.debug(
-        '[Translate] authority adoption failed:', error?.message || error,
-      );
-    }
-  });
+  pushSubscribe('translate', '*', _handleTranslatePushFrame);
   if (typeof pushOnReconnect === 'function') {
     // Frames published while the socket was down are not replayed.
     pushOnReconnect(() => {
-      if (typeof activeConvId !== 'undefined' && activeConvId) {
-        void _rehydrateRunningTurnPreviews(activeConvId);
+      const currentId = _translationActiveConvId();
+      if (currentId) {
+        void _rehydrateRunningTurnPreviews(currentId);
       }
     });
   }

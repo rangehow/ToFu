@@ -2,8 +2,11 @@
 /* ═══════════════════════════════════════════
    upload.js — File Upload, Preview & VLM
    ═══════════════════════════════════════════ */
-var pendingPdfTexts = [];  // shared with main.js — must be var for cross-script access
-var pendingVideos = [];    // video attachments (analysis pipeline) — same window-scope rule
+var pendingPdfTexts = (typeof runtimeScope !== 'undefined' && Array.isArray(runtimeScope.pendingPdfTexts))
+  ? runtimeScope.pendingPdfTexts : [];  // shared live array with app-runtime / main.js
+var pendingVideos = (typeof runtimeScope !== 'undefined' && Array.isArray(runtimeScope.pendingVideos))
+  ? runtimeScope.pendingVideos : [];    // shared live array with app-runtime / main.js
+var pdfProcessing = 0;
 
 // ── VLM sessionStorage persistence ──
 // Key: 'tofu_vlm_pending' → JSON array of {name, text, pages, textLength,
@@ -703,7 +706,7 @@ async function handleArchiveUpload(f) {
   if (!chip._removed) {
     // Primary root if none yet, else an extra root; existing roots are kept.
     try {
-      if (typeof _addDropDirAsRoot === 'function') await _addDropDirAsRoot(data.path);
+      if (typeof runtimeScope._addDropDirAsRoot === 'function') await runtimeScope._addDropDirAsRoot(data.path);
       debugLog(t('archive.stored', { name: chip.name }), 'success');
     } catch (e) {
       debugLog('Archive stored but project mount failed: ' + ((e && e.message) || e), 'warn');

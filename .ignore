@@ -16,6 +16,9 @@ frontend/src/runtime/settings-presenters.generated.js
 frontend/src/runtime/orchestration-presenters.generated.js
 frontend/src/runtime/slides-editor-presenters.generated.js
 frontend/src/runtime/artifacts-runtime.generated.js
+frontend/src/runtime/cost-popover-runtime.generated.js
+frontend/src/runtime/translation-runtime.generated.js
+frontend/src/runtime/upload-runtime.generated.js
 frontend/src/i18n/generated/
 static/styles.css
 static/settings.css

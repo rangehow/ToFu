@@ -591,26 +591,42 @@ flat accent buttons; and visual iteration required booting the full backend.
   hide `.paper-pdf-toolbar` automatically when `#paperPdfViewer > .paper-landing`
   is mounted.
 - Add `designs/ui-lab/` (`index.html` + `audit.py`): a pure-static visual
-  workbench that captures 29 scenes (chat, composer, topbar, settings, settings
-  sub-panels, onboarding API form, context cards, paper reader, world empty,
-  dialogs) across `tofu`, `dark`, `light`, and 390px mobile without booting the
-  backend, producing screenshots plus machine-readable contrast, luminance,
-  overflow, provenance, `app-runtime.js` byte size, and CSS-debt JSON.
+  workbench that captures 30 scenes (chat desktop & 390px mobile, composer,
+  topbar, settings, settings sub-panels including Local Deploy hardware/fit/state
+  cards and `.btn-danger`, onboarding API form, context cards, paper reader,
+  world empty, dialogs) across `tofu`, `dark`, `light`, and 390px mobile without
+  booting the backend, producing screenshots plus machine-readable contrast,
+  luminance, overflow, provenance, `app-runtime.js` byte size, and CSS-debt JSON.
 - Eliminate all 83 `check_style_tokens.mjs` violations in
-  `14-conversation-context.css` (removing its `legacyTokenSha256` exemption so
-  `npm run check:styles` passes with 0 repo-wide violations), migrate
-  `settings/09-dropdown.css` and `settings/03-model-visibility.css` out of
-  `LEGACY_ALLOWLIST` (28 → 26), deepen Tofu `--info-text` to `#335E7A` (5.45:1
-  AA on `--info-bg`), and finish dark-mode parity across Settings sub-panels,
-  `.stg-field` inputs/labels, and the Log Clean banner (retiring 48 lines of
-  Tofu-only `.log-clean-*` overrides in `11-tofu-theme-foundation.css`).
+  `14-conversation-context.css`, retire 10 stylesheets from `LEGACY_ALLOWLIST`
+  (28 → 18, including deleting dead 0-byte `settings/05-remote-devices.css`,
+  retiring glossy 3D `.btn-danger` in `07-settings-providers-onboarding.css`,
+  and migrating `settings/08-local-deploy.css` to full three-theme parity with
+  `--s-done` / `--warning-*` / `--error-*` status pills), and migrate 18
+  `legacyTokenSha256` application stylesheets (composer toolbar/capability/footer/
+  controls/workflows, update log/steps, preview/file-change/project modals, tool
+  row/search/terminal/command styles, tooltips) to strict design tokens (raising
+  strictly gated CSS files to 141 and dropping unchanged legacy copies to 46).
+- Align the welcome screen's Studio Launchpad, edition bar, browser-extension
+  card (de-escalating `.welcome-browser-install__action` to a calm tonal
+  secondary control so the Launchpad and primary Send CTA own focus), and
+  composer along one `--conversation-reading-measure` (800px) column; harmonize
+  mobile composer toolbar controls (`+`, model picker, `···`, search, send) to a
+  shared `--radius-sm` geometry; and tighten conversation turn action cadence
+  and Studio Launchpad card wrapping (`text-wrap: pretty`) in `39-shell-polish.css`
+  and `40-welcome-studio-launchpad.css`.
+- Deepen Tofu `--info-text` to `#335E7A` (5.45:1 AA on `--info-bg`), finish
+  dark-mode parity across Settings sub-panels, `.stg-field` inputs/labels, and
+  the Log Clean banner (retiring 48 lines of Tofu-only `.log-clean-*` overrides
+  in `11-tofu-theme-foundation.css`).
 
 **Alternatives rejected:** A full big-bang CSS rewrite breaks existing visual
 contracts and drifts past the `1,500,000 B` stylesheet budget; keeping separate
 per-theme override blocks in `11/12/13-tofu-theme-*.css` and
 `04-paper-reader-themes.css` caused the multi-era drift in the first place;
-removing `#debugToggle` or `#optimizerBadge` from DOM instead of folding them
-into a native `<details>` popover would break keyboard/diagnostic flows and
-existing tests; refreshing `legacyTokenSha256` digests to hide raw hex colors
-would defeat the style-token ratchet.
+keeping `.welcome-browser-install__action` as a primary accent fill created a
+competing CTA below the Launchpad; removing `#debugToggle` or `#optimizerBadge`
+from DOM instead of folding them into a native `<details>` popover would break
+keyboard/diagnostic flows and existing tests; refreshing `legacyTokenSha256`
+digests to hide raw hex colors would defeat the style-token ratchet.
 

@@ -47,7 +47,7 @@ DEFAULT_SCENES = (
     "world-empty",
 )
 DEFAULT_THEMES = ("tofu", "dark", "light")
-MOBILE_SCENES = ("shell-welcome", "onboarding")
+MOBILE_SCENES = ("shell-welcome", "shell-active", "onboarding")
 
 
 def _configure_cjk_fontconfig() -> str | None:

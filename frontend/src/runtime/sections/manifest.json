@@ -2040,6 +2040,260 @@
    ],
    "runtimeExports": [],
    "runtimeBindings": []
+  },
+  {
+   "name": "cost-popover",
+   "output": "frontend/src/runtime/cost-popover-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Icon",
+     "kind": "function"
+    },
+    {
+     "name": "_featureFlags",
+     "kind": "object"
+    },
+    {
+     "name": "_costCtxByTurnId",
+     "kind": "object"
+    },
+    {
+     "name": "calcCostCny",
+     "kind": "function"
+    },
+    {
+     "name": "normalizeTokenUsage",
+     "kind": "function"
+    },
+    {
+     "name": "_cacheBreakReason",
+     "kind": "function"
+    },
+    {
+     "name": "_cacheBreakState",
+     "kind": "function"
+    },
+    {
+     "name": "_cacheBreakCulprits",
+     "kind": "function"
+    },
+    {
+     "name": "_CP_KEY_SVG",
+     "kind": "value"
+    },
+    {
+     "name": "_CP_WARN_SVG",
+     "kind": "value"
+    }
+   ],
+   "sections": [
+    {
+     "source": "ui/finish_info_rich.js",
+     "path": "ui/finish_info_rich.js"
+    }
+   ],
+   "runtimeExports": [
+    "_toggleCostPopover"
+   ],
+   "runtimeBindings": []
+  },
+  {
+   "name": "translation",
+   "output": "frontend/src/runtime/translation-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "_i18nLang"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "errorEnvelopeMessage",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    },
+    {
+     "name": "pushSubscribe",
+     "kind": "function"
+    },
+    {
+     "name": "pushOnReconnect",
+     "kind": "function"
+    },
+    {
+     "name": "composerTranslationStatus",
+     "kind": "object"
+    },
+    {
+     "name": "TRANSLATION_CLAIMS",
+     "kind": "object"
+    },
+    {
+     "name": "conversations",
+     "kind": "object"
+    },
+    {
+     "name": "activeConvId",
+     "kind": "value"
+    }
+   ],
+   "sections": [
+    {
+     "source": "translation.js",
+     "path": "translation.js"
+    }
+   ],
+   "runtimeExports": [
+    "_uiTranslateTarget",
+    "_isAlreadyChinese",
+    "_isAlreadyInTarget",
+    "_callTranslateAPI",
+    "_runManualTurnTranslation",
+    "_runTranslationPipeline",
+    "_resumePendingTranslations",
+    "_handleTranslatePushFrame"
+   ],
+   "runtimeBindings": []
+  },
+  {
+   "name": "upload",
+   "output": "frontend/src/runtime/upload-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "Icon",
+     "kind": "function"
+    },
+    {
+     "name": "apiUrl",
+     "kind": "function"
+    },
+    {
+     "name": "config",
+     "kind": "object"
+    },
+    {
+     "name": "debugLog",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    },
+    {
+     "name": "showConfirm",
+     "kind": "function"
+    },
+    {
+     "name": "updateSendButton",
+     "kind": "function"
+    },
+    {
+     "name": "errorEnvelopeMessage",
+     "kind": "function"
+    },
+    {
+     "name": "pendingImages",
+     "kind": "object"
+    },
+    {
+     "name": "projectState",
+     "kind": "object"
+    },
+    {
+     "name": "getActiveConv",
+     "kind": "function"
+    },
+    {
+     "name": "_applyProjectData",
+     "kind": "function"
+    },
+    {
+     "name": "onProjectAttached",
+     "kind": "function"
+    },
+    {
+     "name": "openImagePreview",
+     "kind": "function"
+    },
+    {
+     "name": "openTextPreview",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "upload.js",
+     "path": "upload.js"
+    }
+   ],
+   "runtimeExports": [
+    "_vlmSaveState",
+    "_vlmClearState",
+    "_vlmRestoreState",
+    "handleFileUpload",
+    "_handleImageDrop",
+    "handlePDFUpload",
+    "handleArchiveUpload",
+    "handleDocUpload",
+    "_routeComposerFile",
+    "processImageFile",
+    "openVideoUrl",
+    "removeImage",
+    "removePdfText",
+    "removeVideo",
+    "renderImagePreviews",
+    "_waitForImageProcessing",
+    "_waitForPendingArchives",
+    "_waitForPendingVideos",
+    "_archivePayloadForSend",
+    "_documentPayloadForSend",
+    "_videoPayloadForSend"
+   ],
+   "runtimeBindings": []
   }
  ],
  "sections": [
@@ -2148,12 +2402,12 @@
    "path": "ui/stream_lifecycle.js"
   },
   {
-   "source": "translation.js",
-   "path": "translation.js"
+   "source": "translation_proxy.js",
+   "path": "translation_proxy.js"
   },
   {
-   "source": "upload.js",
-   "path": "upload.js"
+   "source": "upload_proxy.js",
+   "path": "upload_proxy.js"
   },
   {
    "source": "upload_preview.js",
@@ -2234,10 +2488,6 @@
   {
    "source": "execution-interactions.js",
    "path": "execution-interactions.js"
-  },
-  {
-   "source": "ui/finish_info_rich.js",
-   "path": "ui/finish_info_rich.js"
   }
  ]
 }

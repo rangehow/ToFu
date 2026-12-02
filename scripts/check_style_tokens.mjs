@@ -36,12 +36,9 @@ const LEGACY_ALLOWLIST = new Set([
   // composition budget): same pre-design-system bytes, new filename — this
   // is a rename-following entry, not new allowlist surface.
   'application/01-message-surfaces.css',
-  'application/03-paper-reader-streaming.css',
-  'application/03-paper-reader-responsive.css',
   'application/04-paper-reader-themes.css',
   'application/05-paper-report-media.css',
   'application/06-file-changes-settings-shell.css',
-  'application/07-settings-providers-onboarding.css',
   'application/11-tofu-theme-foundation.css',
   'application/12-tofu-theme-project-controls.css',
   'application/13-tofu-theme-composer-tools.css',
@@ -51,17 +48,12 @@ const LEGACY_ALLOWLIST = new Set([
   // the remaining compaction/background-activity rules are unchanged legacy.
   'application/17-compaction-background-activity.css',
   'application/18-artifacts-knowledge-library.css',
-  'application/19-project-brain.css',
   'application/21-local-knowledge-plan-mode.css',
-  'application/22-shell-mobile-brand.css',
-  'application/25-conversation-bar.css',
   'settings/01-core-panels.css',
   'settings/02-mcp-apps.css',
   'settings/04-search-network-advanced.css',
-  'settings/05-remote-devices.css',
   'settings/06-model-routing-v2.css',
   'settings/07-access-matrix.css',
-  'settings/08-local-deploy.css',
 ]);
 
 /** The token layer defines colors; everyone else consumes them. */

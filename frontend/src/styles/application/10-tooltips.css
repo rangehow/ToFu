@@ -1,7 +1,5 @@
 /* ═══════════════════════════════════════════
-   ★ Project Modal — card-based redesign
-   Sections (.pm-section) give the modal a clear vertical rhythm
-   instead of a wall of stacked thin-bordered panels.
+   ★ Project Modal — card-based redesign (strict design tokens)
    ═══════════════════════════════════════════ */
 .project-modal { max-width: 600px; }
 .project-modal h3 {
@@ -10,6 +8,5 @@
 }
 .project-modal .pm-subtitle {
   font-size: var(--font-size-sm); color: var(--text-tertiary);
-  margin: 0 0 18px;
+  margin: 0 0 var(--space-5);
 }
-

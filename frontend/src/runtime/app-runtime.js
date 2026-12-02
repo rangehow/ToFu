@@ -5818,6 +5818,11 @@ function restorePendingConvRefs(refs) {
 function _renderConvRefChips() {
   let container = document.getElementById("conv-ref-container");
   if (!container) {
+    if (!_pendingConvRefs.length) {
+      const refBtn = document.getElementById("convRefBtn");
+      if (refBtn) refBtn.classList.remove("has-refs");
+      return;
+    }
     container = document.createElement("div");
     container.id = "conv-ref-container";
     container.className = "conv-ref-container";
@@ -5825,34 +5830,52 @@ function _renderConvRefChips() {
     const inputActions = document.querySelector(".input-box .input-actions");
     if (inputActions) inputActions.parentElement.insertBefore(container, inputActions);
   }
-  if (!_pendingConvRefs.length) {
-    container.innerHTML = "";
-    return;
-  }
-  container.innerHTML = _pendingConvRefs.map((ref, i) => {
-    const title = escapeHtml(ref.title.length > 45 ? ref.title.slice(0, 42) + "…" : ref.title);
-    // Show message count instead of raw ID
+  const items = _pendingConvRefs.map((ref) => {
     const localConv = (typeof conversations !== "undefined" ? conversations : []).find(c => c.id === ref.id);
     const msgCount = localConv
       ? (runtimeScope.ConversationTurnRead?.ordered?.(localConv)?.length
         || localConv._serverTurnCount || 0)
       : 0;
-    const subtitle = msgCount > 0 ? t('convRef.messagesCount', { n: msgCount }) : t('convRef.convRef');
-    return `<div class="conv-ref-chip" data-index="${i}">
-      <span class="conv-ref-chip-icon">@</span>
-      <span class="conv-ref-chip-info">
-        <span class="conv-ref-chip-title">${title}</span>
-        <span class="conv-ref-chip-id">${escapeHtml(subtitle)}</span>
-      </span>
-      <button class="conv-ref-chip-remove" data-index="${i}" title="${escapeHtml(t('convRef.removeRef'))}">×</button>
-    </div>`;
-  }).join("");
-  container.querySelectorAll(".conv-ref-chip-remove").forEach(btn => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      removeConvRef(parseInt(btn.dataset.index));
-    });
+    return {
+      id: ref.id,
+      title: ref.title || "Untitled",
+      subtitle: msgCount > 0 ? t('convRef.messagesCount', { n: msgCount }) : t('convRef.convRef'),
+    };
   });
+  if (typeof runtimeScope.renderConvRefChipsSurface === "function") {
+    runtimeScope.renderConvRefChipsSurface(container, items, t('convRef.removeRef'), removeConvRef);
+  } else {
+    container.textContent = "";
+    items.forEach((item, i) => {
+      const chip = document.createElement("div");
+      chip.className = "conv-ref-chip";
+      chip.dataset.index = String(i);
+      const icon = document.createElement("span");
+      icon.className = "conv-ref-chip-icon";
+      icon.textContent = "@";
+      const info = document.createElement("span");
+      info.className = "conv-ref-chip-info";
+      const titleEl = document.createElement("span");
+      titleEl.className = "conv-ref-chip-title";
+      titleEl.textContent = item.title.length > 45 ? item.title.slice(0, 42) + "…" : item.title;
+      const subEl = document.createElement("span");
+      subEl.className = "conv-ref-chip-id";
+      subEl.textContent = item.subtitle;
+      info.append(titleEl, subEl);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "conv-ref-chip-remove";
+      btn.dataset.index = String(i);
+      btn.title = t('convRef.removeRef');
+      btn.textContent = "×";
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        removeConvRef(i);
+      });
+      chip.append(icon, info, btn);
+      container.append(chip);
+    });
+  }
   // Update toolbar @ button active state
   const refBtn = document.getElementById("convRefBtn");
   if (refBtn) refBtn.classList.toggle("has-refs", _pendingConvRefs.length > 0);
@@ -9284,749 +9307,88 @@ function _cvRefreshContextGauge() {
     runtimeScope.updateContextBar();
   }
 }
-/* ===== migrated source: translation.js ===== */
-/* Async translation application adapter.
- *
- * The translation worker commits completed/skipped facts to the backend Turn
- * with CAS. This module owns only task initiation, polling and lifecycle-local
- * presentation; it never mutates a projected message or TurnStore document.
- */
+/* ===== migrated source: translation_proxy.js ===== */
+/* Demand-loaded proxy for async conversation translation (`translation-runtime.generated.js`).
+ * Keeps idle/non-translated conversations from downloading the 15.6 KiB translation
+ * polling and projection adapter on first screen while preserving every sync/async seam. */
 
-const _TRANSLATE_POLL_FAST_DELAY = 1000;
-const _TRANSLATE_POLL_SLOW_DELAY = 2500;
-const _translationTasksByTurn = new Map();
-const _translationPollersByTask = new Map();
-
-const _UILANG_TO_TARGET = {
+const _UILANG_TO_TARGET_PROXY = {
   zh: 'Chinese', 'zh-cn': 'Chinese', 'zh-tw': 'Chinese',
   en: 'English', ja: 'Japanese', ko: 'Korean',
   fr: 'French', de: 'German', es: 'Spanish', ru: 'Russian',
 };
-const _TARGET_TO_CODE = {
-  Chinese: 'zh', English: 'en', Japanese: 'ja', Korean: 'ko',
-  French: 'fr', German: 'de', Spanish: 'es', Russian: 'ru',
-};
-
-function _translationTaskKey(convId, turnId) {
-  return String(convId || '') + ':' + String(turnId || '');
-}
 
 function _uiTranslateTarget() {
   const language = (typeof _i18nLang !== 'undefined' && _i18nLang)
     ? String(_i18nLang).toLowerCase() : 'zh';
-  return _UILANG_TO_TARGET[language] || 'Chinese';
+  return _UILANG_TO_TARGET_PROXY[language] || 'Chinese';
 }
 
-async function _isAlreadyChinese(text) {
-  if (!text || typeof text !== 'string' || text.replace(/\s+/g, '').length < 8) {
-    return false;
+let _translationLoadPromise = null;
+let _translationLoaded = false;
+
+function _ensureTranslationRuntime() {
+  if (_translationLoaded) return Promise.resolve();
+  if (!_translationLoadPromise) {
+    const loader = runtimeScope._loadTranslationRuntime;
+    if (typeof loader !== 'function') {
+      return Promise.reject(new Error('Translation runtime loader is unavailable'));
+    }
+    _translationLoadPromise = Promise.resolve(loader()).then(() => {
+      _translationLoaded = true;
+    }, (error) => {
+      _translationLoadPromise = null;
+      throw error;
+    });
   }
-  const result = await Api.text.detectLanguage(text);
-  return Boolean(result?.is_chinese);
+  return _translationLoadPromise;
 }
 
 async function _isAlreadyInTarget(text, targetLanguage) {
-  if (!text || typeof text !== 'string' || text.replace(/\s+/g, '').length < 8) {
-    return false;
-  }
-  const expected = _TARGET_TO_CODE[targetLanguage];
-  if (!expected) return false;
-  const result = await Api.text.detectLanguage(text, { forceFasttext: true });
-  return result?.detected?.code === expected;
+  if (!text || typeof text !== 'string' || text.replace(/\s+/g, '').length < 8) return false;
+  await _ensureTranslationRuntime();
+  return runtimeScope._isAlreadyInTarget(text, targetLanguage);
 }
 
-/* Retained generic (non-conversation) translation client used by project and
- * stream helpers. It returns text and owns no conversation state. */
 async function _callTranslateAPI(text, targetLang, sourceLang) {
-  const result = await Api.translate.run({ text, targetLang, sourceLang });
-  if (!result?._ok) {
-    const detail = (typeof errorEnvelopeMessage === 'function'
-      ? errorEnvelopeMessage(result?.error) : '')
-      || (typeof result?.error === 'string' ? result.error : '')
-      || 'Translation failed';
-    throw new Error(detail);
-  }
-  return result.translated;
-}
-
-function _translationTurn(convId, turnId) {
-  return runtimeScope.ConversationTurnStore?.ensureRuntimeStore?.(convId)
-    ?.getState?.().turnsById?.[turnId] || null;
-}
-
-function _setTranslationActivity(convId, turnId, activity) {
-  runtimeScope.ConversationSurfacePresentation?.setTranslationActivity?.(
-    convId, turnId, activity || null,
-  );
+  await _ensureTranslationRuntime();
+  return runtimeScope._callTranslateAPI(text, targetLang, sourceLang);
 }
 
 async function _runManualTurnTranslation(conv, turnId, sourceText) {
   if (!conv || !turnId || !String(sourceText || '').trim()) return;
-  _setTranslationActivity(conv.id, turnId, {
-    status: 'pending', message: 'Translating…',
-  });
-  try {
-    const alreadyChinese = await _isAlreadyChinese(sourceText);
-    await _runTranslationPipeline(conv, turnId, {
-      sourceLang: '',
-      targetLang: alreadyChinese ? 'English' : 'Chinese',
-      field: 'translatedContent',
-      skipTargetProbe: true,
-    });
-  } catch (error) {
-    const messageText = error?.message || 'Translation failed';
-    _setTranslationActivity(conv.id, turnId, {
-      status: 'failed', message: messageText, error: messageText,
-    });
-    if (typeof showToast === 'function') showToast(messageText, 'error');
-  }
+  await _ensureTranslationRuntime();
+  return runtimeScope._runManualTurnTranslation(conv, turnId, sourceText);
 }
 
-function _translationErrorText(result) {
-  return (typeof errorEnvelopeMessage === 'function'
-    ? errorEnvelopeMessage(result?.error) : '')
-    || (typeof result?.error === 'string' ? result.error : '')
-    || 'Translation failed';
-}
-
-function _translationPendingActivity(frame) {
-  const partial = typeof frame?.partial === 'string' ? frame.partial : undefined;
-  const partialByRound = frame?.partialByRound
-      && typeof frame.partialByRound === 'object'
-    ? frame.partialByRound : undefined;
-  return {
-    status: 'pending',
-    message: frame?.statusMessage || 'Translating…',
-    ...(partial !== undefined ? { partial } : {}),
-    ...(partialByRound !== undefined ? { partialByRound } : {}),
-  };
-}
-
-async function _hydrateTranslatedTurn(conv) {
-  if (!conv) return;
-  await runtimeScope.ConversationTurnStore?.hydrateConversation?.(conv);
-}
-
-async function _startTranslateTask(
-  text, targetLang, sourceLang, convId, turnId, field, msgId,
-) {
-  if (convId && !turnId) {
-    throw new Error(
-      'Message is not attached to an authoritative turn; reload and retry.',
-    );
-  }
-  const result = await Api.translate.start({
-    text, targetLang, sourceLang, convId, turnId, field,
-    ...(msgId ? { msgId } : {}),
-  });
-  if (!result?.taskId) throw new Error('Translation task did not start');
-  return result.taskId;
-}
-
-async function _pollTranslateTask(taskId) {
-  return Api.translate.poll(taskId);
-}
-
-async function _pollTranslateTaskBatch(taskIds) {
-  if (!taskIds.length) return [];
-  const results = await Api.translate.pollBatch(taskIds);
-  return Array.isArray(results) ? results : [];
-}
-
-async function _settleTranslationTask(conv, turnId, taskId, result) {
-  const key = _translationTaskKey(conv.id, turnId);
-  const current = _translationTasksByTurn.get(key);
-  if (current?.taskId && current.taskId !== taskId) return false;
-  _translationTasksByTurn.delete(key);
-  if (result?.status === 'done' || result?.noop === true) {
-
-    if (current?.translationWait) composerTranslationStatus.finish(
-      current.translationWait, 'completed', result?.model);
-    _setTranslationActivity(conv.id, turnId, null);
-    await _hydrateTranslatedTurn(conv);
-    return true;
-  }
-  if (current?.translationWait) composerTranslationStatus.finish(
-    current.translationWait, result?.status === 'aborted' ? 'cancelled' : 'failed');
-  const error = _translationErrorText(result);
-  _setTranslationActivity(conv.id, turnId, {
-    status: 'failed', message: error, error,
-  });
-  if (typeof showToast === 'function') showToast(error, 'error');
-  return false;
-}
-
-async function _runTranslationPollLoop({
-  conv, turnId, taskId, field, sourceLang, targetLang,
-}) {
-  const taskKey = _translationTaskKey(conv.id, turnId);
-  let pollCount = 0;
-  while (_translationTasksByTurn.get(taskKey)?.taskId === taskId) {
-    const delay = pollCount < 5
-      ? _TRANSLATE_POLL_FAST_DELAY : _TRANSLATE_POLL_SLOW_DELAY;
-    pollCount += 1;
-    await new Promise((resolve) => setTimeout(resolve, delay));
-    // A terminal push may settle the task while this poller is sleeping.
-    // Re-check ownership before issuing a redundant request.
-    if (_translationTasksByTurn.get(taskKey)?.taskId !== taskId) return;
-    const result = await _pollTranslateTask(taskId);
-    if (result?.status === 'running') {
-      _setTranslationActivity(
-        conv.id, turnId, _translationPendingActivity(result),
-      );
-      continue;
-    }
-    if (result?.status === 'not_found') {
-      try { await _hydrateTranslatedTurn(conv); }
-      catch (_ignored) { /* terminal presentation below remains actionable */ }
-    }
-    await _settleTranslationTask(conv, turnId, taskId, result);
-    return;
-  }
-}
-
-function _pollTranslationUntilSettled(options) {
-  const taskId = options?.taskId;
-  const existing = _translationPollersByTask.get(taskId);
-  if (existing) return existing;
-
-  const poller = _runTranslationPollLoop(options);
-  _translationPollersByTask.set(taskId, poller);
-  const release = () => {
-    if (_translationPollersByTask.get(taskId) === poller) {
-      _translationPollersByTask.delete(taskId);
-    }
-  };
-  // Attach both handlers so cleanup itself cannot create an unhandled
-  // rejection. The original poller remains the caller-visible authority.
-  void poller.then(release, release);
-  return poller;
-}
-
-async function _markTranslationSkipped(conv, turn, targetLanguage) {
-  const projection = {
-    ...turn.projection,
-    translation: {
-      status: 'skipped',
-      skippedReason: 'already_target_language',
-      targetLanguage,
-    },
-  };
-  await runtimeScope.ConversationTurnStore.updateConversationTurn(
-    conv, turn.turnId, projection,
-  );
-}
-
-async function _runTranslationPipeline(conv, turnId, options) {
-  if (!conv) return;
-  const turn = typeof turnId === 'string'
-    ? _translationTurn(conv.id, turnId) : null;
-  if (!turn) {
-    const error = 'Message is not attached to an authoritative turn; reload and retry.';
-    _setTranslationActivity(conv.id, turnId, null);
-    if (typeof showToast === 'function') showToast(error, 'error');
-    return;
-  }
-  const field = options?.field || 'translatedContent';
-  const sourceText = options?.text != null
-    ? String(options.text) : String(turn.projection.content || '');
-  if (!sourceText.trim()) return;
-  const targetLanguage = options?.targetLang || _uiTranslateTarget();
-  const sourceLanguage = options?.sourceLang || '';
-  const key = _translationTaskKey(conv.id, turnId);
-
-  if (!options?.existingTaskId && !options?.skipTargetProbe
-      && await _isAlreadyInTarget(sourceText, targetLanguage)) {
-    try {
-      await _markTranslationSkipped(conv, turn, targetLanguage);
-      _setTranslationActivity(conv.id, turnId, null);
-    } catch (error) {
-      _setTranslationActivity(conv.id, turnId, {
-        status: 'failed', message: error?.message || 'Translation failed',
-        error: error?.message || error,
-      });
-    }
-    return;
-  }
-
-  if (!options?.existingTaskId
-      && !TRANSLATION_CLAIMS.claim(conv.id, turnId)) return;
-
-
-  const translationWait = composerTranslationStatus.begin(conv.id, 'turn');
-
-  try {
-    const taskId = options?.existingTaskId || await _startTranslateTask(
-      sourceText,
-      targetLanguage,
-      sourceLanguage,
-      conv.id,
-      turnId,
-      field,
-      '',
-    );
-    _translationTasksByTurn.set(key, {
-      taskId, field, sourceLang: sourceLanguage, targetLang: targetLanguage,
-      translationWait,
-    });
-    _setTranslationActivity(conv.id, turnId, {
-      status: 'pending', message: 'Translating…',
-    });
-    await _pollTranslationUntilSettled({
-      conv, turnId, taskId, field,
-      sourceLang: sourceLanguage, targetLang: targetLanguage,
-    });
-
-  } catch (error) {
-    _translationTasksByTurn.delete(key);
-    const messageText = error?.message || 'Translation failed';
-    _setTranslationActivity(conv.id, turnId, {
-      status: 'failed', message: messageText, error: messageText,
-    });
-    if (typeof showToast === 'function') showToast(messageText, 'error');
-  } finally {
-    TRANSLATION_CLAIMS.release(conv.id, turnId);
-
-    composerTranslationStatus.finish(translationWait, 'failed');
-  }
-}
-
-/* Running-turn previews are pushed once per block and stay task-local until
- * the Turn settles, so a reload, a reconnect or frames that arrived while the
- * page showed something else would leave already translated blocks in the
- * source language until the turn ends. Re-read the completed previews of
- * running turns; later push frames keep extending the same index. */
-async function _rehydrateRunningTurnPreviews(convId) {
-  if (!runtimeScope.ConversationTurnRead?.activeAttemptIds?.(convId)?.length) return;
-  try {
-    const previews = await Api.translate.previews(convId);
-    for (const preview of Array.isArray(previews) ? previews : []) {
-      if (preview?.turnId) {
-        _setTranslationActivity(
-          convId, preview.turnId, _translationPendingActivity(preview),
-        );
-      }
-    }
-  } catch (error) {
-    console.debug(
-      '[Translate] preview rehydration failed:', error?.message || error,
-    );
-  }
-}
-
-/* Page/tab activation resumes tasks initiated in this browser lifetime and
- * re-reads live previews of running turns. Durable results converge
- * independently through Conversation Sync v3. */
 async function _resumePendingTranslations(convId) {
   const conv = conversations.find((item) => item?.id === convId);
   if (!conv) return;
-  const previews = _rehydrateRunningTurnPreviews(convId);
-  const pending = [..._translationTasksByTurn.entries()]
-    .filter(([key]) => key.startsWith(String(convId) + ':'));
-  if (!pending.length) {
-    await previews;
-    return;
-  }
-  const results = await _pollTranslateTaskBatch(
-    pending.map(([, task]) => task.taskId),
+  const hasActiveAttempts = Boolean(
+    runtimeScope.ConversationTurnRead?.activeAttemptIds?.(convId)?.length,
   );
-  const byTask = new Map(results.map((result) => [result.taskId, result]));
-  for (const [key, task] of pending) {
-    const turnId = key.slice(String(convId).length + 1);
-    const result = byTask.get(task.taskId);
-    if (result?.status === 'running') {
-      _setTranslationActivity(
-        convId, turnId, _translationPendingActivity(result),
-      );
-      void _pollTranslationUntilSettled({
-        conv, turnId, taskId: task.taskId, field: task.field,
-        sourceLang: task.sourceLang, targetLang: task.targetLang,
-      });
-    } else {
-      await _settleTranslationTask(
-        conv, turnId, task.taskId,
-        result || { status: 'not_found', error: 'Translation task expired' },
-      );
-    }
-  }
-  await previews;
+  if (!_translationLoaded && !hasActiveAttempts) return;
+  await _ensureTranslationRuntime();
+  return runtimeScope._resumePendingTranslations(convId);
 }
 
-(function wireServerTranslationProjection() {
-  if (typeof pushSubscribe !== 'function'
-      || runtimeScope.__translatePushWired) return;
-  runtimeScope.__translatePushWired = true;
-  pushSubscribe('translate', '*', async (frame) => {
-    try {
-      if (!frame?.convId || !frame.turnId) return;
-      const conv = conversations.find((item) => item?.id === frame.convId);
-      if (!conv) return;
-      if (frame.status === 'running' || frame.type === 'running') {
-
-        _setTranslationActivity(
-          frame.convId, frame.turnId, _translationPendingActivity(frame),
-        );
-        return;
-      }
-      const currentTask = _translationTasksByTurn.get(
-        _translationTaskKey(frame.convId, frame.turnId));
-      if (currentTask?.taskId && frame.taskId && currentTask.taskId !== frame.taskId) return;
-      if (frame.status === 'done' || frame.type === 'done'
-          || frame.noop === true) {
-
-        if (currentTask?.translationWait) composerTranslationStatus.finish(
-          currentTask.translationWait, 'completed', frame.model);
-        _setTranslationActivity(frame.convId, frame.turnId, null);
-        _translationTasksByTurn.delete(
-          _translationTaskKey(frame.convId, frame.turnId),
-        );
-        await _hydrateTranslatedTurn(conv);
-        return;
-      }
-      if (frame.status === 'error' || frame.type === 'error') {
-
-        if (currentTask?.translationWait) composerTranslationStatus.finish(
-          currentTask.translationWait, 'failed');
-        _translationTasksByTurn.delete(
-          _translationTaskKey(frame.convId, frame.turnId),
-        );
-        const error = _translationErrorText(frame);
-        _setTranslationActivity(frame.convId, frame.turnId, {
-          status: 'failed', message: error, error,
-        });
-        return;
-      }
-      if (frame.status === 'aborted' || frame.type === 'aborted') {
-
-        if (currentTask?.translationWait) composerTranslationStatus.finish(
-          currentTask.translationWait, 'cancelled');
-        _translationTasksByTurn.delete(
-          _translationTaskKey(frame.convId, frame.turnId),
-        );
-        _setTranslationActivity(frame.convId, frame.turnId, null);
-      }
-    } catch (error) {
-      console.debug(
-        '[Translate] authority adoption failed:', error?.message || error,
-      );
-    }
-  });
-  if (typeof pushOnReconnect === 'function') {
-    // Frames published while the socket was down are not replayed.
-    pushOnReconnect(() => {
-      if (typeof activeConvId !== 'undefined' && activeConvId) {
-        void _rehydrateRunningTurnPreviews(activeConvId);
-      }
+if (typeof pushSubscribe === 'function') {
+  pushSubscribe('translate', '*', (frame) => {
+    if (!frame?.convId || !frame.turnId || runtimeScope.__translatePushWired) return;
+    void _ensureTranslationRuntime().then(() => {
+      return runtimeScope._handleTranslatePushFrame?.(frame);
+    }).catch((error) => {
+      console.debug('[Translate] lazy push load failed:', error?.message || error);
     });
-  }
-})();
-/* ===== migrated source: upload.js ===== */
-/* ═══════════════════════════════════════════
-   upload.js — File Upload, Preview & VLM
-   ═══════════════════════════════════════════ */
-var pendingPdfTexts = [];  // shared with main.js — must be var for cross-script access
-var pendingVideos = [];    // video attachments (analysis pipeline) — same window-scope rule
-
-// ── VLM sessionStorage persistence ──
-// Key: 'tofu_vlm_pending' → JSON array of {name, text, pages, textLength,
-// isScanned, method, vlmStatus, vlmTaskId, vlmProgress, vlmError}
-// Migrate from legacy 'chatui_vlm_pending' once on load so users mid-VLM-batch
-// don't lose their pending state when they refresh after the rename rollout.
-var _VLM_STORAGE_KEY = 'tofu_vlm_pending';
-(function _migrateLegacyVlmKey() {
-  try {
-    const _legacy = sessionStorage.getItem('chatui_vlm_pending');
-    if (_legacy && sessionStorage.getItem(_VLM_STORAGE_KEY) == null) {
-      sessionStorage.setItem(_VLM_STORAGE_KEY, _legacy);
-      sessionStorage.removeItem('chatui_vlm_pending');
-    }
-  } catch (_e) { /* sessionStorage may be disabled — no-op */ }
-})();
-
-/** Save current pendingPdfTexts + VLM task state to sessionStorage. */
-function _vlmSaveState() {
-  try {
-    // An in-flight upload cannot resume after reload (its File is gone), and an
-    // archive chip is only a label for an already-mounted project root.
-    var items = pendingPdfTexts.filter(function(p) {
-      return p && p.method !== 'parsing' && !p._archive;
-    }).map(function(p) {
-      return {
-        name: p.name, text: p.text, pages: p.pages,
-        textLength: p.textLength, isScanned: p.isScanned,
-        method: p.method, vlmStatus: p.vlmStatus || '',
-        vlmTaskId: p._vlmTaskId || '', vlmProgress: p.vlmProgress || '',
-        vlmError: p.vlmError || '',
-        _docIcon: p._docIcon || '',
-        attachmentId: p.attachmentId || '', kind: p.kind || '',
-        status: p.status || '', mimeType: p.mimeType || '',
-        sizeBytes: p.sizeBytes || 0, sourceUrl: p.sourceUrl || '',
-        previewUrl: p.previewUrl || '', textChars: p.textChars || 0,
-      };
-    });
-    if (items.length > 0) {
-      sessionStorage.setItem(_VLM_STORAGE_KEY, JSON.stringify(items));
-    } else {
-      sessionStorage.removeItem(_VLM_STORAGE_KEY);
-    }
-  } catch (e) { /* quota exceeded — ignore */ }
-}
-
-/** Clear VLM persistence from sessionStorage. */
-function _vlmClearState() {
-  try { sessionStorage.removeItem(_VLM_STORAGE_KEY); } catch (e) { /* ignore */ }
-}
-
-/**
- * Restore pendingPdfTexts from sessionStorage after page refresh.
- * For entries that were VLM-parsing, attempt to reconnect to the server task.
- * Call this once on page load (before initActiveTasks).
- */
-async function _vlmRestoreState() {
-  var raw;
-  try { raw = sessionStorage.getItem(_VLM_STORAGE_KEY); } catch (e) { return; }
-  if (!raw) return;
-  _vlmClearState();  // consume once — will re-save as polling progresses
-  var items;
-  try { items = JSON.parse(raw); } catch (e) { return; }
-  if (!Array.isArray(items) || items.length === 0) return;
-
-  console.log('%c[VLM-Restore] Recovering %d PDF(s) from sessionStorage', 'color:#f59e0b;font-weight:bold', items.length);
-
-  for (var i = 0; i < items.length; i++) {
-    var saved = items[i];
-    var pdfObj = {
-      name: saved.name, text: saved.text || '', pages: saved.pages || 0,
-      textLength: saved.textLength || 0, isScanned: !!saved.isScanned,
-      method: saved.method || 'text',
-      vlmStatus: saved.vlmStatus || '', vlmProgress: saved.vlmProgress || '',
-      vlmError: saved.vlmError || '',
-      _vlmAlive: true, _docIcon: saved._docIcon || '',
-      attachmentId: saved.attachmentId || '', kind: saved.kind || '',
-      status: saved.status || '', mimeType: saved.mimeType || '',
-      sizeBytes: saved.sizeBytes || 0, sourceUrl: saved.sourceUrl || '',
-      previewUrl: saved.previewUrl || '', textChars: saved.textChars || 0,
-    };
-    pendingPdfTexts.push(pdfObj);
-
-    // If VLM was in progress, try to reconnect
-    if (saved.vlmStatus === 'parsing' && saved.vlmTaskId) {
-      pdfObj._vlmTaskId = saved.vlmTaskId;
-      pdfObj.vlmStatus = 'parsing';
-      // Resume polling in background
-      _vlmResumePoll(pdfObj, saved.vlmTaskId);
-    } else if (saved.vlmStatus === 'parsing' && saved.name) {
-      // No taskId saved — try to find by filename on server
-      _vlmReconnectByFilename(pdfObj, saved.name);
-    }
-    // For done/failed/timeout/unavailable entries, just restore as-is
-  }
-  renderImagePreviews();
-}
-
-/** Resume VLM polling for a known taskId (after refresh). */
-function _vlmResumePoll(entry, taskId) {
-  console.log('[VLM-Restore] Resuming poll for task %s (%s)', taskId, entry.name);
-  var onUpdate = function() { renderImagePreviews(); _vlmSaveState(); };
-  var isAlive = function() { return entry._vlmAlive !== false; };
-  // Run the polling part of _vlmParseEntry (no need to re-upload the file)
-  _vlmPollTask(entry, taskId, isAlive, onUpdate);
-}
-
-/** Try to reconnect to a VLM task by filename when taskId was lost. */
-async function _vlmReconnectByFilename(entry, filename) {
-  try {
-    var data = await Api.pdf.vlmTasks(filename);
-    if (!data) {
-      console.warn('[VLM-Restore] Task lookup failed for %s', filename);
-      entry.vlmStatus = 'unavailable';
-      renderImagePreviews();
-      return;
-    }
-    if (!data.tasks || data.tasks.length === 0) {
-      console.warn('[VLM-Restore] No active VLM task found for %s', filename);
-      // Task may have completed and expired — keep text parse result
-      if (entry.text) {
-        entry.vlmStatus = '';  // clear stale parsing status
-      } else {
-        entry.vlmStatus = 'unavailable';
-      }
-      renderImagePreviews();
-      return;
-    }
-    // Use the most recent task
-    var task = data.tasks[0];
-    console.log('[VLM-Restore] Found task %s for %s (status=%s)', task.taskId, filename, task.status);
-    entry._vlmTaskId = task.taskId;
-    if (task.status === 'processing') {
-      entry.vlmStatus = 'parsing';
-      entry.vlmProgress = task.progress;
-      var onUpdate = function() { renderImagePreviews(); _vlmSaveState(); };
-      var isAlive = function() { return entry._vlmAlive !== false; };
-      _vlmPollTask(entry, task.taskId, isAlive, onUpdate);
-    } else if (task.status === 'done') {
-      // Fetch full result
-      var taskData = await Api.pdf.vlmPoll(task.taskId);
-      if (taskData && taskData.result) {
-        entry.text = taskData.result;
-        entry.textLength = taskData.textLength || taskData.result.length;
-        entry.method = 'vlm';
-        entry.vlmStatus = 'done';
-      }
-    } else if (task.status === 'error') {
-      entry.vlmStatus = 'failed';
-      entry.vlmError = errorEnvelopeMessage(task.error);
-    }
-    renderImagePreviews();
-    _vlmSaveState();
-  } catch (e) {
-    console.warn('[VLM-Restore] Reconnect failed for %s:', filename, e);
-    entry.vlmStatus = 'unavailable';
-    renderImagePreviews();
-  }
-}
-
-
-
-// ── Image/PDF upload ──
-async function uploadImageToServer(imgObj) {
-  try {
-    const data = await Api.images.upload({ base64: imgObj.base64, mediaType: imgObj.mediaType });
-    if (data && data.url) {
-      // Store the CANONICAL server-relative URL ('/api/images/<f>'), NOT
-      // apiUrl(data.url) — apiUrl() bakes in BASE_PATH (under a reverse proxy
-      // that is '/proxy/<port>'), which was persisted into the DB and later
-      // broke inspect_image's ref resolution (it expected a bare /api/images/
-      // path). Prefixing for display/fetch is done at the consumer via
-      // apiUrl(); the stored value stays environment-independent (§3.5).
-      imgObj.url = data.url;
-    }
-  } catch (e) {
-    debugLog("Image upload failed: " + e.message, "warn");
-  }
-}
-/**
- * Client-side image pre-shrink. Downscales only when the image exceeds the
- * long-side cap (MAX_UPLOAD_LONG_SIDE_PX in routes/upload.py, delivered via
- * /api/server-config as runtimeScope._uploadShrinkPolicy). An image already
- * within the cap is sent as its exact source bytes: a canvas re-encode at the
- * same dimensions would add a lossy generation (and PNG screenshots would be
- * flattened) without changing anything the server needs. The server applies
- * the same boundary, so an image downscaled here is not encoded again on
- * arrival.
- *
- * @param {File}   file
- * @param {number} userMaxWidth  Optional user override from Settings.
- *                               `0` / falsy  → follow server policy.
- *                               `>0`         → TIGHTEN only (min with server cap).
- */
-function compressImage(file, userMaxWidth) {
-  // ── Resolve policy from server, with safe fallbacks that match the backend
-  //    defaults in routes/upload.py. If the /api/server-config request hasn't
-  //    returned yet, these fallbacks keep us consistent instead of guessing. ──
-  const policy = (typeof window !== 'undefined' && runtimeScope._uploadShrinkPolicy) || {};
-  const SRV_MAX_PX    = policy.max_long_side_px  || 2048;   // MAX_UPLOAD_LONG_SIDE_PX
-  const SRV_QUALITY   = (policy.jpeg_quality     || 90) / 100;
-
-  // User override can only TIGHTEN the cap (smaller = stricter). A 0/negative
-  // value means "trust the server policy" — the new default.
-  const effectiveMaxPx = (userMaxWidth && userMaxWidth > 0)
-    ? Math.min(userMaxWidth, SRV_MAX_PX)
-    : SRV_MAX_PX;
-
-  return new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const dataUrl = String(ev.target.result || "");
-      const originalBytes = Math.round((dataUrl.length * 3) / 4);
-      const passthrough = () => resolve({
-        base64: dataUrl.split(",")[1],
-        mediaType: file.type,
-        preview: dataUrl,
-        sizeKB: Math.round(originalBytes / 1024),
-      });
-
-      // ── Load image to inspect dimensions ──
-      const img = new Image();
-      img.onload = () => {
-        const { width: origW, height: origH } = img;
-        const longSide = Math.max(origW, origH);
-
-        // No downscale needed → send the exact bytes we read. The backend
-        // keeps them unchanged for the same reason (same long-side boundary),
-        // so the file never takes an unnecessary lossy generation.
-        if (longSide <= effectiveMaxPx) {
-          passthrough();
-          return;
-        }
-
-        const scale = effectiveMaxPx / longSide;
-        const w = Math.max(1, Math.round(origW * scale));
-        const h = Math.max(1, Math.round(origH * scale));
-        const canvas = document.createElement("canvas");
-        canvas.width = w;
-        canvas.height = h;
-        canvas.getContext("2d").drawImage(img, 0, 0, w, h);
-        // PNG stays PNG (lossless); other formats take one JPEG generation.
-        const t = file.type === "image/png" ? "image/png" : "image/jpeg";
-        const d = canvas.toDataURL(t, SRV_QUALITY);
-        resolve({
-          base64: d.split(",")[1],
-          mediaType: t,
-          preview: d,
-          sizeKB: Math.round(Math.round((d.length * 3) / 4) / 1024),
-        });
-      };
-      img.onerror = () => {
-        // Couldn't decode in browser — just send original, server will re-check.
-        passthrough();
-      };
-      img.src = dataUrl;
-    };
-    reader.readAsDataURL(file);
   });
 }
-// ── Shared core: process an image file (compress + upload) ──
-// Returns a fully-formed imgObj with base64, mediaType, preview, sizeKB, url.
-// Used by: handleFileUpload, paste handler, drag-drop, edit mode.
-async function processImageFile(file) {
-  // imageMaxWidth is now an OPTIONAL user override that can only TIGHTEN
-  // the server's policy (lower = stricter). 0 / unset = follow server.
-  // Legacy default of 1024 was the bug behind the "uploaded image is blurry"
-  // complaint — we no longer hardcode any cap on the client.
-  const d = await compressImage(file, config.imageMaxWidth || 0);
-  await uploadImageToServer(d);
-  return d;
-}
+/* ===== migrated source: upload_proxy.js ===== */
+/* Demand-loaded proxy for file upload, image shrink, PDF/VLM, archive, and video
+ * pipelines (`upload-runtime.generated.js`, ~55 KiB). Ordinary text chats and
+ * fresh boots with no pending VLM session pay zero chunk download cost. */
 
-// ── Shared core: persist + index a PDF through the unified attachment API ──
-// The composer keeps only canonical display metadata; parsed text and page
-// images remain server-side and are projected into a model request on demand.
-// Used by: handlePDFUpload, drag-drop, edit mode.
-async function parsePdfToServer(file, pdfObj, opts) {
-  const { onUpdate } = opts || {};
-  const formData = new FormData();
-  formData.append("file", file);
-  const data = await Api.media.upload(formData);
-  const attachment = data && data.attachment;
-  if (!attachment || !attachment.attachmentId)
-    throw new Error((data && data.error) || "Attachment indexing failed");
-  Object.assign(pdfObj, attachment, {
-    text: "",
-    pages: attachment.pages || 0,
-    textLength: attachment.textChars || 0,
-    isScanned: false,
-    method: attachment.method || "indexed",
-  });
-  if (onUpdate) onUpdate();
-  _vlmSaveState();  // Persist text parse result so it survives refresh
-  return { data: {
-    textLength: pdfObj.textLength, totalPages: pdfObj.pages,
-    isScanned: false, method: pdfObj.method, warnings: [],
-  } };
-}
-
-// ── Document extensions recognized for server-side parsing ──
+var pendingPdfTexts = [];
+var pendingVideos = [];
 var _DOC_EXTS = new Set([
   '.docx', '.doc', '.pptx', '.ppt', '.xlsx', '.xls',
   '.txt', '.md', '.markdown', '.csv', '.tsv',
@@ -10037,976 +9399,183 @@ var _DOC_EXTS = new Set([
   '.go', '.rs', '.rb', '.php', '.sh', '.bash', '.zsh',
   '.css', '.scss', '.less', '.sql', '.r', '.m', '.swift',
 ]);
-function _getFileExt(name) {
-  const i = name.lastIndexOf('.');
-  return i >= 0 ? name.slice(i).toLowerCase() : '';
-}
-
-// Document MIME types (mirrors the `application/*` half of #fileInput's accept).
-// Needed because Android content:// URIs handed to <input type=file> often
-// carry a display name with NO extension (or a placeholder like "document"),
-// so extension-only routing silently drops the file. The ContentResolver
-// almost always supplies a MIME type though, so we classify on that too.
-var _DOC_MIMES = new Set([
-  'application/json', 'application/xml', 'application/x-yaml', 'application/yaml',
-  'application/rtf', 'application/msword',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  'application/vnd.ms-excel',
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  'application/vnd.ms-powerpoint',
-  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-]);
-/**
- * True when a picked file should go through the server-side document parser.
- * Extension first (fast, precise), then MIME fallback for extensionless
- * content:// files. `text/*` covers .txt/.md/.csv/.html/source code whose
- * name may lack a suffix on some Android pickers.
- */
-function _looksLikeDoc(f) {
-  if (_DOC_EXTS.has(_getFileExt(f.name))) return true;
-  const mt = (f.type || '').toLowerCase();
-  if (!mt) return false;
-  if (mt.startsWith('text/')) return true;
-  return _DOC_MIMES.has(mt);
-}
-
-// MIME → canonical extension. The SERVER's doc parser (lib/doc_parser: both
-// is_supported_document and extract_document_text) dispatches PURELY on the
-// filename extension — it has NO magic-byte fallback like the PDF route does.
-// So an extensionless content:// file (common on Android pickers) would sail
-// past the client _looksLikeDoc reroute only to be 400'd server-side. We fix
-// that here rather than in the server: synthesize a supported extension on the
-// upload filename from the MIME type. `text/*` subtypes we can't map default
-// to .txt (the plaintext extractor handles any UTF-8 payload).
-var _MIME_TO_EXT = {
-  'application/json': '.json', 'application/xml': '.xml',
-  'application/x-yaml': '.yaml', 'application/yaml': '.yaml',
-  'application/rtf': '.txt', 'application/msword': '.doc',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
-  'application/vnd.ms-excel': '.xls',
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
-  'application/vnd.ms-powerpoint': '.ppt',
-  'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
-  'text/html': '.html', 'text/csv': '.csv', 'text/markdown': '.md',
-  'text/xml': '.xml', 'text/plain': '.txt',
-};
-/**
- * Filename to send to the server so its extension-based dispatch works.
- * If the picked file already has a supported extension, keep the name as-is;
- * otherwise append an extension derived from the MIME type.
- * @returns {string} a filename ending in a server-supported extension.
- */
-function _uploadDocFilename(f) {
-  const name = f.name || 'document';
-  if (_DOC_EXTS.has(_getFileExt(name))) return name;
-  const mt = (f.type || '').toLowerCase();
-  let ext = _MIME_TO_EXT[mt];
-  if (!ext && mt.startsWith('text/')) ext = '.txt';
-  if (!ext) ext = '.txt';  // reached only when _looksLikeDoc already matched
-  return name + ext;
-}
-
-/* One classifier for the picker and drag-and-drop: every file becomes a
- * composer chip or a visible "unsupported" notice, never a silent no-op. */
-function _routeComposerFile(f) {
-  if (f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf"))
-    return handlePDFUpload(f);
-  if (f.type.startsWith("image/"))
-    return _handleImageDrop(f);
-  if (_looksLikeVideo(f))
-    return _handleVideoDrop(f);
-  if (_isArchiveFile(f))
-    return handleArchiveUpload(f);
-  if (_looksLikeDoc(f))
-    return handleDocUpload(f);
-  const message = t('upload.unsupported', { name: f.name || '' });
-  if (typeof showToast === 'function') showToast(message, 'warning');
-  else debugLog(message, 'warn');
-  return Promise.resolve();
-}
-
-async function handleFileUpload(e) {
-  const files = Array.from(e.target.files);
-  // 2026-05-06 (Option C): launch ALL uploads in parallel. Previously we
-  // serialized via `for...of await` so a slow first PDF blocked everything.
-  // Each call already manages its own UI state, and the server is threaded.
-  const tasks = files.map(_routeComposerFile);
-  e.target.value = "";  // reset picker immediately so user can queue more
-  await Promise.allSettled(tasks);
-}
-
-// 2026-05-06 (Option C): PDFs upload in PARALLEL. The legacy single-flight
-// `pdfProcessing` mutex serialized N PDFs, so a slow 60-page paper blocked
-// every subsequent upload — making the second card look "stuck" while the
-// first text-extracted. The Werkzeug server is already threaded=True, and
-// each upload runs on its own request thread, so true parallelism is fine.
-// `pdfProcessing` is now an integer counter for "any text parse in flight"
-// (used by sendMessage's precondition + global progress bar). VLM stage is
-// tracked separately via per-entry `vlmStatus`.
-
-/** Returns true while ANY pdf entry is still in the text-extract phase. */
-function _isAnyPdfTextParsing() {
-  return pendingPdfTexts.some(p => p && p.method === 'parsing');
-}
-
-/** Repaint the shared progress bar based on active text-parses. */
-function _refreshPdfProgressBar() {
-  const pEl = document.getElementById("pdfProgress");
-  const pText = document.getElementById("pdfProgressText");
-  const pFill = document.getElementById("pdfProgressFill");
-  if (!pEl || !pText || !pFill) return;
-  const inFlight = pendingPdfTexts.filter(p => p && p.method === 'parsing');
-  if (inFlight.length === 0) return;  // hidden by per-call cleanup
-  pEl.style.display = "flex";
-  if (inFlight.length === 1) {
-    pText.textContent = `Extracting text from "${inFlight[0].name}"…`;
-  } else {
-    const names = inFlight.map(p => p.name.length > 18 ? p.name.slice(0, 16) + '…' : p.name);
-    pText.textContent = `Extracting text from ${inFlight.length} PDFs: ${names.join(', ')}`;
-  }
-  pFill.style.width = "30%";
-}
-
-async function handlePDFUpload(file) {
-  // Track via global counter so the send-precondition can still ask
-  // "any text parses in flight?" without being a single-flight gate.
-  if (typeof pdfProcessing !== 'number') pdfProcessing = 0;
-  pdfProcessing += 1;
-  const pEl = document.getElementById("pdfProgress"),
-    pText = document.getElementById("pdfProgressText"),
-    pFill = document.getElementById("pdfProgressFill");
-  // Optimistic placeholder card — appears IMMEDIATELY so the user sees
-  // the second/third PDF acknowledged even while the first is still parsing.
-  const pdfObj = { name: file.name, text: "", pages: 0, textLength: 0, isScanned: false, method: "parsing" };
-  pendingPdfTexts.push(pdfObj);
-  renderImagePreviews();
-  _refreshPdfProgressBar();
-  try {
-    const { data } = await parsePdfToServer(file, pdfObj, {
-      onUpdate: () => renderImagePreviews(),
-      isAlive: () => pdfObj._vlmAlive !== false,
-    });
-    debugLog(
-      `PDF text: ${file.name} — ${data.textLength.toLocaleString()} chars, ${data.totalPages} pages`,
-      "success",
-    );
-    renderImagePreviews();
-    // Only print the per-file success line in the global bar if no other
-    // parse is in flight (otherwise the multi-file message takes over).
-    if (!_isAnyPdfTextParsing()) {
-      const parts = [];
-      if (data.textLength > 0)
-        parts.push(`${data.textLength.toLocaleString()} chars text`);
-      if (data.isScanned) parts.push("scanned");
-      parts.push(`method: ${data.method}`);
-      if (data.warnings?.length > 0) parts.push(`⚠️ ${data.warnings.join("; ")}`);
-      pText.textContent = `✓ ${file.name}: ${data.totalPages} pages — ${parts.join(" · ")}`;
-      pFill.style.width = "100%";
-      if (data.isScanned && data.textLength < 100)
-        pText.textContent = `⚠️ "${file.name}" is a scanned PDF with minimal extractable text.`;
-      setTimeout(() => {
-        if (!_isAnyPdfTextParsing()) pEl.style.display = "none";
-      }, 3000);
-    } else {
-      _refreshPdfProgressBar();
-    }
-  } catch (err) {
-    console.error(
-      "[PDF] Backend parse failed for '%s':",
-      file.name, err.message, err,
-    );
-    // Remove this PDF's placeholder entry on failure; a send that captured it
-    // stops waiting and drops it.
-    pdfObj.method = "failed";
-    const failIdx = pendingPdfTexts.indexOf(pdfObj);
-    if (failIdx >= 0) pendingPdfTexts.splice(failIdx, 1);
-    renderImagePreviews();
-    const is413 = err.message && (err.message.includes('413') || err.message.toLowerCase().includes('too large'));
-    const reason = is413
-      ? 'File too large for server (413)'
-      : `Server error: ${err.message}`;
-    pFill.style.width = "0%";
-    pText.textContent = `⚠️ PDF parse failed for "${file.name}": ${reason}.`;
-    console.error("[PDF] Upload failed — reason: %s, file: %s, size: %d bytes", reason, file.name, file.size);
-    debugLog(`PDF upload failed: ${file.name} — ${reason}`, "error");
-    setTimeout(() => {
-      if (!_isAnyPdfTextParsing()) pEl.style.display = "none";
-    }, 5000);
-  } finally {
-    pdfProcessing = Math.max(0, (pdfProcessing | 0) - 1);
-  }
-}
-
-
-
-// ── Shared helper: process an image from drag-drop, paste or file picker ──
-// Optimistic: push a preview chip IMMEDIATELY (via an object URL) so the image
-// appears the instant it is selected, then compress + upload in the background
-// and reconcile the entry in place. The entry carries `_status:'processing'`
-// until both stages finish — sendMessage's _waitForImageProcessing() gate
-// blocks on this flag so a still-decoding 2nd/3rd image is never dropped.
-async function _handleImageDrop(f) {
-  const imgObj = {
-    base64: '', mediaType: f.type || 'image/png',
-    preview: '', sizeKB: 0, _status: 'processing',
-  };
-  try {
-    imgObj._objectUrl = URL.createObjectURL(f);
-    imgObj.preview = imgObj._objectUrl;
-  } catch (e) {
-    debugLog('createObjectURL failed: ' + e.message, 'warn');
-  }
-  pendingImages.push(imgObj);
-  renderImagePreviews();
-  if (typeof runtimeScope._igUpdateGenButton === 'function') {
-    runtimeScope._igUpdateGenButton();
-  }
-  await _processPendingImage(f, imgObj);
-}
-
-// Compress + upload an already-previewed image entry, mutating it in place.
-async function _processPendingImage(f, imgObj) {
-  try {
-    const d = await compressImage(f, config.imageMaxWidth || 0);
-    if (!pendingImages.includes(imgObj)) return;  // chip removed mid-flight
-    imgObj.base64 = d.base64;
-    imgObj.mediaType = d.mediaType;
-    imgObj.sizeKB = d.sizeKB;
-    if (imgObj._objectUrl) {
-      try { URL.revokeObjectURL(imgObj._objectUrl); } catch (e) { /* ignore */ }
-    }
-    imgObj.preview = d.preview;   // canonical data URL (survives reload)
-    renderImagePreviews();
-    await uploadImageToServer(imgObj);   // sets imgObj.url on success
-  } catch (e) {
-    debugLog('Image processing failed: ' + e.message, 'warn');
-  } finally {
-    if (imgObj._objectUrl) {
-      try { URL.revokeObjectURL(imgObj._objectUrl); } catch (e) { /* ignore */ }
-    }
-    if (pendingImages.includes(imgObj)) {
-      delete imgObj._status;
-      delete imgObj._objectUrl;
-      renderImagePreviews();
-    }
-  }
-}
-
-/** Wait until optimistic image chips have durable payloads before capture. */
-async function _waitForImageProcessing() {
-  const deadline = Date.now() + 2 * 60 * 1000;
-  while (pendingImages.some((image) => image?._status === 'processing')) {
-    if (Date.now() >= deadline) break;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  const before = pendingImages.length;
-  const ready = [];
-  for (const image of pendingImages) {
-    if (image && image._status !== 'processing' && (image.base64 || image.url)) {
-      ready.push(image);
-      continue;
-    }
-    if (image?._objectUrl) {
-      try { URL.revokeObjectURL(image._objectUrl); } catch (e) { /* ignore */ }
-    }
-  }
-  pendingImages = ready;
-  if (pendingImages.length < before) {
-    const message = t('upload.imageSkipped');
-    if (typeof showToast === 'function') showToast(message, 'warning');
-    else debugLog(message, 'warn');
-    renderImagePreviews();
-  }
-}
-
-// ── Video upload + analysis (P1: frames + transcript) ─────────────
-// The video is processed ENTIRELY at upload time (owner ruling 2026-08-04):
-// POST → durable attachment ref → background poll. A send waits only for the
-// upload to establish that ref, never for frame/transcript analysis; turns stay
-// small and later model requests resolve the latest server-side evidence.
-var _VIDEO_EXTS = new Set(['.mp4', '.m4v', '.mov', '.webm', '.mkv', '.avi']);
-
-function _looksLikeVideo(f) {
-  const mt = (f.type || '').toLowerCase();
-  if (mt.startsWith('video/')) return true;
-  // Some pickers (notably .mkv) hand an empty/odd MIME — extension fallback.
-  return _VIDEO_EXTS.has(_getFileExt(f.name || ''));
-}
-
-// ── Archive drop (ChatGPT-style: drop a .zip/.tar.gz on the composer) ──
-// The archive is stored verbatim in a fresh managed workspace directory that
-// is then mounted as a project root; nothing is extracted. The model unpacks
-// it with its own workspace tools when the task needs the contents, so an
-// upload is one sequential write whatever its member count. The mount reuses
-// the tested set_paths path.
-var _ARCHIVE_EXTS = new Set([
+var _ARCHIVE_EXTS_PROXY = new Set([
   '.zip', '.tar', '.tgz', '.tbz2', '.txz', '.gz', '.bz2', '.xz',
 ]);
+
+function _getFileExt(name) {
+  const s = String(name || '');
+  const i = s.lastIndexOf('.');
+  return i >= 0 ? s.slice(i).toLowerCase() : '';
+}
+
 function _isArchiveFile(f) {
-  const mt = (f.type || '').toLowerCase();
+  const mt = (f?.type || '').toLowerCase();
   if (mt === 'application/zip' || mt === 'application/x-zip-compressed'
       || mt === 'application/x-tar' || mt === 'application/gzip'
       || mt === 'application/x-gzip' || mt === 'application/x-bzip2'
       || mt === 'application/x-xz') return true;
-  const n = (f.name || '').toLowerCase();
-  return _ARCHIVE_EXTS.has(_getFileExt(n)) || n.endsWith('.tar.gz')
+  const n = (f?.name || '').toLowerCase();
+  return _ARCHIVE_EXTS_PROXY.has(_getFileExt(n)) || n.endsWith('.tar.gz')
     || n.endsWith('.tar.bz2') || n.endsWith('.tar.xz');
 }
 
-var _ARCHIVE_MIME_EXTS = {
-  'application/zip': '.zip', 'application/x-zip-compressed': '.zip',
-  'application/x-tar': '.tar', 'application/gzip': '.gz',
-  'application/x-gzip': '.gz', 'application/x-bzip2': '.bz2',
-  'application/x-xz': '.xz',
-};
-/** The server keys the stored archive on its suffix; restore one from MIME. */
-function _archiveUploadName(f) {
-  const name = f.name || 'archive';
-  const lowered = name.toLowerCase();
-  if (_ARCHIVE_EXTS.has(_getFileExt(lowered))) return name;
-  return name + (_ARCHIVE_MIME_EXTS[(f.type || '').toLowerCase()] || '.zip');
-}
+let _uploadLoadPromise = null;
+let _uploadLoaded = false;
 
-/** Format an approximate byte count for the chip meta line. */
-function _fmtBytes(b) {
-  b = Math.max(0, Math.round(b || 0));
-  if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
-  if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
-  return b + ' B';
-}
-
-/**
- * Drop / pick an archive on the composer. Shows a chip immediately, stores the
- * archive unextracted in a managed workspace directory, then mounts that
- * directory as a project root (reusing _addDropDirAsRoot → set_paths). The
- * chip stays `parsing` until the mount settles: a send waits for it because
- * the turn captures project roots before submission.
- */
-async function handleArchiveUpload(f) {
-  const uploadName = _archiveUploadName(f);
-  const controller = new AbortController();
-  const chip = {
-    name: uploadName,
-    text: '', pages: 0, textLength: f.size || 0, isScanned: false,
-    method: 'parsing',
-    kind: 'archive', _archive: true,
-    _docIcon: Icon('archive', 22),
-    _uploadAbort: controller,
-  };
-  pendingPdfTexts.push(chip);
-  renderImagePreviews();
-  const fd = new FormData();
-  fd.append('file', f, uploadName);
-  let data;
-  try {
-    data = await Api.media.storeArchive(fd, { signal: controller.signal });
-    if (!data || data.ok === false || !data.path)
-      throw new Error((data && (data.error || data.message)) || 'upload failed');
-  } catch (e) {
-    chip.method = 'failed';
-    delete chip._uploadAbort;
-    const idx = pendingPdfTexts.indexOf(chip);
-    if (idx >= 0) pendingPdfTexts.splice(idx, 1);
-    renderImagePreviews();
-    if (chip._removed) return;
-    const msg = String((e && e.message) || e);
-    if (typeof showToast === 'function') showToast(t('archive.failed'), 'error', chip.name + ': ' + msg, 6000);
-    else debugLog('Archive upload failed: ' + chip.name + ' — ' + msg, 'error');
-    return;
-  }
-  delete chip._uploadAbort;
-  Object.assign(chip, {
-    textLength: data.bytes || chip.textLength,
-    sizeBytes: data.bytes || chip.textLength,
-    name: data.archiveName || chip.name,
-    _path: data.path,
-    _archivePath: data.archivePath,
-  });
-  if (!chip._removed) {
-    // Primary root if none yet, else an extra root; existing roots are kept.
-    try {
-      if (typeof _addDropDirAsRoot === 'function') await _addDropDirAsRoot(data.path);
-      debugLog(t('archive.stored', { name: chip.name }), 'success');
-    } catch (e) {
-      debugLog('Archive stored but project mount failed: ' + ((e && e.message) || e), 'warn');
+function _ensureUploadRuntime() {
+  if (_uploadLoaded) return Promise.resolve();
+  if (!_uploadLoadPromise) {
+    const loader = runtimeScope._loadUploadRuntime;
+    if (typeof loader !== 'function') {
+      return Promise.reject(new Error('Upload runtime loader is unavailable'));
     }
-  }
-  chip.method = 'archive';
-  renderImagePreviews();
-}
-
-/* The turn records the archive like any other attachment so it stays visible
- * in the sent message, and the model learns where the unextracted bytes live.
- * It rides the file lane typed as `kind:'archive'`: never a text document. */
-function _archivePayloadForSend(chip) {
-  return {
-    kind: 'archive',
-    name: chip.name || 'archive',
-    method: 'archive',
-    sizeBytes: chip.sizeBytes || chip.textLength || 0,
-    archivePath: chip._archivePath || '',
-    workspacePath: chip._path || '',
-  };
-}
-
-// Send gate: the turn captures project roots before submission, so an archive
-// still uploading or mounting would be invisible to the model in this turn.
-async function _waitForPendingArchives() {
-  const deadline = Date.now() + 2 * 60 * 1000;
-  while (pendingPdfTexts.some(p => p && p._archive && p.method === 'parsing')) {
-    if (Date.now() > deadline) break;
-    await new Promise(r => setTimeout(r, 100));
-  }
-}
-
-function _fmtVideoDur(s) {
-  s = Math.max(0, Math.round(s || 0));
-  const m = Math.floor(s / 60), ss = s % 60;
-  return (m < 10 ? '0' + m : m) + ':' + (ss < 10 ? '0' + ss : ss);
-}
-
-function _applyVideoAttachment(vObj, attachment) {
-  if (!attachment || !attachment.attachmentId) return;
-  Object.assign(vObj, attachment);
-  // Pending-chip aliases only; _videoPayloadForSend emits the unified shape.
-  vObj.video_id = attachment.attachmentId;
-  vObj.video_url = attachment.sourceUrl || '';
-  vObj.poster = attachment.previewUrl || '';
-  vObj.duration_s = attachment.durationSeconds || 0;
-  vObj.frame_count = attachment.frameCount || 0;
-  vObj.transcript_status = attachment.transcriptStatus || 'none';
-}
-
-async function _handleVideoDrop(f) {
-  const vObj = { name: f.name || 'video', sizeKB: Math.round((f.size || 0) / 1024), _status: 'uploading' };
-  pendingVideos.push(vObj);
-  renderImagePreviews();
-  try {
-    const fd = new FormData();
-    fd.append('file', f);
-    const up = await Api.videos.upload(fd);
-    if (!up || up.ok === false || !up.video_id)
-      throw new Error((up && up.error) || 'upload failed');
-    _applyVideoAttachment(vObj, up.attachment || up);
-    vObj.video_id = up.video_id;
-    vObj._status = up.status === 'ready' ? '' : 'processing';
-    renderImagePreviews();
-    if (up.status !== 'ready') await _pollVideoReady(vObj);
-  } catch (e) {
-    if (!pendingVideos.includes(vObj)) return;  // chip removed mid-flight
-    vObj._status = 'failed';
-    vObj._error = String((e && e.message) || e);
-    renderImagePreviews();
-    debugLog(t('upload.videoFailed') + ': ' + vObj.name + ' — ' + vObj._error, 'error');
-  }
-}
-
-async function _pollVideoReady(vObj) {
-  while (true) {  // Retain the attachment owner until actual completion or removal.
-    await new Promise(r => setTimeout(r, 4000));
-    if (!pendingVideos.includes(vObj)) throw new Error('removed');
-    let rec = null;
-    try { rec = await Api.videos.status(vObj.video_id); } catch (_e) { rec = null; }
-    if (!pendingVideos.includes(vObj)) throw new Error('removed');
-    if (!rec) continue;  // transient network — keep polling
-    if (rec.status === 'ready') {
-      _applyVideoAttachment(vObj, rec.attachment || rec);
-      delete vObj._status;
-      delete vObj._phase;
-      renderImagePreviews();
-      debugLog('Video ready: ' + vObj.name + ' — ' + vObj.frame_count + ' frames, transcript=' + vObj.transcript_status, 'success');
-      return;
-    }
-    if (rec.status === 'failed') throw new Error(rec.error || 'analysis failed');
-    if (rec.phase && rec.phase !== vObj._phase) {
-      vObj._phase = rec.phase;  // probe → persist → frames → audio
-      renderImagePreviews();
-    }
-  }
-}
-
-function removeVideo(i) {
-  const removed = pendingVideos.splice(i, 1)[0];
-  if (removed?.attachmentId && Api.media?.remove) {
-    void Api.media.remove(removed.attachmentId).catch((error) => {
-      debugLog('Video attachment cleanup failed: ' + error.message, 'warn');
+    _uploadLoadPromise = Promise.resolve(loader()).then(() => {
+      _uploadLoaded = true;
+    }, (error) => {
+      _uploadLoadPromise = null;
+      throw error;
     });
   }
-  renderImagePreviews();
+  return _uploadLoadPromise;
 }
 
-function openVideoUrl(url) {
-  if (!url) return;
-  window.open(apiUrl(url), '_blank', 'noopener');
+function _vlmSaveState() {
+  if (_uploadLoaded) return runtimeScope._vlmSaveState?.();
+  if (pendingPdfTexts.length === 0) _vlmClearState();
 }
 
-// The payload embedded into the conversation message at send time — runtime
-// fields (_status/_phase/_error) stripped, everything needed for durability
-// + server-side model-aware frame clamping kept.
-function _videoPayloadForSend(v) {
-  return {
-    attachmentId: v.attachmentId || v.video_id || '',
-    kind: 'video',
-    name: v.name || 'video',
-    status: v.status || (v._status === 'processing' ? 'processing' : 'ready'),
-    mimeType: v.mimeType || '',
-    sizeBytes: v.sizeBytes || 0,
-    sourceUrl: v.sourceUrl || v.video_url || '',
-    previewUrl: v.previewUrl || v.poster || '',
-    durationSeconds: v.durationSeconds || v.duration_s || 0,
-    width: v.width || 0,
-    height: v.height || 0,
-    frameCount: v.frameCount || v.frame_count || 0,
-    avgFrameBytes: v.avgFrameBytes || 0,
-    transcriptStatus: v.transcriptStatus || v.transcript_status || 'none',
-  };
+function _vlmClearState() {
+  if (_uploadLoaded) return runtimeScope._vlmClearState?.();
+  try { sessionStorage.removeItem('tofu_vlm_pending'); } catch (_e) { /* ignore */ }
 }
 
-function _documentPayloadForSend(documentAttachment) {
-  return {
-    attachmentId: documentAttachment.attachmentId || '',
-    kind: 'document',
-    name: documentAttachment.name || 'document',
-    status: documentAttachment.status || 'ready',
-    mimeType: documentAttachment.mimeType || '',
-    sizeBytes: documentAttachment.sizeBytes || 0,
-    sourceUrl: documentAttachment.sourceUrl || '',
-    previewUrl: documentAttachment.previewUrl || '',
-    pages: documentAttachment.pages || 0,
-    textChars: documentAttachment.textChars
-      || documentAttachment.textLength || 0,
-    method: documentAttachment.method || '',
-  };
-}
-
-// Send gate: wait only until the upload has a durable reference. Analysis is
-// a server-owned dependency and may continue after the turn is submitted.
-async function _waitForPendingVideos() {
-  const deadline = Date.now() + 2 * 60 * 1000;
-  while (pendingVideos.some(v => v && v._status === 'uploading')) {
-    if (Date.now() > deadline) break;
-    await new Promise(r => setTimeout(r, 100));
-  }
-  const before = pendingVideos.length;
-  pendingVideos = pendingVideos.filter(v =>
-    v && v.attachmentId && v._status !== 'failed');
-  if (pendingVideos.length < before) {
-    const msg = t('upload.videoSkipped');
-    if (typeof showToast === 'function') showToast(msg, 'warning');
-    else debugLog(msg, 'warn');
-    renderImagePreviews();
-  }
-}
-
-// ── Document upload (Word, Excel, PPT, plain text) → server-side parse ──
-// Optimistic like PDFs: the chip appears at once in the `parsing` state (a send
-// waits for it), removing the chip aborts the request, and a failure removes
-// the chip with a visible reason. Indexing a large text can take a long time.
-async function handleDocUpload(file) {
-  const pEl = document.getElementById("pdfProgress"),
-    pText = document.getElementById("pdfProgressText"),
-    pFill = document.getElementById("pdfProgressFill");
-  pEl.style.display = "flex";
-  pText.textContent = `Parsing "${file.name}"…`;
-  pFill.style.width = "10%";
-
-  // The server dispatches on the filename extension only, so ensure the
-  // uploaded part carries a supported one (Android content:// names may lack
-  // an extension entirely). Icons follow the effective extension too.
-  const uploadName = _uploadDocFilename(file);
-  const ext = _getFileExt(uploadName);
-  const iconMap = {'.docx':Icon('file',22), '.pptx':Icon('slides',22), '.xlsx':Icon('fileSheet',22), '.txt':Icon('file',22), '.md':Icon('file',22),
-                   '.csv':Icon('fileSheet',22), '.json':Icon('fileCode',22), '.xml':Icon('fileCode',22), '.py':Icon('fileCode',22), '.js':Icon('fileCode',22),
-                   '.html':Icon('fileCode',22), '.yaml':Icon('cog',22), '.yml':Icon('cog',22)};
-  const icon = iconMap[ext] || Icon('file',22);
-  const controller = new AbortController();
-  const docObj = {
-    name: file.name || uploadName, text: "", pages: 0, textLength: 0,
-    isScanned: false, method: "parsing", _docIcon: icon,
-    _uploadAbort: controller,
-  };
-  pendingPdfTexts.push(docObj);
-  renderImagePreviews();
-
+async function _vlmRestoreState() {
+  let hasSaved = false;
   try {
-    const formData = new FormData();
-    formData.append("file", file, uploadName);
-    const data = await Api.media.upload(formData, { signal: controller.signal });
-    const attachment = data && data.attachment;
-    if (!attachment || !attachment.attachmentId)
-      throw new Error((data && data.error) || "Attachment indexing failed");
-    delete docObj._uploadAbort;
-    if (docObj._removed) {
-      // Removed while the response was already in flight: release the copy.
-      docObj.method = "failed";
-      void Api.media.remove(attachment.attachmentId).catch((error) => {
-        debugLog('Document attachment cleanup failed: ' + error.message, 'warn');
-      });
-      pEl.style.display = "none";
-      return;
-    }
-    // Mutate in place: a send that captured the chip mid-upload holds this object.
-    Object.assign(docObj, attachment, {
-      name: attachment.name || docObj.name,
-      text: "",
-      pages: attachment.pages || 1,
-      textLength: attachment.textChars || 0,
-      isScanned: false,
-      method: attachment.method || ext,
-    });
-    renderImagePreviews();
-    _vlmSaveState();  // Persist doc upload for refresh recovery
-
-    pFill.style.width = "100%";
-    const sizeStr = docObj.textLength >= 1024
-      ? `${(docObj.textLength / 1024).toFixed(1)}KB` : `${docObj.textLength} chars`;
-    const parts = [sizeStr];
-    if (data.warnings?.length) parts.push(`⚠️ ${data.warnings.join("; ")}`);
-    pText.textContent = `✓ ${file.name}: ${parts.join(" · ")}`;
-    debugLog(`Doc parsed: ${file.name} — ${sizeStr}, method: ${data.method}`, "success");
-    setTimeout(() => { pEl.style.display = "none"; }, 2500);
-  } catch (err) {
-    delete docObj._uploadAbort;
-    docObj.method = "failed";
-    const failIdx = pendingPdfTexts.indexOf(docObj);
-    if (failIdx >= 0) pendingPdfTexts.splice(failIdx, 1);
-    renderImagePreviews();
-    if (docObj._removed) {
-      pEl.style.display = "none";
-      return;
-    }
-    console.warn("[Doc] Parse failed:", err.message);
-    pText.textContent = `⚠️ Failed to parse "${file.name}": ${err.message}`;
-    pFill.style.width = "0%";
-    setTimeout(() => { pEl.style.display = "none"; }, 4000);
-  }
+    const raw = sessionStorage.getItem('tofu_vlm_pending')
+      || sessionStorage.getItem('chatui_vlm_pending');
+    hasSaved = Boolean(raw && raw !== '[]');
+  } catch (_e) { hasSaved = false; }
+  if (!hasSaved && !_uploadLoaded) return;
+  await _ensureUploadRuntime();
+  return runtimeScope._vlmRestoreState?.();
 }
 
 function renderImagePreviews() {
-  let html = "";
-  html += pendingPdfTexts
-    .map((pdf, i) => {
-      const sizeStr = pdf._archive
-        ? _fmtBytes(pdf.textLength)
-        : pdf.textLength >= 1024
-          ? `${(pdf.textLength / 1024).toFixed(1)}KB`
-          : `${pdf.textLength} chars`;
-      const badge = pdf.isScanned ? " (scanned)" : "";
-      // VLM status indicator
-      const vlmS = pdf.vlmStatus || "";
-      const vlmBadge =
-        vlmS === "parsing"
-          ? `<div class="pdf-vlm-badge parsing">${Icon('refresh',11)} VLM ${pdf.vlmProgress || "..."}</div>`
-          : vlmS === "done"
-            ? `<div class="pdf-vlm-badge done">${Icon('file',11)} VLM</div>`
-            : vlmS === "failed" || vlmS === "timeout"
-              ? `<div class="pdf-vlm-badge failed" title="${escapeHtml(pdf.vlmError || '')}">${Icon('zap',11)} VLM</div>`
-              : "";
-      const methodLabel = pdf.method === "vlm" ? "VLM" : (pdf._archive ? "ZIP" : "TEXT");
-      const docIcon = pdf._docIcon || Icon('file',22);
-      // An archive chip reports its stored size, not a text parse.
-      const archiveMeta = pdf._archive
-        ? (pdf.method === 'parsing'
-            ? t('archive.uploading')
-            : `${sizeStr} · ${t('archive.notExtracted')}`)
-        : (pdf.method === 'parsing'
-            ? t('upload.processing')
-            : `${pdf.pages}p · ${sizeStr}${badge}`);
-      return `<div class="img-preview pdf-text-card${pdf._archive ? ' archive-card' : ''}" data-tofu-action="previewPendingPdfText(${i})"><div class="pdf-text-card-inner"><div class="pdf-text-icon">${docIcon}</div><div class="pdf-text-info"><div class="pdf-text-name" title="${escapeHtml(pdf.name)}">${escapeHtml(pdf.name.length > 20 ? pdf.name.slice(0, 18) + "…" : pdf.name)}</div><div class="pdf-text-meta">${archiveMeta}</div>${vlmBadge}</div></div><button class="remove-img" data-tofu-action="event.stopPropagation();removePdfText(${i})">✕</button><div class="img-size">${methodLabel}</div></div>`;
-    })
-    .join("");
-  html += pendingImages
-    .map((img, i) => {
-      const isPdf = !!img.pdfPage;
-      const srcMap = {
-        clip_render: "CLIP",
-        vector_clip: "VEC",
-        page_render: "SCAN",
-        embedded: "RAW",
-        pixmap_fallback: "PIX",
-        pymupdf4llm: "FIG",
-        figure_page_render: "FIG",
-      };
-      const srcLabel = srcMap[img.pdfImageSource] || (isPdf ? "PDF" : "");
-      const label = isPdf
-        ? `P${img.pdfPage}/${img.pdfTotal} · ${img.sizeKB}KB`
-        : `${img.sizeKB || "?"}KB`;
-      const tip = img.caption
-        ? `Page ${img.pdfPage}: ${img.caption}`.replace(/"/g, "&quot;")
-        : isPdf
-          ? `PDF page ${img.pdfPage}`
-          : "";
-      const processing = img._status === 'processing';
-      const overlay = processing
-        ? `<div class="img-processing-overlay"><div class="img-processing-spinner"></div></div>`
-        : "";
-      const dragAttr = processing ? "" : ' draggable="true"';
-      return `<div class="img-preview${isPdf ? " pdf-page" : ""}${processing ? " img-processing" : ""}"${dragAttr} data-img-idx="${i}" ${tip ? `title="${tip}"` : ""}  data-tofu-action="previewPendingImage(${i})"><img src="${img.preview}" alt="preview" draggable="false">${overlay}${srcLabel ? `<div class="pdf-badge">${srcLabel}</div>` : ""}<button class="remove-img" data-tofu-action="event.stopPropagation();removeImage(${i})">✕</button><div class="img-size">${processing ? t('upload.processing') || '…' : label}</div></div>`;
-    })
-    .join("");
-  html += pendingVideos
-    .map((v, i) => {
-      const busy = v._status === 'uploading' || v._status === 'processing';
-      const failed = v._status === 'failed';
-      const statusLabel = v._status === 'uploading'
-        ? t('upload.videoUploading')
-        : v._status === 'processing'
-          ? t('upload.videoProcessing') + (v._phase ? ' · ' + v._phase : '')
-          : failed ? t('upload.videoFailed') : '';
-      const meta = failed ? (v._error || statusLabel)
-        : busy ? statusLabel
-        : (_fmtVideoDur(v.duration_s) + ' · ' + (v.frame_count || 0) + ' ' + t('upload.videoFrames')
-           + (v.transcript ? ' · ' + t('upload.videoTranscript') : ''));
-      const thumb = v.poster
-        ? `<img src="${apiUrl(v.poster)}" alt="video" draggable="false">`
-        : '';
-      const click = (!busy && !failed && v.video_url)
-        ? ` data-tofu-action="openVideoUrl('${String(v.video_url).replace(/'/g, "\\'")}')"` : '';
-      const overlay = busy
-        ? `<div class="img-processing-overlay"><div class="img-processing-spinner"></div></div>` : '';
-      return `<div class="img-preview video-chip${failed ? ' video-failed' : ''}"${click} title="${escapeHtml(v.name)}">${thumb}${overlay}<div class="pdf-badge">VIDEO</div><button class="remove-img" data-tofu-action="event.stopPropagation();removeVideo(${i})">✕</button><div class="img-size">${escapeHtml(meta)}</div></div>`;
-    })
-    .join("");
-  const targetEl = document.getElementById("imagePreviews");
-  if (targetEl) targetEl.innerHTML = html;
-  if (typeof updateSendButton === 'function') updateSendButton();
-}
-function removeImage(i) {
-  const gone = pendingImages.splice(i, 1)[0];
-  if (gone && gone._objectUrl) {
-    try { URL.revokeObjectURL(gone._objectUrl); } catch (e) { /* ignore */ }
-  }
-  renderImagePreviews();
-  if (typeof runtimeScope._igUpdateGenButton === 'function') {
-    runtimeScope._igUpdateGenButton();
-  }
-}
-
-// ── Drag-to-reorder image preview chips ──────────────
-// Image chips carry draggable="true" + data-img-idx. We move the dragged
-// entry within pendingImages on drop. Document-level delegation is used so
-// the handlers survive renderImagePreviews()'s innerHTML rebuilds.
-var _imgDragFromIdx = null;
-// Floating dashed-square indicator that trails the cursor during a reorder
-// drag (desktop mouse), positioned just below-right of the pointer like a
-// subscript. Created on dragstart, moved on dragover, removed on dragend/drop.
-var _imgDragGhost = null;
-function _imgDragGhostShow() {
-  if (_imgDragGhost) return;
-  _imgDragGhost = document.createElement('div');
-  _imgDragGhost.className = 'img-drag-ghost';
-  document.body.appendChild(_imgDragGhost);
-}
-function _imgDragGhostMove(x, y) {
-  if (!_imgDragGhost || (!x && !y)) return;  // (0,0) fires on drag-end in some browsers
-  _imgDragGhost.style.left = (x + 14) + 'px';
-  _imgDragGhost.style.top = (y + 14) + 'px';
-}
-function _imgDragGhostHide() {
-  if (_imgDragGhost) {
-    try { _imgDragGhost.remove(); } catch (_e) { /* ignore */ }
-    _imgDragGhost = null;
-  }
-}
-function _imgChipFrom(target) {
-  const chip = target && target.closest ? target.closest('.img-preview[data-img-idx]') : null;
-  if (!chip) return null;
-  // Only chips inside an image-previews container are reorderable images
-  // (pdf-text-card lacks data-img-idx, so closest already filters those out).
-  const idx = parseInt(chip.dataset.imgIdx, 10);
-  return Number.isInteger(idx) ? { chip, idx } : null;
-}
-document.addEventListener('dragstart', (e) => {
-  const hit = _imgChipFrom(e.target);
-  if (!hit) return;
-  _imgDragFromIdx = hit.idx;
-  hit.chip.classList.add('img-dragging');
-  _imgDragGhostShow();
-  _imgDragGhostMove(e.clientX, e.clientY);
-  if (e.dataTransfer) {
-    e.dataTransfer.effectAllowed = 'move';
-    // Required for Firefox to initiate the drag.
-    try { e.dataTransfer.setData('text/plain', String(hit.idx)); } catch (_e) { /* ignore */ }
-  }
-});
-document.addEventListener('dragend', (e) => {
-  const hit = _imgChipFrom(e.target);
-  if (hit) hit.chip.classList.remove('img-dragging');
-  document.querySelectorAll('.img-preview.img-drop-target')
-    .forEach((el) => el.classList.remove('img-drop-target'));
-  _imgDragGhostHide();
-  _imgDragFromIdx = null;
-});
-document.addEventListener('dragover', (e) => {
-  if (_imgDragFromIdx === null) return;
-  // A reorder drag is in flight → accept it EVERYWHERE, not only when the
-  // pointer is over a sibling chip. dropEffect='move' is what makes the OS
-  // show the reposition ("move") cursor; if dragover goes unhandled over the
-  // gaps between chips or the surrounding input area, the browser falls back
-  // to the no-drop/copy cursor and the gesture feels like a file upload
-  // instead of a reposition. Highlight still tracks only the chip under it.
-  e.preventDefault();  // allow drop → keeps the move cursor across the whole drag
-  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-  _imgDragGhostMove(e.clientX, e.clientY);
-  const hit = _imgChipFrom(e.target);
-  document.querySelectorAll('.img-preview.img-drop-target')
-    .forEach((el) => { if (!hit || el !== hit.chip) el.classList.remove('img-drop-target'); });
-  if (hit && hit.idx !== _imgDragFromIdx) hit.chip.classList.add('img-drop-target');
-});
-document.addEventListener('drop', (e) => {
-  if (_imgDragFromIdx === null) return;
-  // A reorder drag is in flight. Because dragover now accepts the drop
-  // EVERYWHERE (to keep the move cursor), we MUST also swallow the drop
-  // everywhere — otherwise releasing over the #userInput textarea (or any
-  // gap) runs the browser's native text-drop default and inserts our
-  // text/plain index payload straight into the input box. Reordering must
-  // NEVER mutate anything but the chip order.
-  e.preventDefault();
-  e.stopPropagation();
-  _imgDragGhostHide();
-  const from = _imgDragFromIdx;
-  _imgDragFromIdx = null;
-  const hit = _imgChipFrom(e.target);
-  // Off-chip release → no move, just repaint (drop already swallowed above).
-  if (!hit || from < 0 || from >= pendingImages.length || hit.idx === from) {
-    renderImagePreviews();
+  if (_uploadLoaded) return runtimeScope.renderImagePreviews?.();
+  if (pendingImages.length === 0 && pendingPdfTexts.length === 0 && pendingVideos.length === 0) {
+    const c = document.getElementById('imagePreviews');
+    if (c) c.innerHTML = '';
     return;
   }
-  const moved = pendingImages.splice(from, 1)[0];
-  pendingImages.splice(hit.idx, 0, moved);
+  void _ensureUploadRuntime().then(() => runtimeScope.renderImagePreviews?.());
+}
+
+async function _waitForImageProcessing() {
+  if (!_uploadLoaded && pendingImages.length === 0) return;
+  await _ensureUploadRuntime();
+  return runtimeScope._waitForImageProcessing?.();
+}
+
+async function _waitForPendingArchives() {
+  if (!_uploadLoaded && !pendingPdfTexts.some((e) => e?._archive)) return;
+  await _ensureUploadRuntime();
+  return runtimeScope._waitForPendingArchives?.();
+}
+
+async function _waitForPendingVideos() {
+  if (!_uploadLoaded && pendingVideos.length === 0) return;
+  await _ensureUploadRuntime();
+  return runtimeScope._waitForPendingVideos?.();
+}
+
+function _archivePayloadForSend(archive) {
+  if (_uploadLoaded && typeof runtimeScope._archivePayloadForSend === 'function') {
+    return runtimeScope._archivePayloadForSend(archive);
+  }
+  return archive;
+}
+
+function _documentPayloadForSend(entry) {
+  if (_uploadLoaded && typeof runtimeScope._documentPayloadForSend === 'function') {
+    return runtimeScope._documentPayloadForSend(entry);
+  }
+  return entry;
+}
+
+function _videoPayloadForSend(entry) {
+  if (_uploadLoaded && typeof runtimeScope._videoPayloadForSend === 'function') {
+    return runtimeScope._videoPayloadForSend(entry);
+  }
+  return entry;
+}
+
+async function handleFileUpload(e) {
+  const input = e?.target;
+  const files = input?.files ? Array.from(input.files) : [];
+  if (input) input.value = '';
+  if (!files.length) return;
+  await _ensureUploadRuntime();
+  return runtimeScope.handleFileUpload?.({ target: { files, value: '' } });
+}
+
+async function _handleImageDrop(file) {
+  await _ensureUploadRuntime();
+  return runtimeScope._handleImageDrop?.(file);
+}
+
+async function handlePDFUpload(file) {
+  await _ensureUploadRuntime();
+  return runtimeScope.handlePDFUpload?.(file);
+}
+
+async function handleArchiveUpload(file) {
+  await _ensureUploadRuntime();
+  return runtimeScope.handleArchiveUpload?.(file);
+}
+
+async function handleDocUpload(file) {
+  await _ensureUploadRuntime();
+  return runtimeScope.handleDocUpload?.(file);
+}
+
+async function _routeComposerFile(file) {
+  await _ensureUploadRuntime();
+  return runtimeScope._routeComposerFile?.(file);
+}
+
+async function processImageFile(file) {
+  await _ensureUploadRuntime();
+  return runtimeScope.processImageFile?.(file);
+}
+
+async function openVideoUrl(url) {
+  await _ensureUploadRuntime();
+  return runtimeScope.openVideoUrl?.(url);
+}
+
+async function removeImage(i) {
+  if (_uploadLoaded) return runtimeScope.removeImage?.(i);
+  pendingImages.splice(i, 1);
   renderImagePreviews();
-}, true);  // capture: run before the full-page file-drop handler
-function removePdfText(i) {
-  const entry = pendingPdfTexts[i];
-  if (entry) {
-    entry._vlmAlive = false; // Kill VLM polling for this entry
-    entry._removed = true;
-    entry._uploadAbort?.abort();
-  }
-  if (entry?._vlmTaskId && Api.pdf?.vlmCancel) {
-    void Api.pdf.vlmCancel(entry._vlmTaskId).catch((error) => {
-      debugLog('VLM task cancellation failed: ' + error.message, 'warn');
-    });
-  }
+}
+
+async function removePdfText(i) {
+  if (_uploadLoaded) return runtimeScope.removePdfText?.(i);
   pendingPdfTexts.splice(i, 1);
-  if (entry?.attachmentId && Api.media?.remove) {
-    void Api.media.remove(entry.attachmentId).catch((error) => {
-      debugLog('Document attachment cleanup failed: ' + error.message, 'warn');
-    });
-  }
   renderImagePreviews();
-  _vlmSaveState();  // Update persistence
 }
 
-// ── VLM PDF async parse (shared core) ────────────────
-
-/**
- * Shared VLM polling loop — used by both fresh parse and refresh-resume.
- * @param entry    - pdf entry object to mutate
- * @param taskId   - server task ID
- * @param isAlive  - () => boolean
- * @param onUpdate - () => void
- */
-async function _vlmPollTask(entry, taskId, isAlive, onUpdate) {
-  for (let i = 0; i < 150; i++) {
-    await new Promise((r) => setTimeout(r, 2000));
-    if (!isAlive()) { _vlmSaveState(); return; }
-    try {
-      const task = await Api.pdf.vlmPoll(taskId);
-      if (!task) break;
-      if (task.status === "processing") {
-        entry.vlmStatus = "parsing";
-        entry.vlmProgress = task.progress;
-        onUpdate();
-        continue;
-      }
-      if (task.status === "done" && task.result) {
-        // Quality gate: count pipe-tables in old vs new text
-        const countTables = (s) => (s.match(/^\|.+\|$/gm) || []).length;
-        const oldTables = countTables(entry.text || "");
-        const newTables = countTables(task.result);
-        if (oldTables > 2 && newTables === 0) {
-          console.warn(
-            `[VLM] ${entry.name}: VLM result dropped ${oldTables} table rows → keeping original`,
-          );
-          entry.vlmStatus = "done-skipped";
-          onUpdate();
-          debugLog(
-            `[VLM] ${entry.name}: VLM dropped tables (${oldTables}→${newTables}), kept original`,
-            "warn",
-          );
-          return;
-        }
-        entry.text = task.result;
-        entry.textLength = task.textLength || task.result.length;
-        entry.method = "vlm";
-        entry.vlmStatus = "done";
-        onUpdate();
-        debugLog(
-          `[VLM] ${entry.name}: upgraded to VLM parse, ${entry.textLength} chars`,
-        );
-        return;
-      }
-      if (task.status === "error") {
-        console.warn("[VLM] parse error:", task.error);
-        entry.vlmStatus = "failed";
-        entry.vlmError = errorEnvelopeMessage(task.error);
-        onUpdate();
-        return;
-      }
-    } catch (pollErr) {
-      console.warn("[VLM] poll error:", pollErr);
-    }
-  }
-  // timeout
-  entry.vlmStatus = "timeout";
-  onUpdate();
+async function removeVideo(i) {
+  if (_uploadLoaded) return runtimeScope.removeVideo?.(i);
+  pendingVideos.splice(i, 1);
+  renderImagePreviews();
 }
 
-// Generic VLM parse: works for both main input and edit mode.
-// @param file      - File object
-// @param entry     - pdf entry object to mutate (vlmStatus, text, etc.)
-// @param isAlive   - () => boolean, returns false if entry was removed/cancelled
-// @param onUpdate  - () => void, called after each entry mutation to refresh UI
-runtimeScope._vlmParseEntry = async function(file, entry, isAlive, onUpdate) {
-  if (!entry) return;
-  entry.vlmStatus = "parsing";
-  onUpdate();
-  _vlmSaveState();
-  try {
-    const fd = new FormData();
-    fd.append("file", file);
-    let startData;
-    try {
-      startData = await Api.pdf.vlmStart(fd);
-    } catch (startErr) {
-      console.warn("[VLM] start failed:", startErr.message);
-      entry.vlmStatus = "unavailable";
-      onUpdate();
-      _vlmSaveState();
-      return;
-    }
-    const { taskId } = (startData || {});
-    if (!taskId) {
-      entry.vlmStatus = "unavailable";
-      onUpdate();
-      _vlmSaveState();
-      return;
-    }
-    // Persist taskId so we can reconnect after page refresh
-    entry._vlmTaskId = taskId;
-    _vlmSaveState();
-    // Poll for result using shared loop
-    await _vlmPollTask(entry, taskId, isAlive, onUpdate);
-    _vlmSaveState();
-  } catch (err) {
-    console.warn("[VLM] error:", err);
-    if (isAlive()) {
-      entry.vlmStatus = "unavailable";
-      onUpdate();
-      _vlmSaveState();
-    }
-  }
+runtimeScope._vlmParseEntry = async function (...args) {
+  await _ensureUploadRuntime();
+  return runtimeScope._vlmParseEntry?.(...args);
 };
 /* ===== migrated source: upload_preview.js ===== */
 /* ════════════════════════════════════
@@ -14660,6 +13229,14 @@ function _withoutCapturedItems(current, captured) {
  * after acknowledgement — both passes are idempotent, so content or
  * attachments added while the request was in flight stay in the composer.
  */
+function _replacePendingArray(target, next) {
+  if (Array.isArray(target) && Array.isArray(next)) {
+    target.splice(0, target.length, ...next);
+    return target;
+  }
+  return next;
+}
+
 function _clearCapturedComposerDraft(draft) {
   if (activeConvId !== draft.convId) return;
   const input = document.getElementById('userInput');
@@ -14667,9 +13244,9 @@ function _clearCapturedComposerDraft(draft) {
     input.value = '';
     input.style.height = 'auto';
   }
-  pendingImages = _withoutCapturedItems(pendingImages, draft.images);
-  pendingPdfTexts = _withoutCapturedItems(pendingPdfTexts, draft.pdfTexts);
-  pendingVideos = _withoutCapturedItems(pendingVideos, draft.videos);
+  pendingImages = _replacePendingArray(pendingImages, _withoutCapturedItems(pendingImages, draft.images));
+  pendingPdfTexts = _replacePendingArray(pendingPdfTexts, _withoutCapturedItems(pendingPdfTexts, draft.pdfTexts));
+  pendingVideos = _replacePendingArray(pendingVideos, _withoutCapturedItems(pendingVideos, draft.videos));
   if (typeof consumePendingReplyQuotes === 'function') {
     consumePendingReplyQuotes(draft.replyQuotes);
   }
@@ -14719,9 +13296,9 @@ function _restoreCapturedComposerDraft(draft) {
     }
     return restored;
   };
-  pendingImages = restoreItems(pendingImages, draft.images);
-  pendingPdfTexts = restoreItems(pendingPdfTexts, draft.pdfTexts);
-  pendingVideos = restoreItems(pendingVideos, draft.videos);
+  pendingImages = _replacePendingArray(pendingImages, restoreItems(pendingImages, draft.images));
+  pendingPdfTexts = _replacePendingArray(pendingPdfTexts, restoreItems(pendingPdfTexts, draft.pdfTexts));
+  pendingVideos = _replacePendingArray(pendingVideos, restoreItems(pendingVideos, draft.videos));
   if (typeof restorePendingReplyQuotes === 'function') {
     restorePendingReplyQuotes(draft.replyQuotes);
   }
@@ -14886,7 +13463,7 @@ async function sendMessage() {
       if (pendingImages.length > 0) await _waitForImageProcessing();
       if (!text && pendingImages.length === 0) return;
       const imgs = [...pendingImages];
-      pendingImages = [];
+      pendingImages = _replacePendingArray(pendingImages, []);
       renderImagePreviews();
       input.value = '';
       input.style.height = 'auto';
@@ -23590,445 +22167,6 @@ async function confirmApplyCode() {
     btn.textContent = "Write File";
   }
 }
-/* ===== migrated source: ui/finish_info_rich.js ===== */
-/* ui/finish_info_rich.js — DEFERRED cost-popover family (Epic-E
- *  sub-8, split out of ui/finish_info.js 2026-08-01).
- *
- * _buildCostPopover (19KB per-round cost/cache-break breakdown) + the
- * popover interaction cluster (_toggleCostPopover / _hideCostPopover /
- * outside-click / scroll-dismiss). The finish bar used to embed the
- * fully-built popover HTML into every painted message; now
- * renderFinishInfo (core) stashes the build ctx in _costCtxByTurnId and
- * the popover builds on FIRST open after the feature bridge prepares this
- * lazy ESM domain → _toggleCostPopover builds + shows. The cache-break
- * phrase family (_CACHE_CAUSE_PHRASES / _translateCacheCause /
- * _cacheBreakReason / _cacheBreakState / _cacheBreakCulprits / _CP_*_SVG)
- * STAYS in core (the collapsed bar's warn tooltip renders at paint).
- */
-
-function _buildCostPopover(ctx) {
-  const { rounds, numRounds, u, thk, mid, pid, taskId, toolRounds } = ctx;
-  const costInfo = ctx.costInfo || {};
-  const fmt = (n) => (n >= 1000000 ? (n / 1000000).toFixed(1) + "m" : n >= 1000 ? (n / 1000).toFixed(1) + "k" : (n || 0).toString());
-  const tokenText = value => value === null ? t('finishInfo.unknownValue') : fmt(value);
-  const fCny = (v) => typeof v !== 'number' || !Number.isFinite(v)
-    ? t('finishInfo.pendingValue')
-    : (v >= 0.01 ? "¥" + v.toFixed(3) : v > 0 ? "¥" + v.toFixed(4) : "¥0");
-  const _dbg = (typeof _featureFlags !== 'undefined' && _featureFlags.debug_mode);
-
-  let html = '';
-
-  // ── Per-round breakdown table ──
-  if (numRounds > 0) {
-    const _mainCalls = rounds.filter((rd) => rd?.kind !== 'compaction').length;
-    const _compactionCalls = rounds.filter((rd) => rd?.kind === 'compaction').length;
-    const _titleKey = _compactionCalls
-      ? 'finishInfo.apiCallsWithCompactionTitle' : 'finishInfo.apiRoundsTitle';
-    html += `<div class="cp-section-title">${escapeHtml(t(_titleKey, {
-      n: numRounds, main: _mainCalls, compaction: _compactionCalls,
-    }))}</div>`;
-    html += `<div class="cp-rounds">`;
-    // Per-round tool names. The backend stamps `rd.toolCalls` (authoritative,
-    //   exactly the tool_calls the model emitted), but it's absent on every
-    //   message persisted before that stamp shipped. Derive a fallback from
-    //   the message's toolRounds[] — each carries toolName + llmRound (0-based),
-    //   and a displayed round with numeric `round` (1-based) maps as
-    //   round === llmRound + 1. This makes the activity line work for EVERY
-    //   message (old + new) with zero backend round-trip.
-    const _toolsByLlmRound = {};
-    // Per-llmRound tool RESULT token metadata — drives the "工具结果流入" line.
-    // Each entry: {name, tokens}. tokens come from toolRounds[].toolTokens
-    // (the same local count the ptool panel badge shows), 0 when absent.
-    const _toolMetaByLlmRound = {};
-    for (const tr of (Array.isArray(toolRounds) ? toolRounds : [])) {
-      if (!tr || typeof tr !== 'object') continue;
-      const _lr = tr.llmRound;
-      const _nm = tr.toolName || tr.name;
-      if (typeof _lr !== 'number' || !_nm) continue;
-      (_toolsByLlmRound[_lr] = _toolsByLlmRound[_lr] || []).push(_nm);
-      (_toolMetaByLlmRound[_lr] = _toolMetaByLlmRound[_lr] || [])
-        .push({ name: _nm, tokens: (typeof tr.toolTokens === 'number' ? tr.toolTokens : 0) });
-    }
-    const _roundToolNames = rounds.map((rd) => {
-      if (Array.isArray(rd.toolCalls) && rd.toolCalls.length) return rd.toolCalls;
-      const _rnum = rd.round;
-      if (typeof _rnum === 'number' && _toolsByLlmRound[_rnum - 1]) {
-        return _toolsByLlmRound[_rnum - 1];
-      }
-      return [];
-    });
-    // Parallel to _roundToolNames, but with per-tool RESULT token sizes (the
-    // same numbers the ptool panel badges show). A round whose apiRound `round`
-    // is R maps to llmRound R-1, so display-round index i (round R=i+1) carries
-    // the tools tagged llmRound i. Used to render the concrete inflow line —
-    // these results flow into the NEXT round's context/write.
-    const _roundToolMeta = rounds.map((rd) => {
-      const _rnum = rd.round;
-      if (typeof _rnum === 'number' && _toolMetaByLlmRound[_rnum - 1]) {
-        return _toolMetaByLlmRound[_rnum - 1];
-      }
-      return [];
-    });
-    // Format a tool-meta list as "name S、name S（计 T）" with token sizes.
-    const _fmtToolMeta = (meta) => {
-      let _sum = 0;
-      const _parts = meta.map((m) => {
-        _sum += (m.tokens || 0);
-        return m.tokens ? `${m.name} ${fmt(m.tokens)}` : m.name;
-      });
-      const _body = _parts.join(t('finishInfo.listSepDot'));
-      return _sum > 0 ? `${_body}${t('finishInfo.metaSum', { v: fmt(_sum) })}` : _body;
-    };
-    let _compactionCallIndex = 0;
-    rounds.forEach((rd, i) => {
-      const ru = rd.usage || {};
-      const rdCost = rd.cost || calcCostCny(ru, mid, rd.provider_id || rd.providerId || pid);
-      const tokens = normalizeTokenUsage(ru, rdCost);
-      const ri = tokens.totalInputTokens;
-      const rUncached = tokens.inputTokens;
-      const ro = tokens.outputTokens;
-      const rt = tokens.thinkingTokens;
-      const rcw = tokens.cacheWriteTokens;
-      const rcr = tokens.cacheReadTokens;
-      // Honest cost label. calcCostCny returns null for BOTH "genuinely no
-      // charge" AND "couldn't obtain the server number" (fetch pending or
-      // failed). Only print ¥0 in the FIRST case — when the round consumed no
-      // billable tokens at all. If the round DID consume tokens but we have no
-      // server cost yet, show "…" (待计算), never a fabricated ¥0 for a round
-      // that cost money. The only source of truth is the backend.
-      let rdCnyStr;
-      if (rdCost) {
-        rdCnyStr = fCny(rdCost.costCny);
-      } else {
-        const knownZero = ri === 0 && ro === 0
-          && !(rt > 0 || rcw > 0 || rcr > 0);
-        rdCnyStr = knownZero ? "¥0" : t('finishInfo.pendingValue');
-      }
-      let rdLabel;
-      if (rd.kind === 'compaction') {
-        _compactionCallIndex += 1;
-        rdLabel = t('finishInfo.compactionCallLabel', {
-          n: _compactionCallIndex,
-        });
-      } else {
-        rdLabel = t("toolPanel.roundTag", { n: i + 1 - _compactionCallIndex });
-      }
-      if (rd.tag && rd.tag.includes("FALLBACK")) rdLabel += t('finishInfo.fallbackSuffix');
-      // API key that served this round (from dispatch metadata).
-      const _disp = ru._dispatch || {};
-      const _keyTail = _disp.key_tail;
-      const _keyStr = _keyTail ? ('••' + _keyTail) : (_disp.key || '');
-      const _model = _disp.model || rd.model || '';
-      // Cache-break reason stamped by the backend onto this round.
-      const cbReason = _cacheBreakReason(rd.cacheBreak);
-      // New structured reasons carry evidence, not provider causality.
-      // Keep legacy verdict/changed-field presentation for persisted rows.
-      const cbState = _cacheBreakState(rd.cacheBreak);
-      const cbCulprits = _cacheBreakCulprits(rd.cacheBreak);
-
-      html += `<div class="cp-round">`;
-      html += `<div class="cp-round-head">`;
-      html += `<span class="cp-round-label">${escapeHtml(rdLabel)}</span>`;
-      html += `<span class="cp-round-cost">${escapeHtml(rdCnyStr)}</span>`;
-      html += `</div>`;
-      html += `<div class="cp-round-tokens">`;
-      html += `<span>${escapeHtml(t('finishInfo.inputSplit', {
-        total: tokenText(ri), uncached: tokenText(rUncached),
-        cache: tokenText(rcr), output: tokenText(ro),
-      }))}</span>`;
-      if (rt > 0) html += `<span class="cp-think">${Icon('brain', 11)}${escapeHtml(fmt(rt))}</span>`;
-      if (rcr > 0) html += `<span class="cp-hit">cache ${escapeHtml(fmt(rcr))}</span>`;
-      if (rcw > 0) html += `<span class="cp-write">write ${escapeHtml(fmt(rcw))}</span>`;
-      html += `</div>`;
-
-      const _admission = rd.promptAdmission;
-      if (_admission && Number(_admission.totalTokens) > 0) {
-        const _admissionKey = _admission.action === 'compact_then_admit'
-          ? 'finishInfo.promptAdmissionCompacted'
-          : 'finishInfo.promptAdmissionAdmitted';
-        html += `<div class="cp-round-meta"><span>${escapeHtml(t(_admissionKey, {
-          total: fmt(Number(_admission.totalTokens) || 0),
-          messages: fmt(Number(_admission.messageTokens) || 0),
-          tools: fmt(Number(_admission.toolSchemaTokens) || 0),
-          target: fmt(Number(_admission.targetTokens) || 0),
-        }))}</span></div>`;
-      }
-      // Inflow line: the tool RESULTS that flowed INTO this round's
-      //   context (= the PREVIOUS round's tool calls, fed back). This is ONE
-      //   component of this round's `write` — NOT the whole thing. The write
-      //   also covers the previous round's assistant turn (reasoning text +
-      //   the serialized tool_call argument blocks) plus per-message JSON/role
-      //   envelope overhead. We reconcile EXPLICITLY against `rcw` so the two
-      //   numbers visibly add up instead of looking contradictory: the seam is
-      //   end-to-end traceable: ptool badge → 工具结果 → +其余 = this round's write.
-      const _inflowMeta = i > 0 ? (_roundToolMeta[i - 1] || []) : [];
-      // Backend writeBreakdown allocates provider-reported write among
-      // estimated components. Its sum is reconciled, NOT provider-measured
-      // attribution. Local tokenizer tool sizes remain tooltip context only.
-      const _wb = rd.writeBreakdown;
-      let _wbShown = false;
-      if (_wb && _wb.write > 0) {
-        const _terms = [];
-        if (_wb.prevOutput > 0)   _terms.push(t('finishInfo.wbPrevOutput', { v: fmt(_wb.prevOutput) }));
-        if (_wb.toolResults > 0) {
-          // Make the offset-by-one explicit ON THE ROW (not buried in the
-          // tooltip): the tool RESULTS in round (i+1)'s write came from the
-          // PREVIOUS round's tool batch, which the tool panel labels 第i轮.
-          // Round display index i maps to llmRound i; its inflow is llmRound
-          // i-1 = tool batch label i. Annotating the batch number lets a
-          // reader cross-check the two panels directly instead of inferring
-          // the offset (the "第3轮 vs 批次3 never matches" confusion).
-          let _tr = t('finishInfo.wbToolResults', { v: fmt(_wb.toolResults) });
-          if (i > 0) _tr += t('finishInfo.wbBatchRef', { n: i });
-          _terms.push(_tr);
-        }
-        if (_wb.contextWrite > 0) _terms.push(t('finishInfo.wbContextWrite', { v: fmt(_wb.contextWrite) }));
-        if (_wb.recacheBody > 0)  _terms.push(t('finishInfo.wbRecacheBody', { v: fmt(_wb.recacheBody) }));
-        if (_wb.envelope > 0)     _terms.push(t('finishInfo.wbEnvelope', { v: fmt(_wb.envelope) }));
-        if (_terms.length) {
-          let _tip = t('finishInfo.wbTipHead', { v: fmt(_wb.write) });
-          if (_wb.prevOutput > 0)  _tip += t('finishInfo.wbTipPrevOutput', { v: fmt(_wb.prevOutput) });
-          if (_wb.toolResults > 0) {
-            _tip += t('finishInfo.wbTipToolResults', { v: fmt(_wb.toolResults) });
-            if (_inflowMeta.length) _tip += t('finishInfo.wbTipToolResultsDetail', { detail: _fmtToolMeta(_inflowMeta) });
-          }
-          if (_wb.contextWrite > 0) _tip += t('finishInfo.wbTipContextWrite', { v: fmt(_wb.contextWrite) });
-          if (_wb.recacheBody > 0) {
-            _tip += t('finishInfo.wbTipRecacheBody', { v: fmt(_wb.recacheBody) });
-            if (_wb.readDrop > 0) _tip += t('finishInfo.wbTipReadDrop', { v: fmt(_wb.readDrop) });
-            if (cbReason) _tip += t('finishInfo.wbTipSeeBreak');
-          }
-          if (_wb.envelope > 0)    _tip += t('finishInfo.wbTipEnvelope', { v: fmt(_wb.envelope) });
-          if (_wb.capped) _tip += t('finishInfo.wbTipCapped');
-          // An exact sum does not measure the allocation. Treat legacy
-          // breakdowns without allocation:'estimated' as estimates too.
-          const _sumLabel = t('finishInfo.wbSumApprox', {
-            v: fmt(_wb.write), terms: escapeHtml(_terms.join(' + ')),
-          });
-          html += `<div class="cp-round-act cp-round-inflow" title="${escapeHtml(_tip)}">${_sumLabel}</div>`;
-          _wbShown = true;
-        }
-        // Show estimated recache allocation even without a cacheBreak banner.
-        // Keep it distinct from the provider-reported read drop: an exact
-        // allocation sum cannot prove repeated billing or its cause. The
-        // existing diagnostic line below avoids duplicating this disclosure.
-        if (_wb.recacheBody > 0 && !cbReason) {
-          const _wasteTip = t('finishInfo.wbWasteTip', {
-            v: fmt(_wb.recacheBody), drop: fmt(_wb.readDrop || 0) });
-          html += `<div class="cp-round-waste" title="${escapeHtml(_wasteTip)}">${escapeHtml(t('finishInfo.wbWasteLabel', { v: fmt(_wb.recacheBody), drop: fmt(_wb.readDrop || 0) }))}</div>`;
-        }
-      }
-      if (!_wbShown && _inflowMeta.length) {
-        // Legacy fallback (rounds persisted before writeBreakdown shipped):
-        // just name the previous round's tool results that flowed in. No `=`,
-        // no fake equation — these local counts don't equal write.
-        const _inflowStr = _fmtToolMeta(_inflowMeta);
-        const _tip = t('finishInfo.inflowTip', { n: _inflowMeta.length });
-        html += `<div class="cp-round-act cp-round-inflow" title="${escapeHtml(_tip)}">${escapeHtml(t('finishInfo.inflowLabel', { detail: _inflowStr }))}</div>`;
-      }
-      // Activity line: what the model DID this round (the tool calls it
-      //   emitted). This is the causal driver of the NEXT round's `write`.
-      const _tcNames = _roundToolNames[i] || [];
-      if (_tcNames.length) {
-        const _counts = {};
-        for (const n of _tcNames) _counts[n] = (_counts[n] || 0) + 1;
-        const _actStr = Object.keys(_counts)
-          .map(n => _counts[n] > 1 ? `${n}×${_counts[n]}` : n).join(t('finishInfo.listSepDot'));
-        html += `<div class="cp-round-act" title="${escapeHtml(t('finishInfo.actTip', { n: _tcNames.length }))}">${escapeHtml(t('finishInfo.actLabel', { n: _tcNames.length, tools: _actStr }))}</div>`;
-      } else if (i === rounds.length - 1) {
-        // Last round with no tool calls = the model's final text answer.
-        // Tag it so a user doesn't wonder why the round count (API rounds)
-        // exceeds the tool-batch count in the ptool panel.
-        html += `<div class="cp-round-act cp-round-final" title="${escapeHtml(t('finishInfo.finalTip'))}">${escapeHtml(t('finishInfo.finalLabel'))}</div>`;
-      }
-      // Explain a write that's much larger than this round's own output:
-      //   the `write` is NOT what the model generated — it's the PREVIOUS
-      //   round's output + the tool RESULTS that came back, newly cached.
-      //   Only annotate when the gap is real (write ≫ output) to avoid noise.
-      const _prev = i > 0 ? rounds[i - 1] : null;
-      const _prevTcs = i > 0 ? (_roundToolNames[i - 1] || []).length : 0;
-      // Suppress the "healthy warming write" note when this round is flagged
-      // as a real cache miss (cbReason) OR the authoritative writeBreakdown
-      // equation was already shown (_wbShown). The legacy heuristic note used
-      // to fire redundantly ON TOP of the exact breakdown — worse, on a turn's
-      // round-1 it claimed "上一轮产出 + 工具结果" for a round that has no
-      // previous output, directly contradicting the equation above it. The
-      // breakdown row is authoritative; only fall back to the heuristic note
-      // when NO breakdown was rendered (legacy rounds persisted before it).
-      if (!cbReason && !_wbShown && !_inflowMeta.length && rcw > 2000 && rcw > ro * 2 && (_prev || _prevTcs)) {
-        const _why = _prevTcs
-          ? t('finishInfo.writeNoteTipTools', { v: fmt(rcw), n: _prevTcs })
-          : t('finishInfo.writeNoteTipPlain', { v: fmt(rcw) });
-        html += `<div class="cp-round-note" title="${escapeHtml(_why)}">${escapeHtml(t('finishInfo.writeNoteLabel'))}</div>`;
-      }
-      // Meta line: key + (debug) trace.
-      const metaBits = [];
-      if (_keyStr) metaBits.push(`<span class="cp-key" title="${escapeHtml('Key: ' + _keyStr + (_model ? '  ·  Model: ' + _model : ''))}">${_CP_KEY_SVG}${escapeHtml(_keyStr)}</span>`);
-      if (_dbg && ru.trace_id) metaBits.push(`<span class="cp-trace">${escapeHtml(ru.trace_id.slice(0, 8))}</span>`);
-      if (metaBits.length) html += `<div class="cp-round-meta">${metaBits.join('')}</div>`;
-      if (cbReason) {
-        // State-tagged line: green-ish 'proven server' (not our fault),
-        // amber 'unproven' (unknown), red 'culprit' (our fault, actionable).
-        const _stCls = cbState ? ` cp-break-${cbState}` : '';
-        const _stLabel = cbState ? `<span class="cp-break-badge cp-break-badge-${cbState}">${t('finishInfo.cbState.' + cbState)}</span>` : '';
-        // The reason prose MUST be wrapped in its own span: as a bare text
-        // node it becomes an anonymous flex item whose CJK min-content is ONE
-        // character, so a long state badge (e.g. 'upstream') squeezes it to a
-        // 1-char-per-line column (2026-07-24 overflow bug).
-        html += `<div class="cp-round-break${_stCls}">${_CP_WARN_SVG}${_stLabel}<span class="cp-break-text">${t('finishInfo.cacheBreakLabel', { reason: cbReason })}</span></div>`;
-        // The named culprit — WHICH message(s) broke cache — surfaced on its
-        // own line so the user can act on it, not hunt error.log.
-        if (cbCulprits) {
-          html += `<div class="cp-break-culprit">${t('finishInfo.cbCulpritLabel', { culprits: escapeHtml(cbCulprits) })}</div>`;
-        }
-      }
-      html += `</div>`;
-    });
-    html += `</div>`;
-    // Legend — explains the cache/write/→ semantics so a user isn't
-    //   puzzled why "531 output" becomes "1.5k write" next round.
-    html += `<div class="cp-legend">`
-      + `<span class="cp-legend-item">${t('finishInfo.legendXY')}</span>`
-      + `<span class="cp-legend-item">${t('finishInfo.legendCache')}</span>`
-      + `<span class="cp-legend-item">${t('finishInfo.legendWrite')}</span>`
-      + `</div>`;
-  }
-
-  // ── Aggregate cost rows ──
-  html += `<div class="cp-totals">`;
-  const aggregate = normalizeTokenUsage(u, costInfo);
-  const row = (label, val, cls) =>
-    `<div class="cp-row${cls ? ' ' + cls : ''}"><span class="cp-row-label">${label}</span><span class="cp-row-val">${escapeHtml(val)}</span></div>`;
-  html += row(t('finishInfo.totalInput'), tokenText(aggregate.totalInputTokens));
-  html += row('Input', `${tokenText(aggregate.inputTokens)} → ${fCny(costInfo.inputCostCny)}`);
-  if (aggregate.cacheWriteTokens > 0) html += row('Cache write', `${tokenText(aggregate.cacheWriteTokens)} → ${fCny(costInfo.cacheWriteCostCny)}`);
-  if (aggregate.cacheReadTokens > 0) html += row('Cache read', `${tokenText(aggregate.cacheReadTokens)} → ${fCny(costInfo.cacheReadCostCny)}`);
-  html += row('Output', `${tokenText(aggregate.outputTokens)} → ${fCny(costInfo.outputCostCny)}`);
-  if (thk > 0) html += row('Thinking', `${fmt(thk)} ${t('finishInfo.thinkingInOutput')}`, 'cp-row-sub');
-  if (costInfo.cacheSavingsCny > 0) html += row(t('finishInfo.cacheSavings'), fCny(costInfo.cacheSavingsCny), 'cp-row-save');
-  html += `</div>`;
-
-  // ── Total ──
-  html += `<div class="cp-total-row"><span>Total</span><span class="cp-total-val">${escapeHtml(fCny(costInfo.costCny))}</span></div>`;
-
-  // ── Task ID (the whole user→assistant turn, across ALL tool rounds) ──
-  //   Always shown (not debug-gated): this is the single id the user quotes
-  //   back to us so we can grep the matching '[Task:<id>]' lines in app.log
-  //   for root-cause analysis. Click to copy.
-  if (taskId) {
-    const _tidSafe = String(taskId).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-    html += `<div class="cp-taskid-row" title="${escapeHtml(t('finishInfo.taskIdTip', { id: taskId }))}" data-tofu-action="event.stopPropagation();_safeClipboardWrite('${_tidSafe}');this.classList.add('cp-copied')">Task ID: <span class="cp-taskid-val">${escapeHtml(taskId)}</span></div>`;
-  }
-
-  // ── Trace ids (debug only) ──
-  if (_dbg) {
-    const traceIds = rounds.map(rd => (rd.usage || {}).trace_id).filter(Boolean);
-    const lastTrace = traceIds.length ? traceIds[traceIds.length - 1] : (u.trace_id || '');
-    if (lastTrace) {
-      html += `<div class="cp-trace-row" title="${escapeHtml(traceIds.join('\n') || lastTrace)}">TraceId: ${escapeHtml(lastTrace)}</div>`;
-    }
-  }
-
-  return html;
-}
-
-// One floating popover element, reused across cost tags.
-let _costPopoverEl = null;
-
-function _hideCostPopover() {
-  if (_costPopoverEl) { _costPopoverEl.remove(); _costPopoverEl = null; }
-  document.removeEventListener('click', _costPopoverOutside, true);
-  window.removeEventListener('scroll', _costPopoverScroll, true);
-  window.removeEventListener('resize', _hideCostPopover, true);
-}
-
-function _costPopoverOutside(e) {
-  if (_costPopoverEl && !_costPopoverEl.contains(e.target) && !e.target.closest('.cost-tag-detail')) {
-    _hideCostPopover();
-  }
-}
-
-// Scroll-dismiss handler. Registered with capture:true so it fires for
-// ANY scroll on the page — but a scroll INSIDE the popover (its own
-// .cp-rounds / body overflow) must NOT close it, else the panel can never
-// be scrolled. Ignore scrolls whose target is within the popover.
-function _costPopoverScroll(e) {
-  if (_costPopoverEl && _costPopoverEl.contains(e.target)) return;
-  _hideCostPopover();
-}
-
-/** Toggle the floating cost popover anchored to the clicked cost tag. */
-function _toggleCostPopover(ev, tagEl) {
-  ev.stopPropagation();
-  const wasOpen = _costPopoverEl && _costPopoverEl._anchor === tagEl;
-  _hideCostPopover();
-  if (wasOpen) return;
-
-  const data = tagEl.querySelector('.cost-popover-data');
-  if (!data) return;
-  /* Lazy build (Epic-E sub-8): the core bar no longer embeds pre-built
-   * popover HTML — renderFinishInfo stashes the build ctx in the
-   * _costCtxByTurnId Map and this module (deferred) builds on FIRST
-   * open. Embedded content (a mixed-shape bundle where core still
-   * embeds) wins when present. */
-  if (!data.innerHTML.trim()) {
-    const _turnId = tagEl.closest('[data-turn-id]')?.dataset?.turnId || '';
-    const _ctx = _turnId && (typeof _costCtxByTurnId !== 'undefined')
-      ? _costCtxByTurnId.get(_turnId) : null;
-    if (_ctx) data.innerHTML = _buildCostPopover(_ctx);
-  }
-  if (!data.innerHTML.trim()) return;
-
-  const pop = document.createElement('div');
-  pop.className = 'cost-popover';
-  pop._anchor = tagEl;
-  pop.innerHTML = data.innerHTML;
-  pop.style.position = 'fixed';
-  pop.style.top = '-9999px';
-  pop.style.left = '-9999px';
-  document.body.appendChild(pop);
-
-  const M = 8;                       // viewport margin
-  const GAP = 8;                     // gap between tag and popover
-  const vh = window.innerHeight;
-  const r = tagEl.getBoundingClientRect();
-  const pw = pop.offsetWidth || 320;
-  let ph = pop.offsetHeight || 200;
-
-  // Horizontal: align left edge to the tag, clamp into the viewport.
-  let left = Math.round(r.left);
-  const maxLeft = window.innerWidth - pw - M;
-  if (left > maxLeft) left = Math.max(M, maxLeft);
-  if (left < M) left = M;
-
-  // Vertical: pick the side (above / below) with more room, then cap the
-  // popover's max-height to the available space so a tall breakdown gets an
-  // internal scrollbar instead of overflowing off-screen.
-  const spaceAbove = r.top - GAP - M;
-  const spaceBelow = vh - r.bottom - GAP - M;
-  let top;
-  if (ph <= spaceAbove) {
-    top = Math.round(r.top - ph - GAP);          // fits above
-  } else if (ph <= spaceBelow) {
-    top = Math.round(r.bottom + GAP);            // fits below
-  } else if (spaceAbove >= spaceBelow) {
-    pop.style.maxHeight = `${Math.max(120, Math.floor(spaceAbove))}px`;
-    ph = pop.offsetHeight;
-    top = Math.round(Math.max(M, r.top - ph - GAP));
-  } else {
-    pop.style.maxHeight = `${Math.max(120, Math.floor(spaceBelow))}px`;
-    top = Math.round(r.bottom + GAP);
-  }
-  pop.style.left = `${left}px`;
-  pop.style.top = `${top}px`;
-  _costPopoverEl = pop;
-
-  setTimeout(() => {
-    document.addEventListener('click', _costPopoverOutside, true);
-    window.addEventListener('scroll', _costPopoverScroll, true);
-    window.addEventListener('resize', _hideCostPopover, true);
-  }, 0);
-}
 // Install the generated typed endpoint catalogue only after the retained Api
 // facade has created its stable `orchestrations` placeholder. The lightweight
 // saved-Flow catalogue remains available without loading Studio or Task Mode.
@@ -24091,7 +22229,6 @@ const runtimeActions = Object.freeze({
   _timerPollToggle,
   _timerWatcherToggle,
   _toggleConvGroup,
-  _toggleCostPopover,
   cancelAutopilotMarker,
   clearProject,
   closeApplyModal,
@@ -24160,7 +22297,9 @@ const ImageGenerationComposerState = Object.freeze({
   },
   get conversations() { return conversations; },
   get pendingImages() { return pendingImages; },
-  set pendingImages(value) { if (Array.isArray(value)) pendingImages = value; },
+  set pendingImages(value) {
+    if (Array.isArray(value)) pendingImages.splice(0, pendingImages.length, ...value);
+  },
   get imageGenMode() { return imageGenMode; },
   get planMode() { return planMode; },
   get delegateMode() { return delegateMode; },
@@ -24265,10 +22404,18 @@ Object.assign(runtimeScope, {
   _applyImageGenUI,
   _applyMemoryUI,
   _buildConvSettings,
+  _cacheBreakCulprits,
+  _cacheBreakReason,
+  _cacheBreakState,
+  _costCtxByTurnId,
+  _CP_KEY_SVG,
+  _CP_WARN_SVG,
   _scheduleReflow,
   _waitForImageProcessing,
   brandLogoImgAttrs,
+  calcCostCny,
   captureActiveConversationSettings,
+  composerTranslationStatus,
   config,
   buildTurnNav,
   debugLog,
@@ -24288,11 +22435,19 @@ Object.assign(runtimeScope, {
   loadCompactionHistory,
   newChat,
   normalizeErrorEnvelope,
+  normalizeTokenUsage,
   onProjectAttached,
   onProjectCleared,
+  openImagePreview,
+  openTextPreview,
+  pendingImages,
+  pendingPdfTexts,
+  pendingVideos,
   prefersReducedMotion,
+  pushOnReconnect,
   pushSubscribe,
   pushUnsubscribe,
+  TRANSLATION_CLAIMS,
   reconcileConversationCatalogMetadata,
   refreshInputSendHint,
   resolveOrchestrationApiClient,

@@ -10,7 +10,7 @@
 .settings-panel select.settings-input {
   width: 100%;
   height: 34px;
-  padding: 0 10px;
+  padding: 0 var(--space-3);
   font-family: inherit;
   font-size: 12.5px;
   border: var(--s-border-sm);
@@ -25,13 +25,8 @@
 .settings-panel select.settings-input:focus {
   background: var(--s-white);
   border-color: var(--s-gold);
-  box-shadow: 0 0 0 3px var(--s-gold-glow);
+  box-shadow: var(--focus-ring);
 }
-
-/* Scope checkboxes — wrap as flowing chips */
-
-/* Issued-keys table can be wider than the panel; let it scroll
-   horizontally rather than clipping the action buttons. */
 
 /* Issued-keys / relay-admin tables */
 .settings-table {
@@ -44,7 +39,7 @@
 }
 .settings-table thead th {
   text-align: left;
-  padding: var(--space-2) 10px;
+  padding: var(--space-2) var(--space-3);
   font-size: 10px;
   font-weight: 800;
   text-transform: uppercase;
@@ -55,7 +50,7 @@
   white-space: nowrap;
 }
 .settings-table tbody td {
-  padding: var(--space-2) 10px;
+  padding: var(--space-2) var(--space-3);
   border-bottom: 1px solid var(--s-line);
   vertical-align: middle;
   color: var(--s-ink);
@@ -63,53 +58,54 @@
 .settings-table tbody tr:last-child td { border-bottom: none; }
 .settings-table tbody tr:hover { background: var(--s-cream); }
 
-/* Revoke button — .btn-danger has no global rule; give it one inside
-   the settings panel so destructive actions read as red. */
+/* Revoke / destructive action — flat semantic danger grammar across all themes. */
 .settings-panel .btn-danger {
-  background: linear-gradient(180deg, #f26d6d 0%, #dc2626 55%, #c11f1f 100%);
-  color: var(--s-white);
-  border: 1px solid #b91c1c;
-  text-shadow: 0 1px 0 rgba(122, 16, 16, 0.30);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30), 0 1px 2px rgba(26, 24, 20, 0.14),
-    0 4px 12px rgba(220, 38, 38, 0.26);
-  transition: transform 0.12s, box-shadow 0.12s, background 0.12s;
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-xs);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  background: var(--error-bg);
+  color: var(--error-text);
+  border: 1px solid var(--error-border);
+  box-shadow: var(--s-shadow-xs);
+  transition: background var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast);
 }
 .settings-panel .btn-danger:hover {
-  background: linear-gradient(180deg, #f57f7f 0%, #e23232 55%, #c92424 100%);
-  transform: translateY(-1px);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 2px 4px rgba(26, 24, 20, 0.15),
-    0 8px 20px rgba(220, 38, 38, 0.32);
+  background: var(--error-text);
+  color: var(--text-on-accent);
+  border-color: var(--error-text);
 }
 .settings-panel .btn-danger:active {
-  transform: translateY(1px);
-  box-shadow: inset 0 2px 5px rgba(122, 16, 16, 0.32), 0 1px 2px rgba(26, 24, 20, 0.10);
+  background: var(--error-text);
+  color: var(--text-on-accent);
 }
 
 /* ── Add / discover buttons ── */
 .stg-btn-add {
   background: none;
-  border: 1px dashed rgba(26, 24, 20, 0.3);
+  border: 1px dashed var(--s-line-strong);
   color: var(--s-ink-soft);
   font-size: var(--font-size-xs);
   font-weight: 700;
-  padding: 6px var(--space-3);
-  border-radius: 8px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
   cursor: pointer;
   transition: border-color 0.15s, color 0.15s, background 0.15s;
 }
 .stg-btn-add:hover {
   color: var(--s-gold-dim);
   border-color: var(--s-gold-dim);
-  background: rgba(201, 153, 63, 0.07);
+  background: var(--s-gold-glow);
 }
 .stg-btn-add:disabled { opacity: 0.4; cursor: wait; }
 .stg-btn-ico {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--space-1);
 }
 .stg-btn-ico svg { flex: none; }
-.stg-models-actions { display: flex; gap: 6px; align-items: center; }
+.stg-models-actions { display: flex; gap: var(--space-2); align-items: center; }
 
 /* ══════════════════════════════════════
    Auto Setup Modal — inherits theme-aware --s-* tokens from 00-design-tokens.css
@@ -187,7 +183,7 @@
 /* Auto-setup status messages */
 .stg-auto-status {
   margin-top: var(--space-3);
-  padding: 10px var(--space-3);
+  padding: var(--space-3);
   border-radius: var(--s-radius);
   font-size: var(--font-size-sm);
   font-weight: 700;
@@ -349,16 +345,12 @@
 }
 .stg-empty-sm {
   text-align: center;
-  padding: 10px 0;
+  padding: var(--space-3) 0;
   color: var(--s-ink-soft);
   font-size: var(--font-size-xs);
   margin: 0;
   font-weight: 600;
 }
-
-/* ══════════════════════════════════════
-   Preset Mapping Table — tofu grid
-   ══════════════════════════════════════ */
 
 /* ── Server Info — tofu info rows ── */
 .stg-info-row {
@@ -367,7 +359,7 @@
   align-items: center;
   padding: var(--space-2) 0;
   font-size: var(--font-size-sm);
-  border-bottom: 1px dashed rgba(26, 24, 20, 0.1);
+  border-bottom: 1px dashed var(--s-line);
 }
 .stg-info-row:last-child { border-bottom: none; }
 .stg-info-label { color: var(--s-ink-soft); font-weight: 700; }
@@ -378,8 +370,6 @@
   font-weight: 600;
 }
 
-/* API keys stats */
-
 /* Server info */
 .settings-server-info { display: flex; flex-direction: column; gap: 0; }
 .settings-info-row {
@@ -388,7 +378,7 @@
   align-items: center;
   padding: var(--space-2) 0;
   font-size: var(--font-size-sm);
-  border-bottom: 1px dashed rgba(26, 24, 20, 0.1);
+  border-bottom: 1px dashed var(--s-line);
 }
 .settings-info-row:last-child { border-bottom: none; }
 .settings-info-label { color: var(--s-ink-soft); font-weight: 700; }
@@ -410,7 +400,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px var(--space-6);
+  padding: var(--space-4) var(--space-6);
   border-top: 1px solid var(--s-line);
   background: var(--s-cream);
   flex-shrink: 0;
@@ -504,7 +494,7 @@
 .settings-panel select {
   -webkit-appearance: none;
   appearance: none;
-  padding-right: 30px;
+  padding-right: var(--space-8);
   background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'><path d='M2.6 4.2 6 7.6l3.4-3.4' stroke='%238c8270' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/></svg>");
   background-repeat: no-repeat;
   background-position: right 10px center;
@@ -524,7 +514,7 @@
 .settings-panel input[type="range"] {
   box-shadow: none;
   background: var(--s-skin);
-  border: 1px solid var(--s-line-strong, rgba(26, 24, 20, 0.18));
+  border: 1px solid var(--s-line-strong);
   height: 8px;
   border-radius: 999px;
   padding: 0;
@@ -540,8 +530,8 @@
   height: 18px;
   border-radius: 50%;
   background: var(--s-gold);
-  border: 1px solid rgba(26, 24, 20, 0.28);
-  box-shadow: 0 1px 3px rgba(26, 24, 20, 0.28);
+  border: 1px solid var(--s-line-strong);
+  box-shadow: var(--s-shadow-xs);
   cursor: pointer;
 }
 .settings-panel .range-row {
@@ -568,4 +558,4 @@
 .settings-panel a:hover {
   color: var(--s-gold);
 }
-.btn-sm{padding:5px var(--space-3)!important;font-size:11px!important}.cost-tag{font-size:10px;font-weight:700;font-family:'JetBrains Mono',monospace;padding:2px var(--space-2);border-radius:10px;line-height:1.4;white-space:nowrap;color:#f59e0b;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.2);cursor:default;position:relative}.cost-tag-detail .cost-breakdown{font-size:8.5px;font-weight:500;opacity:0.7;margin-left:var(--space-1)}
+.btn-sm{padding:var(--space-1) var(--space-3)!important;font-size:11px!important}.cost-tag{font-size:10px;font-weight:700;font-family:'JetBrains Mono',monospace;padding:var(--space-1) var(--space-2);border-radius:10px;line-height:1.4;white-space:nowrap;color:var(--warning-text);background:var(--warning-bg);border:1px solid var(--warning-border);cursor:default;position:relative}.cost-tag-detail .cost-breakdown{font-size:8.5px;font-weight:500;opacity:0.7;margin-left:var(--space-1)}

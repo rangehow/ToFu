@@ -237,10 +237,10 @@
   box-shadow: none;
 }
 .welcome-browser-install {
-  max-width: 520px;
+  max-width: var(--conversation-reading-measure);
   width: 100%;
-  margin-top: var(--space-5);
-  padding: var(--space-2) var(--space-3);
+  margin-top: var(--space-3);
+  padding: var(--space-2) var(--space-4);
   border: var(--control-edge-inset) solid var(--border-light);
   border-radius: var(--radius-sm);
   background: var(--surface-panel);
@@ -256,12 +256,21 @@
   font-size: var(--font-size-xs);
   color: var(--text-secondary);
 }
-.welcome-browser-install__action {
+.welcome-browser-install .ui-btn.welcome-browser-install__action {
   height: var(--control-h-sm);
   padding: 0 var(--space-3);
   font-size: var(--font-size-sm);
   font-weight: var(--weight-medium);
   border-radius: var(--radius-xs);
+  background: var(--surface-control);
+  color: var(--text-primary);
+  border: var(--control-edge-inset) solid var(--border);
+  box-shadow: none;
+}
+.welcome-browser-install .ui-btn.welcome-browser-install__action:hover {
+  background: var(--surface-control-hover);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 /* ── 4. Clean Composer & Auto-Collapsing Empty Status Strip ────────────── */
@@ -269,11 +278,12 @@
   display: none;
 }
 .input-area .input-box {
+  border-color: var(--border);
   border-radius: var(--s-radius-lg);
   box-shadow: var(--shadow-card);
 }
 .input-area .input-box:focus-within {
-  border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--border));
   box-shadow: var(--focus-ring), var(--shadow-card);
 }
 .input-actions .attach-btn,
@@ -299,6 +309,26 @@
 .message.user .message-content {
   border-color: var(--border-light);
   box-shadow: none;
+}
+.conversation-surface .message:not(.user-msg) .md-content > :is(h1, h2, h3):first-child {
+  margin-top: var(--space-0);
+}
+.md-content :not(pre) > code {
+  border-radius: var(--radius-xs);
+}
+.message .message-actions {
+  margin-top: var(--space-1);
+  gap: var(--space-1);
+}
+.message .msg-action-btn {
+  border-radius: var(--radius-xs);
+  color: var(--text-tertiary);
+  transition: background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+.message .msg-action-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 @media (hover: hover) {
   .message .message-actions {
@@ -371,4 +401,18 @@
   background: var(--bg-hover);
   color: var(--text-primary);
   border-color: transparent;
+}
+
+/* ── 7. Mobile Composer Control Harmony ────────────────────────────────── */
+@media (max-width: 768px) {
+  .input-area .input-actions .attach-btn,
+  .input-area .input-actions .mobile-more-btn,
+  .input-area .input-actions .preset-toggle,
+  .input-area .input-actions .search-mode-toggle,
+  .input-area .input-actions .send-btn {
+    border-radius: var(--radius-sm);
+  }
+  .welcome-browser-install {
+    padding: var(--space-3);
+  }
 }

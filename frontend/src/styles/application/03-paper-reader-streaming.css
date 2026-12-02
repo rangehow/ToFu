@@ -4,13 +4,13 @@
  * model-readable ownership budget. */
 
 /* ── Correction banner (false-premise) ── */
-.paper-correction{display:flex;gap:var(--space-3);padding:14px var(--space-4);border:1px solid var(--warn,#d9922e);border-radius:14px;background:color-mix(in srgb,var(--warn,#d9922e) 8%,transparent)}
-.paper-correction-icon{flex:0 0 auto;color:var(--warn,#d9922e);margin-top:1px}
-.paper-correction-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
+.paper-correction{display:flex;gap:var(--space-3);padding:var(--space-4);border:1px solid var(--warning-border);border-radius:var(--s-radius-lg);background:var(--warning-bg)}
+.paper-correction-icon{flex:0 0 auto;color:var(--warning-text);margin-top:0}
+.paper-correction-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:var(--space-2)}
 .paper-correction-title{font-size:var(--font-size-md);font-weight:700;color:var(--text-primary)}
 .paper-correction-note{font-size:12.5px;color:var(--text-secondary);line-height:1.55}
-.paper-correction-offer{margin-top:6px;background:var(--bg-tertiary)}
-.paper-correction-offer-label{font-size:var(--font-size-xs);font-weight:600;color:var(--warn,#d9922e);text-transform:uppercase;letter-spacing:.03em}
+.paper-correction-offer{margin-top:var(--space-2);background:var(--bg-tertiary)}
+.paper-correction-offer-label{font-size:var(--font-size-xs);font-weight:600;color:var(--warning-text);text-transform:uppercase;letter-spacing:.03em}
 
 /* ── Streaming describe-to-recommend (progressive reveal, aligned with chatInner) ── */
 /* Status line above the list: interpreting → grounding progress. */
@@ -47,7 +47,7 @@
 .paper-rec-sk-line{height:11px;border-radius:6px;background:linear-gradient(90deg,var(--bg-hover) 25%,var(--border) 37%,var(--bg-hover) 63%);background-size:200% 100%;animation:paperRecShimmer 1.3s ease-in-out infinite}
 .paper-rec-sk-title{width:70%;height:13px}
 .paper-rec-sk-why{width:88%}
-.paper-rec-sk-meta{width:40%;margin-top:3px}
+.paper-rec-sk-meta{width:40%;margin-top:var(--space-1)}
 @keyframes paperRecShimmer{to{background-position:-200% 0}}
 /* First-open chat skeleton (epic ②) — placeholder bubbles shown INSTANTLY when
    opening a not-yet-loaded conversation, swapped out zero-CLS when the real
@@ -56,17 +56,13 @@
    swap causes no layout jump. */
 .chat-skeleton{pointer-events:none}
 .chat-sk-avatar{width:100%;height:100%;border-radius:50%;background:linear-gradient(90deg,var(--bg-hover) 25%,var(--border) 37%,var(--bg-hover) 63%);background-size:200% 100%;animation:paperRecShimmer 1.3s ease-in-out infinite}
-.chat-sk-line{height:12px;margin:7px 0;border-radius:6px;background:linear-gradient(90deg,var(--bg-hover) 25%,var(--border) 37%,var(--bg-hover) 63%);background-size:200% 100%;animation:paperRecShimmer 1.3s ease-in-out infinite}
+.chat-sk-line{height:12px;margin:var(--space-2) 0;border-radius:6px;background:linear-gradient(90deg,var(--bg-hover) 25%,var(--border) 37%,var(--bg-hover) 63%);background-size:200% 100%;animation:paperRecShimmer 1.3s ease-in-out infinite}
 @media (prefers-reduced-motion:reduce){.chat-sk-avatar,.chat-sk-line{animation:none}}
 /* Respect reduced-motion: no shimmer, no stagger, no slide — reveal instantly. */
 @media (prefers-reduced-motion:reduce){
   .paper-rec-card[data-status="grounded"]{animation:none}
   .paper-rec-sk-line{animation:none}
   .paper-rec-spin{animation-duration:1.6s}
-  /* Reading surface: kill decorative motion but keep the (instant) progress
-   * fill legible — the read-time bar still conveys position, just without the
-   * animated width tween; the section chips stop pulsing; the landing icon
-   * stops floating. Spinners keep spinning (they signal in-progress work). */
   .paper-read-time-fill{transition:none}
   .report-section-chip.running .report-section-chip-dot{animation:none}
   .paper-landing-icon{animation:none}

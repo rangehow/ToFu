@@ -121,6 +121,14 @@ function _withoutCapturedItems(current, captured) {
  * after acknowledgement — both passes are idempotent, so content or
  * attachments added while the request was in flight stay in the composer.
  */
+function _replacePendingArray(target, next) {
+  if (Array.isArray(target) && Array.isArray(next)) {
+    target.splice(0, target.length, ...next);
+    return target;
+  }
+  return next;
+}
+
 function _clearCapturedComposerDraft(draft) {
   if (activeConvId !== draft.convId) return;
   const input = document.getElementById('userInput');
@@ -128,9 +136,9 @@ function _clearCapturedComposerDraft(draft) {
     input.value = '';
     input.style.height = 'auto';
   }
-  pendingImages = _withoutCapturedItems(pendingImages, draft.images);
-  pendingPdfTexts = _withoutCapturedItems(pendingPdfTexts, draft.pdfTexts);
-  pendingVideos = _withoutCapturedItems(pendingVideos, draft.videos);
+  pendingImages = _replacePendingArray(pendingImages, _withoutCapturedItems(pendingImages, draft.images));
+  pendingPdfTexts = _replacePendingArray(pendingPdfTexts, _withoutCapturedItems(pendingPdfTexts, draft.pdfTexts));
+  pendingVideos = _replacePendingArray(pendingVideos, _withoutCapturedItems(pendingVideos, draft.videos));
   if (typeof consumePendingReplyQuotes === 'function') {
     consumePendingReplyQuotes(draft.replyQuotes);
   }
@@ -180,9 +188,9 @@ function _restoreCapturedComposerDraft(draft) {
     }
     return restored;
   };
-  pendingImages = restoreItems(pendingImages, draft.images);
-  pendingPdfTexts = restoreItems(pendingPdfTexts, draft.pdfTexts);
-  pendingVideos = restoreItems(pendingVideos, draft.videos);
+  pendingImages = _replacePendingArray(pendingImages, restoreItems(pendingImages, draft.images));
+  pendingPdfTexts = _replacePendingArray(pendingPdfTexts, restoreItems(pendingPdfTexts, draft.pdfTexts));
+  pendingVideos = _replacePendingArray(pendingVideos, restoreItems(pendingVideos, draft.videos));
   if (typeof restorePendingReplyQuotes === 'function') {
     restorePendingReplyQuotes(draft.replyQuotes);
   }
@@ -347,7 +355,7 @@ async function sendMessage() {
       if (pendingImages.length > 0) await _waitForImageProcessing();
       if (!text && pendingImages.length === 0) return;
       const imgs = [...pendingImages];
-      pendingImages = [];
+      pendingImages = _replacePendingArray(pendingImages, []);
       renderImagePreviews();
       input.value = '';
       input.style.height = 'auto';

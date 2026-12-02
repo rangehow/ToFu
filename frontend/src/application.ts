@@ -76,13 +76,13 @@ const diagnosticsPresenterEntries = new Set([
 const compactionViewerEntries = new Set(['openCompactionViewer']);
 const slidesEntries = new Set(['openSlidesEditor']);
 const conversationToolsEntries = new Set(['toggleConvToolsPopover']);
+const costPopoverEntries = new Set(['_toggleCostPopover']);
 const miscEntries = new Set([
   'resolveWriteApproval', 'rejectAndDisableTool', 'submitStdinInput', 'submitStdinEof',
   'submitHumanGuidanceChoice',
   'submitHumanGuidanceFreeText', 'selectBatchChoice', 'submitBatchAnswers',
   'undoConvModifications', 'undoAllModifications',
   'redoConvModifications', 'openApplyModal', 'closeApplyModal', 'confirmApplyCode',
-  '_toggleCostPopover',
 ]);
 
 const routedFeatureEntries = new Set([
@@ -90,7 +90,7 @@ const routedFeatureEntries = new Set([
   ...projectBrainEntries, ...mydayEntries, ...utilityPanelEntries,
   ...projectEntries, ...browserExtensionEntries,
   ...diagnosticsPresenterEntries, ...compactionViewerEntries,
-  ...miscEntries, ...paperEntries,
+  ...costPopoverEntries, ...miscEntries, ...paperEntries,
   ...paperPreviewEntries, ...slidesEntries, ...conversationToolsEntries,
   'openOrchestration', '_wireConvSyncPush',
 ]);
@@ -110,6 +110,7 @@ const domainLoaders = Object.freeze({
   browserExtension: () => import('./features/browser-extension'),
   diagnosticsPresenters: () => import('./features/diagnostics-presenters'),
   compactionViewer: () => import('./features/compaction-viewer'),
+  costPopover: () => import('./features/cost-popover'),
   misc: () => import('./features/misc'),
   slides: () => import('./features/slides'),
   conversationTools: () => import('./features/conversation-tools'),
@@ -138,6 +139,7 @@ function domainLoader(name: string): () => Promise<DomainModule> {
   if (compactionViewerEntries.has(name)) {
     return domainLoaders.compactionViewer;
   }
+  if (costPopoverEntries.has(name)) return domainLoaders.costPopover;
   if (miscEntries.has(name)) return domainLoaders.misc;
   if (slidesEntries.has(name)) return domainLoaders.slides;
   if (conversationToolsEntries.has(name)) return domainLoaders.conversationTools;
@@ -259,11 +261,30 @@ try {
 /* Page-jump links (`[label](page:<key>)` in assistant markdown) resolve
  * through the eager registry; every target entry point lazy-loads itself. */
 registerAction('jumpToPage', jumpToPage);
-/* Classic welcome Studio Launchpad cards lazy-load their owner on first click or new-chat mount. */
+/* Classic welcome Studio Launchpad cards lazy-load their declarative lit-html surface on new-chat mount. */
 const loadStudio = () => import('./application-shell/studio-launchpad');
+const loadStudioSurface = () => import('./surfaces/studio-launchpad');
 registerAction('launchStudioCard', (cardId: unknown) => { void loadStudio().then(m => m.launchStudioCard(cardId)); });
 setRuntimeService('mountStudioLaunchpad', (host: HTMLElement | null) => {
-  if (host) void loadStudio().then(m => { if (host.isConnected) host.innerHTML = m.renderStudioLaunchpadHtml(t); });
+  if (host) void loadStudioSurface().then(m => { if (host.isConnected) m.mountStudioLaunchpadSurface(host); });
+});
+/* Composer @-mention conversation reference chips lazy-load their lit-html surface only when non-empty. */
+let convRefsPromise: Promise<typeof import('./surfaces/conv-refs')> | null = null;
+const loadConvRefs = () => (convRefsPromise ??= import('./surfaces/conv-refs'));
+setRuntimeService('renderConvRefChipsSurface', (
+  host: HTMLElement | null,
+  items: ReadonlyArray<{ id: string; title: string; subtitle: string }>,
+  removeLabel: string,
+  onRemove: (index: number) => void,
+) => {
+  if (!host) return;
+  if (!items.length && !convRefsPromise) {
+    host.textContent = '';
+    return;
+  }
+  void loadConvRefs().then(m => {
+    if (host.isConnected) m.renderConvRefChipsInto(host, items, removeLabel, onRemove);
+  });
 });
 /* First-run onboarding wizard: synchronous dismissal gate keeps returning users
  * from fetching the lit-html surface chunk. */
@@ -326,6 +347,12 @@ registerAction('previewLogClean', () => {
 /* Artifacts panel lazy runtime: loaded on demand when a conversation has
  * artifacts or the user opens an artifact/library view. */
 setRuntimeService('_loadArtifactsRuntime', () => import('./runtime/artifacts-runtime.generated.js'));
+/* Async translation lazy runtime: loaded on demand when a user translates a
+ * turn or receives/resumes an active translation task. */
+setRuntimeService('_loadTranslationRuntime', () => import('./runtime/translation-runtime.generated.js'));
+/* File upload, image shrink, PDF/VLM, archive & video lazy runtime: loaded on
+ * demand when a user attaches/drops/pastes media or restores a pending VLM job. */
+setRuntimeService('_loadUploadRuntime', () => import('./runtime/upload-runtime.generated.js'));
 /* The Devices page is a workspace: opening it is navigation, so the address is deep-linkable. */
 registerAction('openDevices', () => goToWorkspace('devices'));
 

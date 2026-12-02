@@ -1,16 +1,6 @@
 """Persistent JSON-lines bridge to the pure-Rust `tofu-oauth-cli` engine.
 
-Discovery order (zero new environment variables):
-  1. Explicit programmatic override via `set_cli_bin(path)`.
-  2. `tofu-oauth-cli` on `PATH` (`shutil.which`).
-  3. Bundled sibling executable (`lib/oauth/_bin/tofu-oauth-cli`).
-  4. Package build outputs (`packages/tofu-oauth/target/{release,debug}/tofu-oauth-cli`).
-  5. Automatic offline `cargo build --locked --offline --bin tofu-oauth-cli`
-     into a cached temp target directory when `cargo` and
-     `packages/tofu-oauth/Cargo.toml` are present.
-
-Fails closed with `RuntimeError` if no Rust binary is available — there is no
-duplicate Python fallback implementation.
+Fails closed with `RuntimeError` if no fresh Rust binary is available.
 """
 
 from __future__ import annotations
@@ -21,6 +11,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX platforms
     fcntl = None  # type: ignore[assignment]
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -36,6 +27,10 @@ from lib.log import get_logger
 
 logger = get_logger(__name__)
 
+_JSON_DUMPS = json.dumps
+_JSON_LOADS = json.loads
+_SUBPROCESS_POPEN = subprocess.Popen
+
 _PKG_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _PKG_DIR.parent.parent
 _RUST_DIR = _REPO_ROOT / 'packages' / 'tofu-oauth'
@@ -49,7 +44,7 @@ _daemon_bin: str = ''
 _daemon_pid: int = 0
 _daemon_gen: int = 0
 _daemon_proc: subprocess.Popen | None = None
-_next_req_id = 0
+_req_ids = itertools.count(1)
 
 
 def daemon_generation() -> int:
@@ -128,29 +123,15 @@ def _auto_build_cli() -> str:
                 _cached_auto_bin = fresh
                 return _cached_auto_bin
             proc = subprocess.run(
-                [
-                    cargo,
-                    'build',
-                    '--locked',
-                    '--offline',
-                    '--target-dir',
-                    str(cache_dir),
-                    '--bin',
-                    'tofu-oauth-cli',
-                ],
-                cwd=str(_RUST_DIR),
-                capture_output=True,
-                text=True,
-                check=False,
+                [cargo, 'build', '--locked', '--offline',
+                 '--target-dir', str(cache_dir), '--bin', 'tofu-oauth-cli'],
+                cwd=str(_RUST_DIR), capture_output=True, text=True, check=False,
             )
             if proc.returncode == 0 and _is_exec(debug_candidate):
                 _cached_auto_bin = str(debug_candidate)
                 return _cached_auto_bin
-            logger.warning(
-                '[OAuthRustBridge] cargo build failed (rc=%s): %s',
-                proc.returncode,
-                (proc.stderr or '')[-400:],
-            )
+            logger.warning('[OAuthRustBridge] cargo build failed (rc=%s): %s',
+                           proc.returncode, (proc.stderr or '')[-400:])
             return ''
         finally:
             if fcntl is not None:
@@ -163,9 +144,7 @@ def resolve_cli_bin() -> str:
         p = Path(_explicit_bin).expanduser()
         if _is_exec(p):
             return str(p)
-        raise RuntimeError(
-            f'Explicit tofu-oauth-cli binary is not executable: {_explicit_bin!r}'
-        )
+        raise RuntimeError(f'Explicit tofu-oauth-cli binary is not executable: {_explicit_bin!r}')
     sources_mtime = _rust_sources_mtime()
     on_path = shutil.which('tofu-oauth-cli')
     if on_path and _is_fresh(Path(on_path), sources_mtime):
@@ -191,17 +170,13 @@ def resolve_cli_bin() -> str:
         if _is_exec(bundled):
             return str(bundled)
     raise RuntimeError(
-        'Rust tofu-oauth-cli binary not found on PATH or in '
-        'packages/tofu-oauth/target'
+        'Rust tofu-oauth-cli binary not found on PATH or in packages/tofu-oauth/target'
     )
 
 
 def _close_daemon_locked() -> None:
     global _daemon_proc, _daemon_bin, _daemon_pid
-    proc = _daemon_proc
-    _daemon_proc = None
-    _daemon_bin = ''
-    _daemon_pid = 0
+    proc, _daemon_proc, _daemon_bin, _daemon_pid = _daemon_proc, None, '', 0
     if proc is not None:
         try:
             if proc.stdin:
@@ -214,6 +189,19 @@ def _close_daemon_locked() -> None:
                 pass
 
 
+def _reset_after_fork() -> None:
+    global _lock, _daemon_proc, _daemon_bin, _daemon_pid, _req_ids
+    _lock = threading.Lock()
+    _daemon_proc = None
+    _daemon_bin = ''
+    _daemon_pid = 0
+    _req_ids = itertools.count(1)
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 @atexit.register
 def _shutdown_daemon() -> None:
     with _lock:
@@ -223,30 +211,17 @@ def _shutdown_daemon() -> None:
 def _ensure_daemon_locked() -> subprocess.Popen:
     global _daemon_proc, _daemon_bin, _daemon_pid, _daemon_gen
     pid = os.getpid()
-    binary = resolve_cli_bin()
-    if (
-        _daemon_proc is not None
-        and _daemon_pid == pid
-        and _daemon_proc.poll() is None
-        and _daemon_bin == binary
-    ):
+    if _daemon_proc is not None and _daemon_pid == pid and _daemon_proc.poll() is None:
         return _daemon_proc
+    binary = resolve_cli_bin()
     if _daemon_proc is not None and _daemon_pid != pid:
-        _daemon_proc = None
-        _daemon_bin = ''
-        _daemon_pid = 0
+        _daemon_proc, _daemon_bin, _daemon_pid = None, '', 0
     _close_daemon_locked()
-    _daemon_proc = subprocess.Popen(
-        [binary, 'jsonl'],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        encoding='utf-8',
-        bufsize=1,
+    _daemon_proc = _SUBPROCESS_POPEN(
+        [binary, 'jsonl'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, encoding='utf-8', bufsize=1,
     )
-    _daemon_bin = binary
-    _daemon_pid = pid
+    _daemon_bin, _daemon_pid = binary, pid
     _daemon_gen += 1
     return _daemon_proc
 
@@ -275,19 +250,13 @@ def _raise_rpc_error(resp: dict[str, Any], op: str) -> None:
     message = str(resp.get('error') or f'Rust oauth op {op} failed')
     if error_type == 'ModelRoutingError':
         from lib.model_routing.domain import ModelRoutingError
-        kwargs: dict[str, Any] = {}
-        if resp.get('kind'):
-            kwargs['kind'] = str(resp['kind'])
-        if resp.get('field'):
-            kwargs['field'] = str(resp['field'])
+        kwargs = {k: str(resp[k]) for k in ('kind', 'field') if resp.get(k)}
         raise ModelRoutingError(message, **kwargs)
     if error_type == 'OAuthExchangeError':
         from lib.oauth.token_store import OAuthExchangeError
         raise OAuthExchangeError(
-            message,
-            status_code=int(resp.get('status_code') or 0),
-            detail=str(resp.get('detail') or ''),
-            reason=str(resp.get('reason') or ''),
+            message, status_code=int(resp.get('status_code') or 0),
+            detail=str(resp.get('detail') or ''), reason=str(resp.get('reason') or ''),
         )
     if error_type == 'SubscriptionCredentialUnavailableError':
         from lib.llm.llm_errors import SubscriptionCredentialUnavailableError
@@ -302,33 +271,34 @@ def _raise_rpc_error(resp: dict[str, Any], op: str) -> None:
     if error_type == 'JsonStoreReadError':
         from lib.json_store import JsonStoreReadError
         raise JsonStoreReadError(message)
-    if error_type == 'TypeError':
-        raise TypeError(message)
-    if error_type == 'KeyError':
-        raise KeyError(message)
-    if error_type == 'RuntimeError':
-        raise RuntimeError(message)
-    raise ValueError(message)
+    if error_type == 'AntigravityError':
+        from lib.oauth.antigravity import AntigravityError
+        raise AntigravityError(message)
+    if error_type == 'NativeRouteError':
+        from lib.model_routing.native_route import NativeRouteError
+        raise NativeRouteError(message)
+    exc_cls = {'TypeError': TypeError, 'KeyError': KeyError, 'RuntimeError': RuntimeError}.get(
+        error_type, ValueError)
+    raise exc_cls(message)
 
 
 def call(op: str, payload: dict[str, Any] | None = None, *, sanitize: bool = False) -> Any:
     """Execute one pure-Rust `tofu-oauth-cli jsonl` operation."""
-    global _next_req_id
     body = sanitize_json(payload) if sanitize and payload is not None else (payload or {})
+    frame = {'id': next(_req_ids), 'op': op, 'payload': body}
+    try:
+        line = _JSON_DUMPS(frame, ensure_ascii=False, allow_nan=False)
+        line.encode('utf-8')
+    except (TypeError, ValueError, UnicodeEncodeError):
+        line = _JSON_DUMPS(sanitize_json(frame), ensure_ascii=False, allow_nan=False)
+    wire = line + '\n'
+    raw = ''
     with _lock:
-        _next_req_id += 1
-        req_id = _next_req_id
-        frame = {'id': req_id, 'op': op, 'payload': body}
-        try:
-            line = json.dumps(frame, ensure_ascii=False, allow_nan=False)
-            line.encode('utf-8')
-        except (TypeError, ValueError, UnicodeEncodeError):
-            line = json.dumps(sanitize_json(frame), ensure_ascii=False, allow_nan=False)
         for attempt in range(2):
             proc = _ensure_daemon_locked()
             assert proc.stdin is not None and proc.stdout is not None
             try:
-                proc.stdin.write(line + '\n')
+                proc.stdin.write(wire)
                 proc.stdin.flush()
                 raw = proc.stdout.readline()
             except (BrokenPipeError, OSError):
@@ -336,16 +306,17 @@ def call(op: str, payload: dict[str, Any] | None = None, *, sanitize: bool = Fal
                 if attempt == 0:
                     continue
                 raise
-            if not raw:
-                _close_daemon_locked()
-                if attempt == 0:
-                    continue
+            if raw:
+                break
+            _close_daemon_locked()
+            if attempt == 1:
                 raise RuntimeError(f'tofu-oauth-cli exited while executing op={op}')
-            resp = json.loads(raw)
-            if not resp.get('ok'):
-                _raise_rpc_error(resp, op)
-            return resp.get('result')
-    raise RuntimeError(f'tofu-oauth-cli failed for op={op}')
+    if not raw:
+        raise RuntimeError(f'tofu-oauth-cli failed for op={op}')
+    resp = _JSON_LOADS(raw)
+    if not resp.get('ok'):
+        _raise_rpc_error(resp, op)
+    return resp.get('result')
 
 
 bridge = sys.modules[__name__]

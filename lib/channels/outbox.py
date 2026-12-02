@@ -1,4 +1,4 @@
-"""Durable channel outbox (C5) — single-path pure-Rust state machine & thin storage/sender I/O shell."""
+"""Durable channel outbox (C5) — single-path pure-Rust state machine & thin I/O shell."""
 from __future__ import annotations
 
 import hashlib
@@ -12,7 +12,6 @@ from uuid import uuid4
 from lib.agent_core.storage_errors import StorageError
 from lib.channels._rust_bridge import call as _rust
 from lib.channels.model import ChannelError, ChannelEvent, OutboxItem, ThreadKey
-from lib.channels.policy import is_command_chat
 from lib.channels.store import ChannelStore, is_conflict, now_ms
 from lib.log import get_logger
 
@@ -25,7 +24,8 @@ DEFINITE_SEND_FAILURES = frozenset({
 DEFERRED_SEND_CODES = frozenset({'not_connected', 'rate_limited'})
 ROBOT_ECHO = '-'
 _TEXT = -1
-_UNCONFIRMED = ('needs_owner_confirmation', 'history_failed')
+_EXECUTORS: dict[tuple[int, str], Callable[[], None]] = {}
+_EXECUTORS_GUARD = threading.Lock()
 
 
 class OutboxSender(Protocol):
@@ -35,10 +35,6 @@ class OutboxSender(Protocol):
     def send_attachment(self, thread: ThreadKey, path: str, *, kind: str, marker: str) -> dict[str, Any]: ...
     def history_from(self, thread: ThreadKey, external_id: str) -> list[ChannelEvent]: ...
     def max_text_bytes(self, thread: ThreadKey) -> int | None: ...
-
-
-_EXECUTORS: dict[tuple[int, str], Callable[[], None]] = {}
-_EXECUTORS_GUARD = threading.Lock()
 
 
 def register_executor(owner: int, wake: Callable[[], None] | None, *, channel: str) -> None:
@@ -123,16 +119,31 @@ def bridge_state(owner: int, channel: str) -> str:
 
 
 def require_bridge(owner: int, channel: str) -> str:
-    return _rust('channels.outbox.require_bridge', {
-        'state': bridge_state(owner, channel), 'channel': channel,
-    })['state']
+    return _rust('channels.outbox.require_bridge', {'state': bridge_state(owner, channel), 'channel': channel})['state']
 
 
 def _ev_wire(event: ChannelEvent) -> dict[str, Any]:
-    return {
-        'external_id': event.external_id, 'client_id': event.client_id,
-        'outbox_marker': event.outbox_marker, 'sender_id': event.sender_id, 'text': event.text,
-    }
+    return {'external_id': event.external_id, 'client_id': event.client_id,
+            'outbox_marker': event.outbox_marker, 'sender_id': event.sender_id, 'text': event.text}
+
+
+def _tx(store: ChannelStore, item_id: str, op: str,
+        payload_fn: Callable[[OutboxItem], dict[str, Any]] | None = None) -> tuple[OutboxItem, dict[str, Any]]:
+    while True:
+        item, version = store.outbox_item(item_id)
+        if item is None:
+            raise ChannelError('not_found', 'Outbox item not found')
+        extra = payload_fn(item) if payload_fn is not None else {}
+        res = _rust(op, {'record': item.to_record(), **extra})
+        if not res.get('changed'):
+            return item, res
+        updated = OutboxItem.from_record(res['record'])
+        try:
+            store.save_outbox_item(updated, version)
+            return updated, res
+        except StorageError as error:
+            if not is_conflict(error):
+                raise
 
 
 def enqueue(owner: int, thread: str, text: str, *, idempotency_key: str,
@@ -145,10 +156,9 @@ def enqueue(owner: int, thread: str, text: str, *, idempotency_key: str,
     attachments = [dict(record) for record in attachments or ()]
     key = ThreadKey.parse(thread) if isinstance(thread, str) else None
     account = store.account(key.channel) if key is not None else None
-    thread_record = store.thread(key) if key is not None else None
     prep = _rust('channels.outbox.prepare_enqueue', {
-        'authority': authority, 'thread': thread, 'text': text,
-        'idempotency_key': idempotency_key, 'account': account, 'thread_record': thread_record,
+        'authority': authority, 'thread': thread, 'text': text, 'idempotency_key': idempotency_key,
+        'account': account, 'thread_record': store.thread(key) if key is not None else None,
         'attachments': attachments, 'reply_to': reply_to, 'review': sorted(review) if review else [],
         'needs_approval': bool(needs_approval), 'require_command_chat': bool(require_command_chat),
     })
@@ -157,14 +167,12 @@ def enqueue(owner: int, thread: str, text: str, *, idempotency_key: str,
     state, command = prep['state'], bool(prep['command'])
     if require_hosted and state == 'queued':
         require_bridge(store.owner, key.channel)
-    created = now_ms()
-    queue_seq = store.next_queue_seq(key) if state == 'queued' else 0
     rec = _rust('channels.outbox.build_enqueue_record', {
         'item_id': ChannelStore.outbox_item_id(store.owner, str(key), idempotency_key),
         'thread': str(key), 'text': text, 'idempotency_key': idempotency_key, 'state': state,
         'decided_by': prep['decided_by'], 'command': command, 'origin': dict(origin),
-        'created_at_ms': created, 'queue_seq': queue_seq, 'reply_to': reply_to,
-        'reply_external': prep['reply_external'], 'authority': authority,
+        'created_at_ms': now_ms(), 'queue_seq': store.next_queue_seq(key) if state == 'queued' else 0,
+        'reply_to': reply_to, 'reply_external': prep['reply_external'], 'authority': authority,
         'attachments': attachments, 'required_binding': required_binding, 'account': account,
     })['record']
     stored, new = store.create_outbox_item(OutboxItem.from_record(rec), audit=not command)
@@ -175,90 +183,66 @@ def enqueue(owner: int, thread: str, text: str, *, idempotency_key: str,
     if stored.state == 'queued':
         kick(store.owner, key.channel)
     elif stored.state == 'draft':
-        _announce_draft(store, stored)
+        _announce(store, stored, 'channels.outbox.announce_draft_plan')
     return stored
 
 
-def _announce_draft(store: ChannelStore, item: OutboxItem) -> None:
-    from lib.channels.assistant import draft_notice_text, notice_command_chat
-    channel = ThreadKey.parse(item.thread).channel
-    command_chat = notice_command_chat(store, channel)
-    binding = item.extra.get('attachmentBinding')
-    if (not command_chat or (channel == 'wechat' and item.extra.get('attachments') and not binding)
-            or (binding and ThreadKey.parse(command_chat).channel != channel)):
+def _announce(store: ChannelStore, item: OutboxItem, op: str) -> None:
+    from lib.channels.assistant import notice_command_chat
+    key = ThreadKey.parse(item.thread)
+    cmd_chat = notice_command_chat(store, key.channel)
+    plan = _rust(op, {
+        'record': item.to_record(), 'command_chat': cmd_chat, 'notice_command_chat': cmd_chat,
+        'account': store.account(key.channel) or {},
+        'thread_title': (store.thread(key) or {}).get('title') or '',
+    })
+    if not plan.get('enqueue'):
         return
-    title = (store.thread(ThreadKey.parse(item.thread)) or {}).get('title') or ''
     try:
-        enqueue(store.owner, command_chat, draft_notice_text(item, title),
-                idempotency_key='draft-notice:' + item.id, store=store, authority='nonhuman',
-                required_binding=binding,
-                origin={'kind': 'draft_notice', 'conversationId': str(item.origin.get('conversationId') or ''),
-                        'turnId': str(item.origin.get('turnId') or '')})
+        enqueue(store.owner, plan['target'], plan['text'], idempotency_key=plan['idempotency_key'],
+                store=store, authority='nonhuman', required_binding=plan['required_binding'], origin=plan['origin'])
     except ChannelError as error:
-        logger.warning('[Channels] draft notice not enqueued item=%s: %s', item.id, error.code)
-
-
-def _transition(store: ChannelStore, item_id: str,
-                change: Callable[[OutboxItem], OutboxItem | None]) -> OutboxItem:
-    while True:
-        item, version = store.outbox_item(item_id)
-        if item is None:
-            raise ChannelError('not_found', 'Outbox item not found')
-        updated = change(item)
-        if updated is None:
-            return item
-        try:
-            store.save_outbox_item(updated, version)
-            return updated
-        except StorageError as error:
-            if not is_conflict(error):
-                raise
-
-
-def _rust_transition(store: ChannelStore, item_id: str, op: str,
-                     payload_fn: Callable[[OutboxItem], dict[str, Any]]) -> tuple[OutboxItem, dict[str, Any]]:
-    last: dict[str, Any] = {}
-
-    def change(current: OutboxItem) -> OutboxItem | None:
-        nonlocal last
-        res = _rust(op, {'record': current.to_record(), **payload_fn(current)})
-        last = res
-        return OutboxItem.from_record(res['record']) if res.get('changed') else None
-
-    return _transition(store, item_id, change), last
+        logger.warning('[Channels] notice not enqueued item=%s: %s', item.id, error.code)
 
 
 def approve(owner: int, item_id: str, *, by: str = 'owner_settings', turn_id: str = '',
             store: ChannelStore | None = None) -> OutboxItem:
-    store = store or ChannelStore(owner)
-    position: dict[str, int] = {}
+    store, pos = store or ChannelStore(owner), {}
 
     def payload(cur: OutboxItem) -> dict[str, Any]:
-        if cur.state == 'draft' and cur.thread not in position:
-            position[cur.thread] = store.next_queue_seq(ThreadKey.parse(cur.thread))
-        return {'now_ms': now_ms(), 'queue_seq': position.get(cur.thread, 0), 'by': by, 'turn_id': turn_id}
+        if cur.state == 'draft' and cur.thread not in pos:
+            pos[cur.thread] = store.next_queue_seq(ThreadKey.parse(cur.thread))
+        return {'now_ms': now_ms(), 'queue_seq': pos.get(cur.thread, 0), 'by': by, 'turn_id': turn_id}
 
-    item, _ = _rust_transition(store, item_id, 'channels.outbox.transition_approve', payload)
+    item, _ = _tx(store, item_id, 'channels.outbox.transition_approve', payload)
     kick(store.owner, ThreadKey.parse(item.thread).channel)
     return item
 
 
 def discard(owner: int, item_id: str, *, by: str = 'owner_settings', turn_id: str = '',
             store: ChannelStore | None = None) -> OutboxItem:
-    store = store or ChannelStore(owner)
-    item, _ = _rust_transition(store, item_id, 'channels.outbox.transition_discard',
-                               lambda _: {'now_ms': now_ms(), 'by': by, 'turn_id': turn_id})
-    return item
+    return _tx(store or ChannelStore(owner), item_id, 'channels.outbox.transition_discard',
+               lambda _: {'now_ms': now_ms(), 'by': by, 'turn_id': turn_id})[0]
 
 
 def confirm_echo(store: ChannelStore, item_id: str, *, external_id: str, client_id: str) -> None:
-    if not item_id or item_id == '-':
+    if not item_id or item_id == ROBOT_ECHO:
         return
-    if _confirm_part(store, item_id, external_id=external_id, client_id=client_id):
+    base_id, index = split_marker(item_id)
+    found, _ = store.outbox_item(base_id)
+    if found is not None and found.extra.get('attachments'):
+        _tx(store, base_id, 'channels.outbox.transition_confirm_part',
+            lambda _: {'index': index, 'external_id': external_id, 'client_id': client_id})
+        ch = ThreadKey.parse(found.thread).channel
+        store.remember_echo(ch, item_id, external_id=external_id, client_id=client_id)
+        if found.state == 'unknown':
+            settled = _settle(store, base_id)
+            if settled.state != 'unknown' or not _blocks(settled):
+                kick(store.owner, ch)
         return
     try:
-        item, _ = _rust_transition(store, item_id, 'channels.outbox.transition_confirm_echo',
-                                   lambda _: {'external_id': external_id, 'client_id': client_id})
+        item, _ = _tx(store, item_id, 'channels.outbox.transition_confirm_echo',
+                      lambda _: {'external_id': external_id, 'client_id': client_id})
     except ChannelError:
         return
     if item.state == 'sent':
@@ -268,7 +252,7 @@ def confirm_echo(store: ChannelStore, item_id: str, *, external_id: str, client_
 
 def acknowledged_wechat_part(store: ChannelStore, thread: ThreadKey, message_id: str) -> str | None:
     marker = _rust('channels.outbox.acknowledged_wechat_part', {
-        'items': [item.to_record() for item in store.active_outbox(thread)], 'message_id': message_id,
+        'items': [i.to_record() for i in store.active_outbox(thread)], 'message_id': message_id,
     })['marker']
     return marker if marker is not None else store.echo_item(thread.channel, external_id=message_id)
 
@@ -282,215 +266,22 @@ def sent_message(store: ChannelStore, marker: str, message_id: str, *, thread: T
     res = _rust('channels.outbox.sent_message', {
         'record': item.to_record(), 'marker': marker, 'message_id': message_id, 'thread': str(thread),
     })['result']
-    if res is None:
-        return None
-    return res['text'], tuple((a[0], a[1]) for a in res['attachments']), res['sent_at_ms']
+    return None if res is None else (res['text'], tuple((a[0], a[1]) for a in res['attachments']), res['sent_at_ms'])
 
 
 def record_robot_texts(store: ChannelStore, item_id: str, texts) -> None:
-    values = [str(text) for text in texts]
-
-    def change(item):
-        if item.state != 'sending':
-            return None
-        if values:
-            item.extra['robotTexts'] = values
-        else:
-            item.extra.pop('robotTexts', None)
-        return item
-    _transition(store, item_id, change)
+    _tx(store, item_id, 'channels.outbox.transition_robot_texts', lambda _: {'texts': list(texts)})
 
 
 def record_robot_posted(store: ChannelStore, item_id: str, message_ids) -> None:
-    values = [str(value) for value in message_ids]
-
-    def change(item):
-        if item.state != 'sending':
-            return None
-        item.extra['robotPosted'] = values
-        return item
-    _transition(store, item_id, change)
+    _tx(store, item_id, 'channels.outbox.transition_robot_posted', lambda _: {'message_ids': list(message_ids)})
 
 
 def robot_echo(store: ChannelStore, event: ChannelEvent) -> bool:
-    if store.echo_item(event.channel, external_id=event.external_id) is not None:
-        return True
-    return any(event.text in (item.extra.get('robotTexts') or ()) for item in store.active_outbox(event.thread))
-
-
-def _delivery_text(store: ChannelStore, item: OutboxItem) -> str:
-    if item.origin.get('kind') not in ('router_receipt', 'router_content', 'router_progress',
-                                       'router_reply', 'router_status') or item.extra.get('deliveryTextReady'):
-        return item.text
-    from lib.conv_config import resolve_translate_target
-    from lib.conversations.repository import ConversationRepository
-    from lib.translate.display_texts import translate_display_texts
-    try:
-        snapshot = ConversationRepository().get(
-            item.origin.get('conversationId', ''), user_id=store.owner, include_messages=False)
-        target = resolve_translate_target((snapshot.metadata.get('settings') if snapshot else None) or {})
-        authored = str(item.extra.get('authoredText') or item.text)
-        translated = translate_display_texts([authored], target, log_tag='channel-outbox:' + item.id).get(authored)
-        text = _rust('channels.outbox.merge_translated_text', {
-            'item_text': item.text, 'authored': authored, 'translated': translated,
-        })['text']
-
-        def change(current):
-            if current.state != 'sending':
-                return None
-            current.text = text
-            current.extra['deliveryTextReady'] = True
-            return current
-        return _transition(store, item.id, change).text
-    except Exception:
-        logger.warning('[Channels] router text translation failed item=%s; sending original',
-                       item.id, exc_info=True)
-        return item.text
-
-
-def _deferral(result: dict[str, Any]) -> tuple[str, int | None] | None:
-    res = _rust('channels.outbox.deferral', {'result': result})
-    return (res['code'], res['retry_after_ms']) if res.get('deferred') else None
-
-
-def _defer(store: ChannelStore, item_id: str, code: str, retry_after_ms: int | None) -> OutboxItem:
-    item, _ = _rust_transition(store, item_id, 'channels.outbox.transition_defer',
-                               lambda _: {'code': code, 'retry_after_ms': retry_after_ms, 'now_ms': now_ms()})
-    logger.info('[Channels] outbox send deferred item=%s: %s; next attempt %s', item_id, code,
-                f'after {retry_after_ms} ms' if retry_after_ms else 'at the next pass')
-    return item
-
-
-def _unbound_file_text(store: ChannelStore, item: OutboxItem) -> bool:
-    if item.extra.get('degradedAttachments') or item.origin.get('kind') == 'attachment_notice':
-        return True
-    if item.origin.get('kind') == 'draft_notice':
-        source, _ = store.outbox_item(item.idempotency_key.removeprefix('draft-notice:'))
-        return source is None or bool(source.extra.get('attachments') or source.extra.get('degradedAttachments'))
-    return False
-
-
-def _send(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> OutboxItem:
-    if item.extra.get('attachments') or item.extra.get('trackPartSubmission'):
-        return _send_parts(store, item, sender)
-    if item.thread.startswith('wechat:') and _unbound_file_text(store, item):
-        def refuse(current):
-            if current.state != 'queued':
-                return None
-            current.state, current.error = 'failed', 'unsupported_target'
-            current.extra['errorDetail'] = '微信 needs a new inbound message before this file can be sent'
-            return current
-        return _transition(store, item.id, refuse)
-    item, _ = _rust_transition(store, item.id, 'channels.outbox.transition_claim', lambda _: {'now_ms': now_ms()})
-    if item.state != 'sending':
-        return item
-    thread = ThreadKey.parse(item.thread)
-    text = _delivery_text(store, item)
-    declared = getattr(sender, 'max_text_bytes', None)
-    limit = declared(thread) if declared is not None and 'textChunks' not in item.extra else None
-    if limit is not None and len(text.encode('utf-8')) > limit:
-        item, _ = _rust_transition(store, item.id, 'channels.outbox.transition_plan_chunks',
-                                   lambda _: {'limit': int(limit)})
-    if item.extra.get('textChunks'):
-        return _send_chunks(store, item, sender)
-    try:
-        result = sender.send(thread, text, marker=item.id, reply_to_external_id=item.extra.get('replyToExternalId'))
-    except Exception as error:
-        logger.warning('[Channels] outbox send outcome unknown item=%s: %s', item.id, type(error).__name__)
-        result = {'ok': False, 'error': {'code': 'unknown', 'message': type(error).__name__}}
-    deferral = _deferral(result)
-    if deferral is not None:
-        return _defer(store, item.id, *deferral)
-    item, _ = _rust_transition(store, item.id, 'channels.outbox.transition_settle_send', lambda _: {'result': result})
-    if item.state == 'sent':
-        store.remember_echo(thread.channel, item.id, external_id=item.external_id, client_id=item.client_id)
-    else:
-        from lib.router.watchdog.signals import report_outbox_fault
-        report_outbox_fault(store.owner, item)
-    return item
-
-
-def _reconcile(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> OutboxItem:
-    if item.extra.get('attachments') or item.extra.get('trackPartSubmission'):
-        return _reconcile_parts(store, item, sender)
-    if item.extra.get('textChunks'):
-        return _reconcile_chunks(store, item, sender)
-    thread = ThreadKey.parse(item.thread)
-    try:
-        history = sender.history_since(thread, item.attempt_at_ms)
-    except Exception as error:
-        logger.warning('[Channels] outbox reconciliation read failed item=%s: %s; it stays %s',
-                       item.id, type(error).__name__, item.state)
-        return item
-    from lib.channels.policy import owner_uid
-    uid = owner_uid(store.account(thread.channel))
-    wire_hist = [_ev_wire(e) for e in history]
-    item, res = _rust_transition(store, item.id, 'channels.outbox.reconcile_text',
-                                 lambda _: {'history': wire_hist, 'owner_uid': uid, 'now_ms': now_ms()})
-    for ext in res.get('robot_echoes') or ():
-        store.remember_echo(thread.channel, item.id, external_id=ext, client_id=None)
-    if item.state == 'sent':
-        store.remember_echo(thread.channel, item.id, external_id=item.external_id, client_id=item.client_id)
-    return item
-
-
-def _chunk_marker(item_id: str, index: int) -> str:
-    return f'{item_id}/t{index}'
-
-
-def _chunk_ends(text: str, limit: int) -> list[int]:
-    return _rust('channels.outbox.chunk_ends', {'text': text, 'limit': int(limit)})['ends']
-
-
-def _chunk_text(item: OutboxItem, index: int) -> str:
-    return _rust('channels.outbox.chunk_text', {
-        'text': item.text, 'chunks': item.extra['textChunks'], 'index': int(index),
-    })['text']
-
-
-def _send_chunks(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> OutboxItem:
-    thread = ThreadKey.parse(item.thread)
-    for index in range(len(item.extra['textChunks'])):
-        item, _ = store.outbox_item(item.id)
-        if item.state != 'sending':
-            return item
-        if item.extra['textChunks'][index]['state'] == 'sent':
-            continue
-        text, marker = _chunk_text(item, index), _chunk_marker(item.id, index)
-        reply_to = item.extra.get('replyToExternalId') if index == 0 else None
-        result = _attempt(lambda: sender.send(thread, text, marker=marker, reply_to_external_id=reply_to), item.id)
-        item, _ = _rust_transition(store, item.id, 'channels.outbox.transition_record_chunk',
-                                   lambda _: {'index': index, 'result': result})
-        if result.get('ok'):
-            store.remember_echo(thread.channel, marker, external_id=str(result.get('externalId') or '') or None,
-                                client_id=str(result.get('clientId') or '') or None)
-        deferral = _deferral(result)
-        if deferral is not None:
-            return _defer(store, item.id, *deferral)
-        if item.extra['textChunks'][index]['state'] != 'sent':
-            break
-    item, _ = _rust_transition(store, item.id, 'channels.outbox.transition_settle_chunks', lambda _: {})
-    if item.state in ('failed', 'unknown'):
-        from lib.router.watchdog.signals import report_outbox_fault
-        report_outbox_fault(store.owner, item)
-    return item
-
-
-def _reconcile_chunks(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> OutboxItem:
-    thread = ThreadKey.parse(item.thread)
-    try:
-        history = sender.history_since(thread, item.attempt_at_ms)
-    except Exception as error:
-        logger.warning('[Channels] outbox reconciliation read failed item=%s: %s; it stays %s',
-                       item.id, type(error).__name__, item.state)
-        return item
-    wire_hist = [_ev_wire(e) for e in history]
-    item, res = _rust_transition(store, item.id, 'channels.outbox.reconcile_chunks',
-                                 lambda _: {'history': wire_hist, 'now_ms': now_ms()})
-    for echo in res.get('found_echoes') or ():
-        store.remember_echo(thread.channel, echo['marker'], external_id=echo['external_id'],
-                            client_id=echo['client_id'])
-    return item
+    return (store.echo_item(event.channel, external_id=event.external_id) is not None
+            or bool(_rust('channels.outbox.robot_echo_match', {
+                'text': event.text, 'items': [i.to_record() for i in store.active_outbox(event.thread)],
+            })['matched']))
 
 
 def part_marker(item_id: str, index: int) -> str:
@@ -500,35 +291,6 @@ def part_marker(item_id: str, index: int) -> str:
 def split_marker(marker: str) -> tuple[str, int | None]:
     res = _rust('channels.outbox.split_marker', {'marker': str(marker or '')})
     return res['item_id'], res['index']
-
-
-def _parts(item: OutboxItem) -> list[dict[str, Any]]:
-    return [item.extra.get('textPart') or {'state': 'pending'}, *(item.extra.get('attachments') or ())]
-
-
-def _unsent(part: dict[str, Any]) -> bool:
-    return part.get('state') == 'pending' and not part.get('acked')
-
-
-def _blocks(item: OutboxItem) -> bool:
-    return bool(_rust('channels.outbox.blocks', {'record': item.to_record()})['blocks'])
-
-
-def _settle(store: ChannelStore, item_id: str, *, claim: str | None = None) -> OutboxItem:
-    item, res = _rust_transition(store, item_id, 'channels.outbox.transition_settle_parts',
-                                 lambda _: {'claim': claim})
-    moved = bool(res.get('changed'))
-    unconfirmed = moved and item.state == 'unknown' and item.error in _UNCONFIRMED
-    if unconfirmed:
-        logger.warning('[Channels] outbox item=%s unconfirmed after its confirmation point: %s; reported, '
-                       'never resent, read again every pass', item.id, item.error)
-    if moved and item.state == 'failed':
-        _announce_attachment_failure(store, item)
-    if (item.state == 'failed' or (item.state == 'unknown' and _blocks(item))
-            or unconfirmed or (moved and item.error == 'delivery_unconfirmed')):
-        from lib.router.watchdog.signals import report_outbox_fault
-        report_outbox_fault(store.owner, item)
-    return item
 
 
 def attachment_failure_text(item: OutboxItem, thread_title: str) -> str:
@@ -547,42 +309,88 @@ def _attachment_binding_matches(account: dict, item: OutboxItem) -> bool:
     })['matches'])
 
 
-def _announce_attachment_failure(store: ChannelStore, item: OutboxItem) -> None:
-    if not any(record.get('state') == 'failed' for record in item.extra.get('attachments') or ()):
-        return
-    key = ThreadKey.parse(item.thread)
-    account = store.account(key.channel) or {}
-    if key.channel == 'wechat' and (not item.extra.get('attachmentBinding') or account.get('login')
-                                    or not _attachment_binding_matches(account, item)):
-        return
-    from lib.channels.assistant import notice_command_chat
-    target = item.thread if is_command_chat(key, account) else notice_command_chat(store, key.channel)
-    if not target or (key.channel == 'wechat' and ThreadKey.parse(target).channel != 'wechat'):
-        return
-    title = (store.thread(key) or {}).get('title') or ''
+def _blocks(item: OutboxItem) -> bool:
+    return bool(_rust('channels.outbox.blocks', {'record': item.to_record()})['blocks'])
+
+
+def _deferral(result: dict[str, Any]) -> tuple[str, int | None] | None:
+    res = _rust('channels.outbox.deferral', {'result': result})
+    return (res['code'], res['retry_after_ms']) if res.get('deferred') else None
+
+
+def _defer(store: ChannelStore, item_id: str, code: str, retry_after_ms: int | None) -> OutboxItem:
+    item, _ = _tx(store, item_id, 'channels.outbox.transition_defer',
+                  lambda _: {'code': code, 'retry_after_ms': retry_after_ms, 'now_ms': now_ms()})
+    logger.info('[Channels] outbox send deferred item=%s: %s; next attempt %s', item_id, code,
+                f'after {retry_after_ms} ms' if retry_after_ms else 'at the next pass')
+    return item
+
+
+def _report_fault(owner: int, item: OutboxItem) -> None:
+    from lib.router.watchdog.signals import report_outbox_fault
+    report_outbox_fault(owner, item)
+
+
+def _attempt(call: Callable[[], dict[str, Any]], item_id: str) -> dict[str, Any]:
     try:
-        enqueue(store.owner, target, attachment_failure_text(item, title),
-                idempotency_key='attachment-notice:' + item.id, store=store, authority='nonhuman',
-                required_binding=item.extra.get('attachmentBinding') if key.channel == 'wechat' else None,
-                origin={'kind': 'attachment_notice', 'conversationId': str(item.origin.get('conversationId') or ''),
-                        'turnId': str(item.origin.get('turnId') or '')})
-    except ChannelError as error:
-        logger.warning('[Channels] attachment failure notice not enqueued item=%s: %s', item.id, error.code)
+        return call()
+    except StorageError:
+        raise
+    except Exception as error:
+        logger.warning('[Channels] outbox send outcome unknown item=%s: %s', item_id, type(error).__name__)
+        return {'ok': False, 'error': {'code': 'unknown', 'message': type(error).__name__}}
 
 
-def _confirm_part(store: ChannelStore, marker: str, *, external_id: str, client_id: str) -> bool:
-    item_id, index = split_marker(marker)
-    item, _ = store.outbox_item(item_id)
-    if item is None or not item.extra.get('attachments'):
-        return False
-    _rust_transition(store, item_id, 'channels.outbox.transition_confirm_part',
-                     lambda _: {'index': index, 'external_id': external_id, 'client_id': client_id})
-    store.remember_echo(ThreadKey.parse(item.thread).channel, marker, external_id=external_id, client_id=client_id)
-    if item.state == 'unknown':
-        settled = _settle(store, item_id)
-        if settled.state != 'unknown' or not _blocks(settled):
-            kick(store.owner, ThreadKey.parse(item.thread).channel)
-    return True
+def _delivery_text(store: ChannelStore, item: OutboxItem) -> str:
+    chk = _rust('channels.outbox.delivery_text_check', {'record': item.to_record()})
+    if not chk['translate']:
+        return item.text
+    from lib.conv_config import resolve_translate_target
+    from lib.conversations.repository import ConversationRepository
+    from lib.translate.display_texts import translate_display_texts
+    try:
+        snap = ConversationRepository().get(chk['conversation_id'], user_id=store.owner, include_messages=False)
+        target = resolve_translate_target((snap.metadata.get('settings') if snap else None) or {})
+        authored = chk['authored']
+        translated = translate_display_texts([authored], target, log_tag='channel-outbox:' + item.id).get(authored)
+        return _tx(store, item.id, 'channels.outbox.transition_apply_delivery_text',
+                   lambda _: {'authored': authored, 'translated': translated})[0].text
+    except Exception:
+        logger.warning('[Channels] router text translation failed item=%s; sending original', item.id, exc_info=True)
+        return item.text
+
+
+def _abandon(store: ChannelStore, item_id: str) -> OutboxItem:
+    return _tx(store, item_id, 'channels.outbox.transition_abandon')[0]
+
+
+def _begin_part_submission(store: ChannelStore, item_id: str, index: int, claim: str) -> bool:
+    nonce = uuid4().hex
+    cur, _ = _tx(store, item_id, 'channels.outbox.transition_begin_part_submission',
+                 lambda _: {'index': index, 'claim': claim, 'nonce': nonce})
+    part = cur.extra.get('textPart') if index == _TEXT else cur.extra['attachments'][index]
+    return bool(part and part.get('submission') == nonce)
+
+
+def _settle(store: ChannelStore, item_id: str, *, claim: str | None = None) -> OutboxItem:
+    item, res = _tx(store, item_id, 'channels.outbox.transition_settle_parts', lambda _: {'claim': claim})
+    flags = _rust('channels.outbox.settle_flags', {'record': item.to_record(), 'changed': bool(res.get('changed'))})
+    if flags['unconfirmed']:
+        logger.warning('[Channels] outbox item=%s unconfirmed after its confirmation point: %s; reported, '
+                       'never resent, read again every pass', item.id, item.error)
+    if flags['announce_failure']:
+        _announce(store, item, 'channels.outbox.announce_failure_plan')
+    if flags['report_fault']:
+        _report_fault(store.owner, item)
+    return item
+
+
+def _digest(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _materialize(store: ChannelStore, record: dict[str, Any], directory: str) -> str:
@@ -598,43 +406,27 @@ def _materialize(store: ChannelStore, record: dict[str, Any], directory: str) ->
     return path
 
 
-def _digest(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, 'rb') as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b''):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _prepare(store: ChannelStore, item: OutboxItem, scratch: str) -> tuple[OutboxItem, dict[int, str]]:
-    from lib.channels.renditions import RENDITION_SOURCES, render
-    first = 'partOrder' not in item.extra
-    records = [dict(record) for record in item.extra['attachments']]
-    pending_copies = {record['renditionOf'] for record in records
-                      if record.get('renditionOf') is not None and _unsent(record)}
+    from lib.channels.renditions import render
+    plan_in = _rust('channels.outbox.plan_prepare_inputs', {'record': item.to_record()})
+    first, channel = plan_in['first'], plan_in['channel']
+    records = [dict(r) for r in item.extra['attachments']]
     files: dict[int, str] = {}
     previews_wire: dict[str, Any] = {}
-    updates: dict[int, dict[str, Any]] = {}
-    channel = ThreadKey.parse(item.thread).channel
-    for index, record in enumerate(records):
-        if record.get('renditionOf') is not None:
-            continue
-        wants_copies = (channel == 'dx' and first
-                        and os.path.splitext(record['name'])[1].lower().lstrip('.') in RENDITION_SOURCES
-                        ) or index in pending_copies
-        if not (_unsent(record) or wants_copies):
-            continue
+    updates: dict[str, dict[str, Any]] = {}
+    for task in plan_in['tasks']:
+        idx, rec = task['index'], records[task['index']]
         try:
-            files[index] = _materialize(store, record, os.path.join(scratch, str(index)))
+            files[idx] = _materialize(store, rec, os.path.join(scratch, str(idx)))
         except ChannelError as error:
-            if _unsent(record):
-                updates[index] = {'state': 'failed', 'error': error.code}
-                record.update(updates[index])
-            logger.warning('[Channels] attachment %s of item %s unavailable: %s', index, item.id, error.code)
+            if task['unsent']:
+                updates[str(idx)] = {'state': 'failed', 'error': error.code}
+                rec.update(updates[str(idx)])
+            logger.warning('[Channels] attachment %s of item %s unavailable: %s', idx, item.id, error.code)
             continue
-        if wants_copies:
-            preview = render(record, files[index], os.path.join(scratch, f'{index}-previews'))
-            previews_wire[str(index)] = {
+        if task['wants_copies']:
+            preview = render(rec, files[idx], os.path.join(scratch, f'{idx}-previews'))
+            previews_wire[str(idx)] = {
                 'reason': preview.reason,
                 'files': [{**c, 'size': os.path.getsize(c['path']), 'sha256': _digest(c['path'])}
                           for c in preview.files],
@@ -645,253 +437,215 @@ def _prepare(store: ChannelStore, item: OutboxItem, scratch: str) -> tuple[Outbo
             'records': records, 'files': {str(k): v for k, v in files.items()},
             'previews': previews_wire, 'is_robot_thread': robot_thread(store.account(channel)) == item.thread,
         })
-        records = plan['records']
         files = {int(k): v for k, v in plan['files'].items()}
-        order, notes = plan['order'], plan['notes']
+        payload = {'first': True, 'records': plan['records'], 'order': plan['order'], 'notes': plan['notes']}
     else:
-        retry = _rust('channels.outbox.prepare_retry_updates', {
-            'records': records, 'previews': previews_wire,
-        })
-        for k, v in retry['updates'].items():
-            updates[int(k)] = v
-        for k, v in retry['files'].items():
-            files[int(k)] = v
-
-    def change(current):
-        if current.state != 'sending':
-            return None
-        if first:
-            if 'partOrder' in current.extra:
-                return None
-            current.extra['attachments'] = records
-            current.extra['partOrder'] = order
-            current.extra['attachmentNotes'] = notes
-            return current
-        stored = current.extra['attachments']
-        changed = False
-        for idx, fields in updates.items():
-            if _unsent(stored[idx]):
-                stored[idx] = {**stored[idx], **fields}
-                changed = True
-        return current if changed else None
-    return _transition(store, item.id, change), files
+        retry = _rust('channels.outbox.prepare_retry_updates', {'records': records, 'previews': previews_wire})
+        updates.update(retry['updates'])
+        files.update({int(k): v for k, v in retry['files'].items()})
+        payload = {'first': False, 'updates': updates}
+    return _tx(store, item.id, 'channels.outbox.transition_apply_prepare', lambda _: payload)[0], files
 
 
-def _with_notes(store: ChannelStore, item: OutboxItem, text: str) -> str:
-    notes = item.extra.get('attachmentNotes') or []
-    if not notes or item.extra.get('attachmentNotesAdded'):
-        return text
-
-    def change(current):
-        if current.state != 'sending' or current.extra.get('attachmentNotesAdded'):
-            return None
-        current.text = text.rstrip() + '\n\n' + '\n'.join(notes)
-        current.extra['attachmentNotesAdded'] = True
-        return current
-    return _transition(store, item.id, change).text
-
-
-def _attempt(call: Callable[[], dict[str, Any]], item_id: str) -> dict[str, Any]:
-    try:
-        return call()
-    except StorageError:
-        raise
-    except Exception as error:
-        logger.warning('[Channels] outbox send outcome unknown item=%s: %s', item_id, type(error).__name__)
-        return {'ok': False, 'error': {'code': 'unknown', 'message': type(error).__name__}}
-
-
-def _record_result(store: ChannelStore, item_id: str, index: int, result: dict[str, Any], *, claim=None) -> OutboxItem:
-    item, _ = _rust_transition(store, item_id, 'channels.outbox.transition_record_part',
-                               lambda _: {'index': index, 'result': result, 'claim': claim, 'now_ms': now_ms()})
-    external_id = str(result.get('externalId') or '') or None
-    client_id = str(result.get('clientId') or '') or None
-    saved = _parts(item)[index + 1]
-    if result.get('ok') and saved.get('externalId') == external_id and (
-            saved.get('state') == 'sent' or saved.get('acked')):
-        marker = item_id if index == _TEXT else part_marker(item_id, index)
-        store.remember_echo(ThreadKey.parse(item.thread).channel, marker, external_id=external_id, client_id=client_id)
-    return item
-
-
-def _abandon(store: ChannelStore, item_id: str) -> OutboxItem:
-    item, _ = _rust_transition(store, item_id, 'channels.outbox.transition_abandon', lambda _: {})
-    return item
-
-
-def _history(sender: OutboxSender, item: OutboxItem) -> tuple[list[ChannelEvent], int | None]:
+def _history_and_apply(store: ChannelStore, item: OutboxItem, sender: OutboxSender,
+                       *, confirming: bool = False) -> tuple[OutboxItem, bool]:
     thread = ThreadKey.parse(item.thread)
-    accepted = [int(record['externalId']) for record in item.extra['attachments']
-                if record.get('acked') and record.get('state') == 'pending'
-                and str(record.get('externalId') or '').isdigit()]
-    if accepted:
-        return sender.history_from(thread, str(min(accepted))), min(accepted)
-    return sender.history_since(thread, item.attempt_at_ms), None
-
-
-def _apply_history(store: ChannelStore, item_id: str, history: list[ChannelEvent],
-                   floor: int | None, *, confirming: bool = False) -> OutboxItem:
+    q = _rust('channels.outbox.pick_history_query', {'record': item.to_record()})
+    try:
+        history = (sender.history_from(thread, q['external_id']) if q['kind'] == 'from'
+                   else sender.history_since(thread, q['since_ms']))
+    except Exception as error:
+        logger.warning('[Channels] outbox reconciliation read failed item=%s: %s; it stays %s',
+                       item.id, type(error).__name__, item.state)
+        return item, False
     if not history and not confirming:
-        return store.outbox_item(item_id)[0]
-    thread = ThreadKey.parse(store.outbox_item(item_id)[0].thread)
+        return store.outbox_item(item.id)[0], True
     account = store.account(thread.channel)
-    wire_hist = [_ev_wire(e) for e in history]
-    item, res = _rust_transition(store, item_id, 'channels.outbox.apply_history',
-                                 lambda _: {'history': wire_hist, 'account': account, 'floor': floor,
-                                            'confirming': confirming})
+    wire = [_ev_wire(e) for e in history]
+    updated, res = _tx(store, item.id, 'channels.outbox.apply_history', lambda _: {
+        'history': wire, 'account': account, 'floor': q['floor'], 'confirming': confirming,
+    })
     for ext in res.get('robot_echoes') or ():
-        store.remember_echo(thread.channel, item_id, external_id=ext, client_id=None)
+        store.remember_echo(thread.channel, item.id, external_id=ext, client_id=None)
     for echo in res.get('found_echoes') or ():
-        store.remember_echo(thread.channel, echo['marker'], external_id=echo['external_id'],
-                            client_id=echo['client_id'])
-    return item
-
-
-def _begin_part_submission(store: ChannelStore, item_id: str, index: int, claim: str) -> bool:
-    nonce = uuid4().hex
-
-    def change(current):
-        if current.state != 'sending' or current.extra.get('partClaim') != claim:
-            return None
-        part = (current.extra.setdefault('textPart', {'state': 'pending'}) if index == _TEXT
-                else current.extra['attachments'][index])
-        if not _unsent(part) or part.get('submission'):
-            return None
-        part['submission'] = nonce
-        return current
-    current = _transition(store, item_id, change)
-    return _parts(current)[index + 1].get('submission') == nonce
-
-
-def _send_one_part(store, item, sender, thread, index, text, path, marker):
-    if item.extra.get('trackPartSubmission'):
-        return sender.send_bound_part(
-            item, text, path, marker=marker,
-            submitting=lambda: _begin_part_submission(store, item.id, index, item.extra['partClaim']))
-    if path is None:
-        return sender.send(thread, text, marker=marker, reply_to_external_id=item.extra.get('replyToExternalId'))
-    return sender.send_attachment(thread, path, kind=item.extra['attachments'][index]['kind'], marker=marker)
-
-
-def _refuse_unsubmitted_parts(store: ChannelStore, item_id: str) -> OutboxItem:
-    _rust_transition(store, item_id, 'channels.outbox.transition_refuse_unsubmitted', lambda _: {})
-    return _settle(store, item_id)
+        store.remember_echo(thread.channel, echo['marker'], external_id=echo['external_id'], client_id=echo['client_id'])
+    return updated, True
 
 
 def _send_parts(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> OutboxItem:
     claim = uuid4().hex if item.extra.get('trackPartSubmission') else None
-    item, _ = _rust_transition(store, item.id, 'channels.outbox.transition_claim',
-                               lambda _: {'now_ms': now_ms(), 'claim': claim})
+    item, _ = _tx(store, item.id, 'channels.outbox.transition_claim', lambda _: {'now_ms': now_ms(), 'claim': claim})
     if item.state != 'sending' or item.extra.get('partClaim') != claim:
         return item
     thread = ThreadKey.parse(item.thread)
     if thread.channel == 'wechat':
         account = store.account(thread.channel) or {}
         if account.get('login') or not _attachment_binding_matches(account, item):
-            return _refuse_unsubmitted_parts(store, item.id)
+            _tx(store, item.id, 'channels.outbox.transition_refuse_unsubmitted')
+            return _settle(store, item.id)
     with tempfile.TemporaryDirectory(prefix='tofu-outbox-') as scratch:
         item, files = _prepare(store, item, scratch)
-        text = _with_notes(store, item, _delivery_text(store, item))
+        base_text = _delivery_text(store, item)
+        text = _tx(store, item.id, 'channels.outbox.transition_with_notes', lambda _: {'text': base_text})[0].text
         for index in item.extra['partOrder']:
             item, _ = store.outbox_item(item.id)
             if item.state != 'sending' or item.extra.get('partClaim') != claim:
                 return item
-            if index == _TEXT:
-                if not _unsent(item.extra.get('textPart') or {'state': 'pending'}):
-                    continue
-                result = _attempt(lambda: _send_one_part(store, item, sender, thread, _TEXT, text, None, item.id),
-                                  item.id)
-                item = _record_result(store, item.id, _TEXT, result, claim=claim)
-                if item.state == 'sending' and item.extra.get('partClaim') != claim:
-                    return item
-                deferral = _deferral(result)
-                if deferral is not None:
-                    return item if claim is not None else _defer(store, item.id, *deferral)
-                part = item.extra.get('textPart') or {}
-                if part.get('state') == 'failed':
-                    item = _abandon(store, item.id)
-                    break
-                if part.get('state') != 'sent':
-                    break
+            part = (item.extra.get('textPart') or {'state': 'pending'}) if index == _TEXT else item.extra['attachments'][index]
+            if not (part.get('state') == 'pending' and not part.get('acked')) or (index != _TEXT and index not in files):
                 continue
-            record = item.extra['attachments'][index]
-            if not _unsent(record) or index not in files:
-                continue
-            result = _attempt(lambda: _send_one_part(store, item, sender, thread, index, text, files[index],
-                                                     part_marker(item.id, index)), item.id)
-            item = _record_result(store, item.id, index, result, claim=claim)
-            deferral = _deferral(result)
-            if deferral is not None:
-                return item if claim is not None else _defer(store, item.id, *deferral)
-            if _unsent(item.extra['attachments'][index]):
+            path = None if index == _TEXT else files[index]
+            marker = item.id if index == _TEXT else part_marker(item.id, index)
+            if item.extra.get('trackPartSubmission'):
+                call_fn = lambda: sender.send_bound_part(
+                    item, text, path, marker=marker,
+                    submitting=lambda: _begin_part_submission(store, item.id, index, item.extra['partClaim']))
+            elif path is None:
+                call_fn = lambda: sender.send(thread, text, marker=marker,
+                                              reply_to_external_id=item.extra.get('replyToExternalId'))
+            else:
+                call_fn = lambda: sender.send_attachment(thread, path, kind=item.extra['attachments'][index]['kind'],
+                                                         marker=marker)
+            result = _attempt(call_fn, item.id)
+            item, _ = _tx(store, item.id, 'channels.outbox.transition_record_part',
+                          lambda _: {'index': index, 'result': result, 'claim': claim, 'now_ms': now_ms()})
+            act = _rust('channels.outbox.part_send_action', {
+                'record': item.to_record(), 'index': index, 'claim': claim, 'result': result,
+            })
+            if act['remember_echo']:
+                e = act['remember_echo']
+                store.remember_echo(e['channel'], e['marker'], external_id=e['external_id'], client_id=e['client_id'])
+            if act['next'] == 'return':
+                return item
+            if act['next'] == 'defer':
+                return _defer(store, item.id, act['defer_code'], act['retry_after_ms'])
+            if act['next'] == 'abandon_break':
+                item = _abandon(store, item.id)
+                break
+            if act['next'] == 'break':
                 break
         else:
             if any(r.get('acked') and r.get('state') == 'pending' for r in item.extra['attachments']):
-                try:
-                    item = _apply_history(store, item.id, *_history(sender, item))
-                except Exception as error:
-                    logger.warning('[Channels] attachment confirmation deferred item=%s: %s', item.id,
-                                   type(error).__name__)
+                item, _ = _history_and_apply(store, item, sender)
     return _settle(store, item.id, claim=claim)
 
 
-def _confirmation_read_failed(store: ChannelStore, item_id: str) -> OutboxItem:
-    item, res = _rust_transition(store, item_id, 'channels.outbox.transition_confirmation_read_failed', lambda _: {})
-    return _settle(store, item_id) if res.get('changed') else item
-
-
-def _reconcile_parts(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> OutboxItem:
-    if ThreadKey.parse(item.thread).channel == 'wechat':
+def _send_chunks(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> OutboxItem:
+    thread = ThreadKey.parse(item.thread)
+    for index in range(len(item.extra['textChunks'])):
         item, _ = store.outbox_item(item.id)
-        decision = _rust('channels.outbox.wechat_reconcile_decision', {'record': item.to_record()})
-        for echo in decision.get('echoes') or ():
-            store.remember_echo('wechat', echo['marker'], external_id=echo['external_id'],
-                                client_id=echo['client_id'])
-        action = decision['action']
-        if action == 'noop':
+        if item.state != 'sending':
             return item
-        if action == 'settle':
-            return _settle(store, item.id)
+        if item.extra['textChunks'][index]['state'] == 'sent':
+            continue
+        text = _rust('channels.outbox.chunk_text', {
+            'text': item.text, 'chunks': item.extra['textChunks'], 'index': index,
+        })['text']
+        marker = f'{item.id}/t{index}'
+        reply_to = item.extra.get('replyToExternalId') if index == 0 else None
+        result = _attempt(lambda: sender.send(thread, text, marker=marker, reply_to_external_id=reply_to), item.id)
+        item, _ = _tx(store, item.id, 'channels.outbox.transition_record_chunk',
+                      lambda _: {'index': index, 'result': result})
+        if result.get('ok'):
+            store.remember_echo(thread.channel, marker, external_id=str(result.get('externalId') or '') or None,
+                                client_id=str(result.get('clientId') or '') or None)
+        deferral = _deferral(result)
+        if deferral is not None:
+            return _defer(store, item.id, *deferral)
+        if item.extra['textChunks'][index]['state'] != 'sent':
+            break
+    item, _ = _tx(store, item.id, 'channels.outbox.transition_settle_chunks')
+    if item.state in ('failed', 'unknown'):
+        _report_fault(store.owner, item)
+    return item
 
-        def resume(current):
-            if (current.state not in ('sending', 'unknown')
-                    or current.extra.get('partClaim') != item.extra.get('partClaim')
-                    or any(p.get('submission') or p.get('attempted') for p in _parts(current) if _unsent(p))):
-                return None
-            current.state, current.error = 'queued', None
-            current.extra.pop('partClaim', None)
-            current.queued_at_ms = current.queued_at_ms or now_ms()
-            return current
-        return _transition(store, item.id, resume)
+
+def _send(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> OutboxItem:
+    if item.extra.get('attachments') or item.extra.get('trackPartSubmission'):
+        return _send_parts(store, item, sender)
+    chk = _rust('channels.outbox.unbound_file_check', {'record': item.to_record()})
+    if chk['draft_source_id'] is not None:
+        src, _ = store.outbox_item(chk['draft_source_id'])
+        chk = _rust('channels.outbox.unbound_file_check', {
+            'record': item.to_record(), 'has_source': True, 'source_record': src.to_record() if src else None,
+        })
+    if chk['unbound']:
+        return _tx(store, item.id, 'channels.outbox.transition_refuse_unbound_wechat')[0]
+    item, _ = _tx(store, item.id, 'channels.outbox.transition_claim', lambda _: {'now_ms': now_ms()})
+    if item.state != 'sending':
+        return item
+    thread = ThreadKey.parse(item.thread)
+    text = _delivery_text(store, item)
+    declared = getattr(sender, 'max_text_bytes', None)
+    limit = declared(thread) if declared is not None and 'textChunks' not in item.extra else None
+    if limit is not None and len(text.encode('utf-8')) > limit:
+        item, _ = _tx(store, item.id, 'channels.outbox.transition_plan_chunks', lambda _: {'limit': int(limit)})
+    if item.extra.get('textChunks'):
+        return _send_chunks(store, item, sender)
+    result = _attempt(lambda: sender.send(thread, text, marker=item.id,
+                                          reply_to_external_id=item.extra.get('replyToExternalId')), item.id)
+    deferral = _deferral(result)
+    if deferral is not None:
+        return _defer(store, item.id, *deferral)
+    item, _ = _tx(store, item.id, 'channels.outbox.transition_settle_send', lambda _: {'result': result})
+    if item.state == 'sent':
+        store.remember_echo(thread.channel, item.id, external_id=item.external_id, client_id=item.client_id)
+    else:
+        _report_fault(store.owner, item)
+    return item
+
+
+def _reconcile(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> OutboxItem:
+    thread = ThreadKey.parse(item.thread)
+    if item.extra.get('attachments') or item.extra.get('trackPartSubmission'):
+        if thread.channel == 'wechat':
+            item, _ = store.outbox_item(item.id)
+            dec = _rust('channels.outbox.wechat_reconcile_decision', {'record': item.to_record()})
+            for e in dec.get('echoes') or ():
+                store.remember_echo('wechat', e['marker'], external_id=e['external_id'], client_id=e['client_id'])
+            if dec['action'] == 'noop':
+                return item
+            if dec['action'] == 'settle':
+                return _settle(store, item.id)
+            return _tx(store, item.id, 'channels.outbox.transition_resume_wechat',
+                       lambda _: {'expected_claim': item.extra.get('partClaim'), 'now_ms': now_ms()})[0]
+        item, ok = _history_and_apply(store, item, sender, confirming=True)
+        if not ok:
+            item, res = _tx(store, item.id, 'channels.outbox.transition_confirmation_read_failed')
+            return _settle(store, item.id) if res.get('changed') else item
+        item, _ = _tx(store, item.id, 'channels.outbox.transition_resume_parts', lambda _: {'now_ms': now_ms()})
+        return item if item.state == 'queued' else _settle(store, item.id)
     try:
-        history, floor = _history(sender, item)
+        wire_hist = [_ev_wire(e) for e in sender.history_since(thread, item.attempt_at_ms)]
     except Exception as error:
         logger.warning('[Channels] outbox reconciliation read failed item=%s: %s; it stays %s',
                        item.id, type(error).__name__, item.state)
-        return _confirmation_read_failed(store, item.id)
-    item = _apply_history(store, item.id, history, floor, confirming=True)
+        return item
+    if item.extra.get('textChunks'):
+        item, res = _tx(store, item.id, 'channels.outbox.reconcile_chunks',
+                        lambda _: {'history': wire_hist, 'now_ms': now_ms()})
+        for e in res.get('found_echoes') or ():
+            store.remember_echo(thread.channel, e['marker'], external_id=e['external_id'], client_id=e['client_id'])
+        return item
+    from lib.channels.policy import owner_uid
+    uid = owner_uid(store.account(thread.channel))
+    item, res = _tx(store, item.id, 'channels.outbox.reconcile_text',
+                    lambda _: {'history': wire_hist, 'owner_uid': uid, 'now_ms': now_ms()})
+    for ext in res.get('robot_echoes') or ():
+        store.remember_echo(thread.channel, item.id, external_id=ext, client_id=None)
+    if item.state == 'sent':
+        store.remember_echo(thread.channel, item.id, external_id=item.external_id, client_id=item.client_id)
+    return item
 
-    def change(current):
-        if current.state not in ('sending', 'unknown') or not _blocks(current):
-            return None
-        current.state, current.queued_at_ms = 'queued', current.queued_at_ms or now_ms()
-        return current
-    item = _transition(store, item.id, change)
-    return item if item.state == 'queued' else _settle(store, item.id)
 
-
-def _execute_pass(owner: int, sender: OutboxSender, *, channel: str,
-                  store: ChannelStore | None = None) -> int:
+def _execute_pass(owner: int, sender: OutboxSender, *, channel: str, store: ChannelStore | None = None) -> int:
     store = store or ChannelStore(owner)
-    by_thread: dict[str, list[OutboxItem]] = {}
-    for item in store.active_outbox(channel=channel):
-        by_thread.setdefault(item.thread, []).append(item)
+    active = store.active_outbox(channel=channel)
+    groups = _rust('channels.outbox.plan_execute_pass', {'items': [i.to_record() for i in active]})['groups']
     sent = 0
-    for items in by_thread.values():
-        items.sort(key=lambda value: (value.queue_seq, value.id))
-        for item in items:
-            if item.state in ('draft', 'failed'):
-                continue
+    for indices in groups:
+        for idx in indices:
+            item = active[idx]
             if item.state in ('sending', 'unknown'):
                 item = _reconcile(store, item, sender)
                 if item.state == 'sent':
@@ -909,8 +663,7 @@ def _execute_pass(owner: int, sender: OutboxSender, *, channel: str,
     return sent
 
 
-def execute(owner: int, sender: OutboxSender, *, channel: str,
-            store: ChannelStore | None = None) -> int:
+def execute(owner: int, sender: OutboxSender, *, channel: str, store: ChannelStore | None = None) -> int:
     if channel != 'wechat':
         return _execute_pass(owner, sender, channel=channel, store=store)
     from lib.project_mod.file_lock import lock

@@ -92,6 +92,15 @@ impl RpcError {
         }
     }
 
+    pub fn storage(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            error_type: "StorageError".into(),
+            message: message.into(),
+            code: code.into(),
+            data: None,
+        }
+    }
+
     pub fn unknown_op(op: impl Into<String>) -> Self {
         Self::value(format!("unknown operation: {}", op.into()))
     }

@@ -14,12 +14,14 @@ pub mod cache;
 pub mod consolidate;
 pub mod contracts;
 pub mod frontmatter;
+pub mod fs_util;
 pub mod owner_memory;
 pub mod prefetch;
 pub mod profile;
 #[cfg(feature = "python")]
 pub mod python;
 pub mod redact;
+pub mod resident;
 pub mod rpc;
 pub mod schemas;
 pub mod score;

@@ -22,6 +22,7 @@ pub mod citations;
 pub mod core;
 pub mod dedup;
 pub mod engine_ops;
+pub mod fetch_ops;
 pub mod formatting;
 pub mod fusion;
 pub mod host_search;
@@ -42,6 +43,7 @@ pub mod readability;
 pub mod readers;
 pub mod rerank;
 pub mod safety;
+pub mod search_ops;
 pub mod structured;
 pub mod travel;
 #[rustfmt::skip]

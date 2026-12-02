@@ -8,8 +8,8 @@ use serde_json::{json, Map, Value};
 
 use crate::error::{ResearchError, ResearchResult};
 use crate::longform::{
-    appendix, conformance, existing_draft, experiments, latex_scan, pipeline_recipe, provenance,
-    review_render, types_rules, venue,
+    appendix, conformance, existing_draft, experiments, latex_scan, pipeline_recipe,
+    pipeline_stages, provenance, review_render, types_rules, venue,
 };
 use crate::research::{
     contracts, decisions, discovery_lit, execution_observation, observation_audit, program,
@@ -1867,6 +1867,419 @@ fn dispatch_longform_op(state: &mut RpcState, op: &str, p: &Value) -> ResearchRe
             Ok(json!(pipeline_recipe::digest_canonical(val(p, "value"))))
         }
         "longform_json_compact" => Ok(json!(pipeline_recipe::json_compact(val(p, "value")))),
+        // Deep pipeline stage ops
+        "longform_pipeline_copy_non_venue_kit" => pipeline_stages::copy_non_venue_kit(
+            Path::new(str_or(p, "paper_dir", "")),
+            Path::new(str_or(p, "kit_dir", "")),
+            val(p, "brief"),
+            opt_f64(p, "fetched_at").unwrap_or(0.0),
+        ),
+        "longform_pipeline_intake_finalize" => pipeline_stages::intake_finalize(
+            val(p, "brief"),
+            val(p, "kit"),
+            val(p, "owner_directives"),
+            val(p, "portfolio"),
+            opt_f64(p, "run_started").unwrap_or(0.0),
+            opt_val(p, "draft"),
+            str_or(p, "doc_type_name", ""),
+            opt_val(p, "data_rules"),
+        ),
+        "longform_pipeline_gate_intake" => Ok(json!(pipeline_stages::gate_intake(
+            Path::new(str_or(p, "paper_dir", "")),
+            Path::new(str_or(p, "workdir", "")),
+            val(p, "art"),
+            val(p, "catalogue"),
+        ))),
+        "longform_pipeline_run_dossier" => pipeline_stages::run_dossier(
+            Path::new(str_or(p, "paper_dir", "")),
+            Path::new(str_or(p, "workdir", "")),
+            opt_val(p, "draft"),
+            bool_or(p, "draft_mode", false),
+        ),
+        "longform_pipeline_evidence_material" => {
+            let refs = vec_val(p, "refs");
+            Ok(json!(pipeline_stages::evidence_material(
+                Path::new(str_or(p, "paper_dir", "")),
+                val(p, "dossier"),
+                &refs,
+            )))
+        }
+        "longform_pipeline_prepare_evidence" => {
+            let fb = vec_str(p, "feedback");
+            Ok(pipeline_stages::prepare_evidence(
+                Path::new(str_or(p, "paper_dir", "")),
+                val(p, "dossier"),
+                &fb,
+                bool_or(p, "draft_mode", false),
+                str_or(p, "draft_reading", ""),
+            ))
+        }
+        "longform_pipeline_finalize_evidence" => {
+            let to_judge = vec_val(p, "to_judge");
+            Ok(pipeline_stages::finalize_evidence(
+                &to_judge,
+                opt_val(p, "judged_reply"),
+                opt_val(p, "draft_reply"),
+                str_or(p, "lead", ""),
+            ))
+        }
+        "longform_pipeline_prepare_novelty" => {
+            let sr = vec_val(p, "search_results");
+            let uf = vec_val(p, "usable_facts");
+            let er = vec_val(p, "evidence_rows");
+            let st = map_val(p, "strengths");
+            let fb = vec_str(p, "feedback");
+            Ok(pipeline_stages::prepare_novelty(
+                val(p, "brief"),
+                &sr,
+                &uf,
+                &er,
+                &st,
+                &fb,
+            ))
+        }
+        "longform_pipeline_finalize_novelty" => {
+            let statuses = vec_val(p, "statuses");
+            let candidates = vec_val(p, "candidates");
+            let digest = vec_val(p, "digest");
+            let used = vec_str(p, "used_bib_keys");
+            Ok(pipeline_stages::finalize_novelty(
+                &statuses,
+                &candidates,
+                &digest,
+                opt_val(p, "reply"),
+                &used,
+            ))
+        }
+        "longform_pipeline_outline_prompt" => {
+            let fb = vec_str(p, "feedback");
+            pipeline_stages::outline_prompt(
+                bool_or(p, "draft_mode", false),
+                str_or(p, "doc_type_name", ""),
+                str_or(p, "writer_context", ""),
+                str_or(p, "draft_text", ""),
+                str_or(p, "draft_reading", ""),
+                &fb,
+            )
+        }
+        "longform_pipeline_finalize_outline" => {
+            let existing_rows = vec_val(p, "existing_rows");
+            Ok(pipeline_stages::finalize_outline(
+                bool_or(p, "draft_mode", false),
+                &existing_rows,
+                val(p, "reply"),
+            ))
+        }
+        "longform_pipeline_provenance_sources" => {
+            let df = p.get("draft_files").and_then(Value::as_object);
+            Ok(Value::Object(pipeline_stages::provenance_sources(
+                Path::new(str_or(p, "paper_dir", "")),
+                bool_or(p, "draft_mode", false),
+                df,
+                str_or(p, "draft_text", ""),
+                val(p, "dossier"),
+            )))
+        }
+        "longform_pipeline_reference_check" => {
+            let secs = map_val(p, "sections");
+            let figs = vec_val(p, "figures");
+            Ok(json!(pipeline_stages::reference_check(
+                &secs,
+                &figs,
+                bool_or(p, "draft_mode", false),
+                str_or(p, "draft_text", ""),
+            )))
+        }
+        "longform_pipeline_packages" => Ok(json!(pipeline_stages::packages_summary(
+            bool_or(p, "draft_mode", false),
+            str_or(p, "draft_text", ""),
+            bool_or(p, "needs_venue", false),
+            str_or(p, "venue_name", ""),
+            val(p, "kit"),
+        )?)),
+        "longform_pipeline_draft_prompt" => {
+            let fb = vec_str(p, "own_feedback");
+            Ok(json!(pipeline_stages::draft_prompt(
+                str_or(p, "doc_type_name", ""),
+                str_or(p, "prefix", ""),
+                val(p, "outline"),
+                val(p, "row"),
+                str_or(p, "packages", ""),
+                i64_or(p, "page_limit", 0),
+                &fb,
+            )))
+        }
+        "longform_pipeline_draft_fix_prompt" => {
+            let probs = vec_str(p, "problems");
+            Ok(json!(pipeline_stages::draft_fix_prompt(
+                str_or(p, "prefix", ""),
+                str_or(p, "sid", ""),
+                str_or(p, "title", ""),
+                str_or(p, "body", ""),
+                &probs,
+            )))
+        }
+        "longform_pipeline_run_draft_existing" => pipeline_stages::run_draft_existing(
+            Path::new(str_or(p, "workdir", "")),
+            str_or(p, "doc_type_name", ""),
+            opt_val(p, "data_rules"),
+            str_or(p, "draft_text", ""),
+        ),
+        "longform_pipeline_sections_errors" => {
+            let h = req_handle(p, "pool_handle")?;
+            let pool = state
+                .source_pools
+                .get(&h)
+                .ok_or_else(|| ResearchError::value_error("unknown source pool handle"))?;
+            let secs = map_val(p, "sections");
+            let bib_keys = vec_str(p, "bib_keys");
+            let fids = vec_str(p, "dossier_fact_ids");
+            let figs = vec_val(p, "figures");
+            Ok(json!(pipeline_stages::sections_errors(
+                pool,
+                str_or(p, "doc_type_name", ""),
+                opt_val(p, "data_rules"),
+                &secs,
+                &bib_keys,
+                &fids,
+                &figs,
+                bool_or(p, "draft_mode", false),
+                str_or(p, "draft_text", ""),
+            )?))
+        }
+        "longform_pipeline_submission_text" => {
+            let osecs = vec_val(p, "outline_sections");
+            let figs = vec_val(p, "figures");
+            let secs = map_val(p, "sections");
+            let bib_entries = vec_val(p, "bib_entries");
+            Ok(json!(pipeline_stages::submission_text(
+                str_or(p, "title", ""),
+                &osecs,
+                &figs,
+                &secs,
+                bool_or(p, "draft_mode", false),
+                opt_val(p, "draft_macros"),
+                &bib_entries,
+            )))
+        }
+        "longform_pipeline_critique_markdown" => Ok(json!(pipeline_stages::critique_markdown(
+            str_or(p, "judge_model", ""),
+            val(p, "review"),
+            val(p, "verdict"),
+        ))),
+        "longform_pipeline_judge_instruction" => pipeline_stages::judge_instruction(
+            str_or(p, "doc_type_name", ""),
+            val(p, "brief"),
+            i64_or(p, "page_limit", 0),
+        ),
+        "longform_pipeline_edit_prompt" => {
+            let probs = vec_str(p, "problems");
+            Ok(json!(pipeline_stages::edit_prompt(
+                str_or(p, "writer_context", ""),
+                str_or(p, "sid", ""),
+                str_or(p, "text", ""),
+                &probs,
+                bool_or(p, "is_final", false),
+            )))
+        }
+        "longform_pipeline_apply_checked_edits" => {
+            let h = req_handle(p, "pool_handle")?;
+            let pool = state
+                .source_pools
+                .get(&h)
+                .ok_or_else(|| ResearchError::value_error("unknown source pool handle"))?;
+            let bib_keys = vec_str(p, "bib_keys");
+            let fids = vec_str(p, "dossier_fact_ids");
+            let figs = vec_val(p, "figures");
+            let ev_rows = vec_val(p, "evidence_rows");
+            let files = map_val(p, "files");
+            let proposals = vec_val(p, "proposals");
+            pipeline_stages::apply_checked_edits(
+                pool,
+                str_or(p, "doc_type_name", ""),
+                opt_val(p, "data_rules"),
+                &bib_keys,
+                &fids,
+                &figs,
+                &ev_rows,
+                bool_or(p, "draft_mode", false),
+                str_or(p, "draft_text", ""),
+                opt_val(p, "draft_macros"),
+                &files,
+                &proposals,
+                bool_or(p, "copy_edit", false),
+            )
+        }
+        "longform_pipeline_revise_existing_problems" => Ok(
+            pipeline_stages::revise_existing_problems(
+                val(p, "review"),
+                val(p, "draft"),
+                bool_or(p, "is_final", false),
+            ),
+        ),
+        "longform_pipeline_finalize_revise_existing" => {
+            let df = map_val(p, "draft_files");
+            let ff = map_val(p, "final_files");
+            let fs_map = map_val(p, "final_sections");
+            let applied = vec_val(p, "applied");
+            let rejected = vec_val(p, "rejected");
+            let deferred = vec_val(p, "deferred");
+            pipeline_stages::finalize_revise_existing(
+                str_or(p, "doc_type_name", ""),
+                opt_val(p, "data_rules"),
+                &df,
+                &ff,
+                &fs_map,
+                &applied,
+                &rejected,
+                opt_val(p, "comparison"),
+                bool_or(p, "adopted", false),
+                opt_val(p, "dropped"),
+                &deferred,
+                bool_or(p, "is_final", false),
+            )
+        }
+        "longform_pipeline_revise_section_prompt" => {
+            let rows = vec_val(p, "rows");
+            let failed = vec_val(p, "failed_items");
+            Ok(json!(pipeline_stages::revise_section_prompt(
+                str_or(p, "prefix", ""),
+                str_or(p, "sid", ""),
+                str_or(p, "current_text", ""),
+                &rows,
+                &failed,
+            )))
+        }
+        "longform_pipeline_revise_fix_prompt" => {
+            let probs = vec_str(p, "problems");
+            Ok(json!(pipeline_stages::revise_fix_prompt(
+                str_or(p, "prefix", ""),
+                str_or(p, "sid", ""),
+                str_or(p, "candidate", ""),
+                &probs,
+            )))
+        }
+        "longform_pipeline_revise_targets" => {
+            let cur = map_val(p, "current");
+            Ok(pipeline_stages::revise_targets(&cur, val(p, "review")))
+        }
+        "longform_pipeline_finalize_revise" => {
+            let draft = map_val(p, "draft");
+            let current = map_val(p, "current");
+            let all_rej = map_val(p, "all_rejected");
+            let rounds = vec_val(p, "rounds");
+            Ok(pipeline_stages::finalize_revise(
+                &draft,
+                &current,
+                &all_rej,
+                opt_val(p, "final_comparison"),
+                bool_or(p, "any_adopted", false),
+                opt_val(p, "last_dropped"),
+                &rounds,
+                val(p, "current_review"),
+                val(p, "current_verdict"),
+            ))
+        }
+        "longform_pipeline_repair_sections_prompt" => {
+            let secs = map_val(p, "sections");
+            let fails = vec_str(p, "failures");
+            Ok(json!(pipeline_stages::repair_sections_prompt(
+                str_or(p, "writer_context", ""),
+                &secs,
+                &fails,
+                str_or(p, "packages", ""),
+                i64_or(p, "page_limit", 0),
+            )))
+        }
+        "longform_pipeline_repair_edits_prompt" => {
+            let secs = map_val(p, "sections");
+            let fails = vec_str(p, "failures");
+            Ok(json!(pipeline_stages::repair_edits_prompt(
+                str_or(p, "writer_context", ""),
+                &secs,
+                &fails,
+                str_or(p, "packages", ""),
+                i64_or(p, "page_limit", 0),
+                bool_or(p, "is_final", false),
+            )))
+        }
+        "longform_pipeline_filter_final_repair_edits" => {
+            let props = vec_val(p, "proposals");
+            Ok(pipeline_stages::filter_final_repair_edits(
+                &props,
+                bool_or(p, "draft_mode", false),
+                opt_val(p, "draft_macros"),
+            ))
+        }
+        "longform_pipeline_finalize_render" => {
+            let rep = map_val(p, "report");
+            let repaired = vec_str(p, "repaired");
+            let doc = map_val(p, "doc");
+            let original = map_val(p, "original");
+            let repair_log = vec_val(p, "repair_log");
+            let stale = vec_str(p, "stale_template_files");
+            Ok(pipeline_stages::finalize_render(
+                &rep,
+                &repaired,
+                str_or(p, "build", ""),
+                str_or(p, "main_name", "main.tex"),
+                str_or(p, "baseline_pdf", ""),
+                opt_val(p, "conformance"),
+                opt_val(p, "appendix_report"),
+                bool_or(p, "existing", false),
+                &doc,
+                &original,
+                &repair_log,
+                &stale,
+                i64_or(p, "page_limit", 0),
+            ))
+        }
+        "longform_pipeline_blind_markdown" => Ok(json!(pipeline_stages::blind_markdown(
+            str_or(p, "judge_model", ""),
+            val(p, "result"),
+        ))),
+        "longform_pipeline_gate_blind" => Ok(json!(pipeline_stages::gate_blind(val(p, "art")))),
+        "longform_pipeline_audit_provenance" => pipeline_stages::audit_provenance(
+            Path::new(str_or(p, "workdir", "")),
+            Path::new(str_or(p, "paper_dir", "")),
+        ),
+        "longform_pipeline_delivery_pdf_errors" => Ok(json!(pipeline_stages::delivery_pdf_errors(
+            Path::new(str_or(p, "pdf_path", "")),
+            opt_str(p, "pdf_sha256_override"),
+            val(p, "render"),
+            bool_or(p, "needs_venue", false),
+        ))),
+        "longform_pipeline_build_manifest" => Ok(pipeline_stages::build_delivery_manifest(
+            val(p, "brief"),
+            str_or(p, "pdf_name", ""),
+            str_or(p, "pdf_sha256", ""),
+            val(p, "intake"),
+            val(p, "dossier"),
+            opt_val(p, "evidence"),
+            val(p, "critique"),
+            val(p, "revise"),
+            val(p, "render"),
+            val(p, "blind"),
+            val(p, "provenance"),
+            val(p, "references"),
+            val(p, "models_by_call"),
+            opt_f64(p, "delivered_at").unwrap_or(0.0),
+        )),
+        "longform_pipeline_gate_deliver" => Ok(json!(pipeline_stages::gate_deliver(
+            val(p, "art"),
+            val(p, "render"),
+            bool_or(p, "needs_venue", false),
+        ))),
+        "longform_pipeline_input_version" => {
+            let rules = vec_val(p, "rules");
+            Ok(json!(pipeline_stages::input_version(
+                Path::new(str_or(p, "package_dir", "")),
+                Path::new(str_or(p, "paper_dir", "")),
+                val(p, "intake"),
+                opt_val(p, "portfolio_policy"),
+                &rules,
+            )?))
+        }
 
         _ => Err(ResearchError::value_error(format!(
             "unknown longform rpc op: {op}"
@@ -2211,6 +2624,46 @@ pub fn all_op_names() -> Vec<&'static str> {
         "longform_recipe_assemble_markdown",
         "longform_digest_canonical",
         "longform_json_compact",
+        "longform_pipeline_copy_non_venue_kit",
+        "longform_pipeline_intake_finalize",
+        "longform_pipeline_gate_intake",
+        "longform_pipeline_run_dossier",
+        "longform_pipeline_evidence_material",
+        "longform_pipeline_prepare_evidence",
+        "longform_pipeline_finalize_evidence",
+        "longform_pipeline_prepare_novelty",
+        "longform_pipeline_finalize_novelty",
+        "longform_pipeline_outline_prompt",
+        "longform_pipeline_finalize_outline",
+        "longform_pipeline_provenance_sources",
+        "longform_pipeline_reference_check",
+        "longform_pipeline_packages",
+        "longform_pipeline_draft_prompt",
+        "longform_pipeline_draft_fix_prompt",
+        "longform_pipeline_run_draft_existing",
+        "longform_pipeline_sections_errors",
+        "longform_pipeline_submission_text",
+        "longform_pipeline_critique_markdown",
+        "longform_pipeline_judge_instruction",
+        "longform_pipeline_edit_prompt",
+        "longform_pipeline_apply_checked_edits",
+        "longform_pipeline_revise_existing_problems",
+        "longform_pipeline_finalize_revise_existing",
+        "longform_pipeline_revise_section_prompt",
+        "longform_pipeline_revise_fix_prompt",
+        "longform_pipeline_revise_targets",
+        "longform_pipeline_finalize_revise",
+        "longform_pipeline_repair_sections_prompt",
+        "longform_pipeline_repair_edits_prompt",
+        "longform_pipeline_filter_final_repair_edits",
+        "longform_pipeline_finalize_render",
+        "longform_pipeline_blind_markdown",
+        "longform_pipeline_gate_blind",
+        "longform_pipeline_audit_provenance",
+        "longform_pipeline_delivery_pdf_errors",
+        "longform_pipeline_build_manifest",
+        "longform_pipeline_gate_deliver",
+        "longform_pipeline_input_version",
     ]
 }
 

@@ -6,7 +6,7 @@
 use serde_json::{json, Map, Value};
 
 use crate::authority::json_truthy;
-use crate::config::extract_continuation_tools_config;
+use crate::config::{continuation_policy, extract_continuation_tools_config};
 use crate::contract::RpcError;
 use crate::executor::coerce_int_arg;
 use crate::proactive::{
@@ -657,6 +657,322 @@ pub fn format_timer_log(timer_id: &str, entries: &[Value]) -> String {
         ));
     }
     lines.join("\n")
+}
+
+/// Unified command payload builder for `exhausted`, `expired`, `cancelled`, `progress`.
+pub fn prepare_status_transition(
+    timer_id: &str,
+    user_id: i64,
+    kind: &str,
+    now_iso: &str,
+    cmd_suffix: &str,
+    decision: &str,
+    reason: &str,
+) -> Result<Value, RpcError> {
+    match kind {
+        "exhausted" | "expired" => Ok(json!({
+            "operation": "timer.update",
+            "payload": {
+                "timer_id": timer_id,
+                "user_id": user_id,
+                "status": kind,
+                "updated_at": now_iso,
+                "expected_status": "active",
+            },
+            "command_id": format!("timer.{kind}:{timer_id}:{cmd_suffix}"),
+            "notify_change": kind,
+        })),
+        "cancelled" => Ok(json!({
+            "operation": "timer.cancel",
+            "payload": {
+                "timer_id": timer_id,
+                "user_id": user_id,
+                "now": now_iso,
+            },
+            "command_id": format!("timer.cancel:{timer_id}:{now_iso}"),
+            "notify_change": "cancelled",
+        })),
+        "progress" => Ok(json!({
+            "operation": "timer.progress",
+            "payload": {
+                "timer_id": timer_id,
+                "user_id": user_id,
+                "poll_time": now_iso,
+                "decision": decision,
+                "reason": reason,
+            },
+            "command_id": format!("timer.progress:{timer_id}:{cmd_suffix}"),
+            "notify_change": "progress",
+        })),
+        other => Err(RpcError::value(format!(
+            "unknown timer status transition: {other}"
+        ))),
+    }
+}
+
+/// Validate timer row and unpack normalized poll fields & parsed `tools_config`.
+pub fn prepare_poll_context(timer: &Value) -> Value {
+    let Some(obj) = timer.as_object() else {
+        return json!({"active": false});
+    };
+    if obj.get("status").and_then(Value::as_str) != Some("active") {
+        return json!({"active": false});
+    }
+    let tools_config = match obj.get("tools_config") {
+        Some(Value::Object(m)) => Value::Object(m.clone()),
+        Some(Value::String(s)) => {
+            let src = if s.is_empty() { "{}" } else { s.as_str() };
+            match serde_json::from_str::<Value>(src) {
+                Ok(Value::Object(m)) => Value::Object(m),
+                _ => json!({}),
+            }
+        }
+        _ => json!({}),
+    };
+    let project_path = tools_config
+        .get("projectPath")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let poll_count = obj.get("poll_count").and_then(Value::as_i64).unwrap_or(0);
+    json!({
+        "active": true,
+        "check_instruction": str_or(obj.get("check_instruction"), ""),
+        "check_command": str_or(obj.get("check_command"), ""),
+        "condition_kind": obj.get("condition_kind").and_then(Value::as_str).unwrap_or("llm"),
+        "condition_command": str_or(obj.get("condition_command"), ""),
+        "condition_regex": str_or(obj.get("condition_regex"), ""),
+        "tools_config": tools_config,
+        "project_path": project_path,
+        "poll_count": poll_count,
+    })
+}
+
+/// Extract tokens, model, tool calls, and assistant message from one poll LLM round.
+pub fn extract_poll_round(content: Option<&str>, usage: &Value) -> Value {
+    let text = content.unwrap_or("");
+    let mut tokens_delta = 0i64;
+    let mut poll_model: Option<String> = None;
+    let mut tool_calls = Value::Array(Vec::new());
+    if let Some(u) = usage.as_object() {
+        tokens_delta = u.get("total_tokens").and_then(Value::as_i64).unwrap_or(0);
+        if let Some(disp) = u.get("_dispatch").and_then(Value::as_object) {
+            if let Some(m) = disp.get("model").and_then(Value::as_str) {
+                if !m.is_empty() {
+                    poll_model = Some(m.to_owned());
+                }
+            }
+        }
+        if let Some(tcs) = u.get("_tool_calls") {
+            if tcs.is_array() {
+                tool_calls = tcs.clone();
+            }
+        }
+    }
+    let msg_content = if text.is_empty() {
+        Value::Null
+    } else {
+        Value::String(text.to_owned())
+    };
+    json!({
+        "content": text,
+        "tokens_delta": tokens_delta,
+        "poll_model": poll_model,
+        "assistant_msg": {
+            "role": "assistant",
+            "content": msg_content,
+            "tool_calls": tool_calls,
+        },
+    })
+}
+
+/// Build the pure dicts (`task_proxy_fields`, `round_entry`, `cfg`) for `_execute_poll_tool`.
+pub fn prepare_poll_tool_exec(
+    timer_id: &str,
+    owner_user_id: i64,
+    browser_client_id: &str,
+    fn_name: &str,
+    fn_args_preview: &str,
+) -> Value {
+    json!({
+        "task_proxy": {
+            "id": timer_id,
+            "convId": "",
+            "status": "running",
+            "events": [],
+            "toolRounds": [],
+            "phase": Value::Null,
+            "_suppressEvents": true,
+            "_userId": owner_user_id,
+        },
+        "round_entry": {
+            "roundNum": 0,
+            "query": format!("{fn_name}({})", truncate_chars(fn_args_preview, 60)),
+            "results": Value::Null,
+            "status": "searching",
+            "toolName": fn_name,
+        },
+        "cfg": {
+            "model": "",
+            "thinking_enabled": false,
+            "search_mode": "multi",
+            "userId": owner_user_id,
+            "browserClientId": browser_client_id,
+        },
+    })
+}
+
+/// Combine continuation command ID, message, and captured policy in one RPC.
+pub fn prepare_continuation_dispatch(timer: &Value, now_iso: &str) -> Value {
+    let Some(obj) = timer.as_object() else {
+        return json!({"active": false});
+    };
+    if obj.get("status").and_then(Value::as_str) != Some("active") {
+        return json!({"active": false});
+    }
+    let timer_id = str_or(obj.get("id"), "");
+    let conv_id = str_or(obj.get("conv_id"), "");
+    let user_id = obj.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+    let cont_msg = str_or(obj.get("continuation_message"), "");
+    let tools_cfg = obj.get("tools_config");
+    let config_overrides = match tools_cfg {
+        Some(v) if v.is_object() => continuation_policy(v),
+        _ => Value::Null,
+    };
+    json!({
+        "active": true,
+        "timer_id": timer_id,
+        "conv_id": conv_id,
+        "user_id": user_id,
+        "command_id": continuation_command_id(&timer_id),
+        "user_message": build_continuation_message(&timer_id, &cont_msg, now_iso),
+        "config_overrides": config_overrides,
+        "log_prefix": format!("[Timer:{timer_id}]"),
+    })
+}
+
+/// Combine continuation dispatch classification with its DB update payload.
+pub fn resolve_continuation_dispatch(
+    timer_id: &str,
+    user_id: i64,
+    disposition: &str,
+    agentic_task_id: &str,
+    now_iso: &str,
+) -> Value {
+    let verdict = classify_continuation_dispatch(disposition);
+    let action = verdict.get("action").and_then(Value::as_str).unwrap_or("");
+    if action == "retry" {
+        return json!({"action": "retry"});
+    }
+    if action == "terminal_failed" {
+        let reason = str_or(verdict.get("reason"), "");
+        let update = prepare_dispatch_failed_update(timer_id, user_id, &reason, now_iso);
+        return json!({
+            "action": "terminal_failed",
+            "reason": reason,
+            "update": update,
+        });
+    }
+    let delivery = str_or(verdict.get("delivery"), "");
+    let update = prepare_triggered_update(timer_id, user_id, &delivery, agentic_task_id, now_iso);
+    json!({
+        "action": "delivered",
+        "delivery": delivery,
+        "update": update,
+    })
+}
+
+/// Decide the next step for an active timer row (`closed`, `deliver_ready`, `exhausted`, or `poll`).
+pub fn plan_poll_step(timer: &Value, max_polls_override: Option<i64>) -> Value {
+    let Some(obj) = timer.as_object() else {
+        return json!({"action": "closed", "status": "deleted"});
+    };
+    let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
+    if status != "active" {
+        return json!({"action": "closed", "status": status});
+    }
+    if obj.get("last_poll_decision").and_then(Value::as_str) == Some("ready") {
+        return json!({
+            "action": "deliver_ready",
+            "reason": str_or(obj.get("last_poll_reason"), ""),
+        });
+    }
+    let poll_count = obj.get("poll_count").and_then(Value::as_i64).unwrap_or(0);
+    let max_polls = max_polls_override
+        .unwrap_or_else(|| obj.get("max_polls").and_then(Value::as_i64).unwrap_or(0));
+    if max_polls > 0 && poll_count >= max_polls {
+        return json!({"action": "exhausted", "max_polls": max_polls});
+    }
+    let tid = str_or(obj.get("id"), "");
+    let poll_num = poll_count + 1;
+    json!({
+        "action": "poll",
+        "poll_num": poll_num,
+        "poll_id": format!("{tid}.p{poll_num}"),
+    })
+}
+
+/// Format an unexpected poll exception into bounded poll-log fields.
+pub fn format_poll_exception(err_str: &str) -> Value {
+    json!({
+        "decision": "error",
+        "reason": truncate_chars(err_str, 200),
+        "raw_output": truncate_chars(err_str, 2000),
+    })
+}
+
+/// Validate `timer_manage` arguments (`_user_id`, `action`, `timer_id`, `limit`).
+pub fn validate_manage_tool(fn_args: &Value) -> Value {
+    let owner_id = match fn_args.get("_user_id") {
+        Some(Value::Number(n)) => n.as_i64().filter(|&v| v >= 1),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok().filter(|&v| v >= 1),
+        _ => None,
+    };
+    let Some(uid) = owner_id else {
+        return json!({"ok": false, "error_text": "Error: Timer tools require an authenticated owner"});
+    };
+    let action = str_or(fn_args.get("action"), "");
+    let timer_id = str_or(fn_args.get("timer_id"), "");
+    if action != "list" && timer_id.is_empty() {
+        return json!({"ok": false, "error_text": "Error: timer_id is required for this action."});
+    }
+    if !matches!(action.as_str(), "list" | "cancel" | "status" | "log") {
+        return json!({
+            "ok": false,
+            "error_text": format!("Error: Unknown timer_manage action: {action}. Use cancel/status/list/log."),
+        });
+    }
+    let limit = fn_args.get("limit").and_then(Value::as_i64).unwrap_or(20);
+    json!({
+        "ok": true,
+        "owner_id": uid,
+        "action": action,
+        "timer_id": timer_id,
+        "limit": limit,
+    })
+}
+
+/// Format `timer_manage` outcome for `list`, `cancel`, `status`, `log`.
+pub fn format_manage_outcome(action: &str, timer_id: &str, data: &Value) -> String {
+    match action {
+        "list" => format_timer_list(data.as_array().map(Vec::as_slice).unwrap_or(&[])),
+        "cancel" => {
+            if json_truthy(data) {
+                format!("Timer {timer_id} cancelled.")
+            } else {
+                format!("Error: Active timer {timer_id} not found.")
+            }
+        }
+        "status" => {
+            if data.is_null() || !data.is_object() {
+                format!("Error: Timer {timer_id} not found.")
+            } else {
+                format_timer_status(timer_id, data)
+            }
+        }
+        "log" => format_timer_log(timer_id, data.as_array().map(Vec::as_slice).unwrap_or(&[])),
+        _ => format!("Error: Unknown timer_manage action: {action}. Use cancel/status/list/log."),
+    }
 }
 
 #[cfg(test)]

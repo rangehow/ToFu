@@ -1,0 +1,587 @@
+//! Pure-Rust tool-input JSON repair, salvage, parameter alias normalization,
+//! and JSON Schema coercion/validation (matching `packages/tofu-mcp-and-tooling`
+//! `tool_input_repair`).
+//!
+//! Runs BEFORE any mutating `tool_effect` entry so malformed provider JSON
+//! (markdown code fences, trailing commas, single-quoted strings, Python
+//! `True`/`False`/`None`, unquoted object keys, unescaped control newlines,
+//! truncated closing braces) is salvaged cleanly, while irreconcilable or
+//! schema-violating calls fail fast with an actionable `schema_hint`!
+
+#![forbid(unsafe_code)]
+
+use serde_json::{json, Map, Value};
+
+/// Outcome of repairing and validating one tool call's argument string.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepairedToolInput {
+    pub args: Value,
+    pub repaired: bool,
+    pub notes: Vec<String>,
+}
+
+/// Typed validation/repair failure before tool entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolInputError {
+    pub message: String,
+    pub schema_hint: Option<String>,
+}
+
+impl ToolInputError {
+    pub fn to_model_message(&self, tool_name: &str) -> String {
+        match &self.schema_hint {
+            Some(hint) if !hint.is_empty() => {
+                format!(
+                    "Error: invalid arguments for {tool_name}: {}. {hint}",
+                    self.message
+                )
+            }
+            _ => format!("Error: invalid arguments for {tool_name}: {}", self.message),
+        }
+    }
+}
+
+/// Strip markdown code fences, leaked XML/special tool-call tokens, and stray
+/// prefix/suffix text outside the outermost JSON object.
+pub fn strip_leaked_tool_call_syntax(raw: &str) -> String {
+    let mut s = raw.trim().to_owned();
+    // Remove common special end-of-call tokens emitted by open-weight models.
+    for marker in [
+        "<|tool_call|>",
+        "<|/tool_call|>",
+        "<|im_end|>",
+        "<|eot_id|>",
+        "</tool_call>",
+        "</function>",
+        "</invoke>",
+        "<tool_call>",
+    ] {
+        if s.contains(marker) {
+            s = s.replace(marker, "");
+        }
+    }
+    let trimmed = s.trim();
+    // Strip markdown ```json ... ``` or ``` ... ``` fences.
+    let unfenced = if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest.split_once('\n').map(|(_, body)| body).unwrap_or(rest);
+        after_lang
+            .trim_end()
+            .strip_suffix("```")
+            .unwrap_or(after_lang)
+            .trim()
+    } else {
+        trimmed
+    };
+    // If there is leading prose before `{`, slice starting from the first `{`.
+    if !unfenced.starts_with('{') {
+        if let Some(start) = unfenced.find('{') {
+            return unfenced[start..].trim().to_owned();
+        }
+    }
+    unfenced.to_owned()
+}
+
+/// Repair common malformed JSON patterns produced by streaming LLMs:
+/// - unescaped literal newlines/tabs inside strings,
+/// - single-quoted strings/keys,
+/// - unquoted object keys (`{path: "foo"}`),
+/// - Python literals (`True`, `False`, `None`),
+/// - trailing commas (`{"a": 1,}`),
+/// - truncated closing quotes/brackets/braces (`{"path": "a.rs"` -> `{"path": "a.rs"}`).
+fn salvage_json_text(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut i = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_double {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                out.push(ch);
+                escaped = true;
+            } else if ch == '"' {
+                out.push('"');
+                in_double = false;
+            } else if ch == '\n' {
+                out.push_str("\\n");
+            } else if ch == '\r' {
+                out.push_str("\\r");
+            } else if ch == '\t' {
+                out.push_str("\\t");
+            } else {
+                out.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if escaped {
+                if ch == '\'' {
+                    out.push('\'');
+                } else {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                out.push('"');
+                in_single = false;
+            } else if ch == '"' {
+                out.push_str("\\\"");
+            } else if ch == '\n' {
+                out.push_str("\\n");
+            } else if ch == '\r' {
+                out.push_str("\\r");
+            } else if ch == '\t' {
+                out.push_str("\\t");
+            } else {
+                out.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+
+        if ch == '"' {
+            in_double = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if ch == '\'' {
+            in_single = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '-')
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let mut look = i;
+            while look < chars.len() && chars[look].is_whitespace() {
+                look += 1;
+            }
+            let is_unquoted_key = look < chars.len() && chars[look] == ':';
+            if is_unquoted_key {
+                out.push('"');
+                out.push_str(&word);
+                out.push('"');
+            } else {
+                match word.as_str() {
+                    "True" => out.push_str("true"),
+                    "False" => out.push_str("false"),
+                    "None" => out.push_str("null"),
+                    _ => out.push_str(&word),
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    if in_double || in_single {
+        if escaped {
+            out.push('\\');
+        }
+        out.push('"');
+    }
+
+    // Remove trailing commas before `}` or `]` outside strings.
+    let no_trailing = remove_trailing_commas(&out);
+    // Balance any truncated `{` / `[` delimiters.
+    balance_delimiters(&no_trailing)
+}
+
+fn remove_trailing_commas(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_str {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut look = i + 1;
+            while look < chars.len() && chars[look].is_whitespace() {
+                look += 1;
+            }
+            if look >= chars.len() || matches!(chars[look], '}' | ']') {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn balance_delimiters(input: &str) -> String {
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut end_idx = input.len();
+    for (byte_idx, ch) in input.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' if stack.last() == Some(&ch) => {
+                stack.pop();
+                if stack.is_empty() {
+                    end_idx = byte_idx + ch.len_utf8();
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut result = input[..end_idx].trim_end().to_owned();
+    while result.ends_with(',') {
+        result.pop();
+        result = result.trim_end().to_owned();
+    }
+    while let Some(closer) = stack.pop() {
+        result.push(closer);
+    }
+    result
+}
+
+/// Apply canonical parameter aliases for built-in and domain tools.
+pub fn apply_parameter_aliases(
+    tool_name: &str,
+    obj: &mut Map<String, Value>,
+    notes: &mut Vec<String>,
+) {
+    let alias_if_missing = |obj: &mut Map<String, Value>,
+                            canonical: &str,
+                            aliases: &[&str],
+                            notes: &mut Vec<String>| {
+        if obj.contains_key(canonical) {
+            return;
+        }
+        for &alias in aliases {
+            if let Some(val) = obj.shift_remove(alias) {
+                obj.insert(canonical.to_owned(), val);
+                notes.push(format!("alias:{alias}->{canonical}"));
+                return;
+            }
+        }
+    };
+
+    match tool_name {
+        "read_file" | "read_files" | "write_file" | "edit_file" | "multi_edit" | "delete_file"
+        | "pdf_extract" | "pdf_read" | "pdf_to_markdown" | "pptx_read" | "pptx_create"
+        | "docx_read" | "docx_create" | "doc_extract" => {
+            alias_if_missing(
+                obj,
+                "path",
+                &["file_path", "filepath", "filePath", "filename", "file"],
+                notes,
+            );
+        }
+        _ => {}
+    }
+
+    if matches!(tool_name, "edit_file" | "multi_edit") {
+        alias_if_missing(
+            obj,
+            "target",
+            &["old_str", "old_string", "oldText", "old_text", "search"],
+            notes,
+        );
+        alias_if_missing(
+            obj,
+            "replacement",
+            &["new_str", "new_string", "newText", "new_text", "replace"],
+            notes,
+        );
+    }
+    if tool_name == "write_file" {
+        alias_if_missing(
+            obj,
+            "content",
+            &["text", "body", "data", "file_content"],
+            notes,
+        );
+    }
+    if tool_name == "run_command" {
+        alias_if_missing(obj, "command", &["cmd", "shell_command", "script"], notes);
+        alias_if_missing(obj, "cwd", &["working_directory", "workdir", "dir"], notes);
+    }
+    if matches!(tool_name, "grep_search" | "search_files") {
+        alias_if_missing(
+            obj,
+            "query",
+            &["pattern", "regex", "search_term", "text"],
+            notes,
+        );
+    }
+    if tool_name == "web_search" {
+        alias_if_missing(obj, "query", &["q", "search_query"], notes);
+    }
+    if matches!(tool_name, "web_fetch" | "fetch_url") {
+        alias_if_missing(obj, "url", &["href", "link", "uri"], notes);
+    }
+    if matches!(tool_name, "create_memory" | "save_memory") {
+        alias_if_missing(obj, "body", &["content", "text", "value"], notes);
+        alias_if_missing(obj, "name", &["title", "key"], notes);
+    }
+}
+
+/// Coerce primitive field types (`"42"` -> `42`, `"true"` -> `true`, scalar -> `[scalar]`)
+/// and check required properties against an optional JSON Schema `parameters` object.
+pub fn coerce_and_validate_schema(
+    obj: &mut Map<String, Value>,
+    schema: Option<&Value>,
+    notes: &mut Vec<String>,
+) -> Result<(), ToolInputError> {
+    let Some(schema_obj) = schema.and_then(Value::as_object) else {
+        return Ok(());
+    };
+    if let Some(props) = schema_obj.get("properties").and_then(Value::as_object) {
+        for (key, prop_schema) in props {
+            let Some(expected_type) = prop_schema.get("type").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(val) = obj.get_mut(key) else {
+                continue;
+            };
+            match (expected_type, val.clone()) {
+                ("integer", Value::String(s)) => {
+                    if let Ok(parsed) = s.trim().parse::<i64>() {
+                        *val = json!(parsed);
+                        notes.push(format!("coerce:{key}:str->int"));
+                    }
+                }
+                ("number", Value::String(s)) => {
+                    if let Ok(parsed) = s.trim().parse::<f64>() {
+                        if parsed.is_finite() {
+                            *val = json!(parsed);
+                            notes.push(format!("coerce:{key}:str->num"));
+                        }
+                    }
+                }
+                ("boolean", Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => {
+                        *val = Value::Bool(true);
+                        notes.push(format!("coerce:{key}:str->bool"));
+                    }
+                    "false" | "0" | "no" => {
+                        *val = Value::Bool(false);
+                        notes.push(format!("coerce:{key}:str->bool"));
+                    }
+                    _ => {}
+                },
+                ("array", other) if !other.is_array() && !other.is_null() => {
+                    // Try parsing JSON-encoded array string first.
+                    if let Value::String(ref s) = other {
+                        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(s.trim()) {
+                            *val = Value::Array(arr);
+                            notes.push(format!("coerce:{key}:json_str->array"));
+                            continue;
+                        }
+                    }
+                    *val = Value::Array(vec![other]);
+                    notes.push(format!("coerce:{key}:scalar->array"));
+                }
+                ("object", Value::String(s)) => {
+                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(s.trim()) {
+                        *val = Value::Object(map);
+                        notes.push(format!("coerce:{key}:json_str->object"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(required) = schema_obj.get("required").and_then(Value::as_array) {
+        let missing: Vec<&str> = required
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|req| !obj.contains_key(*req) || obj[*req].is_null())
+            .collect();
+        if !missing.is_empty() {
+            let props_hint: Vec<String> = schema_obj
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|p| {
+                    p.iter()
+                        .map(|(k, v)| {
+                            let ty = v.get("type").and_then(Value::as_str).unwrap_or("any");
+                            format!("{k}: {ty}")
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Err(ToolInputError {
+                message: format!("missing required parameter(s): {}", missing.join(", ")),
+                schema_hint: (!props_hint.is_empty())
+                    .then(|| format!("Expected fields: {{{}}}", props_hint.join(", "))),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Repair, alias-normalize, coerce, and validate raw tool-call JSON arguments.
+pub fn parse_and_repair_tool_arguments(
+    tool_name: &str,
+    raw_arguments: &str,
+    schema: Option<&Value>,
+) -> Result<RepairedToolInput, ToolInputError> {
+    let trimmed = raw_arguments.trim();
+    let mut notes = Vec::new();
+    let mut repaired = false;
+
+    let mut value: Value = if trimmed.is_empty() {
+        Value::Object(Map::new())
+    } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        v
+    } else {
+        repaired = true;
+        let stripped = strip_leaked_tool_call_syntax(trimmed);
+        if let Ok(v) = serde_json::from_str::<Value>(&stripped) {
+            notes.push("stripped_leaked_syntax".into());
+            v
+        } else {
+            let salvaged = salvage_json_text(&stripped);
+            match serde_json::from_str::<Value>(&salvaged) {
+                Ok(v) => {
+                    notes.push("salvaged_malformed_json".into());
+                    v
+                }
+                Err(err) => {
+                    return Err(ToolInputError {
+                        message: format!("malformed tool arguments JSON: {err}"),
+                        schema_hint: Some(
+                            "Provide a valid JSON object matching the tool schema.".into(),
+                        ),
+                    });
+                }
+            }
+        }
+    };
+
+    // Unwrap double-encoded JSON string (e.g. `"{\"path\":\"a.txt\"}"`).
+    if let Value::String(inner) = &value {
+        let stripped = strip_leaked_tool_call_syntax(inner);
+        let candidate = serde_json::from_str::<Value>(&stripped)
+            .or_else(|_| serde_json::from_str::<Value>(&salvage_json_text(&stripped)));
+        if let Ok(Value::Object(map)) = candidate {
+            value = Value::Object(map);
+            repaired = true;
+            notes.push("unwrapped_stringified_object".into());
+        }
+    }
+
+    let Some(obj) = value.as_object_mut() else {
+        return Err(ToolInputError {
+            message: "tool arguments must decode to a JSON object".into(),
+            schema_hint: Some("Pass named parameters as a JSON object `{...}`.".into()),
+        });
+    };
+
+    let before_notes = notes.len();
+    apply_parameter_aliases(tool_name, obj, &mut notes);
+    coerce_and_validate_schema(obj, schema, &mut notes)?;
+    if notes.len() > before_notes {
+        repaired = true;
+    }
+
+    Ok(RepairedToolInput {
+        args: value,
+        repaired,
+        notes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn salvages_fenced_trailing_comma_single_quote_python_bool_and_truncated_json() {
+        let fenced = "```json\n{'file_path': 'src/lib.rs', start_line: '10', include_hidden: True,}\n```</tool_call>";
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "start_line": {"type": "integer"},
+                "include_hidden": {"type": "boolean"}
+            },
+            "required": ["path"]
+        });
+        let out = parse_and_repair_tool_arguments("read_file", fenced, Some(&schema)).unwrap();
+        assert!(out.repaired);
+        assert_eq!(out.args["path"], "src/lib.rs");
+        assert_eq!(out.args["start_line"], 10);
+        assert_eq!(out.args["include_hidden"], true);
+
+        // Truncated closing brace & quote.
+        let truncated = r#"{"command": "cargo test --locked"#;
+        let out2 = parse_and_repair_tool_arguments("run_command", truncated, None).unwrap();
+        assert!(out2.repaired);
+        assert_eq!(out2.args["command"], "cargo test --locked");
+    }
+
+    #[test]
+    fn refuses_missing_required_schema_field_with_actionable_hint() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"]
+        });
+        let err =
+            parse_and_repair_tool_arguments("write_file", r#"{"path":"a.txt"}"#, Some(&schema))
+                .unwrap_err();
+        assert!(err.message.contains("content"));
+        assert!(err
+            .schema_hint
+            .as_deref()
+            .unwrap()
+            .contains("content: string"));
+    }
+}

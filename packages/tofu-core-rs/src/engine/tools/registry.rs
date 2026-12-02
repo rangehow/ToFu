@@ -1,0 +1,698 @@
+//! Canonical pure-Rust tool registry, parameter schemas, effect classes, and
+//! domain dispatch routing for `tofu-engine serve`.
+//!
+//! Covers every ToFu tool category without Python `execution_host.py`:
+//! - Filesystem & patch: `read_file`, `read_files`, `write_file`, `edit_file`,
+//!   `multi_edit`, `delete_file`, `move_file`, `apply_patch`, `list_dir`,
+//!   `list_files`, `glob`, `grep_search`, `search_files`
+//! - Shell & git/project: `run_command`, `git_status`, `git_diff`, `git_log`,
+//!   `project_*`, `worktree_*`
+//! - Web & browser: `web_search`, `web_fetch`, `fetch_url`, `browser_*`
+//! - Memory, scheduler, swarm, artifacts: native `storage_tools` + domain CLIs
+//! - Orchestration, router, channels, knowledge, translate, skills, paper,
+//!   research, slides, motion, desktop/node, MCP
+//! - Interactive: `todo_write`, `todo_list`, `ask_human`, `ask_user_question`,
+//!   `request_approval`
+//! - Out-of-process `tofu-pyhost` boundaries: C-bound document tools
+//!   (`pdf_*`, `pptx_*`, `docx_*`, `doc_extract`) and opt-in third-party
+//!   Python plugins (`plugin_list`, `plugin_call`, `plugin__*`, `trading_*`).
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+
+use serde_json::{json, Value};
+
+use super::domain_cli::DomainKind;
+use crate::engine::types::EffectClass;
+
+/// Execution target for a registered tool name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolRoute {
+    /// Built-in workspace filesystem, search, shell, or git adapter.
+    Native,
+    /// Built-in owner-scoped storage.v2 tool (`memory`, `schedule`, `swarm`, `artifact`).
+    Storage,
+    /// Built-in web search/fetch (`tofu-search-cli` / HTTP).
+    Web,
+    /// Out-of-process MCP host (`tofu-mcp-host`).
+    Mcp,
+    /// Interactive session tool (`todo_write`, `todo_list`, `ask_human`, `request_approval`).
+    Interactive,
+    /// Compiled pure-Rust domain CLI (`<bin> jsonl`).
+    DomainCli {
+        domain: DomainKind,
+        op: &'static str,
+    },
+    /// Out-of-process `tofu-pyhost` C-bound Python document boundary (`documents` mode).
+    PyHostDocuments { method: &'static str },
+    /// Out-of-process `tofu-pyhost` opt-in third-party Python plugin boundary (`plugins` mode).
+    PyHostPlugins,
+}
+
+/// Canonical tool metadata entry.
+#[derive(Debug, Clone)]
+pub struct ToolDescriptor {
+    pub name: &'static str,
+    pub category: &'static str,
+    pub effect_class: EffectClass,
+    pub route: ToolRoute,
+    pub parameters_schema: Value,
+}
+
+/// Resolve the effect class (`ReadOnly` vs `Mutating`) for any known tool name.
+/// Unknown tools default fail-closed to `EffectClass::Mutating`.
+pub fn effect_class_for_tool(name: &str) -> EffectClass {
+    match name {
+        // Filesystem & search read-only
+        "read_file"
+        | "read_files"
+        | "list_dir"
+        | "list_files"
+        | "glob"
+        | "grep_search"
+        | "search_files"
+        // Git & project read-only
+        | "git_status"
+        | "git_diff"
+        | "git_log"
+        | "project_info"
+        | "project_list"
+        | "worktree_list"
+        // Web read-only
+        | "web_search"
+        | "web_fetch"
+        | "fetch_url"
+        // Browser read-only
+        | "browser_snapshot"
+        | "browser_get_text"
+        | "browser_screenshot"
+        | "browser_tabs"
+        // Storage read-only
+        | "search_memories"
+        | "recall_memory"
+        | "schedule_list"
+        | "get_agent_result"
+        | "list_agents"
+        | "subagent_status"
+        | "read_artifact"
+        | "list_artifacts"
+        // Checklist read-only
+        | "todo_list"
+        // Knowledge, skills, paper, research, channels, router, orchestration read-only
+        | "knowledge_search"
+        | "knowledge_get"
+        | "knowledge_list"
+        | "skills_list"
+        | "skills_read"
+        | "paper_search"
+        | "paper_read"
+        | "paper_cite"
+        | "research_search"
+        | "research_status"
+        | "channels_list"
+        | "router_inspect"
+        | "orchestration_status"
+        | "swarm_status"
+        | "desktop_status"
+        | "node_status"
+        // Document extraction read-only (`tofu-pyhost` documents mode)
+        | "pdf_extract"
+        | "pdf_read"
+        | "pdf_to_markdown"
+        | "pdf_metadata"
+        | "pptx_read"
+        | "docx_read"
+        | "doc_extract"
+        // Plugin discovery read-only
+        | "plugin_list" => EffectClass::ReadOnly,
+        _ => EffectClass::Mutating,
+    }
+}
+
+/// Resolve the dispatch route for any registered ToFu tool name.
+pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
+    match name {
+        // ── Native filesystem, search, shell, patch, git ──────────────────────
+        "read_file" | "read_files" | "write_file" | "edit_file" | "multi_edit" | "delete_file"
+        | "move_file" | "apply_patch" | "list_dir" | "list_files" | "glob" | "grep_search"
+        | "search_files" | "run_command" | "git_status" | "git_diff" | "git_log" => {
+            Some(ToolRoute::Native)
+        }
+
+        // ── Web search/fetch ──────────────────────────────────────────────────
+        "web_search" | "web_fetch" | "fetch_url" => Some(ToolRoute::Web),
+
+        // ── Owner-scoped storage tools (memory, schedule, swarm, artifacts) ──
+        "search_memories" | "recall_memory" | "create_memory" | "save_memory" | "update_memory"
+        | "delete_memory" | "merge_memories" | "schedule_create" | "schedule_list"
+        | "schedule_manage" | "spawn_agents" | "spawn_subagent" | "get_agent_result"
+        | "list_agents" | "subagent_status" | "manage_agents" | "terminate_subagent"
+        | "store_artifact" | "read_artifact" | "list_artifacts" => Some(ToolRoute::Storage),
+
+        // ── Interactive checklist & human gates ───────────────────────────────
+        "todo_write" | "todo_list" | "ask_human" | "ask_user_question" | "request_approval" => {
+            Some(ToolRoute::Interactive)
+        }
+
+        // ── MCP ───────────────────────────────────────────────────────────────
+        "mcp_call" => Some(ToolRoute::Mcp),
+        n if n.starts_with("mcp__") => Some(ToolRoute::Mcp),
+
+        // ── Project & worktree domain (`tofu-project-cli`) ────────────────────
+        "project_info" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "project_info",
+        }),
+        "project_list" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "project_list",
+        }),
+        "worktree_list" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "worktree_list",
+        }),
+        "worktree_create" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "worktree_create",
+        }),
+        "worktree_remove" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "worktree_remove",
+        }),
+
+        // ── Browser automation (`tofu-browser-cli`) ───────────────────────────
+        "browser_navigate" | "browser_open" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Browser,
+            op: "navigate",
+        }),
+        "browser_click" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Browser,
+            op: "click",
+        }),
+        "browser_type" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Browser,
+            op: "type",
+        }),
+        "browser_snapshot" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Browser,
+            op: "snapshot",
+        }),
+        "browser_get_text" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Browser,
+            op: "get_text",
+        }),
+        "browser_screenshot" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Browser,
+            op: "screenshot",
+        }),
+        "browser_tabs" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Browser,
+            op: "tabs",
+        }),
+        "browser_eval" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Browser,
+            op: "eval",
+        }),
+        "browser_close" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Browser,
+            op: "close",
+        }),
+
+        // ── Channels & router (`tofu-channels-router-cli`) ────────────────────
+        "channels_list" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::ChannelsRouter,
+            op: "channels_list",
+        }),
+        "channel_send" | "channels_send" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::ChannelsRouter,
+            op: "channel_send",
+        }),
+        "router_inspect" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::ChannelsRouter,
+            op: "router_inspect",
+        }),
+        "router_route" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::ChannelsRouter,
+            op: "router_route",
+        }),
+
+        // ── Knowledge, translate, skills (`tofu-knowledge-studio-cli`) ────────
+        "knowledge_search" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::KnowledgeStudio,
+            op: "knowledge_search",
+        }),
+        "knowledge_get" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::KnowledgeStudio,
+            op: "knowledge_get",
+        }),
+        "knowledge_list" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::KnowledgeStudio,
+            op: "knowledge_list",
+        }),
+        "knowledge_upsert" | "knowledge_write" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::KnowledgeStudio,
+            op: "knowledge_upsert",
+        }),
+        "translate_text" | "translate_document" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::KnowledgeStudio,
+            op: "translate",
+        }),
+        "skills_list" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::KnowledgeStudio,
+            op: "skills_list",
+        }),
+        "skills_read" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::KnowledgeStudio,
+            op: "skills_read",
+        }),
+        "skills_install" | "skills_manage" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::KnowledgeStudio,
+            op: "skills_manage",
+        }),
+
+        // ── Paper & academic (`tofu-paper-cli`) ───────────────────────────────
+        "paper_search" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Paper,
+            op: "paper_search",
+        }),
+        "paper_read" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Paper,
+            op: "paper_read",
+        }),
+        "paper_cite" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Paper,
+            op: "paper_cite",
+        }),
+        "paper_write" | "paper_compile" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Paper,
+            op: "paper_compile",
+        }),
+
+        // ── Research (`tofu-research-cli`) ────────────────────────────────────
+        "research_search" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Research,
+            op: "research_search",
+        }),
+        "research_run" | "research_plan" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Research,
+            op: "research_run",
+        }),
+        "research_status" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Research,
+            op: "research_status",
+        }),
+
+        // ── Slides & motion (`tofu-media-studio-cli`) ─────────────────────────
+        "slides_plan" | "slides_create" | "slides_render" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::MediaStudio,
+            op: "slides_render",
+        }),
+        "motion_plan" | "motion_render" | "video_render" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::MediaStudio,
+            op: "motion_render",
+        }),
+
+        // ── Orchestration & swarm domain (`tofu-orchestration-cli` / `tofu-swarm-cli`) ──
+        "orchestration_plan" | "orchestration_run" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Orchestration,
+            op: "orchestration_run",
+        }),
+        "orchestration_status" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Orchestration,
+            op: "orchestration_status",
+        }),
+        "swarm_dispatch" | "swarm_start" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Swarm,
+            op: "swarm_dispatch",
+        }),
+        "swarm_status" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Swarm,
+            op: "swarm_status",
+        }),
+        "swarm_stop" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Swarm,
+            op: "swarm_stop",
+        }),
+
+        // ── Desktop / Node (`tofu-node`) ──────────────────────────────────────
+        "desktop_status" | "node_status" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Node,
+            op: "status",
+        }),
+        "desktop_action" | "node_exec" | "node_action" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Node,
+            op: "action",
+        }),
+
+        // ── Out-of-process `tofu-pyhost` C-bound Python document tools ────────
+        "pdf_extract" | "pdf_read" => Some(ToolRoute::PyHostDocuments {
+            method: "pdf.extract_text",
+        }),
+        "pdf_to_markdown" => Some(ToolRoute::PyHostDocuments {
+            method: "pdf.to_markdown",
+        }),
+        "pdf_metadata" => Some(ToolRoute::PyHostDocuments {
+            method: "pdf.metadata",
+        }),
+        "pptx_read" => Some(ToolRoute::PyHostDocuments {
+            method: "pptx.read",
+        }),
+        "pptx_create" => Some(ToolRoute::PyHostDocuments {
+            method: "pptx.create",
+        }),
+        "docx_read" => Some(ToolRoute::PyHostDocuments {
+            method: "docx.read",
+        }),
+        "docx_create" => Some(ToolRoute::PyHostDocuments {
+            method: "docx.create",
+        }),
+        "doc_extract" => Some(ToolRoute::PyHostDocuments {
+            method: "doc.extract",
+        }),
+
+        // ── Out-of-process `tofu-pyhost` opt-in third-party Python plugins ────
+        "plugin_list" | "plugin_call" => Some(ToolRoute::PyHostPlugins),
+        n if n.starts_with("plugin__") || n.starts_with("trading_") => {
+            Some(ToolRoute::PyHostPlugins)
+        }
+
+        // Generic `<domain>__<op>` escape hatch for any pure-Rust domain CLI.
+        n if n.starts_with("project__") => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Project,
+            op: "dispatch",
+        }),
+        n if n.starts_with("browser__") => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Browser,
+            op: "dispatch",
+        }),
+        n if n.starts_with("knowledge__") => Some(ToolRoute::DomainCli {
+            domain: DomainKind::KnowledgeStudio,
+            op: "dispatch",
+        }),
+        n if n.starts_with("paper__") => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Paper,
+            op: "dispatch",
+        }),
+        n if n.starts_with("research__") => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Research,
+            op: "dispatch",
+        }),
+        n if n.starts_with("media__") => Some(ToolRoute::DomainCli {
+            domain: DomainKind::MediaStudio,
+            op: "dispatch",
+        }),
+        n if n.starts_with("channels__") || n.starts_with("router__") => {
+            Some(ToolRoute::DomainCli {
+                domain: DomainKind::ChannelsRouter,
+                op: "dispatch",
+            })
+        }
+        n if n.starts_with("orchestration__") => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Orchestration,
+            op: "dispatch",
+        }),
+        n if n.starts_with("swarm__") => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Swarm,
+            op: "dispatch",
+        }),
+        n if n.starts_with("node__") || n.starts_with("desktop__") => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Node,
+            op: "dispatch",
+        }),
+        _ => None,
+    }
+}
+
+/// Canonical parameter schemas used by `tool_repair::parse_and_repair_tool_arguments`
+/// to coerce types and reject missing required parameters before effect entry.
+pub fn builtin_tool_schemas() -> HashMap<String, Value> {
+    let mut map = HashMap::new();
+    map.insert(
+        "read_file".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "start_line": {"type": "integer"},
+                "end_line": {"type": "integer"},
+                "limit": {"type": "integer"},
+                "max_bytes": {"type": "integer"}
+            },
+            "required": ["path"]
+        }),
+    );
+    map.insert(
+        "write_file".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+                "append": {"type": "boolean"},
+                "overwrite": {"type": "boolean"}
+            },
+            "required": ["path", "content"]
+        }),
+    );
+    map.insert(
+        "edit_file".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "target": {"type": "string"},
+                "replacement": {"type": "string"},
+                "replace_all": {"type": "boolean"},
+                "edits": {"type": "array"}
+            }
+        }),
+    );
+    map.insert(
+        "multi_edit".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "edits": {"type": "array"}
+            },
+            "required": ["edits"]
+        }),
+    );
+    map.insert(
+        "delete_file".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"}
+            },
+            "required": ["path"]
+        }),
+    );
+    map.insert(
+        "move_file".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "source": {"type": "string"},
+                "destination": {"type": "string"},
+                "overwrite": {"type": "boolean"}
+            },
+            "required": ["source", "destination"]
+        }),
+    );
+    map.insert(
+        "apply_patch".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "patch": {"type": "string"}
+            },
+            "required": ["patch"]
+        }),
+    );
+    map.insert(
+        "run_command".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "cwd": {"type": "string"},
+                "timeout_seconds": {"type": "number"}
+            },
+            "required": ["command"]
+        }),
+    );
+    map.insert(
+        "grep_search".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "path": {"type": "string"},
+                "case_insensitive": {"type": "boolean"},
+                "max_results": {"type": "integer"}
+            },
+            "required": ["query"]
+        }),
+    );
+    map.insert(
+        "glob".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string"},
+                "path": {"type": "string"}
+            },
+            "required": ["pattern"]
+        }),
+    );
+    map.insert(
+        "web_search".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "max_results": {"type": "integer"}
+            },
+            "required": ["query"]
+        }),
+    );
+    map.insert(
+        "web_fetch".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "max_chars": {"type": "integer"}
+            },
+            "required": ["url"]
+        }),
+    );
+    map.insert(
+        "pdf_extract".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "start_page": {"type": "integer"},
+                "end_page": {"type": "integer"}
+            },
+            "required": ["path"]
+        }),
+    );
+    map.insert(
+        "pptx_create".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "slides": {"type": "array"}
+            },
+            "required": ["path", "slides"]
+        }),
+    );
+    map.insert(
+        "docx_create".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "paragraphs": {"type": "array"}
+            },
+            "required": ["path"]
+        }),
+    );
+    map.insert(
+        "ask_human".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "response_type": {"type": "string"},
+                "options": {"type": "array"}
+            },
+            "required": ["question"]
+        }),
+    );
+    map.insert(
+        "todo_write".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "items": {"type": "array"}
+            },
+            "required": ["items"]
+        }),
+    );
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_routes_every_domain_and_separates_effect_classes() {
+        assert_eq!(effect_class_for_tool("read_file"), EffectClass::ReadOnly);
+        assert_eq!(effect_class_for_tool("pdf_extract"), EffectClass::ReadOnly);
+        assert_eq!(effect_class_for_tool("pptx_read"), EffectClass::ReadOnly);
+        assert_eq!(effect_class_for_tool("pptx_create"), EffectClass::Mutating);
+        assert_eq!(effect_class_for_tool("docx_create"), EffectClass::Mutating);
+        assert_eq!(effect_class_for_tool("plugin_list"), EffectClass::ReadOnly);
+        assert_eq!(effect_class_for_tool("plugin_call"), EffectClass::Mutating);
+        assert_eq!(
+            effect_class_for_tool("trading_order"),
+            EffectClass::Mutating
+        );
+        assert_eq!(effect_class_for_tool("git_status"), EffectClass::ReadOnly);
+        assert_eq!(effect_class_for_tool("apply_patch"), EffectClass::Mutating);
+        assert_eq!(effect_class_for_tool("unknown_tool"), EffectClass::Mutating);
+
+        assert_eq!(
+            route_for_tool("browser_navigate"),
+            Some(ToolRoute::DomainCli {
+                domain: DomainKind::Browser,
+                op: "navigate"
+            })
+        );
+        assert_eq!(
+            route_for_tool("pdf_to_markdown"),
+            Some(ToolRoute::PyHostDocuments {
+                method: "pdf.to_markdown"
+            })
+        );
+        assert_eq!(
+            route_for_tool("plugin__trading_quote"),
+            Some(ToolRoute::PyHostPlugins)
+        );
+        assert_eq!(
+            route_for_tool("slides_create"),
+            Some(ToolRoute::DomainCli {
+                domain: DomainKind::MediaStudio,
+                op: "slides_render"
+            })
+        );
+        assert_eq!(
+            route_for_tool("paper_search"),
+            Some(ToolRoute::DomainCli {
+                domain: DomainKind::Paper,
+                op: "paper_search"
+            })
+        );
+        assert_eq!(
+            route_for_tool("knowledge_search"),
+            Some(ToolRoute::DomainCli {
+                domain: DomainKind::KnowledgeStudio,
+                op: "knowledge_search"
+            })
+        );
+        assert_eq!(
+            route_for_tool("desktop_action"),
+            Some(ToolRoute::DomainCli {
+                domain: DomainKind::Node,
+                op: "action"
+            })
+        );
+    }
+}

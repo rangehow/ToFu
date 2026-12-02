@@ -1625,6 +1625,8 @@ pub fn tool_read_artifact(
 
     let Some(key) = args
         .get("key")
+        .or_else(|| args.get("artifact_id"))
+        .or_else(|| args.get("artifactId"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())

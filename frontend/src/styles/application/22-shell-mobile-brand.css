@@ -8,7 +8,7 @@
    而不是退回通用的 52/40px 图标——那正是 dark/light 此前的退化形态。
    三主题共用,不带 [data-theme] 前缀。 */
 @media(max-width:768px){
-  .welcome-icon{width:84px;height:84px;margin-bottom:18px}
+  .welcome-icon{width:84px;height:84px;margin-bottom:var(--space-5)}
 }
 @media(max-width:480px){
   .welcome-icon{width:68px;height:68px;margin-bottom:var(--space-3)}

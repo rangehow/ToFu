@@ -22,12 +22,16 @@ use crate::auth::AuthContext;
 use crate::routes::router::global_router_conversation_id;
 use crate::routes::{
     now_millis, parse_json_body, percent_decode_path, percent_decode_segment, query_param,
-    random_hex, require_owner_id, v4_bad_request, v4_conditional_read_response, v4_json_response,
-    v4_problem_with_code, v4_problem_with_headers, v4_storage_problem, v4_unauthorized,
-    NativeRoutes, RouteStorageError,
+    random_hex, require_owner_id, sha256_hex, v4_bad_request, v4_conditional_read_response,
+    v4_json_response, v4_problem_with_code, v4_problem_with_headers, v4_storage_problem,
+    v4_unauthorized, NativeRoutes, RouteStorageError,
 };
-use crate::BoxBody;
-use http::header::{HeaderValue, RETRY_AFTER};
+use crate::{full_body, BoxBody};
+use bytes::Bytes;
+use http::header::{
+    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE,
+    RETRY_AFTER,
+};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -54,6 +58,7 @@ enum ChannelRoute {
     UpdateThread(&'static str, String),
     Outbox,
     OutboxDiscard(String),
+    OutboxAttachment(String, usize),
     Audit,
 }
 
@@ -75,6 +80,19 @@ fn match_route(path: &str) -> Option<ChannelRoute> {
                 return Some(ChannelRoute::OutboxDiscard(percent_decode_segment(
                     raw_item_id,
                 )?));
+            }
+        }
+        if let Some((raw_item_id, raw_idx)) = rest.split_once("/attachments/") {
+            if !raw_item_id.is_empty()
+                && !raw_item_id.contains('/')
+                && !raw_idx.is_empty()
+                && raw_idx.bytes().all(|b| b.is_ascii_digit())
+            {
+                let idx = raw_idx.parse::<usize>().ok()?;
+                return Some(ChannelRoute::OutboxAttachment(
+                    percent_decode_segment(raw_item_id)?,
+                    idx,
+                ));
             }
         }
         return None;
@@ -188,6 +206,13 @@ pub(crate) async fn handle(
                 return None;
             }
             Some(handle_discard_outbox(routes, &item_id, method, path, principal, request_id).await)
+        }
+        ChannelRoute::OutboxAttachment(item_id, index) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            handle_outbox_attachment(routes, &item_id, index, method, path, principal, request_id)
+                .await
         }
         ChannelRoute::Audit => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -1468,6 +1493,223 @@ async fn handle_discard_outbox(
         Ok(view) => v4_json_response(method, StatusCode::OK, &view, request_id),
         Err(msg) => channel_error(method, "invalid_outbox_item", msg, path, request_id),
     }
+}
+
+fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0;
+    while i + 1 < vals.len() {
+        let a = vals[i];
+        let b = vals[i + 1];
+        out.push((a << 2) | (b >> 4));
+        if i + 2 < vals.len() {
+            let c = vals[i + 2];
+            out.push((b << 4) | (c >> 2));
+            if i + 3 < vals.len() {
+                let d = vals[i + 3];
+                out.push((c << 6) | d);
+            }
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+async fn handle_outbox_attachment(
+    routes: &NativeRoutes,
+    item_id: &str,
+    index: usize,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let outbox_key = format!("u{owner_id}/outbox/{item_id}");
+    let item = match store_get(routes, &outbox_key).await {
+        Ok((Some(val), _)) => val,
+        Ok((None, _)) => {
+            return Some(channel_error(
+                method,
+                "not_found",
+                "No original image at that position of the outbox item",
+                path,
+                request_id,
+            ));
+        }
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    let records = item
+        .get("attachments")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let Some(record) = records.get(index).and_then(Value::as_object) else {
+        return Some(channel_error(
+            method,
+            "not_found",
+            "No original image at that position of the outbox item",
+            path,
+            request_id,
+        ));
+    };
+    if record.get("kind").and_then(Value::as_str) != Some("image")
+        || !record.get("renditionOf").is_none_or(Value::is_null)
+    {
+        return Some(channel_error(
+            method,
+            "not_found",
+            "No original image at that position of the outbox item",
+            path,
+            request_id,
+        ));
+    }
+    let Some(source) = record.get("source").and_then(Value::as_object) else {
+        return Some(channel_error(
+            method,
+            "attachment_unavailable",
+            &format!(
+                "{} has no readable source",
+                record.get("name").and_then(Value::as_str).unwrap_or("")
+            ),
+            path,
+            request_id,
+        ));
+    };
+    // Workspace-path attachments require Python's no-follow file_snapshot verification.
+    if source.contains_key("path") {
+        return None;
+    }
+    let Some(artifact_id) = source.get("artifact").and_then(Value::as_str) else {
+        return Some(channel_error(
+            method,
+            "attachment_unavailable",
+            &format!(
+                "{} has no readable source",
+                record.get("name").and_then(Value::as_str).unwrap_or("")
+            ),
+            path,
+            request_id,
+        ));
+    };
+    let expected_conv = source
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut art_payload = Map::new();
+    art_payload.insert(
+        "artifact_id".to_owned(),
+        Value::String(artifact_id.to_owned()),
+    );
+    art_payload.insert("include_content".to_owned(), Value::Bool(true));
+    let art_row = match routes.query("artifact.get", art_payload).await {
+        Ok(Value::Object(obj)) => obj,
+        Ok(_) => {
+            return Some(channel_error(
+                method,
+                "attachment_not_found",
+                &format!("Artifact {artifact_id} is not a published artifact of this conversation"),
+                path,
+                request_id,
+            ));
+        }
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    let art_conv = art_row.get("conv_id").and_then(Value::as_str).unwrap_or("");
+    if art_conv.is_empty() || (!expected_conv.is_empty() && art_conv != expected_conv) {
+        return Some(channel_error(
+            method,
+            "attachment_not_found",
+            &format!("Artifact {artifact_id} is not a published artifact of this conversation"),
+            path,
+            request_id,
+        ));
+    }
+    let mut conv_payload = Map::new();
+    conv_payload.insert("conv_id".to_owned(), Value::String(art_conv.to_owned()));
+    conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    conv_payload.insert("include_messages".to_owned(), Value::Bool(false));
+    match routes.query("conversation.get", conv_payload).await {
+        Ok(Value::Object(_)) => {}
+        Ok(_) => {
+            return Some(channel_error(
+                method,
+                "attachment_not_found",
+                &format!("Artifact {artifact_id} is not a published artifact of this conversation"),
+                path,
+                request_id,
+            ));
+        }
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
+    let raw_content = art_row.get("content").and_then(Value::as_str).unwrap_or("");
+    let b64 = match raw_content.split_once(";base64,") {
+        Some((_, rest)) => rest,
+        None => raw_content,
+    };
+    let Some(bytes) = decode_base64_bytes(b64) else {
+        // Non-base64 / complex artifact encoding falls through cleanly to Python.
+        return None;
+    };
+    let expected_sha = record.get("sha256").and_then(Value::as_str).unwrap_or("");
+    if sha256_hex(&bytes) != expected_sha {
+        return Some(channel_error(
+            method,
+            "attachment_changed",
+            &format!(
+                "{} changed after it was queued; send it again",
+                record.get("name").and_then(Value::as_str).unwrap_or("")
+            ),
+            path,
+            request_id,
+        ));
+    }
+    let mime = record
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("application/octet-stream");
+    let len = bytes.len();
+    let body = if *method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from(bytes))
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    if let Ok(val) = HeaderValue::from_str(mime) {
+        resp.headers_mut().insert(CONTENT_TYPE, val);
+    }
+    resp.headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(len));
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    resp.headers_mut()
+        .insert(CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
+    resp.headers_mut().insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    Some(resp)
 }
 
 async fn handle_audit(

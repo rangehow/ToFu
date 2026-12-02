@@ -41,24 +41,19 @@ def call_configured_fallback(
         tid = task_log_tag(task['id'])
         e = error
         err_str = str(e)[:_ERR_BODY_LIMIT]
-        # ── Fallback: switch to configured fallback model ──
-        # Build a short, typed reason string from the original exception so
-        # the UI can show *why* the fallback fired (kind + detail) instead
-        # of an opaque "primary failed" message.
         from lib.error_envelope import from_exception as _from_exc
+        from lib.tasks_pkg.segments import _rust_bridge
 
         _fb_envelope = _from_exc(
             e, model=original_model, context='fallback-trigger', source='llm-stream'
         )
         _fb_kind = _errors.fallback_reason_kind(e, _fb_envelope)
-        _fb_detail = (_fb_envelope.get('detail') or err_str).strip()
-        _fb_reason = f'{_fb_kind}: {_fb_detail}' if _fb_detail else _fb_kind
+        _fb_reason = str(_rust_bridge.call(
+            'llm_fallback.build_fallback_reason',
+            {'kind': str(_fb_kind or ''), 'detail': str(_fb_envelope.get('detail') or err_str)},
+            sanitize=True,
+        ))
 
-        # Notify via phase event (transient UI status, does NOT pollute
-        # assistantMsg.content).  The done event already carries
-        # fallbackModel / fallbackFrom / fallbackReason for the persistent badge.
-        # Publish the decision before streaming so live and reloaded clients can
-        # explain a long-running fallback. Clear the stamp if no reply is produced.
         from . import _switch
         if isinstance(e, ModelRefusalError):
             _switch.stamp_model_switch(
@@ -71,12 +66,6 @@ def call_configured_fallback(
             _switch.stamp_model_switch(
                 task, source=original_model, destination=fallback_model,
                 kind=_fb_kind, reason=_fb_reason, round_num=round_num)
-        # A model fallback is a significant state change — record it in the
-        # audit trail so the optimizer/operator can see WHICH model failed,
-        # how often, and why (the analyzer already mines 'model_fallback').
-        # The fallback itself is self-recovering, so the log line is WARNING
-        # WITHOUT a traceback (the originating error was already logged with
-        # exc_info just above); a traceback here would imply an unhandled bug.
         log.audit_log(
             'model_fallback',
             old=original_model,
@@ -94,11 +83,6 @@ def call_configured_fallback(
             _fb_reason[:200],
         )
         if _fb_kind == 'content_filter':
-            # Remember the refused request's history: the NEXT request returns
-            # to the primary; only this attempt's own appended tool rows stay
-            # on the fallback after that one probe
-            # (_switch.retry_primary_for_messages). A refusal that happened ON
-            # the return probe marks this episode's probe as spent.
             _switch.record_refused_history(task, messages)
 
         fallback_body, _vision_fallback_from = _requests.prepare_fallback_body(
@@ -196,12 +180,6 @@ def call_configured_fallback(
                 fallback_from=original_model,
             )
 
-            # A refusal fallback stays on the fallback model for the rest of
-            # this turn: the loop keeps rs.model on the fallback, so the next
-            # round dispatches there directly instead of paying another
-            # refused attempt and a fresh primary cache write. Those rounds
-            # rebuild reasoning intent from preset/thinking_enabled, so the
-            # round's own choice is kept (a Default depth stays Default).
             return {
                 'assistant_msg': assistant_msg,
                 'finish_reason': finish_reason,
@@ -235,9 +213,6 @@ def call_configured_fallback(
                 e2,
                 exc_info=True,
             )
-            # A fallback request has the same local recovery rights as the
-            # primary. If compaction reveals a different upstream error,
-            # continue with ordinary rescue policy.
             recovered, e2, fallback_body = _recovery.recover_oversized_request(
                 task,
                 fallback_body,
@@ -283,9 +258,6 @@ def call_configured_fallback(
 
             if isinstance(e2, ModelRefusalError):
                 e2.model = fallback_model
-                # Some providers report a refusal in an error frame rather than
-                # as a verified finish. It is still the fallback's terminal
-                # evidence; do not hide it behind the first availability error.
                 if not getattr(e2, '_round_attempt_retired', False):
                     from lib.tasks_pkg.round_retry import retire_round_attempt
                     retire_round_attempt(task, round_num, on_tool_call_ready,
@@ -297,9 +269,6 @@ def call_configured_fallback(
                     preset='medium', thinking_enabled=True, round_num=round_num,
                 )
 
-            # A policy or invalid-image rejection from the fallback is the
-            # terminal evidence, not permission to replay it through the pool.
-            # Apply the same classifier/settlement as the primary attempt.
             settled = _errors.settle_content_rejection(
                 task, e2, model=fallback_model, round_num=round_num,
                 preset='medium', thinking_enabled=True,
@@ -349,10 +318,6 @@ def call_configured_fallback(
                 )
                 if _rescue is not None:
                     return _rescue
-            # The configured fallback produced NOTHING — clear the
-            # decision-time stamp. done/persist read these fields to claim a
-            # fallback happened; claiming one that failed is a lie. (A
-            # successful pool-rescue above re-stamps with its own values.)
             _errors._clear_failed_fallback_stamp(task)
             logger.warning(
                 '[%s] 🛑 Both %s and fallback %s failed — settling normal '

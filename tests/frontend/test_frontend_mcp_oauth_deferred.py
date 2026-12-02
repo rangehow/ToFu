@@ -39,7 +39,7 @@ INDEX_HTML = ROOT / 'index.html'
 MAIN_JS = pathlib.Path(runtime_section_path('main.js'))
 PRELUDE = ROOT / 'frontend/src/runtime/sections/_prelude.js'
 I18N = ROOT / 'frontend' / 'src' / 'i18n' / 'index.ts'
-ONBOARDING = pathlib.Path(runtime_section_path('onboarding.js'))
+ONBOARDING = ROOT / 'frontend' / 'src' / 'surfaces' / 'onboarding' / 'index.ts'
 MCP_HTML = ROOT / 'static' / 'settings_panels' / 'mcp.html'
 OAUTH_HTML = ROOT / 'static' / 'settings_panels' / 'oauth.html'
 
@@ -142,11 +142,13 @@ def test_entry_stubs_in_loader_table():
 # 3. programmatic callers of the entry points stay gated
 # ---------------------------------------------------------------------------
 def test_programmatic_openers_stay_gated():
-    ob = ONBOARDING.read_text()
-    assert "typeof runtimeScope.openSettings !== 'function'" in ob and \
-           "typeof runtimeScope.switchSettingsTab === 'function'" in ob and \
-           "typeof runtimeScope._oauthLogin === 'function'" in ob, (
-        'onboarding.js must keep openSettings/switchSettingsTab gated')
+    ob = ONBOARDING.read_text(encoding='utf-8')
+    assert "getFeatureBinding('openSettings')" in ob and \
+           "typeof fn !== 'function'" in ob and \
+           "getFeatureBinding('switchSettingsTab')" in ob and \
+           "getFeatureBinding('_oauthLogin')" in ob and \
+           "typeof fn === 'function'" in ob, (
+        'onboarding surface must keep openSettings/switchSettingsTab/_oauthLogin gated')
 
 
 # ---------------------------------------------------------------------------

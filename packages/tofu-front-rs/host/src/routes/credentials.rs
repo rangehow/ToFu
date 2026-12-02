@@ -79,6 +79,12 @@ pub(crate) async fn handle(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    if path == "/api/v4/credentials" {
+        if !matches!(method, &Method::GET | &Method::HEAD) {
+            return None;
+        }
+        return handle_list_vault_credentials(routes, method, headers, principal, request_id).await;
+    }
     if path == "/api/v4/keys/whoami" {
         if !matches!(method, &Method::GET | &Method::HEAD) {
             return None;
@@ -117,6 +123,110 @@ pub(crate) async fn handle(
         };
     }
     None
+}
+
+fn is_managed_vault_name(name: &str) -> bool {
+    let normalized = name.trim().to_ascii_lowercase();
+    if normalized.starts_with("channel.") {
+        return true;
+    }
+    if let Some(rest) = normalized.strip_prefix("skill.") {
+        // Matches `lib/skills/automation/source_records.py:is_managed_source_credential`
+        // (`^[0-9a-f]{24}_[0-9a-f]{32}$`).
+        if let Some((prefix, suffix)) = rest.split_once('_') {
+            if prefix.len() == 24
+                && suffix.len() == 32
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn handle_list_vault_credentials(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let instance = "/api/v4/credentials";
+    if require_owner_id(principal).is_none() {
+        return Some(v4_unauthorized(method, instance, request_id));
+    }
+    let vault_path = routes.config_dir().join("credentials_vault.json");
+    let legacy_secrets_dir = routes
+        .data_dir()
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join(".secrets"));
+    let result = tokio::task::spawn_blocking(move || -> Option<Vec<Value>> {
+        let entries_map: Map<String, Value> = match std::fs::read_to_string(&vault_path) {
+            Ok(text) => {
+                let parsed: Value = serde_json::from_str(&text).ok()?;
+                parsed
+                    .as_object()
+                    .and_then(|o| o.get("entries"))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default()
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Map::new(),
+            Err(_) => return None,
+        };
+        // If legacy .secrets/ files exist and have not yet been imported into the vault,
+        // fall through to Python so `_bootstrap()` can Fernet-encrypt and import them.
+        if let Some(secrets_dir) = legacy_secrets_dir {
+            let legacy_gh = secrets_dir.join("github_token");
+            if legacy_gh.is_file() && !entries_map.contains_key("github_token") {
+                return None;
+            }
+            let legacy_pypi = secrets_dir.join("pypirc");
+            if legacy_pypi.is_file() && !entries_map.contains_key("pypi_token") {
+                return None;
+            }
+        }
+        let mut rows = Vec::new();
+        for (name, raw_row) in &entries_map {
+            if is_managed_vault_name(name) {
+                continue;
+            }
+            let Some(row) = raw_row.as_object() else {
+                continue;
+            };
+            let hint = row
+                .get("hint")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("****");
+            let note = row.get("note").and_then(Value::as_str).unwrap_or("");
+            let created_at = row.get("created_at").and_then(Value::as_f64).unwrap_or(0.0);
+            let updated_at = row.get("updated_at").and_then(Value::as_f64).unwrap_or(0.0);
+            rows.push(json!({
+                "created_at": created_at,
+                "hint": hint,
+                "name": name,
+                "note": note,
+                "updated_at": updated_at,
+            }));
+        }
+        Some(rows)
+    })
+    .await
+    .ok()??;
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({ "credentials": result }),
+        request_id,
+    ))
 }
 
 fn handle_whoami(

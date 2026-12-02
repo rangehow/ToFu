@@ -237,6 +237,66 @@
       border: 1px solid #3f372e;
     }
 
+    /* Zero-Hallucination Proof Inspector */
+    .proof-shell {
+      border-radius: var(--radius-lg); border: 1px solid var(--border);
+      background: var(--paper-card); box-shadow: var(--shadow-card); overflow: hidden;
+    }
+    .proof-bar {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+      gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--border);
+      background: linear-gradient(180deg, rgba(184, 134, 58, 0.08), transparent);
+    }
+    .proof-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .proof-pane { padding: 22px 24px; font-size: 13.5px; line-height: 1.72; }
+    .proof-pane + .proof-pane { border-left: 1px solid var(--border); background: #fffdf9; }
+    .proof-label {
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
+      border-radius: 999px; font-family: var(--font-mono); font-size: 11px; font-weight: 700;
+      margin-bottom: 12px;
+    }
+    .proof-label.bad { background: rgba(166, 52, 46, 0.12); color: #9a2f2a; }
+    .proof-label.good { background: rgba(45, 114, 79, 0.12); color: var(--sage); }
+    .mark-bad {
+      background: rgba(166, 52, 46, 0.14); color: #8c2620;
+      border-bottom: 2px wavy #b83b34; padding: 1px 4px; border-radius: 4px;
+    }
+    .mark-good {
+      background: rgba(45, 114, 79, 0.12); color: #1d5a3b;
+      border-bottom: 2px solid var(--sage); padding: 1px 4px; border-radius: 4px;
+    }
+    .proof-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+    .proof-chip {
+      font-family: var(--font-mono); font-size: 11px; padding: 4px 8px;
+      border-radius: 6px; border: 1px solid var(--border); background: var(--paper-alt);
+      color: var(--ink-secondary);
+    }
+    .proof-chip.ok { border-color: rgba(45, 114, 79, 0.35); background: rgba(45, 114, 79, 0.08); color: var(--sage); }
+    .proof-chip.fail { border-color: rgba(166, 52, 46, 0.35); background: rgba(166, 52, 46, 0.08); color: #9a2f2a; }
+
+    /* Interactive Lab Quote & ROI Estimator */
+    .lab-calc {
+      margin-top: 22px; background: var(--paper-card); border: 1px solid rgba(184, 134, 58, 0.48);
+      border-radius: var(--radius-lg); padding: 24px 26px; box-shadow: var(--shadow-card);
+      display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 24px; align-items: center;
+    }
+    .lab-calc-controls { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 14px; }
+    .calc-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .calc-label { font-size: 12px; font-weight: 700; color: var(--ink-muted); margin-right: 4px; }
+    .calc-pill {
+      border: 1px solid var(--border); background: var(--paper-alt); color: var(--ink-secondary);
+      border-radius: 999px; padding: 5px 12px; font-family: var(--font-mono); font-size: 12px;
+      cursor: pointer; font-weight: 600;
+    }
+    .calc-pill.active { background: var(--walnut); color: #f6eedf; border-color: var(--walnut); }
+    .lab-calc-out {
+      background: var(--walnut); color: #f6eedf; border-radius: var(--radius-md);
+      padding: 20px 22px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .lab-calc-total { font-size: 32px; font-weight: 800; letter-spacing: -0.03em; color: var(--brass-bright); font-variant-numeric: tabular-nums; }
+    .lab-calc-meta { font-size: 12.5px; color: #cfc3b2; }
+    .lab-calc-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+
     /* FAQ */
     .faq-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
     .faq-item { background: var(--paper-card); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 18px 20px; }
@@ -247,7 +307,8 @@
     .footer-inner { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; align-items: center; }
 
     @media (max-width: 900px) {
-      .hero-grid, .pricing-grid, .grid-2, .faq-grid { grid-template-columns: 1fr; }
+      .hero-grid, .pricing-grid, .grid-2, .faq-grid, .proof-grid, .lab-calc { grid-template-columns: 1fr; }
+      .proof-pane + .proof-pane { border-left: none; border-top: 1px solid var(--border); }
       .nav-links { display: none; }
       .office-floor { grid-template-columns: 1fr; }
     }
@@ -464,6 +525,59 @@
       </div>
     </section>
 
+    <section id="proof">
+      <div class="container">
+        <div class="section-head">
+          <h2>
+            <span class="en">See the Zero-Hallucination Gate in action</span>
+            <span class="zh">亲眼看看：裸大模型草稿 vs ToFu 硬门禁核验成品</span>
+          </h2>
+          <p>
+            <span class="en">Every citation is resolved against OpenAlex/Crossref PIDs and every metric is traced to a real experiment artifact before export.</span>
+            <span class="zh">每一条引文必须通过 OpenAlex/Crossref 实名 DOI 校验，每一个实验数字必须回溯到真实日志，否则代码级门禁直接拒签。</span>
+          </p>
+        </div>
+
+        <div class="proof-shell">
+          <div class="proof-bar">
+            <strong style="font-size:13px; color:var(--walnut);">
+              <span class="en">Sample: NeurIPS / ACL Ablation &amp; Related Work Verification</span>
+              <span class="zh">实测样例：顶会论文消融实验与相关工作核验</span>
+            </strong>
+            <span style="font-family:var(--font-mono); font-size:11.5px; color:var(--ink-muted);">
+              SHA-256 · rcpt_9f41e8c2 · Ed25519 Local Gate
+            </span>
+          </div>
+          <div class="proof-grid">
+            <div class="proof-pane">
+              <span class="proof-label bad"><span class="en">✕ RAW LLM CHAT DRAFT (3 FATAL REJECTIONS)</span><span class="zh">✕ 裸大模型对话草稿（3 处致命拒稿雷区）</span></span>
+              <p>
+                <span class="en">Prior work by <span class="mark-bad">Zhang et al. (NeurIPS 2024, "Adaptive Sparse Routing")</span> showed that routing reduces latency. In our evaluation, ToFu improves exact match by <span class="mark-bad">+6.8% over baseline</span> while cutting cost by <span class="mark-bad">48.2%</span> across all benchmarks.</span>
+                <span class="zh">先前研究 <span class="mark-bad">Zhang et al. (NeurIPS 2024, "Adaptive Sparse Routing")</span> 指出动态路由可降低延迟。在我们的评测中，本方法在所有基准上将准确率提升 <span class="mark-bad">+6.8%</span>，同时节省 <span class="mark-bad">48.2%</span> 成本。</span>
+              </p>
+              <div class="proof-chips">
+                <span class="proof-chip fail">✕ Citation not found in OpenAlex / Crossref</span>
+                <span class="proof-chip fail">✕ "+6.8%" absent from eval logs</span>
+                <span class="proof-chip fail">✕ Overfull \hbox (+14.2pt) on page 6</span>
+              </div>
+            </div>
+            <div class="proof-pane">
+              <span class="proof-label good"><span class="en">✓ TOFU STUDIO GATE-VERIFIED (PUBLISH-READY)</span><span class="zh">✓ TOFU STUDIO 硬门禁核验成品（可直接投稿）</span></span>
+              <p>
+                <span class="en">Building on mixture-of-experts routing <span class="mark-good">(Fedus et al., JMLR 2022 · DOI:10.5555/3586589)</span>, our deterministic overflow improves pass@1 by <span class="mark-good">+4.1% (78.4 → 82.5, n=500)</span> and reduces median latency by <span class="mark-good">31.6%</span>.</span>
+                <span class="zh">基于专家路由工作 <span class="mark-good">(Fedus et al., JMLR 2022 · DOI:10.5555/3586589)</span>，我们的确定性溢出策略将 pass@1 提升 <span class="mark-good">+4.1%（78.4 → 82.5，n=500）</span>，并将中位延迟降低 <span class="mark-good">31.6%</span>。</span>
+              </p>
+              <div class="proof-chips">
+                <span class="proof-chip ok">✓ OpenAlex PID Verified</span>
+                <span class="proof-chip ok">✓ Traced: results/ablation.json#L42</span>
+                <span class="proof-chip ok">✓ Official LaTeX 0 overflow</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section id="compare">
       <div class="container">
         <div class="section-head">
@@ -596,6 +710,50 @@
           </div>
         </div>
 
+        <div class="lab-calc" id="labCalc">
+          <div>
+            <span class="card-tag"><span class="en">Research Lab &amp; Grant Estimator</span><span class="zh">高校课题组采购与科研经费测算</span></span>
+            <h3 style="margin:0 0 6px; font-family:var(--font-serif); font-size:21px; color:var(--walnut);">
+              <span class="en">Instant institutional quote — ready for university reimbursement</span>
+              <span class="zh">30 秒生成课题组正式报价单，直接用于高校经费报销</span>
+            </h3>
+            <p style="margin:0; font-size:13.5px; color:var(--ink-secondary);">
+              <span class="en">Deploy offline on your lab GPU cluster with Ed25519 keys. Zero unpublished papers leave your intranet.</span>
+              <span class="zh">离线 Ed25519 授权部署在实验室 GPU 服务器，未发表手稿与实验数据 100% 留在校园内网。</span>
+            </p>
+            <div class="lab-calc-controls">
+              <div class="calc-group">
+                <span class="calc-label"><span class="en">Seats</span><span class="zh">席位</span></span>
+                <button type="button" class="calc-pill" data-calc-seats="10">10</button>
+                <button type="button" class="calc-pill active" data-calc-seats="25">25</button>
+                <button type="button" class="calc-pill" data-calc-seats="50">50</button>
+                <button type="button" class="calc-pill" data-calc-seats="100">100</button>
+              </div>
+              <div class="calc-group">
+                <span class="calc-label"><span class="en">Term</span><span class="zh">年限</span></span>
+                <button type="button" class="calc-pill active" data-calc-years="1">1Y</button>
+                <button type="button" class="calc-pill" data-calc-years="2">2Y -10%</button>
+                <button type="button" class="calc-pill" data-calc-years="3">3Y -15%</button>
+              </div>
+            </div>
+          </div>
+          <div class="lab-calc-out">
+            <div style="font-family:var(--font-mono); font-size:11px; text-transform:uppercase; letter-spacing:0.08em; color:#cfc3b2;">
+              <span class="en">ESTIMATED INSTITUTIONAL LICENSE</span><span class="zh">课题组预估授权总价</span>
+            </div>
+            <div class="lab-calc-total" id="calcTotal">$2,900</div>
+            <div class="lab-calc-meta" id="calcMeta">25 seats · 1 yr · ~$10/seat/mo · Unlimited GPU nodes</div>
+            <div class="lab-calc-actions">
+              <button type="button" class="btn btn-primary btn-sm" id="copyLabQuoteBtn">
+                <span class="en">Copy Formal Quote</span><span class="zh">复制正式报价单</span>
+              </button>
+              <a class="btn btn-ghost btn-sm" href="./lab-brief.html" style="border-color:rgba(246,238,223,0.3); color:#f6eedf;">
+                <span class="en">1-Page Printable Brief →</span><span class="zh">1 页可打印采购说明书 →</span>
+              </a>
+            </div>
+          </div>
+        </div>
+
         <div class="addon-bar">
           <div>
             <strong><span class="en">Zero-Config Credit Packs (Optional Add-On)</span><span class="zh">零配置「开机即用」积分包（可选叠加）</span></strong>
@@ -688,16 +846,72 @@
       const curUsd = document.getElementById('curUsd');
       const curCny = document.getElementById('curCny');
 
+      let calcSeats = 25;
+      let calcYears = 1;
+      const calcTotal = document.getElementById('calcTotal');
+      const calcMeta = document.getElementById('calcMeta');
+      const copyLabQuoteBtn = document.getElementById('copyLabQuoteBtn');
+
+      function updateLabCalc() {
+        const cur = root.dataset.currency || 'usd';
+        const lang = root.dataset.lang || 'en';
+        const extra = Math.max(0, calcSeats - 25);
+        const annual = (cur === 'cny' ? 19800 : 2900) + extra * (cur === 'cny' ? 590 : 89);
+        const disc = calcYears >= 3 ? 15 : calcYears === 2 ? 10 : 0;
+        const total = Math.round(annual * calcYears * (1 - disc / 100));
+        const perSeatMo = Math.round(total / (calcSeats * calcYears * 12));
+        const sym = cur === 'cny' ? '¥' : '$';
+        if (calcTotal) calcTotal.textContent = sym + total.toLocaleString();
+        if (calcMeta) {
+          calcMeta.textContent = lang === 'zh'
+            ? `${calcSeats} 席 · ${calcYears} 年授权 · 折合 ${sym}${perSeatMo}/人/月 · 不限 GPU/SSH 节点`
+            : `${calcSeats} seats · ${calcYears} yr term · ~${sym}${perSeatMo}/seat/mo · Unlimited GPU nodes`;
+        }
+      }
+
       function setLang(lang) {
         root.dataset.lang = lang;
         root.lang = lang === 'zh' ? 'zh-CN' : 'en';
         langEn.classList.toggle('active', lang === 'en');
         langZh.classList.toggle('active', lang === 'zh');
+        updateLabCalc();
       }
       function setCurrency(cur) {
         root.dataset.currency = cur;
         curUsd.classList.toggle('active', cur === 'usd');
         curCny.classList.toggle('active', cur === 'cny');
+        updateLabCalc();
+      }
+
+      document.querySelectorAll('[data-calc-seats]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          calcSeats = Number(btn.dataset.calcSeats);
+          document.querySelectorAll('[data-calc-seats]').forEach(b => b.classList.toggle('active', b === btn));
+          updateLabCalc();
+        });
+      });
+      document.querySelectorAll('[data-calc-years]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          calcYears = Number(btn.dataset.calcYears);
+          document.querySelectorAll('[data-calc-years]').forEach(b => b.classList.toggle('active', b === btn));
+          updateLabCalc();
+        });
+      });
+      if (copyLabQuoteBtn) {
+        copyLabQuoteBtn.addEventListener('click', () => {
+          const text = [
+            'ToFu Studio — Research Lab Edition Quote',
+            `Estimate: ${calcTotal ? calcTotal.textContent : ''} (${calcMeta ? calcMeta.textContent : ''})`,
+            'Security: Local/Intranet GPU Cluster · Offline Ed25519 License · Zero Telemetry · BYOK',
+            'Brief: https://github.com/rangehow/ToFu (site/lab-brief.html)',
+          ].join('\n');
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).catch(() => {});
+          }
+          const orig = copyLabQuoteBtn.innerHTML;
+          copyLabQuoteBtn.textContent = (root.dataset.lang === 'zh') ? '✓ 已复制报价单' : '✓ Quote Copied';
+          setTimeout(() => { copyLabQuoteBtn.innerHTML = orig; }, 1800);
+        });
       }
 
       langEn.addEventListener('click', () => { setLang('en'); setCurrency('usd'); });
@@ -716,6 +930,8 @@
       if ((navigator.language || '').toLowerCase().startsWith('zh')) {
         setLang('zh');
         setCurrency('cny');
+      } else {
+        updateLabCalc();
       }
     })();
   </script>

@@ -86,7 +86,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         Some(MyDayRoute::ItemUpdateOrDelete(_, _)) => {
             matches!(method, &Method::PATCH | &Method::DELETE)
         }
-        Some(MyDayRoute::Unlink(_)) => method == Method::DELETE,
+        Some(MyDayRoute::Unlink(_)) => matches!(method, &Method::DELETE | &Method::POST),
         Some(MyDayRoute::RequestsList) | None => false,
     }
 }
@@ -154,12 +154,18 @@ pub(crate) async fn handle(
             )
             .await
         }
-        MyDayRoute::Unlink(goal_id) => {
-            if method != Method::DELETE {
-                return None;
+        MyDayRoute::Unlink(goal_id) => match *method {
+            Method::DELETE => {
+                Some(handle_unlink(routes, &goal_id, method, path, principal, request_id).await)
             }
-            Some(handle_unlink(routes, &goal_id, method, path, principal, request_id).await)
-        }
+            Method::POST => {
+                handle_link(
+                    routes, &goal_id, method, path, headers, body, principal, request_id,
+                )
+                .await
+            }
+            _ => None,
+        },
         MyDayRoute::RequestsList => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
@@ -1114,6 +1120,116 @@ async fn handle_decide_suggestions(
         &json!({"goal": view}),
         request_id,
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_link(
+    routes: &NativeRoutes,
+    goal_id: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&["projectPath", "sourceAttemptId"]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let Some(project_path) = parsed
+        .get("projectPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 4096)
+    else {
+        return Some(v4_bad_request(
+            method,
+            "projectPath must be a non-empty string",
+            path,
+            request_id,
+        ));
+    };
+    let Some(source_attempt_id) = parsed
+        .get("sourceAttemptId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+    else {
+        return Some(v4_bad_request(
+            method,
+            "sourceAttemptId must be a non-empty string",
+            path,
+            request_id,
+        ));
+    };
+
+    // Resolve the owner's dispatch rows for this (projectPath, sourceAttemptId).
+    // Empty/non-matching projects fail cleanly with 400 matching `resolve_request`.
+    // Matching rows that require live worker evidence projection fall through to Python.
+    let rows = match load_newest_dispatch_rows(routes, owner_id, project_path).await {
+        Ok(r) => r,
+        Err(_) => return None,
+    };
+    let matched_count = rows
+        .iter()
+        .filter(|row| {
+            let Some(req) = row.get("request").and_then(Value::as_object) else {
+                return false;
+            };
+            let is_coord = req
+                .get("profile")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("mode"))
+                .and_then(Value::as_str)
+                == Some("coordinator");
+            !is_coord
+                && req
+                    .get("delegation")
+                    .and_then(Value::as_object)
+                    .and_then(|d| d.get("attemptId"))
+                    .and_then(Value::as_str)
+                    == Some(source_attempt_id)
+        })
+        .count();
+    if matched_count == 0 {
+        // If the project has a full page (64 rows), older rows might still match in v2
+        // storage — fall through to Python so we never falsely reject an older cohort.
+        if rows.len() >= DISPATCH_HISTORY_PAGE_ROWS as usize {
+            return None;
+        }
+        return Some(v4_bad_request(
+            method,
+            "No Worker of this owner belongs to that request",
+            path,
+            request_id,
+        ));
+    }
+    // Check that the goal exists before falling through (404 fast-path for missing goal).
+    let mut g_payload = Map::new();
+    g_payload.insert(
+        "namespace".to_owned(),
+        Value::String(MYDAY_NAMESPACE.to_owned()),
+    );
+    g_payload.insert(
+        "key".to_owned(),
+        Value::String(format!("u{owner_id}/goal/{goal_id}")),
+    );
+    match routes.query("record.get", g_payload).await {
+        Ok(Value::Null) => return Some(v4_not_found(method, "Unknown goal", path, request_id)),
+        Ok(_) => {}
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    }
+    // A linked goal view includes live Coordinator/Worker evidence projection;
+    // delegate linked projection cleanly to Python.
+    None
 }
 
 async fn handle_unlink(

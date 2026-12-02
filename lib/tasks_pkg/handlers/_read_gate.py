@@ -61,18 +61,11 @@ import threading
 
 from lib.log import get_logger, task_log_tag
 from lib.project_mod.path_resolution import _resolve_base
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.tool_results.tool_history_pairing import adjacent_tool_call_result_pairs
 
 logger = get_logger(__name__)
 
-# Incremental satisfied-path cache for the O(history) messages scan. Keyed
-# by (conv namespace, project_path); the value records the message count +
-# list identity at scan time so appends fold only NEW messages and a
-# reassigned/rewritten messages list invalidates to a full rescan. The
-# per-turn ``toolRounds`` list is deliberately NOT cached here: it is reset
-# every turn, is small, and its round entries mutate status in place
-# (``searching`` → ``done``), so a count/identity key would not see those
-# flips. The toolRounds scan stays a fresh cheap per-turn pass.
 from lib.ttl_cache import TTLCache
 _satisfied_cache = TTLCache(
     ttl=600.0,
@@ -101,26 +94,14 @@ def _gate_enabled() -> bool:
 
 
 def _collect_target_paths(fn_name: str, fn_args: dict) -> list[str]:
-    """Extract every path the gated tool call will touch.
-
-    Handles batch shapes (``edits=[{path: ..}, ...]``) and the single-edit
-    top-level shape. Returns the raw path strings as the model wrote them
-    (with any ``rootname:`` prefix preserved) so we can resolve them.
-    """
+    """Extract every path the gated tool call will touch."""
     if not isinstance(fn_args, dict):
         return []
-    paths: list[str] = []
-    edits = fn_args.get('edits')
-    if isinstance(edits, list):
-        for e in edits:
-            if isinstance(e, dict):
-                p = e.get('path')
-                if isinstance(p, str) and p.strip():
-                    paths.append(p.strip())
-    p = fn_args.get('path')
-    if isinstance(p, str) and p.strip() and p.strip() not in paths:
-        paths.append(p.strip())
-    return paths
+    return list(
+        _rust_bridge.call(
+            'handlers.collect_target_paths', {'fn_args': fn_args}, sanitize=True
+        )
+    )
 
 
 def _resolve_abs(project_path: str | None, conv_id: str | None, raw_path: str) -> str:
@@ -142,11 +123,6 @@ def _resolve_abs(project_path: str | None, conv_id: str | None, raw_path: str) -
         return ''
 
 
-# Canonical argument keys across the gate's satisfying tools. Passed as the
-# ``expected`` schema to the repair layer's alias renamer: its guards only
-# require ``canonical in expected`` and ``alias not in expected``, and this
-# superset satisfies both for every satisfying tool (aliases are foreign
-# names like ``file_path`` / ``old_string`` / ``paths`` / ``file_text``).
 _GATE_ARG_KEYS = {k: 'string' for k in (
     'path', 'reads', 'edits', 'search', 'replace', 'content',
     'anchor', 'position', 'description', 'replace_all',
@@ -195,11 +171,6 @@ def _freshness_token_covers(task: dict, abs_path: str) -> bool:
     """
     try:
         from lib import write_freshness
-        # Same namespace discipline as handlers/_write_freshness_gate.py
-        # (_conv_key): convId, falling back to the task id for sub-tasks
-        # (e.g. the autopilot virtual-user) so they don't leak into the
-        # shared '' bucket. Kept inline — importing _write_freshness_gate
-        # here would be circular (it already imports from this module).
         from lib.tasks_pkg.workspace_delivery import execution_root_key
         key = execution_root_key(task)
         if not key:
@@ -240,9 +211,6 @@ def _collect_satisfied_paths_from_rounds(task: dict, project_path: str | None) -
 
         from lib.tasks_pkg.workspace_delivery import route_project_tool_args
         args = route_project_tool_args(task, tn, args)
-        # Terminal status alone is not success: refusals and failed edits
-        # settle as done too. Modern reads/writes use the shared tokens; old
-        # rounds need an affirmative, complete result (not a clipped preview).
         observed = r.get('_readObservedPaths')
         if tn == 'read_files' and isinstance(observed, list):
             requested = {_resolve_abs(project_path, conv_id, path)
@@ -345,10 +313,6 @@ def _cached_satisfied_paths_from_messages(task: dict, project_path: str | None) 
             if msg_count > entry['msg_count']:
                 start = entry['msg_count']
                 base = entry['satisfied']
-                # A caller may observe the assistant carrier before its tool
-                # receipts are appended.  A suffix beginning with ``tool`` has
-                # crossed that semantic pair boundary; rescan rather than
-                # treating the orphan result as permanently unprovable.
                 if (start < msg_count
                         and isinstance(msgs[start], dict)
                         and msgs[start].get('role') == 'tool'):
@@ -383,79 +347,53 @@ def _reset_satisfied_cache_for_tests() -> None:
 
 
 def _result_indicates_success(name: str, result_text: str) -> bool:
-    """Return True when *result_text* suggests the tool succeeded.
-
-    Terminal status and lack of an error prefix are not success evidence.
-    Require an affirmative legacy receipt, and leave per-item proof to
-    _successful_paths (or the host-owned observation carrier for modern reads).
-    """
-    if not isinstance(result_text, str) or not result_text.strip():
+    """Return True when *result_text* suggests the tool succeeded."""
+    if not isinstance(result_text, str):
         return False
-    s = result_text.lstrip()
-    if name == 'read_files':
-        # Mixed legacy output has no trustworthy per-item carrier. Do not
-        # bless all requested paths merely because its first read succeeded.
-        if re.search(r'(?im)^(?:\[\d+\]\s*)?(?:Error\b|File not found\b|\[Binary file:|\[Unverified file read:)', s):
-            return False
-        return s.startswith('File: ') or bool(re.match(r'=== .+ ===(?:\n|$)', s))
-    if name == 'write_file':
-        return s.startswith(('File created', 'File written', 'File updated', 'File appended',
-                             'Wrote ', 'Appended '))
-    return bool(re.match(r'(?:Applied|Inserted)\s+(?:[1-9]\d*/\d+\s|diff\b|content\b)', s))
+    return bool(
+        _rust_bridge.call(
+            'handlers.result_indicates_success',
+            {'name': name, 'result_text': result_text},
+            sanitize=True,
+        )
+    )
 
 
 def _read_target_paths(args: dict) -> list[str]:
-    reads = args.get('reads')
-    specs = reads if isinstance(reads, list) else [args]
-    paths = [spec.get('path') if isinstance(spec, dict) else spec for spec in specs]
-    return [path.strip() for path in paths if isinstance(path, str) and path.strip()]
+    return list(
+        _rust_bridge.call('handlers.read_target_paths', {'args': args}, sanitize=True)
+    )
 
 
 def _successful_paths(name: str, args: dict, result_text: str) -> list[str]:
     """Conservative legacy compatibility, not a source of freshness digests."""
-    if not _result_indicates_success(name, result_text):
+    if not isinstance(result_text, str):
         return []
-    if name == 'read_files':
-        paths = _read_target_paths(args)
-        # File bodies can contain arbitrary File:/=== headers and refusal text.
-        # Therefore formatted multi-read text cannot prove per-item success,
-        # even if a header count happens to equal the number of requested paths.
-        # Modern rounds use host-only observations above; old ambiguous batches
-        # must be re-read, not upgraded into invented evidence.
-        return paths if len(paths) == 1 else []
-    edits = args.get('edits')
-    if isinstance(edits, list):
-        # Support complete older zero-based receipts, but do not guess the
-        # convention from clipped output: that can certify the wrong target.
-        statuses = re.findall(r'(?m)^\[(\d+)\] (OK|FAIL|SKIP)\b', result_text)
-        indexes = {int(index) for index, _ in statuses}
-        if len(statuses) != len(edits):
-            return []
-        if indexes == set(range(len(edits))):
-            offset = 0
-        elif indexes == set(range(1, len(edits) + 1)):
-            offset = 1
-        else:
-            return []
-        ok = {int(index) - offset for index, status in statuses if status == 'OK'}
-        return [edit['path'] for index, edit in enumerate(edits)
-                if index in ok and isinstance(edit, dict) and isinstance(edit.get('path'), str)]
-    return _collect_target_paths(name, args)
+    return list(
+        _rust_bridge.call(
+            'handlers.successful_paths',
+            {'name': name, 'args': args, 'result_text': result_text},
+            sanitize=True,
+        )
+    )
 
 
 def restore_batch_result_indexes(content: str, edits: list, admitted: list[int], skipped: dict) -> str:
     """Project a non-atomic reduced execution back onto the original request."""
     if not isinstance(content, str):
         return content
-    def reindex(match):
-        position = int(match[1]) - 1
-        return f'[{admitted[position] + 1}] {match[2]}' if 0 <= position < len(admitted) else match[0]
-    content = re.sub(r'(?m)^\[(\d+)\] (OK|FAIL|SKIP)\b', reindex, content)
-    content = re.sub(r'^(Applied|Inserted) (\d+)/\d+',
-                     lambda match: f'{match[1]} {match[2]}/{len(edits)}', content)
-    lines = [f'[{index + 1}] SKIP {edits[index].get("path", "?")}: {reason}'
-             for index, reason in sorted(skipped.items())]
-    return content + '\n' + '\n'.join(lines)
+    return str(
+        _rust_bridge.call(
+            'handlers.restore_batch_result_indexes',
+            {
+                'content': content,
+                'edits': list(edits),
+                'admitted': [int(i) for i in admitted],
+                'skipped': {str(k): str(v) for k, v in skipped.items()},
+            },
+            sanitize=True,
+        )
+    )
 
 
 def check_read_before_edit(task: dict, fn_name: str, fn_args: dict,
@@ -522,16 +460,12 @@ def check_read_before_edit(task: dict, fn_name: str, fn_args: dict,
 
 def _format_refusal(fn_name: str, raw_paths: list[str]) -> str:
     """Build the model-facing refusal message naming the unread file(s)."""
-    paths_list = ', '.join(raw_paths)
-    return (
-        f'Error: {fn_name} refused — must read each target file first.\n'
-        f'Unread file(s): {paths_list}\n'
-        f'Issue read_files for these path(s) in this turn, then re-issue '
-        f'{fn_name} in the NEXT turn (a sibling read_files in the same '
-        f'parallel batch does not count — its result is not visible to '
-        f'this tool call). This guards against patches built from '
-        f'guessed/remembered content. Set env TOFU_APPLY_DIFF_READ_GATE=0 '
-        f'to disable this check.'
+    return str(
+        _rust_bridge.call(
+            'handlers.format_read_gate_refusal',
+            {'fn_name': fn_name, 'raw_paths': list(raw_paths)},
+            sanitize=True,
+        )
     )
 
 
@@ -566,9 +500,6 @@ def partition_batch_edits(task: dict, fn_name: str, fn_args: dict,
     satisfied = _collect_satisfied_paths_from_rounds(task, project_path)
     satisfied |= _cached_satisfied_paths_from_messages(task, project_path)
 
-    # An edit takes its file from the call-level `path` unless it overrides
-    # that file itself; a batch-path call must not slip past this gate just
-    # because its items are pathless.
     batch_path = fn_args.get('path')
     batch_path = batch_path.strip() if isinstance(batch_path, str) else ''
     skip_indices: list[int] = []

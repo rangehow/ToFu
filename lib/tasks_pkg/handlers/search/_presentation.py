@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 
 from lib.tasks_pkg.handlers.search._display import _vertical_header_for_llm
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.log import get_logger
 from lib.tools.search import WEB_SEARCH_MAX_QUERY_CHARS
 from lib.tools.result_value import (
@@ -133,7 +134,8 @@ def _dedup_batch_result_bodies(results, query_index, seen_body_urls, per_query_b
         return results
     try:
         from tofu_search.search.dedup import canonical_url_key
-    except Exception:
+    except Exception as _exc:
+        logger.debug('[Search] canonical_url_key import fallback: %s', _exc)
         canonical_url_key = lambda u: (u or '').strip().lower()
     per_row_cap = max(1, per_query_budget // max(1, len(results)))
     projected = _ProjectedResults()
@@ -204,16 +206,18 @@ def failed_search_observation(query, failure=''):
 
 
 def oversized_query_refusal(query):
-    """Refusal text for a query no engine accepts; ``''`` when it may run.
-
-    Refusing beats truncating: a cut query silently changes what is searched,
-    while this tells the model what to fix.
-    """
-    length = len(query.strip())
-    if length <= WEB_SEARCH_MAX_QUERY_CHARS:
-        return ''
-    logger.info('[Search] web_search refused a %d-character query (limit %d)',
-                length, WEB_SEARCH_MAX_QUERY_CHARS)
-    return (f'Error: this search query is {length} characters; web_search accepts '
-            f'at most {WEB_SEARCH_MAX_QUERY_CHARS}, so it was not run. Shorten it '
-            'to keywords and search again.')
+    """Refusal text for a query no engine accepts; ``''`` when it may run."""
+    refusal = str(
+        _rust_bridge.call(
+            'handlers.oversized_query_refusal',
+            {'query': str(query or ''), 'max_chars': int(WEB_SEARCH_MAX_QUERY_CHARS)},
+            sanitize=True,
+        )
+    )
+    if refusal:
+        logger.info(
+            '[Search] web_search refused a %d-character query (limit %d)',
+            len(str(query or '').strip()),
+            WEB_SEARCH_MAX_QUERY_CHARS,
+        )
+    return refusal

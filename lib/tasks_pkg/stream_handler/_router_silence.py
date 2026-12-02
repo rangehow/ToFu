@@ -5,8 +5,10 @@ from collections.abc import Mapping
 import re
 
 from lib.log import get_logger
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.tasks_pkg.stream_handler._intent_stall import (
-    SILENT_TURN_MARKER, _END_TURN_TOKEN_RE, is_silent_turn,
+    SILENT_TURN_MARKER,
+    is_silent_turn,
 )
 
 logger = get_logger(__name__)
@@ -165,14 +167,13 @@ def hold_silent_text_delta(task: dict, content: str) -> bool:
         return False
     if silent_turn_declared(task):
         return True
-    if is_silent_turn(content):
-        return True
-    candidate = _END_TURN_TOKEN_RE.sub('', content)
-    candidate = _END_TURN_FRAGMENT_RE.sub('', candidate).strip()
-    if not candidate or not SILENT_TURN_MARKER.startswith(candidate):
-        return False
-    # Only a complete candidate may include the END_TURN control suffix.
-    return candidate == content.strip()
+    return bool(
+        _rust_bridge.call(
+            'stream_handler.hold_silent_text_delta_check',
+            {'content': content or ''},
+            sanitize=True,
+        )
+    )
 
 
 def _reset_control_text(task: dict, assistant_msg: dict, llm_round) -> None:

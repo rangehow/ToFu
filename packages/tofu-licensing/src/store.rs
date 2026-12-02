@@ -16,13 +16,14 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, MutexGuard, RwLock};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::crypto::verify_and_evaluate;
+use crate::ledger::{CachedLedger, DeliverableLedgerSummary};
 use crate::model::{
     AccessDecision, CommercialFeature, EntitlementReport, LicenseStatus, LicenseSubject,
 };
@@ -48,14 +49,14 @@ pub enum StoreError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    exists: bool,
-    modified_nanos: u128,
-    len: u64,
+pub(crate) struct FileStamp {
+    pub(crate) exists: bool,
+    pub(crate) modified_nanos: u128,
+    pub(crate) len: u64,
 }
 
 impl FileStamp {
-    fn read(path: &Path) -> Self {
+    pub(crate) fn read(path: &Path) -> Self {
         match fs::metadata(path) {
             Ok(meta) => {
                 let modified_nanos = meta
@@ -119,6 +120,10 @@ pub struct LicenseStore {
     static_public_keys: Vec<String>,
     config_cache: RwLock<Option<ConfigSnapshot>>,
     owner_cache: RwLock<HashMap<String, CachedOwnerReport>>,
+    ledger_cache: RwLock<HashMap<String, CachedLedger>>,
+    device_lock: Mutex<()>,
+    ledger_lock: Mutex<()>,
+    admin_lock: Mutex<()>,
 }
 
 impl LicenseStore {
@@ -134,6 +139,62 @@ impl LicenseStore {
             static_public_keys: cleaned,
             config_cache: RwLock::new(None),
             owner_cache: RwLock::new(HashMap::new()),
+            ledger_cache: RwLock::new(HashMap::new()),
+            device_lock: Mutex::new(()),
+            ledger_lock: Mutex::new(()),
+            admin_lock: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    pub(crate) fn admin_mutation_lock(&self) -> MutexGuard<'_, ()> {
+        self.admin_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn trusted_public_keys_snapshot(&self) -> Vec<String> {
+        self.load_config().public_keys
+    }
+
+    pub(crate) fn device_mutation_lock(&self) -> MutexGuard<'_, ()> {
+        self.device_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn ledger_mutation_lock(&self) -> MutexGuard<'_, ()> {
+        self.ledger_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn read_cached_ledger(
+        &self,
+        owner: &str,
+        stamp: FileStamp,
+    ) -> Option<DeliverableLedgerSummary> {
+        let guard = self.ledger_cache.read().ok()?;
+        let entry = guard.get(owner)?;
+        if entry.stamp == stamp {
+            let mut summary = entry.summary.clone();
+            summary.cache_hit = true;
+            return Some(summary);
+        }
+        None
+    }
+
+    pub(crate) fn write_cached_ledger(
+        &self,
+        owner: &str,
+        stamp: FileStamp,
+        summary: DeliverableLedgerSummary,
+    ) {
+        if let Ok(mut guard) = self.ledger_cache.write() {
+            guard.insert(owner.to_owned(), CachedLedger { stamp, summary });
         }
     }
 
@@ -165,15 +226,7 @@ impl LicenseStore {
     }
 
     fn owner_file(&self, owner_user_id: &str) -> Result<PathBuf, StoreError> {
-        let trimmed = owner_user_id.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > 128
-            || !trimmed
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
-            return Err(StoreError::InvalidOwner);
-        }
+        let trimmed = validate_owner_id(owner_user_id)?;
         Ok(self.owners_dir().join(format!("{trimmed}.json")))
     }
 
@@ -466,7 +519,20 @@ impl LicenseStore {
     }
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
+pub(crate) fn validate_owner_id(owner_user_id: &str) -> Result<&str, StoreError> {
+    let trimmed = owner_user_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(StoreError::InvalidOwner);
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

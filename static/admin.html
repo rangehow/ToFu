@@ -87,6 +87,104 @@
   .admin-gate { max-width: 520px; margin: 64px auto; text-align: center;
                 color: var(--text-dim); }
   .admin-gate h2 { color: var(--text); }
+
+  /* ── ToFu Studio Owner Commercial Console (warm walnut & brass accent) ── */
+  #studioOwnerConsole { max-width: 1080px; margin: 24px auto 56px; padding: 0 24px; }
+  .sc-root { display: flex; flex-direction: column; gap: 16px; }
+  .sc-header {
+    display: flex; align-items: flex-end; justify-content: space-between;
+    flex-wrap: wrap; gap: 12px; padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .sc-eyebrow {
+    display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; font-weight: 700; letter-spacing: 0.08em;
+    color: #d9a452; margin-bottom: 4px;
+  }
+  .sc-title { margin: 0; font-size: 20px; font-weight: 700; color: #f6eedf; }
+  .sc-subtabs { display: flex; gap: 6px; }
+  .sc-subtabs .btn[data-active="true"] {
+    background: #d9a452; color: #1a140d; border-color: #d9a452; font-weight: 700;
+  }
+  .sc-notice {
+    padding: 10px 14px; border-radius: 8px; font-size: 13px; border: 1px solid var(--border);
+  }
+  .sc-notice--ok { background: rgba(92, 179, 138, 0.14); border-color: rgba(92, 179, 138, 0.45); color: #9be8c2; }
+  .sc-notice--error { background: rgba(238, 34, 85, 0.14); border-color: rgba(238, 34, 85, 0.45); color: #ff99b0; }
+  .sc-kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .sc-kpi {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .sc-kpi-label { font-size: 11.5px; color: var(--text-dim); }
+  .sc-kpi-value { font-size: 22px; color: #f6eedf; font-variant-numeric: tabular-nums; }
+  .sc-kpi-sub { font-size: 11.5px; color: #d9a452; }
+  .sc-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 18px 20px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .sc-card--brass {
+    border-color: rgba(217, 164, 82, 0.45);
+    background: linear-gradient(155deg, rgba(217, 164, 82, 0.09) 0%, var(--panel) 55%);
+  }
+  .sc-card-head {
+    display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 12px;
+  }
+  .sc-card-title { margin: 0; font-size: 15.5px; font-weight: 700; color: #f6eedf; }
+  .sc-card-desc { margin: 4px 0 0; font-size: 12.5px; color: var(--text-dim); }
+  .sc-btn-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .sc-key-preview {
+    display: block; padding: 10px 12px; border-radius: 8px; background: var(--bg);
+    border: 1px solid var(--border); color: #d9a452; overflow-x: auto; white-space: nowrap;
+  }
+  .sc-preset-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .sc-preset-btn {
+    text-align: left; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text); cursor: pointer;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .sc-preset-btn span { font-size: 11.5px; color: var(--text-dim); }
+  .sc-preset-btn[data-active="true"] {
+    border-color: #d9a452; background: rgba(217, 164, 82, 0.14);
+  }
+  .sc-preset-btn[data-active="true"] strong { color: #f6d598; }
+  .sc-mint-form { display: flex; flex-direction: column; gap: 12px; }
+  .sc-form-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .sc-field { display: flex; flex-direction: column; gap: 4px; }
+  .sc-field--wide { grid-column: 1 / -1; }
+  .sc-field-label { font-size: 11.5px; color: var(--text-dim); }
+  .sc-mint-result {
+    border: 1px dashed rgba(217, 164, 82, 0.55); border-radius: 8px;
+    padding: 12px 14px; background: var(--bg); display: flex; flex-direction: column; gap: 10px;
+  }
+  .sc-token-preview {
+    width: 100%; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--panel); color: #9be8c2; padding: 8px 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+  }
+  .sc-badge {
+    display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  }
+  .sc-badge--ok { background: rgba(92, 179, 138, 0.16); color: #9be8c2; }
+  .sc-badge--revoked { background: rgba(238, 34, 85, 0.16); color: #ff99b0; }
+  .sc-checklist { display: flex; flex-direction: column; gap: 10px; }
+  .sc-check-item {
+    display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px;
+    border-radius: 8px; border: 1px solid var(--border); background: var(--bg); cursor: pointer;
+  }
+  .sc-check-item input { margin-top: 3px; accent-color: #d9a452; }
+  .sc-code-block {
+    margin: 0; padding: 12px 14px; border-radius: 8px; background: var(--bg);
+    border: 1px solid var(--border); color: #f6eedf; overflow-x: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+  }
+  @media (max-width: 820px) {
+    .sc-kpi-grid, .sc-preset-grid, .sc-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 520px) {
+    .sc-kpi-grid, .sc-preset-grid, .sc-form-grid { grid-template-columns: 1fr; }
+  }
 </style>
 <script>
 (function () {
@@ -228,6 +326,11 @@
     <div id="relayPaymentsBlock"><em style="opacity:0.5" data-i18n="relayAdmin.loadingPlaceholder">加载中…</em></div>
   </section>
 </main>
+
+<!-- ToFu Studio Owner Commercial Operations Console: rendered automatically
+     whenever the caller has admin scope (including local solo founder mode)
+     and hidden fail-closed for unauthenticated / non-admin principals. -->
+<section id="studioOwnerConsole" style="display:none" aria-label="ToFu Studio Commercial Console"></section>
 
 <!-- TOFU_ADMIN_ASSETS -->
 </body>

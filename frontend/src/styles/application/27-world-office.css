@@ -188,6 +188,28 @@
 .w-chip[data-tone="loading"] { background: var(--world-glass-strong); color: var(--studio-cream); }
 /* Digits stay in the interface font: the pixel face makes 2/8 and 5/9 ambiguous at HUD size. */
 .w-clock { margin-left: auto; color: var(--studio-cream-muted); font: 700 var(--font-size-md)/1 var(--font-ui); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.w-edition {
+  flex: none;
+  background: color-mix(in srgb, var(--studio-brass) 14%, var(--studio-walnut-raised));
+  border-color: color-mix(in srgb, var(--studio-brass) 45%, var(--world-hairline));
+  color: var(--studio-brass-bright);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.04em;
+}
+.w-edition:hover {
+  background: color-mix(in srgb, var(--studio-brass) 24%, var(--studio-walnut-raised));
+  border-color: var(--studio-brass-bright);
+  color: var(--studio-cream);
+}
+.w-edition[data-tier="pro"],
+.w-edition[data-tier="lab"],
+.w-edition[data-tier="enterprise"] {
+  background: var(--studio-brass-bright);
+  border-color: var(--studio-brass);
+  color: var(--studio-ink);
+}
 .w-classic {
   flex: none;
   background: var(--studio-walnut-raised);

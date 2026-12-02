@@ -10,6 +10,7 @@ from lib.browser.advanced import ADVANCED_BROWSER_TOOL_NAMES
 from lib.log import get_logger
 from lib.tasks_pkg.executor import _finalize_tool_round, tool_registry
 from lib.tasks_pkg.manager import append_event
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.tools.browser import BROWSER_TOOL_NAMES, PAGE_PREVIEW_TOOL_NAMES
 from lib.tools.image_gen import IMAGE_GEN_TOOL_NAMES
 from lib.tools.result_envelope import tool_result_error
@@ -18,9 +19,6 @@ from lib.tools.result_envelope import ToolResultEnvelopeV2
 
 logger = get_logger(__name__)
 
-# One bounded reconnect window before enqueue, shared by roots and children.
-# It covers the bridge's ordinary long poll plus a transport retry; it never
-# retries an already-issued page action.
 BROWSER_CONNECTION_WAIT_SECONDS = 15.0
 
 # Browser owners whose results are projected here before events and capture.
@@ -35,89 +33,48 @@ _BROWSER_OUTPUT_PROJECTION_TOOLS = frozenset({
 })
 
 
-# ── Browser tool badge registry ─────────────────────────────────────────
+def _apply_browser_badge(meta, fn_name, display_text, chars, is_screenshot):
+    res = _rust_bridge.call(
+        'handlers.compute_browser_badge',
+        {
+            'fn_name': str(fn_name or ''),
+            'display_text': str(display_text or ''),
+            'chars': int(chars or 0),
+            'is_screenshot': bool(is_screenshot),
+            'has_typed_error': tool_result_error(display_text) is not None,
+        },
+        sanitize=True,
+    )
+    if 'badge' in res and res['badge'] is not None:
+        meta['badge'] = res['badge']
+    if 'snippet' in res and res['snippet'] is not None:
+        meta['snippet'] = res['snippet']
 
-def _badge_list_tabs(meta, fn_name, display_text, chars, is_screenshot):
-    if tool_result_error(display_text) is not None:
-        meta['badge'] = 'error'
-        return
-    m = re.search(r'\((\d+) total\)', display_text[:200])
-    meta['badge'] = f'{m.group(1)} tabs' if m else 'tabs'
-    meta['snippet'] = display_text[:150].replace('\n', ' ')
-
-def _badge_read_tab(meta, fn_name, display_text, chars, is_screenshot):
-    meta['badge'] = (
-        'error' if tool_result_error(display_text) is not None
-        else f'{chars:,} chars')
-
-def _badge_ok_or_error(label_ok, label_fail='error'):
-    """Factory for simple ok/fail badge handlers.
-
-    Badges are plain text (no emoji) per CLAUDE.md §3.4 — the frontend
-    renders the per-tool SVG icon and colors the badge by ok/fail class.
-    """
-    def _handler(meta, fn_name, display_text, chars, is_screenshot):
-        if tool_result_error(display_text) is not None:
-            meta['badge'] = label_fail
-            return
-        # Failure envelopes seen across the browser handlers:
-        #   'Error …'                       (bridge/validation errors)
-        #   '<fn_name> failed: …'           (advanced tools, dispatch.py)
-        #   '<fn_name> error: …'            (advanced tools, dispatch.py)
-        #   'Click failed: …' / 'No clear match …' / 'Timeout: …' (v2 actions)
-        # Success envelopes ('Clicked …', 'Typed …', '… succeeded (N steps)',
-        # arbitrary execute_js JSON) never START with those words, so the
-        # anchor on the head keeps arbitrary result text from false-failing.
-        head = display_text[:80]
-        ok = not re.match(
-            r'(?i)\s*(error\b|no clear match\b|timeout\b|[\w .]*\bfailed\b|[\w .]*\berror\b)',
-            head)
-        meta['badge'] = label_ok if ok else label_fail
-    return _handler
-
-def _badge_screenshot(meta, fn_name, display_text, chars, is_screenshot):
-    meta['badge'] = 'captured' if is_screenshot else 'failed'
-
-def _badge_devtools(meta, fn_name, display_text, chars, is_screenshot):
-    if (tool_result_error(display_text) is not None
-            or re.match(r'(?i)\s*error\b', display_text[:80])):
-        meta['badge'] = 'error'
-        return
-    match = re.match(r'DevTools ([a-z_]+)', display_text[:100])
-    meta['badge'] = match.group(1).replace('_', ' ') if match else 'devtools'
-
-def _badge_regex_count(pattern, unit, fallback='done'):
-    """Factory for badges that extract a count via regex."""
-    def _handler(meta, fn_name, display_text, chars, is_screenshot):
-        if tool_result_error(display_text) is not None:
-            meta['badge'] = 'error'
-            return
-        m = re.search(pattern, display_text[:200])
-        meta['badge'] = f'{m.group(1)} {unit}'.strip() if m else fallback
-    return _handler
 
 _BROWSER_BADGE_DISPATCH = {
-
-    'browser_site':                     _badge_ok_or_error('site', 'error'),
-    'browser_list_tabs':                _badge_list_tabs,
-    'browser_read_page':                _badge_read_tab,
-    'browser_research_page':            _badge_read_tab,
-    'browser_devtools':                 _badge_devtools,
-    'browser_execute_js':               _badge_ok_or_error('ok', 'error'),
-    'browser_screenshot':               _badge_screenshot,
-    'browser_click':                    _badge_ok_or_error('clicked', 'failed'),
-    'browser_scroll':                   _badge_ok_or_error('scrolled', 'error'),
-    'browser_type':                     _badge_ok_or_error('typed', 'failed'),
-    'browser_press_key':                _badge_ok_or_error('sent', 'failed'),
-    'browser_check':                    _badge_ok_or_error('set', 'failed'),
-    'browser_select_option':            _badge_ok_or_error('selected', 'failed'),
-    'browser_menu_click':               _badge_ok_or_error('clicked', 'failed'),
-    'browser_fill_form':                _badge_ok_or_error('filled', 'failed'),
-    'browser_get_cookies':              _badge_regex_count(r'(\d+) cookies?', 'cookies'),
-    'browser_get_history':              _badge_regex_count(r'(\d+) results?', 'results'),
-    'browser_close_tab':                _badge_ok_or_error('closed', 'failed'),
-    'browser_navigate':                 _badge_ok_or_error('done', 'failed'),
-    'browser_preview_page':             _badge_screenshot,
+    name: _apply_browser_badge
+    for name in (
+        'browser_site',
+        'browser_list_tabs',
+        'browser_read_page',
+        'browser_research_page',
+        'browser_devtools',
+        'browser_execute_js',
+        'browser_screenshot',
+        'browser_click',
+        'browser_scroll',
+        'browser_type',
+        'browser_press_key',
+        'browser_check',
+        'browser_select_option',
+        'browser_menu_click',
+        'browser_fill_form',
+        'browser_get_cookies',
+        'browser_get_history',
+        'browser_close_tab',
+        'browser_navigate',
+        'browser_preview_page',
+    )
 }
 
 
@@ -145,7 +102,8 @@ def _filter_browser_read(task, content, text, metadata, presentation):
         owner = task_user_id(task)
         allowed = (is_read_allowed(str(owner), original_url)
                    and not blocked_url_message(original_url, owner_user_id=owner))
-    except Exception:
+    except Exception as _exc:
+        logger.debug('[Browser] access policy check failed: %s', _exc)
         allowed = False
     if not allowed:
         denied = typed_tool_error(
@@ -181,9 +139,6 @@ def _handle_browser_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
     if fn_name not in _BROWSER_OUTPUT_PROJECTION_TOOLS:
         return _handle_browser_tool_scoped(task, tc, fn_name, tc_id, fn_args, rn, round_entry,
                                            cfg, project_path, project_enabled, all_tools)
-    # Bounded browser calls can run on a fresh worker context. Re-enter the
-    # existing task-bound owner/tenant credential authority on that worker;
-    # never derive a scope from model args, browser tabs or a default tenant.
     from contextlib import ExitStack
     from lib.browser.presentation import task_browser_presentation_scope
     from lib.tools.result_envelope import typed_tool_error
@@ -214,11 +169,6 @@ def _handle_browser_tool_scoped(task, tc, fn_name, tc_id, fn_args, rn, round_ent
 
     display_metadata = {} if fn_name in ('browser_execute_js', 'browser_read_page') else None
     if fn_name in PAGE_PREVIEW_TOOL_NAMES or fn_name == 'browser_fill_form':
-        # browser_preview_page renders server-side and resolves project-
-        # relative HTML paths; browser_fill_form's type='file' fields resolve
-        # project-relative upload paths through the same workspace seam.
-        # Handlers on the BROWSER_HANDLERS table receive fn_args only, so the
-        # workspace root travels as an internal (underscore-prefixed) arg.
         fn_args = dict(fn_args or {})
         fn_args['_projectPath'] = project_path
     tool_content = execute_browser_tool(
@@ -263,9 +213,6 @@ def _handle_browser_tool_scoped(task, tc, fn_name, tc_id, fn_args, rn, round_ent
             task, tool_content, display_text, display_metadata, presentation)
         typed_error = tool_result_error(tool_content)
 
-    # Project complete browser output before clipping or publishing the early
-    # result event.  The shared hook also transforms an independent canonical
-    # source, even when its visible projection contained no known credential.
     if presentation is not None and not is_screenshot:
         from lib.tools.result_value import posthook_result
         tool_content = posthook_result(tool_content, presentation.content)
@@ -290,10 +237,6 @@ def _handle_browser_tool_scoped(task, tc, fn_name, tc_id, fn_args, rn, round_ent
         shown_url = presentation.url(original_url) if presentation else original_url
         # Sources are navigable links, not redacted pseudo-URLs.
         meta['url'] = original_url if shown_url == original_url else ''
-    # ── Screenshot: render the captured image inline in the timeline ──
-    # The extension returns a full ``data:<mime>;base64,...`` URL; expose it
-    # via ``imageDataUris`` (the same field read_files/inspect_image use) so
-    # the frontend draws an <img> instead of a useless "N chars" row.
     if is_screenshot and tool_content.get('dataUrl'):
         fmt = tool_content.get('format', 'png')
         meta['imageDataUris'] = [{

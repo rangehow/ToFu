@@ -1,6 +1,7 @@
 /** Typed API v4 client for the Rust `tofu-front-host` commercial licensing routes.
- * Kept out of the eager endpoint-registry barrel so it stays inside the lazy
- * `settings` Vite chunk with zero first-paint startup cost. */
+ * Kept out of the eager endpoint-registry barrel so it stays strictly inside
+ * lazy chunks (`settings`, `licensing`, `paper`, `slides`, `world`) with zero
+ * first-paint startup cost. */
 
 import type { createEndpointPorts } from './ports';
 
@@ -28,6 +29,15 @@ export type CommercialFeatureId =
   | 'resource_fabric_cluster'
   | 'team_private_overlay'
   | 'priority_support';
+
+export type DeliverableKind =
+  | 'paper_pdf'
+  | 'pdf_translation'
+  | 'slides_pptx'
+  | 'motion_video'
+  | 'report_bundle';
+
+export type ExportMode = 'clean_export' | 'preview_only' | 'requires_upgrade';
 
 export type AccessDecision =
   | { verdict: 'allowed' }
@@ -78,6 +88,79 @@ export interface LicensingCheckResponse {
   decision: AccessDecision;
 }
 
+export interface DeviceSeat {
+  device_id: string;
+  label: string;
+  platform: string;
+  first_seen_at: number;
+  last_seen_at: number;
+}
+
+export interface DeviceSeatSummary {
+  owner_user_id: string;
+  tier: CommercialTier;
+  max_devices: number | null;
+  used_devices: number;
+  remaining_devices: number | null;
+  devices: DeviceSeat[];
+}
+
+export interface DeliverableReceipt {
+  receipt_id: string;
+  owner_user_id: string;
+  feature: CommercialFeatureId;
+  kind: DeliverableKind;
+  title: string;
+  mode: ExportMode;
+  tier: CommercialTier;
+  pages?: number | null;
+  created_at: number;
+  receipt_sha256: string;
+}
+
+export interface DeliverableLedgerSummary {
+  owner_user_id: string;
+  total_exports: number;
+  clean_exports: number;
+  preview_exports: number;
+  upgrade_prompts: number;
+  by_kind: Record<string, number>;
+  recent: DeliverableReceipt[];
+}
+
+export interface ExportGateEvaluation {
+  feature: CommercialFeatureId;
+  kind: DeliverableKind;
+  tier: CommercialTier;
+  status: LicenseStatus;
+  allowed: boolean;
+  mode: ExportMode;
+  preview_limit?: string | null;
+  watermark_text?: string | null;
+  upgrade_tier?: CommercialTier | null;
+  reason?: string | null;
+  receipt: DeliverableReceipt;
+  ledger: DeliverableLedgerSummary;
+}
+
+export interface StudioCertificate {
+  schema: string;
+  issued_at: number;
+  owner_user_id: string;
+  tenant_id?: string | null;
+  tier: CommercialTier;
+  status: LicenseStatus;
+  license_id?: string | null;
+  key_id?: string | null;
+  seats: number;
+  max_devices?: number | null;
+  used_devices: number;
+  total_verified_deliverables: number;
+  clean_exports: number;
+  preview_exports: number;
+  certificate_sha256: string;
+}
+
 export function createLicensingEndpoints(ports: EndpointPorts) {
   return {
     status(options?: { signal?: AbortSignal }) {
@@ -100,6 +183,45 @@ export function createLicensingEndpoints(ports: EndpointPorts) {
     },
     deactivate() {
       return ports.del<LicensingStatusResponse>('/api/v4/licensing/activate', {
+        onError: 'throw',
+      });
+    },
+    devices(options?: { signal?: AbortSignal }) {
+      return ports.get<DeviceSeatSummary>('/api/v4/licensing/devices', {
+        signal: options?.signal,
+        onError: 'throw',
+      });
+    },
+    registerDevice(payload: { device_id: string; label?: string; platform?: string }) {
+      return ports.post<DeviceSeatSummary>('/api/v4/licensing/devices', payload, {
+        onError: 'throw',
+      });
+    },
+    revokeDevice(deviceId: string) {
+      return ports.del<DeviceSeatSummary>('/api/v4/licensing/devices', {
+        query: { device_id: deviceId },
+        onError: 'throw',
+      });
+    },
+    exportGate(payload: {
+      kind: DeliverableKind;
+      feature?: CommercialFeatureId;
+      title?: string;
+      pages?: number;
+    }) {
+      return ports.post<ExportGateEvaluation>('/api/v4/licensing/export-gate', payload, {
+        onError: 'throw',
+      });
+    },
+    ledger(options?: { signal?: AbortSignal }) {
+      return ports.get<DeliverableLedgerSummary>('/api/v4/licensing/ledger', {
+        signal: options?.signal,
+        onError: 'throw',
+      });
+    },
+    certificate(options?: { signal?: AbortSignal }) {
+      return ports.get<StudioCertificate>('/api/v4/licensing/certificate', {
+        signal: options?.signal,
         onError: 'throw',
       });
     },

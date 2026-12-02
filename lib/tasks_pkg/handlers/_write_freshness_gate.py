@@ -39,6 +39,7 @@ import os
 from lib import write_freshness
 from lib.log import get_logger, task_log_tag
 from lib.tasks_pkg.handlers._read_gate import _collect_target_paths, _resolve_abs
+from lib.tasks_pkg.segments import _rust_bridge
 
 logger = get_logger(__name__)
 
@@ -144,9 +145,6 @@ def partition_stale_edits(task: dict, fn_args: dict,
         return [], []
     skip_indices: list[int] = []
     stale_raw: list[str] = []
-    # An edit takes its file from the call-level `path` unless it overrides
-    # it; without this, a batch-path edit batch would never be checked for a
-    # concurrent overwrite.
     batch_path = fn_args.get('path')
     batch_path = batch_path.strip() if isinstance(batch_path, str) else ''
     seen: set[str] = set()
@@ -171,38 +169,25 @@ def partition_stale_edits(task: dict, fn_args: dict,
 
 def _format_stale_refusal(fn_name: str, raw_paths: list) -> str:
     """Build the model-facing refusal message naming the stale file(s)."""
-    paths_list = ', '.join(raw_paths)
-    return (
-        f'Error: {fn_name} refused — file changed since your read; re-read it. '
-        f'The file changed on disk; the observed content version differs '
-        f'from the current content.\n'
-        f'Stale file(s): {paths_list}\n'
-        f'Writing from the older version could discard changes. Re-read '
-        f'the file(s) with read_files, reconcile your edit against the '
-        f'current content, then re-issue {fn_name}.'
+    return str(
+        _rust_bridge.call(
+            'handlers.format_stale_refusal',
+            {'fn_name': fn_name, 'raw_paths': list(raw_paths)},
+            sanitize=True,
+        )
     )
 
 
-# File-reading tools whose result is authoritative per-file content — the
-# only tools the freshness token tracks (a search/listing covers no single
-# file's bytes).
 FILE_READ_TOOLS = ('read_files', 'inspect_image')
 
 
 def _covered_read_paths(fn_args: dict) -> list[str]:
     """Every raw path a read_files/inspect_image call will surface."""
-    raws: list[str] = []
-    reads = fn_args.get('reads')
-    if isinstance(reads, list):
-        for spec in reads:
-            if isinstance(spec, dict) and spec.get('path'):
-                raws.append(str(spec['path']).strip())
-            elif isinstance(spec, str) and spec.strip():
-                raws.append(spec.strip())
-    p = fn_args.get('path')
-    if isinstance(p, str) and p.strip():
-        raws.append(p.strip())
-    return [r for r in raws if r]
+    return list(
+        _rust_bridge.call(
+            'handlers.covered_read_paths', {'fn_args': fn_args}, sanitize=True
+        )
+    )
 
 
 def cached_read_is_stale(task: dict, fn_args: dict,

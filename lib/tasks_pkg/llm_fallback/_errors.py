@@ -1,7 +1,4 @@
-"""Failure classification and terminal fallback settlement.
-
-Entries: typed non-rotatable predicates, failed-stamp cleanup and
-_settle_failed_fallback. Error-envelope and turn contracts own public semantics."""
+"""Failure classification and terminal fallback settlement (Rust-backed)."""
 
 from lib.agent_core.events import Phase, build_phase
 from lib.llm.conversion import ProtocolConversionError
@@ -9,6 +6,7 @@ from lib.llm.llm_error_format import format_llm_error_for_user
 from lib.llm.llm_errors import _ERR_BODY_LIMIT, ModelRefusalError
 from lib.log import get_logger, task_log_tag
 from lib.tasks_pkg.manager import _events as task_events
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.turn_verdict import GATEWAY_CONTENT_FILTER_CAUSE
 
 from . import _refusal, _usage
@@ -17,12 +15,6 @@ logger = get_logger(__name__)
 
 
 def _is_gateway_error(exc: BaseException) -> bool:
-    """True for the gateway/outage error class — RateLimitError raised with
-    ``is_gateway=True`` (HTTP 502/503/504, plus vendor-transient outages
-    wrapped in 4xx bodies). This class is WAITABLE, not proof the model is
-    dead: the dispatcher already cycled within the pinned model's slots
-    until the outage budget expired. It must NEVER trigger a model switch
-    (owner directive 2026-08-18, strict mode)."""
     try:
         from lib.llm import RateLimitError as _RL
     except Exception as _imp:
@@ -32,13 +24,6 @@ def _is_gateway_error(exc: BaseException) -> bool:
 
 
 def _is_permission_error(exc: BaseException) -> bool:
-    """True for a provider/account permission refusal (HTTP 401/403).
-
-    A permission rejection says the account may not use this model; it is not
-    a content decision and not a transient outage. Keeping it typed lets the
-    fallback path continue on the configured model while the terminal error
-    names the refusal instead of blaming whichever model answered last.
-    """
     try:
         from lib.llm.llm_errors import PermissionError_
     except Exception as import_error:
@@ -48,27 +33,18 @@ def _is_permission_error(exc: BaseException) -> bool:
 
 
 def _is_request_payload_error(exc: BaseException) -> bool:
-    """True when the error does not establish model-route unavailability.
-
-    Generic payload and request-scoped failures do not by themselves justify
-    replaying the request on a different model. The explicit model-route
-    verdict is classified separately and follows the existing fallback policy.
-    """
     try:
         from lib.llm import BadRequestError, RequestScopedError
         from lib.llm.llm_errors import ModelRouteMissingError
     except Exception as import_error:
         logger.debug('lib.llm import failed in request-error check: %s', import_error)
         return False
-    # The explicit model/route verdict is a BadRequestError subclass for
-    # wire compatibility, but it identifies a failed route, not malformed
-    # conversation input. Existing authorized model fallback can repair it.
-    return (not isinstance(exc, ModelRouteMissingError)
-            and isinstance(exc, (BadRequestError, RequestScopedError)))
+    return (not isinstance(exc, ModelRouteMissingError)) and isinstance(
+        exc, (BadRequestError, RequestScopedError)
+    )
 
 
 def fallback_reason_kind(exc: BaseException, envelope: dict) -> str:
-    """Keep a route-missing fallback distinct from malformed input."""
     from lib.llm.llm_errors import ModelRouteMissingError
     if isinstance(exc, ModelRouteMissingError):
         return 'upstream_error'
@@ -76,7 +52,6 @@ def fallback_reason_kind(exc: BaseException, envelope: dict) -> str:
 
 
 def _is_local_request_preparation_error(exc: BaseException) -> bool:
-    """True when dispatch proves no provider request was attempted."""
     try:
         from lib.llm import LocalRequestPreparationError
     except Exception as import_error:
@@ -86,13 +61,7 @@ def _is_local_request_preparation_error(exc: BaseException) -> bool:
 
 
 def _clear_failed_fallback_stamp(task):
-    """Remove decision-time fallback metadata when no fallback reply exists."""
-    for key in (
-        '_fallback_model',
-        '_fallback_from',
-        '_fallback_reason',
-        '_fallback_kind',
-    ):
+    for key in ('_fallback_model', '_fallback_from', '_fallback_reason', '_fallback_kind'):
         task.pop(key, None)
 
 
@@ -108,74 +77,41 @@ def _settle_failed_fallback(
     blocked_error: ProtocolConversionError | None = None,
     primary_error: BaseException | None = None,
 ):
-    """Return a normal loop break carrying a typed terminal fallback error.
-
-    A configured fallback is already an inner recovery attempt. Once it (and
-    any bounded pool rescue) fails, raising into a separate fatal path makes
-    client settlement depend on exception plumbing and permits whole-turn
-    retries to reset the same wait budget. Normal loop finalization guarantees
-    one ``done`` event with ``done.error``; ``autoRetryExhausted`` keeps the
-    bounded failure bounded while preserving manual Retry.
-    A continuity-blocked fallback reports the primary error and policy.
-    """
-    # Both models refusing the same request for permission makes the primary
-    # refusal the actionable cause: otherwise the terminal error names only
-    # the last model and the account/model-permission denial looks like that
-    # fallback's own defect. Report the primary refusal and keep the
-    # fallback's refusal as separate evidence. A non-permission fallback
-    # failure keeps its own terminal kind (e.g. a gateway outage).
     primary_permission_refused = (
         blocked_error is None
         and _is_permission_error(primary_error)
         and _is_permission_error(error)
     )
+    ctx = _rust_bridge.call(
+        'llm_fallback.build_failed_fallback_context',
+        {
+            'original_model': str(original_model or ''),
+            'fallback_model': str(fallback_model or ''),
+            'round_num': int(round_num),
+            'has_blocked_error': blocked_error is not None,
+            'blocked_error_str': str(blocked_error) if blocked_error is not None else None,
+            'blocked_error_stage': blocked_error.stage if blocked_error is not None else None,
+            'primary_permission_refused': primary_permission_refused,
+        },
+        sanitize=True,
+    )
     if primary_permission_refused:
         envelope = format_llm_error_for_user(
             primary_error,
             model=original_model,
-            context=f'primary-permission ({original_model}→{fallback_model})',
+            context=ctx['context'],
             source='llm-fallback',
         )
         fallback_envelope = format_llm_error_for_user(
-            error,
-            model=fallback_model,
-            context='fallback-failed',
-            source='llm-fallback',
+            error, model=fallback_model, context='fallback-failed', source='llm-fallback'
         )
-        envelope['fallbackDetail'] = (
-            fallback_envelope.get('detail') or str(error)
-        )[:300]
+        envelope['fallbackDetail'] = (fallback_envelope.get('detail') or str(error))[:300]
         envelope['fallbackFailureKind'] = fallback_envelope.get('kind', 'generic')
     else:
         envelope = format_llm_error_for_user(
-            error,
-            model=original_model if blocked_error is not None else fallback_model,
-            context=(
-                f'fallback-unrepresentable ({original_model}→{fallback_model})'
-                if blocked_error is not None
-                else f'both-failed ({original_model}→{fallback_model})'
-            ),
-            source='llm-fallback',
+            error, model=ctx['envelopeModel'], context=ctx['context'], source='llm-fallback'
         )
-    envelope.update(
-        {
-            'autoRetryExhausted': True,
-            'fallbackFailed': True,
-            'fallbackFrom': original_model,
-            'fallbackModel': fallback_model,
-        }
-    )
-    if blocked_error is not None:
-        # The destination rejected native continuity before provider ingress.
-        # Keep the primary availability failure actionable without pretending
-        # the fallback generated a reply or erasing provider-bound history.
-        envelope.update(
-            {
-                'fallbackDetail': str(blocked_error),
-                'fallbackFailureStage': blocked_error.stage,
-                'fallbackProviderReached': False,
-            }
-        )
+    envelope.update(ctx['envelopeUpdates'])
     for field in (
         'attempts',
         'limit',
@@ -190,68 +126,51 @@ def _settle_failed_fallback(
         'assistant_msg': {'role': 'assistant', 'content': ''},
         'finish_reason': 'error',
         'usage': None,
-        'model': original_model if blocked_error is not None else fallback_model,
+        'model': ctx['resultModel'],
         'preset': preset,
         'thinking_enabled': thinking_enabled,
         '_loop_action': 'break',
-        '_loop_exit_reason': (
-            f'fallback_unrepresentable_round_{round_num}'
-            if blocked_error is not None
-            else f'both_models_failed_round_{round_num}'
-        ),
+        '_loop_exit_reason': ctx['loopExitReason'],
     }
 
 
-def settle_content_rejection(task, e, *, model, round_num, preset, thinking_enabled,
-                             on_tool_call_ready=None):
-    """Settle an input or gateway rejection without authorizing a model switch."""
-    from lib.llm import ContentFilterError
+def settle_content_rejection(
+    task,
+    e,
+    *,
+    model,
+    round_num,
+    preset,
+    thinking_enabled,
+    on_tool_call_ready=None,
+):
+    from lib.llm import ContentFilterError, InvalidImageError
 
     tid = task_log_tag(task['id'])
-    # InvalidImageError — image content rejected (too large, corrupt, etc.)
-    # Fallback to another model won't help (same image = same rejection).
-    from lib.llm import InvalidImageError
-
     if isinstance(e, InvalidImageError):
-        err_str = str(e)[:300]
+        spec = _rust_bridge.call(
+            'llm_fallback.build_invalid_image_envelope_spec',
+            {'error_str': str(e), 'model': str(model or ''), 'round_num': int(round_num)},
+            sanitize=True,
+        )
         logger.warning(
             '[%s] 🖼️ INVALID_IMAGE at round %d model=%s: %s',
             tid,
             round_num,
             model,
-            err_str,
+            spec['detail'],
         )
         from lib.error_envelope import make_envelope as _make_env
-
-        if 'many-image' in err_str.lower():
-            _hint_cn = '过多大图。同时发送 5 张以上图片时，每张需小于 2000×2000像素。请压缩或删除部分图片。'
-            _hint_en = (
-                'Too many large images. When sending 5+ images, each must be '
-                'under 2000×2000 pixels. Please resize or remove some images.'
-            )
-            _hint_key = 'err.k.invalid_image.hintMany'
-        else:
-            _hint_cn = (
-                '会话中某张图片超过了 API 大小限制。请使用更小的图片或删除过大的图片。'
-            )
-            _hint_en = (
-                'One or more images in this conversation exceed the API size '
-                'limit. Please use a smaller image or remove the oversized image.'
-            )
-            _hint_key = 'err.k.invalid_image.hintSize'
-        envelope = _make_env(
-            'invalid_image',
-            # Legacy bilingual hint stays byte-identical for headless
-            # clients; the keyed variant lets the frontend localize.
-            hint=f'解决办法 / How to fix:\n• {_hint_cn}\n\n• {_hint_en}',
-            hint_key=_hint_key,
-            detail=err_str,
-            model=model,
-            context=f'round-{round_num}',
-            source='llm-stream',
-            raw=str(e),
+        task['error'] = _make_env(
+            spec['kind'],
+            hint=spec['hint'],
+            hint_key=spec['hint_key'],
+            detail=spec['detail'],
+            model=spec['model'],
+            context=spec['context'],
+            source=spec['source'],
+            raw=spec['raw'],
         )
-        task['error'] = envelope
         return {
             'assistant_msg': {'role': 'assistant', 'content': ''},
             'finish_reason': 'error',
@@ -263,8 +182,6 @@ def settle_content_rejection(task, e, *, model, round_num, preset, thinking_enab
             '_loop_exit_reason': f'invalid_image_round_{round_num}',
         }
 
-    # Gateway/input policy is not availability or permission. A model's own
-    # ModelRefusalError is classified separately and falls through.
     if isinstance(e, ContentFilterError) and not isinstance(e, ModelRefusalError):
         err_str = str(e)[:_ERR_BODY_LIMIT]
         logger.warning(
@@ -275,12 +192,10 @@ def settle_content_rejection(task, e, *, model, round_num, preset, thinking_enab
             err_str,
             exc_info=True,
         )
-        # An error frame can follow partial text or speculative read-only tool
-        # work. Retire this attempt without inventing missing provider usage;
-        # the already accepted round base remains intact.
         from lib.tasks_pkg.round_retry import retire_round_attempt
-        retire_round_attempt(task, round_num, on_tool_call_ready,
-                             reason='provider content rejection')
+        retire_round_attempt(
+            task, round_num, on_tool_call_ready, reason='provider content rejection'
+        )
         _refusal.stamp_content_filter_settlement(
             task,
             cause=GATEWAY_CONTENT_FILTER_CAUSE,
@@ -301,20 +216,19 @@ def settle_content_rejection(task, e, *, model, round_num, preset, thinking_enab
 
 
 def settle_non_rotatable_primary_error(
-    task, e, *, model, round_num, tool_call_happened, preset, thinking_enabled
+    task,
+    e,
+    *,
+    model,
+    round_num,
+    tool_call_happened,
+    preset,
+    thinking_enabled,
 ):
-    """Settle or raise gateway/payload defects; return None for availability.
-
-    Subscription credential outages are model-scoped availability. Local
-    request defects and gateway outages cannot authorize model rotation.
-    """
     tid = task_log_tag(task['id'])
     err_str = str(e)[:_ERR_BODY_LIMIT]
-    # A gateway outage cannot authorize model rotation. Keep the pinned
-    # model and surface the dispatcher's actual wait/abort outcome.
     if _is_gateway_error(e):
         _gw_status = int(getattr(e, 'status_code', 0) or 0)
-        _gw_label = model
         logger.warning(
             '[%s] 🛑 Gateway outage (HTTP %s) outlasted the dispatch wait '
             'budget on model=%s — NOT switching models (strict mode); '
@@ -328,11 +242,11 @@ def settle_non_rotatable_primary_error(
             build_phase(
                 Phase.RETRYING,
                 detail=(
-                    f'⛔ 后端网关故障持续未恢复——模型保持 {_gw_label}，'
-                    f'未自动切换。可稍后重试，或中断后手动切换模型。'
+                    f'⛔ 后端网关故障持续未恢复——模型保持 {model}，'
+                    '未自动切换。可稍后重试，或中断后手动切换模型。'
                 ),
                 detailKey='stream.phase.gatewayOutageFinal',
-                detailArgs={'model': _gw_label, 'status': _gw_status},
+                detailArgs={'model': model, 'status': _gw_status},
             ),
         )
         _gateway_error_envelope = format_llm_error_for_user(
@@ -356,20 +270,16 @@ def settle_non_rotatable_primary_error(
             logger.debug('[%s] Could not attach _user_message: %s', tid, _attr_err)
         raise e
 
-    # Local payload defects are non-rotatable. A typed subscription-source
-    # outage, after same-credential recovery, is model-scoped availability.
     if _is_local_request_preparation_error(e):
         from lib.llm.llm_errors import (
             SubscriptionCredentialUnavailableError,
             SubscriptionLoginRequiredError,
         )
-
         _cred_cause = e.__cause__
-        _credential_unavailable = isinstance(
+        if not isinstance(
             _cred_cause,
             (SubscriptionCredentialUnavailableError, SubscriptionLoginRequiredError),
-        )
-        if not _credential_unavailable:
+        ):
             logger.error(
                 '[%s] Local request preparation failed on model=%s at %s — '
                 'NOT switching models or attempting pool rescue',
@@ -382,9 +292,7 @@ def settle_non_rotatable_primary_error(
                     e, model=model, context='request-prepare', source='llm-stream'
                 )
             except Exception as attribute_error:
-                logger.debug(
-                    '[%s] Could not attach _user_message: %s', tid, attribute_error
-                )
+                logger.debug('[%s] Could not attach _user_message: %s', tid, attribute_error)
             raise e
         logger.warning(
             '[%s] Subscription credential unavailable on model=%s '
@@ -394,12 +302,6 @@ def settle_non_rotatable_primary_error(
             getattr(_cred_cause, 'reason', type(_cred_cause).__name__),
         )
 
-    # Deterministic request rejection — never switch models or attempt a
-    # pool-wide rescue. A 400/404/422 says the payload/route is invalid;
-    # it is not evidence that the selected model is dead. In particular,
-    # a locally malformed tool schema must remain visible as our defect
-    # instead of silently degrading a Kimi vision request onto text-only
-    # GLM.
     if _is_request_payload_error(e):
         logger.warning(
             '[%s] Request-scoped rejection on model=%s — NOT switching '
@@ -426,18 +328,21 @@ def settle_non_rotatable_primary_error(
         try:
             e._user_message = request_error_envelope  # type: ignore[attr-defined]
         except Exception as attribute_error:
-            logger.debug(
-                '[%s] Could not attach _user_message: %s', tid, attribute_error
-            )
+            logger.debug('[%s] Could not attach _user_message: %s', tid, attribute_error)
         raise e
 
     return None
 
 
 def raise_if_scope_denied(
-    task, error, *, model, round_num, accumulated_usage, api_rounds
+    task,
+    error,
+    *,
+    model,
+    round_num,
+    accumulated_usage,
+    api_rounds,
 ):
-    """Record known paid work, then propagate lost input authority unchanged."""
     from lib.tasks_pkg.message_input_receipts import MessageInputScopeError
 
     if not isinstance(error, MessageInputScopeError):

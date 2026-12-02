@@ -1076,31 +1076,34 @@
 .search-deny-row input { flex: 1 1 auto; min-width: 0; }
 .search-deny-row .stg-btn-secondary { flex: none; white-space: nowrap; }
 
-/* ── Toggle switch — same recessed-track / floating-thumb language as
-   .stg-toggle so every switch in the dialog shares one physics. ── */
+/* ── Toggle switch — unified with .stg-toggle semantic tokens ── */
 .auth-src-switch { flex: none; position: relative; display: inline-block; cursor: pointer; }
 .auth-src-switch input { position: absolute; opacity: 0; width: 0; height: 0; }
 .auth-src-switch-track {
   display: block; width: 42px; height: 24px;
-  background: linear-gradient(180deg, #ddd6c8 0%, #e9e3d6 100%);
-  border: 0;
-  border-radius: 999px;
-  box-shadow: inset 0 1.5px 3px rgba(70, 58, 35, 0.22), inset 0 -1px 0 rgba(255, 255, 255, 0.6);
-  transition: background .2s ease, box-shadow .2s ease;
+  background: var(--s-toggle-track);
+  border: 1px solid var(--s-line-strong);
+  border-radius: var(--radius-pill);
+  box-shadow: none;
+  transition: background var(--motion-base) var(--ease-standard), border-color var(--motion-base) var(--ease-standard);
 }
 .auth-src-switch-thumb {
   position: absolute; top: 3px; left: 3px;
   width: 18px; height: 18px;
   border-radius: 50%;
-  background: linear-gradient(180deg, #ffffff 0%, #f1ede4 100%);
-  box-shadow: 0 2px 5px rgba(50, 40, 20, 0.3), 0 1px 1.5px rgba(50, 40, 20, 0.18);
-  transition: transform .26s cubic-bezier(.34, 1.45, .64, 1);
+  background: var(--s-toggle-thumb);
+  box-shadow: var(--knob-shadow);
+  transition: transform var(--motion-base) var(--ease-standard);
 }
 .auth-src-switch input:checked + .auth-src-switch-track {
-  background: linear-gradient(180deg, #0c8a80 0%, #14b8a6 100%);
-  box-shadow: inset 0 1.5px 3px rgba(0, 55, 50, 0.35), inset 0 -1px 0 rgba(255, 255, 255, 0.18);
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: none;
 }
-.auth-src-switch input:checked + .auth-src-switch-track .auth-src-switch-thumb { transform: translateX(18px); }
+.auth-src-switch input:checked + .auth-src-switch-track .auth-src-switch-thumb {
+  transform: translateX(18px);
+  background: var(--text-on-accent);
+}
 .auth-src-switch input:disabled + .auth-src-switch-track { opacity: .45; cursor: not-allowed; }
 
 /* ── Connect panel ── */

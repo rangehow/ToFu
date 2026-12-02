@@ -12,15 +12,6 @@ from lib.log import audit_log, get_logger
 logger = get_logger(__name__)
 
 
-# ── One-time §10.1 audit when per-phase scope is in effect ──
-# The premature-retry counter used to be local to ``run_task``'s round
-# loop (i.e. ``per_round`` scope — counter reset on every iteration of
-# the while loop).  The counter is now lifted to the task dict and
-# survives across rounds within the same Worker / Planner phase.  This
-# is a §10.1 hyperparameter-adjacent change (it tightens the effective
-# retry budget against pathological gateways) and the user signed off
-# in writing.  Emit one audit entry the first time the new path is
-# exercised so the change is traceable in audit.log.
 _AUDIT_LOCK = threading.Lock()
 _AUDIT_LOGGED = False
 

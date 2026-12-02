@@ -41,20 +41,11 @@ from lib.tasks_pkg.handlers.misc import (  # noqa: F401
     _human as _misc_human,
 )
 
-# Large tool-result continuation is a durable-storage capability.  The public
-# ``tofu-agent`` wheel deliberately excludes ``lib.storage``; keep the common
-# handler graph importable there while preserving fail-loud behavior for every
-# unrelated import error.  The full application still registers these handlers
-# because its declared storage package is present.
 try:
     from lib.tasks_pkg.handlers import tool_result_artifacts  # noqa: F401
 except ModuleNotFoundError as _artifact_storage_err:
     if not str(_artifact_storage_err.name or '').startswith('lib.storage'):
         raise
 
-# Registration modules are dependency-light. The optional tofu-search graph is
-# activated inside a handler only after its inputs pass validation, so every
-# tool name remains discoverable and an unavailable search dependency produces
-# a typed per-call failure instead of an opaque unknown-tool result.
 from lib.tasks_pkg.handlers.search import _handlers as _search_handlers  # noqa: F401
 from lib.tasks_pkg.handlers.search import _settings as _search_settings  # noqa: F401

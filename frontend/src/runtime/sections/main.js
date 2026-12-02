@@ -1094,9 +1094,10 @@ function _startBuildWatch() {
     },
     composer: {
       contextIdentity: () => activeConvId,
-      pendingCleanOriginalText: () => _pendingLogClean?.originalText || null,
+      pendingCleanOriginalText: () => runtimeScope._pendingLogClean?.originalText || null,
       handleImage: _handleImageDrop, detectLogNoise: text => runtimeScope.detectLogNoise(text),
-      showLogClean: showLogCleanBanner, hideLogClean: hideLogCleanBanner,
+      showLogClean: result => runtimeScope.showLogCleanBanner?.(result),
+      hideLogClean: () => runtimeScope.hideLogCleanBanner?.(),
       reportFailure: reportInteractionFailure,
     },
     files: {

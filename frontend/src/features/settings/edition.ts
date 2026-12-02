@@ -12,11 +12,14 @@ import { createEndpointPorts } from '../../api/endpoint-registry/ports';
 import {
   createLicensingEndpoints,
   type AccessDecision,
-  type CommercialFeatureId,
   type CommercialTier,
+  type DeliverableLedgerSummary,
+  type DeviceSeatSummary,
   type LicensingStatusResponse,
   type PlanCatalogEntry,
+  type StudioCertificate,
 } from '../../api/endpoint-registry/licensing';
+import { resolveBrowserWorkstationIdentity } from '../licensing/upgrade-gate';
 import { featureRegistry } from '../../feature-registry';
 import { _i18nLang, t } from '../../i18n';
 import { createButton } from '../../ui';
@@ -126,6 +129,11 @@ export interface EditionControllerPorts {
   status(options?: { signal?: AbortSignal }): Promise<LicensingStatusResponse>;
   activate(token: string): Promise<LicensingStatusResponse>;
   deactivate(): Promise<LicensingStatusResponse>;
+  devices?(options?: { signal?: AbortSignal }): Promise<DeviceSeatSummary>;
+  registerDevice?(payload: { device_id: string; label?: string; platform?: string }): Promise<DeviceSeatSummary>;
+  revokeDevice?(deviceId: string): Promise<DeviceSeatSummary>;
+  ledger?(options?: { signal?: AbortSignal }): Promise<DeliverableLedgerSummary>;
+  certificate?(options?: { signal?: AbortSignal }): Promise<StudioCertificate>;
 }
 
 function defaultPorts(): EditionControllerPorts {
@@ -169,8 +177,13 @@ export function createEditionPanelController(
 ) {
   let currency: Currency = (_i18nLang || doc.documentElement.lang || 'zh').startsWith('zh') ? 'cny' : 'usd';
   let current: LicensingStatusResponse = FALLBACK_COMMUNITY;
+  let currentDevices: DeviceSeatSummary | null = null;
+  let currentLedger: DeliverableLedgerSummary | null = null;
+  let quoteSeats = 25;
+  let quoteYears = 1;
   let controller: AbortController | null = null;
   let busy = false;
+  let deviceBusy = false;
   let wired = false;
 
   function setFeedback(tone: 'ok' | 'error' | null, message = ''): void {
@@ -203,6 +216,7 @@ export function createEditionPanelController(
         currency = code;
         renderCurrencyToggle();
         renderPlans();
+        renderLabQuote();
       };
       host.append(btn);
     }
@@ -464,12 +478,366 @@ export function createEditionPanelController(
     }
   }
 
+  async function copyTextSafe(text: string): Promise<boolean> {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fallback below
+    }
+    return false;
+  }
+
+  function renderLedger(): void {
+    const kpis = el('edLedgerKpis', doc);
+    const list = el('edReceiptsList', doc);
+    const certAction = el('edCertAction', doc);
+    if (!kpis || !list) return;
+
+    const summary: DeliverableLedgerSummary = currentLedger ?? {
+      owner_user_id: current.subject?.owner_user_id || 'local',
+      total_exports: 0,
+      clean_exports: 0,
+      preview_exports: 0,
+      upgrade_prompts: 0,
+      by_kind: {},
+      recent: [],
+    };
+
+    kpis.replaceChildren();
+    const cells: Array<[string, string]> = [
+      [t('settings.editionKpiTotal'), String(summary.total_exports)],
+      [t('settings.editionKpiClean'), String(summary.clean_exports)],
+      [t('settings.editionKpiPreview'), String(summary.preview_exports)],
+    ];
+    for (const [label, value] of cells) {
+      const box = doc.createElement('div');
+      box.className = 'ed-kpi-cell';
+      const dt = doc.createElement('dt');
+      dt.textContent = label;
+      const dd = doc.createElement('dd');
+      dd.textContent = value;
+      box.append(dt, dd);
+      kpis.append(box);
+    }
+
+    if (certAction) {
+      certAction.replaceChildren();
+      if (ports.certificate) {
+        const copyCertBtn = createButton(
+          {
+            label: t('settings.editionCopyCert'),
+            variant: 'secondary',
+            size: 'sm',
+            onClick: () => {
+              void handleCopyCertificate();
+            },
+          },
+          doc,
+        );
+        copyCertBtn.dataset.editionCopyCert = 'true';
+        certAction.append(copyCertBtn);
+      }
+    }
+
+    list.replaceChildren();
+    if (!summary.recent.length) {
+      const empty = doc.createElement('p');
+      empty.className = 'ed-empty-note';
+      empty.textContent = t('settings.editionLedgerEmpty');
+      list.append(empty);
+      return;
+    }
+
+    for (const item of summary.recent.slice(0, 4)) {
+      const row = doc.createElement('div');
+      row.className = 'ed-receipt-row';
+      const meta = doc.createElement('div');
+      meta.className = 'ed-row-meta';
+      const title = doc.createElement('span');
+      title.className = 'ed-row-title';
+      title.textContent = item.title;
+      const sub = doc.createElement('span');
+      sub.className = 'ed-row-sub';
+      sub.textContent = `${item.kind} · #${item.receipt_sha256.slice(0, 10)}`;
+      meta.append(title, sub);
+
+      const badge = doc.createElement('span');
+      badge.className = 'ed-verdict';
+      badge.dataset.verdict = item.mode === 'clean_export' ? 'allowed' : 'preview_only';
+      badge.textContent = item.mode === 'clean_export'
+        ? t('settings.editionVerdictUnlocked')
+        : t('settings.editionVerdictPreview');
+      row.append(meta, badge);
+      list.append(row);
+    }
+  }
+
+  function renderDevices(): void {
+    const meter = el('edSeatMeter', doc);
+    const list = el('edDevicesList', doc);
+    const enrollHost = el('edDeviceEnrollAction', doc);
+    if (!meter || !list) return;
+
+    const summary: DeviceSeatSummary = currentDevices ?? {
+      owner_user_id: current.subject?.owner_user_id || 'local',
+      tier: current.tier,
+      max_devices: current.max_devices ?? null,
+      used_devices: 0,
+      remaining_devices: current.max_devices ?? null,
+      devices: [],
+    };
+
+    meter.replaceChildren();
+    const label = doc.createElement('span');
+    label.textContent = summary.max_devices === null
+      ? t('settings.editionSeatsUnlimited', { used: String(summary.used_devices) })
+      : t('settings.editionSeatsCount', {
+          used: String(summary.used_devices),
+          max: String(summary.max_devices),
+        });
+    meter.append(label);
+
+    if (summary.max_devices !== null && summary.max_devices <= 10) {
+      const dots = doc.createElement('span');
+      dots.className = 'ed-seat-dots';
+      for (let i = 0; i < summary.max_devices; i += 1) {
+        const dot = doc.createElement('span');
+        dot.className = 'ed-seat-dot';
+        dot.dataset.used = String(i < summary.used_devices);
+        dots.append(dot);
+      }
+      meter.append(dots);
+    }
+
+    if (enrollHost) {
+      enrollHost.replaceChildren();
+      if (ports.registerDevice) {
+        const enrollBtn = createButton(
+          {
+            label: t('settings.editionEnrollDevice'),
+            variant: 'secondary',
+            size: 'sm',
+            disabled: deviceBusy,
+            onClick: () => {
+              void handleEnrollCurrentDevice();
+            },
+          },
+          doc,
+        );
+        enrollBtn.dataset.editionEnrollDevice = 'true';
+        enrollHost.append(enrollBtn);
+      }
+    }
+
+    list.replaceChildren();
+    if (!summary.devices.length) {
+      const empty = doc.createElement('p');
+      empty.className = 'ed-empty-note';
+      empty.textContent = t('settings.editionDevicesEmpty');
+      list.append(empty);
+      return;
+    }
+
+    for (const dev of summary.devices) {
+      const row = doc.createElement('div');
+      row.className = 'ed-device-row';
+      row.dataset.deviceId = dev.device_id;
+      const meta = doc.createElement('div');
+      meta.className = 'ed-row-meta';
+      const title = doc.createElement('span');
+      title.className = 'ed-row-title';
+      title.textContent = dev.label;
+      const sub = doc.createElement('span');
+      sub.className = 'ed-row-sub';
+      sub.textContent = `${dev.platform} · ${dev.device_id}`;
+      meta.append(title, sub);
+      row.append(meta);
+
+      if (ports.revokeDevice) {
+        const revokeBtn = createButton(
+          {
+            label: t('settings.editionRevokeDevice'),
+            variant: 'ghost',
+            size: 'sm',
+            disabled: deviceBusy,
+            onClick: () => {
+              void handleRevokeDevice(dev.device_id);
+            },
+          },
+          doc,
+        );
+        revokeBtn.dataset.editionRevokeDevice = dev.device_id;
+        row.append(revokeBtn);
+      }
+      list.append(row);
+    }
+  }
+
+  function computeLabQuote() {
+    const extraSeats = Math.max(0, quoteSeats - 25);
+    const base = currency === 'cny' ? 19800 : 2900;
+    const perExtra = currency === 'cny' ? 590 : 89;
+    const annual = base + extraSeats * perExtra;
+    const discountPct = quoteYears >= 3 ? 15 : quoteYears === 2 ? 10 : 0;
+    const gross = annual * quoteYears;
+    const total = Math.round(gross * (1 - discountPct / 100));
+    const perSeatMonth = Math.round(total / (quoteSeats * quoteYears * 12));
+    const sym = currency === 'cny' ? '¥' : '$';
+    return { annual, discountPct, total, perSeatMonth, sym };
+  }
+
+  function renderLabQuote(): void {
+    const controls = el('edQuoteControls', doc);
+    const summaryHost = el('edQuoteSummary', doc);
+    if (!controls || !summaryHost) return;
+
+    controls.replaceChildren();
+    const seatsGroup = doc.createElement('div');
+    seatsGroup.className = 'ed-quote-group';
+    const seatsLbl = doc.createElement('span');
+    seatsLbl.className = 'ed-quote-group-label';
+    seatsLbl.textContent = t('settings.editionQuoteSeatsLabel');
+    seatsGroup.append(seatsLbl);
+    for (const s of [10, 25, 50, 100]) {
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ed-pill-btn';
+      btn.dataset.quoteSeats = String(s);
+      btn.setAttribute('aria-pressed', String(quoteSeats === s));
+      btn.textContent = `${s}`;
+      btn.addEventListener('click', () => {
+        quoteSeats = s;
+        renderLabQuote();
+      });
+      seatsGroup.append(btn);
+    }
+
+    const yearsGroup = doc.createElement('div');
+    yearsGroup.className = 'ed-quote-group';
+    const yearsLbl = doc.createElement('span');
+    yearsLbl.className = 'ed-quote-group-label';
+    yearsLbl.textContent = t('settings.editionQuoteTermLabel');
+    yearsGroup.append(yearsLbl);
+    for (const y of [1, 2, 3]) {
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ed-pill-btn';
+      btn.dataset.quoteYears = String(y);
+      btn.setAttribute('aria-pressed', String(quoteYears === y));
+      btn.textContent = y === 1 ? '1Y' : y === 2 ? '2Y (-10%)' : '3Y (-15%)';
+      btn.addEventListener('click', () => {
+        quoteYears = y;
+        renderLabQuote();
+      });
+      yearsGroup.append(btn);
+    }
+    controls.append(seatsGroup, yearsGroup);
+
+    const q = computeLabQuote();
+    summaryHost.replaceChildren();
+    const left = doc.createElement('div');
+    const totalEl = doc.createElement('div');
+    totalEl.className = 'ed-quote-total';
+    totalEl.textContent = `${q.sym}${q.total.toLocaleString()}`;
+    const detailEl = doc.createElement('div');
+    detailEl.className = 'ed-quote-detail';
+    detailEl.textContent = t('settings.editionQuoteSummaryLine', {
+      seats: String(quoteSeats),
+      years: String(quoteYears),
+      perSeat: `${q.sym}${q.perSeatMonth}`,
+    });
+    left.append(totalEl, detailEl);
+
+    const copyBtn = createButton(
+      {
+        label: t('settings.editionCopyQuote'),
+        variant: 'primary',
+        size: 'sm',
+        onClick: () => {
+          const text = [
+            'ToFu Studio — Research Lab Edition Procurement Quote',
+            `Seats: ${quoteSeats} | Term: ${quoteYears} year(s) | Discount: ${q.discountPct}%`,
+            `Total Due: ${q.sym}${q.total.toLocaleString()} (${currency.toUpperCase()}) · ~${q.sym}${q.perSeatMonth}/seat/month`,
+            'Deployment: Intranet / Air-Gapped GPU Cluster, Offline Ed25519 Signed License, Zero Telemetry, BYOK',
+            'Includes: 11-stage CCF-A Paper & Citation Gate Studio, Bilingual PDF Relayout, Morph PPTX, HD Motion Video, Unlimited Resource Fabric Nodes',
+          ].join('\n');
+          void copyTextSafe(text).then(() => {
+            setFeedback('ok', t('settings.editionQuoteCopied'));
+          });
+        },
+      },
+      doc,
+    );
+    copyBtn.dataset.editionCopyQuote = 'true';
+    summaryHost.append(left, copyBtn);
+  }
+
+  async function handleCopyCertificate(): Promise<void> {
+    if (!ports.certificate) return;
+    try {
+      const cert = await ports.certificate();
+      await copyTextSafe(JSON.stringify(cert, null, 2));
+      setFeedback(
+        'ok',
+        t('settings.editionCertCopied', { hash: cert.certificate_sha256.slice(0, 12) }),
+      );
+    } catch (error: unknown) {
+      setFeedback('error', error instanceof Error ? error.message : t('settings.editionActivateFailed'));
+    }
+  }
+
+  async function handleEnrollCurrentDevice(): Promise<void> {
+    if (!ports.registerDevice) return;
+    deviceBusy = true;
+    renderDevices();
+    setFeedback(null);
+    try {
+      const identity = resolveBrowserWorkstationIdentity();
+      currentDevices = await ports.registerDevice(identity);
+      renderDevices();
+      setFeedback('ok', t('settings.editionDeviceEnrolled', { label: identity.label }));
+    } catch (error: unknown) {
+      const detail = error instanceof ApiError
+        ? error.message
+        : error instanceof Error
+          ? error.message
+          : t('settings.editionActivateFailed');
+      setFeedback('error', detail);
+    } finally {
+      deviceBusy = false;
+      renderDevices();
+    }
+  }
+
+  async function handleRevokeDevice(deviceId: string): Promise<void> {
+    if (!ports.revokeDevice) return;
+    deviceBusy = true;
+    renderDevices();
+    setFeedback(null);
+    try {
+      currentDevices = await ports.revokeDevice(deviceId);
+      renderDevices();
+      setFeedback('ok', t('settings.editionDeviceRevoked'));
+    } catch (error: unknown) {
+      setFeedback('error', error instanceof Error ? error.message : t('settings.editionActivateFailed'));
+    } finally {
+      deviceBusy = false;
+      renderDevices();
+    }
+  }
+
   function renderAll(): void {
     renderCurrencyToggle();
     renderHero();
     renderVaultControls();
     renderPlans();
     renderMatrix();
+    renderLedger();
+    renderDevices();
+    renderLabQuote();
   }
 
   function wireInput(): void {
@@ -499,13 +867,21 @@ export function createEditionPanelController(
     const signal = controller.signal;
     wireInput();
     try {
-      const data = await ports.status({ signal });
+      const [statusData, devicesData, ledgerData] = await Promise.all([
+        ports.status({ signal }),
+        ports.devices ? ports.devices({ signal }).catch(() => null) : Promise.resolve(null),
+        ports.ledger ? ports.ledger({ signal }).catch(() => null) : Promise.resolve(null),
+      ]);
       if (signal.aborted) return;
-      current = data;
+      current = statusData;
+      currentDevices = devicesData;
+      currentLedger = ledgerData;
       renderAll();
     } catch (error: unknown) {
       if (signal.aborted) return;
       current = FALLBACK_COMMUNITY;
+      currentDevices = null;
+      currentLedger = null;
       renderAll();
       if (error instanceof ApiError && error.status === 404) {
         setFeedback(null);

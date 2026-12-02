@@ -60,4 +60,42 @@
     </div>
     <div class="ed-matrix-grid" id="edMatrixGrid"></div>
   </section>
+
+  <section class="ed-cockpit-grid">
+    <div class="ed-cockpit-card" id="edLedgerCard">
+      <div class="ed-card-head">
+        <div>
+          <h3 class="ed-card-title" data-i18n="settings.editionLedgerTitle">零幻觉交付账本与溯源证书</h3>
+          <p class="ed-card-desc" data-i18n="settings.editionLedgerDesc">每次论文、双语 PDF 与 PPT 导出均由 Rust 权威层写入防篡改 SHA-256 凭证。</p>
+        </div>
+        <div id="edCertAction"></div>
+      </div>
+      <dl class="ed-ledger-kpis" id="edLedgerKpis"></dl>
+      <div class="ed-receipts-list" id="edReceiptsList"></div>
+    </div>
+
+    <div class="ed-cockpit-card" id="edDevicesCard">
+      <div class="ed-card-head">
+        <div>
+          <h3 class="ed-card-title" data-i18n="settings.editionDevicesTitle">工作站席位管理</h3>
+          <p class="ed-card-desc" data-i18n="settings.editionDevicesDesc">实时查看并管理当前账号已激活的电脑与实验室 GPU 节点席位。</p>
+        </div>
+        <div id="edDeviceEnrollAction"></div>
+      </div>
+      <div class="ed-seat-meter" id="edSeatMeter"></div>
+      <div class="ed-devices-list" id="edDevicesList"></div>
+    </div>
+  </section>
+
+  <section class="ed-quote-card" id="edLabQuoteCard">
+    <div class="ed-card-head">
+      <div>
+        <span class="ed-eyebrow" data-i18n="settings.editionQuoteEyebrow">RESEARCH LAB · 课题组与高校采购</span>
+        <h3 class="ed-card-title" data-i18n="settings.editionQuoteTitle">课题组年度报价与报销说明生成器</h3>
+        <p class="ed-card-desc" data-i18n="settings.editionQuoteDesc">支持内网/离线 GPU 集群部署、全组共享模板与合规科研经费报销，一键生成双语正式报价单。</p>
+      </div>
+    </div>
+    <div class="ed-quote-controls" id="edQuoteControls"></div>
+    <div class="ed-quote-summary" id="edQuoteSummary"></div>
+  </section>
 </div>

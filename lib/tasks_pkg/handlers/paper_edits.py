@@ -16,6 +16,7 @@ from lib.agent_core.storage_errors import StorageError
 from lib.tasks_pkg.executor import _build_simple_meta, _finalize_tool_round
 from lib.tasks_pkg.executor import tool_registry
 from lib.tasks_pkg.manager._registry import task_user_id
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.tools.paper_edits import PAPER_EDITS_TOOL_NAMES
 
 from .paper_build import _conv_id, _resolve_document
@@ -27,21 +28,7 @@ _MAX_EDITS = 20
 
 def _normalize_edits(raw):
     """Shape fn_args edits for the proposal store; None when nothing usable."""
-    if not isinstance(raw, list):
-        return None
-    edits = []
-    for i, entry in enumerate(raw[:_MAX_EDITS], 1):
-        if not isinstance(entry, dict):
-            return None
-        path = str(entry.get('path') or '').strip()
-        search = entry.get('search')
-        if not path or not isinstance(search, str) or not search:
-            return None
-        edits.append({'path': path, 'search': search,
-                      'replace': entry.get('replace')
-                      if isinstance(entry.get('replace'), str) else '',
-                      'description': str(entry.get('description') or '')[:200]})
-    return edits or None
+    return _rust_bridge.call('handlers.normalize_paper_edits', {'raw': raw}, sanitize=True)
 
 
 def _document_id(document: dict, owner_user_id: int) -> str:
@@ -58,14 +45,9 @@ def _document_id(document: dict, owner_user_id: int) -> str:
 
 
 def _verdict(proposal: dict) -> str:
-    failed = [row for row in proposal['edits'] if row['status'] == 'failed']
-    lines = ['proposal_id: %s' % proposal['proposal_id'],
-             '已生成修改提案 %s：%d 处修改待确认（%d 处预检失败）。请在预览面板中逐条接受或拒绝。'
-             % (proposal['proposal_id'][:12], len(proposal['edits']), len(failed))]
-    for row in failed:
-        lines.append('  [%d] %s 预检失败：%s'
-                     % (row['index'], row['path'], (row.get('error') or '')[:200]))
-    return '\n'.join(lines)
+    return str(
+        _rust_bridge.call('handlers.paper_edits_verdict', {'proposal': proposal}, sanitize=True)
+    )
 
 
 @tool_registry.tool_set(

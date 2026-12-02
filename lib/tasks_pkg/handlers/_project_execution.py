@@ -59,14 +59,7 @@ def _execute_admitted_project_tool(task, cfg, fn_name, tc_id, fn_args, rn,
 
     recorded_file_changes = []
 
-    # read_files is globally available — when no project is attached,
-    # absolute paths still work (routed inside tool_read_files via
-    # lib.file_reader); project-relative paths error out helpfully.
     if fn_name in ('read_files', 'inspect_image', 'inspect_video') and not project_path:
-        # read_files / inspect_image / inspect_video need the task so an
-        # uploaded-attachment ref (att_media_ / att_txt_ / /api/images/) can
-        # be resolved under the owner scope (media refs require
-        # task['_userId'], legacy text refs scan task['messages']).
         _no_proj_kw = {'task': task}
         if fn_name == 'read_files':
             _no_proj_kw['result_projection_items'] = result_projection_items
@@ -96,10 +89,6 @@ def _execute_admitted_project_tool(task, cfg, fn_name, tc_id, fn_args, rn,
             # callbacks or task/round graphs in a long-lived closure.
             background_args = dict(fn_args)
             background_task_id = task['id']
-            # The durable wrapper binds exact bytes, so bind the text the
-            # foreground runner would execute (hardened Git reads), not
-            # the raw original: an unhardened read inside a long test run
-            # otherwise holds a checkout/metadata fence for its lifetime.
             from lib.project_mod.run_command import command_execution_source
             background_command = command_execution_source(
                 str(background_args.get('command') or ''))
@@ -126,9 +115,6 @@ def _execute_admitted_project_tool(task, cfg, fn_name, tc_id, fn_args, rn,
                 admission_source = (RecordedCommandSource(
                     background_command, wrapped) if wrapped else None)
                 if wrapped:
-                    # POSIX durable record: streams go to files, the exit
-                    # code to a sentinel; the worker rebuilds the
-                    # authoritative result from those files afterwards.
                     exec_args['command'] = wrapped
 
                 spawned = False
@@ -181,12 +167,6 @@ def _execute_admitted_project_tool(task, cfg, fn_name, tc_id, fn_args, rn,
             _extra_kw = {
                 'stdin_callback': _stdin_cb,
                 'on_chunk': _progress_cb,
-                # The spawn clock (). Without this the project
-                # mode — the COMMON case — published no deadlineTs and
-                # forced no checkpoint, so the countdown silently never
-                # appeared exactly where it mattered most. The same factory
-                # _handle_code_exec uses, so both entry points share ONE
-                # implementation (the lesson of the entrance-count drift).
                 'on_spawn': _spawn_cb,
                 'on_grep_intercept': _make_grep_intercept_cb(
                     task, rn, round_entry),

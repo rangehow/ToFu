@@ -10,63 +10,25 @@ from lib.agent_core.events import EventType, build_event
 from lib.log import get_logger, task_log_tag
 from lib.protocols import FetchService
 from lib.tasks_pkg.manager import append_event
+from lib.tasks_pkg.segments import _rust_bridge
 
 logger = get_logger(__name__)
 
-
-# ── Tool summary generation (mechanical, zero LLM calls) ──
 
 def _generate_tool_summary(
     messages: list[dict[str, Any]],
     model: str,
     task: dict[str, Any],
 ) -> str | None:
-    """Lightweight mechanical summary: tool name + key args only.
-    No result excerpts — the model already saw them and wrote its reply.
-    Purpose: tell the model *what actions were taken* so it won't repeat them.
-    Zero LLM calls, < 1ms.
-    """
+    """Lightweight mechanical summary: tool name + key args only."""
     pfx = f'[Task {task_log_tag(task["id"])}]'
-
-    lines = []
-    i = 0
-    while i < len(messages):
-        msg = messages[i]
-        if msg.get('role') == 'assistant' and msg.get('tool_calls'):
-            for tc in msg['tool_calls']:
-                fn = tc.get('function', {})
-                name = fn.get('name', '?')
-                args_raw = fn.get('arguments', '')
-                try:
-                    args_obj = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
-                except Exception as e:
-                    logger.debug('[Executor] tool args JSON parse failed for %s: %s (err=%s)', name, str(args_raw)[:80], e, exc_info=True)
-                    args_obj = args_raw
-                # Compact arg display: key=value, values truncated at 60 chars
-                if isinstance(args_obj, dict):
-                    parts = []
-                    for k, v in args_obj.items():
-                        sv = v if isinstance(v, str) else repr(v)
-                        if len(sv) > 60:
-                            sv = sv[:57] + '...'
-                        parts.append(f'{k}={sv}')
-                    brief = ', '.join(parts)
-                else:
-                    brief = str(args_obj)[:100]
-                lines.append(f'- {name}({brief})')
-            # Skip past tool result messages
-            i += 1
-            while i < len(messages) and messages[i].get('role') == 'tool':
-                i += 1
-        else:
-            i += 1
-
-    if not lines:
+    summary = _rust_bridge.call(
+        'executor.generate_tool_summary', {'messages': messages}, sanitize=True
+    )
+    if not summary:
         return None
-
-    summary = '\n'.join(lines)
-    logger.debug('%s Tool summary: %d calls, %d chars', pfx, len(lines), len(summary))
-    return summary
+    logger.debug('%s Tool summary: %d chars', pfx, len(summary))
+    return str(summary)
 
 
 # ── Prefetch URLs from user messages ──
@@ -108,10 +70,6 @@ def _prefetch_user_urls(
         elif isinstance(c, str): last_text = c
         break
 
-    # Most turns contain no URL. This dependency-free negative gate prevents a
-    # plain coding/writing request from loading the optional search/PDF stack
-    # merely to run tofu-search's URL regex. The authoritative extractor still
-    # handles every positive candidate, preserving punctuation and dedup caps.
     if 'http://' not in last_text and 'https://' not in last_text:
         return []
 

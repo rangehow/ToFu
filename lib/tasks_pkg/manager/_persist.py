@@ -16,7 +16,7 @@ from lib.log import get_logger, task_log_tag
 from lib.observability import measure_task_completion, observe_task_completion
 from lib.task_replay.task_replay import TASK_REPLAY_TERMINAL_STATUSES
 from lib.tasks_pkg.manager._events import snapshot_task_text
-from lib.tasks_pkg.segments import INJECTED_NOTES_FIELD
+from lib.tasks_pkg.segments import INJECTED_NOTES_FIELD, _rust_bridge
 from lib.tool_results.tool_round_identity import tool_rounds_with_execution_identity
 from lib.task_replay.persistence_projection import (
     _USAGE_TRANSIENT_KEYS,  # noqa: F401 — manager facade re-export
@@ -42,43 +42,19 @@ logger = get_logger(__name__)
 
 _RUNNING_CHECKPOINT_PRIORITY = "maintenance"
 _TERMINAL_CHECKPOINT_ATTEMPTS = 5
-#: Bounds of one nonterminal checkpoint RPC's budget. The budget itself is
-#: derived from the authority's observed service time
-#: (``lib.storage.deadline_policy``); these bounds only keep it finite, and
-#: they separate the read budget from the write budget so a slow preflight
-#: read cannot consume the durable write's own budget.
 _CHECKPOINT_READ_FLOOR_SECONDS = 0.25
 _CHECKPOINT_READ_CEILING_SECONDS = 2.0
 _CHECKPOINT_WRITE_FLOOR_SECONDS = 1.0
 _CHECKPOINT_WRITE_CEILING_SECONDS = 4.0
 
 
-def _nudge_int(value):
-    try:
-        return max(0, min(1_000_000, int(value or 0)))
-    except (TypeError, ValueError, OverflowError):
-        return 0
-
-
 def _public_tool_nudge_evidence(value):
     """Project at most one bounded, content-free efficiency witness."""
-    if not isinstance(value, list):
-        return []
-    for nudge in reversed(value[-8:]):
-        if not isinstance(nudge, dict):
-            continue
-        tools = nudge.get('tools')
-        if not isinstance(tools, (list, tuple)):
-            tools = []
-        return [{
-            'afterRound': _nudge_int(nudge.get('afterRound')),
-            'targetRound': _nudge_int(nudge.get('targetRound')),
-            'reason': str(nudge.get('reason') or '')[:64],
-            'chainLength': _nudge_int(nudge.get('chainLength')),
-            'tools': [str(name)[:128] for name in tools[:6]],
-            'max': _nudge_int(nudge.get('max')),
-        }]
-    return []
+    return list(
+        _rust_bridge.call(
+            'manager.public_tool_nudge_evidence', {'value': value}, sanitize=True
+        )
+    )
 
 
 def _tool_rounds_have_dedicated_home(task):
@@ -134,40 +110,24 @@ _THIN_SEGMENT_KEY = ('task-result-thin-segment',)
 
 
 def terminal_state_log_summary(task, *, persisted: bool):
-    """Return a compact one-line summary of a task's IN-MEMORY terminal state.
-
-    The finish-bar fields (finishReason / usage / apiRounds / cost) are computed
-    in memory during finalization but only reach the DB if the checkpoint /
-    persist write succeeds. When that write throws — the classic case is
-    ``task_results`` never being written because the connection pool is
-    exhausted (400/400) — the row is absent and every recovery path renders an
-    empty finish-bar with no way to tell WHY from the logs alone. This summary
-    is emitted UNCONDITIONALLY on the failure branches (see ``persist_task_result``
-    and ``checkpoint_task_partial``) so the terminal metadata that failed to
-    persist is still recoverable from ``error.log``, and ``persisted=False``
-    records the fact that it did not reach the DB.
-
-    Best-effort and allocation-cheap: numbers/sizes only, never the multi-KB
-    content/thinking blobs.
-    """
+    """Return a compact one-line summary of a task's IN-MEMORY terminal state."""
     try:
-        usage = task.get('usage') or {}
-        cost = task.get('cost') or {}
         api_rounds = task.get('apiRounds') or []
-        return (
-            'finishReason=%s model=%s provider=%s content=%dchars thinking=%dchars '
-            'usage=%s(in=%s,out=%s) apiRounds=%d cost=%s persisted=%s' % (
-                task.get('finishReason') or 'none',
-                task.get('model') or '?',
-                task.get('provider_id') or '?',
-                len(task.get('content') or ''),
-                len(task.get('thinking') or ''),
-                bool(usage),
-                usage.get('inputTokens', usage.get('input_tokens', '?')),
-                usage.get('outputTokens', usage.get('output_tokens', '?')),
-                len(api_rounds) if isinstance(api_rounds, list) else 0,
-                cost.get('costCny', 'none') if isinstance(cost, dict) else 'none',
-                persisted,
+        return str(
+            _rust_bridge.call(
+                'manager.terminal_state_log_summary',
+                {
+                    'finish_reason': task.get('finishReason'),
+                    'model': task.get('model'),
+                    'provider_id': task.get('provider_id'),
+                    'content_len': len(task.get('content') or ''),
+                    'thinking_len': len(task.get('thinking') or ''),
+                    'usage': task.get('usage'),
+                    'api_rounds_count': len(api_rounds) if isinstance(api_rounds, list) else 0,
+                    'cost': task.get('cost'),
+                    'persisted': bool(persisted),
+                },
+                sanitize=True,
             )
         )
     except Exception as _e:
@@ -175,15 +135,7 @@ def terminal_state_log_summary(task, *, persisted: bool):
 
 
 def build_result_meta(task):
-    """Build the persisted-result metadata dict from a finished task.
-
-    Extracted so the autopilot hook can sync the parent's final assistant
-    message to the conversation DB BEFORE it appends the virtual-user turn
-    and spawns the follow-up — otherwise the follow-up registers as the
-    conversation's latest task and the later persist_task_result sync is
-    dropped by the freshness guard, freezing the parent reply at its last
-    streaming checkpoint (truncated, finishReason=None).
-    """
+    """Build the persisted-result metadata dict from a finished task."""
     if task.get('_costExperiment') and not task.get('costExperiment'):
         try:
             from lib.cost_experiments.cost_experiments import build_task_cost_experiment_outcome
@@ -191,147 +143,88 @@ def build_result_meta(task):
             if _outcome:
                 task['costExperiment'] = _outcome
         except Exception as _xe:
-            logger.warning('[CostExperiment] pre-persist outcome failed '
-                           '(non-fatal): %s', _xe, exc_info=True)
+            logger.warning('[CostExperiment] pre-persist outcome failed (non-fatal): %s',
+                           _xe, exc_info=True)
 
-    meta = {'contentEpoch': int(task.get('_contentEpoch') or 0)}
+    worker_exit_key = None
+    worker_exit = None
     if task.get('_conversationWorkerExit'):
         from lib.storage.generated_worker_job_contract import WORKER_EXECUTION_EXIT_KEY
-        meta[WORKER_EXECUTION_EXIT_KEY] = dict(task['_conversationWorkerExit'])
-    if is_conversation_attempt(task):
-        # Startup's legacy task-result recovery must settle this executor row
-        # but must not merge it back into the archived messages JSON. The
-        # attempt/turn tables already own that durable projection.
-        meta['turnId'] = task.get('_turnId') or ''
-        meta['attemptId'] = task.get('_attemptId') or ''
-    if task.get('finishReason'): meta['finishReason'] = task['finishReason']
-    if task.get('streamState'): meta['streamState'] = task['streamState']
-    # The abort site's cause; restart recovery reads it back with the verdict fields.
-    if task.get('_abort_reason'): meta['_abort_reason'] = str(task['_abort_reason'])
-    if task.get('usage'): meta['usage'] = sanitize_usage_for_persist(task['usage'])
-    if task.get('preset'): meta['preset'] = task['preset']
-    if task.get('toolSummary'): meta['toolSummary'] = task['toolSummary']
-    if task.get('_fallback_model'):
-        meta['fallbackModel'] = task['_fallback_model']
-        meta['fallbackFrom'] = task.get('_fallback_from', '')
-        if task.get('_fallback_reason'):
-            meta['fallbackReason'] = task['_fallback_reason']
-        if task.get('_fallback_kind'):
-            meta['fallbackKind'] = task['_fallback_kind']
-    if task.get('_eventDeliveryReceipt'):
-        meta['eventDelivery'] = dict(task['_eventDeliveryReceipt'])
-    if task.get('id'): meta['taskId'] = task['id']
-    if task.get('model'): meta['model'] = task['model']
-    if task.get('provider_id'): meta['provider_id'] = task['provider_id']
-    if isinstance(task.get('_route_snapshot'), dict):
-        meta['routeSnapshot'] = task['_route_snapshot']
-    if task.get('thinkingDepth'): meta['thinkingDepth'] = task['thinkingDepth']
-    if task.get('_affinityKey'): meta['affinityKey'] = task['_affinityKey']
-    if task.get('_reconnectable'): meta['reconnectable'] = True
-    if task.get('_userId') not in (None, ''):
-        meta['userId'] = str(task['_userId'])
-    if task.get('costExperiment'):
-        meta['costExperiment'] = task['costExperiment']
-    elif task.get('_costExperiment'):
-        # Assignment is persisted even if outcome construction later fails;
-        # reports can then distinguish an unobserved turn from non-enrollment.
-        meta['costExperiment'] = task['_costExperiment']
-    if task.get('_responsesItems'):
-        meta['_responsesItems'] = task['_responsesItems']
-    if task.get('_anthropicContentBlocks'):
-        meta['_anthropicContentBlocks'] = task['_anthropicContentBlocks']
-    if task.get('programRuns'):
-        # Canonical PTC state for headless/task-results consumers. Regular chat
-        # messages also persist this as a top-level assistant field.
-        meta['programRuns'] = task['programRuns']
+        worker_exit_key = WORKER_EXECUTION_EXIT_KEY
+        worker_exit = dict(task['_conversationWorkerExit'])
+
+    orch_decisions = None
     if task.get('_toolOrchestrationDecisions'):
-        # Persist the bounded provider-neutral decision projection.  It keeps
-        # wire availability distinct from real program/agent trajectories and
-        # derives adoptionStatus from canonical runtime state on every write.
-        from lib.orchestration.adoption import (
-            public_orchestration_decisions)
-        meta['toolOrchestrationDecisions'] = (
-            public_orchestration_decisions(task))
-    # One content-free witness per task is enough to correlate a dynamic hint
-    # with later behavior. Persist explicit bounded projections rather than
-    # either mutable private carrier or its model-visible prompt.
-    for _private_key, _public_key in (
-        ('_programmaticAdoptionNudges', 'programmaticAdoptionNudges'),
-        ('_toolRoundTripNudges', 'toolRoundTripNudges'),
-    ):
-        _public_nudges = _public_tool_nudge_evidence(task.get(_private_key))
-        if _public_nudges:
-            meta[_public_key] = _public_nudges
+        from lib.orchestration.adoption import public_orchestration_decisions
+        orch_decisions = public_orchestration_decisions(task)
+
+    todo_state = None
     if task.get('_todoState'):
-        # Accepted flat todo snapshot. Raw todo_write rounds remain the audit log;
-        # this compact sidecar is the recovery/current-state authority.
         from lib.tools.todo import public_todo_state
-        meta['todoState'] = public_todo_state(task['_todoState'])
-    if task.get('_waiting_on'):
-        meta['waitingOn'] = task['_waiting_on']
-    if task.get('apiRounds'): meta['apiRounds'] = sanitize_api_rounds_for_persist(task['apiRounds'])
-    if type(task.get('_executionActualsComplete')) is bool:
-        meta['usageComplete'] = task['_executionActualsComplete']
-    if task.get('_nativePricingRequired') is True:
-        meta['nativePricingRequired'] = True
-        if task.get('_billingUserId') and task.get('status') in TASK_REPLAY_TERMINAL_STATUSES:
-            from lib.billing.native_settlement import terminal_metadata
-            meta.update(terminal_metadata(task))
+        todo_state = public_todo_state(task['_todoState'])
 
-    if task.get('compactionUsage'):
-        meta['compactionUsage'] = task['compactionUsage']
-    if task.get('_promptAdmissionHistory'):
-        meta['promptAdmission'] = list(task['_promptAdmissionHistory'][-8:])
-    if task.get('modifiedFiles'): meta['modifiedFiles'] = task['modifiedFiles']
-    if task.get('modifiedFileList'): meta['modifiedFileList'] = task['modifiedFileList']
-    if task.get('modifiedFilesTruncated'): meta['modifiedFilesTruncated'] = True
-    # Orchestration flow per-node run trace (resolved brief + bounded I/O per
-    # node) — persisted so the canvas/inspector overlay survives reload /
-    # server restart, served via /api/v1/chat/flow-trace/<task>.
-    if task.get('_flow_trace'): meta['flowTrace'] = task['_flow_trace']
-    if task.get('_flow_label'): meta['flowLabel'] = task['_flow_label']
-    # Flow-run metadata remains useful to headless task-result consumers. The
-    # conversation transcript itself is projected independently by Sync v3.
-    if task.get('flow_mode'):
-        meta['flowMode'] = True
-        meta['flowPhase'] = task.get('_flow_phase', 'working')
-        meta['flowIteration'] = task.get('_flow_iteration', 0)
-        meta['flowProjection'] = task.get('_flow_projection', 'flow')
-        for key, value in (task.get('_flow_current_turn') or {}).items():
-            if key in ('turnRole', 'emits', 'vuMsgId', 'autopilotRunId'):
-                meta[key] = value
-        if task.get('_flow_stop_reason'):
-            meta['flowStopReason'] = task['_flow_stop_reason']
-    return meta
+    native_terminal_meta = None
+    if (task.get('_nativePricingRequired') is True
+            and task.get('_billingUserId')
+            and task.get('status') in TASK_REPLAY_TERMINAL_STATUSES):
+        from lib.billing.native_settlement import terminal_metadata
+        native_terminal_meta = terminal_metadata(task)
 
+    fields = {
+        'contentEpoch': int(task.get('_contentEpoch') or 0),
+        'workerExitKey': worker_exit_key,
+        'workerExit': worker_exit,
+        'isConversationAttempt': is_conversation_attempt(task),
+        'turnId': task.get('_turnId') or '',
+        'attemptId': task.get('_attemptId') or '',
+        'finishReason': task.get('finishReason'),
+        'streamState': task.get('streamState'),
+        '_abort_reason': task.get('_abort_reason'),
+        'usage': sanitize_usage_for_persist(task['usage']) if task.get('usage') else None,
+        'preset': task.get('preset'),
+        'toolSummary': task.get('toolSummary'),
+        'fallbackModel': task.get('_fallback_model'),
+        'fallbackFrom': task.get('_fallback_from', ''),
+        'fallbackReason': task.get('_fallback_reason'),
+        'fallbackKind': task.get('_fallback_kind'),
+        'eventDelivery': dict(task['_eventDeliveryReceipt']) if task.get('_eventDeliveryReceipt') else None,
+        'taskId': task.get('id'),
+        'model': task.get('model'),
+        'provider_id': task.get('provider_id'),
+        'routeSnapshot': task.get('_route_snapshot') if isinstance(task.get('_route_snapshot'), dict) else None,
+        'thinkingDepth': task.get('thinkingDepth'),
+        'affinityKey': task.get('_affinityKey'),
+        'reconnectable': bool(task.get('_reconnectable')),
+        'userId': task.get('_userId'),
+        'costExperiment': task.get('costExperiment') or task.get('_costExperiment'),
+        '_responsesItems': task.get('_responsesItems'),
+        '_anthropicContentBlocks': task.get('_anthropicContentBlocks'),
+        'programRuns': task.get('programRuns'),
+        'toolOrchestrationDecisions': orch_decisions,
+        'programmaticAdoptionNudges': task.get('_programmaticAdoptionNudges'),
+        'toolRoundTripNudges': task.get('_toolRoundTripNudges'),
+        'todoState': todo_state,
+        'waitingOn': task.get('_waiting_on'),
+        'apiRounds': sanitize_api_rounds_for_persist(task['apiRounds']) if task.get('apiRounds') else None,
+        'usageComplete': task.get('_executionActualsComplete') if type(task.get('_executionActualsComplete')) is bool else None,
+        'nativePricingRequired': task.get('_nativePricingRequired') is True,
+        'nativeTerminalMeta': native_terminal_meta,
+        'compactionUsage': task.get('compactionUsage'),
+        'promptAdmissionHistory': list(task['_promptAdmissionHistory']) if task.get('_promptAdmissionHistory') else None,
+        'modifiedFiles': task.get('modifiedFiles'),
+        'modifiedFileList': task.get('modifiedFileList'),
+        'modifiedFilesTruncated': bool(task.get('modifiedFilesTruncated')),
+        'flowTrace': task.get('_flow_trace'),
+        'flowLabel': task.get('_flow_label'),
+        'flowMode': bool(task.get('flow_mode')),
+        'flowPhase': task.get('_flow_phase', 'working'),
+        'flowIteration': task.get('_flow_iteration', 0),
+        'flowProjection': task.get('_flow_projection', 'flow'),
+        'flowCurrentTurn': task.get('_flow_current_turn') if isinstance(task.get('_flow_current_turn'), dict) else None,
+        'flowStopReason': task.get('_flow_stop_reason'),
+    }
+    return dict(_rust_bridge.call('manager.build_result_meta_base', {'fields': fields}, sanitize=True))
 
-# ── Persisted-payload trimming: drop transient/diagnostic bloat ──────────
-#
-# Three fields balloon the persisted conversation JSON without any value once
-# a turn is done — they are transient streaming buffers or backend-only
-# diagnostics that no render path reads. Left in place they inflate a single
-# conversation to 100+ MB, so the browser exhausts memory the moment it loads
-# and renders it (proven: mr80gsd8rywph9 = 121 MB, dominated by usage._wire_fp).
-# New live round records exclude consumed wire evidence before entering
-# ``apiRounds`` or SSE retention. This DB boundary remains defense-in-depth for
-# legacy/imported/raw task shapes (mirrored by frontend PUT + IndexedDB), so the
-# authoritative store never carries them even when an older producer does.
-#
-#   1. usage._wire_fp / _wire_static — the post-translation wire fingerprint
-#      (a ~226 KB canonicalized-message LIST per round). Captured in
-#      lib/llm/_sse_core.py purely for same-run cache-miss diagnosis by
-#      lib/tasks_pkg/cache_tracking.py, which keeps its OWN in-memory copy
-#      (prev.wire_fp). NO frontend code reads usage._wire_fp — grep-verified.
-#   2. toolRounds[]._partialOutput — the live run_command terminal buffer that
-#      grows during streaming. Once the round is done the authoritative output
-#      lives in results[0].output / toolContent; _partialOutput is dead weight
-#      (18 MB in mqxbemdr7asicp while toolContent was 2 KB). The render path
-#      uses toolContent, never _partialOutput, on a completed round.
-#
-# These two are dropped unconditionally on persist. Inline base64 image URIs
-# (toolRounds[].results[].imageDataUris[].uri) are ALSO multi-MB but ARE the
-# render source, so they are handled on the frontend cache side (strip from the
-# IndexedDB copy, keep in the live/DB copy) — not here.
 
 def _merge_tool_rounds(task):
     """Merge checkpoint + current toolRounds, in order (the continue-flow merge).
@@ -360,12 +253,6 @@ def _merge_tool_rounds(task):
     cur = task.get('toolRounds') or []
     attempt_id = task.get('_attemptId') or task.get('attemptId') or ''
     task_id = task.get('id') or task.get('taskId') or ''
-    # Checkpoint rows already belong to earlier attempts and preserve their
-    # stamps. New rows inherit this executor only if no other producer is
-    # stamped (a display carrier may contain delegated rows). Without this split,
-    # a restart/resume merges several attempt-local llmRound=0/1/... sequences
-    # into one Turn with no durable way for segment/render code to distinguish
-    # them.
     scoped_checkpoint = tool_rounds_with_execution_identity(
         cp, attempt_id='', task_id='',
     )
@@ -376,10 +263,6 @@ def _merge_tool_rounds(task):
         overwrite=bool(attempt_id),
     )
     merged = scoped_checkpoint + scoped_current
-    # The shallow-copy is thread-safety (see docstring); layer the persist
-    # trim on top so a DONE round's transient _partialOutput buffer never
-    # reaches the DB. trim_tool_round_for_persist returns dict(r) when it strips,
-    # so it subsumes the shallow copy for those rounds.
     return [trim_tool_round_copy(r) for r in merged]
 
 
@@ -475,36 +358,37 @@ def _upsert_task_row(task, conv_id, *, content, thinking, status,
     parent_required = bool(conv_id and not task.get('_inline_messages'))
 
     from lib.tasks_pkg.invocation import is_child_invocation
-
-    def cache_candidate(field, *, minimum=1):
-        candidate = (task.get(field)
-                     if parent_required and not is_child_invocation(task)
-                     else None)
-        if (isinstance(candidate, int)
-                and not isinstance(candidate, bool)
-                and minimum <= candidate <= TASK_RESULT_CACHE_FACT_MAXIMUM):
-            return candidate
-        return None
-
-    cache_prefix_hwm_candidate = cache_candidate(
-        TASK_CACHE_PREFIX_HWM_CANDIDATE_FIELD)
-    # Running snapshots may protect a prefix, but are not a completed-turn
-    # predecessor. Keep the latest observation staged until terminal publish.
-    last_turn_cache_read_candidate = (
-        cache_candidate(TASK_LAST_TURN_CACHE_READ_CANDIDATE_FIELD, minimum=0)
-        if status in TASK_REPLAY_TERMINAL_STATUSES else None
+    prep = _rust_bridge.call(
+        'manager.prepare_checkpoint_state',
+        {
+            'status': status,
+            'admission_budget_seconds': (
+                admission_budget_seconds
+                if admission_budget_seconds is None
+                or (type(admission_budget_seconds) in (int, float)
+                    and __import__('math').isfinite(admission_budget_seconds))
+                else 'invalid'
+            ),
+            'parent_required': parent_required,
+            'is_child': is_child_invocation(task),
+            'is_terminal': status in TASK_REPLAY_TERMINAL_STATUSES,
+            'cache_fact_maximum': TASK_RESULT_CACHE_FACT_MAXIMUM,
+            'raw_hwm': task.get(TASK_CACHE_PREFIX_HWM_CANDIDATE_FIELD),
+            'raw_last_read': task.get(TASK_LAST_TURN_CACHE_READ_CANDIDATE_FIELD),
+            'raw_baseline': task.get(TASK_CACHE_BASELINE_CANDIDATE_FIELD),
+            'guard_contract': task.get('_taskResultCheckpointGuard'),
+            'expected_guard_contract': TASK_RESULT_CHECKPOINT_GUARD_CONTRACT,
+            'known_version': task.get('_taskResultVersion'),
+        },
+        sanitize=True,
     )
-    # The baseline is the last read's annex and never travels alone.
+    cache_prefix_hwm_candidate = prep['cache_prefix_hwm_candidate']
+    last_turn_cache_read_candidate = prep['last_turn_cache_read_candidate']
     cache_baseline_candidate = (
         task.get(TASK_CACHE_BASELINE_CANDIDATE_FIELD)
-        if last_turn_cache_read_candidate is not None else None
+        if prep['has_cache_baseline'] else None
     )
-    if not isinstance(cache_baseline_candidate, dict):
-        cache_baseline_candidate = None
-    cache_settings_requested = bool(
-        cache_prefix_hwm_candidate is not None
-        or last_turn_cache_read_candidate is not None
-    )
+    cache_settings_requested = bool(prep['cache_settings_requested'])
 
     def witnessed_version_and_value():
         current_record = checkpoint_query(
@@ -512,9 +396,6 @@ def _upsert_task_row(task, conv_id, *, content, thinking, status,
                 'key': task['id'], 'user_id': owner_user_id,
             },
             )
-        # The compact domain projection supplies the authoritative version
-        # and status without hydrating cumulative content/tool-result blobs.
-        # Abort tombstones are preserved by the atomic checkpoint itself.
         current_value = current_record or {}
         current_status = current_value.get('status')
         if current_status == 'interrupted':
@@ -522,9 +403,6 @@ def _upsert_task_row(task, conv_id, *, content, thinking, status,
                 logger.warning('[Task %s] task result fenced after recovery',
                                task_log_tag(task['id']))
                 return None
-            # A reused task id (a resumed Worker) presents its Attempt; the
-            # authority admits only its Turn's current Attempt bound to this
-            # id, never the interrupted Attempt's own late writes.
             logger.info('[Task %s] attempt %s claims the task result recovery '
                         'interrupted', task_log_tag(task['id']),
                         str(task.get('_attemptId')))
@@ -535,15 +413,7 @@ def _upsert_task_row(task, conv_id, *, content, thinking, status,
             return None
         return int((current_record or {}).get('version') or 0), current_value
 
-    known_version = task.get('_taskResultVersion')
-    guarded = (
-        task.get('_taskResultCheckpointGuard')
-        == TASK_RESULT_CHECKPOINT_GUARD_CONTRACT
-        and isinstance(known_version, int)
-        and not isinstance(known_version, bool)
-        and known_version >= 0
-    )
-    if not guarded:
+    if not prep['guarded']:
         if (parent_required
                 and not checkpoint_query('conversation.get', {
                     'conv_id': conv_id,
@@ -554,9 +424,6 @@ def _upsert_task_row(task, conv_id, *, content, thinking, status,
                         task_log_tag(task['id']), conv_id)
             return False
         if fresh_birth:
-            # No durable row can carry a just-minted id. The checkpoint
-            # creates version 1 only when no row exists; a concurrent writer
-            # surfaces as database_conflict, whose handler reads the witness.
             expected_version, current_value = 0, {}
         else:
             witness = witnessed_version_and_value()
@@ -564,7 +431,7 @@ def _upsert_task_row(task, conv_id, *, content, thinking, status,
                 return False
             expected_version, current_value = witness
     else:
-        expected_version = known_version
+        expected_version = prep['expected_version']
         current_value = {}
 
     written_at = int(time.time() * 1000)
@@ -595,10 +462,6 @@ def _upsert_task_row(task, conv_id, *, content, thinking, status,
             value[tombstone_key] = current_value[tombstone_key]
 
     running_checkpoint = status == 'running'
-    # Ordinary birth rows and diagnostics are best-effort; dispatch admission
-    # explicitly requests bounded retries. Share one budget
-    # across parent/witness reads, writes and the one abort-tombstone conflict
-    # refresh; per-RPC budgets and terminal retries delay an idle worker start.
     maximum_attempts = (
         2 if best_effort_checkpoint else _TERMINAL_CHECKPOINT_ATTEMPTS
     )
@@ -691,81 +554,38 @@ def _upsert_task_row(task, conv_id, *, content, thinking, status,
                       wait_for_persistence(task, write_checkpoint,
                           label='task_results.checkpoint',
                           cancellable=nonterminal_checkpoint))
-            cache_settings_committed = False
-            if isinstance(result, dict):
-                result_version = result.get('version')
-                valid_result_version = (
-                    isinstance(result_version, int)
-                    and not isinstance(result_version, bool)
-                    and result_version >= 0
-                )
-                guard_confirmed = (
-                    result.get('guard_contract')
-                    == TASK_RESULT_CHECKPOINT_GUARD_CONTRACT
-                    and isinstance(result.get('owned'), bool)
-                    and valid_result_version
-                )
-                if guard_confirmed:
-                    task['_taskResultCheckpointGuard'] = (
-                        TASK_RESULT_CHECKPOINT_GUARD_CONTRACT)
-                    task['_taskResultVersion'] = result_version
-                    if result.get('owned') is False:
-                        return False
-                    cache_settings_committed = (
-                        cache_settings_requested
-                        and result.get('cache_settings_contract')
-                        == TASK_RESULT_CACHE_SETTINGS_CONTRACT
-                        and result.get('cache_settings_committed') is True
-                    )
-                elif valid_result_version:
-                    # An old peer can still return a useful witness, but it
-                    # cannot authorize removal of compatibility reads.
-                    task['_taskResultVersion'] = result_version
+            parsed_resp = _rust_bridge.call(
+                'manager.parse_checkpoint_response',
+                {
+                    'result': result if isinstance(result, dict) else None,
+                    'expected_guard_contract': TASK_RESULT_CHECKPOINT_GUARD_CONTRACT,
+                    'expected_cache_contract': TASK_RESULT_CACHE_SETTINGS_CONTRACT,
+                    'cache_settings_requested': cache_settings_requested,
+                    'hwm_field': TASK_RESULT_CACHE_PREFIX_HWM_FIELD,
+                    'last_read_field': TASK_RESULT_LAST_TURN_CACHE_READ_FIELD,
+                    'baseline_field': TASK_RESULT_CACHE_BASELINE_FIELD,
+                    'cache_fact_maximum': TASK_RESULT_CACHE_FACT_MAXIMUM,
+                },
+                sanitize=True,
+            )
+            if parsed_resp['guard_confirmed']:
+                task['_taskResultCheckpointGuard'] = TASK_RESULT_CHECKPOINT_GUARD_CONTRACT
+                task['_taskResultVersion'] = parsed_resp['result_version']
+                if parsed_resp['owned_false']:
+                    return False
+            elif parsed_resp['valid_version']:
+                task['_taskResultVersion'] = parsed_resp['result_version']
             if cache_settings_requested:
-                if cache_settings_committed:
-                    # The contract echo proves both facts were handled in the
-                    # guarded transaction. Returned values are authoritative
-                    # (an ambiguous replay may report a newer task's LWW
-                    # baseline), but malformed/missing optional values must
-                    # not trigger a stale legacy overwrite.
-                    authoritative_hwm = (
-                        result.get(TASK_RESULT_CACHE_PREFIX_HWM_FIELD)
-                        if isinstance(result, dict) else None
-                    )
-                    authoritative_last_read = (
-                        result.get(TASK_RESULT_LAST_TURN_CACHE_READ_FIELD)
-                        if isinstance(result, dict) else None
-                    )
-                    if not (
-                        isinstance(authoritative_hwm, int)
-                        and not isinstance(authoritative_hwm, bool)
-                        and 0 < authoritative_hwm
-                        <= TASK_RESULT_CACHE_FACT_MAXIMUM
-                    ):
-                        authoritative_hwm = None
-                    if not (
-                        isinstance(authoritative_last_read, int)
-                        and not isinstance(authoritative_last_read, bool)
-                        and 0 <= authoritative_last_read
-                        <= TASK_RESULT_CACHE_FACT_MAXIMUM
-                    ):
-                        authoritative_last_read = None
-                    from lib.tasks_pkg.cache_tracking._persist import (
-                        remember_persisted_cache_facts,
-                    )
-                    authoritative_baseline = (
-                        result.get(TASK_RESULT_CACHE_BASELINE_FIELD)
-                        if isinstance(result, dict) else None
-                    )
+                if parsed_resp['cache_settings_committed']:
+                    from lib.tasks_pkg.cache_tracking._persist import remember_persisted_cache_facts
                     remember_persisted_cache_facts(
                         conv_id,
                         user_id=owner_user_id,
-                        cache_prefix_hwm=authoritative_hwm,
-                        last_turn_cache_read=authoritative_last_read,
+                        cache_prefix_hwm=parsed_resp['authoritative_hwm'],
+                        last_turn_cache_read=parsed_resp['authoritative_last_read'],
                         cache_baseline=(
-                            authoritative_baseline
-                            if isinstance(authoritative_baseline, dict)
-                            else None),
+                            result.get(TASK_RESULT_CACHE_BASELINE_FIELD)
+                            if parsed_resp['has_authoritative_baseline'] else None),
                     )
                     if cache_prefix_hwm_candidate is not None:
                         clear_cache_candidate(
@@ -815,31 +635,10 @@ def _upsert_task_row(task, conv_id, *, content, thinking, status,
         raise transient_error
     if conflict_error is not None:
         logger.warning('[Task %s] task result CAS contention', task_log_tag(task['id']))
-        # False is reserved for a proven parent/owner/status fence because
-        # terminal callers use it to suppress later durable side effects.
-        # Contention is pressure, not evidence that this executor is stale.
         raise conflict_error
     raise RuntimeError('Task result checkpoint exhausted without a verdict')
 
 
-# Heavy fields pinned on the task dict that have NO authority role after the
-# turn reaches a terminal state. They are the dominant grow-with-conversation
-# retainers (measured 2026-07-11: essentially all of the ~3.3 GB private-dirty
-# heap is per-task state, not import baseline). The common fields below are
-# live input, Flow, result-cache, and settlement/correlation state consumed
-# only DURING the turn. Conversation attempts additionally release their
-# structural projection: the settled Turn owns toolRounds/segments/checkpoint
-# rounds and task-result metadata owns programRuns. Inline/headless tasks keep
-# those fields because they have no Turn and synchronous response builders read
-# their sole copy after execution.
-# Released at the terminal persist chokepoint so a finished task no longer pins
-# a whole conversation's worth of bytes for the remaining hot-retention window
-# (and forever, for the never-evicted carriers). ``events`` is deliberately
-# KEPT — a reconnecting SSE client replays from the absolute cursor within the
-# retained TTL window. The async profile-consolidation daemon captures ``messages``
-# by its own reference arg (spawned by the orchestrator BEFORE this runs), so
-# nulling the dict key here frees the bytes exactly when that daemon finishes,
-# not at task-TTL — strictly better.
 _HEAVY_TERMINAL_FIELDS = (
     'messages', '_flow_turns', '_flowLiveTurn', '_tool_result_cache',
     '_unchanged_tool_result_receipts', '_settled_tool_results',
@@ -859,9 +658,6 @@ _CONVERSATION_TERMINAL_PROJECTION_FIELDS = (
     'toolRounds', 'segments', 'programRuns', '_checkpointToolRounds',
     # The committed Turn segments own the note facts after the terminal ACK.
     INJECTED_NOTES_FIELD,
-    # Live event persistence keeps one last-applied projection baseline so
-    # structural events can send revision patches without re-reading the
-    # growing Turn. The settled Turn is authoritative after terminal.
     '_turnProjectionState',
     # Projection capture's per-list memo of derived history rows.
     '_projectionCaptureRows',
@@ -881,23 +677,13 @@ def _release_heavy_task_state(task) -> int:
             return 0
         release_fields = _HEAVY_TERMINAL_FIELDS
         if task.get('_transientRuntime'):
-            # Storage-free callers own the sole working transcript. Keep it
-            # with their bounded TaskRuntime, just like toolRounds, until the
-            # invocation owner releases the task after result projection.
             release_fields = tuple(field for field in release_fields if field != 'messages')
         if is_conversation_attempt(task):
-            # The terminal Turn is the structural authority for conversation
-            # attempts, while result metadata owns programRuns. Inline/headless
-            # tasks have no Turn (and synchronous response builders still read
-            # these fields), so they deliberately retain their sole copy.
             release_fields += _CONVERSATION_TERMINAL_PROJECTION_FIELDS
         released = 0
         for f in release_fields:
             value = task.get(f)
             if value is not None and (f == '_modelImageReuse' or value):
-                # Release derived wire bytes even if a detached request body
-                # still holds this observer object. Original history is owned
-                # separately and never reclaimed through this cache.
                 if f == '_modelImageReuse':
                     value.clear()
                 task[f] = None
@@ -991,10 +777,6 @@ def _stamp_conv_provider_id(task):
     if not provider_id or not conv_id or task.get('_inline_messages'):
         return
     try:
-        # update_conversation_settings — the MUTATOR api. (The sibling
-        # set_conversation_settings takes a plain dict of updates; handing it
-        # this callback made dict.update(function) raise
-        # "'function' object is not iterable" on every terminal persist.)
         from lib.conversations import update_conversation_settings
 
         def _stamp(settings):
@@ -1003,9 +785,6 @@ def _stamp_conv_provider_id(task):
             settings['provider_id'] = provider_id
             return True
 
-        # notify=False: provider_id is invisible metadata — the sidebar/push
-        # must not churn for it. The local meta-cache invalidation still runs
-        # (structural, inside the gate), so the next settings read is fresh.
         from lib.tasks_pkg.manager._registry import task_user_id
         update_conversation_settings(
             conv_id,
@@ -1109,9 +888,6 @@ def persist_task_result(task, *, _defer_heavy_release: bool = False):
                      task_tag, conv_id_short, status, content_len, thinking_len,
                      finish_reason, model, provider, error or 'none')
 
-    # Build metadata before the write so preparation/serialization failures
-    # become an explicit durability debt rather than escaping around the
-    # terminal eviction fence.
     try:
         meta = build_result_meta(task)
         meta['contentEpoch'] = content_epoch
@@ -1137,12 +913,6 @@ def persist_task_result(task, *, _defer_heavy_release: bool = False):
         )
         return False
 
-    # Segment-timeline SoT (, step 1 — SHIPS DARK).
-    #   Assemble the ordered typed-segment list from the SAME merged rounds +
-    #   terminal content/thinking. Nothing reads task['segments'] yet; it is
-    #   populated here (the single terminal chokepoint) so later steps can flip
-    #   the compat surfaces / persistence / frontend onto it. Best-effort: a
-    #   segment-assembly failure must NEVER break result persistence.
     try:
         from lib.tasks_pkg.segments import assemble_segments
         task['segments'] = assemble_segments(task, merged=_merged_tr)
@@ -1152,28 +922,14 @@ def persist_task_result(task, *, _defer_heavy_release: bool = False):
 
     _task_row_owned = True
     try:
-        # Only store the (potentially multi-MB) toolRounds blob when this task
-        # has no conversation row to hold it — see _tool_rounds_have_dedicated_home.
-        # Conversation attempts already persist tool rounds in their turn
-        # projection; duplicating them in task_results creates two authorities.
         tr_json = None if _tool_rounds_have_dedicated_home(task) else json_array_text(_merged_tr)
         meta_json = json.dumps(meta, ensure_ascii=False) if meta else None
-        # Persist segments only when task_results is their durable home.
-        # Conversation attempts already commit the same stable timeline in
-        # their authoritative Turn projection; copying every tool result here
-        # would rewrite a growing reconstructible blob at each checkpoint and
-        # again at terminal settlement. Inline/headless tasks retain the thin
-        # task-result form and its existing rehydration contract.
         segments_json = None
         try:
             segments_json = _task_result_segments_json(task)
         except Exception as _sj_e:
             logger.warning('[Task %s] segments serialize failed (non-fatal): %s',
                            task_tag, _sj_e, exc_info=True)
-        # Error envelope is JSON-serialised at the wire — task_results.error
-        # is TEXT, but every consumer (SSE and conversation projection)
-        # round-trips through lib.error_envelope so the
-        # frontend only ever sees the typed dict.
         error_json = _err_to_json(task['error']) if task.get('error') is not None else None
         _task_row_owned = _upsert_task_row(
             task, task['convId'], content=content,
@@ -1184,10 +940,6 @@ def persist_task_result(task, *, _defer_heavy_release: bool = False):
         task.pop('_terminalPersistenceRetryReady', None)
         logger.debug('[Task %s] conv=%s Persisted to DB successfully', task_tag, conv_id_short)
     except Exception as _pf_err:
-        # This flag is an eviction fence and a retry receipt. Without it a
-        # terminal task whose row write failed could be removed by TTL,
-        # capacity, or memory-pressure cleanup while its durable row still
-        # claimed ``pending``/``running``.
         task['_terminalPersistencePending'] = True
         task['_terminalPersistenceRetryReady'] = True
         try:
@@ -1204,13 +956,6 @@ def persist_task_result(task, *, _defer_heavy_release: bool = False):
         else:
             logger.error('[Task %s] conv=%s ❌ Persist FAILED — content (%d chars) and thinking (%d chars) may be lost!',
                          task_tag, conv_id_short, content_len, thinking_len, exc_info=True)
-            # P0 observability: the task_results row did NOT reach the DB
-            #   (classic cause: connection pool exhausted). Emit the in-memory
-            #   terminal metadata unconditionally so the finish-bar fields
-            #   (finishReason/usage/apiRounds/cost) are recoverable from
-            #   error.log even though the row is absent — and record that they
-            #   were NOT persisted. Without this, an empty finish-bar can only
-            #   be explained by querying the DB after the fact.
             logger.error('[Task %s] conv=%s ⚠️ TERMINAL METADATA NOT PERSISTED — %s',
                          task_tag, conv_id_short,
                          terminal_state_log_summary(task, persisted=False))
@@ -1219,10 +964,6 @@ def persist_task_result(task, *, _defer_heavy_release: bool = False):
     if _task_row_owned is False:
 
         task['_workspaceDeliveryOwnershipRejected'] = True
-        # Recovery fenced this pre-boot executor. Every later action in this
-        # function is a durable side effect (conversation sync, queue dispatch,
-        # project-summary refresh), so continuing would let the stale owner
-        # clobber the recovered turn even though its task_results CAS lost.
         logger.warning('[Task %s] conv=%s stale terminal finalizer stopped at '
                        'recovery fence; downstream writes suppressed',
                        task_tag, conv_id_short)
@@ -1254,20 +995,9 @@ def persist_task_result(task, *, _defer_heavy_release: bool = False):
 
     # Stamp the actual serving provider into conv settings (see helper).
     _stamp_conv_provider_id(task)
-    # Conversation projection and queue drain are committed by the terminal
-    # turn event.  Task-result persistence owns only executor recovery data and
-    # scheduler bookkeeping.
     from lib.tasks_pkg.manager._sync import _update_proactive_execution_status
     _update_proactive_execution_status(task)
 
-    # Release the heavy per-task input state now that everything durable is
-    #   in the task and turn stores. This is the RSS-at-source fix for the
-    #   shared-cgroup OOM: a
-    #   finished task no longer pins a whole conversation's message context for
-    #   the retention window. Last statement in the function on purpose.
-    #   SKIPPED when _defer_heavy_release — post-done commit admission and
-    #   required completion consumers still need retained fields; the caller
-    #   releases after those boundaries acknowledge.
     if _defer_heavy_release:
         return True
     _released = _release_heavy_task_state(task)

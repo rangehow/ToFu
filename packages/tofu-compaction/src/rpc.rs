@@ -8,7 +8,8 @@ use crate::{
     anchor, budget, budget_v2, builtin_steps, cache_economics, cache_evidence, common, continuity,
     evidence, handoff, history, layer2_helpers, manual, methods, orchestration_helpers, persist,
     pipeline_resume, prompt, reactive, receipt, routing_policy, skills, summary_cost,
-    summary_evidence, summary_failure, summary_policy, tokens, VERSION,
+    summary_evidence, summary_failure, summary_policy, tokens, wave2_admission_resume,
+    wave2_budget, wave2_compact, wave2_steps_misc, wave2_summary_routing, VERSION,
 };
 
 #[derive(Debug, Clone)]
@@ -52,6 +53,7 @@ impl RpcError {
 #[derive(Default)]
 pub struct RpcState {
     pub usage_store: layer2_helpers::CompactionUsageStore,
+    pub audio_cache: tokens::AudioTokenCache,
 }
 
 impl RpcState {
@@ -149,12 +151,13 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             as_i64(payload, "tokens_after", 0),
             payload.get("rates"),
         )),
-        "cache_econ_proactive" => Ok(cache_economics::proactive_cache_economics(
+        "cache_econ_proactive" => Ok(cache_economics::proactive_cache_economics_full(
             payload.get("task").unwrap_or(&Value::Null),
             as_i64(payload, "tokens_before", 0),
             as_i64(payload, "candidate_tokens", 0),
             as_i64(payload, "rewrite_from_tokens", 0),
             payload.get("actual_summary_cost"),
+            payload.get("summary_usage_tokens").and_then(Value::as_i64),
             payload.get("before_pricing"),
             payload.get("before_rates"),
             payload.get("after_pricing"),
@@ -219,7 +222,7 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             as_str(payload, "text"),
             as_usize(payload, "limit", 1600),
         ))),
-        "summary_evidence_preview" => Ok(Value::String(summary_evidence::preview(
+        "summary_evidence_preview" => Ok(Value::String(summary_evidence::preview_guarded(
             payload.get("value").unwrap_or(&Value::Null),
             as_usize(payload, "limit", 1600),
             as_usize(payload, "depth", 0),
@@ -721,15 +724,24 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
         ))),
 
         // ── Builtin L1 steps ────────────────────────────────────────────
+        "step_canonical_recovery_note" => Ok(builtin_steps::canonical_recovery_note(
+            payload.get("task"),
+            payload.get("message").unwrap_or(&Value::Null),
+            as_bool(payload, "artifact_reader_callable", false),
+        )
+        .map(Value::String)
+        .unwrap_or(Value::Null)),
         "step_image_recovery_note" => Ok(Value::String(builtin_steps::image_recovery_note(
             payload.get("message").unwrap_or(&Value::Null),
             as_usize(payload, "limit", 4),
         ))),
-        "step_plan_strip_thinking" => Ok(builtin_steps::plan_strip_thinking(
+        "step_plan_strip_thinking" => Ok(builtin_steps::plan_strip_thinking_with_log(
             as_slice(payload, "messages"),
             as_usize(payload, "thinking_hot_tail", 20),
             as_usize(payload, "cache_prefix_count", 0),
             as_bool(payload, "ignore_cache_prefix", false),
+            as_str(payload, "conv_id"),
+            as_bool(payload, "dry_run", false),
         )),
         "step_find_paired_assistant" => Ok(builtin_steps::find_paired_assistant(
             as_slice(payload, "messages"),
@@ -783,7 +795,7 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             out.sort_unstable();
             Ok(json!(out))
         }
-        "step_plan_compact_tool_results" => Ok(builtin_steps::plan_compact_tool_results(
+        "step_plan_compact_tool_results" => Ok(builtin_steps::plan_compact_tool_results_with_log(
             as_slice(payload, "messages"),
             payload.get("task"),
             as_str(payload, "owner_key"),
@@ -797,21 +809,32 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             as_bool(payload, "artifact_reader_callable", false),
             as_bool(payload, "evidence_ledger_enabled", false),
             as_bool(payload, "dry_run", false),
+            as_str(payload, "conv_id"),
         )),
-        "step_plan_strip_cold_images" => Ok(builtin_steps::plan_strip_cold_images(
+        "step_plan_strip_cold_images" => Ok(builtin_steps::plan_strip_cold_images_with_log(
             as_slice(payload, "messages"),
             as_usize(payload, "image_tokens_default", 800),
             as_bool(payload, "is_claude_model", false),
             as_usize(payload, "cache_prefix_count", 0),
             as_bool(payload, "ignore_cache_prefix", false),
+            as_str(payload, "conv_id"),
+            as_bool(payload, "dry_run", false),
         )),
-        "step_plan_compact_cold_assistant" => Ok(builtin_steps::plan_compact_cold_assistant(
-            as_slice(payload, "messages"),
-        )),
-        "step_plan_fold_paired_interstitial" => Ok(builtin_steps::plan_fold_paired_interstitial(
-            as_slice(payload, "messages"),
-            &as_usize_vec(payload, "paired_indices"),
-        )),
+        "step_plan_compact_cold_assistant" => {
+            Ok(builtin_steps::plan_compact_cold_assistant_with_log(
+                as_slice(payload, "messages"),
+                as_str(payload, "conv_id"),
+                as_bool(payload, "dry_run", false),
+            ))
+        }
+        "step_plan_fold_paired_interstitial" => {
+            Ok(builtin_steps::plan_fold_paired_interstitial_with_log(
+                as_slice(payload, "messages"),
+                &as_usize_vec(payload, "paired_indices"),
+                as_str(payload, "conv_id"),
+                as_bool(payload, "dry_run", false),
+            ))
+        }
 
         // ── Methods, Faithful Methods & MessageEditor ───────────────────
         "methods_estimate_msg_chars" => Ok(Value::from(methods::estimate_msg_chars(
@@ -843,11 +866,12 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
                     Some((a.first()?.as_u64()? as usize, a.get(1)?.as_u64()? as usize))
                 })
                 .collect();
-            Ok(methods::plan_drop_turns(
+            Ok(methods::plan_drop_turns_with_log(
                 as_slice(payload, "messages"),
                 &req,
                 as_usize(payload, "cache_prefix_count", 0),
                 as_bool(payload, "ignore_cache_prefix", false),
+                as_str(payload, "conv_id"),
             ))
         }
         "methods_content_str" => Ok(methods::content_str(
@@ -858,22 +882,24 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
         "methods_already_compacted" => Ok(Value::Bool(methods::already_compacted(as_str(
             payload, "text",
         )))),
-        "methods_plan_prune_hysteresis" => Ok(methods::plan_prune_with_hysteresis(
+        "methods_plan_prune_hysteresis" => Ok(methods::plan_prune_with_hysteresis_with_log(
             as_slice(payload, "messages"),
             as_usize(payload, "protect_tokens", 12_000),
             as_usize(payload, "minimum_tokens", 4_000),
             as_usize(payload, "micro_compact_threshold", 2000),
             as_usize(payload, "cache_prefix_count", 0),
             as_bool(payload, "ignore_cache_prefix", false),
+            as_str(payload, "conv_id"),
         )),
         "methods_paths_in_read_result" => Ok(json!(methods::paths_in_read_result(as_str(
             payload, "text",
         )))),
-        "methods_plan_latest_state_dedup" => Ok(methods::plan_latest_state_dedup(
+        "methods_plan_latest_state_dedup" => Ok(methods::plan_latest_state_dedup_with_log(
             as_slice(payload, "messages"),
             as_usize(payload, "micro_hot_tail", 40),
             as_usize(payload, "cache_prefix_count", 0),
             as_bool(payload, "ignore_cache_prefix", false),
+            as_str(payload, "conv_id"),
         )),
         "methods_fold_fact" => Ok(methods::fold_fact(
             as_str(payload, "tool_name"),
@@ -881,19 +907,21 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
         )
         .map(Value::String)
         .unwrap_or(Value::Null)),
-        "methods_plan_fold_observations" => Ok(methods::plan_fold_observations(
+        "methods_plan_fold_observations" => Ok(methods::plan_fold_observations_with_log(
             as_slice(payload, "messages"),
             as_usize(payload, "micro_hot_tail", 40),
             as_usize(payload, "micro_compact_threshold", 2000),
             as_usize(payload, "cache_prefix_count", 0),
             as_bool(payload, "ignore_cache_prefix", false),
+            as_str(payload, "conv_id"),
         )),
-        "methods_plan_adaptive_hot_tail" => Ok(methods::plan_adaptive_hot_tail(
+        "methods_plan_adaptive_hot_tail" => Ok(methods::plan_adaptive_hot_tail_with_log(
             as_slice(payload, "messages"),
             as_usize(payload, "budget", 24_000),
             as_usize(payload, "micro_compact_threshold", 2000),
             as_usize(payload, "cache_prefix_count", 0),
             as_bool(payload, "ignore_cache_prefix", false),
+            as_str(payload, "conv_id"),
         )),
         "methods_select_superseded_turns" => {
             let out: Vec<Value> = methods::select_superseded_turns(
@@ -917,16 +945,18 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
         "methods_hermes_tool_stub" => Ok(Value::String(methods::hermes_tool_stub(
             payload.get("message").unwrap_or(&Value::Null),
         ))),
-        "methods_plan_prune_hermes" => Ok(methods::plan_prune_hermes(
+        "methods_plan_prune_hermes" => Ok(methods::plan_prune_hermes_with_log(
             as_slice(payload, "messages"),
             as_usize(payload, "protect_tokens", 20_000),
             as_usize(payload, "cache_prefix_count", 0),
             as_bool(payload, "ignore_cache_prefix", false),
+            as_str(payload, "conv_id"),
         )),
-        "methods_plan_prune_opencode" => Ok(methods::plan_prune_opencode(
+        "methods_plan_prune_opencode" => Ok(methods::plan_prune_opencode_with_log(
             as_slice(payload, "messages"),
             as_usize(payload, "cache_prefix_count", 0),
             as_bool(payload, "ignore_cache_prefix", false),
+            as_str(payload, "conv_id"),
         )),
 
         // ── Reactive helpers ────────────────────────────────────────────
@@ -952,14 +982,26 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             );
             Ok(json!({"keptIndices": kept, "removed": removed}))
         }
-        "reactive_plan_head_truncate" => Ok(reactive::plan_head_truncate_once(
-            as_slice(payload, "messages"),
-            &as_usize_vec(payload, "required_composer_indices"),
-            payload.get("byte_target").and_then(Value::as_i64),
-            payload.get("reported_token_count").and_then(Value::as_i64),
-            payload.get("token_target").and_then(Value::as_i64),
-            as_i64(payload, "context_limit", tokens::DEFAULT_CONTEXT_LIMIT),
-        )),
+        "reactive_plan_head_truncate" => {
+            let req_ids = payload
+                .get("required_block_ids")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect::<HashSet<String>>()
+                });
+            Ok(reactive::plan_head_truncate_once_full(
+                as_slice(payload, "messages"),
+                &as_usize_vec(payload, "required_composer_indices"),
+                req_ids.as_ref(),
+                payload.get("byte_target").and_then(Value::as_i64),
+                payload.get("reported_token_count").and_then(Value::as_i64),
+                payload.get("token_target").and_then(Value::as_i64),
+                as_i64(payload, "context_limit", tokens::DEFAULT_CONTEXT_LIMIT),
+                as_str(payload, "conv_id"),
+            ))
+        }
 
         // ── Persist helpers & splitters ─────────────────────────────────
         "persist_short_id" => Ok(Value::String(persist::short_id(as_str(
@@ -1294,19 +1336,34 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
         "routing_bucket_aa" => {
             Ok(layer2_helpers::bucket_aa(as_slice(payload, "profiles")).unwrap_or(Value::Null))
         }
-        "routing_project_cost" => Ok(layer2_helpers::project_cost_compute(
-            as_str(payload, "provider_id"),
-            payload.get("raw").unwrap_or(&Value::Null),
-            as_f64(payload, "resolved_input", 0.0),
-            as_f64(payload, "resolved_output", 0.0),
-            as_str(payload, "resolved_currency"),
-            payload.get("selected_tier_id"),
-            as_i64(payload, "input_tokens", 0),
-            as_i64(payload, "output_tokens", 0),
-            payload.get("usd_to_cny"),
-            payload.get("exchange_rate_source").and_then(Value::as_str),
-        )
-        .unwrap_or(Value::Null)),
+        "routing_project_cost" => {
+            if let Some(rates) = payload.get("rates").filter(|v| !v.is_null()) {
+                Ok(layer2_helpers::project_cost_from_verified_rates(
+                    as_str(payload, "provider_id"),
+                    rates,
+                    payload.get("pricing_tier_id"),
+                    as_i64(payload, "input_tokens", 0),
+                    as_i64(payload, "output_tokens", 0),
+                    payload.get("usd_to_cny"),
+                    payload.get("exchange_rate_source").and_then(Value::as_str),
+                )
+                .unwrap_or(Value::Null))
+            } else {
+                Ok(layer2_helpers::project_cost_compute(
+                    as_str(payload, "provider_id"),
+                    payload.get("raw").unwrap_or(&Value::Null),
+                    as_f64(payload, "resolved_input", 0.0),
+                    as_f64(payload, "resolved_output", 0.0),
+                    as_str(payload, "resolved_currency"),
+                    payload.get("selected_tier_id"),
+                    as_i64(payload, "input_tokens", 0),
+                    as_i64(payload, "output_tokens", 0),
+                    payload.get("usd_to_cny"),
+                    payload.get("exchange_rate_source").and_then(Value::as_str),
+                )
+                .unwrap_or(Value::Null))
+            }
+        }
 
         // ── Stateful per-conversation compaction usage ──────────────────
         "usage_record" => {
@@ -1491,7 +1548,7 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             as_i64(payload, "tokens_before", 0),
             as_i64(payload, "usable", 0),
         ))),
-        "policy_evaluate_preflight" => Ok(summary_policy::evaluate_preflight(
+        "policy_evaluate_preflight" => Ok(summary_policy::evaluate_preflight_full(
             as_i64(payload, "tokens_before", 0),
             as_i64(payload, "foldable_tokens", 0),
             payload.get("best_econ").unwrap_or(&Value::Null),
@@ -1502,8 +1559,13 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             payload.get("projected_route").unwrap_or(&Value::Null),
             as_bool(payload, "unverified_pricing_deferral", false),
             as_f64(payload, "min_reduction_ratio", 0.05),
+            as_str(payload, "log_prefix"),
+            payload.get("has_foldable").and_then(Value::as_bool),
+            as_str(payload, "compaction_trigger"),
+            as_bool(payload, "allow_head_truncate_fallback", false),
+            as_bool(payload, "is_bounded_task", false),
         )),
-        "policy_evaluate_candidate" => Ok(summary_policy::evaluate_candidate(
+        "policy_evaluate_candidate" => Ok(summary_policy::evaluate_candidate_with_log(
             as_i64(payload, "tokens_before", 0),
             as_i64(payload, "candidate_tokens", 0),
             as_i64(payload, "restored_reserve", 0),
@@ -1513,6 +1575,7 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             payload.get("payback_policy").unwrap_or(&Value::Null),
             as_i64(payload, "summary_cost_tokens", 0),
             as_f64(payload, "min_reduction_ratio", 0.05),
+            as_str(payload, "log_prefix"),
         )),
         "summary_input_history_budget" => {
             Ok(Value::from(summary_policy::summary_input_history_budget(
@@ -1819,10 +1882,19 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             as_i64(payload, "target", 0),
             payload.get("window").and_then(Value::as_i64),
         ))),
-        "pressure_first_change" => Ok(Value::from(pipeline_resume::pressure_first_change_index(
-            as_slice(payload, "before"),
-            as_slice(payload, "after"),
-        ))),
+        "pressure_first_change" => {
+            if as_bool(payload, "include_prefix", false) {
+                Ok(pipeline_resume::pressure_first_change_with_prefix(
+                    as_slice(payload, "before"),
+                    as_slice(payload, "after"),
+                ))
+            } else {
+                Ok(Value::from(pipeline_resume::pressure_first_change_index(
+                    as_slice(payload, "before"),
+                    as_slice(payload, "after"),
+                )))
+            }
+        }
         "pressure_accept" => Ok(pipeline_resume::pressure_accept_decision(
             as_i64(payload, "total_tokens", 0),
             as_i64(payload, "after", 0),
@@ -1834,18 +1906,36 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             payload.get("payback_rounds").and_then(Value::as_f64),
             as_f64(payload, "horizon", 1.0),
         )),
-        "pressure_build_evidence" => Ok(pipeline_resume::pressure_build_evidence(
-            as_i64(payload, "round_num", 0),
-            as_bool(payload, "mandatory", false),
-            as_i64(payload, "total_tokens", 0),
-            as_i64(payload, "after", 0),
-            as_i64(payload, "target_tokens", 0),
-            as_bool(payload, "accepted", false),
-            as_str(payload, "mode"),
-            as_usize(payload, "first_change", 0),
-            payload.get("stable_prefix").and_then(Value::as_i64),
-            payload.get("payback").and_then(Value::as_f64),
-        )),
+        "pressure_build_evidence" => {
+            if as_bool(payload, "with_log", false) {
+                Ok(pipeline_resume::pressure_build_evidence_with_log(
+                    as_i64(payload, "round_num", 0),
+                    as_bool(payload, "mandatory", false),
+                    as_i64(payload, "total_tokens", 0),
+                    as_i64(payload, "after", 0),
+                    as_i64(payload, "target_tokens", 0),
+                    as_bool(payload, "accepted", false),
+                    as_str(payload, "mode"),
+                    as_usize(payload, "first_change", 0),
+                    payload.get("stable_prefix").and_then(Value::as_i64),
+                    payload.get("payback").and_then(Value::as_f64),
+                    as_str(payload, "conv_id"),
+                ))
+            } else {
+                Ok(pipeline_resume::pressure_build_evidence(
+                    as_i64(payload, "round_num", 0),
+                    as_bool(payload, "mandatory", false),
+                    as_i64(payload, "total_tokens", 0),
+                    as_i64(payload, "after", 0),
+                    as_i64(payload, "target_tokens", 0),
+                    as_bool(payload, "accepted", false),
+                    as_str(payload, "mode"),
+                    as_usize(payload, "first_change", 0),
+                    payload.get("stable_prefix").and_then(Value::as_i64),
+                    payload.get("payback").and_then(Value::as_f64),
+                ))
+            }
+        }
         "pressure_match_batch" => Ok(pipeline_resume::pressure_match_batch_envelopes(
             as_slice(payload, "batch_messages"),
             as_usize(payload, "start", 0),
@@ -2035,10 +2125,18 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
                 &indices,
             ))
         }
-        "faithful_openclaw_plan" => Ok(orchestration_helpers::faithful_openclaw_plan(
+        "faithful_openclaw_plan" => Ok(orchestration_helpers::faithful_openclaw_plan_full(
             as_i64(payload, "ctx_window", 0),
             as_i64(payload, "reserve", 20_000),
             as_i64(payload, "total", 0),
+            payload
+                .get("messages")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice),
+            as_usize(payload, "keep_recent", 20_000),
+            as_str(payload, "conv_id"),
+            as_usize(payload, "cache_prefix_count", 0),
+            as_bool(payload, "ignore_cache_prefix", false),
         )),
         "summary_codex_resolve_full" => {
             let explicit: Vec<String> = as_slice(payload, "explicit_candidates")
@@ -2068,6 +2166,518 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
                 &excluded_caps,
             )))
         }
+
+        // ── Audio token LRU cache (Tier 0 regression fix) ───────────────
+        "tokens_estimate_audio" => Ok(Value::from(
+            state
+                .audio_cache
+                .estimate(payload.get("block").unwrap_or(&Value::Null)),
+        )),
+        "tokens_audio_cache_len" => Ok(Value::from(state.audio_cache.len())),
+        "tokens_audio_cache_clear" => {
+            state.audio_cache.clear();
+            Ok(Value::Bool(true))
+        }
+
+        // ── Wave 2: Compact, Manual & Tokens ────────────────────────────
+        "compact_init_context" => Ok(wave2_compact::compact_init_context(
+            as_slice(payload, "messages"),
+            as_str(payload, "conv_id"),
+            as_str(payload, "pfx"),
+            as_i64(payload, "context_limit", tokens::DEFAULT_CONTEXT_LIMIT),
+            as_i64(payload, "output_reserve", tokens::OUTPUT_RESERVE),
+            as_i64(payload, "compaction_reserve", tokens::COMPACTION_RESERVE),
+            as_f64(payload, "preserve_budget_ratio", 0.30),
+            as_i64(
+                payload,
+                "max_preserve_turns",
+                anchor::MAX_PRESERVE_TURNS as i64,
+            ),
+            payload.get("premeasured_tokens"),
+            payload.get("preserve_budget_override"),
+            payload.get("keep_recent_pairs"),
+            as_str(payload, "persist_dir_base"),
+            as_i64(payload, "max_recent_files", 8),
+        )),
+        "compact_build_handoff" => wave2_compact::compact_build_handoff(
+            as_str(payload, "compact_result"),
+            as_str(payload, "phase"),
+            payload.get("coverage"),
+            as_slice(payload, "summary_input"),
+            as_str(payload, "explicit_scheduled_request_id"),
+            as_str(payload, "continuity_digest"),
+        )
+        .map_err(RpcError::value),
+        "compact_build_adopted_meta" => Ok(wave2_compact::compact_build_adopted_meta(payload)),
+        "compact_build_persist_receipt" => {
+            wave2_compact::compact_build_persist_receipt(payload).map_err(RpcError::value)
+        }
+        "compact_unadopted_event_plan" => Ok(wave2_compact::compact_unadopted_event_plan(payload)),
+        "compact_head_truncate_settlement" => {
+            Ok(wave2_compact::compact_head_truncate_settlement(payload))
+        }
+        "compact_done_event_payload" => Ok(wave2_compact::compact_done_event_payload(payload)),
+        "manual_apply_plan" => Ok(wave2_compact::manual_apply_plan(payload)),
+        "manual_prepare_fold_context" => Ok(wave2_compact::manual_prepare_fold_context(payload)),
+        "manual_cas_step_verdict" => Ok(wave2_compact::manual_cas_step_verdict(payload)),
+        "manual_finalize_result" => Ok(wave2_compact::manual_finalize_result(payload)),
+        "tokens_should_force_compact_plan" => {
+            Ok(wave2_compact::tokens_should_force_compact_plan(payload))
+        }
+        "tokens_finalize_measurement" => Ok(wave2_compact::tokens_finalize_measurement(
+            as_i64(payload, "tokens", 0),
+            as_i64(payload, "local", 0),
+            as_i64(payload, "tools_local", 0),
+            as_str(payload, "method"),
+            as_str(payload, "measured_source"),
+            as_usize(payload, "message_count", 0),
+            payload.get("token_units").unwrap_or(&Value::Null),
+        )),
+        "tokens_extract_pricing_route" => Ok(wave2_compact::tokens_extract_pricing_route(
+            payload.get("task"),
+            payload.get("model_arg").and_then(Value::as_str),
+            payload.get("provider_id_arg").and_then(Value::as_str),
+            payload.get("boundary"),
+            as_i64(payload, "micro_hot_tail_tokens", 48_000),
+        )),
+
+        // ── Wave 2: Budget v2 orchestration ─────────────────────────────
+        "budget_v2_render_envelope" => {
+            wave2_budget::budget_v2_render_envelope(payload).map_err(RpcError::value)
+        }
+        "budget_v2_file_read_stage" => Ok(wave2_budget::budget_v2_file_read_stage(
+            as_slice(payload, "items"),
+            as_bool(payload, "has_error", false),
+            as_bool(payload, "failed_execution", false),
+            payload.get("max_preview_chars"),
+        )),
+        "budget_v2_existing_plan" => Ok(wave2_budget::budget_v2_existing_plan(
+            as_str(payload, "content"),
+            payload.get("producer_metadata"),
+            payload.get("recovery_policy"),
+            as_bool(payload, "retention_attempted", false),
+            as_str(payload, "canonical_exec_status"),
+            as_str(payload, "canonical_retention_coverage"),
+            as_bool(payload, "has_retained_error", false),
+        )),
+        "budget_v2_fresh_plan" => Ok(wave2_budget::budget_v2_fresh_plan(
+            payload.get("producer_metadata"),
+            as_i64(payload, "user_id", 0),
+            as_bool(payload, "canonical_private_children", false),
+            payload
+                .get("canonical_source_omitted")
+                .and_then(Value::as_bool),
+            as_bool(payload, "canonical_projection_normalized", false),
+            as_bool(payload, "projection_changed", false),
+            as_usize(payload, "canonical_parts_len", 0),
+            as_bool(payload, "canonical_requires_reference", false),
+            as_str(payload, "canonical_exec_status"),
+        )),
+        "budget_v2_prepare_view" => Ok(wave2_budget::budget_v2_prepare_view(
+            payload.get("recovery_policy"),
+            payload.get("content").unwrap_or(&Value::Null),
+            as_bool(payload, "is_trusted_envelope", false),
+            payload.get("error_message").and_then(Value::as_str),
+            payload.get("error_code").and_then(Value::as_str),
+        )),
+        "budget_v2_classify_and_plan" => Ok(wave2_budget::budget_v2_classify_and_plan(payload)),
+        "budget_v2_prepare_round_fit_full" => Ok(wave2_budget::budget_v2_prepare_round_fit_full(
+            as_str(payload, "content"),
+            as_bool(payload, "trusted_envelope", false),
+            payload.get("declared"),
+            payload.get("canonical_exec_status").and_then(Value::as_str),
+            as_i64(payload, "observed_at_ms", 0),
+            as_bool(payload, "retention_attempted", false),
+        )),
+        "budget_v2_round_fit_after_artifact" => {
+            Ok(wave2_budget::budget_v2_round_fit_after_artifact(
+                as_str(payload, "tool_name"),
+                as_bool(payload, "require_retention", false),
+                as_str(payload, "artifact_ref"),
+                as_bool(payload, "wants_source_recovery", false),
+                payload.get("source_arguments"),
+                as_bool(payload, "has_supplied_error_recovery", false),
+                as_str(payload, "base_summary"),
+                as_bool(payload, "failed_execution", false),
+                as_str(payload, "recovery_policy"),
+                as_bool(payload, "has_retained_error", false),
+                as_bool(payload, "is_file_read_proj", false),
+                as_i64(payload, "result_limit", 0),
+            ))
+        }
+        "budget_v2_reclaim_step" => Ok(wave2_budget::budget_v2_reclaim_step(payload)),
+
+        // ── Wave 2: Summary, Routing, Input, Transport, Budget, Cost, Failure ─
+        "summary_initial_route_gate" => {
+            Ok(wave2_summary_routing::summary_initial_route_gate(payload))
+        }
+        "summary_plan_reroute_decision" => Ok(
+            wave2_summary_routing::summary_plan_reroute_decision(payload),
+        ),
+        "summary_apply_qualified_main" => {
+            Ok(wave2_summary_routing::summary_apply_qualified_main(payload))
+        }
+        "summary_handle_local_prep_error" => Ok(
+            wave2_summary_routing::summary_handle_local_prep_error(payload),
+        ),
+        "summary_finalize_output_verdict" => Ok(
+            wave2_summary_routing::summary_finalize_output_verdict(payload),
+        ),
+        "routing_evaluate_main_bucket" => {
+            Ok(wave2_summary_routing::routing_evaluate_main_bucket(payload))
+        }
+        "routing_resolve_legacy_fallback" => Ok(
+            wave2_summary_routing::routing_resolve_legacy_fallback(payload),
+        ),
+        "routing_qualify_exhausted_main" => Ok(
+            wave2_summary_routing::routing_qualify_exhausted_main(payload),
+        ),
+        "routing_absent_legacy_main_check" => Ok(
+            wave2_summary_routing::routing_absent_legacy_main_check(payload),
+        ),
+        "routing_aux_filter_and_aa" => {
+            Ok(wave2_summary_routing::routing_aux_filter_and_aa(payload))
+        }
+        "routing_aux_select_and_finalize" => Ok(
+            wave2_summary_routing::routing_aux_select_and_finalize(payload),
+        ),
+        "summary_input_prepare_continuity_and_budget" => {
+            wave2_summary_routing::summary_input_prepare_continuity_and_budget(payload)
+                .map_err(RpcError::value)
+        }
+        "summary_input_next_pass" => {
+            wave2_summary_routing::summary_input_next_pass(payload).map_err(RpcError::value)
+        }
+        "summary_input_archived_prior_receipt" => Ok(
+            wave2_summary_routing::summary_input_archived_prior_receipt(payload),
+        ),
+        "summary_transport_prepare_dispatch" => Ok(
+            wave2_summary_routing::summary_transport_prepare_dispatch(payload),
+        ),
+        "summary_transport_finish_stream" => Ok(
+            wave2_summary_routing::summary_transport_finish_stream(payload),
+        ),
+        "summary_budget_validate_and_project" => Ok(
+            wave2_summary_routing::summary_budget_validate_and_project(payload),
+        ),
+        "summary_budget_is_bounded" => Ok(Value::Bool(
+            wave2_summary_routing::summary_budget_is_bounded(
+                payload.get("task"),
+                as_bool(payload, "is_child_invocation", false),
+            ),
+        )),
+        "summary_cost_validate_and_aggregate" => Ok(
+            wave2_summary_routing::summary_cost_validate_and_aggregate(as_slice(payload, "rows")),
+        ),
+        "summary_failure_reconstruct_check" => Ok(
+            wave2_summary_routing::summary_failure_reconstruct_check(payload),
+        ),
+
+        // ── Wave 2: Admission, Resume & Projection ──────────────────────
+        "admission_eval_initial_gate" => {
+            Ok(wave2_admission_resume::admission_eval_initial_gate(payload))
+        }
+        "admission_plan_summary_dispatch" => Ok(
+            wave2_admission_resume::admission_plan_summary_dispatch(payload),
+        ),
+        "admission_extract_failure_and_decide" => {
+            Ok(wave2_admission_resume::admission_extract_failure_and_decide(payload))
+        }
+        "resume_build_witness" => Ok(wave2_admission_resume::resume_build_witness(payload)),
+        "resume_select_retained_text_archive" => Ok(
+            wave2_admission_resume::resume_select_retained_text_archive(payload),
+        ),
+        "resume_prepare_suspended_checkpoint" => Ok(
+            wave2_admission_resume::resume_prepare_suspended_checkpoint(payload),
+        ),
+        "resume_merge_fresh_tail" => Ok(wave2_admission_resume::resume_merge_fresh_tail(payload)),
+        "resume_build_report_event" => {
+            Ok(wave2_admission_resume::resume_build_report_event(payload))
+        }
+        "admission_resolve_budget_plan" => {
+            wave2_admission_resume::admission_resolve_budget_plan(payload).map_err(RpcError::value)
+        }
+        "admission_build_budget_decision" => Ok(
+            wave2_admission_resume::admission_build_budget_decision(payload),
+        ),
+        "projection_retained_and_log" => {
+            Ok(wave2_admission_resume::projection_retained_and_log(payload))
+        }
+
+        // ── Wave 2: Pressure, Source Plan, Pipeline, Archive, Reactive, L1, Misc ─
+        "pressure_plan_retain_batch" => Ok(wave2_steps_misc::pressure_plan_retain_batch(
+            as_slice(payload, "messages"),
+            as_bool(payload, "aborted", false),
+            as_slice(payload, "rows"),
+            as_i64(payload, "target_tokens", 0),
+            as_i64(payload, "schema_tokens", 0),
+        )),
+        "pressure_apply_retained_batch" => {
+            let empty = Map::new();
+            let reduced = payload
+                .get("reduced_contents")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            let origin = payload
+                .get("origin_status")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            wave2_steps_misc::pressure_apply_retained_batch(
+                as_slice(payload, "messages"),
+                reduced,
+                origin,
+            )
+            .map_err(RpcError::value)
+        }
+        "pressure_plan_l1_options" => Ok(wave2_steps_misc::pressure_plan_l1_options(
+            as_slice(payload, "messages"),
+            as_i64(payload, "total_tokens", 0),
+            as_i64(payload, "target_tokens", 0),
+            as_i64(payload, "schema_tokens", 0),
+            as_bool(payload, "aborted", false),
+            as_bool(payload, "mandatory", false),
+            as_i64(payload, "micro_hot_tail_tokens", 48_000),
+        )),
+        "source_plan_partition" => wave2_steps_misc::source_plan_partition(
+            as_slice(payload, "messages"),
+            as_usize(payload, "boundary", 0),
+            &as_usize_vec(payload, "recent_indices"),
+            &as_usize_vec(payload, "cold_indices"),
+            &as_usize_vec(payload, "protected_skill_indices"),
+            payload
+                .get("anchor_idx")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+            as_str(payload, "handoff_phase"),
+            as_str(payload, "recent_files_block"),
+            as_str(payload, "turn_diff_block"),
+            as_str(payload, "task_model"),
+            as_i64(payload, "tokens_before", 0),
+            as_str(payload, "log_prefix"),
+            payload.get("dispatch_target").and_then(Value::as_i64),
+            as_i64(payload, "summary_max_tokens", prompt::SUMMARY_MAX_TOKENS),
+            as_i64(payload, "summary_dispatch_max_tokens", 4096),
+            payload.get("continuity_text").and_then(Value::as_str),
+        )
+        .map_err(RpcError::value),
+        "source_plan_fold_continuity" => Ok(wave2_steps_misc::source_plan_fold_continuity(
+            payload.get("state").unwrap_or(&Value::Null),
+            as_usize(payload, "allowance", 0),
+            as_str(payload, "log_prefix"),
+        )),
+        "pipeline_post_stage_plan" => Ok(wave2_steps_misc::pipeline_post_stage_plan(
+            payload.get("task"),
+            as_i64(payload, "saved", 0),
+            as_bool(payload, "compacted", false),
+            as_i64(payload, "adv_saved", 0),
+            as_str(payload, "conv_id"),
+            payload.get("post_l2_tokens").and_then(Value::as_i64),
+            payload.get("l2_measurement"),
+            payload.get("l1_cfg"),
+        )),
+        "pipeline_request_size_event" => Ok(wave2_steps_misc::pipeline_request_size_event(
+            payload.get("pending").unwrap_or(&Value::Null),
+            as_str(payload, "conv_id"),
+            as_i64(payload, "tokens_after", 0),
+            as_str(payload, "method"),
+            as_usize(payload, "msgs_after", 0),
+            as_i64(payload, "ts", 0),
+        )),
+        "pipeline_recompose_args" => Ok(wave2_steps_misc::pipeline_recompose_args(
+            payload.get("task"),
+        )),
+        "step_toolresults_disk_archive_record" => Ok(
+            wave2_steps_misc::step_toolresults_disk_archive_record(payload),
+        ),
+        "receipt_summary_usage_details" => Ok(wave2_steps_misc::receipt_summary_usage_details(
+            payload.get("normalized"),
+            payload.get("input_tokens"),
+        )),
+        "archive_build_cancel_payload" => Ok(wave2_steps_misc::archive_build_cancel_payload(
+            as_str(payload, "archive_id"),
+            as_slice(payload, "messages"),
+            as_str(payload, "conv_id"),
+            as_str(payload, "trigger"),
+            as_i64(payload, "round_num", 0),
+            as_i64(payload, "tokens_before", 0),
+            as_usize(payload, "msgs_before", 0),
+            payload.get("summary_usage"),
+            payload.get("summary_duration_ms"),
+            payload.get("usage_details"),
+            payload.get("cost_details"),
+        )),
+        "archive_build_fail_payload" => Ok(wave2_steps_misc::archive_build_fail_payload(
+            payload.get("archive_id"),
+            as_str(payload, "conv_id"),
+            payload.get("meta"),
+        )),
+        "archive_prepare_transcript_meta" => Ok(wave2_steps_misc::archive_prepare_transcript_meta(
+            payload.get("task"),
+            as_str(payload, "conv_id"),
+            as_usize(payload, "messages_len", 0),
+            as_str(payload, "trigger"),
+            as_i64(payload, "round_num", 0),
+            as_i64(payload, "tokens_before", 0),
+            as_i64(payload, "tokens_after", 0),
+            as_i64(payload, "msgs_before", 0),
+            as_i64(payload, "msgs_after", 0),
+            as_str(payload, "reason"),
+            payload.get("receipt"),
+            payload.get("archive_id"),
+            payload.get("boundary"),
+            as_i64(payload, "ts", 0),
+        )),
+        "anchor_split_cold_rounds" => {
+            let costs_vec: Option<Vec<i64>> = payload
+                .get("round_costs")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().map(|v| v.as_i64().unwrap_or(0)).collect());
+            Ok(wave2_steps_misc::anchor_split_cold_rounds(
+                as_slice(payload, "rounds"),
+                as_usize(payload, "hot_rounds", anchor::INTRA_TURN_HOT_ROUNDS),
+                payload.get("hot_budget_tokens").and_then(Value::as_i64),
+                as_i64(payload, "base_tokens", 0),
+                costs_vec.as_deref(),
+            ))
+        }
+        "reactive_post_phase3_plan" => Ok(wave2_steps_misc::reactive_post_phase3_plan(
+            as_i64(payload, "usable_context", 0),
+            as_bool(payload, "preserve_source", false),
+            as_bool(payload, "over_wire", false),
+            as_bool(payload, "compacted", false),
+            as_i64(payload, "wire_after_phases", 0),
+            as_i64(payload, "wire_soft_limit", 0),
+            payload.get("reported_tokens").and_then(Value::as_i64),
+            as_str(payload, "pfx"),
+        )),
+        "reactive_build_settlement_payload" => {
+            Ok(wave2_steps_misc::reactive_build_settlement_payload(
+                payload.get("archive_id"),
+                as_bool(payload, "phase3_updated_archive", false),
+                as_bool(payload, "preserve_source", false),
+                as_bool(payload, "compacted", false),
+                as_str(payload, "conv_id"),
+                as_str(payload, "archive_scope"),
+                as_str(payload, "task_conv_id"),
+                as_i64(payload, "round_num", 0),
+                as_i64(payload, "tokens_before", 0),
+                as_i64(payload, "tokens_after", 0),
+                as_usize(payload, "msgs_before", 0),
+                as_usize(payload, "msgs_after", 0),
+                as_i64(payload, "wire_before", 0),
+                as_i64(payload, "wire_after", 0),
+                as_i64(payload, "stripped_images", 0),
+                as_i64(payload, "truncated_chars", 0),
+                as_i64(payload, "dropped_messages", 0),
+                as_str(payload, "pre_reason"),
+                payload.get("summary_meta"),
+                payload.get("usage_details"),
+                payload.get("cost_details"),
+                payload.get("accepted_receipt"),
+                as_str(payload, "pfx"),
+            ))
+        }
+        "faithful_hermes_plan" => Ok(wave2_steps_misc::faithful_hermes_plan(
+            as_slice(payload, "messages"),
+            as_i64(payload, "ctx_len", 0),
+            as_i64(payload, "total", 0),
+            as_str(payload, "prev_summary"),
+            as_str(payload, "conv_id"),
+            as_usize(payload, "cache_prefix_count", 0),
+            as_bool(payload, "ignore_cache_prefix", false),
+        )),
+        "faithful_opencode_plan" => Ok(wave2_steps_misc::faithful_opencode_plan(
+            as_slice(payload, "messages"),
+            as_i64(payload, "ctx_len", 0),
+            as_i64(payload, "max_output_tokens", 0),
+            as_i64(payload, "total", 0),
+            as_str(payload, "prev_summary"),
+            as_str(payload, "conv_id"),
+            as_usize(payload, "cache_prefix_count", 0),
+            as_bool(payload, "ignore_cache_prefix", false),
+        )),
+        "persist_plan_dispatch" => Ok(wave2_steps_misc::persist_plan_dispatch(
+            as_str(payload, "content"),
+            as_str(payload, "tool_name"),
+            as_str(payload, "tool_use_id"),
+            as_str(payload, "conv_id"),
+            as_str(payload, "persist_dir_base"),
+            as_usize(payload, "preview_chars", persist::PERSIST_PREVIEW_CHARS),
+            as_usize(payload, "max_chars_for_tool", 60_000),
+        )),
+        "layer1_build_stamp_event" => Ok(wave2_steps_misc::layer1_build_stamp_event(
+            payload.get("msg").unwrap_or(&Value::Null),
+            as_i64(payload, "before_chars", 0),
+            as_i64(payload, "after_chars", 0),
+            payload.get("round_entry"),
+            payload.get("tool_tokens").and_then(Value::as_i64),
+        )),
+        "layer1_resolve_prefix_plan" => Ok(wave2_steps_misc::layer1_resolve_prefix_plan(
+            payload.get("task_config"),
+            as_usize(payload, "messages_len", 0),
+            as_str(payload, "conv_id"),
+            as_bool(payload, "ignore_cache_prefix", false),
+            as_bool(payload, "dry_run", false),
+            as_i64(payload, "idle_activity", 0),
+            as_bool(payload, "route_cache_cold", false),
+            as_usize(payload, "sent_count", 0),
+            payload.get("explicit_steps"),
+            as_bool(payload, "enable_paired", false),
+            as_bool(payload, "enable_assistant", false),
+            payload.get("sent_step_verdict"),
+            payload
+                .get("step_start")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+            payload.get("before_tokens").and_then(Value::as_i64),
+            payload.get("after_tokens").and_then(Value::as_i64),
+        )),
+        "layer1_post_compact_plan" => Ok(wave2_steps_misc::layer1_post_compact_plan(
+            as_str(payload, "task_id"),
+            as_str(payload, "conv_id"),
+            as_bool(payload, "aborted", false),
+            as_i64(payload, "idle_activity", 0),
+            as_bool(payload, "cold_route", false),
+            as_i64(payload, "tokens_saved", 0),
+            as_i64(payload, "emitted_count", 0),
+            as_i64(payload, "failed_count", 0),
+            as_f64(payload, "event_ms", 0.0),
+            as_f64(payload, "total_ms", 0.0),
+        )),
+        "steps_plan_grants" => {
+            let step_names: Vec<String> = as_slice(payload, "step_names")
+                .iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect();
+            let empty = Map::new();
+            let registry = payload
+                .get("registry")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            let allow_kinds: Vec<String> = as_slice(payload, "allow_kinds")
+                .iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect();
+            Ok(Value::Array(wave2_steps_misc::steps_plan_grants(
+                &step_names,
+                registry,
+                &allow_kinds,
+                as_bool(payload, "allow_llm", false),
+            )))
+        }
+        "advanced_prepare_summarize_call" => {
+            Ok(wave2_steps_misc::advanced_prepare_summarize_call(payload))
+        }
+        "l2_preparation_steps" => Ok(wave2_steps_misc::l2_preparation_steps(payload.get("task"))),
+        "lifecycle_validate_marker" => Ok(wave2_steps_misc::lifecycle_validate_marker(
+            as_str(payload, "kind"),
+            payload.get("value").unwrap_or(&Value::Null),
+        )),
+        "coverage_compute_cursor" => Ok(wave2_steps_misc::coverage_compute_cursor(
+            payload.get("coverage").unwrap_or(&Value::Null),
+            as_bool(payload, "anchor_is_user", false),
+            payload.get("turn_row"),
+        )),
 
         other => Err(RpcError::value(format!(
             "unknown tofu-compaction op: {other}"

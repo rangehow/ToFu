@@ -378,9 +378,49 @@ pub fn project_tool_postprocess_meta(payload: &Value) -> Value {
             meta.insert("imageDataUris".to_string(), Value::Array(uris));
         }
     }
+    let tool_content_is_str = truthy(payload.get("tool_content_is_str"));
+    let mut prepend_text = String::new();
+    if tool_content_is_str {
+        let gate_note = s(payload.get("gate_skip_note"));
+        let fresh_note = s(payload.get("fresh_skip_note"));
+        if !gate_note.is_empty() {
+            prepend_text.push_str(&gate_note);
+            prepend_text.push_str("\n\n");
+        }
+        if !fresh_note.is_empty() {
+            prepend_text.push_str(&fresh_note);
+            prepend_text.push_str("\n\n");
+        }
+    }
+    let write_failed = meta.get("writeOk") == Some(&Value::Bool(false));
+    let mut post_append_text = String::new();
+    if fn_name == "write_file" && write_failed {
+        let inspection_action = s(payload.get("inspection_action"));
+        if !inspection_action.is_empty() {
+            post_append_text.push_str("\n\n");
+            post_append_text.push_str(&inspection_action);
+        }
+    }
+    let final_status = if write_failed { "error" } else { "done" };
+    let is_write_tool = matches!(
+        fn_name.as_str(),
+        "write_file"
+            | "edit_file"
+            | "apply_diff"
+            | "apply_diffs"
+            | "insert_content"
+            | "insert_contents"
+    );
+    let has_project_path = truthy(payload.get("has_project_path"));
+    let should_schedule_file_signal = has_project_path
+        && (is_write_tool || (fn_name == "run_command" && truthy(meta.get("fileChanges"))));
     json!({
         "meta": Value::Object(meta),
         "append_text": append_text,
+        "prepend_text": prepend_text,
+        "post_append_text": post_append_text,
+        "final_status": final_status,
+        "should_schedule_file_signal": should_schedule_file_signal,
     })
 }
 

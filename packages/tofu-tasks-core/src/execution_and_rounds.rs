@@ -2893,9 +2893,17 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
                 .and_then(Value::as_str)
                 .unwrap_or(""),
         )),
-        _ => Err(RpcError::value_error(format!(
-            "unknown execution_and_rounds op: {op}"
-        ))),
+        _ => {
+            if let Some(res) = crate::deep_execution_rounds::dispatch(op, payload)? {
+                return Ok(res);
+            }
+            if let Some(res) = crate::deep_costs_lifecycle::dispatch_execution(op, payload)? {
+                return Ok(res);
+            }
+            Err(RpcError::value_error(format!(
+                "unknown execution_and_rounds op: {op}"
+            )))
+        }
     }
 }
 

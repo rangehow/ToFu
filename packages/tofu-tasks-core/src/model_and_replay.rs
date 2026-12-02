@@ -63,7 +63,7 @@ const POLICY_FIELDS: &[&str] = &[
     "_principalContext",
 ];
 
-const ROUTE_FIELDS: &[&str] = &[
+pub const ROUTE_FIELDS: &[&str] = &[
     "model",
     "provider_id",
     "providerId",
@@ -1601,9 +1601,16 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
                 &term_types,
             ))
         }
-        _ => Err(RpcError::value_error(format!(
-            "unknown model_and_replay op: {op}"
-        ))),
+        _ => {
+            if let Some(res) =
+                crate::deep_trace_replay_inspector::dispatch_model_replay(op, payload)?
+            {
+                return Ok(res);
+            }
+            Err(RpcError::value_error(format!(
+                "unknown model_and_replay op: {op}"
+            )))
+        }
     }
 }
 

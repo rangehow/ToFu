@@ -190,7 +190,14 @@ pub fn bounded_source_arguments(tool_name: &str, tool_arguments: Option<&Value>)
     let lines_per_read = (600 / public_reads.len() as i64).max(40);
     let mut reads: Vec<Value> = Vec::with_capacity(public_reads.len());
     for raw in public_reads {
-        let path_str = crate::common::val_to_py_str_or_empty(raw.get("path"));
+        let path_str = match raw.get("path") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Bool(true)) => "True".to_owned(),
+            Some(Value::Bool(false)) => "False".to_owned(),
+            Some(Value::Number(n)) => n.to_string(),
+            Some(other) => other.to_string(),
+        };
         let mut start_line = raw
             .get("start_line")
             .and_then(strict_int)

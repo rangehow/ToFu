@@ -1,10 +1,13 @@
 //! Pure-Rust orchestrator domain engine (`lib/tasks_pkg/orchestrator/`).
 
 pub mod finalize_assembly;
+pub mod finalize_plan;
 pub mod leaves;
+pub mod loop_and_inbox;
 pub mod loop_breaker;
 pub mod programmatic;
 pub mod resume_state;
+pub mod round_leaves;
 
 use std::collections::{HashMap, HashSet};
 
@@ -192,6 +195,12 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
         // ── resume_state.rs ──
         "orchestrator.validate_todo_state" => resume_state::validate_todo_state(payload),
         "orchestrator.validate_resume_fields" => resume_state::validate_resume_fields(payload),
+        "orchestrator.resume_view_holds_turn_block" => Ok(Value::Bool(
+            resume_state::resume_view_holds_turn_block(payload),
+        )),
+        "orchestrator.plan_apply_resume_state" => {
+            Ok(resume_state::plan_apply_resume_state(payload))
+        }
         "orchestrator.format_interrupted_effect_note" => {
             Ok(resume_state::format_interrupted_effect_note(payload))
         }
@@ -210,6 +219,9 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 .unwrap_or(&[]);
             Ok(json!(programmatic::next_program_round_num(rounds)))
         }
+        "orchestrator.program_project_run" => programmatic::program_project_run(payload),
+        "orchestrator.program_reconcile_items" => programmatic::program_reconcile_items(payload),
+        "orchestrator.program_settle_call" => Ok(programmatic::program_settle_call(payload)),
 
         // ── finalize_assembly.rs ──
         "orchestrator.check_suspicious_completion" => {
@@ -291,6 +303,49 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             Ok(json!(leaves::validate_cache_fact_candidate(payload)?))
         }
 
+        // ── finalize_plan.rs ──
+        "orchestrator.plan_auto_retry_turn"
+        | "orchestrator.plan_terminal_tool_rejection"
+        | "orchestrator.format_terminal_runtime_stats"
+        | "orchestrator.plan_tool_round_phase"
+        | "orchestrator.plan_steer_salvage"
+        | "orchestrator.plan_finalize_predicates"
+        | "orchestrator.disabled_tools_task_patch"
+        | "orchestrator.apply_assembled_tool_policy_plan"
+        | "orchestrator.prepare_initial_tool_surface_plan"
+        | "orchestrator.plan_root_mcp_refresh"
+        | "orchestrator.collect_root_mcp_tool_names"
+        | "orchestrator.classify_task_fatal"
+        | "orchestrator.plan_base_exception_envelope" => {
+            finalize_plan::dispatch_finalize_plan(op, payload)
+        }
+
+        // ── loop_and_inbox.rs ──
+        "orchestrator.plan_round_directive"
+        | "orchestrator.extract_tool_round_results_and_attribution"
+        | "orchestrator.plan_open_round_predicates"
+        | "orchestrator.loop_plan_clean_finish"
+        | "orchestrator.plan_inbox_injection"
+        | "orchestrator.plan_deferred_inbox_flush" => {
+            loop_and_inbox::dispatch_loop_and_inbox(op, payload)
+        }
+
+        // ── round_leaves.rs ──
+        "orchestrator.extract_tool_wire_baseline_inputs"
+        | "orchestrator.plan_round_cache_stamps"
+        | "orchestrator.plan_startup_project_roots"
+        | "orchestrator.plan_external_edit_event"
+        | "orchestrator.build_round_request_metadata"
+        | "orchestrator.format_completion_summary"
+        | "orchestrator.plan_memory_prefetch"
+        | "orchestrator.plan_single_turn_lifecycle"
+        | "orchestrator.plan_context_inject"
+        | "orchestrator.plan_llm_round_settlement"
+        | "orchestrator.plan_tool_call_prelude"
+        | "orchestrator.plan_round_hygiene_and_stream" => {
+            round_leaves::dispatch_round_leaves(op, payload)
+        }
+
         _ => Err(RpcError::unknown_op(op)),
     }
 }
@@ -359,5 +414,62 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("later rounds retried the primary"));
+    }
+
+    #[test]
+    fn evaluate_round_accepts_raw_task_slices_and_env() {
+        let out = dispatch(
+            "orchestrator.loop_evaluate_round",
+            &json!({
+                "state": null,
+                "round_num": 1,
+                "tool_rounds": [
+                    { "llmRound": 0, "roundNum": 1, "toolName": "read_files", "status": "done", "toolContent": "old" },
+                    { "llmRound": 1, "roundNum": 2, "toolName": "run_command", "toolArgs": {"command": "true"}, "status": "done", "toolContent": "", "toolCallId": "c2" },
+                    { "llmRound": 1, "roundNum": 3, "toolName": "run_command", "status": "aborted", "_providerAttemptDiscarded": true }
+                ],
+                "messages": [
+                    { "role": "tool", "tool_call_id": "c2", "content": "" }
+                ],
+                "tool_catalog": [
+                    { "function": { "name": "edit_file" } },
+                    { "function": { "name": "read_files" } }
+                ],
+                "env": { "TOFU_LOOP_EXTENDED": "1", "TOFU_LOOP_EXACT_REMIND": "2" },
+                "write_tools": ["edit_file"],
+                "readonly_tools": ["read_files"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(out["visible_action_tools"], json!(["edit_file"]));
+        assert_eq!(out["stop"], false);
+        assert_eq!(out["actions"][0]["kind"], "semantic_nudge");
+        assert_eq!(out["actions"][0]["reason"], "explicit_noop");
+    }
+
+    #[test]
+    fn dispatch_routes_all_new_orchestrator_ops() {
+        let patch = dispatch("orchestrator.disabled_tools_task_patch", &json!({})).unwrap();
+        assert_eq!(patch["pop_keys"].as_array().unwrap().len(), 5);
+        assert_eq!(patch["set_fields"].as_object().unwrap().len(), 24);
+
+        let phase = dispatch(
+            "orchestrator.plan_tool_round_phase",
+            &json!({ "round_num": 1, "tool_names": ["read_files", "read_files", "write_file"] }),
+        )
+        .unwrap();
+        assert_eq!(phase["roundNum"], 2);
+        assert_eq!(
+            phase["toolContextTools"],
+            json!(["read_files", "write_file"])
+        );
+        assert!(phase["detail"].as_str().unwrap().contains("(round 2)"));
+
+        let err = dispatch(
+            "orchestrator.plan_startup_project_roots",
+            &json!({ "phase_stage": "nonexistent" }),
+        )
+        .unwrap_err();
+        assert_eq!(err.error_type, "KeyError");
     }
 }

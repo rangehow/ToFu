@@ -1,0 +1,469 @@
+//! Pure-Rust Anthropic prompt-caching breakpoint planner.
+//!
+//! Computes exact strip / normalize / mark operations over compact message and
+//! tool metadata so Python callers can preserve settled-row object identity
+//! while Rust owns all cache policy, lookback arithmetic, and placement rules.
+
+use serde_json::{json, Value};
+
+pub const CACHE_FIX_GEN: usize = 10;
+pub const CACHE_MARKERS_HELP: &[&str] = &["glm-5", "qwen", "deepseek"];
+pub const MAX_CACHE_BP: usize = 4;
+pub const TAIL_RESERVED_BP: usize = 1;
+pub const TOOL_RESERVED_BP: usize = 1;
+pub const MID_RESERVED_BP: usize = 1;
+pub const MID_LOOKBACK: usize = 20;
+pub const MID_STEP: usize = 8;
+pub const MID_TRAIL: usize = 4;
+
+pub fn mid_placement_mode(raw_env: &str) -> &'static str {
+    let raw = raw_env.trim().to_ascii_lowercase();
+    if raw == "current" {
+        "current"
+    } else {
+        "drop"
+    }
+}
+
+pub fn is_prefill_converted(msg: &Value, sentinel: &str) -> bool {
+    let Some(obj) = msg.as_object() else {
+        return false;
+    };
+    if obj.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    let text = match obj.get("content") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(Value::Array(arr)) => arr
+            .first()
+            .and_then(Value::as_object)
+            .and_then(|b| b.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        _ => return false,
+    };
+    text.starts_with(sentinel)
+}
+
+pub fn gateway_honors_cache_markers(
+    model: &str,
+    model_is_claude: bool,
+    inference_profile: Option<&Value>,
+    protocol: &str,
+    nonclaude_env: &str,
+) -> bool {
+    let declared = inference_profile
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("features"))
+        .and_then(Value::as_object)
+        .and_then(|f| f.get("chat_cache_breakpoints"));
+    if protocol == "openai" {
+        if let Some(d) = declared {
+            if !d.is_null() && d.as_str() != Some("supported") {
+                return false;
+            }
+        }
+    }
+    if model_is_claude {
+        return true;
+    }
+    let enabled = nonclaude_env.trim().to_ascii_lowercase();
+    if matches!(enabled.as_str(), "0" | "false" | "no" | "off" | "") {
+        return false;
+    }
+    let lowered = model.to_ascii_lowercase();
+    CACHE_MARKERS_HELP.iter().any(|k| lowered.contains(k))
+}
+
+#[derive(Clone, Debug)]
+pub struct MsgMeta {
+    pub role: String,
+    pub has_content_key: bool,
+    pub content_is_none: bool,
+    pub content_is_str: bool,
+    pub str_non_empty: bool,
+    pub str_non_ws: bool,
+    pub content_is_list: bool,
+    pub list_non_empty: bool,
+    pub list_has_cc: bool,
+    pub list_text_indices: Vec<usize>,
+    pub list_last_is_dict: bool,
+    pub has_tool_calls: bool,
+    pub is_prefill: bool,
+}
+
+impl MsgMeta {
+    pub fn from_value(v: &Value) -> Self {
+        let obj = v.as_object();
+        let get_str = |k: &str| {
+            obj.and_then(|m| m.get(k))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let get_bool = |k: &str| {
+            obj.and_then(|m| m.get(k))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
+        let list_text_indices = obj
+            .and_then(|m| m.get("list_text_indices"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_u64().map(|u| u as usize))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            role: get_str("role"),
+            has_content_key: get_bool("has_content_key"),
+            content_is_none: get_bool("content_is_none"),
+            content_is_str: get_bool("content_is_str"),
+            str_non_empty: get_bool("str_non_empty"),
+            str_non_ws: get_bool("str_non_ws"),
+            content_is_list: get_bool("content_is_list"),
+            list_non_empty: get_bool("list_non_empty"),
+            list_has_cc: get_bool("list_has_cc"),
+            list_text_indices,
+            list_last_is_dict: get_bool("list_last_is_dict"),
+            has_tool_calls: get_bool("has_tool_calls"),
+            is_prefill: get_bool("is_prefill"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolMeta {
+    pub is_dict: bool,
+    pub has_fn_dict: bool,
+    pub fn_truthy: bool,
+    pub fn_has_cc: bool,
+}
+
+impl ToolMeta {
+    pub fn from_value(v: &Value) -> Self {
+        let obj = v.as_object();
+        let get_bool = |k: &str| {
+            obj.and_then(|m| m.get(k))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
+        Self {
+            is_dict: get_bool("is_dict"),
+            has_fn_dict: get_bool("has_fn_dict"),
+            fn_truthy: get_bool("fn_truthy"),
+            fn_has_cc: get_bool("fn_has_cc"),
+        }
+    }
+}
+
+/// Plan every strip / normalize / breakpoint operation for `add_cache_breakpoints`.
+pub fn plan_cache_breakpoints(
+    mut msgs: Vec<MsgMeta>,
+    tools: &[ToolMeta],
+    api_protocol: &str,
+    mid_mode_raw: &str,
+) -> Value {
+    let skip_tool_marking = api_protocol != "anthropic";
+    let tools_non_empty = !tools.is_empty();
+
+    // Phase 0: Strip existing cache_control
+    let any_marker = msgs.iter().any(|m| m.content_is_list && m.list_has_cc)
+        || tools
+            .iter()
+            .any(|t| t.is_dict && t.has_fn_dict && t.fn_has_cc);
+    let mut strip_msg_indices: Vec<usize> = Vec::new();
+    let mut strip_tool_indices: Vec<usize> = Vec::new();
+    if any_marker {
+        for (i, m) in msgs.iter_mut().enumerate() {
+            if m.content_is_list && m.list_has_cc {
+                strip_msg_indices.push(i);
+                m.list_has_cc = false;
+            }
+        }
+        for (i, t) in tools.iter().enumerate() {
+            if t.is_dict && t.fn_truthy && t.fn_has_cc {
+                strip_tool_indices.push(i);
+            }
+        }
+    }
+
+    // Phase 0.5: Representation invariance (omit empty assistant+tool_calls content;
+    // wrap non-empty str content for tool/user/assistant).
+    let needs_normalize = msgs.iter().any(|m| {
+        if matches!(m.role.as_str(), "tool" | "user" | "assistant") {
+            if m.content_is_str && m.str_non_empty {
+                return true;
+            }
+            if m.role == "assistant"
+                && m.has_tool_calls
+                && m.has_content_key
+                && (m.content_is_none
+                    || (m.content_is_str && !m.str_non_ws)
+                    || (m.content_is_list && !m.list_non_empty))
+            {
+                return true;
+            }
+        }
+        false
+    });
+
+    let mut omit_content_indices: Vec<usize> = Vec::new();
+    let mut wrap_indices: Vec<usize> = Vec::new();
+    if needs_normalize {
+        for (i, m) in msgs.iter_mut().enumerate() {
+            match m.role.as_str() {
+                "tool" | "user" => {
+                    if m.content_is_str && m.str_non_empty {
+                        wrap_indices.push(i);
+                        m.content_is_str = false;
+                        m.str_non_empty = false;
+                        m.str_non_ws = false;
+                        m.content_is_list = true;
+                        m.list_non_empty = true;
+                        m.list_text_indices = vec![0];
+                        m.list_last_is_dict = true;
+                    }
+                }
+                "assistant" => {
+                    if m.has_tool_calls
+                        && m.has_content_key
+                        && (m.content_is_none
+                            || (m.content_is_str && !m.str_non_ws)
+                            || (m.content_is_list && !m.list_non_empty))
+                    {
+                        omit_content_indices.push(i);
+                        m.has_content_key = false;
+                        m.content_is_none = true;
+                        m.content_is_str = false;
+                        m.str_non_empty = false;
+                        m.str_non_ws = false;
+                        m.content_is_list = false;
+                        m.list_non_empty = false;
+                        m.list_text_indices.clear();
+                        m.list_last_is_dict = false;
+                    }
+                    if m.content_is_str && m.str_non_empty {
+                        wrap_indices.push(i);
+                        m.content_is_str = false;
+                        m.str_non_empty = false;
+                        m.str_non_ws = false;
+                        m.content_is_list = true;
+                        m.list_non_empty = true;
+                        m.list_text_indices = vec![0];
+                        m.list_last_is_dict = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut bp: usize = 0;
+    let n_msgs = msgs.len();
+    let nonsys_msgs = msgs.iter().filter(|m| m.role != "system").count();
+    let n_sys = n_msgs - nonsys_msgs;
+    let head_floor = n_sys + 1;
+    let mid_target: isize = (n_msgs as isize) - (MID_TRAIL as isize);
+    let mid_mode = mid_placement_mode(mid_mode_raw);
+    let mid_armed = mid_mode != "drop" && mid_target >= (head_floor + MID_LOOKBACK) as isize;
+
+    let mut reserve: usize = 0;
+    if tools_non_empty {
+        reserve += TOOL_RESERVED_BP;
+    }
+    if n_msgs >= 2 {
+        reserve += TAIL_RESERVED_BP;
+    }
+    if mid_armed {
+        reserve += MID_RESERVED_BP;
+    }
+    let system_bp_budget = MAX_CACHE_BP.saturating_sub(reserve);
+
+    let mut mark_ops: Vec<Value> = Vec::new();
+
+    // System phase
+    for (i, m) in msgs.iter().enumerate() {
+        if m.role != "system" || bp >= system_bp_budget {
+            continue;
+        }
+        if m.content_is_str && m.str_non_ws {
+            mark_ops.push(json!({
+                "kind": "mark-text",
+                "index": i,
+                "stable": true,
+            }));
+            bp += 1;
+        } else if m.content_is_list && m.list_non_empty {
+            let slots = system_bp_budget - bp;
+            if slots > 0 && !m.list_text_indices.is_empty() {
+                let start = m.list_text_indices.len().saturating_sub(slots);
+                let chosen = &m.list_text_indices[start..];
+                if !chosen.is_empty() {
+                    mark_ops.push(json!({
+                        "kind": "mark-blocks",
+                        "index": i,
+                        "chosen": chosen,
+                        "stable": true,
+                    }));
+                    bp += chosen.len();
+                }
+            }
+        }
+    }
+
+    // Last tool definition
+    let mut mark_last_tool = false;
+    if tools_non_empty && bp < MAX_CACHE_BP {
+        if let Some(last) = tools.last() {
+            if last.fn_truthy {
+                mark_last_tool = true;
+                bp += 1;
+            }
+        }
+    }
+
+    // Mid-history stepping-stone
+    let mut mid_not_placed_idx: Option<usize> = None;
+    if mid_armed && bp < MAX_CACHE_BP {
+        let snapped = (mid_target.div_euclid(MID_STEP as isize) * (MID_STEP as isize)) as usize;
+        let mid_idx = head_floor.max(snapped);
+        let mut placed_mid = false;
+        let end = n_msgs.saturating_sub(3);
+        for (i, m) in msgs.iter().enumerate().take(end).skip(mid_idx) {
+            if m.role == "system" {
+                continue;
+            }
+            if skip_tool_marking && m.role == "tool" {
+                continue;
+            }
+            if m.is_prefill {
+                continue;
+            }
+            if m.content_is_str && m.str_non_empty {
+                mark_ops.push(json!({
+                    "kind": "mark-text",
+                    "index": i,
+                    "stable": true,
+                }));
+                bp += 1;
+                placed_mid = true;
+                break;
+            } else if m.content_is_list && m.list_non_empty && m.list_last_is_dict {
+                mark_ops.push(json!({
+                    "kind": "mark-last",
+                    "index": i,
+                    "stable": true,
+                }));
+                bp += 1;
+                placed_mid = true;
+                break;
+            }
+        }
+        if !placed_mid {
+            mid_not_placed_idx = Some(mid_idx);
+        }
+    }
+
+    // Conversation tail (BP4)
+    let mut bp4_not_placed = false;
+    if n_msgs >= 2 && bp < MAX_CACHE_BP {
+        let mut bp4_placed = false;
+        let bp4_window = if skip_tool_marking {
+            n_msgs
+        } else {
+            6.min(n_msgs)
+        };
+        for offset in 1..bp4_window {
+            let idx = n_msgs - offset;
+            if idx == 0 {
+                break;
+            }
+            let m = &msgs[idx];
+            if m.role == "system" {
+                break;
+            }
+            if m.is_prefill {
+                continue;
+            }
+            if skip_tool_marking && m.role == "tool" {
+                continue;
+            }
+            if m.content_is_str && m.str_non_empty {
+                mark_ops.push(json!({
+                    "kind": "mark-text",
+                    "index": idx,
+                    "stable": false,
+                }));
+                bp += 1;
+                bp4_placed = true;
+                break;
+            } else if m.content_is_list && m.list_non_empty && m.list_last_is_dict {
+                mark_ops.push(json!({
+                    "kind": "mark-last",
+                    "index": idx,
+                    "stable": false,
+                }));
+                bp += 1;
+                bp4_placed = true;
+                break;
+            }
+        }
+        if !bp4_placed {
+            bp4_not_placed = true;
+        }
+    }
+
+    json!({
+        "strip_msg_indices": strip_msg_indices,
+        "strip_tool_indices": strip_tool_indices,
+        "omit_content_indices": omit_content_indices,
+        "wrap_indices": wrap_indices,
+        "mark_ops": mark_ops,
+        "mark_last_tool": mark_last_tool,
+        "bp": bp,
+        "mid_not_placed_idx": mid_not_placed_idx,
+        "bp4_not_placed": bp4_not_placed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mid_placement_mode_rules() {
+        assert_eq!(mid_placement_mode(""), "drop");
+        assert_eq!(mid_placement_mode("drop"), "drop");
+        assert_eq!(mid_placement_mode("current"), "current");
+        assert_eq!(mid_placement_mode(" CURRENT "), "current");
+        assert_eq!(mid_placement_mode("smooth"), "drop");
+        assert_eq!(mid_placement_mode("cascade"), "drop");
+        assert_eq!(mid_placement_mode("bogus"), "drop");
+    }
+
+    #[test]
+    fn test_gateway_honors_cache_markers() {
+        assert!(gateway_honors_cache_markers(
+            "claude-opus-4-7",
+            true,
+            None,
+            "anthropic",
+            "1"
+        ));
+        assert!(!gateway_honors_cache_markers(
+            "claude-opus-4-7",
+            true,
+            Some(&json!({"features": {"chat_cache_breakpoints": "unsupported"}})),
+            "openai",
+            "1"
+        ));
+        assert!(gateway_honors_cache_markers(
+            "glm-5", false, None, "openai", "1"
+        ));
+        assert!(!gateway_honors_cache_markers(
+            "glm-5", false, None, "openai", "0"
+        ));
+    }
+}

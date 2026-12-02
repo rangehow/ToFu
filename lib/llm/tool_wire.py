@@ -6,6 +6,7 @@ rights, performs no HTTP/storage work, and preserves transport diagnostics.
 """
 from dataclasses import dataclass
 
+from lib.llm._rust_bridge import call as _rust_call
 from lib.log import get_logger
 from lib.provider.gateway_profiles import gateway_trait
 
@@ -27,44 +28,43 @@ _provider_tool_name = provider_tool_name
 
 
 def mark_execute_freeform(tools, *, inference_profile, api_protocol, oauth=''):
-    """Mark only an already-visible execute on an explicitly supported route.
-
-    This is a provider presentation hint, never execution authority. Work on
-    copied declarations so the task catalog and other routes stay unchanged.
-    """
+    """Mark only an already-visible execute on an explicitly supported route."""
     if not isinstance(tools, list):
         return tools
     from lib.llm.route_features import route_feature
     enabled = route_feature(inference_profile, 'responses_custom_tool',
                             protocol=api_protocol, oauth=oauth or '') is True
-    result = []
-    changed = False
+    entries = []
     for tool in tools:
-        function = tool.get('function') if isinstance(tool, dict) else None
-        if not isinstance(function, dict) or function.get('name') != 'execute':
-            result.append(tool)
-            continue
-        if enabled and function.get('x-tofu-freeform') is not True:
-            result.append({**tool, 'function': {**function, 'x-tofu-freeform': True}})
-            changed = True
-        elif not enabled and 'x-tofu-freeform' in function:
-            result.append({**tool, 'function': {k: v for k, v in function.items()
-                                                if k != 'x-tofu-freeform'}})
-            changed = True
+        fn = tool.get('function') if isinstance(tool, dict) else None
+        if isinstance(fn, dict):
+            entries.append({
+                "name": fn.get('name') if isinstance(fn.get('name'), str) else '',
+                "has_freeform": 'x-tofu-freeform' in fn,
+                "freeform_is_true": fn.get('x-tofu-freeform') is True,
+            })
         else:
-            result.append(tool)
-    return result if changed else tools
+            entries.append(None)
+    ops = _rust_call("tool_wire_mark_execute_freeform_plan", {
+        "entries": entries, "enabled": enabled,
+    })
+    if not ops:
+        return tools
+    result = list(tools)
+    for op in ops:
+        idx = op["index"]
+        tool = result[idx]
+        fn = tool['function']
+        if op["action"] == "add":
+            result[idx] = {**tool, 'function': {**fn, 'x-tofu-freeform': True}}
+        else:
+            result[idx] = {**tool, 'function': {k: v for k, v in fn.items()
+                                                if k != 'x-tofu-freeform'}}
+    return result
 
 
 def provider_tool_name_budget_bytes(*, api_protocol, base_url, model):
-    """Return the selected route's tool-name byte budget; 0 means none.
-
-    Some gateways stop reusing Claude prompt-cache writes on their Anthropic
-    face once joined tool names exceed a byte budget, counted as
-    sum(len(name) + 1). The gateway's profile declares that budget
-    (``anthropic_claude_tool_name_budget_bytes``,
-    docs/LLM_COST_OPTIMIZATION.md "Gateway tool-name budget").
-    """
+    """Return the selected route's tool-name byte budget; 0 means none."""
     if api_protocol != 'anthropic':
         return 0
     budget = gateway_trait('anthropic_claude_tool_name_budget_bytes', base_url=base_url)
@@ -74,50 +74,36 @@ def provider_tool_name_budget_bytes(*, api_protocol, base_url, model):
     return budget if is_claude(model) else 0
 
 
-def _name_bytes(name):
-    return len(name.encode('utf-8')) + 1
-
-
 def tool_name_bytes(tools):
     """Joined provider-visible tool-name size, counted as sum(len(name) + 1)."""
     if not isinstance(tools, list):
         return 0
-    return sum(_name_bytes(name) for name in map(_provider_tool_name, tools)
-               if name)
+    return int(_rust_call("tool_wire_name_bytes", {
+        "names": [_provider_tool_name(t) for t in tools],
+    }))
 
 
 def _hides_a_name(tools, *, budget_bytes, floor):
     """Whether fitting ``tools`` to the budget must hide a name outside ``floor``."""
-    return bool(budget_bytes) and tool_name_bytes(tools) > budget_bytes and any(
-        name not in floor for name in map(_provider_tool_name, tools) if name)
+    if not isinstance(tools, list):
+        return False
+    return bool(_rust_call("tool_wire_hides_a_name", {
+        "names": [_provider_tool_name(t) for t in tools],
+        "budget_bytes": int(budget_bytes or 0),
+        "floor": list(floor),
+    }))
 
 
 def fit_tool_name_budget(tools, *, budget_bytes, required_names):
-    """Hide the longest optional names until the joined names fit the budget.
-
-    Hiding by length keeps the largest number of tools directly callable;
-    equal lengths hide the later wire position first. ``required_names``
-    always stay, even above the budget. Survivors keep their order and object
-    identity, and an in-budget list is returned unchanged. The caller owns the
-    discovery path for hidden tools.
-    """
-    # Nameless entries are left for the final preflight to isolate.
-    total = sum(_name_bytes(_provider_tool_name(tool)) for tool in tools
-                if _provider_tool_name(tool))
-    if total <= budget_bytes:
+    """Hide the longest optional names until the joined names fit the budget."""
+    res = _rust_call("tool_wire_fit_budget_indices", {
+        "names": [_provider_tool_name(t) for t in tools],
+        "budget_bytes": int(budget_bytes or 0),
+        "required_names": list(required_names),
+    })
+    if not res["changed"]:
         return tools
-    optional = sorted(
-        ((index, _provider_tool_name(tool)) for index, tool in enumerate(tools)
-         if _provider_tool_name(tool)
-         and _provider_tool_name(tool) not in required_names),
-        key=lambda row: (-_name_bytes(row[1]), -row[0]))
-    hidden = set()
-    for index, name in optional:
-        if total <= budget_bytes:
-            break
-        hidden.add(index)
-        total -= _name_bytes(name)
-    return [tool for index, tool in enumerate(tools) if index not in hidden]
+    return [tools[index] for index in res["indices"]]
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,0 +1,29 @@
+[package]
+name = "tofu-harness-py"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Pure-Rust PyO3 native Python extension for tofu-harness-db (zero-subprocess embedded Agent Harness Database)"
+readme = "README.md"
+keywords = ["database", "agent", "harness", "pyo3", "python"]
+categories = ["database-implementations", "api-bindings"]
+
+# Standalone workspace authority so cargo build/clippy work independently.
+[workspace]
+
+[lib]
+name = "tofu_harness_py"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+hex = "0.4.3"
+pyo3 = { version = "0.27", features = ["extension-module", "abi3-py310"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+tofu-engine = { path = "../tofu-engine" }
+tofu-harness-db = { path = "../tofu-harness-db" }
+
+[lints.rust]
+unsafe_code = "forbid"

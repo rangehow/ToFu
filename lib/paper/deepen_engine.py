@@ -33,8 +33,6 @@ Every failure path leaves a trace per CLAUDE.md §2.
 
 from __future__ import annotations
 
-import hashlib
-import re
 import threading
 import time
 import uuid
@@ -44,6 +42,7 @@ from lib.agent_loop.agent_loop import AbortSignal
 from lib.llm_dispatch.api import dispatch_stream
 from lib.llm.llm_errors import AbortedError
 from lib.log import get_logger
+from lib.paper._rust_bridge import call as _rust_call
 
 from .deepen_runtime import _deepen_runtime
 from .agent_loop_policy import run_guarded_paper_agent_loop
@@ -86,46 +85,21 @@ _LANG_PREFIX = 'deep'
 
 def deepen_lang_key(mode: str, section_idx: int, ui_lang: str) -> str:
     """Composite ``paper_reports.lang`` cache key for one deepened section."""
-    return f'{_LANG_PREFIX}:{mode}:{int(section_idx)}:{ui_lang or "en"}'
-
-
-# ── Section extraction (authoritative: from the stored report body) ──────
-
-_HEADING_RE = re.compile(r'^(#{2,3})\s+(.+?)\s*$', re.MULTILINE)
+    return _rust_call(
+        'deepen_lang_key',
+        {'mode': mode, 'section_idx': int(section_idx), 'ui_lang': ui_lang or ''},
+    )
 
 
 def extract_report_section(report_md, section_idx):
-    """Extract one h2/h3 section (heading + body span) from a report body.
-
-    ``section_idx`` enumerates the report's h2/h3 headings in document order —
-    the SAME enumeration ``insight_engine._anchors.extract_report_headings``
-    produces and the frontend uses when tagging buttons. A section spans from
-    its heading to the next heading of equal-or-higher level (an h3 section
-    ends at the next h2 OR h3; an h2 section ends at the next h2). Code fences
-    are tolerated: headings inside ``` blocks are ignored.
-
-    Returns ``{'heading': str, 'body': str, 'text': str, 'level': int,
-    'hash': str}`` or None when the index is out of range. ``hash`` is a
-    short content fingerprint used for cache staleness validation.
-    """
-    body = re.sub(r'```.*?```', lambda m: ' ' * (m.end() - m.start()),
-                  report_md or '', flags=re.DOTALL)
-    matches = list(_HEADING_RE.finditer(body))
-    if section_idx is None or section_idx < 0 or section_idx >= len(matches):
-        return None
-    m = matches[section_idx]
-    level = len(m.group(1))
-    end = len(body)
-    for nxt in matches[section_idx + 1:]:
-        if len(nxt.group(1)) <= level:
-            end = nxt.start()
-            break
-    text = (report_md or '')[m.start():end].strip()
-    heading = m.group(2).strip()
-    sec_body = (report_md or '')[m.end():end].strip()
-    fp = hashlib.sha256(text.encode('utf-8', 'ignore')).hexdigest()[:16]
-    return {'heading': heading, 'body': sec_body, 'text': text,
-            'level': level, 'hash': fp}
+    """Extract one h2/h3 section (heading + body span) from a report body."""
+    return _rust_call(
+        'extract_report_section',
+        {
+            'report_md': report_md or '',
+            'section_idx': int(section_idx) if section_idx is not None else None,
+        },
+    )
 
 
 # ── Cache (paper_reports composite key) ──────────────────────────────────
@@ -264,63 +238,17 @@ def _append_deepen_event(task, event):
     _deepen_runtime.append_event(task['task_id'], event)
 
 
-# ── Mode instructions ────────────────────────────────────────────────────
-
-_INSTR = {
-    'deeper': {
-        'en': ('Expand the report section below ONE LEVEL DEEPER for a reader who '
-               'already understood the surface version. Add the layer the report '
-               'compressed: the step-by-step reasoning, the edge cases, the exact '
-               'numbers, the implementation details a reproducer needs, and the '
-               '"why this and not the obvious alternative" for each non-obvious '
-               'choice. Stay strictly grounded in the section + the paper context — '
-               'no new claims beyond them (use web_search only to verify or fetch a '
-               'detail, never to wander). Write Markdown.'),
-        'zh': ('把下面这一节报告**往深扩一层**，读者已经看懂了表层版本。补上报告压缩掉的那一层：'
-               '逐步推理、边界情况、精确数字、复现者需要的实现细节，以及每个不显然抉择的'
-               '「为什么选它而不是显然的备选」。严格以本节与论文上下文为据，不引入超出它们的新断言'
-               '（web_search 只用于核实或补齐细节，绝不漫游）。用 Markdown 写。'),
-    },
-    'derive': {
-        'en': ('Derive the mathematics of the report section below STEP BY STEP. '
-               'For every equation: start from the previous step or a stated '
-               'assumption, show EVERY algebraic move (no "it follows that"), define '
-               'every symbol, and give a one-line plain-language gloss per step. If '
-               'the paper skips steps, fill them explicitly and flag that the paper '
-               'elided them. Use KaTeX ($...$ / $$...$$) for all math. Write Markdown.'),
-        'zh': ('把下面这一节报告里的数学**逐步推导**出来。对每个公式：从上一步或明说的假设出发，'
-               '展示**每一个**代数动作（禁止「由此可得」），定义每个符号，每步配一行大白话注解。'
-               '论文跳步的地方明确补上并标注「论文此处跳步」。所有数学用 KaTeX（$...$ / $$...$$）。'
-               '用 Markdown 写。'),
-    },
-    'eli5': {
-        'en': ('Rewrite the report section below for a SMART BEGINNER who knows '
-               'nothing of the field. Plain language, one honest everyday analogy '
-               'per core concept, every technical term defined inline in three words '
-               'the moment it appears, short sentences. Keep every NUMBER and its '
-               'meaning accurate — simplicity must never become wrongness. Write Markdown.'),
-        'zh': ('把下面这一节报告改写给**完全不懂这个领域但聪明的初学者**。大白话、每个核心概念配一个'
-               '诚实的生活化类比、每个术语出现的当下用三五个字就地解释、句子要短。每个**数字**及其含义'
-               '必须保持准确——通俗绝不能变成错误。用 Markdown 写。'),
-    },
-}
-
-
 def _build_deepen_messages(section, mode, paper_text, report_md, ui_lang):
-    """Assemble the deepen message list on top of build_qa_messages.
-
-    The "question" the QA assembler frames is the deepening instruction
-    carrying the authoritative section body; the report (full) + the relevant
-    paper sections ride the system message with the SAME sanitize/fence/date
-    discipline every paper surface uses.
-    """
-    instr = _INSTR[mode]['zh' if ui_lang == 'zh' else 'en']
-    if ui_lang == 'zh':
-        question = (f'{instr}\n\n===== 要深挖的报告小节(标题:「{section["heading"]}」) =====\n'
-                    + section['text'])
-    else:
-        question = (f'{instr}\n\n===== THE REPORT SECTION TO DEEPEN (heading: '
-                    f'"{section["heading"]}") =====\n' + section['text'])
+    """Assemble the deepen message list on top of build_qa_messages."""
+    question = _rust_call(
+        'build_deepen_question',
+        {
+            'section_heading': section['heading'],
+            'section_text': section['text'],
+            'mode': mode,
+            'ui_lang': ui_lang,
+        },
+    )
     messages, _diag = build_qa_messages(question, paper_text, report_md,
                                         history=[], lang=ui_lang)
     return messages

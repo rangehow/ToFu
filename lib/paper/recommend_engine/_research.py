@@ -15,6 +15,7 @@ from lib.agent_loop.agent_loop import AbortSignal
 from lib.llm_dispatch.api import dispatch_stream
 from lib.log import get_logger
 from lib.llm.json_extract import extract_first_json_object
+from lib.paper._rust_bridge import call as _rust_call
 from lib.paper.agent_loop_policy import run_guarded_paper_agent_loop
 from lib.paper.agent_usage import PaperAgentUsageMeter
 
@@ -31,79 +32,15 @@ from ._ground import _detect_lang
 
 logger = get_logger(__name__)
 
-# The interpretation agent researches KNOWN-TITLE papers, so its web_search
-# calls are forced onto the academic vertical (arXiv + Semantic Scholar JSON
-# APIs). Those APIs have their OWN uptime, independent of the Brave/Bing/DDG/
-# SearXNG HTML fleet and its per-engine circuit breakers — so a title lookup
-# still resolves during a window where every HTML engine is down/breaker-open.
-# The vertical runs CONCURRENTLY WITH and ADDITIVE TO the HTML pipeline (see
-# handlers/search.py::_web_search_one), so this widens coverage without losing
-# the web engines. We force it in code rather than trusting the model to pick
-# it — the ACL-26 "no results" trace was exactly the model NOT choosing it.
 _RESEARCH_VERTICAL = 'academic'
 
-_RECOMMEND_SYSTEM = (
-    "You are a research-librarian assistant for a paper-reading app. The user "
-    "describes a paper (or a few papers) from memory — often vaguely, sometimes "
-    "with a MISTAKEN PREMISE (e.g. claiming a certain kind of paper won an award "
-    "when it did not, or getting the year/venue wrong). Your job is to identify "
-    "the REAL arXiv papers they most likely mean.\n\n"
-    "**You MUST research before answering — do NOT rely on memory alone.** Your "
-    "training data is stale: a conference the user mentions may be happening "
-    "right now or already past, and the papers they mean may have been posted "
-    "very recently. Use the provided tools to find the ACTUAL current papers:\n"
-    "  1. web_search — search arXiv and the web for the topic/venue/award the "
-    "user describes; the app already routes these to arXiv/Semantic Scholar for "
-    "you, so just pass plain search terms. Pass "
-    "``freshness='month'``/``'year'`` when the user implies recency. Run a few "
-    "targeted queries (e.g. the topic + the venue+year, and the specific "
-    "award/track if one is claimed). When searching for a KNOWN or suspected "
-    "title, type the title words UNQUOTED — do NOT wrap it in exact-phrase "
-    "quotes (\"...\"). A quoted full-title phrase is brittle and often returns "
-    "zero when a search engine is busy; unquoted title tokens have far higher "
-    "recall, and the app grounds the real paper by title anyway.\n"
-    "  2. fetch_url — open the most promising results (an arXiv listing, an "
-    "awards page, a paper's abs page) to confirm titles, arXiv IDs, and any "
-    "venue/award claim BEFORE you commit to it. Never assert an award/venue you "
-    "did not see on a real page.\n"
-    "Read EVERY tool result in full before searching again: a web_search result "
-    "has an academic section (Hugging Face Papers / Semantic Scholar / arXiv "
-    "rows with arXiv ids) that is often the answer even when the web-page "
-    "section is empty. Do not repeat a query or re-open a URL you already "
-    "have. As soon as you have confirmed the paper(s) the user means (title + "
-    "arXiv id seen on a real page), STOP researching and answer — extra rounds "
-    "only make the user wait.\n"
-    "Do this research first; only then produce your final answer. If the user's "
-    "premise is contradicted by what you find, that goes in ``correction``.\n\n"
-    "When you are done researching, respond with STRICT JSON ONLY (no prose, no "
-    "code fences) as your FINAL message, with this schema:\n"
-    "{\n"
-    '  "candidates": [\n'
-    '    {"title": "<exact paper title as found>",\n'
-    '     "arxiv_id": "<arXiv id like 2502.09992 if known, else null>",\n'
-    '     "venue": "<short label like \\"ICML 2025 Oral\\" if you VERIFIED it, '
-    'else null>",\n'
-    '     "why": "<ONE sentence, <=140 chars, tying this paper to the user\'s '
-    'description>"}\n'
-    "  ],\n"
-    '  "correction": null OR {\n'
-    '     "note": "<if the description contains a factual mistake, one or two '
-    'sentences stating the correction and what is actually true>",\n'
-    '     "paper": {"title": "...", "arxiv_id": "..."} OR null\n'
-    "  }\n"
-    "}\n\n"
-    "Rules:\n"
-    "- Only include papers you confirmed are REAL arXiv papers via the tools. "
-    "Give the arxiv_id whenever you saw it.\n"
-    "- Order candidates most-likely / most-relevant first.\n"
-    "- Set correction ONLY when the user's premise is actually wrong (verified), "
-    "otherwise null. Put the real award/venue winner in correction.paper when "
-    "relevant.\n"
-    "- Write \"why\" and \"note\" in the SAME language as the user's description.\n"
-    "- Do NOT invent arXiv IDs. If unsure of the id, give the title and leave "
-    "arxiv_id null — the app will resolve it.\n"
-    "- Your FINAL message must be the JSON object and nothing else."
-)
+
+def __getattr__(name: str):
+    if name == '_RECOMMEND_SYSTEM':
+        val = _rust_call('recommend_system_prompt', {})
+        globals()[name] = val
+        return val
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 def _parse_llm_json(content):
@@ -143,7 +80,10 @@ def _research_and_interpret(description, max_results, *, abort=None,
         Exception: any hard LLM dispatch failure (caller flags ``llmError``).
     """
     ui_lang = _detect_lang(description)
-    system = date_anchor_clause(ui_lang) + _RECOMMEND_SYSTEM
+    rec_sys = globals().get('_RECOMMEND_SYSTEM')
+    if rec_sys is None:
+        rec_sys = _rust_call('recommend_system_prompt', {})
+    system = date_anchor_clause(ui_lang) + rec_sys
     messages = [
         {'role': 'system', 'content': system},
         {'role': 'user', 'content': description},

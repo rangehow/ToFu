@@ -26,17 +26,16 @@ import time
 
 from lib.llm_dispatch import dispatch_stream
 from lib.log import get_logger
+from lib.paper import podcast_prompts as _podcast_prompts
+from lib.paper._rust_bridge import call as _rust_call, sanitize_json
 from lib.paper.contracts import PAPER_PODCAST_MAX_SOURCE_CHARS
 from lib.paper.injection_guard import wrap_untrusted
 from lib.paper.podcast_prompts import (
-    MODE_LENGTH_EN,
-    MODE_LENGTH_ZH,
-    PODCAST_SEGMENT_LIMITS,
     build_critic_prompt,
     build_script_prompt,
 )
 
-from lib.paper.podcast_engine._validate import estimate_seconds, validate_script
+from lib.paper.podcast_engine._validate import validate_script
 from lib.paper.podcast_engine._errors import PodcastGenerationAborted
 
 logger = get_logger(__name__)
@@ -55,29 +54,12 @@ class ScriptParseError(Exception):
 
 
 def render_figure_list(images: list[dict]) -> tuple[str, list[str]]:
-    """Render the manifest as a prompt block; return (text, allowed_files).
-
-    ``images`` is the figure manifest (``load_image_manifest``): entries
-    carry ``url`` (/api/paper/images/<phash>/<file>) + ``caption`` + ``page``.
-    The script may only reference the BASENAME via figure_ref.
-    """
-    files: list[str] = []
-    lines: list[str] = []
-    for img in images or []:
-        url = (img or {}).get('url') or ''
-        fname = url.rsplit('/', 1)[-1] if '/' in url else url
-        if not fname:
-            continue
-        files.append(fname)
-        caption = ((img or {}).get('caption') or '').strip()
-        page = (img or {}).get('page')
-        cap_show = caption[:160] if caption else '(无 caption)'
-        lines.append(f'- {fname}(第 {page} 页): {cap_show}'
-                     if page is not None else f'- {fname}: {cap_show}')
-    if not lines:
-        return ('(本文没有可用的抽取图片;剧本不得设置 figure_ref,也不得描述任何图)',
-                [])
-    return ('\n'.join(lines), files)
+    """Render the manifest as a prompt block; return (text, allowed_files)."""
+    res = _rust_call(
+        'render_figure_list',
+        {'images': sanitize_json(list(images or []))},
+    )
+    return res['rendered'], list(res['valid_files'])
 
 
 # ── JSON parse + normalize ───────────────────────────────────────────────
@@ -86,74 +68,31 @@ _JSON_BLOCK_RE = re.compile(r'\{.*\}', re.DOTALL)
 
 
 def parse_script_json(content: str) -> dict:
-    """Coerce the model reply into a script dict; raise ScriptParseError.
-
-    Tolerates markdown fences and leading/trailing chatter by cutting from
-    the first ``{`` to the last ``}``.
-    """
-    text = (content or '').strip()
-    if not text:
-        raise ScriptParseError('empty reply')
-    m = _JSON_BLOCK_RE.search(text)
-    if not m:
-        raise ScriptParseError('no JSON object found in reply')
-    try:
-        raw = json.loads(m.group(0))
-    except json.JSONDecodeError as e:
-        raise ScriptParseError(f'invalid JSON: {e}') from e
-    if not isinstance(raw, dict) or not isinstance(raw.get('segments'), list):
-        raise ScriptParseError('JSON is not a script object with a segments array')
-    return raw
+    """Coerce the model reply into a script dict; raise ScriptParseError."""
+    return _rust_call('parse_script_json', {'content': content or ''})
 
 
 def normalize_script(raw: dict, *, mode: str, lang: str) -> dict:
-    """Canonicalize a parsed script: segment ids, defaults, text trimming.
-
-    Drops non-dict segments and empty texts; assigns 0-based ids; defaults
-    speaker to 'host' (P1 single voice) and figure_ref to None. The LLM's own
-    est_seconds (if any) is discarded — the server stamps its own estimate.
-    """
-    segment_limit = PODCAST_SEGMENT_LIMITS.get(
-        mode, PODCAST_SEGMENT_LIMITS['short'])
-    segs_out: list[dict] = []
-    valid_segments = 0
-    for seg in raw.get('segments') or []:
-        if not isinstance(seg, dict):
-            continue
-        text = (seg.get('text') or '').strip()
-        if not text:
-            continue
-        valid_segments += 1
-        if len(segs_out) >= segment_limit:
-            continue
-        ref = seg.get('figure_ref')
-        segs_out.append({
-            'id': len(segs_out),
-            'section': (seg.get('section') or '').strip() or 'method',
-            'speaker': (seg.get('speaker') or 'host').strip() or 'host',
-            'text': text,
-            'est_seconds': 0.0,
-            'figure_ref': (ref or '').strip() or None,
-        })
-    return {
-        'title': (raw.get('title') or '').strip(),
-        'lang': lang,
-        'mode': mode,
-        'segments': segs_out,
-        'segments_dropped': max(0, valid_segments - segment_limit),
-    }
+    """Canonicalize a parsed script: segment ids, defaults, text trimming."""
+    return _rust_call(
+        'normalize_script',
+        {'raw': sanitize_json(raw), 'mode': mode, 'lang': lang},
+    )
 
 
 def stamp_estimates(script: dict) -> None:
     """Stamp server-side est_seconds on every segment (never trust the LLM's)."""
-    for seg in script.get('segments') or []:
-        seg['est_seconds'] = round(estimate_seconds(seg.get('text') or ''), 1)
+    stamped = _rust_call('stamp_estimates', {'script': sanitize_json(script)})
+    dst_segs = script.get('segments') or []
+    src_segs = (stamped or {}).get('segments') or []
+    for dst, src in zip(dst_segs, src_segs):
+        if isinstance(dst, dict) and isinstance(src, dict) and 'est_seconds' in src:
+            dst['est_seconds'] = src['est_seconds']
 
 
 def script_plain_text(script: dict) -> str:
     """The script rendered as plain paragraphs (critic input / export)."""
-    return '\n\n'.join((s or {}).get('text') or ''
-                       for s in (script or {}).get('segments') or [])
+    return _rust_call('script_plain_text', {'script': sanitize_json(script)})
 
 
 # ── Critic gate ──────────────────────────────────────────────────────────
@@ -350,7 +289,8 @@ def generate_script(*, source_text: str, lang: str, mode: str, title: str,
     #: guessed percentage. English guidance is in WORDS, so the target is
     #: converted to characters at the conventional ~6 chars/word to keep the
     #: two languages on one comparable scale.
-    char_target = (MODE_LENGTH_ZH if lang == 'zh' else MODE_LENGTH_EN)[mode][1]
+    char_target = (_podcast_prompts.MODE_LENGTH_ZH
+                   if lang == 'zh' else _podcast_prompts.MODE_LENGTH_EN)[mode][1]
     if lang == 'en':
         char_target *= 6
 

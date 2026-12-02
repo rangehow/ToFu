@@ -48,6 +48,7 @@ from typing import Callable, Optional
 from lib.identity import require_user_id
 from lib.llm.llm_errors import AbortedError
 from lib.log import get_logger
+from lib.paper._rust_bridge import call as _rust_call, sanitize_json
 from lib.paper.contracts import (
     PAPER_FANIN_MAX_PAPERS,
     PAPER_FANIN_MAX_TEXT_CHARS,
@@ -87,73 +88,25 @@ _SURVEY_LANG_PREFIX = 'survey'
 
 
 def survey_lang_key(lang: str) -> str:
-    """Composite ``paper_reports.lang`` key for a persisted survey.
-
-    ``survey:<lang>`` — a separate row from plain reports / insights, mirroring
-    Review Mode's ``review:<venue>:<uilang>`` and insight's ``insight:<lang>``.
-    Lets a survey persist without ever overwriting a per-paper report.
-    """
-    return f'{_SURVEY_LANG_PREFIX}:{lang or "en"}'
+    """Composite ``paper_reports.lang`` key for a persisted survey."""
+    return _rust_call('survey_lang_key', {'lang': lang or ''})
 
 
 # ── id normalization (shared discipline with recommend/_ground) ────────────
 
 def _norm_id(arxiv_id) -> str:
-    """Strip a version suffix so ``2502.09992v3`` and ``2502.09992`` compare equal.
-
-    Mirrors ``recommend_engine._ground._norm_id`` exactly (kept local to avoid a
-    cross-engine import on the survey cold path).
-
-    TOTAL function (e2e fix, research_f12ab5e8): a real model emits dict-shaped
-    entries in gap-map id lists (``{'id': …}`` / ``{'arxiv_id': …}`` /
-    ``{'paper': …}``) — salvage the id from those keys and return '' for
-    anything unparseable instead of crashing on ``.split``.
-    """
+    """Strip a version suffix so ``2502.09992v3`` and ``2502.09992`` compare equal."""
     from lib.paper.arxiv import normalize_arxiv_id
     return normalize_arxiv_id(arxiv_id)
 
 
 def _ensure_open_gap_ids(gap_map: dict) -> dict:
-    """Return a copy whose retained gaps have unique deterministic handles.
-
-    ``id`` is a cross-stage reference, not model-authored research content.
-    Real providers occasionally return every substantive gap field but omit
-    this mechanical handle. Repair missing or duplicate handles locally so a
-    grounded survey cannot pass R2 and then fail immediately at R3.
-    """
+    """Return a copy whose retained gaps have unique deterministic handles."""
     if not isinstance(gap_map, dict):
         return gap_map
-    out = dict(gap_map)
-    raw_rows = gap_map.get('open_gaps')
-    rows = raw_rows if isinstance(raw_rows, list) else []
-    claimed = {
-        row.get('id').strip()
-        for row in rows
-        if isinstance(row, dict) and isinstance(row.get('id'), str)
-        and row.get('id').strip()
-    }
-    used = set()
-    repaired = []
-    generated = []
-    next_id = 1
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        item = dict(row)
-        gap_id = item.get('id')
-        gap_id = gap_id.strip() if isinstance(gap_id, str) else ''
-        if not gap_id or gap_id in used:
-            while f'gap_{next_id}' in claimed or f'gap_{next_id}' in used:
-                next_id += 1
-            gap_id = f'gap_{next_id}'
-            next_id += 1
-            generated.append(gap_id)
-        item['id'] = gap_id
-        used.add(gap_id)
-        repaired.append(item)
-    out['open_gaps'] = repaired
+    out = _rust_call('ensure_open_gap_ids', {'gap_map': sanitize_json(gap_map)})
+    generated = out.get('generated_gap_ids') or []
     if generated:
-        out['generated_gap_ids'] = generated
         logger.info('[Paper:Survey] synthesized %d missing/duplicate gap handle(s): %s',
                     len(generated), ','.join(generated))
     return out
@@ -600,130 +553,26 @@ def _fetch_arxiv_titles(arxiv_ids):
 
 
 def _survey_working_set(paper_inputs, direction, abort=None):
-    """Rank bounded stored excerpts locally; never equate selection with full reading.
-
-    Offsets and SHA256 refer to the exact loaded report/parsed-text snapshot,
-    not to PDF bytes. Two spans preserve both relevance and limitation signals.
-    """
-    import re
-
-    def terms_for(value):
-        tokens = set(re.findall(r'[a-z0-9_-]{3,}', value.lower()))
-        for segment in re.findall(r'[\u4e00-\u9fff]+', value):
-            tokens.update(segment[i:i + 2] for i in range(len(segment) - 1))
-        return tokens
-
-    terms = terms_for(direction)
-    ranked = []
-    for paper in paper_inputs[:PAPER_SURVEY_MAX_PAPERS]:
-        if abort and abort():
-            raise AbortedError('paper survey retrieval aborted')
-        text = paper.get('content', '')[:_SURVEY_PER_PAPER_CHARS]
-        spans = []
-        for start in range(0, len(text), PAPER_SURVEY_EVIDENCE_SPAN_CHARS):
-            quote = text[start:start + PAPER_SURVEY_EVIDENCE_SPAN_CHARS]
-            words = terms_for(quote)
-            score = len(terms & words)
-            caution = bool(words & {'however', 'limitation', 'limitations', 'fails',
-                                    'failure', 'contrary', 'unlike', 'not',
-                                    '然而', '局限', '失败', '不足', '限制', '相反'})
-            spans.append((score, caution, start, quote))
-        if not spans:
-            continue
-        relevant = max(spans, key=lambda s: (s[0], -s[2]))
-        contrary = max(spans, key=lambda s: (s[1], s[0], -s[2]))
-        chosen = sorted({s[2]: s for s in (relevant, contrary)}.values(),
-                        key=lambda s: s[2])
-        snapshot = hashlib.sha256(text.encode('utf-8')).hexdigest()
-        cards = [{'arxiv_id': paper['arxiv_id'], 'source': paper.get('source', ''),
-                  'paper_hash': paper.get('paper_hash', ''),
-                  'source_version': paper.get('source_version', ''),
-                  'snapshot_sha256': snapshot, 'start': s[2],
-                  'end': s[2] + len(s[3]), 'quote': s[3],
-                  'verification': 'snapshot_span_verified',
-                  'entailment': 'unverified'} for s in chosen]
-        item = dict(paper, evidence_cards=cards,
-                    content='\n\n'.join(s[3] for s in chosen))
-        title_score = len(terms & terms_for(paper.get('title', '')))
-        ranked.append((relevant[0] + title_score, paper['arxiv_id'], item))
-    ranked.sort(key=lambda row: (-row[0], row[1]))
-    import json
-    selected = []
-    remaining = PAPER_SURVEY_CONTEXT_CHARS - 3000
-    for _, _, item in ranked:
-        cost = len(json.dumps(item['evidence_cards'], ensure_ascii=False)) + 400
-        if cost > remaining:
-            continue
-        remaining -= cost
-        selected.append(item)
-        if len(selected) >= PAPER_SURVEY_WORKING_SET_PAPERS:
-            break
-    return selected
+    """Rank bounded stored excerpts locally; never equate selection with full reading."""
+    if abort and abort():
+        raise AbortedError('paper survey retrieval aborted')
+    return _rust_call(
+        'survey_working_set',
+        {
+            'paper_inputs': sanitize_json(list(paper_inputs)),
+            'direction': direction or '',
+        },
+    )
 
 
 def _normalize_gap(row):
     """One compatibility seam for model field synonyms; uncertainty survives R3."""
-    out = dict(row)
-    aliases = {'gap': ('scoped_claim', 'claim', 'description', 'title'),
-               'why_open': ('rationale', 'reason', 'explanation'),
-               'closest_work': ('closest_prior_work', 'related_work'),
-               'counterevidence': ('counter_evidence', 'contradictions'),
-               'falsifier': ('falsification_test', 'disconfirming_test'),
-               'unknowns': ('uncertainties',)}
-    for field, alternatives in aliases.items():
-        if not out.get(field):
-            out[field] = next((out[key] for key in alternatives if out.get(key)),
-                              [] if field in ('closest_work', 'counterevidence', 'unknowns') else '')
-    out.setdefault('scoped_claim', out['gap'])
-    # A library/title hit only establishes identity, never scientific entailment.
-    out['entailment'] = 'unverified'
-    out['confidence'] = 'low'
-    out['low_confidence'] = True
-    return out
+    return _rust_call('normalize_gap', {'row': sanitize_json(row)})
 
 
 def _survey_system_prompt(lang: str) -> str:
-    """System prompt for the fan-in survey (kept inline; R7 may move to a pack)."""
-    zh = (lang or 'en').startswith('zh')
-    if zh:
-        return (
-            '你是一位资深研究员,正在为一个方向撰写**相关工作综述 + 空白地图**。\n'
-            '基于给定的论文片段完成两件事；片段不等于全文，必要时用工具核对原文和反证:\n'
-            '1) 一份结构化的中文综述 markdown:按主题聚类描述已有工作、它们的共同假设与局限;'
-            '引用具体论文时用 `arXiv:<id>` 内联标注(id 必须来自给定库内论文);\n'
-            '2) 综述之后,追加一个 ```json 代码块,严格符合 open_gaps schema(schema_version=1):'
-            'clusters / method_matrix / open_gaps 三部分。**所有 papers/paper/evidence 里的 arxiv_id '
-            '必须是上面给定库内论文的 id,不得编造库外论文。**\n'
-            'method_matrix 是必填比较表：上面每篇库内论文至少一行，字段为 '
-            '`paper/method/assumptions/evaluation_tasks/budget/limitation`，并按研究方向补充比较维度；'
-            '未知字段标记 unknown，不得猜测；不能用空数组。用这张表逐论文'
-            '说明为何每个 gap 仍然存在，而不是只做串行摘要。\n'
-            'open_gaps 是待证伪的局部研究判断，不是学界无人研究的证明；每条必须有唯一字符串 '
-            'id(如 gap_1)、gap、why_open、scoped_claim、closest_work、counterevidence、'
-            'falsifier、unknowns 和 evidence(相关论文 id)。检索未命中不能证明新颖性。'
-            '可用 web 工具交叉核对,但空白地图的 id 只能来自库内。')
-    return (
-        'You are a senior researcher writing a **related-work survey + open-gap map** '
-        'for a direction. The supplied excerpts are NOT full papers; use tools to inspect '
-        'original passages and counterevidence when needed. Produce:\n'
-        '1) a structured survey markdown: cluster prior work by theme, describe shared '
-        'assumptions and limitations; cite specific papers inline as `arXiv:<id>` '
-        '(ids MUST come from the given library papers);\n'
-        '2) AFTER the survey, append one ```json code block strictly matching the open_gaps '
-        'schema (schema_version=1): clusters / method_matrix / open_gaps. **Every arxiv_id in '
-        'papers/paper/evidence MUST be an id of a given library paper — never invent papers '
-        'outside the library.**\n'
-        'method_matrix is a REQUIRED comparison table, with at least one row for EVERY given '
-        'selected paper and these fields: `paper/method/assumptions/evaluation_tasks/budget/'
-        'limitation`, plus domain-relevant comparison dimensions. Mark unknown values unknown. '
-        'It may not be empty. Use it to explain, paper by paper, why each gap remains open '
-        'rather than writing serial summaries.\n'
-        'open_gaps are scoped falsifiable research claims, NOT proof that nobody has studied '
-        'a topic. Each needs a unique string id (for example gap_1), gap, why_open, '
-        'scoped_claim, closest_work, counterevidence, falsifier, unknowns and evidence '
-        '(related library paper ids). Search absence does not prove novelty. '
-        'Cross-check with web tools; the gap '
-        "map's ids may only come from the library.")
+    """System prompt for the fan-in survey."""
+    return _rust_call('survey_system_prompt', {'lang': lang or 'en'})
 
 
 # ── Public entry ───────────────────────────────────────────────────────────
@@ -893,31 +742,7 @@ def build_survey(direction: str, arxiv_ids, *, lang: str = 'en', user_id: int,
 
 
 def _extract_survey_ids(gap_map: dict) -> set:
-    """All version-normalized arXiv ids referenced anywhere in a gap map.
-
-    Convenience for callers/tests that want to assert every surfaced id is
-    library-verifiable."""
-    ids = set()
+    """All version-normalized arXiv ids referenced anywhere in a gap map."""
     if not isinstance(gap_map, dict):
-        return ids
-    raw_clusters = gap_map.get('clusters')
-    clusters = raw_clusters if isinstance(raw_clusters, list) else []
-    for c in clusters[:PAPER_SURVEY_MAX_CLUSTERS]:
-        papers = c.get('papers') if isinstance(c, dict) else []
-        papers = papers if isinstance(papers, list) else []
-        for p in papers[:PAPER_SURVEY_MAX_IDS_PER_ENTRY]:
-            ids.add(_norm_id(p))
-    raw_matrix = gap_map.get('method_matrix')
-    matrix = raw_matrix if isinstance(raw_matrix, list) else []
-    for m in matrix[:PAPER_SURVEY_MAX_MATRIX_ROWS]:
-        if isinstance(m, dict):
-            ids.add(_norm_id(m.get('paper')))
-    raw_gaps = gap_map.get('open_gaps')
-    gaps = raw_gaps if isinstance(raw_gaps, list) else []
-    for g in gaps[:PAPER_SURVEY_MAX_GAPS]:
-        evidence = g.get('evidence') if isinstance(g, dict) else []
-        evidence = evidence if isinstance(evidence, list) else []
-        for e in evidence[:PAPER_SURVEY_MAX_IDS_PER_ENTRY]:
-            ids.add(_norm_id(e))
-    ids.discard('')
-    return ids
+        return set()
+    return set(_rust_call('extract_survey_ids', {'gap_map': sanitize_json(gap_map)}))

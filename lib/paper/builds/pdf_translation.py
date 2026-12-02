@@ -30,14 +30,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
-from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
 import pymupdf
 
+from lib.paper._rust_bridge import call as _rust_call, sanitize_json
 from lib.paper.builds.pdf_fidelity import run_gate
 from lib.pdf_parser.layout import page_layout_from_structure
 from lib.pdf_parser.render import render_page_plan
@@ -64,7 +63,6 @@ DEFAULT_DECLARED_FONTS = {
 }
 
 _FIXED_KINDS = frozenset({'figure', 'table'})
-_SOURCE_TEXT_RE = re.compile(r'<source_text>\n(.*)\n</source_text>', re.DOTALL)
 
 
 class TranslationPipelineError(ValueError):
@@ -194,92 +192,66 @@ def translate_pdf(
 def _page_evidence(page: Mapping[str, Any], adapted, translation: PageTranslation,
                    plan: PagePlan) -> tuple[list[dict], list[BlockOutcome]]:
     page_number = int(page['page_number'])
-    preserved = {item.block_id for item in adapted.preserved}
-    results = {item.block_id: item for item in translation.blocks}
-    manifest_blocks: list[dict] = []
-    outcomes: list[BlockOutcome] = []
-    for block in page.get('blocks') or ():
-        index = block.get('index')
-        if index is None:
-            continue
-        block_id = f'p{page_number}-b{index}'
-        kind = str(block.get('kind') or '')
-        text = block.get('text') or ''
-        if kind not in _FIXED_KINDS and not text.strip():
-            continue  # the source page has no block here for the gate to cover
-        outcome = _classify(block_id, kind, block_id in preserved,
-                            results.get(block_id), plan)
-        outcomes.append(BlockOutcome(
-            page=page_number + 1,
-            block_id=block_id,
-            kind=kind,
-            status=outcome[0],
-            detail=outcome[1],
-        ))
-        status = _manifest_status(kind, outcome[0])
-        if status is None:
-            continue
-        manifest_blocks.append({
-            'source_bbox': [float(value) for value in block['bbox']],
-            'status': status,
-            'source_text': text,
-        })
-    return manifest_blocks, outcomes
-
-
-def _classify(block_id: str, kind: str, preserved: bool,
-              result: BlockTranslation | None,
-              plan: PagePlan) -> tuple[str, str | None]:
-    if kind in _FIXED_KINDS:
-        return 'skipped', 'fixed geometry'
-    if preserved:
-        return 'preserved', 'kept verbatim by the layout bridge'
-    if result is None:
-        return 'skipped', 'no translation result'
-    if result.status == 'skipped_no_text':
-        return 'skipped', 'no translatable text'
-    if result.status == 'failed':
-        if result.refusal is not None:
-            return 'refused', result.refusal.message
-        return 'failed', result.error or 'translation call failed'
-    if plan.placement(block_id) is not None:
-        return 'translated', None
-    refusal = next((item for item in plan.refusals
-                    if item.block_id == block_id), None)
-    return 'refused', refusal.message if refusal is not None else 'not placed'
-
-
-def _manifest_status(kind: str, outcome: str) -> str | None:
-    if kind in _FIXED_KINDS:
-        return 'fixed'
-    if outcome == 'translated':
-        return 'translated'
-    if outcome == 'preserved':
-        return 'preserved'
-    if outcome in ('refused', 'failed'):
-        # The renderer keeps a failed block's source text, so it is refused
-        # text for the gate's refused_text_present check.
-        return 'refused'
-    return None  # skipped text-bearing blocks have no gate block to cover
+    preserved_ids = sorted({item.block_id for item in adapted.preserved})
+    results_by_id = {
+        item.block_id: {
+            'status': item.status,
+            'refusal_message': item.refusal.message if item.refusal is not None else None,
+            'error': item.error,
+        }
+        for item in translation.blocks
+    }
+    placed_ids = sorted({
+        f'p{page_number}-b{block.get("index")}'
+        for block in (page.get('blocks') or ())
+        if block.get('index') is not None
+        and plan.placement(f'p{page_number}-b{block.get("index")}') is not None
+    })
+    plan_refusals_by_id = {
+        item.block_id: item.message
+        for item in plan.refusals
+    }
+    blocks_payload = [
+        {
+            'index': block.get('index'),
+            'kind': str(block.get('kind') or ''),
+            'text': block.get('text') or '',
+            'bbox': [float(v) for v in block['bbox']] if block.get('bbox') else [],
+        }
+        for block in (page.get('blocks') or ())
+    ]
+    res = _rust_call(
+        'build_translation_page_evidence',
+        {
+            'page_number': page_number,
+            'blocks': blocks_payload,
+            'preserved_ids': preserved_ids,
+            'results_by_id': results_by_id,
+            'placed_ids': placed_ids,
+            'plan_refusals_by_id': plan_refusals_by_id,
+        },
+    )
+    outcomes = [
+        BlockOutcome(
+            page=int(o['page']),
+            block_id=str(o['block_id']),
+            kind=str(o['kind']),
+            status=str(o['status']),
+            detail=o.get('detail'),
+        )
+        for o in res['outcomes']
+    ]
+    return res['manifest_blocks'], outcomes
 
 
 def _summary(outcomes: Sequence[BlockOutcome], page_count: int) -> dict:
-    totals = Counter(outcome.status for outcome in outcomes)
-    pages = []
-    for page in range(1, page_count + 1):
-        counts = Counter(item.status for item in outcomes if item.page == page)
-        pages.append({'page': page, **_counts(counts)})
-    return {'pages': pages, **_counts(totals)}
-
-
-def _counts(counter: Counter) -> dict:
-    return {
-        'translated': counter.get('translated', 0),
-        'refused': counter.get('refused', 0),
-        'skipped': counter.get('skipped', 0),
-        'failed': counter.get('failed', 0),
-        'preserved': counter.get('preserved', 0),
-    }
+    return _rust_call(
+        'summarize_translation_outcomes',
+        {
+            'outcomes': [{'page': o.page, 'status': o.status} for o in outcomes],
+            'page_count': int(page_count),
+        },
+    )
 
 
 def _merge_pages(pages: Sequence[bytes]) -> bytes:
@@ -306,10 +278,7 @@ def _coerce_pdf_bytes(source_pdf) -> bytes:
 
 
 def _prompt_source(prompt: str) -> str:
-    match = _SOURCE_TEXT_RE.search(prompt)
-    if match is None:
-        raise ValueError('prompt does not carry a <source_text> block')
-    return match.group(1).replace('&lt;/source_text&gt;', '</source_text>')
+    return _rust_call('extract_prompt_source', {'prompt': prompt})
 
 
 def _fake_translator(name: str) -> Callable[[str], str]:

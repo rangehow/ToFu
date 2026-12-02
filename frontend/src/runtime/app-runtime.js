@@ -10302,243 +10302,6 @@ function _cvRefreshContextGauge() {
     runtimeScope.updateContextBar();
   }
 }
-/* ===== migrated source: log-clean.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   log-clean.js — Log Noise Detection & Cleaning (UI layer only)
-
-   The detection heuristic, regex policy, and cleaning algorithms now
-   live server-side at lib/log_clean.py exposed via:
-     POST /api/v4/logs/clean   { text }   → CleaningResult | {no_noise:true}
-     POST /api/v4/logs/compress { text }  → LLM-compressed text
-
-   This file is a *pure render layer* per CLAUDE.md §16:
-     - detectLogNoise(text)  →  fetch wrapper, returns the same shape
-                                 the old client-side impl returned
-     - showLogCleanBanner()  →  DOM render of the structured result
-     - applyLogClean()       →  splice cleanedText into the textarea
-     - aiCompressLog()       →  LLM compression path (unchanged)
-     - previewLogClean()     →  before/after modal
-
-   Going from 740 LOC → ~290 LOC, plus parity with the headless API:
-   SDK callers see exactly the same heuristic the UI renders.
-   ═══════════════════════════════════════════════════════════════════ */
-
-var _pendingLogClean = null;  // shared with main.js — must be var
-
-// Generation counter used to ignore stale fetches when the user keeps
-// typing while a request is in-flight.
-let _logCleanReqGen = 0;
-
-/**
- * Detect log noise. Returns a CleaningResult or null.
- * Mirrors the previous client-side function shape, but the policy
- * lives server-side now.
- *
- * Returns a Promise<Object|null>.  Callers that previously did
- *   const result = detectLogNoise(text);
- *   if (result) showLogCleanBanner(result);
- * must now await it (callers in main.js have been updated).
- */
-async function detectLogNoise(text) {
-  if (!text || typeof text !== 'string') return null;
-  // Fast-path: avoid round-trips for trivially short input.
-  if (text.split('\n').length < 5) return null;
-
-  const myGen = ++_logCleanReqGen;
-  try {
-    // Api.logs.clean uses onError:'null' → null on HTTP/network error, matching
-    // the old !resp.ok / catch paths (the per-status warn is dropped; the
-    // unified client already console.warns failures).
-    const body = await Api.logs.clean(text);
-    if (myGen !== _logCleanReqGen) return null;  // superseded
-    if (!body || body.no_noise) return null;
-    if (!body.cleanedText) return null;
-    // Server returns dataclass-shaped object; it's already in the
-    // shape the old client-side detectLogNoise produced.
-    return body;
-  } catch (err) {
-    if (myGen !== _logCleanReqGen) return null;
-    if (typeof debugLog === 'function') {
-      debugLog(`[LogClean] detection failed: ${err && err.message}`, 'warn');
-    }
-    return null;
-  }
-}
-
-// ── Banner UI ───────────────────────────────────────────────────
-
-function showLogCleanBanner(result) {
-  _pendingLogClean = result;
-  const banner = document.getElementById('logCleanBanner');
-  const info = document.getElementById('logCleanInfo');
-  const details = document.getElementById('logCleanDetails');
-  if (!banner || !info || !details) return;
-
-  info.innerHTML = t('logClean.banner', {
-    chars: result.savedChars.toLocaleString(), pct: result.savedPct,
-  });
-
-  const tagsHtml = (result.ops || []).map(op =>
-    `<span class="log-clean-tag">• ${_escForBanner(op.desc)}</span>`
-  ).join('');
-  details.innerHTML = tagsHtml;
-  banner.style.display = 'flex';
-}
-
-function hideLogCleanBanner() {
-  const banner = document.getElementById('logCleanBanner');
-  if (banner) banner.style.display = 'none';
-  _pendingLogClean = null;
-}
-
-function _escForBanner(s) {
-  return escapeHtml(s);
-}
-
-// ── Active textarea resolution ──────────────────────────────────
-
-function _getActiveTextarea() {
-  return document.getElementById('userInput');
-}
-
-// ── Rule-based replace (uses server-cleaned text) ───────────────
-
-function applyLogClean() {
-  if (!_pendingLogClean) return;
-  const input = _getActiveTextarea();
-  if (!input) return;
-  input.value = input.value.replace(
-    _pendingLogClean.originalText,
-    _pendingLogClean.cleanedText,
-  );
-  input.style.height = 'auto';
-  input.style.height = Math.min(input.scrollHeight, 200) + 'px';
-  if (typeof debugLog === 'function') {
-    debugLog(
-      `Log noise cleaned: saved ${_pendingLogClean.savedChars} chars` +
-      ` (${_pendingLogClean.savedPct}%)`,
-      'success',
-    );
-  }
-  hideLogCleanBanner();
-}
-
-// ── LLM compression path (unchanged endpoint) ───────────────────
-
-async function aiCompressLog() {
-  if (!_pendingLogClean) return;
-  const btn = document.getElementById('aiCompressBtn');
-  if (!btn) return;
-  const originalText = _pendingLogClean.originalText;
-
-  btn.disabled = true;
-  const origLabel = btn.innerHTML;
-  btn.innerHTML = _aiBtnIconHtml() + ' ' + t('logClean.compressing');
-
-  try {
-    // Api.logs.compress throws Error(data.error || 'API error') on non-OK,
-    // exactly like the old inline handling.
-    const data = await Api.logs.compress(originalText);
-    const compressed = data.compressed || '';
-    if (!compressed.trim()) throw new Error('LLM returned empty result');
-
-    const input = _getActiveTextarea();
-    if (!input) throw new Error('No active textarea');
-    input.value = input.value.replace(originalText, compressed);
-    input.style.height = 'auto';
-    input.style.height = Math.min(input.scrollHeight, 200) + 'px';
-
-    const savedChars = originalText.length - compressed.length;
-    const savedPct = Math.round((savedChars / originalText.length) * 100);
-    if (typeof debugLog === 'function') {
-      debugLog(
-        `AI log compress: ${originalText.length} → ${compressed.length}` +
-        ` chars (saved ${savedPct}%, model: ${data.model || '?'})`,
-        'success',
-      );
-    }
-    hideLogCleanBanner();
-  } catch (err) {
-    if (typeof debugLog === 'function') {
-      debugLog(`[AI Compress] failed: ${err.message}`, 'error');
-    }
-    btn.innerHTML = _aiBtnIconHtml() + ' ' + t('logClean.retry');
-    btn.disabled = false;
-  }
-}
-
-function _aiBtnIconHtml() {
-  return '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" ' +
-         'stroke="currentColor" stroke-width="2" stroke-linecap="round" ' +
-         'stroke-linejoin="round" style="vertical-align:-1px">' +
-         '<rect width="16" height="16" x="4" y="4" rx="2"/>' +
-         '<rect width="6" height="6" x="9" y="9" rx="1"/>' +
-         '<path d="M15 2v2"/><path d="M15 20v2"/>' +
-         '<path d="M2 15h2"/><path d="M2 9h2"/>' +
-         '<path d="M20 15h2"/><path d="M20 9h2"/>' +
-         '<path d="M9 2v2"/><path d="M9 20v2"/></svg>';
-}
-
-// ── Before/after preview modal ──────────────────────────────────
-
-function previewLogClean() {
-  if (!_pendingLogClean) return;
-  const r = _pendingLogClean;
-  const beforeLen = r.originalText.length;
-  const afterLen = r.cleanedText.length;
-
-  const breakdownHtml =
-    '<div class="log-clean-breakdown">' +
-    (r.ops || []).map(op =>
-      '<div class="log-clean-breakdown-item">' +
-        '<span class="log-clean-breakdown-icon">•</span>' +
-        '<span>' + _escForBanner(op.desc) + '</span>' +
-      '</div>'
-    ).join('') +
-    '</div>';
-
-  const _esc = escapeHtml;
-
-  const previewHtml = `
-    <div class="log-clean-compare">
-      ${breakdownHtml}
-      <div class="log-clean-section">
-        <div class="log-clean-section-header">
-          <span class="log-clean-section-title">${_esc(t('logClean.before'))}</span>
-          <span class="log-clean-section-meta">${_esc(t('logClean.metaBefore', { chars: beforeLen.toLocaleString(), lines: r.totalLines }))}</span>
-        </div>
-        <pre class="log-clean-code">${_esc(r.originalText.slice(0, 3000))}${beforeLen > 3000 ? '\n... (' + (beforeLen - 3000).toLocaleString() + ' more chars)' : ''}</pre>
-      </div>
-      <div class="log-clean-section">
-        <div class="log-clean-section-header">
-          <span class="log-clean-section-title">${_esc(t('logClean.after'))}</span>
-          <span class="log-clean-section-meta">${_esc(t('logClean.metaAfter', { chars: afterLen.toLocaleString(), pct: r.savedPct }))}</span>
-        </div>
-        <pre class="log-clean-code">${_esc(r.cleanedText.slice(0, 3000))}${afterLen > 3000 ? '\n... (' + (afterLen - 3000).toLocaleString() + ' more chars)' : ''}</pre>
-      </div>
-    </div>`;
-
-  const previewBody = document.getElementById('previewBody');
-  const previewModal = document.getElementById('previewModal');
-  if (!previewBody || !previewModal) return;
-  previewBody.innerHTML =
-    `<div class="preview-text-panel" style="width:min(900px,90vw)">` +
-    `<div class="preview-text-header">` +
-    `<span class="preview-text-title">${_esc(t('logClean.previewTitle'))}</span>` +
-    `<span class="preview-text-meta">${_esc(t('logClean.previewMeta', { chars: r.savedChars.toLocaleString(), pct: r.savedPct }))}</span>` +
-    `</div>` +
-    `<div style="padding:16px 20px;overflow-y:auto;max-height:calc(85vh - 60px)">${previewHtml}</div>` +
-    `</div>`;
-  previewModal.classList.add('open');
-}
-
-// Expose for cross-script access (settings/main.js attach to globals).
-runtimeScope.detectLogNoise = detectLogNoise;
-runtimeScope.showLogCleanBanner = showLogCleanBanner;
-runtimeScope.hideLogCleanBanner = hideLogCleanBanner;
-runtimeScope.applyLogClean = applyLogClean;
-runtimeScope.aiCompressLog = aiCompressLog;
-runtimeScope.previewLogClean = previewLogClean;
 /* ===== migrated source: translation.js ===== */
 /* Async translation application adapter.
  *
@@ -16172,8 +15935,10 @@ async function _submitComposerDraft() {
     return;
   }
 
-  if (_pendingLogClean) {
-    const cleanup = _pendingLogClean;
+  const pendingLogClean = (typeof runtimeScope !== 'undefined' && runtimeScope._pendingLogClean)
+    || (typeof _pendingLogClean !== 'undefined' ? _pendingLogClean : null);
+  if (pendingLogClean) {
+    const cleanup = pendingLogClean;
     const descriptions = cleanup.ops.map((operation) => operation.desc).join('、');
     const applyCleanup = await showConfirm(
       t('send.logNoiseConfirm', {
@@ -16191,7 +15956,11 @@ async function _submitComposerDraft() {
         'success',
       );
     }
-    hideLogCleanBanner();
+    if (typeof runtimeScope !== 'undefined' && typeof runtimeScope.hideLogCleanBanner === 'function') {
+      runtimeScope.hideLogCleanBanner();
+    } else if (typeof hideLogCleanBanner === 'function') {
+      hideLogCleanBanner();
+    }
   }
 
   if (pendingVideos.length > 0 && typeof _waitForPendingVideos === 'function') {
@@ -17373,12 +17142,12 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
        * answer (API key vs subscription) and drives the existing surfaces
        * from there. ?setup=1 forces it past the dismissal flag; the no-keys
        * trigger respects it so a skipped wizard never re-nags. */
-      if (typeof maybeShowOnboarding === 'function') {
+      if (typeof runtimeScope.maybeShowOnboarding === 'function') {
         // The owner exists: either it opened the wizard or the user already
         // dismissed it. Both outcomes are authoritative. Falling through on
         // the latter used to reopen the legacy Settings modal after every
         // reload, contradicting the durable onboarding dismissal.
-        maybeShowOnboarding({ force: fromBootstrap });
+        runtimeScope.maybeShowOnboarding({ force: fromBootstrap });
         return;
       }
       // Wizard module absent (stale bundle) — the old surface still works.
@@ -19993,9 +19762,10 @@ function _startBuildWatch() {
     },
     composer: {
       contextIdentity: () => activeConvId,
-      pendingCleanOriginalText: () => _pendingLogClean?.originalText || null,
+      pendingCleanOriginalText: () => runtimeScope._pendingLogClean?.originalText || null,
       handleImage: _handleImageDrop, detectLogNoise: text => runtimeScope.detectLogNoise(text),
-      showLogClean: showLogCleanBanner, hideLogClean: hideLogCleanBanner,
+      showLogClean: result => runtimeScope.showLogCleanBanner?.(result),
+      hideLogClean: () => runtimeScope.hideLogCleanBanner?.(),
       reportFailure: reportInteractionFailure,
     },
     files: {
@@ -22677,292 +22447,6 @@ let backgroundConversationActivity = new Map();
     _scheduleRailTracks();
   }
 })();
-/* ===== migrated source: onboarding.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   onboarding.js — first-run setup wizard.
-
-   Shown once when the server has ZERO configured API keys (fresh install),
-   or unconditionally when bootstrap redirects here with ?setup=1. It asks
-   the ONE question a new user can actually answer — "API key or
-   subscription?" — and then drives the EXISTING surfaces:
-
-     API path   → probe (Api.providers.probe) compiles a secret-free v2 draft,
-                  then Api.modelRouting.createProvider stores the draft and
-                  its one credential through the owner-scoped CAS boundary.
-     OAuth path → closes itself and hands off to Settings → 订阅登录, where
-                  the battle-tested flow (popup / manual paste / curl helper
-                  / egress line) takes over. Re-implementing any of that
-                  inside the wizard would fork a surface that already works.
-
-   ── Dismissal contract ──
-   Skipping (or completing) the wizard sets a localStorage flag so a keyless
-   server does not re-nag on every reload. ?setup=1 from bootstrap ignores
-   the flag — that redirect is an explicit setup intent.
-
-   ── e2e contract (DO NOT regress) ──
-   The overlay element MUST carry the classes `modal-overlay open`:
-   tests/conftest.py::_dismiss_onboarding_modals strips `.open` from exactly
-   that selector to keep clicks from being intercepted on keyless test
-   servers. A custom overlay class would resurrect the 12-failure class that
-   helper exists to kill.
-
-   This file is concatenated by Vite's module graph — symbols share the same
-   window scope as every other frontend/src/runtime/*.js file. No imports/exports.
-   ═══════════════════════════════════════════════════════════════════ */
-
-var _OB_DISMISS_KEY = 'tofu_onboarding_v1_done';
-
-function _obDismissed() {
-  try { return localStorage.getItem(_OB_DISMISS_KEY) === '1'; }
-  catch (e) { return false; }
-}
-
-function _obMarkDismissed() {
-  try { localStorage.setItem(_OB_DISMISS_KEY, '1'); }
-  catch (e) { /* private mode — the wizard simply reappears next load */ }
-}
-
-/* Entry point called by _maybeAutoOpenSettings. Returns true when the
- * wizard took over (so the caller skips the legacy open-Settings fallback).
- * `opts.force` (?setup=1 from bootstrap) bypasses the dismissal flag. */
-function maybeShowOnboarding(opts) {
-  opts = opts || {};
-  if (!opts.force && _obDismissed()) return false;
-  if (document.getElementById('onboardingModal')) return true;
-  _obRender('choose');
-  return true;
-}
-
-function _obClose() {
-  var m = document.getElementById('onboardingModal');
-  if (m) m.remove();
-  _obMarkDismissed();
-}
-
-function _obT(key) { return t(key); }
-
-// ══════════════════════════════════════════════════════
-//  Step renderer
-// ══════════════════════════════════════════════════════
-
-function _obRender(step, data) {
-  data = data || {};
-  var existing = document.getElementById('onboardingModal');
-  if (existing) existing.remove();
-
-  var steps = { choose: 1, api: 2, oauth: 2, apiDone: 3 };
-  var totals = { choose: 3, api: 3, oauth: 3, apiDone: 3 };
-  var body = '';
-  var footer = '';
-
-  if (step === 'choose') {
-    body =
-      '<p class="stg-modal-desc">' + escapeHtml(_obT('onboard.chooseTitle')) + '</p>' +
-      '<div class="ob-cards">' +
-        '<div class="ob-card" id="obCardApi" role="button" tabindex="0">' +
-          '<div class="ob-card-icon">' + Icon('plug', 20) + '</div>' +
-          '<div class="ob-card-title">' + escapeHtml(_obT('onboard.apiCardTitle')) + '</div>' +
-          '<div class="ob-card-desc">' + escapeHtml(_obT('onboard.apiCardDesc')) + '</div>' +
-        '</div>' +
-        '<div class="ob-card" id="obCardOauth" role="button" tabindex="0">' +
-          '<div class="ob-card-icon">' + Icon('star', 20) + '</div>' +
-          '<div class="ob-card-title">' + escapeHtml(_obT('onboard.oauthCardTitle')) + '</div>' +
-          '<div class="ob-card-desc">' + escapeHtml(_obT('onboard.oauthCardDesc')) + '</div>' +
-        '</div>' +
-      '</div>';
-    footer =
-      '<button class="stg-btn-secondary" id="obSkip">' + escapeHtml(_obT('onboard.skip')) + '</button>';
-  } else if (step === 'api') {
-    body =
-      '<p class="stg-modal-desc">' + escapeHtml(_obT('onboard.apiTitle')) + '</p>' +
-      '<div class="stg-field">' +
-        '<label>' + escapeHtml(_obT('onboard.apiUrlLabel')) + ' <span class="stg-required">*</span></label>' +
-        '<input type="text" id="obApiUrl" placeholder="https://api.deepseek.com" autocomplete="url">' +
-        '<span class="stg-hint">' + escapeHtml(_obT('onboard.apiUrlHint')) + '</span>' +
-      '</div>' +
-      '<div class="stg-field">' +
-        '<label>' + escapeHtml(_obT('onboard.apiKeyLabel')) + ' <span class="stg-required">*</span></label>' +
-        '<input type="password" id="obApiKey" placeholder="sk-..." autocomplete="off">' +
-      '</div>' +
-      '<div id="obApiStatus" class="stg-auto-status" style="display:none"></div>';
-    footer =
-      '<button class="stg-btn-secondary" id="obBack">' + escapeHtml(_obT('onboard.back')) + '</button>' +
-      '<button class="stg-btn-primary" id="obApiGo">' + Icon('search', 13) + ' ' + escapeHtml(_obT('onboard.apiProbe')) + '</button>';
-  } else if (step === 'oauth') {
-    body =
-      '<p class="stg-modal-desc">' + escapeHtml(_obT('onboard.oauthTitle')) + '</p>' +
-      '<div class="ob-cards">' +
-        '<div class="ob-card" id="obCardClaude" role="button" tabindex="0">' +
-          '<div class="ob-card-icon">' + Icon('brain', 20) + '</div>' +
-          '<div class="ob-card-title">Claude Pro / Max</div>' +
-          '<div class="ob-card-desc">' + escapeHtml(_obT('onboard.oauthClaudeDesc')) + '</div>' +
-        '</div>' +
-        '<div class="ob-card" id="obCardCodex" role="button" tabindex="0">' +
-          '<div class="ob-card-icon">' + Icon('messageCircle', 20) + '</div>' +
-          '<div class="ob-card-title">ChatGPT Plus / Pro</div>' +
-          '<div class="ob-card-desc">' + escapeHtml(_obT('onboard.oauthCodexDesc')) + '</div>' +
-        '</div>' +
-      '</div>' +
-      '<p class="ob-note">' + escapeHtml(_obT('onboard.oauthNote')) + '</p>';
-    footer =
-      '<button class="stg-btn-secondary" id="obBack">' + escapeHtml(_obT('onboard.back')) + '</button>';
-  } else if (step === 'apiDone') {
-    body =
-      '<div class="ob-done">' +
-        '<div class="ob-done-icon">' + Icon('check', 28) + '</div>' +
-        '<div class="ob-done-title">' + escapeHtml(_obT('onboard.doneTitle')) + '</div>' +
-        '<p class="stg-modal-desc">' +
-          escapeHtml(t('onboard.doneApiDesc', { name: data.name || '', n: data.n || 0 })) +
-        '</p>' +
-      '</div>';
-    footer =
-      '<button class="stg-btn-primary" id="obStart">' + escapeHtml(_obT('onboard.doneStart')) + '</button>';
-  }
-
-  var stepLine = (steps[step] && step !== 'choose')
-    ? '<span class="ob-step-line">' + escapeHtml(t('onboard.stepOf', { a: steps[step], b: totals[step] })) + '</span>'
-    : '';
-
-  var html =
-    '<div id="onboardingModal" class="modal-overlay open">' +
-      '<div class="stg-modal ob-modal">' +
-        '<div class="stg-modal-header">' +
-          '<span class="stg-modal-title">' + Icon('rocket', 15) + ' ' + escapeHtml(_obT('onboard.title')) + '</span>' +
-          '<button class="stg-modal-close" id="obCloseX">✕</button>' +
-        '</div>' +
-        '<div class="stg-modal-body">' + stepLine + body + '</div>' +
-        (footer ? '<div class="stg-modal-footer">' + footer + '</div>' : '') +
-      '</div>' +
-    '</div>';
-
-  document.body.insertAdjacentHTML('beforeend', html);
-  _obWire(step, data);
-}
-
-function _obWire(step, data) {
-  var modal = document.getElementById('onboardingModal');
-  if (!modal) return;
-  // Overlay click = dismiss (same affordance as every other modal here).
-  modal.addEventListener('click', function(ev) {
-    if (ev.target === modal) _obClose();
-  });
-  var byId = function(id) { return document.getElementById(id); };
-  if (byId('obCloseX')) byId('obCloseX').onclick = _obClose;
-  if (byId('obSkip')) byId('obSkip').onclick = _obClose;
-  if (byId('obBack')) byId('obBack').onclick = function() { _obRender('choose'); };
-  if (byId('obCardApi')) byId('obCardApi').onclick = function() { _obRender('api'); };
-  if (byId('obCardOauth')) byId('obCardOauth').onclick = function() { _obRender('oauth'); };
-  if (byId('obCardClaude')) byId('obCardClaude').onclick = function() { _obStartOAuth('claude'); };
-  if (byId('obCardCodex')) byId('obCardCodex').onclick = function() { _obStartOAuth('codex'); };
-  if (byId('obApiGo')) byId('obApiGo').onclick = _obApiSubmit;
-  if (byId('obStart')) byId('obStart').onclick = _obClose;
-  if (step === 'api') {
-    setTimeout(function() {
-      var u = document.getElementById('obApiUrl');
-      if (u) u.focus();
-    }, 100);
-  }
-}
-
-// ══════════════════════════════════════════════════════
-//  API path — probe, then create one owner-scoped ProviderAccess
-// ══════════════════════════════════════════════════════
-
-function _obApiStatus(type, msg) {
-  var div = document.getElementById('obApiStatus');
-  if (!div) return;
-  div.style.display = 'block';
-  div.className = 'stg-auto-status stg-auto-' + type;
-  div.textContent = msg;
-}
-
-async function _obApiSubmit() {
-  var urlEl = document.getElementById('obApiUrl');
-  var keyEl = document.getElementById('obApiKey');
-  var goBtn = document.getElementById('obApiGo');
-  var baseUrl = ((urlEl && urlEl.value) || '').trim();
-  var apiKey = ((keyEl && keyEl.value) || '').trim();
-
-  if (!baseUrl || !apiKey) {
-    _obApiStatus('error', _obT('onboard.apiFillBoth'));
-    return;
-  }
-  if (!baseUrl.startsWith('http://') && !baseUrl.startsWith('https://')) {
-    baseUrl = 'https://' + baseUrl;
-    urlEl.value = baseUrl;
-  }
-
-  if (goBtn) { goBtn.disabled = true; goBtn.textContent = _obT('onboard.apiProbing'); }
-  _obApiStatus('loading', _obT('onboard.apiProbing'));
-
-  try {
-    var data = await Api.providers.probe(baseUrl, apiKey, '');
-    if (!data || !data.ok) {
-      _obApiStatus('error', t('onboard.apiProbeFailed', { msg: (data && data.error) || 'network' }));
-      return;
-    }
-
-    var bundle = data.provider_bundle;
-    var credentialId = data.credential_id;
-    if (!bundle || !credentialId || !bundle.provider) {
-      _obApiStatus('error', t('onboard.apiProbeFailed', { msg: 'invalid provider draft' }));
-      return;
-    }
-    bundle = JSON.parse(JSON.stringify(bundle));
-    bundle.credential_secrets = {};
-    bundle.credential_secrets[credentialId] = apiKey;
-
-    var authority = await Api.modelRouting.get();
-    var revision = Number(authority && authority.revision);
-    if (!Number.isInteger(revision) || revision < 0) {
-      _obApiStatus('error', t('onboard.apiSaveFailed', { msg: 'routing authority unavailable' }));
-      return;
-    }
-    var created = await Api.modelRouting.createProvider(bundle, revision);
-    if (!created || !created.ok) {
-      _obApiStatus('error', t('onboard.apiSaveFailed', { msg: (created && created.error) || 'unknown' }));
-      return;
-    }
-
-    // Refresh the toolbar model dropdown so the new models are selectable
-    // the moment the wizard closes.
-    if (typeof _loadServerConfigAndPopulate === 'function') {
-      _loadServerConfigAndPopulate();
-    }
-    _obRender('apiDone', {
-      name: bundle.provider.name,
-      n: Number(data.model_count || (bundle.offerings || []).length),
-    });
-  } catch (e) {
-    _obApiStatus('error', t('onboard.apiProbeFailed', { msg: e.message }));
-  } finally {
-    if (goBtn) { goBtn.disabled = false; goBtn.textContent = _obT('onboard.apiProbe'); }
-  }
-}
-
-// ══════════════════════════════════════════════════════
-//  OAuth path — hand off to the existing Settings → 订阅登录 surface
-// ══════════════════════════════════════════════════════
-
-function _obStartOAuth(provider) {
-  _obClose();
-  if (typeof runtimeScope.openSettings !== 'function') return;
-  runtimeScope.openSettings();
-  if (typeof runtimeScope.switchSettingsTab === 'function') runtimeScope.switchSettingsTab('oauth');
-  /* Auto-kick the login so the wizard's one click is the ONLY click before
-   * the provider's own auth page. _oauthLogin drives the full existing flow
-   * (popup + manual paste + curl helper), and the card's egress line keeps
-   * explaining WHY a login cannot reach the provider when egress is down. */
-  if (typeof runtimeScope._oauthLogin === 'function') runtimeScope._oauthLogin(provider);
-}
-
-if (typeof window !== 'undefined') {
-  runtimeScope.maybeShowOnboarding = maybeShowOnboarding;
-  runtimeScope._obClose = _obClose;
-  runtimeScope._obRender = _obRender;
-  runtimeScope._obApiSubmit = _obApiSubmit;
-  runtimeScope._obStartOAuth = _obStartOAuth;
-}
 /* ===== migrated source: mobile_panels.js ===== */
 /* ═══════════════════════════════════════════════════════════════════
    mobile_panels.js — make desktop-anchored popovers usable on phones.
@@ -25504,8 +24988,6 @@ const runtimeActions = Object.freeze({
   _timerWatcherToggle,
   _toggleConvGroup,
   _toggleCostPopover,
-  aiCompressLog,
-  applyLogClean,
   cancelAutopilotMarker,
   clearProject,
   closeApplyModal,
@@ -25520,13 +25002,11 @@ const runtimeActions = Object.freeze({
   handleAgentModeMenuTriggerKey,
   handleFileUpload,
   handleKeyDown,
-  hideLogCleanBanner,
   loadConversation,
   newChat,
   openApplyModal,
   openOrchestrationFromAgentMode,
   openVideoUrl,
-  previewLogClean,
   previewPendingImage,
   previewPendingPdfText,
   removeImage,

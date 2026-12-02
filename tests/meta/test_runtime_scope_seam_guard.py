@@ -179,6 +179,25 @@ def _declared_lazy_export_owners() -> dict[str, set[str]]:
     return owners
 
 
+def _declared_application_service_owners() -> dict[str, set[str]]:
+    """Recognize lazy/typed services published by frontend/src/application.ts.
+
+    When a retained section migrates to a lazy TypeScript surface (such as
+    surfaces/log-clean/), application.ts registers its runtime service via
+    setRuntimeService('<name>', ...). Recording 'application.ts' as owner keeps
+    every retained JS section scanned for bare cross-section references.
+    """
+    app_src = (REPO / "frontend" / "src" / "application.ts").read_text(encoding="utf-8")
+    owners: dict[str, set[str]] = {name: set() for name in PINNED_NAMES}
+    for name in PINNED_NAMES:
+        if re.search(
+            r"\bsetRuntimeService\(\s*['\"]%s['\"]\s*," % re.escape(name),
+            app_src,
+        ):
+            owners[name].add("application.ts")
+    return owners
+
+
 @pytest.mark.unit
 def test_no_bare_cross_section_refs_to_runtimescope_names():
     lines, sections = _sections()
@@ -193,6 +212,8 @@ def test_no_bare_cross_section_refs_to_runtimescope_names():
             ):
                 owners[name].add(sec_name)
     for name, declared in _declared_lazy_export_owners().items():
+        owners[name].update(declared)
+    for name, declared in _declared_application_service_owners().items():
         owners[name].update(declared)
     missing = [n for n in PINNED_NAMES if not owners[n]]
     assert not missing, f"pinned names with no runtimeScope owner: {missing}"

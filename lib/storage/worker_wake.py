@@ -1,13 +1,21 @@
 """One authority watch per execution service, with cancellation routed by task.
 
-This is a transport hint port. It neither claims nor settles work. Existing
-worker heartbeat deadlines bound long waits; reconnect invalidates observations.
+Watch response validation executes in pure Rust (`packages/tofu-storage-ops`).
 """
+
 import threading
 
+from lib.storage._ops_rust_bridge import call as _ops_call
 from lib.storage.commit_wake import StorageCommitWakeSource
 from lib.storage.errors import StorageError
 from lib.storage.generated_worker_control import FORMAT
+
+
+def _map_storage_error(error_type, message, code, detail):
+    del detail
+    if error_type == 'StorageError':
+        return StorageError(code or 'database_protocol_error', message)
+    return None
 
 
 class WorkerControlSignals:
@@ -38,23 +46,23 @@ class WorkerControlSignals:
 
 class StorageWorkerWakeSource(StorageCommitWakeSource):
     def __init__(self, client_factory, policy):
-        super().__init__(client_factory, watch_method='worker_watch',
+        super().__init__(
+            client_factory, watch_method='worker_watch',
             interval_ms=policy['heartbeatIntervalMilliseconds'],
             backoff_ms=policy['failureBackoffMilliseconds'],
-            thread_name='durable-worker-wake')
+            thread_name='durable-worker-wake',
+        )
         self.signals = WorkerControlSignals()
 
     def _validate(self, response):
-        if (not isinstance(response, dict) or set(response) != {'format', 'cursor', 'cancelTasks'}
-                or response['format'] != FORMAT or not isinstance(response['cursor'], dict)
-                or set(response['cursor']) != {'epoch', 'queue', 'cancel'}
-                or not isinstance(response['cursor']['epoch'], str)
-                or any(type(response['cursor'][key]) is not int or not 0 <= response['cursor'][key] < 1 << 64
-                       for key in ('queue', 'cancel'))
-                or (response['cancelTasks'] is not None and (
-                    not isinstance(response['cancelTasks'], list)
-                    or not all(isinstance(value, str) and value for value in response['cancelTasks'])))):
-            raise StorageError('database_protocol_error', 'Invalid worker watch response')
+        try:
+            _ops_call(
+                'storage.worker_wake.validate',
+                {'response': response, 'format': FORMAT},
+                error_mapper=_map_storage_error,
+            )
+        except (TypeError, ValueError) as exc:
+            raise StorageError('database_protocol_error', 'Invalid worker watch response') from exc
 
     def _observe(self, cursor, response, hint):
         current = response['cursor']

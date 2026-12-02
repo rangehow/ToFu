@@ -518,21 +518,6 @@ class StorageClient:
         finally:
             if response_reservation is not None:
                 response_reservation.close()
-        if _native is not None:
-            status, message, value, error_payload = (
-                _native.classify_storage_response(
-                    response, request_id, PROTOCOL_VERSION))
-            if status == 'protocol_error':
-                raise StorageError(
-                    'database_protocol_error', message,
-                    operation_id=request_id,
-                )
-            if status == 'error':
-                classified = StorageError.from_payload(error_payload)
-                classified.operation_id = (
-                    classified.operation_id or request_id)
-                raise classified
-            return value
         if response.get('protocol') != PROTOCOL_VERSION:
             raise StorageError(
                 'database_protocol_error', 'Storage protocol version mismatch',

@@ -1,0 +1,40 @@
+[package]
+name = "tofu-storage-ops"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust storage codecs, offline migration planner/transforms/verifiers, capability probes, boundary/manifest/connection-file/projection/fastpath/supervisor/runtime helpers, and persistent JSONL CLI daemon for Tofu (Phase 5)"
+publish = false
+
+# Standalone workspace: never joins the root Cargo workspace.
+[workspace]
+
+[lib]
+name = "tofu_storage_ops"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-storage-ops-cli"
+path = "src/bin/tofu_storage_ops_cli.rs"
+
+[dependencies]
+base64 = "0.22"
+flate2 = "1.1"
+fs2 = "0.4"
+hex = "0.4"
+hmac = "0.12"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

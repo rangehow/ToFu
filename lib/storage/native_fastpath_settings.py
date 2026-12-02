@@ -1,25 +1,21 @@
 """Native fastpath next-launch settings; never relocate/open authority data.
 
-Panel entry points: native_fastpath_state and save_native_fastpath_settings.
-Runtime readiness is the active witness; FASTPATH is an irreversible selection
-fence until an operator performs the documented offline fastpath-export.
+Marker inspection and launch-constraint validation execute in pure Rust
+(`packages/tofu-storage-ops`).
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, MutableMapping
 import hashlib
-
-import json
 import os
-
-import stat
 from pathlib import Path
 import threading
-from collections.abc import Mapping, MutableMapping
 from typing import Any
 
-from tofu_dotenv import read_dotenv_values, update_dotenv_file
 from lib.error_envelope import BadRequest
+from lib.storage._ops_rust_bridge import call as _ops_call
 from lib.storage.storage_capabilities import describe_mount
+from tofu_dotenv import read_dotenv_values, update_dotenv_file
 
 FASTPATH_ENV = 'TOFU_DB_FASTPATH_DIR'
 _LOCK = threading.RLock()
@@ -35,6 +31,13 @@ class NativeFastpathSettingsError(ValueError):
         self.code = code
 
 
+def _map_bad_request(error_type: str, message: str, code: str | None, detail: Any) -> Exception | None:
+    del code, detail
+    if error_type == 'BadRequest':
+        return BadRequest(message, field='fastPath.enabled')
+    return None
+
+
 def _selection(data_dir: Path, base: str) -> tuple[Path, str, str]:
     authority = (data_dir / 'tofudb-authority').resolve()
     namespace = hashlib.sha256(str(authority).encode('utf-8')).hexdigest()
@@ -44,33 +47,13 @@ def _selection(data_dir: Path, base: str) -> tuple[Path, str, str]:
 
 
 def _retained_front(authority: Path) -> str:
-    for name in ('FASTPATH', 'FASTPATH_PENDING'):
-        marker = authority / name
-        if os.path.lexists(marker):
-            try:
-                # A byte cap does not bound FIFO open/read. No-follow plus
-                # nonblocking open and descriptor-level verification fence
-                # symlink/FIFO replacement races without holding the save lock.
-                if not hasattr(os, 'O_NOFOLLOW') or not hasattr(os, 'O_NONBLOCK'):
-                    return ''
-                fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                try:
-                    if not stat.S_ISREG(os.fstat(fd).st_mode):
-                        return ''
-                    raw = os.read(fd, 16385)
-                finally:
-                    os.close(fd)
-                if len(raw) > 16384:
-                    return ''
-                value = json.loads(raw)
-                return str(value.get('local_authority') or '') if isinstance(value, dict) else ''
-            except (OSError, ValueError):
-                return ''
-    return ''
+    return str(_ops_call('storage.fastpath_settings.retained_front', {'authority': str(authority)}))
 
 
-def native_fastpath_state(data_dir: Path, runtime: Mapping[str, Any],
-                          environ: Mapping[str, str] | None = None) -> dict[str, Any]:
+def native_fastpath_state(
+    data_dir: Path, runtime: Mapping[str, Any],
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     env = os.environ if environ is None else environ
     base = env.get(FASTPATH_ENV, '').strip()
     authority, pending, _ = _selection(data_dir, base)
@@ -79,14 +62,11 @@ def native_fastpath_state(data_dir: Path, runtime: Mapping[str, Any],
     active = (isinstance(witness, dict) if ready else None)
     front = str(witness.get('localAuthority') or '') if active else ''
     shadow = str(witness.get('shadowDirectory') or '') if active else ''
-    # lstat fences even a damaged/dangling marker; never reinterpret it as off.
     locked = bool(active) or os.path.lexists(authority / 'FASTPATH') or os.path.lexists(authority / 'FASTPATH_PENDING')
     return {
         'supported': True, 'kind': 'native', 'mode': 'on' if base else 'off',
         'enabled': bool(base), 'directory': base, 'active': active,
         'activeDirectory': front if active else (str(authority) if active is False else ''),
-        # Without an explicit base an active front (automatic or retained)
-        # has no pending selection to apply.
         'restartRequired': (pending != front if active and base else bool(base) and not active),
         'locked': locked, 'lockReason': _LOCK_REASON if locked else '',
         'authorityPath': front if active else (str(authority) if active is False else ''),
@@ -99,11 +79,9 @@ def _automatic_state(data_dir: Path, env: Mapping[str, str]) -> dict[str, Any] |
     """Automatic selection, capacity and exit status; never fails the panel."""
     try:
         from lib.storage.native_fastpath_auto import automatic_state
-
         return automatic_state(data_dir, env)
     except Exception:
         from lib.log import get_logger
-
         get_logger(__name__).debug(
             'Automatic native fastpath state is unavailable for the settings panel',
             exc_info=True)
@@ -126,10 +104,7 @@ def _validate_base(base: str, authority: Path) -> str:
                          field=field)
     if not os.access(path, os.W_OK | os.X_OK):
         raise BadRequest('Native fastPath.directory must be writable', field=field)
-    # No mkdir, leaf probe, source rewrite or relocation at save. Native launch
-    # performs measured capacity/fsync admission before activating this consent.
     _, front, shadow = _selection(authority.parent, str(path))
-
     front_path, shadow_path = Path(front).resolve(), Path(shadow).resolve()
     if front_path.is_relative_to(shadow_path) or shadow_path.is_relative_to(front_path):
         raise BadRequest('Native fastpath front must not overlap its recovery shadow', field=field)
@@ -140,33 +115,33 @@ def _validate_base(base: str, authority: Path) -> str:
 
 
 def _validate_launch_constraints(env: Mapping[str, str]) -> None:
-    if env.get('TOFUDB_TRANSPORT', 'auto').strip().lower() == 'embedded':
-        raise BadRequest('Native fastpath requires daemon transport; explicit embedded mode cannot enable it',
-                         field='fastPath.enabled')
-    if env.get('TOFU_DB_DURABILITY', 'strict').strip().lower() not in ('', 'strict') or env.get('TOFU_DB_WAL_FLUSH_INTERVAL_MS', '').strip():
-        raise BadRequest('Native fastpath requires Strict WAL durability without a flush interval',
-                         field='fastPath.enabled')
-    interval = env.get('TOFU_DB_FASTPATH_SYNC_INTERVAL_MS', '').strip()
-    if interval:
-        from lib.storage.generated_v2_semantics import (
-            MIN_NATIVE_FASTPATH_SYNC_INTERVAL_MS, MAX_NATIVE_FASTPATH_SYNC_INTERVAL_MS,
-        )
-        try:
-            cadence = int(interval)
-        except ValueError as exc:
-            raise ValueError('TOFU_DB_FASTPATH_SYNC_INTERVAL_MS must be an integer') from exc
-        if not MIN_NATIVE_FASTPATH_SYNC_INTERVAL_MS <= cadence <= MAX_NATIVE_FASTPATH_SYNC_INTERVAL_MS:
-            raise ValueError('TOFU_DB_FASTPATH_SYNC_INTERVAL_MS is outside native contract bounds')
+    from lib.storage.generated_v2_semantics import (
+        MAX_NATIVE_FASTPATH_SYNC_INTERVAL_MS,
+        MIN_NATIVE_FASTPATH_SYNC_INTERVAL_MS,
+    )
+    _ops_call(
+        'storage.fastpath_settings.validate_launch_constraints',
+        {
+            'transport': env.get('TOFUDB_TRANSPORT', 'auto'),
+            'durability': env.get('TOFU_DB_DURABILITY', 'strict'),
+            'wal_flush_interval_ms': env.get('TOFU_DB_WAL_FLUSH_INTERVAL_MS', ''),
+            'sync_interval_ms': env.get('TOFU_DB_FASTPATH_SYNC_INTERVAL_MS', ''),
+            'min_sync_ms': MIN_NATIVE_FASTPATH_SYNC_INTERVAL_MS,
+            'max_sync_ms': MAX_NATIVE_FASTPATH_SYNC_INTERVAL_MS,
+        },
+        error_mapper=_map_bad_request,
+    )
 
 
-def save_native_fastpath_settings(data_dir: Path, env_path: Path, enabled: bool,
-                                  directory: str, runtime: Mapping[str, Any], *,
-                                  environ: MutableMapping[str, str] | None = None) -> dict[str, Any]:
+def save_native_fastpath_settings(
+    data_dir: Path, env_path: Path, enabled: bool,
+    directory: str, runtime: Mapping[str, Any], *,
+    environ: MutableMapping[str, str] | None = None,
+) -> dict[str, Any]:
     """Serialize file/environment publication without mutating live authority."""
     env = os.environ if environ is None else environ
     with _LOCK:
         state = native_fastpath_state(data_dir, runtime, env)
-
         if enabled:
             _validate_launch_constraints(env)
         current = state['directory']

@@ -57,12 +57,17 @@ def test_compressed_size_preflight_never_decompresses(monkeypatch):
     assert task_event_decoded_size(encoded) == len(raw)
 
 
-def test_unhelpful_compression_keeps_legacy_bytes(monkeypatch):
+def test_unhelpful_compression_keeps_legacy_bytes():
+    import hashlib
     import lib.storage.tofudb_migration.codecs as codec
 
-    raw = b'x' * TASK_EVENT_COMPRESSION_MIN_BYTES
-    monkeypatch.setattr(
-        codec.zlib, 'compress', lambda value, level: b'z' * len(value))
+    # Truly incompressible bytes trigger the real Rust size comparison without mocking zlib.
+    chunks = [
+        hashlib.sha256(i.to_bytes(4, 'big')).digest()
+        for i in range(TASK_EVENT_COMPRESSION_MIN_BYTES // 32)
+    ]
+    raw = b''.join(chunks)
+    assert len(raw) == TASK_EVENT_COMPRESSION_MIN_BYTES
 
     assert codec.encode_task_event_payload(raw) is raw
 

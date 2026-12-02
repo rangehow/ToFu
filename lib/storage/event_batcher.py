@@ -11,6 +11,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from lib.storage._ops_rust_bridge import call as _ops_call
 from lib.storage.client import StorageClient
 from lib.storage.deadline_policy import storage_write_deadline
 from lib.storage.errors import ERROR_CODES, StorageError
@@ -254,15 +255,7 @@ class StorageEventBatcher:
         result['native_carried_payload_byte_capacity'] = (
             composition.maximum_carried_payload_bytes if composition is not None else 0)
         result['persist_lag_sample_capacity'] = self._metric_sample_capacity
-        result['persist_lag_samples'] = len(ordered)
-        result['persist_lag_p95_ms'] = (
-            round(ordered[max(0, math.ceil(len(ordered) * 0.95) - 1)], 3)
-            if ordered else 0.0)
-        result['persist_lag_p99_ms'] = (
-            round(ordered[max(0, math.ceil(len(ordered) * 0.99) - 1)], 3)
-            if ordered else 0.0)
-        result['persist_lag_max_ms'] = (
-            round(ordered[-1], 3) if ordered else 0.0)
+        result.update(_ops_call('storage.event_batcher.quantiles', {'samples': list(samples)}))
         return result
 
     def _build_pending_event(

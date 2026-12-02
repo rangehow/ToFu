@@ -1,42 +1,25 @@
 """Durable MCP wire declarations, not execution grants.
 
-One bounded slot in the configured conversation settings authority, deleted
-with the conversation. Reads never consult replay bodies or process caches.
-First-writer-wins uses the existing cross-backend settings snapshot CAS;
-identity inside the slot prevents copied conversation settings sharing a wire.
-No backend fallback, TTL, per-turn history, or additional database is involved.
-
-The slot lives inside the conversation header, which every catalog page, list,
-get and Turn settlement reads whole. Version 2 therefore stores the exact wire
-JSON text zlib-compressed and base85-encoded (JSON-safe, nothing to escape) so
-an ordinary wire keeps the header within the native inline value bound.
-Version-1 inline text stays readable. ``compact`` re-encodes it losslessly
-under the same snapshot CAS; ``start_legacy_slot_compaction`` runs one
-fail-soft pass per process. Both encodings yield the identical wire text, so
-the provider request prefix is unchanged.
+Wire zlib+RFC1924-base85 framing, slot validation, and v1->v2 slot compaction
+run in pure Rust (`packages/tofu-storage-ops`).
 """
 from __future__ import annotations
 
-import base64
 import copy
 import json
 import threading
 import time
+from typing import Any
 import uuid
-import zlib
 
 from lib.conversation_sync.settings_policy import (
     MCP_WIRE_DECLARATIONS_SETTING_KEY as SETTING_KEY,
     TOOL_WIRE_BASELINE_SETTING_KEY,
 )
-
-from lib.mcp.declarations import (
-    MAX_DECLARATION_BYTES,
-    MAX_DECLARATIONS as MAX_DECLARATIONS,
-    validate_definitions,
-)
-from lib.storage_contracts.tool_errors import MCPDeclarationError
 from lib.log import get_logger
+from lib.mcp.declarations import MAX_DECLARATION_BYTES, MAX_DECLARATIONS as MAX_DECLARATIONS, validate_definitions
+from lib.storage._ops_rust_bridge import call as _ops_call
+from lib.storage_contracts.tool_errors import MCPDeclarationError
 
 logger = get_logger(__name__)
 
@@ -48,40 +31,26 @@ _LEGACY_WIRE_FIELD = 'wireJson'
 _CATALOG_PAGE_LIMIT = 1000
 
 
+def _map_mcp_error(error_type: str, message: str, _c: str | None = None, _d: Any = None) -> Exception | None:
+    return MCPDeclarationError(message) if error_type in ('MCPDeclarationError', 'ValueError') else None
+
+
 def _pack_wire(wire_text: str) -> str:
-    return base64.b85encode(zlib.compress(wire_text.encode('utf-8'), 9)).decode('ascii')
+    return _ops_call('storage.mcp.pack_wire', {'wire_text': wire_text}, error_mapper=_map_mcp_error)
 
 
 def _unpack_wire(packed) -> str:
-    if not isinstance(packed, str):
-        raise MCPDeclarationError('Malformed MCP declaration wire')
-    inflater = zlib.decompressobj()
-    try:
-        raw = inflater.decompress(base64.b85decode(packed), MAX_DECLARATION_BYTES + 1)
-        if (len(raw) > MAX_DECLARATION_BYTES or inflater.unconsumed_tail
-                or not inflater.eof or inflater.unused_data):
-            raise MCPDeclarationError('Malformed or oversized MCP declaration wire')
-        return raw.decode('utf-8')
-    except (ValueError, zlib.error) as exc:
-        raise MCPDeclarationError('Malformed MCP declaration wire') from exc
-
-
-def _legacy_wire_text(slot) -> str:
-    wire = slot.get(_LEGACY_WIRE_FIELD)
-    if not isinstance(wire, str) or len(wire.encode('utf-8')) > MAX_DECLARATION_BYTES:
-        raise MCPDeclarationError('Malformed or oversized MCP declaration wire')
-    return wire
+    return _ops_call('storage.mcp.unpack_wire', {'packed': packed, 'max_bytes': MAX_DECLARATION_BYTES}, error_mapper=_map_mcp_error)
 
 
 def _validated_slot(slot) -> dict:
-    if not isinstance(slot, dict) or slot.get('version') not in (
-            _LEGACY_SLOT_VERSION, _SLOT_VERSION):
-        raise MCPDeclarationError('Unsupported MCP declaration slot')
-    if (type(slot.get('ownerUserId')) is not int or slot['ownerUserId'] < 1
-            or not isinstance(slot.get('conversationId'), str)
-            or not slot['conversationId'].strip()):
-        raise MCPDeclarationError('Malformed MCP declaration identity')
-    return slot
+    return _ops_call('storage.mcp.validate_slot', {'slot': slot}, error_mapper=_map_mcp_error)
+
+
+def _valid_scope(user_id, conversation_id) -> str | None:
+    if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 1 or not isinstance(conversation_id, str) or not conversation_id.strip():
+        return None
+    return conversation_id.strip()
 
 
 class MCPDeclarationStore:
@@ -98,20 +67,16 @@ class MCPDeclarationStore:
 
     @staticmethod
     def _identity(user_id, conversation_id):
-        if (isinstance(user_id, bool) or not isinstance(user_id, int)
-                or user_id < 1 or not isinstance(conversation_id, str)
-                or not conversation_id.strip()):
+        conv = _valid_scope(user_id, conversation_id)
+        if conv is None:
             raise MCPDeclarationError('MCP declarations require owner and conversation')
-        return {'ownerUserId': user_id, 'conversationId': conversation_id.strip()}
+        return {'ownerUserId': user_id, 'conversationId': conv}
 
     def _settings(self, identity):
-        document = self._storage().query('conversation.get', {
-            'conv_id': identity['conversationId'], 'user_id': identity['ownerUserId'],
-            'derive_messages': False,
-        })
-        if not document:
+        doc = self._storage().query('conversation.get', {'conv_id': identity['conversationId'], 'user_id': identity['ownerUserId'], 'derive_messages': False})
+        if not doc:
             raise MCPDeclarationError('MCP declaration conversation is missing or not owned')
-        settings = (document.get('metadata') or {}).get('settings') or {}
+        settings = (doc.get('metadata') or {}).get('settings') or {}
         if not isinstance(settings, dict):
             raise MCPDeclarationError('Malformed conversation settings')
         return settings
@@ -120,16 +85,9 @@ class MCPDeclarationStore:
     def _wire(settings, identity):
         if SETTING_KEY not in settings:
             return None
-        slot = _validated_slot(settings[SETTING_KEY])
-        if any(slot.get(key) != value for key, value in identity.items()):
-            # Fork/clone/import copies settings, but cannot copy ownership.
+        wire = _ops_call('storage.mcp.extract_wire_text', {'slot': settings[SETTING_KEY], 'identity': identity, 'max_bytes': MAX_DECLARATION_BYTES}, error_mapper=_map_mcp_error)
+        if wire is None:
             return None
-        if slot.get('reset') is True:
-            return None
-        if slot['version'] == _SLOT_VERSION:
-            wire = _unpack_wire(slot.get(_WIRE_FIELD))
-        else:
-            wire = _legacy_wire_text(slot)
         try:
             return validate_definitions(json.loads(wire))
         except (TypeError, ValueError) as exc:
@@ -148,12 +106,9 @@ class MCPDeclarationStore:
         return self._update(definitions, user_id=user_id, conversation_id=conversation_id)
 
     def reset(self, *, user_id: int, conversation_id: str) -> None:
-        """Explicit lifecycle reset; ordinary cache pressure must never call this."""
         self._update(None, user_id=user_id, conversation_id=conversation_id, reset=True)
 
     def _replace_settings(self, identity, before, after) -> bool:
-        # Fresh identity per transition avoids receipt reuse after an explicit
-        # reset (A -> B -> A). Transport retries reuse this ID.
         result = self._storage().command('conversation.settings.update', {
             'conv_id': identity['conversationId'], 'user_id': identity['ownerUserId'],
             'updates': after, 'replace': True, 'expected_settings': before,
@@ -176,11 +131,7 @@ class MCPDeclarationStore:
                 if reset:
                     after[SETTING_KEY]['reset'] = True
                 else:
-                    # JSON text preserves nested object insertion order even
-                    # through JSONB/native map canonicalization of settings.
-                    after[SETTING_KEY][_WIRE_FIELD] = _pack_wire(json.dumps(
-                        candidate, ensure_ascii=False, allow_nan=False,
-                        separators=(',', ':')))
+                    after[SETTING_KEY][_WIRE_FIELD] = _pack_wire(json.dumps(candidate, ensure_ascii=False, allow_nan=False, separators=(',', ':')))
                 if after == before:
                     return candidate
                 if self._replace_settings(identity, before, after):
@@ -192,27 +143,17 @@ class MCPDeclarationStore:
             raise MCPDeclarationError('MCP declaration write failed') from exc
 
     def compact(self, *, user_id: int, conversation_id: str) -> bool:
-        """Re-encode one version-1 wire slot losslessly; True when rewritten.
-
-        Owned and copied (foreign) slots keep their identity and exact wire
-        text. Absent, reset and version-2 slots are unchanged; malformed slots
-        fail closed and stay for explicit reset. Settings-only updates keep the
-        conversation's ``updated_at`` and ``rev``.
-        """
         identity = self._identity(user_id, conversation_id)
         try:
             for _ in range(_MAX_CAS_ATTEMPTS):
                 before = self._settings(identity)
                 if SETTING_KEY not in before:
                     return False
-                slot = _validated_slot(before[SETTING_KEY])
-                if slot['version'] != _LEGACY_SLOT_VERSION or slot.get('reset') is True:
+                res = _ops_call('storage.mcp.compact_slot', {'slot': before[SETTING_KEY], 'max_bytes': MAX_DECLARATION_BYTES}, error_mapper=_map_mcp_error)
+                if not res['changed']:
                     return False
-                packed = _pack_wire(_legacy_wire_text(slot))
                 after = copy.deepcopy(before)
-                after[SETTING_KEY] = {key: value for key, value in slot.items()
-                                      if key != _LEGACY_WIRE_FIELD}
-                after[SETTING_KEY].update({'version': _SLOT_VERSION, _WIRE_FIELD: packed})
+                after[SETTING_KEY] = res['slot']
                 if self._replace_settings(identity, before, after):
                     return True
             raise MCPDeclarationError('MCP declaration settings contention exhausted')
@@ -222,40 +163,27 @@ class MCPDeclarationStore:
             raise MCPDeclarationError('MCP declaration compaction failed') from exc
 
     def _live_conversation_ids(self, user_id, should_stop):
-        payload = {
-            'user_id': user_id, 'catalog_page': True, 'include_messages': False,
-            'order_by': 'updated_at_desc', 'limit': _CATALOG_PAGE_LIMIT,
-            'before_id': '', 'settings_keys': [],
-        }
+        payload = {'user_id': user_id, 'catalog_page': True, 'include_messages': False, 'order_by': 'updated_at_desc', 'limit': _CATALOG_PAGE_LIMIT, 'before_id': '', 'settings_keys': []}
         while not should_stop():
             page = self._storage().query('conversation.list', payload) or {}
             headers = [item['metadata'] for item in page.get('items') or []]
-            for header in headers:
-                yield header['id']
+            for h in headers:
+                yield h['id']
             if not page.get('has_more') or not headers:
                 return
-            payload = dict(payload, before_updated_at=headers[-1]['updated_at'],
-                           before_id=headers[-1]['id'])
+            payload = dict(payload, before_updated_at=headers[-1]['updated_at'], before_id=headers[-1]['id'])
 
     def compact_legacy_slots(self, *, user_id: int, should_stop=lambda: False) -> dict:
-        """One sequential pass over the owner's live conversations.
-
-        Work is bounded by the live catalog; trashed conversations are visited
-        by a pass after restore. A failed conversation keeps its readable
-        legacy slot and does not stop the pass.
-        """
         stats = {'scanned': 0, 'compacted': 0, 'failed': 0}
-        for conversation_id in self._live_conversation_ids(user_id, should_stop):
+        for cid in self._live_conversation_ids(user_id, should_stop):
             if should_stop():
                 break
             stats['scanned'] += 1
             try:
-                stats['compacted'] += self.compact(
-                    user_id=user_id, conversation_id=conversation_id)
+                stats['compacted'] += self.compact(user_id=user_id, conversation_id=cid)
             except MCPDeclarationError as exc:
                 stats['failed'] += 1
-                logger.warning('[MCPDeclarations] legacy slot kept for %s: %s',
-                               conversation_id, exc)
+                logger.warning('[MCPDeclarations] legacy slot kept for %s: %s', cid, exc)
         return stats
 
 
@@ -264,10 +192,7 @@ _compaction_stop: threading.Event | None = None
 _compaction_thread: threading.Thread | None = None
 
 
-def start_legacy_slot_compaction(
-    *, user_id: int, store: MCPDeclarationStore | None = None,
-) -> threading.Thread:
-    """Start one fail-soft pass off the request path; a live pass is reused."""
+def start_legacy_slot_compaction(*, user_id: int, store: MCPDeclarationStore | None = None) -> threading.Thread:
     global _compaction_stop, _compaction_thread
     owner_store = store or MCPDeclarationStore()
     with _compaction_lock:
@@ -278,23 +203,19 @@ def start_legacy_slot_compaction(
         def _run() -> None:
             started = time.monotonic()
             try:
-                stats = owner_store.compact_legacy_slots(
-                    user_id=user_id, should_stop=stop.is_set)
-            except Exception as exc:  # catalog reads can fail while storage restarts
+                stats = owner_store.compact_legacy_slots(user_id=user_id, should_stop=stop.is_set)
+            except Exception as exc:
                 logger.warning('[MCPDeclarations] legacy slot compaction aborted: %s', exc)
                 return
-            logger.info('[MCPDeclarations] legacy slot compaction %s in %.1fs',
-                        stats, time.monotonic() - started)
+            logger.info('[MCPDeclarations] legacy slot compaction %s in %.1fs', stats, time.monotonic() - started)
 
-        thread = threading.Thread(
-            target=_run, name='tofu-mcp-declaration-compaction', daemon=True)
+        thread = threading.Thread(target=_run, name='tofu-mcp-declaration-compaction', daemon=True)
         thread.start()
         _compaction_stop, _compaction_thread = stop, thread
         return thread
 
 
 def stop_legacy_slot_compaction(*, timeout: float = 2.0) -> None:
-    """Stop between conversations; an in-flight CAS commits or fails atomically."""
     global _compaction_stop, _compaction_thread
     with _compaction_lock:
         stop, thread = _compaction_stop, _compaction_thread
@@ -302,90 +223,57 @@ def stop_legacy_slot_compaction(*, timeout: float = 2.0) -> None:
             stop.set()
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
-        # A timed-out join is not a stopped owner; keep the handle so another
-        # start cannot run a second pass while this one drains.
         if thread is None or not thread.is_alive():
             _compaction_stop, _compaction_thread = None, None
 
 
-def read_tool_wire_baseline(
-    *, user_id: int, conversation_id: str, compaction_boundary: str = '',
-    client=None,
-) -> dict | None:
-    """Read and Rust-validate the conversation's private ``_toolWireBaseline``."""
-    if (isinstance(user_id, bool) or not isinstance(user_id, int)
-            or user_id < 1 or not isinstance(conversation_id, str)
-            or not conversation_id.strip()):
+def read_tool_wire_baseline(*, user_id: int, conversation_id: str, compaction_boundary: str = '', client=None) -> dict | None:
+    conv = _valid_scope(user_id, conversation_id)
+    if conv is None:
         return None
-    conv = conversation_id.strip()
     try:
         if client is None:
             from lib.storage import get_storage_client
             client = get_storage_client(write=False)
-        document = client.query('conversation.get', {
-            'conv_id': conv, 'user_id': user_id, 'derive_messages': False,
-        })
-        if not isinstance(document, dict):
-            return None
-        settings = (document.get('metadata') or {}).get('settings') or {}
+        doc = client.query('conversation.get', {'conv_id': conv, 'user_id': user_id, 'derive_messages': False})
+        settings = (doc.get('metadata') or {}).get('settings') or {} if isinstance(doc, dict) else None
         if not isinstance(settings, dict) or TOOL_WIRE_BASELINE_SETTING_KEY not in settings:
             return None
         from lib.tools.gateway import validate_tool_wire_baseline
-        return validate_tool_wire_baseline(
-            settings[TOOL_WIRE_BASELINE_SETTING_KEY],
-            owner_user_id=user_id,
-            conversation_id=conv,
-            compaction_boundary=compaction_boundary,
-        )
+        return validate_tool_wire_baseline(settings[TOOL_WIRE_BASELINE_SETTING_KEY], owner_user_id=user_id, conversation_id=conv, compaction_boundary=compaction_boundary)
     except Exception as exc:
         logger.debug('[ToolWireBaseline] read skipped for conv=%s: %s', conv, exc)
         return None
 
 
-def save_tool_wire_baseline(
-    slot: dict | None, *, user_id: int, conversation_id: str,
-    reset: bool = False, client=None,
-) -> bool:
-    """Persist or reset private ``_toolWireBaseline`` under CAS (fail-soft)."""
-    if (isinstance(user_id, bool) or not isinstance(user_id, int)
-            or user_id < 1 or not isinstance(conversation_id, str)
-            or not conversation_id.strip()):
+def save_tool_wire_baseline(slot: dict | None, *, user_id: int, conversation_id: str, reset: bool = False, client=None) -> bool:
+    conv = _valid_scope(user_id, conversation_id)
+    if conv is None:
         return False
-    conv = conversation_id.strip()
     try:
         if client is None:
             from lib.storage import get_storage_client
             client = get_storage_client(write=True)
         for _ in range(_MAX_CAS_ATTEMPTS):
-            document = client.query('conversation.get', {
-                'conv_id': conv, 'user_id': user_id, 'derive_messages': False,
-            })
-            if not isinstance(document, dict):
-                return False
-            before = (document.get('metadata') or {}).get('settings') or {}
+            doc = client.query('conversation.get', {'conv_id': conv, 'user_id': user_id, 'derive_messages': False})
+            before = (doc.get('metadata') or {}).get('settings') or {} if isinstance(doc, dict) else None
             if not isinstance(before, dict):
                 return False
             after = copy.deepcopy(before)
             if reset:
                 if TOOL_WIRE_BASELINE_SETTING_KEY not in after:
                     return True
-                after[TOOL_WIRE_BASELINE_SETTING_KEY] = {
-                    'version': 1, 'ownerUserId': user_id,
-                    'conversationId': conv, 'reset': True,
-                }
+                after[TOOL_WIRE_BASELINE_SETTING_KEY] = {'version': 1, 'ownerUserId': user_id, 'conversationId': conv, 'reset': True}
             else:
                 if not isinstance(slot, dict):
                     return False
                 after[TOOL_WIRE_BASELINE_SETTING_KEY] = dict(slot)
             if after == before:
                 return True
-            result = client.command('conversation.settings.update', {
-                'conv_id': conv, 'user_id': user_id,
-                'updates': after, 'replace': True, 'expected_settings': before,
-            }, f'tool-wire-baseline:{uuid.uuid4().hex}')
-            if result.get('missing'):
+            res = client.command('conversation.settings.update', {'conv_id': conv, 'user_id': user_id, 'updates': after, 'replace': True, 'expected_settings': before}, f'tool-wire-baseline:{uuid.uuid4().hex}')
+            if res.get('missing'):
                 return False
-            if result.get('applied'):
+            if res.get('applied'):
                 return True
         return False
     except Exception as exc:

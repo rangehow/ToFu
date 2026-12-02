@@ -1,13 +1,14 @@
 """Pure native-advertised event composition costs, separate from admission.
 
-The engine owns format byte constants. This module validates its cached
-readiness declaration and estimates one independent raw stream/catalog write.
-It performs no RPC, source read, backend selection or durability validation.
+Budget validation executes in pure Rust (`packages/tofu-storage-ops`).
 """
+
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+
+from lib.storage._ops_rust_bridge import call as _ops_call
 from tofu_db.generated_v2 import NATIVE_EVENT_BATCH_COMPOSITION_CONTRACT
 
 
@@ -37,23 +38,16 @@ class EventBatchCompositionBudget:
 
 
 def native_event_batch_composition_budget(value: object) -> EventBatchCompositionBudget | None:
-    """Absent/unknown/malformed declarations keep legacy wire grouping.
-
-    Compatibility does not claim spill avoidance. A declaration only changes
-    optional grouping; the native engine still owns transaction admission.
-    """
-    if not isinstance(value, Mapping) or value.get('contract') != NATIVE_EVENT_BATCH_COMPOSITION_CONTRACT:
+    """Absent/unknown/malformed declarations keep legacy wire grouping."""
+    if not isinstance(value, Mapping):
         return None
-    fields = ('maximumCarriedPayloadBytes', 'transactionHeadroomBytes',
-              'streamSegmentHeaderBytes', 'streamEventHeaderBytes',
-              'eventEnvelopeBytes', 'metadataBaseBytes',
-              'metadataTaskIdCopies', 'metadataTypeCopies')
-    numbers = [value.get(field) for field in fields]
-    if any(type(number) is not int or not 0 <= number <= (1 << 63) - 1 for number in numbers):
+    try:
+        nums = _ops_call('storage.event_composition.budget', {
+            'value': dict(value),
+            'contract': NATIVE_EVENT_BATCH_COMPOSITION_CONTRACT,
+        })
+    except (TypeError, ValueError):
         return None
-    result = EventBatchCompositionBudget(*numbers)
-    if (result.maximum_carried_payload_bytes <= result.transaction_headroom_bytes
-            or result.stream_segment_header_bytes == 0
-            or result.stream_event_header_bytes == 0 or result.metadata_base_bytes == 0):
+    if nums is None:
         return None
-    return result
+    return EventBatchCompositionBudget(*nums)

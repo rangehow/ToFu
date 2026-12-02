@@ -42,6 +42,7 @@ try:
 except ImportError:  # pragma: no cover - Windows keeps copies without leases
     fcntl = None
 
+from lib.storage._ops_rust_bridge import call as _ops_call
 from serverctl_pkg.local_placement import ensure_private_directory
 
 _ROOT_NAME = 'tofu-admitted-engines'
@@ -189,39 +190,9 @@ def _collect(root: Path, keep: str) -> None:
     """Remove copies that no live process leases; best effort."""
     if fcntl is None:
         return
-    now = time.time()
-    for entry in os.scandir(root):
-        try:
-            if entry.name.startswith(_STAGING_PREFIX):
-                if now - entry.stat(follow_symlinks=False).st_mtime > _ABANDONED_SECONDS:
-                    os.unlink(entry.path)
-                continue
-            if entry.name == keep or not entry.is_dir(follow_symlinks=False):
-                continue
-            lease = Path(entry.path) / _LEASE_NAME
-            try:
-                descriptor = os.open(lease, os.O_RDONLY | os.O_CLOEXEC)
-            except FileNotFoundError:
-                if now - entry.stat(follow_symlinks=False).st_mtime > _ABANDONED_SECONDS:
-                    for child in os.scandir(entry.path):
-                        os.unlink(child.path)
-                    os.rmdir(entry.path)
-                continue
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                os.close(descriptor)
-                continue
-            try:
-                for child in os.scandir(entry.path):
-                    if child.name != _LEASE_NAME:
-                        os.unlink(child.path)
-                os.unlink(lease)
-                os.rmdir(entry.path)
-            finally:
-                os.close(descriptor)
-        except OSError:
-            continue
+    _ops_call('storage.admitted_engine.collect', {
+        'root': str(root), 'keep': keep, 'abandoned_seconds': _ABANDONED_SECONDS,
+    })
 
 
 class AdmittedEngine:

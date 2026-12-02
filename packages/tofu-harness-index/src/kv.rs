@@ -121,6 +121,40 @@ impl MemKv {
             .count()
     }
 
+    /// Sums the total value byte length of all entries whose key begins with `prefix`.
+    pub fn value_bytes_for_prefix(&self, prefix: &[u8]) -> usize {
+        self.inner
+            .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(_, v)| v.len())
+            .sum()
+    }
+
+    /// Sums the total key + value byte length of all entries whose key begins with `prefix`.
+    pub fn total_bytes_for_prefix(&self, prefix: &[u8]) -> usize {
+        self.inner
+            .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| k.len() + v.len())
+            .sum()
+    }
+
+    /// Computes a deterministic 32-byte BLAKE3 cryptographic fingerprint of the entire KV snapshot.
+    ///
+    /// Mirrors a COW B+Tree root `BlockId`: forked snapshots share an identical fingerprint until
+    /// mutated, and any key/value insert, update, or delete produces a distinct fingerprint.
+    pub fn root_fingerprint(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&(self.inner.len() as u64).to_le_bytes());
+        for (k, v) in self.inner.iter() {
+            hasher.update(&(k.len() as u64).to_le_bytes());
+            hasher.update(k);
+            hasher.update(&(v.len() as u64).to_le_bytes());
+            hasher.update(v);
+        }
+        *hasher.finalize().as_bytes()
+    }
+
     /// Borrows the underlying ordered `BTreeMap`.
     #[inline]
     pub fn as_btree(&self) -> &BTreeMap<Vec<u8>, Vec<u8>> {

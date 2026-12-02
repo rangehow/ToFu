@@ -86,9 +86,26 @@ def daemon_generation() -> int:
         return _daemon_generation
 
 
+def _rust_sources_mtime() -> float:
+    latest = 0.0
+    for candidate in (_RUST_DIR / "Cargo.toml", _RUST_DIR / "Cargo.lock"):
+        if candidate.is_file():
+            latest = max(latest, candidate.stat().st_mtime)
+    src_dir = _RUST_DIR / "src"
+    if src_dir.is_dir():
+        for path in src_dir.rglob("*.rs"):
+            latest = max(latest, path.stat().st_mtime)
+    return latest
+
+
 def _auto_build_cli() -> str:
     global _cached_auto_bin
-    if _cached_auto_bin and _is_exec(Path(_cached_auto_bin)):
+    sources_mtime = _rust_sources_mtime()
+    if (
+        _cached_auto_bin
+        and _is_exec(Path(_cached_auto_bin))
+        and Path(_cached_auto_bin).stat().st_mtime >= sources_mtime
+    ):
         return _cached_auto_bin
     cargo = shutil.which("cargo")
     if not cargo or not (_RUST_DIR / "Cargo.toml").is_file():
@@ -97,7 +114,7 @@ def _auto_build_cli() -> str:
     cache_dir = Path(tempfile.gettempdir()) / f"tofu-llm-cli-cache-{repo_hash}"
     for profile in ("release", "debug"):
         candidate = cache_dir / profile / _BIN_NAME
-        if _is_exec(candidate):
+        if _is_exec(candidate) and candidate.stat().st_mtime >= sources_mtime:
             _cached_auto_bin = str(candidate)
             return _cached_auto_bin
     env = dict(os.environ)

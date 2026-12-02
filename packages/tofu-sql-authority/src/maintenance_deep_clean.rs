@@ -76,14 +76,8 @@ const ANALYZE_TABLES: &[(&str, &[&str])] = &[
     ("transcript_archive", &["messages_json", "summary"]),
 ];
 
-const STRUCTURAL_EVENT_TYPES: &[&str] = &[
-    "flow_iteration",
-    "messages_snapshot",
-    "round_end",
-    "round_start",
-    "round_usage",
-    "tool_wire_projection",
-];
+const STRUCTURAL_EVENT_TYPES: &[&str] =
+    &["flow_iteration", "messages_snapshot", "round_end", "round_start", "round_usage", "tool_wire_projection"];
 const TASK_EVENT_STREAMING_RETENTION_MS: i64 = 6 * 60 * 60 * 1000;
 const TASK_EVENT_STRUCTURAL_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -327,7 +321,12 @@ fn sql_bytes(val: rusqlite::types::ValueRef<'_>) -> Result<Vec<u8>, StorageError
     }
 }
 
-fn exact_table_measurement(row_count: i64, payload_bytes: i64, min_rowid: Option<i64>, max_rowid: Option<i64>) -> Value {
+fn exact_table_measurement(
+    row_count: i64,
+    payload_bytes: i64,
+    min_rowid: Option<i64>,
+    max_rowid: Option<i64>,
+) -> Value {
     let rows = row_count.max(0);
     let encoded = payload_bytes.max(0);
     let minimum = min_rowid.unwrap_or(0);
@@ -360,7 +359,12 @@ fn is_budget_error(err: &rusqlite::Error, deadline: Instant) -> bool {
     err.to_string().to_ascii_lowercase().contains("interrupted") && Instant::now() >= deadline
 }
 
-fn measure_table(conn: &Connection, table: &str, columns: &[&str], deadline: Instant) -> Result<Value, rusqlite::Error> {
+fn measure_table(
+    conn: &Connection,
+    table: &str,
+    columns: &[&str],
+    deadline: Instant,
+) -> Result<Value, rusqlite::Error> {
     let sql = format!(
         "SELECT count(*), COALESCE(sum({}), 0), min(rowid), max(rowid) FROM {}",
         payload_length_expr(columns),
@@ -379,8 +383,8 @@ fn measure_storage_conversation_turns(conn: &Connection, min_bytes: i64) -> Resu
                COALESCE(sum(CASE WHEN projection_bytes>=? THEN projection_bytes ELSE 0 END),0) \
                FROM (SELECT rowid, length(CAST(projection_json AS BLOB)) AS projection_bytes, \
                length(CAST(settlement_json AS BLOB)) AS settlement_bytes FROM storage_conversation_turns)";
-    let (rows, bytes, min_id, max_id, cand_rows, cand_bytes): (i64, i64, Option<i64>, Option<i64>, i64, i64) =
-        conn.query_row(sql, params![min_bytes, min_bytes], |r| {
+    let (rows, bytes, min_id, max_id, cand_rows, cand_bytes): (i64, i64, Option<i64>, Option<i64>, i64, i64) = conn
+        .query_row(sql, params![min_bytes, min_bytes], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
         })?;
     let mut m = exact_table_measurement(rows, bytes, min_id, max_id);
@@ -400,8 +404,8 @@ fn measure_storage_records(conn: &Connection) -> Result<Value, rusqlite::Error> 
                COALESCE(sum(CASE WHEN namespace='task_results' AND payload_bytes>=? THEN 1 ELSE 0 END),0), \
                COALESCE(sum(CASE WHEN namespace='task_results' AND payload_bytes>=? THEN payload_bytes ELSE 0 END),0) \
                FROM (SELECT rowid, namespace, length(CAST(value_json AS BLOB)) AS payload_bytes FROM storage_records)";
-    let (rows, bytes, min_id, max_id, cand_rows, cand_bytes): (i64, i64, Option<i64>, Option<i64>, i64, i64) =
-        conn.query_row(sql, params![min_bytes, min_bytes], |r| {
+    let (rows, bytes, min_id, max_id, cand_rows, cand_bytes): (i64, i64, Option<i64>, Option<i64>, i64, i64) = conn
+        .query_row(sql, params![min_bytes, min_bytes], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
         })?;
     let mut m = exact_table_measurement(rows, bytes, min_id, max_id);
@@ -551,19 +555,13 @@ fn measure_transport_retention(
 
     for (name, required, sql, bind) in specs {
         if !required.iter().all(|t| existing_tables.contains(*t)) {
-            sources.insert(
-                name.into(),
-                json!({"measurement": "not_applicable", "row_count": 0, "payload_bytes": 0}),
-            );
+            sources.insert(name.into(), json!({"measurement": "not_applicable", "row_count": 0, "payload_bytes": 0}));
             continue;
         }
         if timed_out || Instant::now() >= deadline {
             complete = false;
             timed_out = true;
-            sources.insert(
-                name.into(),
-                json!({"error": "analysis_budget_exhausted", "measurement": "not_completed"}),
-            );
+            sources.insert(name.into(), json!({"error": "analysis_budget_exhausted", "measurement": "not_completed"}));
             continue;
         }
         let res: Result<(i64, i64), rusqlite::Error> =
@@ -593,10 +591,7 @@ fn measure_transport_retention(
                         json!({"error": "analysis_budget_exhausted", "measurement": "not_completed"}),
                     );
                 } else {
-                    sources.insert(
-                        name.into(),
-                        json!({"error": err.to_string(), "measurement": "not_completed"}),
-                    );
+                    sources.insert(name.into(), json!({"error": err.to_string(), "measurement": "not_completed"}));
                 }
             }
         }
@@ -623,14 +618,9 @@ fn allocated_bytes(meta: &fs::Metadata) -> u64 {
     }
 }
 
-fn operator_managed_large_file_inventory(
-    data_dir: &Path,
-    excluded: &HashSet<String>,
-    min_bytes: u64,
-) -> Value {
-    let mut entries: Vec<PathBuf> = fs::read_dir(data_dir)
-        .map(|it| it.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
+fn operator_managed_large_file_inventory(data_dir: &Path, excluded: &HashSet<String>, min_bytes: u64) -> Value {
+    let mut entries: Vec<PathBuf> =
+        fs::read_dir(data_dir).map(|it| it.flatten().map(|e| e.path()).collect()).unwrap_or_default();
     entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     let mut rows = Vec::new();
     let mut scanned = 0usize;
@@ -678,10 +668,9 @@ fn operator_managed_large_file_inventory(
 
 fn operator_managed_directory_inventory(data_dir: &Path) -> Value {
     let mut selected: BTreeMap<String, (PathBuf, &'static str)> = BTreeMap::new();
-    for (name, lifecycle) in [
-        ("db_snapshots", "retired_sqlite_backup_owner_review"),
-        ("pg_backups", "postgres_backup_owner_review"),
-    ] {
+    for (name, lifecycle) in
+        [("db_snapshots", "retired_sqlite_backup_owner_review"), ("pg_backups", "postgres_backup_owner_review")]
+    {
         let p = data_dir.join(name);
         if let Ok(meta) = fs::symlink_metadata(&p) {
             if meta.file_type().is_dir() {
@@ -788,8 +777,7 @@ fn format_ttl_g(ttl_days: f64) -> String {
 fn offline_maintenance_plan(compaction_plan: &Value) -> Value {
     let physical_freelist = compaction_plan["offline_compaction_recommended"].as_bool().unwrap_or(false);
     let index_work = compaction_plan["offline_index_maintenance_required"].as_bool().unwrap_or(false);
-    let expired_payload_bytes =
-        compaction_plan["transport_retention"]["candidate_payload_bytes"].as_i64().unwrap_or(0);
+    let expired_payload_bytes = compaction_plan["transport_retention"]["candidate_payload_bytes"].as_i64().unwrap_or(0);
     let mirror = &compaction_plan["legacy_conversation_mirror_retirement"];
     let mirror_payload_bytes = if mirror["measurement_complete"].as_bool().unwrap_or(false) {
         mirror["measured_payload_bytes"].as_i64().unwrap_or(0)
@@ -820,10 +808,8 @@ fn offline_maintenance_plan(compaction_plan: &Value) -> Value {
         reasons.push("deferred_index_maintenance");
     }
 
-    let requires_physical_reclaim = physical_freelist
-        || expired_payload_bytes > 0
-        || mirror_payload_bytes > 0
-        || header_search_payload_bytes > 0;
+    let requires_physical_reclaim =
+        physical_freelist || expired_payload_bytes > 0 || mirror_payload_bytes > 0 || header_search_payload_bytes > 0;
     let mut mode = "none";
     let mut command = String::new();
     let mut blocked_reason = "";
@@ -984,10 +970,8 @@ pub fn analyze(project_root: &Path, ttl_days: f64) -> Result<Value, StorageError
         }
         if timed_out || Instant::now() >= deadline {
             timed_out = true;
-            tables.insert(
-                (*table).into(),
-                json!({"error": "analysis_budget_exhausted", "measurement": "not_completed"}),
-            );
+            tables
+                .insert((*table).into(), json!({"error": "analysis_budget_exhausted", "measurement": "not_completed"}));
             continue;
         }
         let result = match *table {
@@ -1045,9 +1029,9 @@ pub fn analyze(project_root: &Path, ttl_days: f64) -> Result<Value, StorageError
 
     let mirror_tables_only = ["conversations", "conversation_messages", "conversation_turns"];
     let mirror_complete = mirror_available
-        && mirror_tables_only
-            .iter()
-            .all(|t| tables.get(*t).and_then(|m| m.get("measurement")).and_then(Value::as_str) == Some("exact_encoded_payload"));
+        && mirror_tables_only.iter().all(|t| {
+            tables.get(*t).and_then(|m| m.get("measurement")).and_then(Value::as_str) == Some("exact_encoded_payload")
+        });
     compaction_plan["legacy_conversation_mirror_retirement"]["measurement_complete"] = json!(mirror_complete);
     if mirror_complete {
         let sum: i64 = mirror_tables_only
@@ -1119,7 +1103,8 @@ fn delete_eligible_transport_rows(conn: &Connection, cutoff_ms: i64) -> Result<u
         let deleted = run_write_tx(conn, |c| {
             let mut n = 0u64;
             for (attempt_id, _) in &batch {
-                n += c.execute("DELETE FROM storage_attempt_events WHERE attempt_id=?", [attempt_id]).map_err(sq_err)? as u64;
+                n += c.execute("DELETE FROM storage_attempt_events WHERE attempt_id=?", [attempt_id]).map_err(sq_err)?
+                    as u64;
             }
             Ok(n)
         })?;
@@ -1131,7 +1116,11 @@ fn delete_eligible_transport_rows(conn: &Connection, cutoff_ms: i64) -> Result<u
     }
 }
 
-fn bounded_payload_batch(rows: &[(i64, usize)], budget: usize, purpose: &str) -> Result<(Vec<i64>, usize), StorageError> {
+fn bounded_payload_batch(
+    rows: &[(i64, usize)],
+    budget: usize,
+    purpose: &str,
+) -> Result<(Vec<i64>, usize), StorageError> {
     let mut rowids = Vec::new();
     let mut bytes = 0usize;
     for &(rowid, size) in rows {
@@ -1208,7 +1197,11 @@ fn drain_legacy_transport_rows(
     }
 }
 
-fn delete_expired_legacy_transport_rows(conn: &Connection, attempt_cutoff_ms: i64, now_ms: i64) -> Result<Value, StorageError> {
+fn delete_expired_legacy_transport_rows(
+    conn: &Connection,
+    attempt_cutoff_ms: i64,
+    now_ms: i64,
+) -> Result<Value, StorageError> {
     let mut report = Map::new();
     report.insert("mode".into(), json!("bounded_expired_transport"));
 
@@ -1414,8 +1407,7 @@ fn maintain_task_event_rows(conn: &Connection, now_ms: i64) -> Result<Value, Sto
                 }
             }
 
-            let is_structural =
-                recovered_type.is_empty() || STRUCTURAL_EVENT_TYPES.contains(&recovered_type.as_str());
+            let is_structural = recovered_type.is_empty() || STRUCTURAL_EVENT_TYPES.contains(&recovered_type.as_str());
             let cutoff = if is_structural { structural_cutoff } else { stream_cutoff };
             if *created_at_ms < cutoff {
                 delete_rowids.push(*rowid);
@@ -1504,7 +1496,8 @@ fn maintain_task_event_rows(conn: &Connection, now_ms: i64) -> Result<Value, Sto
         run_write_tx(conn, |c| {
             c.execute("DELETE FROM _deep_clean_task_event_deletes", []).map_err(sq_err)?;
             if !delete_rowids.is_empty() {
-                let mut ins = c.prepare("INSERT INTO _deep_clean_task_event_deletes(rowid) VALUES (?)").map_err(sq_err)?;
+                let mut ins =
+                    c.prepare("INSERT INTO _deep_clean_task_event_deletes(rowid) VALUES (?)").map_err(sq_err)?;
                 for rid in &delete_rowids {
                     ins.execute([rid]).map_err(sq_err)?;
                 }
@@ -1536,8 +1529,9 @@ fn maintain_task_event_rows(conn: &Connection, now_ms: i64) -> Result<Value, Sto
         checkpoint_wal(conn)?;
     }
 
-    let retained_rows: i64 =
-        conn.query_row("SELECT count(*) FROM storage_events WHERE stream_kind='task'", [], |r| r.get(0)).map_err(sq_err)?;
+    let retained_rows: i64 = conn
+        .query_row("SELECT count(*) FROM storage_events WHERE stream_kind='task'", [], |r| r.get(0))
+        .map_err(sq_err)?;
     let retained_blank_rows: i64 = conn
         .query_row("SELECT count(*) FROM storage_events WHERE stream_kind='task' AND event_type=''", [], |r| r.get(0))
         .map_err(sq_err)?;
@@ -1702,12 +1696,13 @@ fn maintain_turn_projection_rows(conn: &Connection) -> Result<Value, StorageErro
         let mut updates: Vec<(Vec<u8>, String, String, i64, i64, usize)> = Vec::new();
         for (turn_id, conv_id, user_id, rev, proj_bytes) in selected {
             let raw: Vec<u8> = conn
-                .query_row(&fetch_sql, params![&turn_id, &conv_id, user_id, rev], |r| {
-                    Ok(sql_bytes(r.get_ref(0)?))
-                })
+                .query_row(&fetch_sql, params![&turn_id, &conv_id, user_id, rev], |r| Ok(sql_bytes(r.get_ref(0)?)))
                 .map_err(sq_err)??;
             if raw.len() != proj_bytes {
-                return Err(StorageError::new("database_conflict", "Turn projection length changed during maintenance"));
+                return Err(StorageError::new(
+                    "database_conflict",
+                    "Turn projection length changed during maintenance",
+                ));
             }
             let Ok((stored, already)) = compact_turn_projection_document(&raw) else {
                 invalid_rows += 1;
@@ -1732,7 +1727,10 @@ fn maintain_turn_projection_rows(conn: &Connection) -> Result<Value, StorageErro
                     .execute(&update_sql, params![stored.as_slice(), turn_id, conv_id, user_id, rev, *in_bytes as i64])
                     .map_err(sq_err)?;
                 if changed != 1 {
-                    return Err(StorageError::new("database_conflict", "Turn projection codec update count mismatched"));
+                    return Err(StorageError::new(
+                        "database_conflict",
+                        "Turn projection codec update count mismatched",
+                    ));
                 }
                 n += 1;
             }
@@ -1776,8 +1774,9 @@ fn compact_archived_message_document(raw: &[u8]) -> Result<CompactedArchivedMess
     let stored = crate::json::loads(raw).map_err(|_| ())?;
     let already_encoded = stored.as_array().is_some_and(|arr| {
         arr.iter().any(|m| {
-            m.as_object()
-                .is_some_and(|o| o.contains_key(STORAGE_PROJECTION_CODEC_KEY) || o.contains_key(ARCHIVED_MESSAGE_CODEC_KEY))
+            m.as_object().is_some_and(|o| {
+                o.contains_key(STORAGE_PROJECTION_CODEC_KEY) || o.contains_key(ARCHIVED_MESSAGE_CODEC_KEY)
+            })
         })
     });
     let public = decode_archived_sequence(&stored)?;
@@ -1799,8 +1798,11 @@ fn compact_archived_message_document(raw: &[u8]) -> Result<CompactedArchivedMess
 }
 
 fn maintain_archived_conversation_rows(conn: &Connection) -> Result<Value, StorageError> {
-    if !table_has_columns(conn, "storage_conversations", &["id", "user_id", "messages_json", "msg_count", "search_text"])?
-    {
+    if !table_has_columns(
+        conn,
+        "storage_conversations",
+        &["id", "user_id", "messages_json", "msg_count", "search_text"],
+    )? {
         return Ok(json!({"mode": "unsupported_schema", "updated_rows": 0}));
     }
     let mut scanned_rows = 0usize;
@@ -1912,7 +1914,10 @@ fn maintain_archived_conversation_rows(conn: &Connection) -> Result<Value, Stora
                 )
                 .map_err(sq_err)??;
             if raw.len() != msg_bytes {
-                return Err(StorageError::new("database_conflict", "conversation archive length changed during maintenance"));
+                return Err(StorageError::new(
+                    "database_conflict",
+                    "conversation archive length changed during maintenance",
+                ));
             }
             let Ok((stored, already, p_msgs, c_msgs, pub_b, proj_b)) = compact_archived_message_document(&raw) else {
                 invalid_rows += 1;
@@ -1983,8 +1988,9 @@ fn maintain_archived_conversation_rows(conn: &Connection) -> Result<Value, Stora
         checkpoint_wal(conn)?;
     }
 
-    let retained_archive_rows: i64 =
-        conn.query_row("SELECT count(*) FROM storage_conversations WHERE msg_count>0", [], |r| r.get(0)).map_err(sq_err)?;
+    let retained_archive_rows: i64 = conn
+        .query_row("SELECT count(*) FROM storage_conversations WHERE msg_count>0", [], |r| r.get(0))
+        .map_err(sq_err)?;
     let retained_search_text_rows: i64 = conn
         .query_row("SELECT count(*) FROM storage_conversations WHERE search_text<>''", [], |r| r.get(0))
         .map_err(sq_err)?;
@@ -2124,7 +2130,9 @@ fn maintain_task_result_storage(conn: &Connection) -> Result<Value, StorageError
                     TASK_RESULT_COMPRESSIBLE_FIELDS
                         .iter()
                         .filter(|f| {
-                            m.get(**f).and_then(Value::as_object).is_some_and(|o| o.contains_key(TASK_RESULT_FIELD_CODEC_KEY))
+                            m.get(**f)
+                                .and_then(Value::as_object)
+                                .is_some_and(|o| o.contains_key(TASK_RESULT_FIELD_CODEC_KEY))
                         })
                         .count()
                 });
@@ -2255,7 +2263,11 @@ fn maintain_current_compaction_archives(conn: &Connection) -> Result<Value, Stor
                 .map_err(sq_err)?;
             let it = stmt
                 .query_map(
-                    params![last_id.as_str(), ARCHIVE_CODEC_MIN_DOCUMENT_BYTES as i64, ARCHIVE_MAINTENANCE_SELECT_ROWS as i64],
+                    params![
+                        last_id.as_str(),
+                        ARCHIVE_CODEC_MIN_DOCUMENT_BYTES as i64,
+                        ARCHIVE_MAINTENANCE_SELECT_ROWS as i64
+                    ],
                     |r| {
                         Ok((
                             r.get::<_, String>(0)?,
@@ -2659,8 +2671,9 @@ fn migrate_legacy_compaction_archives(conn: &Connection) -> Result<Value, Storag
                 }
             }
             if trash_available {
-                let mut stmt =
-                    conn.prepare("SELECT user_id FROM storage_conversation_trash WHERE conversation_id=?").map_err(sq_err)?;
+                let mut stmt = conn
+                    .prepare("SELECT user_id FROM storage_conversation_trash WHERE conversation_id=?")
+                    .map_err(sq_err)?;
                 for uid in stmt.query_map([archive.conversation_id.as_str()], |r| r.get::<_, i64>(0)).map_err(sq_err)? {
                     owners.insert(uid.map_err(sq_err)?);
                 }
@@ -2738,7 +2751,10 @@ fn migrate_legacy_compaction_archives(conn: &Connection) -> Result<Value, Storag
                             )
                             .map_err(sq_err)?;
                         if changed != 1 {
-                            return Err(StorageError::new("database_conflict", "legacy archive target insert mismatched"));
+                            return Err(StorageError::new(
+                                "database_conflict",
+                                "legacy archive target insert mismatched",
+                            ));
                         }
                         ins += 1;
                         tgt_b += archive.stored_messages.len();
@@ -2902,8 +2918,7 @@ fn retire_legacy_conversation_mirrors(conn: &Connection) -> Result<Value, Storag
             missing.insert(t.into(), json!(sorted));
         } else {
             let actual = table_columns(conn, t)?;
-            let mut absent: Vec<String> =
-                cols.into_iter().filter(|c| !actual.contains(*c)).map(Into::into).collect();
+            let mut absent: Vec<String> = cols.into_iter().filter(|c| !actual.contains(*c)).map(Into::into).collect();
             absent.sort();
             if !absent.is_empty() {
                 missing.insert(t.into(), json!(absent));
@@ -2923,7 +2938,9 @@ fn retire_legacy_conversation_mirrors(conn: &Connection) -> Result<Value, Storag
     let message_rows: i64 =
         conn.query_row("SELECT count(*) FROM conversation_messages", [], |r| r.get(0)).map_err(sq_err)?;
     let ambiguous_global_ids: i64 = conn
-        .query_row("SELECT count(*) FROM (SELECT id FROM conversations GROUP BY id HAVING count(*)<>1)", [], |r| r.get(0))
+        .query_row("SELECT count(*) FROM (SELECT id FROM conversations GROUP BY id HAVING count(*)<>1)", [], |r| {
+            r.get(0)
+        })
         .map_err(sq_err)?;
     if ambiguous_global_ids > 0 {
         return Ok(json!({
@@ -2936,8 +2953,9 @@ fn retire_legacy_conversation_mirrors(conn: &Connection) -> Result<Value, Storag
         }));
     }
 
-    let legacy_turn_conversations: i64 =
-        conn.query_row("SELECT count(DISTINCT conversation_id) FROM conversation_turns", [], |r| r.get(0)).map_err(sq_err)?;
+    let legacy_turn_conversations: i64 = conn
+        .query_row("SELECT count(DISTINCT conversation_id) FROM conversation_turns", [], |r| r.get(0))
+        .map_err(sq_err)?;
     let missing_current_authority: i64 = conn
         .query_row(
             "SELECT count(*) FROM conversations AS l WHERE NOT EXISTS \
@@ -3035,9 +3053,11 @@ fn retire_legacy_conversation_mirrors(conn: &Connection) -> Result<Value, Storag
             }
             checked += 1;
             let leg_raw: Vec<u8> = conn
-                .query_row("SELECT CAST(messages AS BLOB) FROM conversations WHERE id=? AND user_id=?", params![&cid, uid], |r| {
-                    Ok(sql_bytes(r.get_ref(0)?))
-                })
+                .query_row(
+                    "SELECT CAST(messages AS BLOB) FROM conversations WHERE id=? AND user_id=?",
+                    params![&cid, uid],
+                    |r| Ok(sql_bytes(r.get_ref(0)?)),
+                )
                 .map_err(sq_err)??;
             let Ok(leg_digest) = canonical_message_document_digest(&leg_raw) else {
                 invalid_legacy += 1;
@@ -3080,7 +3100,10 @@ fn retire_legacy_conversation_mirrors(conn: &Connection) -> Result<Value, Storag
             for (cid, uid, exp_rows, _) in &selected {
                 let rm = c.execute("DELETE FROM conversation_messages WHERE conv_id=?", [cid]).map_err(sq_err)?;
                 if rm != *exp_rows {
-                    return Err(StorageError::new("database_conflict", "legacy conversation-message delete count mismatched"));
+                    return Err(StorageError::new(
+                        "database_conflict",
+                        "legacy conversation-message delete count mismatched",
+                    ));
                 }
                 let rc = c
                     .execute(
@@ -3090,7 +3113,10 @@ fn retire_legacy_conversation_mirrors(conn: &Connection) -> Result<Value, Storag
                     )
                     .map_err(sq_err)?;
                 if rc != 1 {
-                    return Err(StorageError::new("database_conflict", "legacy conversation mirror delete count mismatched"));
+                    return Err(StorageError::new(
+                        "database_conflict",
+                        "legacy conversation mirror delete count mismatched",
+                    ));
                 }
                 dc += rc;
                 dm += rm;
@@ -3224,7 +3250,8 @@ fn table_count(conn: &Connection, table: &str) -> Result<Option<i64>, StorageErr
     if exists.is_none() {
         return Ok(None);
     }
-    let count: i64 = conn.query_row(&format!("SELECT count(*) FROM {}", quote_ident(table)), [], |r| r.get(0)).map_err(sq_err)?;
+    let count: i64 =
+        conn.query_row(&format!("SELECT count(*) FROM {}", quote_ident(table)), [], |r| r.get(0)).map_err(sq_err)?;
     Ok(Some(count))
 }
 
@@ -3232,7 +3259,10 @@ fn verify_authority(candidate: &Path, parity_before: &BTreeMap<String, Option<i6
     let conn = open_ro(candidate)?;
     let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(sq_err)?;
     if integrity != "ok" {
-        return Err(StorageError::new("database_integrity", format!("compacted authority failed integrity_check: {integrity}")));
+        return Err(StorageError::new(
+            "database_integrity",
+            format!("compacted authority failed integrity_check: {integrity}"),
+        ));
     }
     let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).map_err(sq_err)?;
     if mode != 2 {
@@ -3248,7 +3278,13 @@ fn verify_authority(candidate: &Path, parity_before: &BTreeMap<String, Option<i6
         if after != *before {
             mismatches.push(table.clone());
         }
-        parity_after.insert(table.clone(), match after { Some(n) => json!(n), None => Value::Null });
+        parity_after.insert(
+            table.clone(),
+            match after {
+                Some(n) => json!(n),
+                None => Value::Null,
+            },
+        );
     }
     if !mismatches.is_empty() {
         return Err(StorageError::new(
@@ -3276,7 +3312,10 @@ pub fn offline_compact(
         return Err(StorageError::new("database_unavailable", format!("no SQLite authority at {}", live.display())));
     }
     if low_space && !vacuum {
-        return Err(StorageError::new("database_protocol_error", "low-space reclaim cannot be combined with no-vacuum"));
+        return Err(StorageError::new(
+            "database_protocol_error",
+            "low-space reclaim cannot be combined with no-vacuum",
+        ));
     }
     if retire_legacy_conversation_mirrors_flag && !vacuum {
         return Err(StorageError::new(
@@ -3412,7 +3451,10 @@ pub fn offline_compact(
             let candidate = open_rw(&compact)?;
             let mode: String = candidate.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0)).map_err(sq_err)?;
             if !mode.eq_ignore_ascii_case("delete") {
-                return Err(StorageError::new("database_integrity", "SQLite compaction candidate rejected DELETE mode"));
+                return Err(StorageError::new(
+                    "database_integrity",
+                    "SQLite compaction candidate rejected DELETE mode",
+                ));
             }
             candidate.execute_batch("PRAGMA synchronous=FULL").map_err(sq_err)?;
             retired_indexes = retire_obsolete_deferred_indexes(&candidate, false)?;
@@ -3538,7 +3580,10 @@ pub fn retire_rollback(project_root: &Path, basename: &str) -> Result<Value, Sto
             let conn = open_ro(&live)?;
             let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(sq_err)?;
             if check != "ok" {
-                return Err(StorageError::new("database_integrity", format!("live authority quick_check failed: {check}")));
+                return Err(StorageError::new(
+                    "database_integrity",
+                    format!("live authority quick_check failed: {check}"),
+                ));
             }
         }
         let logical = target_meta.len();

@@ -84,7 +84,9 @@ fn encoded_text_field(text: &str) -> Result<Option<Value>, CodecError> {
 }
 
 /// `encode_task_result_fields_for_storage(value)` returning `(stored_document, stored_value, compressed_fields)`.
-pub fn encode_task_result_document_with_metrics(value: &Value) -> Result<(Vec<u8>, Value, Vec<&'static str>), CodecError> {
+pub fn encode_task_result_document_with_metrics(
+    value: &Value,
+) -> Result<(Vec<u8>, Value, Vec<&'static str>), CodecError> {
     let Value::Object(public) = value else {
         return Ok((serialized_document(value)?, value.clone(), Vec::new()));
     };

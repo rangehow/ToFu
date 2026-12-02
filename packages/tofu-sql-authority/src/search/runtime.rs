@@ -331,7 +331,7 @@ fn materialize_candidates(session: &Session<'_>, candidates: &[(Row, String)], c
             continue;
         };
         let size = match row.get("projection_json") {
-            SqlValue::Blob(bytes) => bytes.len() as i64,
+            SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => bytes.len() as i64,
             other => other.text_or_empty().len() as i64,
         };
         if !rows.is_empty() && total_bytes + size * 4 > BACKFILL_BYTES {

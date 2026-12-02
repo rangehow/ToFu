@@ -49,10 +49,7 @@ const SQL_PREFIXES: &[&str] = &[
     "rollback ",
     "vacuum ",
 ];
-const NON_AUTHORITY_EXEMPT_PATHS: &[&str] = &[
-    "lib/project_mod/impact_cache.py",
-    "lib/storage/storage_capabilities.py",
-];
+const NON_AUTHORITY_EXEMPT_PATHS: &[&str] = &["lib/project_mod/impact_cache.py", "lib/storage/storage_capabilities.py"];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Violation {
@@ -109,7 +106,10 @@ fn tokenize_python(source: &str) -> Vec<Token> {
             i += 1;
             continue;
         }
-        if b == b'\\' && i + 1 < len && (bytes[i + 1] == b'\n' || (bytes[i + 1] == b'\r' && i + 2 < len && bytes[i + 2] == b'\n')) {
+        if b == b'\\'
+            && i + 1 < len
+            && (bytes[i + 1] == b'\n' || (bytes[i + 1] == b'\r' && i + 2 < len && bytes[i + 2] == b'\n'))
+        {
             i += if bytes[i + 1] == b'\r' { 3 } else { 2 };
             line += 1;
             continue;
@@ -243,16 +243,11 @@ fn is_database_shaped_chain(chain: &[String]) -> bool {
         if DATABASE_RECEIVER_NAMES.contains(&ident.as_str()) {
             return true;
         }
-        if ["db_", "database_", "conn_", "connection_", "cursor_", "transaction_"]
-            .iter()
-            .any(|p| ident.starts_with(p))
+        if ["db_", "database_", "conn_", "connection_", "cursor_", "transaction_"].iter().any(|p| ident.starts_with(p))
         {
             return true;
         }
-        if ["_db", "_database", "_conn", "_connection", "_cursor", "_transaction"]
-            .iter()
-            .any(|s| ident.ends_with(s))
-        {
+        if ["_db", "_database", "_conn", "_connection", "_cursor", "_transaction"].iter().any(|s| ident.ends_with(s)) {
             return true;
         }
     }
@@ -338,11 +333,7 @@ fn scan_python_file(path: &Path, relative: &str) -> Vec<Violation> {
     let source = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(_) => {
-            return vec![Violation {
-                path: relative.to_owned(),
-                line: 0,
-                capability: "unscannable_python".into(),
-            }];
+            return vec![Violation { path: relative.to_owned(), line: 0, capability: "unscannable_python".into() }];
         }
     };
     let tokens = tokenize_python(&source);
@@ -447,7 +438,8 @@ fn scan_python_file(path: &Path, relative: &str) -> Vec<Violation> {
                                         TokKind::Ident(name) => {
                                             let mut bound = name.clone();
                                             j += 1;
-                                            if j + 1 < len && matches!(&tokens[j].kind, TokKind::Ident(kw) if kw == "as")
+                                            if j + 1 < len
+                                                && matches!(&tokens[j].kind, TokKind::Ident(kw) if kw == "as")
                                             {
                                                 if let TokKind::Ident(as_name) = &tokens[j + 1].kind {
                                                     bound = as_name.clone();
@@ -500,11 +492,7 @@ fn scan_python_file(path: &Path, relative: &str) -> Vec<Violation> {
         let is_attr = idx > 0 && matches!(tokens[idx - 1].kind, TokKind::Dot);
         if !is_attr {
             if BANNED_CALLS.contains(&name.as_str()) {
-                violations.push(Violation {
-                    path: relative.to_owned(),
-                    line: call_line,
-                    capability: name.clone(),
-                });
+                violations.push(Violation { path: relative.to_owned(), line: call_line, capability: name.clone() });
             }
             continue;
         }
@@ -639,12 +627,8 @@ fn owner_record(path: &Path, kind: &str) -> Value {
             let obj = doc.as_object().ok_or(())?;
             let pid = obj.get("pid").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()).ok_or(())?;
             let host = obj.get("host").and_then(Value::as_str).unwrap_or("").to_owned();
-            let status = obj
-                .get("status")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("unknown")
-                .to_owned();
+            let status =
+                obj.get("status").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("unknown").to_owned();
             Ok((pid, host, status))
         }
     })();
@@ -696,10 +680,8 @@ pub fn cutover_check(project_root: &Path) -> Result<Value, StorageError> {
     }
     let files: BTreeSet<String> = all_violations.iter().map(|v| v.path.clone()).collect();
     let files_vec: Vec<String> = files.into_iter().collect();
-    let violations_json: Vec<Value> = all_violations
-        .iter()
-        .map(|v| json!({"path": v.path, "line": v.line, "capability": v.capability}))
-        .collect();
+    let violations_json: Vec<Value> =
+        all_violations.iter().map(|v| json!({"path": v.path, "line": v.line, "capability": v.capability})).collect();
     let static_ready = all_violations.is_empty();
     let static_boundary = json!({
         "ready": static_ready,

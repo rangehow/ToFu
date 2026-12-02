@@ -148,10 +148,17 @@ fn int_of(value: &SqlValue) -> OpResult<i64> {
 fn sql_str(value: &SqlValue) -> String {
     match value {
         SqlValue::Null => "None".into(),
+        SqlValue::Bool(flag) => {
+            if *flag {
+                "True".into()
+            } else {
+                "False".into()
+            }
+        }
         SqlValue::Integer(integer) => integer.to_string(),
         SqlValue::Real(real) => json::python_float_repr(*real),
         SqlValue::Text(text) => text.clone(),
-        SqlValue::Blob(_) => {
+        SqlValue::Blob(_) | SqlValue::JsonBytes(_) => {
             let text = value.text_or_empty();
             if text.is_empty() {
                 "b''".into()

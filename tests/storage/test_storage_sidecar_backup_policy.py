@@ -6,13 +6,15 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import threading
 import time
 
 import pytest
 
 from lib.storage.errors import StorageError
-from lib.storage_authority_sql import backup_policy, durability
+from lib.storage.supervisor import _resolve_sql_authority_binary
+from lib.storage_authority_sql import durability
 from lib.storage_authority_sql.adapters.sqlite import SQLiteBackend
 from lib.storage_authority_sql.config import SidecarConfig
 
@@ -43,9 +45,40 @@ def _config(tmp_path: Path) -> SidecarConfig:
     )
 
 
-def _allocated_bytes(path: Path) -> int:
-    stat = path.stat()
-    return max(int(stat.st_blocks) * 512, int(stat.st_size))
+def _seed_sqlite_root(tmp_path: Path) -> Path:
+    data_dir = tmp_path / 'data'
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_path / 'logs').mkdir(parents=True, exist_ok=True)
+    db_path = data_dir / 'tofu.db'
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            'PRAGMA journal_mode=WAL;'
+            'CREATE TABLE storage_meta(meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL);'
+            "INSERT INTO storage_meta VALUES ('schema_version', '7');"
+            'CREATE TABLE items(value TEXT);'
+            "INSERT INTO items VALUES ('kept');"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return data_dir
+
+
+def _run_rust_backup(root: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    binary = _resolve_sql_authority_binary()
+    assert binary is not None, 'compiled Rust tofu-sql-authority binary is required'
+    env = os.environ.copy()
+    env['TOFU_STORAGE_FASTPATH'] = 'off'
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        [binary, 'backup', '--root', str(root), '--json'],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def test_backup_checksum_releases_scanned_pages_from_cache(tmp_path, monkeypatch):
@@ -69,163 +102,51 @@ def test_backup_checksum_releases_scanned_pages_from_cache(tmp_path, monkeypatch
     assert calls[0][1:] == (0, 0, 4)
 
 
-def test_capacity_failure_precedes_temporary_copy(tmp_path, monkeypatch):
-    backups = tmp_path / 'backups'
+def test_rust_backup_publishes_verified_manifest_enforces_retention_and_protects_orphans(tmp_path):
+    data_dir = _seed_sqlite_root(tmp_path)
+    backups = data_dir / 'backups'
     backups.mkdir()
-    monkeypatch.setattr(
-        backup_policy.shutil,
-        'disk_usage',
-        lambda _path: type('Usage', (), {'total': 1, 'free': 0})(),
-    )
+    orphan = backups / 'storage-sqlite-orphan.sqlite3'
+    orphan.write_bytes(b'uncommitted copy')
 
-    with pytest.raises(StorageError) as raised:
-        backup_policy.capacity_preflight(backups, 4096)
+    published: list[Path] = []
+    for _ in range(3):
+        result = _run_rust_backup(tmp_path, {'TOFU_STORAGE_SQLITE_BACKUP_RETENTION': '2'})
+        assert result.returncode == 0, result.stderr
+        payload = json.loads(result.stdout)
+        assert payload['ok'] is True
+        artifact = tmp_path / payload['backup']
+        manifest = tmp_path / payload['manifest']
+        assert artifact.is_file() and manifest.is_file()
+        manifest_doc = json.loads(manifest.read_text(encoding='utf-8'))
+        assert manifest_doc['format'] == 'tofu.storage-backup.v1'
+        assert manifest_doc['integrity'] == 'ok'
+        assert manifest_doc['sha256'] == payload['sha256']
+        published.append(artifact)
+        time.sleep(0.02)
 
-    assert raised.value.code == 'database_unavailable'
-    assert list(backups.iterdir()) == []
+    assert not published[0].exists(), 'oldest verified backup should be pruned'
+    assert not published[0].with_name(published[0].name + '.manifest.json').exists()
+    assert published[1].exists() and published[2].exists()
+    assert orphan.read_bytes() == b'uncommitted copy', 'unpublished orphan must not be deleted'
 
 
-def test_capacity_rejects_projected_same_volume_recovery_copy_budget(
-    tmp_path, monkeypatch,
-):
-    data_dir = tmp_path / 'data'
+def test_rust_backup_reclaims_stale_dead_temporaries_and_preserves_live_jobs(tmp_path):
+    data_dir = _seed_sqlite_root(tmp_path)
     backups = data_dir / 'backups'
-    backups.mkdir(parents=True)
-    verified = backups / 'storage-sqlite-20260824T000000Z.sqlite3'
-    verified.write_bytes(b'verified')
-    _publish_fixture_manifest(verified)
-    rollback = data_dir / 'tofu.db.pre-compact-20260824T000000Z'
-    rollback.write_bytes(b'rollback')
-    retained = (
-        backup_policy.verified_backup_inventory(backups)[
-            'total_allocated_bytes']
-        + backup_policy.rollback_artifact_inventory(data_dir)[
-            'total_allocated_bytes']
-    )
-    estimate = 4096
-    monkeypatch.setattr(
-        backup_policy,
-        'recovery_copy_budget_bytes',
-        lambda: retained + estimate - 1,
-        raising=False,
-    )
-
-    with pytest.raises(StorageError, match='recovery-copy budget') as raised:
-        backup_policy.capacity_preflight(backups, estimate)
-
-    assert raised.value.retryable is False
-    assert verified.read_bytes() == b'verified'
-    assert rollback.read_bytes() == b'rollback'
-
-
-def test_capacity_can_plan_zero_copy_verified_backup_rotation(
-    tmp_path, monkeypatch,
-):
-    data_dir = tmp_path / 'data'
-    backups = data_dir / 'backups'
-    backups.mkdir(parents=True)
-    verified = backups / 'storage-sqlite-20260824T000000Z.sqlite3'
-    verified.write_bytes(b'verified')
-    _publish_fixture_manifest(verified)
-    rollback = data_dir / 'tofu.db.pre-compact-20260824T000000Z'
-    rollback.write_bytes(b'rollback')
-    estimate = 4096
-    budget = _allocated_bytes(rollback) + estimate
-    monkeypatch.setenv('TOFU_STORAGE_SQLITE_BACKUP_RETENTION', '2')
-    monkeypatch.setattr(
-        backup_policy,
-        'recovery_copy_budget_bytes',
-        lambda: budget,
-    )
-
-    plan = backup_policy.capacity_preflight(
-        backups,
-        estimate,
-        allow_verified_rotation=True,
-    )
-
-    assert plan['budget_rotation_required'] is True
-    assert plan['retire_verified_artifacts'] == [verified.name]
-    assert plan['peak_projected_recovery_bytes'] > budget
-    assert plan['projected_recovery_bytes'] == budget
-    assert verified.read_bytes() == b'verified'
-    assert rollback.read_bytes() == b'rollback'
-
-
-def test_capacity_rotation_never_retires_the_only_rollback(
-    tmp_path, monkeypatch,
-):
-    data_dir = tmp_path / 'data'
-    backups = data_dir / 'backups'
-    backups.mkdir(parents=True)
-    rollback = data_dir / 'tofu.db.pre-compact-20260824T000000Z'
-    rollback.write_bytes(b'rollback')
-    estimate = 4096
-    monkeypatch.setattr(
-        backup_policy,
-        'recovery_copy_budget_bytes',
-        lambda: _allocated_bytes(rollback) + estimate - 1,
-    )
-
-    with pytest.raises(StorageError, match='recovery-copy budget'):
-        backup_policy.capacity_preflight(
-            backups,
-            estimate,
-            allow_verified_rotation=True,
-        )
-
-    assert rollback.read_bytes() == b'rollback'
-
-
-def test_external_backup_mount_does_not_charge_local_rollback(
-    tmp_path, monkeypatch,
-):
-    data_dir = tmp_path / 'data'
-    backups = data_dir / 'backups'
-    backups.mkdir(parents=True)
-    rollback = data_dir / 'tofu.db.pre-compact-20260824T000000Z'
-    rollback.write_bytes(b'rollback')
-    original_stat = Path.stat
-
-    class ExternalMountStat:
-        def __init__(self, wrapped):
-            self._wrapped = wrapped
-            self.st_dev = wrapped.st_dev + 1
-
-        def __getattr__(self, name):
-            return getattr(self._wrapped, name)
-
-    def stat(path, *args, **kwargs):
-        result = original_stat(path, *args, **kwargs)
-        return ExternalMountStat(result) if path == backups else result
-
-    monkeypatch.setattr(Path, 'stat', stat)
-
-    footprint = backup_policy.recovery_copy_footprint(backups)
-
-    assert footprint['rollback_same_volume'] is False
-    assert footprint['same_volume_rollback_bytes'] == 0
-    assert footprint['retained_recovery_bytes'] == 0
-
-
-def test_stale_jobs_reclaim_only_expired_dead_owner_artifacts(
-    tmp_path, monkeypatch,
-):
-    backups = tmp_path / 'backups'
     backups.mkdir()
-    monkeypatch.setenv('TOFU_STORAGE_SQLITE_BACKUP_TEMP_TTL_SECONDS', '1')
     old = time.time() - 10
 
     dead = backups / '.storage-sqlite-old.sqlite3.tmp-dead'
     dead.write_bytes(b'partial')
-    dead_manifest = backup_policy.job_manifest_path(dead)
+    dead_manifest = backups / f'{dead.name}.job.json'
     dead_manifest.write_text(
         json.dumps({'pid': 999_999_999, 'temporary_path': str(dead)}),
         encoding='utf-8',
     )
     active = backups / '.storage-sqlite-live.sqlite3.tmp-live'
     active.write_bytes(b'partial')
-    active_manifest = backup_policy.job_manifest_path(active)
+    active_manifest = backups / f'{active.name}.job.json'
     active_manifest.write_text(
         json.dumps({'pid': os.getpid(), 'temporary_path': str(active)}),
         encoding='utf-8',
@@ -233,203 +154,44 @@ def test_stale_jobs_reclaim_only_expired_dead_owner_artifacts(
     for path in (dead, dead_manifest, active, active_manifest):
         os.utime(path, (old, old))
 
-    assert backup_policy.reclaim_stale_job_artifacts(backups) == 2
-    assert not dead.exists()
-    assert not dead_manifest.exists()
-    assert active.exists()
-    assert active_manifest.exists()
+    result = _run_rust_backup(tmp_path, {'TOFU_STORAGE_SQLITE_BACKUP_TEMP_TTL_SECONDS': '1'})
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload['ok'] is True
+    assert payload['reclaimed_temp_artifacts'] >= 2
+    assert not dead.exists() and not dead_manifest.exists()
+    assert active.exists() and active_manifest.exists()
 
 
-def test_backup_reclaims_only_proven_stale_retired_owner_temporaries(
-        tmp_path, monkeypatch):
-    data_dir = tmp_path / 'data'
+def test_rust_backup_refuses_when_reserve_bytes_cannot_be_satisfied(tmp_path):
+    data_dir = _seed_sqlite_root(tmp_path)
     backups = data_dir / 'backups'
-    legacy = data_dir / 'db_snapshots'
-    backups.mkdir(parents=True)
-    legacy.mkdir()
-    monkeypatch.setenv('TOFU_STORAGE_SQLITE_BACKUP_TEMP_TTL_SECONDS', '1')
-    old = time.time() - 10
-
-    stale = legacy / (
-        '.tofu-20260820_020019-999999999-deadbeef.sqlite3.tmp-'
-        'f20606d3595847ffb42881363ab9f9ca')
-    stale_journal = Path(f'{stale}-journal')
-    stale_manifested = legacy / (
-        '.tofu-20260820_020018-999999999-deadbeef.sqlite3.tmp-'
-        'f20606d3595847ffb42881363ab9f9c9')
-    stale_manifest = backup_policy.job_manifest_path(stale_manifested)
-    fresh = legacy / (
-        '.tofu-20260820_020020-999999999-deadbeef.sqlite3.tmp-'
-        'f20606d3595847ffb42881363ab9f9cb')
-    live = legacy / (
-        f'.tofu-20260820_020021-{os.getpid()}-deadbeef.sqlite3.tmp-'
-        'f20606d3595847ffb42881363ab9f9cc')
-    near_match = legacy / '.tofu-old.sqlite3.tmp-dead'
-    published = legacy / (
-        'tofu-20260820_020019-999999999-deadbeef.sqlite3')
-    for artifact in (
-            stale, stale_journal, stale_manifested, fresh, live, near_match,
-            published):
-        artifact.write_bytes(artifact.name.encode())
-    stale_manifest.write_text(json.dumps({
-        'pid': 999_999_999,
-        'temporary_path': str(stale_manifested),
-    }), encoding='utf-8')
-    for artifact in (
-            stale, stale_journal, stale_manifested, stale_manifest, live,
-            near_match, published):
-        os.utime(artifact, (old, old))
-
-    assert backup_policy.reclaim_stale_job_artifacts(backups) == 4
-    assert not stale.exists()
-    assert not stale_journal.exists()
-    assert not stale_manifested.exists()
-    assert not stale_manifest.exists()
-    assert fresh.exists(), 'TTL-fresh partial copies remain protected'
-    assert live.exists(), 'a live PID remains authoritative despite old mtime'
-    assert near_match.exists(), 'unrecognized retired-owner names fail closed'
-    assert published.exists(), 'published recovery points are never temporary'
-
-
-def test_retired_snapshot_reclaim_fails_closed_on_ambiguous_sidecars(
-        tmp_path, monkeypatch):
-    data_dir = tmp_path / 'data'
-    backups = data_dir / 'backups'
-    legacy = data_dir / 'db_snapshots'
-    backups.mkdir(parents=True)
-    legacy.mkdir()
-    monkeypatch.setenv('TOFU_STORAGE_SQLITE_BACKUP_TEMP_TTL_SECONDS', '1')
-    old = time.time() - 10
-
-    malformed = legacy / (
-        '.tofu-20260820_020019-999999999-deadbeef.sqlite3.tmp-'
-        'f20606d3595847ffb42881363ab9f9ca')
-    malformed.write_bytes(b'partial')
-    malformed_manifest = backup_policy.job_manifest_path(malformed)
-    malformed_manifest.write_text('{not-json', encoding='utf-8')
-    unsafe = legacy / (
-        '.tofu-20260820_020020-999999999-deadbeef.sqlite3.tmp-'
-        'f20606d3595847ffb42881363ab9f9cb')
-    unsafe.write_bytes(b'partial')
-    outside = tmp_path / 'outside'
-    outside.write_bytes(b'outside')
-    unsafe_companion = Path(f'{unsafe}-journal')
-    unsafe_companion.symlink_to(outside)
-    for artifact in (malformed, malformed_manifest, unsafe):
-        os.utime(artifact, (old, old))
-
-    assert backup_policy.reclaim_stale_job_artifacts(backups) == 0
-    assert malformed.read_bytes() == b'partial'
-    assert malformed_manifest.read_text(encoding='utf-8') == '{not-json'
-    assert unsafe.read_bytes() == b'partial'
-    assert unsafe_companion.is_symlink()
-    assert outside.read_bytes() == b'outside'
-
-
-def test_retention_keeps_two_verified_artifact_manifest_pairs(
-    tmp_path, monkeypatch,
-):
-    backups = tmp_path / 'backups'
     backups.mkdir()
-    monkeypatch.setenv('TOFU_STORAGE_SQLITE_BACKUP_RETENTION', '2')
-    artifacts = []
-    for index in range(3):
-        artifact = backups / f'storage-sqlite-20260824T00000{index}Z.sqlite3'
-        artifact.write_bytes(f'backup-{index}'.encode())
-        manifest = artifact.with_name(artifact.name + '.manifest.json')
-        _publish_fixture_manifest(artifact)
-        os.utime(artifact, (100 + index, 100 + index))
-        artifacts.append(artifact)
-
-    assert backup_policy.prune_verified_backups(
-        backups, preserve=artifacts[-1]) == 1
-    assert not artifacts[0].exists()
-    assert not artifacts[0].with_name(
-        artifacts[0].name + '.manifest.json').exists()
-    assert all(path.exists() for path in artifacts[1:])
-    assert all(
-        path.with_name(path.name + '.manifest.json').exists()
-        for path in artifacts[1:]
+    # Require an impossibly huge free-space reserve so capacity preflight fails
+    # before writing any temporary copy.
+    result = _run_rust_backup(
+        tmp_path,
+        {'TOFU_STORAGE_SQLITE_BACKUP_RESERVE_BYTES': str(1 << 60)},
     )
-    inventory = backup_policy.verified_backup_inventory(backups)
-    assert inventory['count'] == 2
-    assert inventory['excess_count'] == 0
-    assert all(row['manifest_present'] for row in inventory['artifacts'])
-    assert inventory['total_logical_bytes'] == sum(
-        artifact.stat().st_size for artifact in artifacts[1:])
-
-
-def test_deep_clean_rollback_retention_counts_published_point_in_bound(
-        tmp_path, monkeypatch):
-    data_dir = tmp_path / 'data'
-    data_dir.mkdir()
-    monkeypatch.setenv('TOFU_STORAGE_SQLITE_ROLLBACK_RETENTION', '1')
-    artifacts = []
-    for index in range(3):
-        artifact = (
-            data_dir / f'tofu.db.pre-compact-20260824T00000{index}Z')
-        artifact.write_bytes(f'rollback-{index}'.encode())
-        os.utime(artifact, (100 + index, 100 + index))
-        artifacts.append(artifact)
-
-    report = backup_policy.prune_retained_rollbacks(
-        data_dir, preserve=artifacts[0])
-
-    assert report == {
-        'retention_count': 1,
-        'removed': [artifacts[2].name, artifacts[1].name],
-        'errors': [],
-    }
-    assert artifacts[0].exists()
-    assert all(not artifact.exists() for artifact in artifacts[1:])
-    inventory = backup_policy.rollback_artifact_inventory(data_dir)
-    assert inventory['count'] == 1
-    assert inventory['excess_count'] == 0
-    assert inventory['total_logical_bytes'] == len(b'rollback-0')
-    assert inventory['artifacts'][0]['name'] == artifacts[0].name
-
-
-def test_deep_clean_rollback_policy_refuses_unsafe_target_and_caps_override(
-        tmp_path, monkeypatch):
-    data_dir = tmp_path / 'data'
-    data_dir.mkdir()
-    safe = data_dir / 'tofu.db.pre-compact-20260824T000000Z'
-    safe.write_bytes(b'rollback')
-    outside = tmp_path / 'outside'
-    outside.write_bytes(b'outside')
-    symlink = data_dir / 'tofu.db.pre-compact-20260824T000001Z'
-    symlink.symlink_to(outside)
-
-    assert backup_policy.resolve_rollback_artifact(
-        data_dir, safe.name) == safe
-    with pytest.raises(ValueError, match='basename'):
-        backup_policy.resolve_rollback_artifact(data_dir, '../outside')
-    with pytest.raises(ValueError, match='unsafe'):
-        backup_policy.resolve_rollback_artifact(data_dir, symlink.name)
-
-    monkeypatch.setenv('TOFU_STORAGE_SQLITE_ROLLBACK_RETENTION', '999')
-    assert backup_policy.rollback_retention_count() == 4
+    assert result.returncode != 0
+    assert list(backups.iterdir()) == []
 
 
 def test_backup_failure_releases_read_slot_and_concurrency_lease(
     tmp_path, monkeypatch,
 ):
+    from lib.storage_authority_sql.adapters import sqlite as sqlite_adapter
+
     monkeypatch.setenv('TOFU_STORAGE_FASTPATH', 'off')
     backend = SQLiteBackend(_config(tmp_path))
     backend.start()
     try:
-        def reject_capacity(_backups, _estimated_bytes):
+        def reject_open(_path, _deadline_at):
             raise StorageError('database_unavailable', 'no capacity')
 
-        monkeypatch.setattr(
-            'lib.storage_authority_sql.adapters.sqlite.capacity_preflight',
-            reject_capacity,
-        )
-        # The authority's own background readers (started above) may hold a
-        # lease at any moment; the contract is about the backup's own slot.
+        monkeypatch.setattr(sqlite_adapter, '_open_backup_target', reject_open)
         acquire, release = backend._acquire_read, backend._release_read
         held = []
-
         backup_thread = threading.get_ident()
 
         def acquire_tracked(deadline_at):
@@ -473,99 +235,8 @@ def test_concurrent_full_backup_fails_fast(tmp_path, monkeypatch):
         backend.close()
 
 
-def _publish_fixture_manifest(artifact):
-    import hashlib
-    payload = artifact.read_bytes()
-    manifest = artifact.with_name(artifact.name + '.manifest.json')
-    manifest.write_text(json.dumps({
-        'format': 'tofu.storage-backup.v1', 'backend': 'sqlite',
-        'artifact': artifact.name, 'bytes': len(payload),
-        'sha256': hashlib.sha256(payload).hexdigest(), 'integrity': 'ok',
-    }))
-
-
-@pytest.mark.parametrize('invalid_kind', [
-    'missing-manifest', 'malformed-manifest', 'symlink',
-    'oversized-manifest', 'wrong-size',
-])
-def test_unpublished_artifact_does_not_displace_a_verified_recovery_point(
-    tmp_path, monkeypatch, invalid_kind,
-):
-    monkeypatch.setenv('TOFU_STORAGE_SQLITE_BACKUP_RETENTION', '2')
-    old = tmp_path / 'storage-sqlite-old.sqlite3'
-    new = tmp_path / 'storage-sqlite-new.sqlite3'
-    for stamp, artifact in [(100, old), (200, new)]:
-        artifact.write_bytes(b'verified database')
-        _publish_fixture_manifest(artifact)
-        os.utime(artifact, (stamp, stamp))
-    orphan = tmp_path / 'storage-sqlite-orphan.sqlite3'
-    if invalid_kind == 'symlink':
-        target = tmp_path / 'external'
-        target.write_bytes(b'external')
-        orphan.symlink_to(target)
-    else:
-        orphan.write_bytes(b'uncommitted copy')
-        if invalid_kind == 'malformed-manifest':
-            orphan.with_name(orphan.name + '.manifest.json').write_text('{broken')
-        elif invalid_kind in {'oversized-manifest', 'wrong-size'}:
-            _publish_fixture_manifest(orphan)
-            manifest = orphan.with_name(orphan.name + '.manifest.json')
-            payload = json.loads(manifest.read_text())
-            if invalid_kind == 'oversized-manifest':
-                payload['padding'] = 'x' * (16 * 1024)
-            else:
-                payload['bytes'] += 1
-            manifest.write_text(json.dumps(payload))
-    os.utime(orphan, (300, 300))
-    assert backup_policy.prune_verified_backups(tmp_path, preserve=new) == 0
-    assert old.exists() and new.exists() and orphan.exists()
-
-
-def test_capacity_rotation_never_claims_unpublished_bytes_are_reclaimable(tmp_path, monkeypatch):
-    orphan = tmp_path / 'storage-sqlite-orphan.sqlite3'
-    orphan.write_bytes(b'unverified copy')
-    monkeypatch.setattr(backup_policy, 'recovery_copy_budget_bytes', lambda: 4096)
-    with pytest.raises(StorageError, match='budget exceeded'):
-        backup_policy.capacity_preflight(tmp_path, 4096, allow_verified_rotation=True)
-    assert orphan.read_bytes() == b'unverified copy'
-
-
-def test_retention_refuses_unpublished_preserve_before_deleting_any_backup(tmp_path):
-    old = tmp_path / 'storage-sqlite-old.sqlite3'
-    old.write_bytes(b'old verified copy')
-    _publish_fixture_manifest(old)
-    new = tmp_path / 'storage-sqlite-new.sqlite3'
-    new.write_bytes(b'not published')
-    with pytest.raises(StorageError, match='published recovery point'):
-        backup_policy.prune_verified_backups(tmp_path, preserve=new)
-    assert old.read_bytes() == b'old verified copy'
-    assert new.read_bytes() == b'not published'
-
-
-def test_rotation_reserves_unpublished_bytes_before_selecting_verified_copies(tmp_path, monkeypatch):
-    orphan = tmp_path / 'storage-sqlite-orphan.sqlite3'
-    orphan.write_bytes(b'uncommitted')
-    os.utime(orphan, (100, 100))
-    old = tmp_path / 'storage-sqlite-old.sqlite3'
-    old.write_bytes(b'previous published copy')
-    _publish_fixture_manifest(old)
-    os.utime(old, (200, 200))
-    budget = _allocated_bytes(orphan) + 4096
-    monkeypatch.setattr(backup_policy, 'recovery_copy_budget_bytes', lambda: budget)
-    plan = backup_policy.capacity_preflight(tmp_path, 4096, allow_verified_rotation=True)
-    assert plan['retire_verified_artifacts'] == [old.name]
-    assert plan['projected_recovery_bytes'] == budget
-    assert orphan.exists() and old.exists()  # admission never performs deletion
-
-
 def test_backup_target_connection_arms_deadline_handler_and_busy_timeout(tmp_path):
-    """The copied backup's integrity_check must stay interruptible.
-
-    A bare target connection let PRAGMA integrity_check run far past the
-    client deadline while holding _backup_lock, an RPC slot, and a read-pool
-    slot. The shared opener installs the deadline progress handler plus a
-    busy_timeout before any statement runs on the target.
-    """
+    """The copied backup's integrity_check must stay interruptible."""
     from lib.storage_authority_sql.adapters import sqlite as sqlite_adapter
 
     target = tmp_path / 'target.sqlite3'
@@ -659,66 +330,3 @@ def test_backup_verification_abort_releases_lock_slot_and_artifacts(
             (tmp_path / 'data' / 'backups').glob('storage-sqlite-*'))
     finally:
         backend.close()
-
-
-def _live_job_with_stale_temporary(backups: Path) -> tuple[Path, Path]:
-    temporary = backups / '.storage-sqlite-live.sqlite3.tmp-live'
-    temporary.write_bytes(b'partial')
-    manifest = backup_policy.write_job_manifest(
-        temporary, source=backups / 'tofu.db', state='verifying')
-    old = time.time() - 10
-    os.utime(temporary, (old, old))
-    return temporary, manifest
-
-
-def test_a_live_job_manifest_replaced_during_reclaim_protects_its_temporary(
-    tmp_path, monkeypatch,
-):
-    # On the FUSE data root an open racing os.replace sees ENOENT: the
-    # manifest looked absent and a live job's temporary copy was deleted.
-    from tests.support.replace_window import ReplaceWindow
-    backups = tmp_path / 'backups'
-    backups.mkdir()
-    monkeypatch.setenv('TOFU_STORAGE_SQLITE_BACKUP_TEMP_TTL_SECONDS', '1')
-    temporary, manifest = _live_job_with_stale_temporary(backups)
-    payload = json.loads(manifest.read_text(encoding='utf-8'))
-    window = ReplaceWindow(monkeypatch, str(manifest))
-    window.run_writer(lambda: durability.write_json_durable(manifest, payload))
-
-    removed = window.read_during_gap(
-        lambda: backup_policy.reclaim_stale_job_artifacts(backups))
-
-    assert removed == 0
-    assert temporary.exists() and manifest.exists()
-
-
-def test_a_job_manifest_is_published_under_its_lock(tmp_path, monkeypatch):
-    from tests.support.replace_window import ReplaceWindow
-    backups = tmp_path / 'backups'
-    backups.mkdir()
-    temporary, manifest = _live_job_with_stale_temporary(backups)
-    window = ReplaceWindow(monkeypatch, str(manifest))
-    window.run_writer(lambda: durability.write_json_durable(manifest, {'state': 'other'}))
-
-    window.read_during_gap(lambda: backup_policy.write_job_manifest(
-        temporary, source=backups / 'tofu.db', state='published'))
-
-    assert json.loads(manifest.read_text(encoding='utf-8'))['state'] == 'published'
-
-
-def test_job_cleanup_and_reclaim_leave_no_manifest_lock_behind(tmp_path, monkeypatch):
-    backups = tmp_path / 'backups'
-    backups.mkdir()
-    finished, _ = _live_job_with_stale_temporary(backups)
-    backup_policy.cleanup_job_artifacts(finished)
-    assert list(backups.iterdir()) == []
-
-    monkeypatch.setenv('TOFU_STORAGE_SQLITE_BACKUP_TEMP_TTL_SECONDS', '1')
-    dead, manifest = _live_job_with_stale_temporary(backups)
-    payload = {**json.loads(manifest.read_text(encoding='utf-8')), 'pid': 999_999_999}
-    backup_policy.write_job_manifest(dead, source=backups / 'tofu.db', state='copying',
-                                     extra={'pid': payload['pid']})
-    old = time.time() - 10
-    os.utime(manifest, (old, old))
-    backup_policy.reclaim_stale_job_artifacts(backups)
-    assert list(backups.iterdir()) == []

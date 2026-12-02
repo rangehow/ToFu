@@ -9,8 +9,9 @@ import sqlite3
 
 import pytest
 
-from lib.storage_authority_sql.cutover import (
+from scripts.activate_sqlite_cutover import (
     AUTHORITY_FILE,
+    CUTOVER_LOCK_DIR,
     SQLiteCutoverError,
     activate_candidate,
     pg_history_exists,
@@ -116,90 +117,47 @@ def test_activation_requires_both_human_approval_and_live_read_only(tmp_path):
             owner_approved=True, source_still_read_only=False)
 
 
-def test_lock_released_between_contention_and_age_probe_reports_contention(
-        tmp_path, monkeypatch):
-    import lib.storage_authority_sql.cutover as cutover
-
+def test_lock_contention_refuses_concurrent_cutover_and_preserves_candidate(
+        tmp_path):
     candidate, report = _candidate_and_report(tmp_path)
-    lock = tmp_path / cutover.CUTOVER_LOCK_DIR
-    real_mkdir = Path.mkdir
-
-    def _held_then_released(self, *args, **kwargs):
-        # The other cutover held the lock at mkdir time and released it before
-        # this process could stat it for the stale-age hint.
-        if self == lock:
-            raise FileExistsError(str(self))
-        return real_mkdir(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, 'mkdir', _held_then_released)
-    with pytest.raises(SQLiteCutoverError, match='another SQLite cutover holds'):
-        activate_candidate(
-            candidate=candidate, report_path=report,
-            canonical_path=tmp_path / 'tofu.db', data_dir=tmp_path,
-            owner_approved=True, source_still_read_only=True)
-    assert candidate.is_file()
+    lock = tmp_path / CUTOVER_LOCK_DIR
+    lock.mkdir()
+    try:
+        with pytest.raises(SQLiteCutoverError, match='another SQLite cutover holds'):
+            activate_candidate(
+                candidate=candidate, report_path=report,
+                canonical_path=tmp_path / 'tofu.db', data_dir=tmp_path,
+                owner_approved=True, source_still_read_only=True)
+        assert candidate.is_file()
+    finally:
+        lock.rmdir()
 
 
-def test_activation_failure_restores_candidate_and_old_fallback(
-        tmp_path, monkeypatch):
-    import lib.storage_authority_sql.cutover as cutover
-
+def test_marker_cleanup_failure_never_re_attests_stale_fallback(tmp_path):
     candidate, report = _candidate_and_report(tmp_path)
     canonical = tmp_path / 'tofu.db'
     canonical.write_bytes(b'old fallback')
+    # Place a directory where the authority marker file must be renamed onto so
+    # atomic marker replacement fails AND marker unlink cannot remove it. The
+    # fail-closed guard must never swap the stale fallback back beneath an
+    # undeletable marker path.
+    marker_dir = tmp_path / AUTHORITY_FILE
+    marker_dir.mkdir()
+    try:
+        with pytest.raises(SQLiteCutoverError, match='rollback was incomplete'):
+            activate_candidate(
+                candidate=candidate, report_path=report,
+                canonical_path=canonical, data_dir=tmp_path,
+                owner_approved=True, source_still_read_only=True)
 
-    def _fail_marker(*_args, **_kwargs):
-        raise OSError('injected marker fsync failure')
-
-    monkeypatch.setattr(cutover, '_atomic_json', _fail_marker)
-    with pytest.raises(OSError, match='injected marker'):
-        cutover.activate_candidate(
-            candidate=candidate, report_path=report,
-            canonical_path=canonical, data_dir=tmp_path,
-            owner_approved=True, source_still_read_only=True)
-
-    assert candidate.is_file()
-    assert canonical.read_bytes() == b'old fallback'
-    assert not (tmp_path / AUTHORITY_FILE).exists()
-    assert not list(tmp_path.glob('tofu.db.pre-pg-archive-*'))
-
-
-def test_marker_cleanup_failure_never_re_attests_stale_fallback(
-        tmp_path, monkeypatch):
-    import lib.storage_authority_sql.cutover as cutover
-
-    candidate, report = _candidate_and_report(tmp_path)
-    canonical = tmp_path / 'tofu.db'
-    canonical.write_bytes(b'old fallback')
-    marker_path = tmp_path / AUTHORITY_FILE
-
-    def _half_write_marker(path, _value):
-        path.write_text('{"incomplete": true}', encoding='utf-8')
-        raise OSError('injected post-rename marker failure')
-
-    real_unlink = Path.unlink
-
-    def _refuse_marker_unlink(path, *args, **kwargs):
-        if path == marker_path:
-            raise OSError('injected marker cleanup failure')
-        return real_unlink(path, *args, **kwargs)
-
-    monkeypatch.setattr(cutover, '_atomic_json', _half_write_marker)
-    monkeypatch.setattr(Path, 'unlink', _refuse_marker_unlink)
-    with pytest.raises(SQLiteCutoverError, match='rollback was incomplete'):
-        cutover.activate_candidate(
-            candidate=candidate, report_path=report,
-            canonical_path=canonical, data_dir=tmp_path,
-            owner_approved=True, source_still_read_only=True)
-
-    # The new verified DB remains canonical; the stale fallback remains a
-    # separate archive. They are never swapped beneath an undeletable marker.
-    assert not candidate.exists()
-    assert sqlite3.connect(canonical).execute(
-        'SELECT value FROM items').fetchone()[0] == 'kept'
-    archives = list(tmp_path.glob('tofu.db.pre-pg-archive-*'))
-    assert len(archives) == 1
-    assert archives[0].read_bytes() == b'old fallback'
+        assert not candidate.exists()
+        assert sqlite3.connect(canonical).execute(
+            'SELECT value FROM items').fetchone()[0] == 'kept'
+        archives = list(tmp_path.glob('tofu.db.pre-pg-archive-*'))
+        assert len(archives) == 1
+        assert archives[0].read_bytes() == b'old fallback'
+    finally:
+        marker_dir.rmdir()
 
 
 def test_pg_history_probe_is_bounded_and_detects_cluster(tmp_path):

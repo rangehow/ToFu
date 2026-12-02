@@ -430,10 +430,17 @@ const WORKER_LEASE_MAX_NOW_MS: i64 = 9_223_372_036_854_475_000;
 fn column_str(value: &SqlValue) -> String {
     match value {
         SqlValue::Null => "None".into(),
+        SqlValue::Bool(flag) => {
+            if *flag {
+                "True".into()
+            } else {
+                "False".into()
+            }
+        }
         SqlValue::Integer(integer) => integer.to_string(),
         SqlValue::Real(real) => crate::json::python_float_repr(*real),
         SqlValue::Text(text) => text.clone(),
-        SqlValue::Blob(bytes) => format!("b{:?}", String::from_utf8_lossy(bytes)),
+        SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => format!("b{:?}", String::from_utf8_lossy(bytes)),
     }
 }
 

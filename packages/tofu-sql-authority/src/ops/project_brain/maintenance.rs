@@ -214,8 +214,17 @@ pub fn rebuild(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     }))
 }
 
-/// `_table_exists` (SQLite).
+/// `_table_exists` (SQLite / PostgreSQL).
 fn table_exists(session: &Session<'_>, table_name: &str) -> OpResult<bool> {
+    if session.backend == "postgres" {
+        return Ok(session
+            .fetch_one(
+                "SELECT 1 AS present FROM information_schema.tables \
+                 WHERE table_schema = current_schema() AND table_name = ?",
+                &params![table_name],
+            )?
+            .is_some());
+    }
     Ok(session
         .fetch_one("SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name=?", &params![table_name])?
         .is_some())

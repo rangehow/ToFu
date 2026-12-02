@@ -741,7 +741,11 @@ pub(super) fn delete_exact(session: &Session<'_>, payload: &Payload) -> OpResult
     rec.insert("disposition".into(), Value::String(disposition.to_owned()));
     update_lifecycle(session, &rec)?;
 
-    let run_selector = "CASE WHEN json_valid(CAST(value_json AS TEXT)) THEN json_extract(CAST(value_json AS TEXT), '$.binding.swarmRunId') END";
+    let run_selector = if session.backend == "postgres" {
+        "(value_json -> 'binding' ->> 'swarmRunId')"
+    } else {
+        "CASE WHEN json_valid(CAST(value_json AS TEXT)) THEN json_extract(CAST(value_json AS TEXT), '$.binding.swarmRunId') END"
+    };
     let rows = session.fetch_all(
         &format!(
             "SELECT record_key, value_json, version FROM storage_records WHERE namespace = '{SWARM_MAILBOX_NAMESPACE}' \
@@ -797,11 +801,23 @@ pub(super) fn guard_legacy_delete(session: &Session<'_>, swarm_key: &str) -> OpR
     if key_has_lifecycle(session, swarm_key)? {
         return fail("database_conflict", "Swarm key requires exact-run teardown");
     }
-    let key_selector = "CASE WHEN json_valid(CAST(value_json AS TEXT)) THEN json_extract(CAST(value_json AS TEXT), '$.binding.swarmKey') END";
-    let disposed_pred = format!(
-        "namespace = '{SWARM_MAILBOX_NAMESPACE}' AND \
-         (CASE WHEN json_valid(CAST(value_json AS TEXT)) THEN json_extract(CAST(value_json AS TEXT), '$.{SWARM_MAILBOX_DISPOSITION_FIELD}') END) IS NOT NULL"
-    );
+    let (key_selector, disposed_pred) = if session.backend == "postgres" {
+        (
+            "(value_json -> 'binding' ->> 'swarmKey')",
+            format!(
+                "namespace = '{SWARM_MAILBOX_NAMESPACE}' AND \
+                 ((value_json ->> '{SWARM_MAILBOX_DISPOSITION_FIELD}')) IS NOT NULL"
+            ),
+        )
+    } else {
+        (
+            "CASE WHEN json_valid(CAST(value_json AS TEXT)) THEN json_extract(CAST(value_json AS TEXT), '$.binding.swarmKey') END",
+            format!(
+                "namespace = '{SWARM_MAILBOX_NAMESPACE}' AND \
+                 (CASE WHEN json_valid(CAST(value_json AS TEXT)) THEN json_extract(CAST(value_json AS TEXT), '$.{SWARM_MAILBOX_DISPOSITION_FIELD}') END) IS NOT NULL"
+            ),
+        )
+    };
     if session
         .fetch_one(
             &format!("SELECT 1 AS present FROM storage_records WHERE {disposed_pred} AND ({key_selector}) = ? LIMIT 1"),

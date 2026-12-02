@@ -48,9 +48,7 @@ fn table_columns(connection: &Connection, table: &str) -> Result<BTreeSet<String
     let mut stmt = connection
         .prepare(&format!("PRAGMA table_info(\"{quoted}\")"))
         .map_err(|e| map_failure(Failure::Sqlite(e), false))?;
-    let rows = stmt
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|e| map_failure(Failure::Sqlite(e), false))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1)).map_err(|e| map_failure(Failure::Sqlite(e), false))?;
     let mut cols = BTreeSet::new();
     for item in rows {
         cols.insert(item.map_err(|e| map_failure(Failure::Sqlite(e), false))?);
@@ -78,9 +76,11 @@ fn probe_locations(connection: &Connection, conv_id: &str) -> Result<Vec<Value>,
             }
             let quoted_col = column.replace('"', "\"\"");
             let count: i64 = connection
-                .query_row(&format!("SELECT count(*) FROM \"{quoted_table}\" WHERE \"{quoted_col}\" = ?"), [conv_id], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    &format!("SELECT count(*) FROM \"{quoted_table}\" WHERE \"{quoted_col}\" = ?"),
+                    [conv_id],
+                    |r| r.get(0),
+                )
                 .map_err(|e| map_failure(Failure::Sqlite(e), false))?;
             if count > 0 {
                 hits.push(format!("{column}: {count} row(s)"));
@@ -110,7 +110,9 @@ fn load_conversation_document(
     let owner = match user_id {
         Some(uid) => uid,
         None => {
-            let row = map_op(session.fetch_one("SELECT user_id FROM storage_conversations WHERE id = ?", &[SqlValue::from(conv_id)]))?;
+            let row = map_op(
+                session.fetch_one("SELECT user_id FROM storage_conversations WHERE id = ?", &[SqlValue::from(conv_id)]),
+            )?;
             let Some(row) = row else {
                 return Ok(None);
             };
@@ -211,8 +213,15 @@ fn load_attempt_errors(connection: &Connection, conv_id: &str) -> Result<Vec<Val
         let error_val = SqlValue::from(row.get_ref(3).unwrap_or(rusqlite::types::ValueRef::Null));
         let error_text = match error_val {
             SqlValue::Null => String::new(),
+            SqlValue::Bool(b) => {
+                if b {
+                    "True".to_owned()
+                } else {
+                    "False".to_owned()
+                }
+            }
             SqlValue::Text(s) => s,
-            SqlValue::Blob(b) => String::from_utf8_lossy(&b).into_owned(),
+            SqlValue::Blob(b) | SqlValue::JsonBytes(b) => String::from_utf8_lossy(&b).into_owned(),
             SqlValue::Integer(n) => n.to_string(),
             SqlValue::Real(f) => f.to_string(),
         };

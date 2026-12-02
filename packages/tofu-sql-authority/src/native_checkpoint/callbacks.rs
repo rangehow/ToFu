@@ -91,7 +91,7 @@ fn validate_value(owner: u64, value: &Value, task: &str, maximum: usize) -> OpRe
 
 fn decode_envelope(tenant: u64, owner: u64, raw: &SqlValue, task: &str, maximum: usize) -> OpResult<Value> {
     let bytes = match raw {
-        SqlValue::Blob(bytes) => bytes.as_slice(),
+        SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => bytes.as_slice(),
         SqlValue::Text(text) => text.as_bytes(),
         _ => return Err(refuse_integrity()),
     };

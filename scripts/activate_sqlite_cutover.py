@@ -14,7 +14,9 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -22,13 +24,108 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from lib.storage_authority_sql import offline_maintenance as _PG_TOOLING  # noqa: E402
-from lib.storage_authority_sql.cutover import (  # noqa: E402
-    SQLiteCutoverError,
-    activate_candidate,
-    validate_candidate,
-)
+from lib.storage.supervisor import _resolve_sql_authority_binary  # noqa: E402
+
+AUTHORITY_FILE = '.tofu_sqlite_authority.json'
+CUTOVER_LOCK_DIR = '.tofu_sqlite_cutover.lock'
 _MAX_SECRET_BYTES = 16 * 1024
+
+
+class SQLiteCutoverError(RuntimeError):
+    """Raised when migration evidence is incomplete or activation is unsafe."""
+
+
+def _run_rust_cutover(args: list[str]) -> dict:
+    binary = _resolve_sql_authority_binary()
+    if binary is None:
+        raise SQLiteCutoverError(
+            'SQLite cutover requires the compiled Rust tofu-sql-authority '
+            'binary; build packages/tofu-sql-authority or place '
+            'tofu-sql-authority on PATH')
+    completed = subprocess.run(
+        [binary, 'sqlite-cutover', *args, '--json'],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        message = completed.stderr.strip() or completed.stdout.strip()
+        try:
+            payload = json.loads(message)
+            if isinstance(payload, dict) and payload.get('message'):
+                message = str(payload['message'])
+        except ValueError:
+            pass
+        raise SQLiteCutoverError(message or 'SQLite cutover command failed')
+    try:
+        parsed = json.loads(completed.stdout)
+    except ValueError as exc:
+        raise SQLiteCutoverError(
+            f'invalid JSON from tofu-sql-authority sqlite-cutover: {exc}'
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise SQLiteCutoverError(
+            'unexpected response shape from tofu-sql-authority sqlite-cutover')
+    return parsed
+
+
+def validate_candidate(
+    candidate: str | os.PathLike[str],
+    report_path: str | os.PathLike[str],
+    data_dir: str | os.PathLike[str],
+) -> dict:
+    return _run_rust_cutover([
+        'validate',
+        '--candidate', str(candidate),
+        '--report', str(report_path),
+        '--data-dir', str(data_dir),
+    ])
+
+
+def activate_candidate(
+    *,
+    candidate: str | os.PathLike[str],
+    report_path: str | os.PathLike[str],
+    canonical_path: str | os.PathLike[str],
+    data_dir: str | os.PathLike[str],
+    owner_approved: bool,
+    source_still_read_only: bool,
+) -> dict:
+    args = [
+        'activate',
+        '--candidate', str(candidate),
+        '--report', str(report_path),
+        '--canonical', str(canonical_path),
+        '--data-dir', str(data_dir),
+    ]
+    if owner_approved:
+        args.append('--owner-approved')
+    if source_still_read_only:
+        args.append('--source-still-read-only')
+    return _run_rust_cutover(args)
+
+
+def validate_authority_marker(
+    db_path: str | os.PathLike[str],
+    data_dir: str | os.PathLike[str],
+) -> dict:
+    return _run_rust_cutover([
+        'verify-marker',
+        '--db', str(db_path),
+        '--data-dir', str(data_dir),
+    ])
+
+
+def pg_history_exists(
+    pgdata: str | os.PathLike[str],
+    data_dir: str | os.PathLike[str],
+) -> bool:
+    result = _run_rust_cutover([
+        'pg-history',
+        '--pgdata', str(pgdata),
+        '--data-dir', str(data_dir),
+    ])
+    return bool(result.get('pg_history_exists'))
 
 
 def _dsn_uses_verified_tls(dsn: str) -> bool:
@@ -70,32 +167,16 @@ def _read_dsn_secret(path: str | os.PathLike[str]) -> str:
 
 
 def _pg_quiescence(dsn: str) -> dict:
-    connection = _PG_TOOLING.open_postgres_tool_connection(
-        dsn,
-        connect_timeout=10,
-        application_name='tofu-sqlite-cutover-check',
-    )
-    connection.autocommit = True
+    # Pass the DSN via a private 0600 file rather than process argv.
+    fd, tmp_name = tempfile.mkstemp(prefix='.tofu-pg-quiescence-', suffix='.dsn')
+    tmp_path = Path(tmp_name)
     try:
-        with connection.cursor() as cursor:
-            cursor.execute('SHOW default_transaction_read_only')
-            read_only = str(cursor.fetchone()[0]).strip().lower() == 'on'
-            cursor.execute("""
-                SELECT pid, application_name, state
-                  FROM pg_stat_activity
-                 WHERE datname=current_database()
-                   AND pid <> pg_backend_pid()
-                   AND backend_type='client backend'
-                 ORDER BY pid
-            """)
-            peers = [tuple(row) for row in cursor.fetchall()]
-        return {
-            'default_transaction_read_only': read_only,
-            'other_client_sessions': len(peers),
-            'peer_sample': peers[:10],
-        }
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(dsn)
+        return _run_rust_cutover(['pg-quiescence', '--dsn-file', str(tmp_path)])
     finally:
-        connection.close()
+        tmp_path.unlink(missing_ok=True)
 
 
 def _parser() -> argparse.ArgumentParser:

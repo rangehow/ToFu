@@ -31,10 +31,17 @@ pub fn now_ms() -> i64 {
 pub fn py_str(value: &SqlValue) -> String {
     match value {
         SqlValue::Null => "None".into(),
+        SqlValue::Bool(flag) => {
+            if *flag {
+                "True".into()
+            } else {
+                "False".into()
+            }
+        }
         SqlValue::Integer(integer) => integer.to_string(),
         SqlValue::Real(real) => json::python_float_repr(*real),
         SqlValue::Text(text) => text.clone(),
-        SqlValue::Blob(bytes) => format!("b{:?}", String::from_utf8_lossy(bytes)),
+        SqlValue::Blob(bytes) | SqlValue::JsonBytes(bytes) => format!("b{:?}", String::from_utf8_lossy(bytes)),
     }
 }
 

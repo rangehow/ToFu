@@ -137,3 +137,94 @@ def test_no_candidate_preserves_default_discovery(tmp_path, monkeypatch):
     monkeypatch.setattr(supervisor, '_bundled_tofudb_candidates', lambda: [default])
     monkeypatch.setattr(supervisor, '_advise_tofudb_engine_staleness', lambda _: None)
     assert supervisor._resolve_tofudb_binary() == str(default)
+
+
+def test_build_stages_and_caches_companion_rust_binaries(tmp_path, monkeypatch):
+    from contextlib import contextmanager, nullcontext
+
+    checkout = tmp_path / 'checkout'
+    for crate_rel, bin_name in (
+        ('packages/tofu-sql-authority', 'tofu-sql-authority'),
+        ('packages/tofu-agent-core', 'tofu-agent-core-cli'),
+    ):
+        src_dir = checkout / crate_rel / 'src'
+        src_dir.mkdir(parents=True)
+        (checkout / crate_rel / 'Cargo.toml').write_text(f'[package]\nname = "{bin_name}"\n')
+        (src_dir / 'main.rs').write_text('fn main() {}\n')
+    contracts = checkout / 'contracts'
+    contracts.mkdir()
+    (contracts / 'events_v1.json').write_text('{"version": 1}\n')
+    (contracts / 'sql_authority_schema_v1.json').write_text('{"version": 1}\n')
+
+    cargo_calls: list[tuple[list[str], dict]] = []
+
+    def fake_run(command, *, cwd, env, check):
+        assert check is True
+        cargo_calls.append((list(command), dict(env)))
+        bin_name = command[command.index('--bin') + 1]
+        target_dir = Path(env['CARGO_TARGET_DIR'])
+        built = target_dir / 'release' / checkout_tasks._exe_name(bin_name)
+        built.parent.mkdir(parents=True, exist_ok=True)
+        built.write_bytes(f'binary:{bin_name}:{len(cargo_calls)}'.encode())
+        built.chmod(0o755)
+        return SimpleNamespace(returncode=0)
+
+    @contextmanager
+    def fake_lock(_path):
+        yield
+
+    fake_engines = SimpleNamespace(
+        _prepare_lock=fake_lock,
+        _preparation_budget=lambda _: nullcontext(),
+        PREPARATION_TOTAL_TIMEOUT_SECONDS=1200,
+        resolve_cargo_source=lambda env, root=None: SimpleNamespace(
+            cargo='/synthetic/cargo',
+            environment={'PATH': '/synthetic/bin'},
+        ),
+    )
+
+    monkeypatch.setattr(checkout_tasks.subprocess, 'run', fake_run)
+    build_root = tmp_path / 'cache'
+
+    # First run: cache miss for both companions -> builds and stages both.
+    first = checkout_tasks.ensure_companion_binaries(checkout, build_root, {'PATH': '/usr/bin'}, fake_engines)
+    assert len(cargo_calls) == 2
+    assert first['tofu-sql-authority']['cached'] is False
+    assert first['tofu-agent-core-cli']['cached'] is False
+    sql_bin = checkout / 'packages/tofu-sql-authority/target/release' / checkout_tasks._exe_name('tofu-sql-authority')
+    agent_bin = checkout / 'packages/tofu-agent-core/target/release' / checkout_tasks._exe_name('tofu-agent-core-cli')
+    assert sql_bin.is_file() and os.access(sql_bin, os.X_OK)
+    assert agent_bin.is_file() and os.access(agent_bin, os.X_OK)
+
+    # Second run in a fresh detached checkout with identical sources: cache hit, 0 cargo runs!
+    sql_bin.unlink()
+    agent_bin.unlink()
+    second = checkout_tasks.ensure_companion_binaries(checkout, build_root, {'PATH': '/usr/bin'}, fake_engines)
+    assert len(cargo_calls) == 2, 'matching source fingerprint must reuse cached artifacts'
+    assert second['tofu-sql-authority']['cached'] is True
+    assert second['tofu-agent-core-cli']['cached'] is True
+    assert second['tofu-sql-authority']['source_sha256'] == first['tofu-sql-authority']['source_sha256']
+    assert second['tofu-agent-core-cli']['source_sha256'] == first['tofu-agent-core-cli']['source_sha256']
+    assert sql_bin.is_file() and agent_bin.is_file()
+
+    # Modifying a contract input invalidates only the affected companion cache.
+    (contracts / 'events_v1.json').write_text('{"version": 2}\n')
+    third = checkout_tasks.ensure_companion_binaries(checkout, build_root, {'PATH': '/usr/bin'}, fake_engines)
+    assert len(cargo_calls) == 3
+    assert third['tofu-sql-authority']['cached'] is True
+    assert third['tofu-agent-core-cli']['cached'] is False
+    assert third['tofu-agent-core-cli']['source_sha256'] != first['tofu-agent-core-cli']['source_sha256']
+
+
+def test_companion_staging_skips_absent_crates_in_historical_checkouts(tmp_path):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def fake_lock(_path):
+        yield
+
+    fake_engines = SimpleNamespace(_prepare_lock=fake_lock)
+    checkout = tmp_path / 'historical-checkout'
+    checkout.mkdir()
+    report = checkout_tasks.ensure_companion_binaries(checkout, tmp_path / 'cache', {}, fake_engines)
+    assert report == {}

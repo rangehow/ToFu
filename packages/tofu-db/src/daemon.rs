@@ -231,8 +231,7 @@ pub(crate) fn run_pack_adoption_driver(
     let mut hot_sample = crate::fsync_stats::foreground_hotness_sampler();
     while !stopping.load(Ordering::Acquire) {
         if crate::fsync_stats::defer_background_work(&mut hot_sample) {
-            let backlog = database
-                .lock()
+            let backlog = crate::authority_admission::lock_authority_notifying(&database)
                 .ok()
                 .and_then(|guard| {
                     guard.writer_engine().ok().and_then(|engine| {
@@ -251,7 +250,7 @@ pub(crate) fn run_pack_adoption_driver(
             }
         }
         let mut prepared = {
-            let mut guard = match database.lock() {
+            let mut guard = match crate::authority_admission::lock_authority_notifying(&database) {
                 Ok(guard) => guard,
                 Err(_) => return,
             };
@@ -281,7 +280,7 @@ pub(crate) fn run_pack_adoption_driver(
         // of waiting for it; the stop's WAL retirement keeps those payloads.
         prepared.cancel_on(Arc::clone(&stopping));
         let outcome = crate::engine::publish_prepared_pack_adoption(&mut prepared);
-        let mut guard = match database.lock() {
+        let mut guard = match crate::authority_admission::lock_authority_notifying(&database) {
             Ok(guard) => guard,
             Err(_) => return,
         };
@@ -333,7 +332,7 @@ pub(crate) fn run_rotation_driver(
             let waiting = crate::fsync_stats::StageTimer::diagnostic(
                 crate::fsync_stats::STAGE_ROTATION_PREPARE_WAIT,
             );
-            let mut guard = match database.lock() {
+            let mut guard = match crate::authority_admission::lock_authority_notifying(&database) {
                 Ok(guard) => guard,
                 Err(_) => return,
             };
@@ -385,7 +384,7 @@ pub(crate) fn run_rotation_driver(
         let waiting = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_ROTATION_INSTALL_WAIT,
         );
-        let mut guard = match database.lock() {
+        let mut guard = match crate::authority_admission::lock_authority_notifying(&database) {
             Ok(guard) => guard,
             Err(_) => return,
         };
@@ -398,10 +397,11 @@ pub(crate) fn run_rotation_driver(
         let result = match publication {
             Ok(crate::engine::RotationPublication::Prepared(prepared)) => {
                 let outcome = crate::engine::publish_rotation_publication(&prepared);
-                let mut guard = match database.lock() {
-                    Ok(guard) => guard,
-                    Err(_) => return,
-                };
+                let mut guard =
+                    match crate::authority_admission::lock_authority_notifying(&database) {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
                 let _hold = crate::authority_watch::AuthorityHoldTimer::start("rotation.install");
                 guard.finish_rotation_publication(prepared, outcome)
             }

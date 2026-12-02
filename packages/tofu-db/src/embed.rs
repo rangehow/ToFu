@@ -214,6 +214,7 @@ impl EmbeddedRuntime {
 
         let authority_uuid = authority.authority_uuid();
         let foreground_admissions = authority.foreground_admissions();
+        let authority_admission = authority.authority_admission();
         let canonical_json_cache = Some(authority.canonical_json_cache_observer());
         let decoded_chunk_cache = Some(authority.decoded_chunk_cache_observer());
         authority.configure_blob_codecs(config.resource_budget.snapshot)?;
@@ -397,7 +398,7 @@ impl EmbeddedRuntime {
             dispatch_bindings: crate::server::StorageV2Bindings {
                 checkpoint_control: None,
                 worker_control: Some((worker_control, config.scope)),
-                authority_admission: Arc::default(),
+                authority_admission,
                 published_queries: Some(published_queries),
                 published_search,
                 authority_gc_budget: AuthorityGarbageCollectionBudget::from_resource_budget(

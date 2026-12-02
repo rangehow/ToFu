@@ -56,8 +56,8 @@ fn poisoned(name: &str) -> io::Error {
 fn try_authority<'a>(
     authority: &'a Arc<Mutex<AuthorityDatabase>>,
     metrics: &mut TurnSearchWorkerMetrics,
-) -> io::Result<Option<std::sync::MutexGuard<'a, AuthorityDatabase>>> {
-    match authority.try_lock() {
+) -> io::Result<Option<crate::authority_admission::NotifyingAuthorityGuard<'a>>> {
+    match crate::authority_admission::try_lock_authority_notifying(authority) {
         Ok(database) => Ok(Some(database)),
         Err(TryLockError::WouldBlock) => {
             metrics.foreground_deferrals = metrics.foreground_deferrals.saturating_add(1);

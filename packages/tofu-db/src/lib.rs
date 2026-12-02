@@ -165,6 +165,7 @@ pub mod semantic;
 pub mod semantic_executor;
 pub mod sequencer;
 pub mod server;
+mod store_format;
 pub mod stream;
 mod swarm;
 mod task_result;

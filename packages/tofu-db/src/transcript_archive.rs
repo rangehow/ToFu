@@ -732,12 +732,14 @@ fn seal_one_conversation(
     conversation_id: &str,
 ) -> io::Result<bool> {
     let replica = {
-        let guard = database.try_lock().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "archive seal replica hold contended",
-            )
-        })?;
+        let guard = crate::authority_admission::try_lock_authority_notifying(database).map_err(
+            |_| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "archive seal replica hold contended",
+                )
+            },
+        )?;
         let _hold = crate::authority_watch::AuthorityHoldTimer::probe("archive.capture");
         guard.build_preparation_replica()?
     };
@@ -746,12 +748,14 @@ fn seal_one_conversation(
         return Ok(false);
     };
     drop(replica);
-    let mut guard = database.try_lock().map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "archive seal publish hold contended",
-        )
-    })?;
+    let mut guard = crate::authority_admission::try_lock_authority_notifying(database).map_err(
+        |_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "archive seal publish hold contended",
+            )
+        },
+    )?;
     let _hold = crate::authority_watch::AuthorityHoldTimer::probe("archive.publish");
     guard.commit(prepared.transaction)?;
     if crate::request_profile::enabled() {

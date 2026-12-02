@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::blob::{self, BlobRef};
-use crate::block::{BlockId, BlockStore, WalBlockLoc, DEFAULT_BLOCK_CACHE_BYTES};
+use crate::block::{BlockId, BlockStore, SegmentSummary, WalBlockLoc, DEFAULT_BLOCK_CACHE_BYTES};
 use crate::control::{
     control_path, read_control_state, write_control_state, ControlState, CONTROL_FILE_NAME,
 };
@@ -58,6 +58,9 @@ use crate::cow_btree::{
 };
 use crate::crypto::EncryptionKey;
 use crate::error::{EngineError, Result};
+use crate::maintenance::{
+    MaintenanceSignal, MaintenanceStats, MaintenanceWorker, WAL_ROTATION_BYTES,
+};
 use crate::scope::{validate_identifier, Scope};
 use crate::vfs::{
     read_file_all, write_file_atomic, OpenRequest, ReadOnlyShadowVfs, RealVfs, Vfs, VfsFile,
@@ -78,6 +81,13 @@ pub struct EngineConfig {
     pub encryption_key: Option<EncryptionKey>,
     /// Bounded in-memory block cache budget in bytes.
     pub block_cache_bytes: usize,
+    /// Enables automatic background WAL checkpointing, `.pseg` packing, and GC
+    /// whenever uncheckpointed WAL bytes exceed [`WAL_ROTATION_BYTES`] (`16 MiB`).
+    ///
+    /// Defaults to `false` so deterministic simulations and tests retain exact
+    /// step-by-step control over WAL rotation; opt in explicitly via
+    /// [`EngineConfig::with_auto_maintenance`] for long-running production stores.
+    pub auto_maintenance: bool,
 }
 
 impl Default for EngineConfig {
@@ -86,7 +96,16 @@ impl Default for EngineConfig {
             durability: Durability::Strict,
             encryption_key: None,
             block_cache_bytes: DEFAULT_BLOCK_CACHE_BYTES,
+            auto_maintenance: false,
         }
+    }
+}
+
+impl EngineConfig {
+    /// Enables or disables automatic background maintenance.
+    pub fn with_auto_maintenance(mut self, enabled: bool) -> Self {
+        self.auto_maintenance = enabled;
+        self
     }
 }
 
@@ -229,27 +248,29 @@ pub struct SalvageReport {
 // ============================================================================
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct BranchDirectoryManifest {
-    branches: Vec<BranchInfo>,
+pub(crate) struct BranchDirectoryManifest {
+    pub(crate) branches: Vec<BranchInfo>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct RegisteredBlob {
-    scope: Scope,
-    blob_id: BlockId,
-    total_bytes: u64,
-    sha256: [u8; 32],
+pub(crate) struct RegisteredBlob {
+    pub(crate) scope: Scope,
+    pub(crate) blob_id: BlockId,
+    pub(crate) total_bytes: u64,
+    pub(crate) sha256: [u8; 32],
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct SnapshotDirectoryManifest {
-    pins: Vec<SnapshotPinInfo>,
-    blobs: Vec<RegisteredBlob>,
+pub(crate) struct SnapshotDirectoryManifest {
+    pub(crate) pins: Vec<SnapshotPinInfo>,
+    pub(crate) blobs: Vec<RegisteredBlob>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct SegmentManifest {
-    segments: Vec<String>,
+pub(crate) struct SegmentManifest {
+    pub(crate) segments: Vec<String>,
+    #[serde(default)]
+    pub(crate) summaries: Vec<SegmentSummary>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -563,12 +584,12 @@ impl WriteTx {
 // ============================================================================
 
 #[derive(Clone, Debug, Default)]
-struct EngineState {
-    branches: BTreeMap<(Scope, String), BranchInfo>,
-    snapshot_pins: BTreeMap<(Scope, String), SnapshotPinInfo>,
-    blobs: BTreeMap<(Scope, BlockId), RegisteredBlob>,
-    current_seq: u64,
-    wal_tip_hash: [u8; 32],
+pub(crate) struct EngineState {
+    pub(crate) branches: BTreeMap<(Scope, String), BranchInfo>,
+    pub(crate) snapshot_pins: BTreeMap<(Scope, String), SnapshotPinInfo>,
+    pub(crate) blobs: BTreeMap<(Scope, BlockId), RegisteredBlob>,
+    pub(crate) current_seq: u64,
+    pub(crate) wal_tip_hash: [u8; 32],
 }
 
 impl EngineState {
@@ -845,22 +866,30 @@ struct PendingQueueState {
     pending: VecDeque<QueuedWrite>,
 }
 
-struct WriterRuntime {
-    wal: Wal,
-    control: ControlState,
-    durability: Durability,
-    encryption_key: Option<EncryptionKey>,
+pub(crate) struct WriterRuntime {
+    pub(crate) wal: Wal,
+    pub(crate) control: ControlState,
+    pub(crate) durability: Durability,
+    pub(crate) encryption_key: Option<EncryptionKey>,
+}
+
+pub(crate) struct EngineCore {
+    pub(crate) data_dir: PathBuf,
+    pub(crate) vfs: Arc<dyn Vfs>,
+    pub(crate) block_store: Arc<BlockStore>,
+    pub(crate) state: RwLock<EngineState>,
+    pub(crate) writer: Mutex<WriterRuntime>,
+    commit_queue: Mutex<PendingQueueState>,
+    active_roots: Arc<ActiveRootRegistry>,
+    maintenance_signal: Option<Arc<MaintenanceSignal>>,
 }
 
 /// Standalone pure-Rust embedded storage engine.
 pub struct TofuEngine {
-    data_dir: PathBuf,
-    vfs: Arc<dyn Vfs>,
-    block_store: Arc<BlockStore>,
-    state: RwLock<EngineState>,
-    writer: Mutex<WriterRuntime>,
-    commit_queue: Mutex<PendingQueueState>,
-    active_roots: Arc<ActiveRootRegistry>,
+    // Dropped FIRST so the background maintenance daemon joins cleanly
+    // BEFORE `core` drops and BEFORE `_lock_file` releases the OS advisory lock.
+    _maintenance: Option<MaintenanceWorker>,
+    pub(crate) core: Arc<EngineCore>,
     _lock_file: Box<dyn VfsFile>,
 }
 
@@ -887,8 +916,8 @@ impl TofuEngine {
         config: EngineConfig,
     ) -> Result<(Self, OpenRecoveryMeta)> {
         let dir_existed = vfs.exists(data_dir)?;
-        vfs.create_dir_all(data_dir)?;
         if !dir_existed {
+            vfs.create_dir_all(data_dir)?;
             vfs.sync_directory(data_dir)?;
             if let Some(parent) = data_dir.parent() {
                 if !parent.as_os_str().is_empty() && vfs.exists(parent)? {
@@ -899,7 +928,11 @@ impl TofuEngine {
 
         // Acquire exclusive advisory store lock.
         let lock_path = data_dir.join(LOCK_FILE_NAME);
-        let lock_existed = vfs.exists(&lock_path)?;
+        let lock_existed = if dir_existed {
+            vfs.exists(&lock_path)?
+        } else {
+            false
+        };
         let lock_file = vfs.open(&lock_path, OpenRequest::read_write_create())?;
         lock_file.lock_exclusive().map_err(|e| {
             EngineError::StoreLocked(format!("{}: {e}", lock_path.display()))
@@ -922,17 +955,21 @@ impl TofuEngine {
             }
         };
 
-        // Open BlockStore discovering all `.pseg` files first so we can read
-        // `active_segments_manifest_id` even if it was packed into a segment.
-        let block_store = Arc::new(BlockStore::open(
-            Arc::clone(&vfs),
-            data_dir,
-            config.encryption_key.clone(),
-            config.block_cache_bytes,
-            None,
-        )?);
+        let maintenance_signal = if config.auto_maintenance {
+            Some(Arc::new(MaintenanceSignal::new()))
+        } else {
+            None
+        };
 
         if is_new {
+            let block_store = Arc::new(BlockStore::open(
+                Arc::clone(&vfs),
+                data_dir,
+                config.encryption_key.clone(),
+                config.block_cache_bytes,
+                Some(&[]),
+            )?);
+
             let wal = Wal::create_fresh(
                 vfs.as_ref(),
                 data_dir,
@@ -945,7 +982,7 @@ impl TofuEngine {
             block_store.bind_active_wal(wal.generation(), wal.file_handle());
             write_control_state(vfs.as_ref(), data_dir, &control)?;
 
-            let engine = Self {
+            let core = Arc::new(EngineCore {
                 data_dir: data_dir.to_path_buf(),
                 vfs,
                 block_store,
@@ -958,6 +995,13 @@ impl TofuEngine {
                 }),
                 commit_queue: Mutex::new(PendingQueueState::default()),
                 active_roots: Arc::new(ActiveRootRegistry::default()),
+                maintenance_signal: maintenance_signal.clone(),
+            });
+            let maintenance = spawn_maintenance_if_enabled(&core, &maintenance_signal, 0)?;
+
+            let engine = Self {
+                _maintenance: maintenance,
+                core,
                 _lock_file: lock_file,
             };
             return Ok((
@@ -970,13 +1014,31 @@ impl TofuEngine {
             ));
         }
 
-        // Existing store: bind active packed segments to CONTROL's authoritative manifest.
+        // Existing store fast cold-open: skip eager `blocks/` and `segments/` scans
+        // and load active `.pseg` files directly from CONTROL's authenticated manifest.
+        let block_store = Arc::new(BlockStore::open_existing_fast(
+            Arc::clone(&vfs),
+            data_dir,
+            config.encryption_key.clone(),
+            config.block_cache_bytes,
+        ));
+
         if let Some(seg_manifest_id) = control.active_segments_manifest_id {
-            let raw = block_store.get_block(&seg_manifest_id)?;
+            let raw = match block_store.get_block(&seg_manifest_id) {
+                Ok(bytes) => bytes,
+                Err(EngineError::BlockNotFound(_)) => {
+                    // Fallback when the manifest block itself was packed into a `.pseg`.
+                    block_store.discover_segments()?;
+                    block_store.get_block(&seg_manifest_id)?
+                }
+                Err(err) => return Err(err),
+            };
             let manifest: SegmentManifest = serde_json::from_slice(&raw).map_err(|e| {
                 EngineError::Corruption(format!("corrupt segment manifest: {e}"))
             })?;
-            block_store.reload_segments(&manifest.segments)?;
+            block_store.load_segments_with_summaries(&manifest.segments, &manifest.summaries)?;
+        } else if control.checkpoint_sequence > 0 {
+            block_store.discover_segments()?;
         }
 
         // Load checkpointed directories.
@@ -1030,6 +1092,7 @@ impl TofuEngine {
             config.encryption_key.clone(),
         )?;
 
+        let initial_wal_bytes = wal_rec.wal.write_offset();
         let active_wal_gen = wal_rec.wal.generation();
         block_store.bind_active_wal(active_wal_gen, wal_rec.wal.file_handle());
 
@@ -1048,7 +1111,7 @@ impl TofuEngine {
         engine_state.current_seq = wal_rec.recovered_seq;
         engine_state.wal_tip_hash = wal_rec.tip_hash;
 
-        let engine = Self {
+        let core = Arc::new(EngineCore {
             data_dir: data_dir.to_path_buf(),
             vfs,
             block_store,
@@ -1061,6 +1124,13 @@ impl TofuEngine {
             }),
             commit_queue: Mutex::new(PendingQueueState::default()),
             active_roots: Arc::new(ActiveRootRegistry::default()),
+            maintenance_signal: maintenance_signal.clone(),
+        });
+        let maintenance = spawn_maintenance_if_enabled(&core, &maintenance_signal, initial_wal_bytes)?;
+
+        let engine = Self {
+            _maintenance: maintenance,
+            core,
             _lock_file: lock_file,
         };
 
@@ -1076,12 +1146,26 @@ impl TofuEngine {
 
     /// Returns this store's immutable UUID.
     pub fn store_uuid(&self) -> Uuid {
-        self.writer.lock().control.store_uuid
+        self.core.writer.lock().control.store_uuid
     }
 
     /// Returns the store's current monotonic WAL sequence number.
     pub fn current_sequence(&self) -> u64 {
-        self.state.read().current_seq
+        self.core.state.read().current_seq
+    }
+
+    /// Returns telemetry counters for automatic background maintenance.
+    pub fn maintenance_stats(&self) -> MaintenanceStats {
+        self.core
+            .maintenance_signal
+            .as_ref()
+            .map(|sig| sig.stats())
+            .unwrap_or_default()
+    }
+
+    /// Returns the current byte length of the active uncheckpointed WAL file.
+    pub fn wal_size_bytes(&self) -> u64 {
+        self.core.wal_size_bytes()
     }
 
     // ------------------------------------------------------------------------
@@ -1113,7 +1197,7 @@ impl TofuEngine {
             }
         }
 
-        match self.submit_group_write(GroupWriteRequest::CreateBranch {
+        match self.core.submit_group_write(GroupWriteRequest::CreateBranch {
             scope: scope.clone(),
             name: name.to_string(),
             from,
@@ -1127,13 +1211,13 @@ impl TofuEngine {
     pub fn get_branch(&self, scope: &Scope, name: &str) -> Result<BranchInfo> {
         scope.validate()?;
         validate_identifier("branch name", name)?;
-        self.state.read().resolve_branch(scope, name)
+        self.core.state.read().resolve_branch(scope, name)
     }
 
     /// Lists all branches visible in `scope` (always including `"main"`), sorted by name.
     pub fn list_branches(&self, scope: &Scope) -> Result<Vec<BranchInfo>> {
         scope.validate()?;
-        let st = self.state.read();
+        let st = self.core.state.read();
         let mut out: BTreeMap<String, BranchInfo> = BTreeMap::new();
         out.insert(MAIN_BRANCH.to_string(), virtual_main_branch(scope));
         for ((s, name), info) in &st.branches {
@@ -1152,7 +1236,7 @@ impl TofuEngine {
             return Err(EngineError::CannotDeleteMainBranch);
         }
 
-        match self.submit_group_write(GroupWriteRequest::DeleteBranch {
+        match self.core.submit_group_write(GroupWriteRequest::DeleteBranch {
             scope: scope.clone(),
             name: name.to_string(),
             expected_gen,
@@ -1170,10 +1254,10 @@ impl TofuEngine {
     pub fn begin_read(&self, scope: &Scope, branch_name: &str) -> Result<ReadSnapshot> {
         scope.validate()?;
         validate_identifier("branch name", branch_name)?;
-        let info = self.state.read().resolve_branch(scope, branch_name)?;
-        let pin = self.active_roots.pin(info.root_block_id);
+        let info = self.core.state.read().resolve_branch(scope, branch_name)?;
+        let pin = self.core.active_roots.pin(info.root_block_id);
         Ok(ReadSnapshot {
-            block_store: Arc::clone(&self.block_store),
+            block_store: Arc::clone(&self.core.block_store),
             root: info.root_block_id,
             branch_generation: info.generation,
             _pin: pin,
@@ -1184,14 +1268,14 @@ impl TofuEngine {
     pub fn begin_tx(&self, scope: &Scope, branch_name: &str) -> Result<WriteTx> {
         scope.validate()?;
         validate_identifier("branch name", branch_name)?;
-        let info = self.state.read().resolve_branch(scope, branch_name)?;
-        let pin = self.active_roots.pin(info.root_block_id);
+        let info = self.core.state.read().resolve_branch(scope, branch_name)?;
+        let pin = self.core.active_roots.pin(info.root_block_id);
         Ok(WriteTx {
             scope: scope.clone(),
             branch_name: branch_name.to_string(),
             base_generation: info.generation,
             base_root: info.root_block_id,
-            block_store: Arc::clone(&self.block_store),
+            block_store: Arc::clone(&self.core.block_store),
             _pin: pin,
             writes: BTreeMap::new(),
             point_reads: BTreeMap::new(),
@@ -1208,8 +1292,9 @@ impl TofuEngine {
         // Pre-compute COW B+Tree pages & sealed block envelopes OUTSIDE the commit
         // lock so concurrent workers on distinct branches scale across CPU cores!
         let precomputed = if !tx.writes.is_empty() {
-            let staged = cow_btree::apply_batch_staged(&self.block_store, tx.base_root, &tx.writes)?;
-            let prepared_blocks = self.prepare_blocks_for_wal(staged.new_blocks)?;
+            let staged =
+                cow_btree::apply_batch_staged(&self.core.block_store, tx.base_root, &tx.writes)?;
+            let prepared_blocks = self.core.prepare_blocks_for_wal(staged.new_blocks)?;
             Some(PrecomputedCommit {
                 expected_root: tx.base_root,
                 new_root: staged.new_root,
@@ -1219,12 +1304,860 @@ impl TofuEngine {
             None
         };
 
-        match self.submit_group_write(GroupWriteRequest::CommitTx {
+        match self.core.submit_group_write(GroupWriteRequest::CommitTx {
             tx: Box::new(tx),
             precomputed,
         }) {
             GroupWriteReply::CommitTx(res) => res,
             _ => unreachable!("mismatched group write reply for CommitTx"),
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Structural Diff & 3-Way Merge
+    // ------------------------------------------------------------------------
+
+    /// Computes a structural COW diff between `from_branch` and `to_branch` in `scope`,
+    /// skipping identical subtrees in O(1).
+    pub fn diff_branches(
+        &self,
+        scope: &Scope,
+        from_branch: &str,
+        to_branch: &str,
+    ) -> Result<(Vec<TreeDiff>, DiffStats)> {
+        scope.validate()?;
+        validate_identifier("from_branch", from_branch)?;
+        validate_identifier("to_branch", to_branch)?;
+
+        let (left_root, right_root, _p1, _p2) = {
+            let st = self.core.state.read();
+            let left = st.resolve_branch(scope, from_branch)?;
+            let right = st.resolve_branch(scope, to_branch)?;
+            let p1 = self.core.active_roots.pin(left.root_block_id);
+            let p2 = self.core.active_roots.pin(right.root_block_id);
+            (left.root_block_id, right.root_block_id, p1, p2)
+        };
+
+        cow_btree::diff_trees(&self.core.block_store, left_root, right_root)
+    }
+
+    /// Performs a 3-way structural COW merge from `src_branch` into `dst_branch` in `scope`.
+    pub fn merge_branch(
+        &self,
+        scope: &Scope,
+        src_branch: &str,
+        dst_branch: &str,
+        policy: ConflictPolicy,
+    ) -> Result<MergeOutcome> {
+        scope.validate()?;
+        validate_identifier("src_branch", src_branch)?;
+        validate_identifier("dst_branch", dst_branch)?;
+
+        match self.core.submit_group_write(GroupWriteRequest::MergeBranch {
+            scope: scope.clone(),
+            src_branch: src_branch.to_string(),
+            dst_branch: dst_branch.to_string(),
+            policy,
+        }) {
+            GroupWriteReply::MergeBranch(res) => res,
+            _ => unreachable!("mismatched group write reply for MergeBranch"),
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Point-in-Time Snapshot Pins (Time-Travel)
+    // ------------------------------------------------------------------------
+
+    /// Pins the current immutable root of `branch_name` under `pin_id` for time-travel reads.
+    pub fn create_snapshot_pin(
+        &self,
+        scope: &Scope,
+        pin_id: &str,
+        branch_name: &str,
+    ) -> Result<SnapshotPinInfo> {
+        scope.validate()?;
+        validate_identifier("snapshot pin id", pin_id)?;
+        validate_identifier("branch name", branch_name)?;
+
+        // Fast read-lock pre-check (avoids entering commit queue on idempotent pin checks!).
+        if self
+            .core
+            .state
+            .read()
+            .snapshot_pins
+            .contains_key(&(scope.clone(), pin_id.to_string()))
+        {
+            return Err(EngineError::SnapshotPinAlreadyExists {
+                scope: scope.to_string(),
+                pin_id: pin_id.to_string(),
+            });
+        }
+
+        match self
+            .core
+            .submit_group_write(GroupWriteRequest::CreateSnapshotPin {
+                scope: scope.clone(),
+                pin_id: pin_id.to_string(),
+                branch_name: branch_name.to_string(),
+            }) {
+            GroupWriteReply::CreateSnapshotPin(res) => res,
+            _ => unreachable!("mismatched group write reply for CreateSnapshotPin"),
+        }
+    }
+
+    /// Opens a lock-free [`ReadSnapshot`] for a previously created snapshot pin.
+    pub fn open_snapshot_pin(&self, scope: &Scope, pin_id: &str) -> Result<ReadSnapshot> {
+        scope.validate()?;
+        validate_identifier("snapshot pin id", pin_id)?;
+        let st = self.core.state.read();
+        let pin = st
+            .snapshot_pins
+            .get(&(scope.clone(), pin_id.to_string()))
+            .ok_or_else(|| EngineError::SnapshotPinNotFound {
+                scope: scope.to_string(),
+                pin_id: pin_id.to_string(),
+            })?;
+        let active_pin = self.core.active_roots.pin(pin.root_block_id);
+        Ok(ReadSnapshot {
+            block_store: Arc::clone(&self.core.block_store),
+            root: pin.root_block_id,
+            branch_generation: 0,
+            _pin: active_pin,
+        })
+    }
+
+    /// Lists all active snapshot pins in `scope`, sorted by `pin_id`.
+    pub fn list_snapshot_pins(&self, scope: &Scope) -> Result<Vec<SnapshotPinInfo>> {
+        scope.validate()?;
+        let st = self.core.state.read();
+        Ok(st
+            .snapshot_pins
+            .iter()
+            .filter(|((s, _), _)| s == scope)
+            .map(|(_, info)| info.clone())
+            .collect())
+    }
+
+    /// Releases a snapshot pin so unreferenced blocks become eligible for GC.
+    pub fn release_snapshot_pin(&self, scope: &Scope, pin_id: &str) -> Result<()> {
+        scope.validate()?;
+        validate_identifier("snapshot pin id", pin_id)?;
+
+        match self
+            .core
+            .submit_group_write(GroupWriteRequest::ReleaseSnapshotPin {
+                scope: scope.clone(),
+                pin_id: pin_id.to_string(),
+            }) {
+            GroupWriteReply::ReleaseSnapshotPin(res) => res,
+            _ => unreachable!("mismatched group write reply for ReleaseSnapshotPin"),
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Content-Addressed Chunked Blobs (Auto-Tracked for GC & Multi-Tenant)
+    // ------------------------------------------------------------------------
+
+    /// Stores `data` as content-addressed 1 MiB chunks + manifest and registers
+    /// it in `scope` for GC tracking and cross-branch/cross-session deduplication.
+    pub fn put_blob(&self, scope: &Scope, data: &[u8]) -> Result<BlobRef> {
+        scope.validate()?;
+        // Write & sync chunks + manifest block BEFORE logging to WAL!
+        let blob_ref = blob::put_blob(&self.core.block_store, data)?;
+
+        if self
+            .core
+            .state
+            .read()
+            .blobs
+            .contains_key(&(scope.clone(), blob_ref.id))
+        {
+            return Ok(blob_ref);
+        }
+
+        let record = RegisteredBlob {
+            scope: scope.clone(),
+            blob_id: blob_ref.id,
+            total_bytes: blob_ref.total_bytes,
+            sha256: blob_ref.sha256,
+        };
+        match self
+            .core
+            .submit_group_write(GroupWriteRequest::RegisterBlob { record })
+        {
+            GroupWriteReply::RegisterBlob(res) => res?,
+            _ => unreachable!("mismatched group write reply for RegisterBlob"),
+        }
+        Ok(blob_ref)
+    }
+
+    /// Reads and SHA-256 verifies a blob registered in `scope`.
+    pub fn get_blob(&self, scope: &Scope, blob_id: &BlockId) -> Result<Option<Vec<u8>>> {
+        scope.validate()?;
+        let owned = self
+            .core
+            .state
+            .read()
+            .blobs
+            .contains_key(&(scope.clone(), *blob_id));
+        if !owned {
+            return Ok(None);
+        }
+        Ok(Some(blob::get_blob(&self.core.block_store, blob_id)?))
+    }
+
+    /// Reads only the [`BlobRef`] manifest for a blob registered in `scope`.
+    pub fn get_blob_ref(&self, scope: &Scope, blob_id: &BlockId) -> Result<Option<BlobRef>> {
+        scope.validate()?;
+        let owned = self
+            .core
+            .state
+            .read()
+            .blobs
+            .contains_key(&(scope.clone(), *blob_id));
+        if !owned {
+            return Ok(None);
+        }
+        Ok(Some(blob::get_blob_ref(&self.core.block_store, blob_id)?))
+    }
+
+    /// Deregisters a blob in `scope` so its unique chunks can be reclaimed by GC.
+    pub fn delete_blob(&self, scope: &Scope, blob_id: &BlockId) -> Result<bool> {
+        scope.validate()?;
+        if !self
+            .core
+            .state
+            .read()
+            .blobs
+            .contains_key(&(scope.clone(), *blob_id))
+        {
+            return Ok(false);
+        }
+        match self.core.submit_group_write(GroupWriteRequest::DeleteBlob {
+            scope: scope.clone(),
+            blob_id: *blob_id,
+        }) {
+            GroupWriteReply::DeleteBlob(res) => res,
+            _ => unreachable!("mismatched group write reply for DeleteBlob"),
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Sync, Checkpoint, Segment Packing & Exact Mark-and-Sweep GC
+    // ------------------------------------------------------------------------
+
+    /// Explicitly flushes active WAL writes to durable storage (useful under `Durability::Normal`).
+    pub fn sync(&self) -> Result<()> {
+        let writer = self.core.writer.lock();
+        writer.wal.sync()
+    }
+
+    /// Materializes current branch/snapshot/segment manifests, rotates the WAL,
+    /// and writes the next alternating `CONTROL` superblock slot.
+    pub fn checkpoint(&self) -> Result<CheckpointReport> {
+        self.core.checkpoint()
+    }
+
+    /// Packs loose and WAL-resident content-addressed blocks into an immutable
+    /// `.pseg` segment, checkpoints `CONTROL`'s segment manifest, and removes the
+    /// now-packed loose files.
+    pub fn pack_segments(&self) -> Result<PackReport> {
+        self.core.pack_segments()
+    }
+
+    /// Exact mark-and-sweep garbage collection across ALL live branches (including
+    /// 3-way merge-base roots), ALL snapshot pins, ALL open in-memory snapshots,
+    /// ALL registered blobs, and `CONTROL` manifest blocks.
+    pub fn collect_garbage(&self) -> Result<GcReport> {
+        self.core.collect_garbage()
+    }
+
+    // ------------------------------------------------------------------------
+    // Incremental Backup & Restore
+    // ------------------------------------------------------------------------
+
+    /// Performs a crash-safe incremental backup into `target_dir` using [`RealVfs`].
+    ///
+    /// Immutable content-addressed `.blk` and `.pseg` files already present in
+    /// `target_dir` are skipped without re-copying.
+    pub fn backup_incremental(&self, target_dir: impl AsRef<Path>) -> Result<BackupReport> {
+        self.backup_incremental_with_vfs(target_dir.as_ref(), Arc::new(RealVfs::new()))
+    }
+
+    /// Performs an incremental backup into `target_dir` on `target_vfs`.
+    pub fn backup_incremental_with_vfs(
+        &self,
+        target_dir: &Path,
+        target_vfs: Arc<dyn Vfs>,
+    ) -> Result<BackupReport> {
+        let mut writer = self.core.writer.lock();
+        // Checkpoint so backup captures a clean, self-contained CONTROL + empty WAL + blocks/segments.
+        self.core.checkpoint_locked(&mut writer)?;
+
+        target_vfs.create_dir_all(&target_dir.join("blocks"))?;
+        target_vfs.create_dir_all(&target_dir.join("segments"))?;
+        target_vfs.sync_directory(&target_dir.join("blocks"))?;
+        target_vfs.sync_directory(&target_dir.join("segments"))?;
+        target_vfs.sync_directory(target_dir)?;
+
+        let mut report = BackupReport {
+            store_uuid: writer.control.store_uuid,
+            control_generation: writer.control.generation,
+            durable_sequence: writer.control.durable_sequence,
+            blocks_copied: 0,
+            blocks_skipped: 0,
+            segments_copied: 0,
+            segments_skipped: 0,
+            bytes_copied: 0,
+            bytes_skipped: 0,
+        };
+
+        // 1. Copy only missing immutable loose blocks.
+        let mut created_buckets: BTreeSet<String> = BTreeSet::new();
+        for (bucket, file_name, src_path) in self.core.block_store.list_loose_files()? {
+            let dst_bucket = target_dir.join("blocks").join(&bucket);
+            if !target_vfs.exists(&dst_bucket)? {
+                target_vfs.create_dir_all(&dst_bucket)?;
+                created_buckets.insert(bucket.clone());
+            }
+            let dst_path = dst_bucket.join(&file_name);
+            let src_len = self.core.vfs.metadata(&src_path)?.len;
+            if target_vfs.exists(&dst_path)? && target_vfs.metadata(&dst_path)?.len == src_len {
+                report.blocks_skipped += 1;
+                report.bytes_skipped += src_len;
+                continue;
+            }
+            let bytes = read_file_all(self.core.vfs.as_ref(), &src_path)?;
+            write_file_atomic(target_vfs.as_ref(), &dst_path, &bytes)?;
+            report.blocks_copied += 1;
+            report.bytes_copied += bytes.len() as u64;
+        }
+        if !created_buckets.is_empty() {
+            target_vfs.sync_directory(&target_dir.join("blocks"))?;
+        }
+
+        // 2. Copy only missing immutable active packed segments.
+        for (seg_name, src_path) in self.core.block_store.list_active_segment_files() {
+            let dst_path = target_dir.join("segments").join(&seg_name);
+            let src_len = self.core.vfs.metadata(&src_path)?.len;
+            if target_vfs.exists(&dst_path)? && target_vfs.metadata(&dst_path)?.len == src_len {
+                report.segments_skipped += 1;
+                report.bytes_skipped += src_len;
+                continue;
+            }
+            let bytes = read_file_all(self.core.vfs.as_ref(), &src_path)?;
+            write_file_atomic(target_vfs.as_ref(), &dst_path, &bytes)?;
+            report.segments_copied += 1;
+            report.bytes_copied += bytes.len() as u64;
+        }
+
+        // 3. Copy active WAL file.
+        let wal_name = Wal::file_name(writer.control.wal_generation);
+        let src_wal = self.core.data_dir.join(&wal_name);
+        let wal_bytes = read_file_all(self.core.vfs.as_ref(), &src_wal)?;
+        write_file_atomic(target_vfs.as_ref(), &target_dir.join(&wal_name), &wal_bytes)?;
+        report.bytes_copied += wal_bytes.len() as u64;
+
+        // 4. Copy CONTROL last (atomic commit point of the backup!).
+        let ctrl_bytes = read_file_all(self.core.vfs.as_ref(), &control_path(&self.core.data_dir))?;
+        let control_blake3_hex = blake3::hash(&ctrl_bytes).to_hex().to_string();
+        write_file_atomic(target_vfs.as_ref(), &control_path(target_dir), &ctrl_bytes)?;
+        report.bytes_copied += ctrl_bytes.len() as u64;
+
+        // 5. Write human-readable backup manifest.
+        let manifest = BackupManifestFile {
+            store_uuid: report.store_uuid,
+            control_generation: report.control_generation,
+            durable_sequence: report.durable_sequence,
+            control_blake3_hex,
+            blocks_copied: report.blocks_copied,
+            blocks_skipped: report.blocks_skipped,
+            segments_copied: report.segments_copied,
+            segments_skipped: report.segments_skipped,
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| {
+            EngineError::BackupError(format!("serialize backup manifest failed: {e}"))
+        })?;
+        write_file_atomic(
+            target_vfs.as_ref(),
+            &target_dir.join(BACKUP_MANIFEST_NAME),
+            &manifest_bytes,
+        )?;
+
+        Ok(report)
+    }
+
+    /// Verifies `backup_dir` offline (read-only!) and restores a clean runnable
+    /// store into empty `target_dir`.
+    pub fn restore_backup(
+        backup_dir: impl AsRef<Path>,
+        target_dir: impl AsRef<Path>,
+        key: Option<EncryptionKey>,
+    ) -> Result<RestoreReport> {
+        let vfs: Arc<dyn Vfs> = Arc::new(RealVfs::new());
+        Self::restore_backup_with_vfs(
+            backup_dir.as_ref(),
+            Arc::clone(&vfs),
+            target_dir.as_ref(),
+            vfs,
+            key,
+        )
+    }
+
+    /// VFS-parameterized backup restoration.
+    pub fn restore_backup_with_vfs(
+        backup_dir: &Path,
+        backup_vfs: Arc<dyn Vfs>,
+        target_dir: &Path,
+        target_vfs: Arc<dyn Vfs>,
+        key: Option<EncryptionKey>,
+    ) -> Result<RestoreReport> {
+        if target_vfs.exists(target_dir)? && !target_vfs.read_dir(target_dir)?.is_empty() {
+            return Err(EngineError::BackupError(format!(
+                "restore target directory is not empty: {}",
+                target_dir.display()
+            )));
+        }
+
+        // Fail-closed: verify backup integrity completely via ReadOnlyShadowVfs BEFORE restoring!
+        let verify = Self::verify_offline_with_vfs(backup_dir, Arc::clone(&backup_vfs), key)?;
+
+        // Check backup manifest checksum if present.
+        let manifest_path = backup_dir.join(BACKUP_MANIFEST_NAME);
+        let ctrl_bytes = read_file_all(backup_vfs.as_ref(), &control_path(backup_dir))?;
+        if backup_vfs.exists(&manifest_path)? {
+            let raw = read_file_all(backup_vfs.as_ref(), &manifest_path)?;
+            let manifest: BackupManifestFile = serde_json::from_slice(&raw).map_err(|e| {
+                EngineError::BackupError(format!("corrupt backup manifest: {e}"))
+            })?;
+            let actual_hex = blake3::hash(&ctrl_bytes).to_hex().to_string();
+            if actual_hex != manifest.control_blake3_hex {
+                return Err(EngineError::BackupError(
+                    "CONTROL checksum mismatch with BACKUP_MANIFEST.json".into(),
+                ));
+            }
+        }
+
+        target_vfs.create_dir_all(&target_dir.join("blocks"))?;
+        target_vfs.create_dir_all(&target_dir.join("segments"))?;
+
+        let mut files_restored = 0u64;
+        let mut bytes_restored = 0u64;
+
+        // Copy blocks/<xx>/*.blk
+        let src_blocks = backup_dir.join("blocks");
+        if backup_vfs.exists(&src_blocks)? {
+            for bucket in backup_vfs.read_dir(&src_blocks)? {
+                if bucket.kind != crate::vfs::FileKind::Directory {
+                    continue;
+                }
+                let dst_bucket = target_dir.join("blocks").join(&bucket.file_name);
+                target_vfs.create_dir_all(&dst_bucket)?;
+                for file in backup_vfs.read_dir(&bucket.path)? {
+                    if file.kind == crate::vfs::FileKind::File && file.file_name.ends_with(".blk") {
+                        let bytes = read_file_all(backup_vfs.as_ref(), &file.path)?;
+                        write_file_atomic(
+                            target_vfs.as_ref(),
+                            &dst_bucket.join(&file.file_name),
+                            &bytes,
+                        )?;
+                        files_restored += 1;
+                        bytes_restored += bytes.len() as u64;
+                    }
+                }
+            }
+            target_vfs.sync_directory(&target_dir.join("blocks"))?;
+        }
+
+        // Copy segments/*.pseg
+        let src_segs = backup_dir.join("segments");
+        if backup_vfs.exists(&src_segs)? {
+            for file in backup_vfs.read_dir(&src_segs)? {
+                if file.kind == crate::vfs::FileKind::File && file.file_name.ends_with(".pseg") {
+                    let bytes = read_file_all(backup_vfs.as_ref(), &file.path)?;
+                    write_file_atomic(
+                        target_vfs.as_ref(),
+                        &target_dir.join("segments").join(&file.file_name),
+                        &bytes,
+                    )?;
+                    files_restored += 1;
+                    bytes_restored += bytes.len() as u64;
+                }
+            }
+            target_vfs.sync_directory(&target_dir.join("segments"))?;
+        }
+
+        // Copy active WAL and CONTROL.
+        let rec = read_control_state(backup_vfs.as_ref(), backup_dir)?
+            .ok_or_else(|| EngineError::ControlCorrupted("missing CONTROL in backup".into()))?;
+        let wal_name = Wal::file_name(rec.state.wal_generation);
+        let src_wal = backup_dir.join(&wal_name);
+        if backup_vfs.exists(&src_wal)? {
+            let wal_bytes = read_file_all(backup_vfs.as_ref(), &src_wal)?;
+            write_file_atomic(target_vfs.as_ref(), &target_dir.join(&wal_name), &wal_bytes)?;
+            files_restored += 1;
+            bytes_restored += wal_bytes.len() as u64;
+        }
+
+        write_file_atomic(target_vfs.as_ref(), &control_path(target_dir), &ctrl_bytes)?;
+        files_restored += 1;
+        bytes_restored += ctrl_bytes.len() as u64;
+        target_vfs.sync_directory(target_dir)?;
+
+        Ok(RestoreReport {
+            store_uuid: verify.store_uuid,
+            control_generation: verify.control_generation,
+            durable_sequence: verify.durable_sequence,
+            files_restored,
+            bytes_restored,
+        })
+    }
+
+    // ------------------------------------------------------------------------
+    // Offline Verify & Salvage (ReadOnlyShadowVfs — ZERO Source Disk Writes!)
+    // ------------------------------------------------------------------------
+
+    /// Verifies every superblock slot, WAL frame, packed segment, B+Tree page,
+    /// and chunked blob in `data_dir` WITHOUT mutating a single byte of `data_dir`.
+    pub fn verify_offline(
+        data_dir: impl AsRef<Path>,
+        key: Option<EncryptionKey>,
+    ) -> Result<VerifyReport> {
+        Self::verify_offline_with_vfs(data_dir.as_ref(), Arc::new(RealVfs::new()), key)
+    }
+
+    /// VFS-parameterized offline verification wrapped in [`ReadOnlyShadowVfs`].
+    pub fn verify_offline_with_vfs(
+        data_dir: &Path,
+        source_vfs: Arc<dyn Vfs>,
+        key: Option<EncryptionKey>,
+    ) -> Result<VerifyReport> {
+        let shadow = Arc::new(ReadOnlyShadowVfs::new(source_vfs));
+        if !shadow.exists(&control_path(data_dir))? {
+            return Err(EngineError::ControlCorrupted(format!(
+                "{CONTROL_FILE_NAME} not found in {}",
+                data_dir.display()
+            )));
+        }
+
+        let (engine, meta) = Self::open_internal(
+            data_dir,
+            shadow,
+            EngineConfig {
+                durability: Durability::Strict,
+                encryption_key: key,
+                block_cache_bytes: 0, // Force direct disk verification.
+                auto_maintenance: false,
+            },
+        )?;
+
+        let segments_verified = engine.core.block_store.verify_active_segments()?;
+        let mut verified_blocks: HashSet<BlockId> = HashSet::new();
+
+        let (control_gen, durable_seq, store_uuid) = {
+            let w = engine.core.writer.lock();
+            for id in [
+                w.control.branch_directory_block_id,
+                w.control.snapshot_directory_block_id,
+                w.control.active_segments_manifest_id,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if verified_blocks.insert(id) {
+                    let _ = engine.core.block_store.get_block_uncached(&id)?;
+                }
+            }
+            (
+                w.control.generation,
+                w.control.durable_sequence,
+                w.control.store_uuid,
+            )
+        };
+
+        let (branches, pins, blobs) = {
+            let st = engine.core.state.read();
+            (
+                st.branches.values().cloned().collect::<Vec<_>>(),
+                st.snapshot_pins.values().cloned().collect::<Vec<_>>(),
+                st.blobs.values().cloned().collect::<Vec<_>>(),
+            )
+        };
+
+        for branch in &branches {
+            cow_btree::verify_tree(
+                &engine.core.block_store,
+                branch.root_block_id,
+                &mut verified_blocks,
+            )?;
+            if branch.base_root_block_id != branch.root_block_id {
+                cow_btree::verify_tree(
+                    &engine.core.block_store,
+                    branch.base_root_block_id,
+                    &mut verified_blocks,
+                )?;
+            }
+        }
+        for pin in &pins {
+            cow_btree::verify_tree(
+                &engine.core.block_store,
+                pin.root_block_id,
+                &mut verified_blocks,
+            )?;
+        }
+        for blob_rec in &blobs {
+            blob::verify_blob(
+                &engine.core.block_store,
+                &blob_rec.blob_id,
+                &mut verified_blocks,
+            )?;
+        }
+
+        Ok(VerifyReport {
+            store_uuid,
+            control_generation: control_gen,
+            durable_sequence: durable_seq,
+            valid_control_slots: meta.valid_control_slots,
+            wal_frames_replayed: meta.wal_frames_replayed,
+            torn_wal_tail_bytes: meta.torn_wal_tail_bytes,
+            branches_verified: branches.len() as u64,
+            snapshot_pins_verified: pins.len() as u64,
+            blobs_verified: blobs.len() as u64,
+            blocks_verified: verified_blocks.len() as u64,
+            segments_verified,
+        })
+    }
+
+    /// Salvages all intact branches, snapshot pins, and blobs from `data_dir`
+    /// (read strictly through [`ReadOnlyShadowVfs`], zero source mutations!)
+    /// into a brand-new, clean, compacted store at `output_dir`.
+    pub fn salvage_offline(
+        data_dir: impl AsRef<Path>,
+        output_dir: impl AsRef<Path>,
+        key: Option<EncryptionKey>,
+    ) -> Result<SalvageReport> {
+        let vfs: Arc<dyn Vfs> = Arc::new(RealVfs::new());
+        Self::salvage_offline_with_vfs(
+            data_dir.as_ref(),
+            Arc::clone(&vfs),
+            output_dir.as_ref(),
+            vfs,
+            key,
+        )
+    }
+
+    /// VFS-parameterized offline salvage wrapping `source_vfs` in [`ReadOnlyShadowVfs`].
+    pub fn salvage_offline_with_vfs(
+        data_dir: &Path,
+        source_vfs: Arc<dyn Vfs>,
+        output_dir: &Path,
+        target_vfs: Arc<dyn Vfs>,
+        key: Option<EncryptionKey>,
+    ) -> Result<SalvageReport> {
+        if target_vfs.exists(output_dir)? && !target_vfs.read_dir(output_dir)?.is_empty() {
+            return Err(EngineError::BackupError(format!(
+                "salvage output directory is not empty: {}",
+                output_dir.display()
+            )));
+        }
+
+        let shadow = Arc::new(ReadOnlyShadowVfs::new(source_vfs));
+        let (src_engine, _) = Self::open_internal(
+            data_dir,
+            shadow,
+            EngineConfig {
+                durability: Durability::Strict,
+                encryption_key: key.clone(),
+                block_cache_bytes: 0,
+                auto_maintenance: false,
+            },
+        )?;
+
+        let dst_engine = Self::open_with_vfs(
+            output_dir,
+            target_vfs,
+            EngineConfig {
+                durability: Durability::Strict,
+                encryption_key: key,
+                block_cache_bytes: DEFAULT_BLOCK_CACHE_BYTES,
+                auto_maintenance: false,
+            },
+        )?;
+
+        let mut report = SalvageReport {
+            branches_salvaged: 0,
+            branches_corrupted: 0,
+            snapshot_pins_salvaged: 0,
+            blobs_salvaged: 0,
+            blobs_corrupted: 0,
+            keys_salvaged: 0,
+        };
+
+        let (branches, pins, blobs) = {
+            let st = src_engine.core.state.read();
+            (
+                st.branches.values().cloned().collect::<Vec<_>>(),
+                st.snapshot_pins.values().cloned().collect::<Vec<_>>(),
+                st.blobs.values().cloned().collect::<Vec<_>>(),
+            )
+        };
+
+        // Salvage branches one by one (best-effort isolation if a specific branch is damaged).
+        for branch in &branches {
+            let mut verified = HashSet::new();
+            let scan_res = cow_btree::verify_tree(
+                &src_engine.core.block_store,
+                branch.root_block_id,
+                &mut verified,
+            )
+            .and_then(|_| {
+                cow_btree::scan_range(
+                    &src_engine.core.block_store,
+                    branch.root_block_id,
+                    None,
+                    None,
+                    None,
+                )
+            });
+
+            match scan_res {
+                Ok(rows) => {
+                    if branch.name != MAIN_BRANCH {
+                        dst_engine.create_branch(
+                            &branch.scope,
+                            &branch.name,
+                            BranchOrigin::Empty,
+                        )?;
+                    }
+                    if !rows.is_empty() {
+                        let mut tx = dst_engine.begin_tx(&branch.scope, &branch.name)?;
+                        for (k, v) in &rows {
+                            tx.put(k.clone(), v.clone());
+                        }
+                        dst_engine.commit_tx(tx)?;
+                        report.keys_salvaged += rows.len() as u64;
+                    }
+                    report.branches_salvaged += 1;
+                }
+                Err(_) => {
+                    report.branches_corrupted += 1;
+                }
+            }
+        }
+
+        // Salvage intact snapshot pins.
+        for pin in &pins {
+            let mut verified = HashSet::new();
+            if cow_btree::verify_tree(
+                &src_engine.core.block_store,
+                pin.root_block_id,
+                &mut verified,
+            )
+            .is_ok()
+            {
+                if let Ok(rows) = cow_btree::scan_range(
+                    &src_engine.core.block_store,
+                    pin.root_block_id,
+                    None,
+                    None,
+                    None,
+                ) {
+                    let temp_branch = format!("__salvage_pin_{}", uuid::Uuid::new_v4().simple());
+                    dst_engine.create_branch(&pin.scope, &temp_branch, BranchOrigin::Empty)?;
+                    if !rows.is_empty() {
+                        let mut tx = dst_engine.begin_tx(&pin.scope, &temp_branch)?;
+                        for (k, v) in rows {
+                            tx.put(k, v);
+                        }
+                        dst_engine.commit_tx(tx)?;
+                    }
+                    dst_engine.create_snapshot_pin(&pin.scope, &pin.pin_id, &temp_branch)?;
+                    let binfo = dst_engine.get_branch(&pin.scope, &temp_branch)?;
+                    dst_engine.delete_branch(&pin.scope, &temp_branch, binfo.generation)?;
+                    report.snapshot_pins_salvaged += 1;
+                }
+            }
+        }
+
+        // Salvage intact blobs.
+        for blob_rec in &blobs {
+            match blob::get_blob(&src_engine.core.block_store, &blob_rec.blob_id) {
+                Ok(bytes) => {
+                    let _ = dst_engine.put_blob(&blob_rec.scope, &bytes)?;
+                    report.blobs_salvaged += 1;
+                }
+                Err(_) => {
+                    report.blobs_corrupted += 1;
+                }
+            }
+        }
+
+        dst_engine.collect_garbage()?;
+        Ok(report)
+    }
+}
+
+fn spawn_maintenance_if_enabled(
+    core: &Arc<EngineCore>,
+    signal: &Option<Arc<MaintenanceSignal>>,
+    initial_wal_bytes: u64,
+) -> Result<Option<MaintenanceWorker>> {
+    let Some(sig) = signal else {
+        return Ok(None);
+    };
+    if initial_wal_bytes >= WAL_ROTATION_BYTES {
+        sig.notify();
+    }
+    let core_clone = Arc::clone(core);
+    let worker = MaintenanceWorker::spawn(Arc::clone(sig), move |s| {
+        core_clone.run_background_maintenance_cycle(s);
+    })?;
+    Ok(Some(worker))
+}
+
+impl EngineCore {
+    pub(crate) fn wal_size_bytes(&self) -> u64 {
+        self.writer.lock().wal.write_offset()
+    }
+
+    fn run_background_maintenance_cycle(&self, signal: &MaintenanceSignal) {
+        while !signal.is_shutdown() {
+            let wal_bytes_before = self.wal_size_bytes();
+            if wal_bytes_before < WAL_ROTATION_BYTES {
+                break;
+            }
+
+            // Pack WAL-resident & loose blocks directly into an immutable `.pseg` segment
+            // and checkpoint CONTROL (rotating & unlinking the large WAL without loose churn).
+            match self.pack_segments() {
+                Ok(pack) => {
+                    if pack.segment_name.is_some() {
+                        signal.record_checkpoint(wal_bytes_before);
+                        signal.record_pack();
+                    } else {
+                        if self.checkpoint().is_ok() {
+                            signal.record_checkpoint(wal_bytes_before);
+                        }
+                        if pack.loose_files_removed > 0 {
+                            signal.record_pack();
+                        }
+                    }
+                }
+                Err(_) => {
+                    if self.checkpoint().is_ok() {
+                        signal.record_checkpoint(wal_bytes_before);
+                    }
+                    break;
+                }
+            }
+
+            if signal.is_shutdown() {
+                break;
+            }
+
+            if self.collect_garbage().is_ok() {
+                signal.record_gc();
+            }
         }
     }
 
@@ -1282,228 +2215,10 @@ impl TofuEngine {
         Ok(())
     }
 
-    // ------------------------------------------------------------------------
-    // Structural Diff & 3-Way Merge
-    // ------------------------------------------------------------------------
-
-    /// Computes a structural COW diff between `from_branch` and `to_branch` in `scope`,
-    /// skipping identical subtrees in O(1).
-    pub fn diff_branches(
+    fn prepare_blocks_for_wal(
         &self,
-        scope: &Scope,
-        from_branch: &str,
-        to_branch: &str,
-    ) -> Result<(Vec<TreeDiff>, DiffStats)> {
-        scope.validate()?;
-        validate_identifier("from_branch", from_branch)?;
-        validate_identifier("to_branch", to_branch)?;
-
-        let (left_root, right_root, _p1, _p2) = {
-            let st = self.state.read();
-            let left = st.resolve_branch(scope, from_branch)?;
-            let right = st.resolve_branch(scope, to_branch)?;
-            let p1 = self.active_roots.pin(left.root_block_id);
-            let p2 = self.active_roots.pin(right.root_block_id);
-            (left.root_block_id, right.root_block_id, p1, p2)
-        };
-
-        cow_btree::diff_trees(&self.block_store, left_root, right_root)
-    }
-
-    /// Performs a 3-way structural COW merge from `src_branch` into `dst_branch` in `scope`.
-    pub fn merge_branch(
-        &self,
-        scope: &Scope,
-        src_branch: &str,
-        dst_branch: &str,
-        policy: ConflictPolicy,
-    ) -> Result<MergeOutcome> {
-        scope.validate()?;
-        validate_identifier("src_branch", src_branch)?;
-        validate_identifier("dst_branch", dst_branch)?;
-
-        match self.submit_group_write(GroupWriteRequest::MergeBranch {
-            scope: scope.clone(),
-            src_branch: src_branch.to_string(),
-            dst_branch: dst_branch.to_string(),
-            policy,
-        }) {
-            GroupWriteReply::MergeBranch(res) => res,
-            _ => unreachable!("mismatched group write reply for MergeBranch"),
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // Point-in-Time Snapshot Pins (Time-Travel)
-    // ------------------------------------------------------------------------
-
-    /// Pins the current immutable root of `branch_name` under `pin_id` for time-travel reads.
-    pub fn create_snapshot_pin(
-        &self,
-        scope: &Scope,
-        pin_id: &str,
-        branch_name: &str,
-    ) -> Result<SnapshotPinInfo> {
-        scope.validate()?;
-        validate_identifier("snapshot pin id", pin_id)?;
-        validate_identifier("branch name", branch_name)?;
-
-        // Fast read-lock pre-check (avoids entering commit queue on idempotent pin checks!).
-        if self
-            .state
-            .read()
-            .snapshot_pins
-            .contains_key(&(scope.clone(), pin_id.to_string()))
-        {
-            return Err(EngineError::SnapshotPinAlreadyExists {
-                scope: scope.to_string(),
-                pin_id: pin_id.to_string(),
-            });
-        }
-
-        match self.submit_group_write(GroupWriteRequest::CreateSnapshotPin {
-            scope: scope.clone(),
-            pin_id: pin_id.to_string(),
-            branch_name: branch_name.to_string(),
-        }) {
-            GroupWriteReply::CreateSnapshotPin(res) => res,
-            _ => unreachable!("mismatched group write reply for CreateSnapshotPin"),
-        }
-    }
-
-    /// Opens a lock-free [`ReadSnapshot`] for a previously created snapshot pin.
-    pub fn open_snapshot_pin(&self, scope: &Scope, pin_id: &str) -> Result<ReadSnapshot> {
-        scope.validate()?;
-        validate_identifier("snapshot pin id", pin_id)?;
-        let st = self.state.read();
-        let pin = st
-            .snapshot_pins
-            .get(&(scope.clone(), pin_id.to_string()))
-            .ok_or_else(|| EngineError::SnapshotPinNotFound {
-                scope: scope.to_string(),
-                pin_id: pin_id.to_string(),
-            })?;
-        let active_pin = self.active_roots.pin(pin.root_block_id);
-        Ok(ReadSnapshot {
-            block_store: Arc::clone(&self.block_store),
-            root: pin.root_block_id,
-            branch_generation: 0,
-            _pin: active_pin,
-        })
-    }
-
-    /// Lists all active snapshot pins in `scope`, sorted by `pin_id`.
-    pub fn list_snapshot_pins(&self, scope: &Scope) -> Result<Vec<SnapshotPinInfo>> {
-        scope.validate()?;
-        let st = self.state.read();
-        Ok(st
-            .snapshot_pins
-            .iter()
-            .filter(|((s, _), _)| s == scope)
-            .map(|(_, info)| info.clone())
-            .collect())
-    }
-
-    /// Releases a snapshot pin so unreferenced blocks become eligible for GC.
-    pub fn release_snapshot_pin(&self, scope: &Scope, pin_id: &str) -> Result<()> {
-        scope.validate()?;
-        validate_identifier("snapshot pin id", pin_id)?;
-
-        match self.submit_group_write(GroupWriteRequest::ReleaseSnapshotPin {
-            scope: scope.clone(),
-            pin_id: pin_id.to_string(),
-        }) {
-            GroupWriteReply::ReleaseSnapshotPin(res) => res,
-            _ => unreachable!("mismatched group write reply for ReleaseSnapshotPin"),
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // Content-Addressed Chunked Blobs (Auto-Tracked for GC & Multi-Tenant)
-    // ------------------------------------------------------------------------
-
-    /// Stores `data` as content-addressed 1 MiB chunks + manifest and registers
-    /// it in `scope` for GC tracking and cross-branch/cross-session deduplication.
-    pub fn put_blob(&self, scope: &Scope, data: &[u8]) -> Result<BlobRef> {
-        scope.validate()?;
-        // Write & sync chunks + manifest block BEFORE logging to WAL!
-        let blob_ref = blob::put_blob(&self.block_store, data)?;
-
-        if self
-            .state
-            .read()
-            .blobs
-            .contains_key(&(scope.clone(), blob_ref.id))
-        {
-            return Ok(blob_ref);
-        }
-
-        let record = RegisteredBlob {
-            scope: scope.clone(),
-            blob_id: blob_ref.id,
-            total_bytes: blob_ref.total_bytes,
-            sha256: blob_ref.sha256,
-        };
-        match self.submit_group_write(GroupWriteRequest::RegisterBlob { record }) {
-            GroupWriteReply::RegisterBlob(res) => res?,
-            _ => unreachable!("mismatched group write reply for RegisterBlob"),
-        }
-        Ok(blob_ref)
-    }
-
-    /// Reads and SHA-256 verifies a blob registered in `scope`.
-    pub fn get_blob(&self, scope: &Scope, blob_id: &BlockId) -> Result<Option<Vec<u8>>> {
-        scope.validate()?;
-        let owned = self
-            .state
-            .read()
-            .blobs
-            .contains_key(&(scope.clone(), *blob_id));
-        if !owned {
-            return Ok(None);
-        }
-        Ok(Some(blob::get_blob(&self.block_store, blob_id)?))
-    }
-
-    /// Reads only the [`BlobRef`] manifest for a blob registered in `scope`.
-    pub fn get_blob_ref(&self, scope: &Scope, blob_id: &BlockId) -> Result<Option<BlobRef>> {
-        scope.validate()?;
-        let owned = self
-            .state
-            .read()
-            .blobs
-            .contains_key(&(scope.clone(), *blob_id));
-        if !owned {
-            return Ok(None);
-        }
-        Ok(Some(blob::get_blob_ref(&self.block_store, blob_id)?))
-    }
-
-    /// Deregisters a blob in `scope` so its unique chunks can be reclaimed by GC.
-    pub fn delete_blob(&self, scope: &Scope, blob_id: &BlockId) -> Result<bool> {
-        scope.validate()?;
-        if !self
-            .state
-            .read()
-            .blobs
-            .contains_key(&(scope.clone(), *blob_id))
-        {
-            return Ok(false);
-        }
-        match self.submit_group_write(GroupWriteRequest::DeleteBlob {
-            scope: scope.clone(),
-            blob_id: *blob_id,
-        }) {
-            GroupWriteReply::DeleteBlob(res) => res,
-            _ => unreachable!("mismatched group write reply for DeleteBlob"),
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // Leader-Follower Group Commit Engine & WAL-Inline Block Bundling
-    // ------------------------------------------------------------------------
-
-    fn prepare_blocks_for_wal(&self, raw_blocks: Vec<(BlockId, Vec<u8>)>) -> Result<Vec<PreparedBlock>> {
+        raw_blocks: Vec<(BlockId, Vec<u8>)>,
+    ) -> Result<Vec<PreparedBlock>> {
         let mut out = Vec::with_capacity(raw_blocks.len());
         let mut seen = HashSet::with_capacity(raw_blocks.len());
         for (id, plaintext) in raw_blocks {
@@ -1568,32 +2283,42 @@ impl TofuEngine {
             }
         }
 
-        let mut guard = LeaderDropGuard {
-            queue: &self.commit_queue,
-            handed_off: false,
-        };
+        let wal_bytes_after = {
+            let mut guard = LeaderDropGuard {
+                queue: &self.commit_queue,
+                handed_off: false,
+            };
 
-        let mut writer = self.writer.lock();
+            let mut writer = self.writer.lock();
 
-        let batch: Vec<QueuedWrite> = {
-            let mut q = self.commit_queue.lock();
-            q.pending.drain(..).collect()
-        };
+            let batch: Vec<QueuedWrite> = {
+                let mut q = self.commit_queue.lock();
+                q.pending.drain(..).collect()
+            };
 
-        if !batch.is_empty() {
-            self.execute_commit_batch(&mut writer, batch);
-        }
-
-        // Hand off leadership to the next waiting thread (if any arrived while we
-        // were in `sync_data()`), then drop `writer` so this thread returns IMMEDIATELY.
-        {
-            let mut q = self.commit_queue.lock();
-            if let Some(front) = q.pending.front() {
-                front.slot.promote_to_leader();
-            } else {
-                q.leader_active = false;
+            if !batch.is_empty() {
+                self.execute_commit_batch(&mut writer, batch);
             }
-            guard.handed_off = true;
+            let wal_bytes = writer.wal.write_offset();
+
+            // Hand off leadership to the next waiting thread (if any arrived while we
+            // were in `sync_data()`), then drop `writer` so this thread returns IMMEDIATELY.
+            {
+                let mut q = self.commit_queue.lock();
+                if let Some(front) = q.pending.front() {
+                    front.slot.promote_to_leader();
+                } else {
+                    q.leader_active = false;
+                }
+                guard.handed_off = true;
+            }
+            wal_bytes
+        };
+
+        if let Some(ref sig) = self.maintenance_signal {
+            if wal_bytes_after >= WAL_ROTATION_BYTES {
+                sig.notify();
+            }
         }
     }
 
@@ -1765,8 +2490,6 @@ impl TofuEngine {
                                     &mut wal_payloads,
                                     &mut staged_entries,
                                 ) {
-                                    // stage_wal_frame already completed slot on error if needed;
-                                    // handle any encoding/spill error cleanly.
                                     let _ = e;
                                 }
                             }
@@ -2306,24 +3029,15 @@ impl TofuEngine {
         Ok(())
     }
 
-    // ------------------------------------------------------------------------
-    // Sync, Checkpoint, Segment Packing & Exact Mark-and-Sweep GC
-    // ------------------------------------------------------------------------
-
-    /// Explicitly flushes active WAL writes to durable storage (useful under `Durability::Normal`).
-    pub fn sync(&self) -> Result<()> {
-        let writer = self.writer.lock();
-        writer.wal.sync()
-    }
-
-    /// Materializes current branch/snapshot/segment manifests, rotates the WAL,
-    /// and writes the next alternating `CONTROL` superblock slot.
-    pub fn checkpoint(&self) -> Result<CheckpointReport> {
+    pub(crate) fn checkpoint(&self) -> Result<CheckpointReport> {
         let mut writer = self.writer.lock();
         self.checkpoint_locked(&mut writer)
     }
 
-    fn checkpoint_locked(&self, writer: &mut WriterRuntime) -> Result<CheckpointReport> {
+    pub(crate) fn checkpoint_locked(
+        &self,
+        writer: &mut WriterRuntime,
+    ) -> Result<CheckpointReport> {
         // Ensure all active WAL frames are durable before advancing checkpoint.
         writer.wal.sync()?;
 
@@ -2362,6 +3076,7 @@ impl TofuEngine {
         })?;
         let seg_manifest = SegmentManifest {
             segments: self.block_store.active_segment_names(),
+            summaries: self.block_store.active_segment_summaries(),
         };
         let seg_manifest_bytes = serde_json::to_vec(&seg_manifest).map_err(|e| {
             EngineError::InvalidArgument(format!("serialize segment manifest failed: {e}"))
@@ -2423,10 +3138,7 @@ impl TofuEngine {
         })
     }
 
-    /// Packs loose and WAL-resident content-addressed blocks into an immutable
-    /// `.pseg` segment, checkpoints `CONTROL`'s segment manifest, and removes the
-    /// now-packed loose files.
-    pub fn pack_segments(&self) -> Result<PackReport> {
+    pub(crate) fn pack_segments(&self) -> Result<PackReport> {
         let mut writer = self.writer.lock();
         let plan = self.block_store.pack_loose_blocks()?;
         if plan.total_blocks_packed == 0 && plan.packed_block_ids.is_empty() {
@@ -2449,16 +3161,11 @@ impl TofuEngine {
         })
     }
 
-    /// Exact mark-and-sweep garbage collection across ALL live branches (including
-    /// 3-way merge-base roots), ALL snapshot pins, ALL open in-memory snapshots,
-    /// ALL registered blobs, and `CONTROL` manifest blocks.
-    pub fn collect_garbage(&self) -> Result<GcReport> {
-        let mut writer = self.writer.lock();
-
-        // Step 1: Checkpoint first so CONTROL reflects exact live metadata and WAL is empty.
-        self.checkpoint_locked(&mut writer)?;
-
-        // Step 2: Mark all reachable blocks.
+    pub(crate) fn collect_reachable_blocks_locked(
+        &self,
+        writer: &WriterRuntime,
+        include_active_pins: bool,
+    ) -> Result<HashSet<BlockId>> {
         // Note: only flat manifest blocks are inserted directly; all B+Tree
         // roots (including `control.root_block_id`) MUST be traversed via
         // `collect_reachable_blocks` so their descendants are visited!
@@ -2502,12 +3209,25 @@ impl TofuEngine {
         for root in pin_roots {
             cow_btree::collect_reachable_blocks(&self.block_store, Some(root), &mut reachable)?;
         }
-        for root in self.active_roots.snapshot_pinned_roots() {
-            cow_btree::collect_reachable_blocks(&self.block_store, Some(root), &mut reachable)?;
+        if include_active_pins {
+            for root in self.active_roots.snapshot_pinned_roots() {
+                cow_btree::collect_reachable_blocks(&self.block_store, Some(root), &mut reachable)?;
+            }
         }
         for blob_id in blob_ids {
             blob::collect_blob_blocks(&self.block_store, &blob_id, &mut reachable)?;
         }
+        Ok(reachable)
+    }
+
+    pub(crate) fn collect_garbage(&self) -> Result<GcReport> {
+        let mut writer = self.writer.lock();
+
+        // Step 1: Checkpoint first so CONTROL reflects exact live metadata and WAL is empty.
+        self.checkpoint_locked(&mut writer)?;
+
+        // Step 2: Mark all reachable blocks.
+        let reachable = self.collect_reachable_blocks_locked(&writer, true)?;
 
         // Step 3: Sweep unreachable loose blocks & compact dead packed segments.
         let gc = self.block_store.remove_unreachable_blocks(&reachable)?;
@@ -2530,503 +3250,39 @@ impl TofuEngine {
         })
     }
 
-    // ------------------------------------------------------------------------
-    // Incremental Backup & Restore
-    // ------------------------------------------------------------------------
-
-    /// Performs a crash-safe incremental backup into `target_dir` using [`RealVfs`].
-    ///
-    /// Immutable content-addressed `.blk` and `.pseg` files already present in
-    /// `target_dir` are skipped without re-copying.
-    pub fn backup_incremental(&self, target_dir: impl AsRef<Path>) -> Result<BackupReport> {
-        self.backup_incremental_with_vfs(target_dir.as_ref(), Arc::new(RealVfs::new()))
-    }
-
-    /// Performs an incremental backup into `target_dir` on `target_vfs`.
-    pub fn backup_incremental_with_vfs(
-        &self,
-        target_dir: &Path,
-        target_vfs: Arc<dyn Vfs>,
-    ) -> Result<BackupReport> {
+    /// Atomically mounts or updates a branch pulled from cloud object storage,
+    /// durably logging a `CreateBranch` record to WAL after all branch blocks
+    /// have already been verified and persisted locally.
+    pub(crate) fn mount_cloud_branch(&self, mut info: BranchInfo) -> Result<BranchInfo> {
         let mut writer = self.writer.lock();
-        // Checkpoint so backup captures a clean, self-contained CONTROL + empty WAL + blocks/segments.
-        self.checkpoint_locked(&mut writer)?;
-
-        target_vfs.create_dir_all(&target_dir.join("blocks"))?;
-        target_vfs.create_dir_all(&target_dir.join("segments"))?;
-        target_vfs.sync_directory(&target_dir.join("blocks"))?;
-        target_vfs.sync_directory(&target_dir.join("segments"))?;
-        target_vfs.sync_directory(target_dir)?;
-
-        let mut report = BackupReport {
-            store_uuid: writer.control.store_uuid,
-            control_generation: writer.control.generation,
-            durable_sequence: writer.control.durable_sequence,
-            blocks_copied: 0,
-            blocks_skipped: 0,
-            segments_copied: 0,
-            segments_skipped: 0,
-            bytes_copied: 0,
-            bytes_skipped: 0,
+        let (existing_gen, next_seq) = {
+            let st = self.state.read();
+            let ex_gen = st
+                .branches
+                .get(&(info.scope.clone(), info.name.clone()))
+                .map(|b| b.generation)
+                .unwrap_or(0);
+            (ex_gen, writer.wal.last_seq() + 1)
         };
-
-        // 1. Copy only missing immutable loose blocks.
-        let mut created_buckets: BTreeSet<String> = BTreeSet::new();
-        for (bucket, file_name, src_path) in self.block_store.list_loose_files()? {
-            let dst_bucket = target_dir.join("blocks").join(&bucket);
-            if !target_vfs.exists(&dst_bucket)? {
-                target_vfs.create_dir_all(&dst_bucket)?;
-                created_buckets.insert(bucket.clone());
-            }
-            let dst_path = dst_bucket.join(&file_name);
-            let src_len = self.vfs.metadata(&src_path)?.len;
-            if target_vfs.exists(&dst_path)? && target_vfs.metadata(&dst_path)?.len == src_len {
-                report.blocks_skipped += 1;
-                report.bytes_skipped += src_len;
-                continue;
-            }
-            let bytes = read_file_all(self.vfs.as_ref(), &src_path)?;
-            write_file_atomic(target_vfs.as_ref(), &dst_path, &bytes)?;
-            report.blocks_copied += 1;
-            report.bytes_copied += bytes.len() as u64;
+        if existing_gen > 0 {
+            info.generation = existing_gen.max(info.generation) + 1;
+        } else {
+            info.generation = info.generation.max(1);
         }
-        if !created_buckets.is_empty() {
-            target_vfs.sync_directory(&target_dir.join("blocks"))?;
+        info.updated_seq = next_seq;
+        if info.created_seq == 0 {
+            info.created_seq = next_seq;
         }
 
-        // 2. Copy only missing immutable active packed segments.
-        for (seg_name, src_path) in self.block_store.list_active_segment_files() {
-            let dst_path = target_dir.join("segments").join(&seg_name);
-            let src_len = self.vfs.metadata(&src_path)?.len;
-            if target_vfs.exists(&dst_path)? && target_vfs.metadata(&dst_path)?.len == src_len {
-                report.segments_skipped += 1;
-                report.bytes_skipped += src_len;
-                continue;
-            }
-            let bytes = read_file_all(self.vfs.as_ref(), &src_path)?;
-            write_file_atomic(target_vfs.as_ref(), &dst_path, &bytes)?;
-            report.segments_copied += 1;
-            report.bytes_copied += bytes.len() as u64;
+        let op = WalOp::CreateBranch { info: info.clone() };
+        let (payload, _) = encode_wal_record(&op, &[])?;
+        let (seq, record_hash) = writer.wal.append(&payload)?;
+        {
+            let mut st = self.state.write();
+            st.apply_wal_op(seq, op);
+            st.wal_tip_hash = record_hash;
         }
-
-        // 3. Copy active WAL file.
-        let wal_name = Wal::file_name(writer.control.wal_generation);
-        let src_wal = self.data_dir.join(&wal_name);
-        let wal_bytes = read_file_all(self.vfs.as_ref(), &src_wal)?;
-        write_file_atomic(target_vfs.as_ref(), &target_dir.join(&wal_name), &wal_bytes)?;
-        report.bytes_copied += wal_bytes.len() as u64;
-
-        // 4. Copy CONTROL last (atomic commit point of the backup!).
-        let ctrl_bytes = read_file_all(self.vfs.as_ref(), &control_path(&self.data_dir))?;
-        let control_blake3_hex = blake3::hash(&ctrl_bytes).to_hex().to_string();
-        write_file_atomic(target_vfs.as_ref(), &control_path(target_dir), &ctrl_bytes)?;
-        report.bytes_copied += ctrl_bytes.len() as u64;
-
-        // 5. Write human-readable backup manifest.
-        let manifest = BackupManifestFile {
-            store_uuid: report.store_uuid,
-            control_generation: report.control_generation,
-            durable_sequence: report.durable_sequence,
-            control_blake3_hex,
-            blocks_copied: report.blocks_copied,
-            blocks_skipped: report.blocks_skipped,
-            segments_copied: report.segments_copied,
-            segments_skipped: report.segments_skipped,
-        };
-        let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| {
-            EngineError::BackupError(format!("serialize backup manifest failed: {e}"))
-        })?;
-        write_file_atomic(
-            target_vfs.as_ref(),
-            &target_dir.join(BACKUP_MANIFEST_NAME),
-            &manifest_bytes,
-        )?;
-
-        Ok(report)
-    }
-
-    /// Verifies `backup_dir` offline (read-only!) and restores a clean runnable
-    /// store into empty `target_dir`.
-    pub fn restore_backup(
-        backup_dir: impl AsRef<Path>,
-        target_dir: impl AsRef<Path>,
-        key: Option<EncryptionKey>,
-    ) -> Result<RestoreReport> {
-        let vfs: Arc<dyn Vfs> = Arc::new(RealVfs::new());
-        Self::restore_backup_with_vfs(
-            backup_dir.as_ref(),
-            Arc::clone(&vfs),
-            target_dir.as_ref(),
-            vfs,
-            key,
-        )
-    }
-
-    /// VFS-parameterized backup restoration.
-    pub fn restore_backup_with_vfs(
-        backup_dir: &Path,
-        backup_vfs: Arc<dyn Vfs>,
-        target_dir: &Path,
-        target_vfs: Arc<dyn Vfs>,
-        key: Option<EncryptionKey>,
-    ) -> Result<RestoreReport> {
-        if target_vfs.exists(target_dir)? && !target_vfs.read_dir(target_dir)?.is_empty() {
-            return Err(EngineError::BackupError(format!(
-                "restore target directory is not empty: {}",
-                target_dir.display()
-            )));
-        }
-
-        // Fail-closed: verify backup integrity completely via ReadOnlyShadowVfs BEFORE restoring!
-        let verify = Self::verify_offline_with_vfs(backup_dir, Arc::clone(&backup_vfs), key)?;
-
-        // Check backup manifest checksum if present.
-        let manifest_path = backup_dir.join(BACKUP_MANIFEST_NAME);
-        let ctrl_bytes = read_file_all(backup_vfs.as_ref(), &control_path(backup_dir))?;
-        if backup_vfs.exists(&manifest_path)? {
-            let raw = read_file_all(backup_vfs.as_ref(), &manifest_path)?;
-            let manifest: BackupManifestFile = serde_json::from_slice(&raw).map_err(|e| {
-                EngineError::BackupError(format!("corrupt backup manifest: {e}"))
-            })?;
-            let actual_hex = blake3::hash(&ctrl_bytes).to_hex().to_string();
-            if actual_hex != manifest.control_blake3_hex {
-                return Err(EngineError::BackupError(
-                    "CONTROL checksum mismatch with BACKUP_MANIFEST.json".into(),
-                ));
-            }
-        }
-
-        target_vfs.create_dir_all(&target_dir.join("blocks"))?;
-        target_vfs.create_dir_all(&target_dir.join("segments"))?;
-
-        let mut files_restored = 0u64;
-        let mut bytes_restored = 0u64;
-
-        // Copy blocks/<xx>/*.blk
-        let src_blocks = backup_dir.join("blocks");
-        if backup_vfs.exists(&src_blocks)? {
-            for bucket in backup_vfs.read_dir(&src_blocks)? {
-                if bucket.kind != crate::vfs::FileKind::Directory {
-                    continue;
-                }
-                let dst_bucket = target_dir.join("blocks").join(&bucket.file_name);
-                target_vfs.create_dir_all(&dst_bucket)?;
-                for file in backup_vfs.read_dir(&bucket.path)? {
-                    if file.kind == crate::vfs::FileKind::File && file.file_name.ends_with(".blk") {
-                        let bytes = read_file_all(backup_vfs.as_ref(), &file.path)?;
-                        write_file_atomic(
-                            target_vfs.as_ref(),
-                            &dst_bucket.join(&file.file_name),
-                            &bytes,
-                        )?;
-                        files_restored += 1;
-                        bytes_restored += bytes.len() as u64;
-                    }
-                }
-            }
-            target_vfs.sync_directory(&target_dir.join("blocks"))?;
-        }
-
-        // Copy segments/*.pseg
-        let src_segs = backup_dir.join("segments");
-        if backup_vfs.exists(&src_segs)? {
-            for file in backup_vfs.read_dir(&src_segs)? {
-                if file.kind == crate::vfs::FileKind::File && file.file_name.ends_with(".pseg") {
-                    let bytes = read_file_all(backup_vfs.as_ref(), &file.path)?;
-                    write_file_atomic(
-                        target_vfs.as_ref(),
-                        &target_dir.join("segments").join(&file.file_name),
-                        &bytes,
-                    )?;
-                    files_restored += 1;
-                    bytes_restored += bytes.len() as u64;
-                }
-            }
-            target_vfs.sync_directory(&target_dir.join("segments"))?;
-        }
-
-        // Copy active WAL and CONTROL.
-        let rec = read_control_state(backup_vfs.as_ref(), backup_dir)?
-            .ok_or_else(|| EngineError::ControlCorrupted("missing CONTROL in backup".into()))?;
-        let wal_name = Wal::file_name(rec.state.wal_generation);
-        let src_wal = backup_dir.join(&wal_name);
-        if backup_vfs.exists(&src_wal)? {
-            let wal_bytes = read_file_all(backup_vfs.as_ref(), &src_wal)?;
-            write_file_atomic(target_vfs.as_ref(), &target_dir.join(&wal_name), &wal_bytes)?;
-            files_restored += 1;
-            bytes_restored += wal_bytes.len() as u64;
-        }
-
-        write_file_atomic(target_vfs.as_ref(), &control_path(target_dir), &ctrl_bytes)?;
-        files_restored += 1;
-        bytes_restored += ctrl_bytes.len() as u64;
-        target_vfs.sync_directory(target_dir)?;
-
-        Ok(RestoreReport {
-            store_uuid: verify.store_uuid,
-            control_generation: verify.control_generation,
-            durable_sequence: verify.durable_sequence,
-            files_restored,
-            bytes_restored,
-        })
-    }
-
-    // ------------------------------------------------------------------------
-    // Offline Verify & Salvage (ReadOnlyShadowVfs — ZERO Source Disk Writes!)
-    // ------------------------------------------------------------------------
-
-    /// Verifies every superblock slot, WAL frame, packed segment, B+Tree page,
-    /// and chunked blob in `data_dir` WITHOUT mutating a single byte of `data_dir`.
-    pub fn verify_offline(
-        data_dir: impl AsRef<Path>,
-        key: Option<EncryptionKey>,
-    ) -> Result<VerifyReport> {
-        Self::verify_offline_with_vfs(data_dir.as_ref(), Arc::new(RealVfs::new()), key)
-    }
-
-    /// VFS-parameterized offline verification wrapped in [`ReadOnlyShadowVfs`].
-    pub fn verify_offline_with_vfs(
-        data_dir: &Path,
-        source_vfs: Arc<dyn Vfs>,
-        key: Option<EncryptionKey>,
-    ) -> Result<VerifyReport> {
-        let shadow = Arc::new(ReadOnlyShadowVfs::new(source_vfs));
-        if !shadow.exists(&control_path(data_dir))? {
-            return Err(EngineError::ControlCorrupted(format!(
-                "{CONTROL_FILE_NAME} not found in {}",
-                data_dir.display()
-            )));
-        }
-
-        let (engine, meta) = Self::open_internal(
-            data_dir,
-            shadow,
-            EngineConfig {
-                durability: Durability::Strict,
-                encryption_key: key,
-                block_cache_bytes: 0, // Force direct disk verification.
-            },
-        )?;
-
-        let segments_verified = engine.block_store.verify_active_segments()?;
-        let mut verified_blocks: HashSet<BlockId> = HashSet::new();
-
-        let (control_gen, durable_seq, store_uuid) = {
-            let w = engine.writer.lock();
-            for id in [
-                w.control.branch_directory_block_id,
-                w.control.snapshot_directory_block_id,
-                w.control.active_segments_manifest_id,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if verified_blocks.insert(id) {
-                    let _ = engine.block_store.get_block_uncached(&id)?;
-                }
-            }
-            (
-                w.control.generation,
-                w.control.durable_sequence,
-                w.control.store_uuid,
-            )
-        };
-
-        let (branches, pins, blobs) = {
-            let st = engine.state.read();
-            (
-                st.branches.values().cloned().collect::<Vec<_>>(),
-                st.snapshot_pins.values().cloned().collect::<Vec<_>>(),
-                st.blobs.values().cloned().collect::<Vec<_>>(),
-            )
-        };
-
-        for branch in &branches {
-            cow_btree::verify_tree(&engine.block_store, branch.root_block_id, &mut verified_blocks)?;
-            if branch.base_root_block_id != branch.root_block_id {
-                cow_btree::verify_tree(
-                    &engine.block_store,
-                    branch.base_root_block_id,
-                    &mut verified_blocks,
-                )?;
-            }
-        }
-        for pin in &pins {
-            cow_btree::verify_tree(&engine.block_store, pin.root_block_id, &mut verified_blocks)?;
-        }
-        for blob_rec in &blobs {
-            blob::verify_blob(&engine.block_store, &blob_rec.blob_id, &mut verified_blocks)?;
-        }
-
-        Ok(VerifyReport {
-            store_uuid,
-            control_generation: control_gen,
-            durable_sequence: durable_seq,
-            valid_control_slots: meta.valid_control_slots,
-            wal_frames_replayed: meta.wal_frames_replayed,
-            torn_wal_tail_bytes: meta.torn_wal_tail_bytes,
-            branches_verified: branches.len() as u64,
-            snapshot_pins_verified: pins.len() as u64,
-            blobs_verified: blobs.len() as u64,
-            blocks_verified: verified_blocks.len() as u64,
-            segments_verified,
-        })
-    }
-
-    /// Salvages all intact branches, snapshot pins, and blobs from `data_dir`
-    /// (read strictly through [`ReadOnlyShadowVfs`], zero source mutations!)
-    /// into a brand-new, clean, compacted store at `output_dir`.
-    pub fn salvage_offline(
-        data_dir: impl AsRef<Path>,
-        output_dir: impl AsRef<Path>,
-        key: Option<EncryptionKey>,
-    ) -> Result<SalvageReport> {
-        let vfs: Arc<dyn Vfs> = Arc::new(RealVfs::new());
-        Self::salvage_offline_with_vfs(
-            data_dir.as_ref(),
-            Arc::clone(&vfs),
-            output_dir.as_ref(),
-            vfs,
-            key,
-        )
-    }
-
-    /// VFS-parameterized offline salvage wrapping `source_vfs` in [`ReadOnlyShadowVfs`].
-    pub fn salvage_offline_with_vfs(
-        data_dir: &Path,
-        source_vfs: Arc<dyn Vfs>,
-        output_dir: &Path,
-        target_vfs: Arc<dyn Vfs>,
-        key: Option<EncryptionKey>,
-    ) -> Result<SalvageReport> {
-        if target_vfs.exists(output_dir)? && !target_vfs.read_dir(output_dir)?.is_empty() {
-            return Err(EngineError::BackupError(format!(
-                "salvage output directory is not empty: {}",
-                output_dir.display()
-            )));
-        }
-
-        let shadow = Arc::new(ReadOnlyShadowVfs::new(source_vfs));
-        let (src_engine, _) = Self::open_internal(
-            data_dir,
-            shadow,
-            EngineConfig {
-                durability: Durability::Strict,
-                encryption_key: key.clone(),
-                block_cache_bytes: 0,
-            },
-        )?;
-
-        let dst_engine = Self::open_with_vfs(
-            output_dir,
-            target_vfs,
-            EngineConfig {
-                durability: Durability::Strict,
-                encryption_key: key,
-                block_cache_bytes: DEFAULT_BLOCK_CACHE_BYTES,
-            },
-        )?;
-
-        let mut report = SalvageReport {
-            branches_salvaged: 0,
-            branches_corrupted: 0,
-            snapshot_pins_salvaged: 0,
-            blobs_salvaged: 0,
-            blobs_corrupted: 0,
-            keys_salvaged: 0,
-        };
-
-        let (branches, pins, blobs) = {
-            let st = src_engine.state.read();
-            (
-                st.branches.values().cloned().collect::<Vec<_>>(),
-                st.snapshot_pins.values().cloned().collect::<Vec<_>>(),
-                st.blobs.values().cloned().collect::<Vec<_>>(),
-            )
-        };
-
-        // Salvage branches one by one (best-effort isolation if a specific branch is damaged).
-        for branch in &branches {
-            let mut verified = HashSet::new();
-            let scan_res = cow_btree::verify_tree(
-                &src_engine.block_store,
-                branch.root_block_id,
-                &mut verified,
-            )
-            .and_then(|_| {
-                cow_btree::scan_range(&src_engine.block_store, branch.root_block_id, None, None, None)
-            });
-
-            match scan_res {
-                Ok(rows) => {
-                    if branch.name != MAIN_BRANCH {
-                        dst_engine.create_branch(
-                            &branch.scope,
-                            &branch.name,
-                            BranchOrigin::Empty,
-                        )?;
-                    }
-                    if !rows.is_empty() {
-                        let mut tx = dst_engine.begin_tx(&branch.scope, &branch.name)?;
-                        for (k, v) in &rows {
-                            tx.put(k.clone(), v.clone());
-                        }
-                        dst_engine.commit_tx(tx)?;
-                        report.keys_salvaged += rows.len() as u64;
-                    }
-                    report.branches_salvaged += 1;
-                }
-                Err(_) => {
-                    report.branches_corrupted += 1;
-                }
-            }
-        }
-
-        // Salvage intact snapshot pins.
-        for pin in &pins {
-            let mut verified = HashSet::new();
-            if cow_btree::verify_tree(&src_engine.block_store, pin.root_block_id, &mut verified)
-                .is_ok()
-            {
-                if let Ok(rows) = cow_btree::scan_range(
-                    &src_engine.block_store,
-                    pin.root_block_id,
-                    None,
-                    None,
-                    None,
-                ) {
-                    let temp_branch = format!("__salvage_pin_{}", uuid::Uuid::new_v4().simple());
-                    dst_engine.create_branch(&pin.scope, &temp_branch, BranchOrigin::Empty)?;
-                    if !rows.is_empty() {
-                        let mut tx = dst_engine.begin_tx(&pin.scope, &temp_branch)?;
-                        for (k, v) in rows {
-                            tx.put(k, v);
-                        }
-                        dst_engine.commit_tx(tx)?;
-                    }
-                    dst_engine.create_snapshot_pin(&pin.scope, &pin.pin_id, &temp_branch)?;
-                    let binfo = dst_engine.get_branch(&pin.scope, &temp_branch)?;
-                    dst_engine.delete_branch(&pin.scope, &temp_branch, binfo.generation)?;
-                    report.snapshot_pins_salvaged += 1;
-                }
-            }
-        }
-
-        // Salvage intact blobs.
-        for blob_rec in &blobs {
-            match blob::get_blob(&src_engine.block_store, &blob_rec.blob_id) {
-                Ok(bytes) => {
-                    let _ = dst_engine.put_blob(&blob_rec.scope, &bytes)?;
-                    report.blobs_salvaged += 1;
-                }
-                Err(_) => {
-                    report.blobs_corrupted += 1;
-                }
-            }
-        }
-
-        dst_engine.collect_garbage()?;
-        Ok(report)
+        Ok(info)
     }
 }
 
@@ -3220,6 +3476,8 @@ fn clone_engine_error(err: &EngineError) -> EngineError {
         },
         EngineError::StoreLocked(s) => EngineError::StoreLocked(s.clone()),
         EngineError::BackupError(s) => EngineError::BackupError(s.clone()),
+        EngineError::Conflict(s) => EngineError::Conflict(s.clone()),
+        EngineError::ObjectStore(s) => EngineError::ObjectStore(s.clone()),
     }
 }
 
@@ -3296,6 +3554,7 @@ mod tests {
                 durability: Durability::Strict,
                 encryption_key: Some(key.clone()),
                 block_cache_bytes: 8 * 1024 * 1024,
+                auto_maintenance: false,
             },
         )
         .unwrap();

@@ -543,6 +543,11 @@ impl Wal {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Current byte length (write offset) of this active WAL segment.
+    pub fn write_offset(&self) -> u64 {
+        self.write_offset
+    }
 }
 
 fn wal_aad_context(wal_gen: u64, seq: u64, parent_hash: &[u8; 32]) -> [u8; 48] {

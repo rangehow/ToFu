@@ -280,6 +280,7 @@ __pycache__/
 !/scripts/verify_checkout_view.py
 !/scripts/benchmark_verification.py
 !/scripts/verify.py
+!/scripts/oss_publish.py
 !/scripts/analyze_agent_load.py
 !/scripts/harness_metrics.py
 !/scripts/cost_latency_spine.py

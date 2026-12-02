@@ -293,6 +293,69 @@ fn decode_block_envelope(
     Ok(plaintext)
 }
 
+/// Validates a sealed `BlockEnvelope`'s framing, magic, flags, header `BlockId`,
+/// payload length, encryption mode, and CRC32C without decompressing/decrypting.
+fn validate_envelope_framing(
+    expected_id: &BlockId,
+    bytes: &[u8],
+    expect_encrypted: bool,
+) -> Result<()> {
+    let min_len = BLOCK_HEADER_LEN + BLOCK_TRAILER_LEN;
+    if bytes.len() < min_len {
+        return Err(EngineError::Corruption(format!(
+            "block {expected_id} envelope too short: {} bytes",
+            bytes.len()
+        )));
+    }
+    if &bytes[0..4] != BLOCK_MAGIC {
+        return Err(EngineError::Corruption(format!(
+            "block {expected_id} invalid magic"
+        )));
+    }
+    if bytes[4] != BLOCK_VERSION {
+        return Err(EngineError::Corruption(format!(
+            "block {expected_id} unsupported version {}",
+            bytes[4]
+        )));
+    }
+    let crc_offset = bytes.len() - BLOCK_TRAILER_LEN;
+    let expected_crc = u32::from_le_bytes(bytes[crc_offset..].try_into().unwrap());
+    let actual_crc = crc32c::crc32c(&bytes[..crc_offset]);
+    if expected_crc != actual_crc {
+        return Err(EngineError::Corruption(format!(
+            "block {expected_id} CRC32C mismatch (expected {expected_crc:#010x}, got {actual_crc:#010x})"
+        )));
+    }
+    let flags = bytes[5];
+    if flags & !(FLAG_ZSTD | FLAG_ENCRYPTED) != 0 {
+        return Err(EngineError::Corruption(format!(
+            "block {expected_id} has unknown flags {flags:#04x}"
+        )));
+    }
+    let is_encrypted = (flags & FLAG_ENCRYPTED) != 0;
+    if is_encrypted != expect_encrypted {
+        return Err(EngineError::Corruption(format!(
+            "block {expected_id} encryption flag ({is_encrypted}) mismatches store ({expect_encrypted})"
+        )));
+    }
+    let mut stored_id_bytes = [0u8; 32];
+    stored_id_bytes.copy_from_slice(&bytes[10..42]);
+    let stored_id = BlockId::from_bytes(stored_id_bytes);
+    if stored_id != *expected_id {
+        return Err(EngineError::Corruption(format!(
+            "block id mismatch: header has {stored_id}, requested {expected_id}"
+        )));
+    }
+    let payload_len = u32::from_le_bytes(bytes[42..46].try_into().unwrap()) as usize;
+    if BLOCK_HEADER_LEN + payload_len != crc_offset {
+        return Err(EngineError::Corruption(format!(
+            "block {expected_id} payload length {payload_len} does not match envelope size {}",
+            bytes.len()
+        )));
+    }
+    Ok(())
+}
+
 // ============================================================================
 // 64-Bit Bloom Filter for Packed Segments
 // ============================================================================
@@ -383,6 +446,23 @@ impl BloomFilter64 {
 // Packed Immutable Segment Reader & Writer
 // ============================================================================
 
+/// Lightweight verified metadata summary for an immutable packed `.pseg` segment.
+///
+/// Persisted inside `CONTROL`'s `active_segments_manifest_id` so cold-open can
+/// validate and load each segment's index + Bloom filter + footer in a single
+/// positional `pread` without scanning `segments/` or double-opening files.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SegmentSummary {
+    pub name: String,
+    pub file_len: u64,
+    pub entry_count: u32,
+    pub index_offset: u64,
+    pub index_len: u64,
+    pub bloom_offset: u64,
+    pub bloom_len: u32,
+    pub footer_crc32c: u32,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SegmentIndexEntry {
     block_id: BlockId,
@@ -394,11 +474,28 @@ struct PackedSegment {
     name: String,
     file: Box<dyn VfsFile>,
     file_len: u64,
+    index_offset: u64,
+    bloom_offset: u64,
+    bloom_len: u32,
+    footer_crc32c: u32,
     index: Vec<SegmentIndexEntry>,
     bloom: BloomFilter64,
 }
 
 impl PackedSegment {
+    fn summary(&self) -> SegmentSummary {
+        SegmentSummary {
+            name: self.name.clone(),
+            file_len: self.file_len,
+            entry_count: self.index.len() as u32,
+            index_offset: self.index_offset,
+            index_len: (self.index.len() as u64) * (SEGMENT_INDEX_ENTRY_LEN as u64),
+            bloom_offset: self.bloom_offset,
+            bloom_len: self.bloom_len,
+            footer_crc32c: self.footer_crc32c,
+        }
+    }
+
     fn open(vfs: &dyn Vfs, segments_dir: &Path, name: String) -> Result<Self> {
         let path = segments_dir.join(&name);
         let file = vfs.open(&path, OpenRequest::read_only())?;
@@ -418,8 +515,13 @@ impl PackedSegment {
         }
         let entry_count = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
 
-        let mut footer = [0u8; SEGMENT_FOOTER_LEN];
-        file.read_exact_at(file_len - SEGMENT_FOOTER_LEN as u64, &mut footer)?;
+        // Coalesce footer + bloom + index into ONE tail pread whenever the tail fits in 64 KiB.
+        let tail_len = file_len.min(64 * 1024) as usize;
+        let tail_start = file_len - tail_len as u64;
+        let mut tail_buf = vec![0u8; tail_len];
+        file.read_exact_at(tail_start, &mut tail_buf)?;
+
+        let footer = &tail_buf[tail_len - SEGMENT_FOOTER_LEN..];
         if &footer[32..40] != SEGMENT_TRAILER_MAGIC {
             return Err(EngineError::Corruption(format!(
                 "segment {name} invalid footer trailer magic"
@@ -429,7 +531,7 @@ impl PackedSegment {
         let index_offset = u64::from_le_bytes(footer[0..8].try_into().unwrap());
         let index_len = u64::from_le_bytes(footer[8..16].try_into().unwrap());
         let bloom_offset = u64::from_le_bytes(footer[16..24].try_into().unwrap());
-        let bloom_len = u32::from_le_bytes(footer[24..28].try_into().unwrap()) as u64;
+        let bloom_len = u32::from_le_bytes(footer[24..28].try_into().unwrap());
         let expected_crc = u32::from_le_bytes(footer[28..32].try_into().unwrap());
 
         let expected_index_len = (entry_count as u64) * (SEGMENT_INDEX_ENTRY_LEN as u64);
@@ -441,31 +543,161 @@ impl PackedSegment {
         let footer_start = file_len - SEGMENT_FOOTER_LEN as u64;
         if index_offset < SEGMENT_HEADER_LEN as u64
             || index_offset.saturating_add(index_len) != bloom_offset
-            || bloom_offset.saturating_add(bloom_len) != footer_start
+            || bloom_offset.saturating_add(bloom_len as u64) != footer_start
         {
             return Err(EngineError::Corruption(format!(
                 "segment {name} section offsets invalid"
             )));
         }
 
-        let mut index_bytes = vec![0u8; index_len as usize];
-        if !index_bytes.is_empty() {
-            file.read_exact_at(index_offset, &mut index_bytes)?;
-        }
-        let mut bloom_bytes = vec![0u8; bloom_len as usize];
-        file.read_exact_at(bloom_offset, &mut bloom_bytes)?;
+        let meta_storage: Vec<u8>;
+        let (index_bytes, bloom_bytes): (&[u8], &[u8]) = if index_offset >= tail_start {
+            let idx_rel = (index_offset - tail_start) as usize;
+            let bloom_rel = (bloom_offset - tail_start) as usize;
+            let foot_rel = (footer_start - tail_start) as usize;
+            (
+                &tail_buf[idx_rel..bloom_rel],
+                &tail_buf[bloom_rel..foot_rel],
+            )
+        } else {
+            let meta_len = (footer_start - index_offset) as usize;
+            let mut buf = vec![0u8; meta_len];
+            file.read_exact_at(index_offset, &mut buf)?;
+            meta_storage = buf;
+            let split = index_len as usize;
+            (&meta_storage[..split], &meta_storage[split..])
+        };
 
+        Self::finish_open(
+            name,
+            file,
+            file_len,
+            entry_count,
+            index_offset,
+            bloom_offset,
+            bloom_len,
+            expected_crc,
+            index_bytes,
+            bloom_bytes,
+            &footer[0..28],
+        )
+    }
+
+    /// Fast cold-open path using a verified [`SegmentSummary`] from `CONTROL`'s
+    /// authenticated segment manifest. Performs a single positional `pread` for
+    /// `[index_offset..file_len]` while preserving full fail-closed `file_len`,
+    /// trailer magic, offset, CRC32C, and sorted-index validation.
+    fn open_with_summary(
+        vfs: &dyn Vfs,
+        segments_dir: &Path,
+        summary: &SegmentSummary,
+    ) -> Result<Self> {
+        let name = summary.name.clone();
+        let path = segments_dir.join(&name);
+        let file = vfs.open(&path, OpenRequest::read_only())?;
+        let file_len = file.len()?;
+        if file_len != summary.file_len {
+            return Err(EngineError::Corruption(format!(
+                "segment {name} length {file_len} != manifest summary length {}",
+                summary.file_len
+            )));
+        }
+        if file_len < (SEGMENT_HEADER_LEN + SEGMENT_FOOTER_LEN) as u64 {
+            return Err(EngineError::Corruption(format!(
+                "segment {name} too short: {file_len} bytes"
+            )));
+        }
+
+        let entry_count = summary.entry_count as usize;
+        let expected_index_len = (entry_count as u64) * (SEGMENT_INDEX_ENTRY_LEN as u64);
+        let footer_start = file_len - SEGMENT_FOOTER_LEN as u64;
+        if summary.index_len != expected_index_len
+            || summary.index_offset < SEGMENT_HEADER_LEN as u64
+            || summary.index_offset.saturating_add(summary.index_len) != summary.bloom_offset
+            || summary
+                .bloom_offset
+                .saturating_add(summary.bloom_len as u64)
+                != footer_start
+        {
+            return Err(EngineError::Corruption(format!(
+                "segment {name} manifest summary offsets invalid"
+            )));
+        }
+
+        // Single contiguous pread of index + bloom + footer!
+        let tail_len = (file_len - summary.index_offset) as usize;
+        let mut tail = vec![0u8; tail_len];
+        file.read_exact_at(summary.index_offset, &mut tail)?;
+
+        let footer_rel = (footer_start - summary.index_offset) as usize;
+        let footer = &tail[footer_rel..];
+        if &footer[32..40] != SEGMENT_TRAILER_MAGIC {
+            return Err(EngineError::Corruption(format!(
+                "segment {name} invalid footer trailer magic"
+            )));
+        }
+
+        let index_offset = u64::from_le_bytes(footer[0..8].try_into().unwrap());
+        let index_len = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+        let bloom_offset = u64::from_le_bytes(footer[16..24].try_into().unwrap());
+        let bloom_len = u32::from_le_bytes(footer[24..28].try_into().unwrap());
+        let expected_crc = u32::from_le_bytes(footer[28..32].try_into().unwrap());
+
+        if index_offset != summary.index_offset
+            || index_len != summary.index_len
+            || bloom_offset != summary.bloom_offset
+            || bloom_len != summary.bloom_len
+            || expected_crc != summary.footer_crc32c
+        {
+            return Err(EngineError::Corruption(format!(
+                "segment {name} footer metadata mismatches manifest summary"
+            )));
+        }
+
+        let bloom_rel = (summary.bloom_offset - summary.index_offset) as usize;
+        let index_bytes = &tail[..bloom_rel];
+        let bloom_bytes = &tail[bloom_rel..footer_rel];
+
+        Self::finish_open(
+            name,
+            file,
+            file_len,
+            entry_count,
+            index_offset,
+            bloom_offset,
+            bloom_len,
+            expected_crc,
+            index_bytes,
+            bloom_bytes,
+            &footer[0..28],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_open(
+        name: String,
+        file: Box<dyn VfsFile>,
+        file_len: u64,
+        entry_count: usize,
+        index_offset: u64,
+        bloom_offset: u64,
+        bloom_len: u32,
+        expected_crc: u32,
+        index_bytes: &[u8],
+        bloom_bytes: &[u8],
+        footer_prefix: &[u8],
+    ) -> Result<Self> {
         // Verify footer CRC32C over index + bloom + footer[0..28].
-        let mut crc = crc32c::crc32c(&index_bytes);
-        crc = crc32c::crc32c_append(crc, &bloom_bytes);
-        crc = crc32c::crc32c_append(crc, &footer[0..28]);
+        let mut crc = crc32c::crc32c(index_bytes);
+        crc = crc32c::crc32c_append(crc, bloom_bytes);
+        crc = crc32c::crc32c_append(crc, footer_prefix);
         if crc != expected_crc {
             return Err(EngineError::Corruption(format!(
                 "segment {name} footer CRC32C mismatch (expected {expected_crc:#010x}, got {crc:#010x})"
             )));
         }
 
-        let bloom = BloomFilter64::decode(&bloom_bytes)?;
+        let bloom = BloomFilter64::decode(bloom_bytes)?;
 
         let mut index = Vec::with_capacity(entry_count);
         let mut prev_id: Option<BlockId> = None;
@@ -502,6 +734,10 @@ impl PackedSegment {
             name,
             file,
             file_len,
+            index_offset,
+            bloom_offset,
+            bloom_len,
+            footer_crc32c: expected_crc,
             index,
             bloom,
         })
@@ -781,21 +1017,20 @@ impl BlockStore {
 
         let created_blocks = !vfs.exists(&blocks_dir)?;
         let created_segments = !vfs.exists(&segments_dir)?;
-        vfs.create_dir_all(&blocks_dir)?;
-        vfs.create_dir_all(&segments_dir)?;
-        if created_blocks || created_segments {
-            vfs.sync_directory(&blocks_dir)?;
-            vfs.sync_directory(&segments_dir)?;
-            vfs.sync_directory(data_dir)?;
+        if created_blocks {
+            vfs.create_dir_all(&blocks_dir)?;
         }
-
-        let mut known_buckets = HashSet::new();
-        for entry in vfs.read_dir(&blocks_dir)? {
-            if entry.kind == FileKind::Directory && entry.file_name.len() == 2 {
-                if let Ok(b) = u8::from_str_radix(&entry.file_name, 16) {
-                    known_buckets.insert(b);
-                }
+        if created_segments {
+            vfs.create_dir_all(&segments_dir)?;
+        }
+        if created_blocks || created_segments {
+            if created_blocks {
+                vfs.sync_directory(&blocks_dir)?;
             }
+            if created_segments {
+                vfs.sync_directory(&segments_dir)?;
+            }
+            vfs.sync_directory(data_dir)?;
         }
 
         let seg_names: Vec<String> = match active_segment_names {
@@ -820,9 +1055,56 @@ impl BlockStore {
             encryption_key,
             cache: BlockCache::new(cache_bytes),
             segments: RwLock::new(loaded_segments),
-            known_buckets: RwLock::new(known_buckets),
+            known_buckets: RwLock::new(HashSet::new()),
             wal_blocks: RwLock::new(WalBlockRegistry::default()),
         })
+    }
+
+    /// Zero-syscall fast constructor for reopening an existing store whose
+    /// directory layout is already durable and whose active segments will be
+    /// loaded directly from `CONTROL`'s authenticated `SegmentManifest`.
+    pub(crate) fn open_existing_fast(
+        vfs: Arc<dyn Vfs>,
+        data_dir: &Path,
+        encryption_key: Option<EncryptionKey>,
+        cache_bytes: usize,
+    ) -> Self {
+        Self {
+            vfs,
+            blocks_dir: data_dir.join("blocks"),
+            segments_dir: data_dir.join("segments"),
+            encryption_key,
+            cache: BlockCache::new(cache_bytes),
+            segments: RwLock::new(Vec::new()),
+            known_buckets: RwLock::new(HashSet::new()),
+            wal_blocks: RwLock::new(WalBlockRegistry::default()),
+        }
+    }
+
+    /// Discovers all `.pseg` files under `segments/` and loads any not yet open.
+    /// Used only as a fallback when `CONTROL`'s `active_segments_manifest_id`
+    /// block itself lives inside a packed segment instead of a loose `.blk` file.
+    pub(crate) fn discover_segments(&self) -> Result<()> {
+        let entries = match self.vfs.read_dir(&self.segments_dir) {
+            Ok(e) => e,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        let mut segs = self.segments.write();
+        let existing: HashSet<String> = segs.iter().map(|s| s.name.clone()).collect();
+        for entry in entries {
+            if entry.kind == FileKind::File
+                && entry.file_name.ends_with(".pseg")
+                && !existing.contains(&entry.file_name)
+            {
+                segs.push(PackedSegment::open(
+                    self.vfs.as_ref(),
+                    &self.segments_dir,
+                    entry.file_name,
+                )?);
+            }
+        }
+        Ok(())
     }
 
     /// Binds this `BlockStore` to the currently active WAL generation and file handle,
@@ -923,15 +1205,47 @@ impl BlockStore {
     }
 
     /// Reloads the active segment table from an explicit manifest list (used
-    /// right after reading `CONTROL`'s `active_segments_manifest_id`).
+    /// right after reading `CONTROL`'s `active_segments_manifest_id`), reusing
+    /// any segment already opened in memory so cold-open never double-opens `.pseg` files.
     pub fn reload_segments(&self, names: &[String]) -> Result<()> {
+        self.load_segments_with_summaries(names, &[])
+    }
+
+    /// Loads active packed segments using optional verified [`SegmentSummary`]
+    /// entries from `CONTROL`'s authenticated manifest, reusing any already-open
+    /// segments and opening missing ones in a single positional tail `pread`.
+    pub fn load_segments_with_summaries(
+        &self,
+        names: &[String],
+        summaries: &[SegmentSummary],
+    ) -> Result<()> {
+        let mut existing: HashMap<String, PackedSegment> = {
+            let mut cur = self.segments.write();
+            cur.drain(..)
+                .map(|seg| (seg.name.clone(), seg))
+                .collect()
+        };
+
+        let summary_map: HashMap<&str, &SegmentSummary> =
+            summaries.iter().map(|s| (s.name.as_str(), s)).collect();
+
         let mut loaded = Vec::with_capacity(names.len());
         for name in names {
-            loaded.push(PackedSegment::open(
-                self.vfs.as_ref(),
-                &self.segments_dir,
-                name.clone(),
-            )?);
+            if let Some(seg) = existing.remove(name) {
+                loaded.push(seg);
+            } else if let Some(summary) = summary_map.get(name.as_str()) {
+                loaded.push(PackedSegment::open_with_summary(
+                    self.vfs.as_ref(),
+                    &self.segments_dir,
+                    summary,
+                )?);
+            } else {
+                loaded.push(PackedSegment::open(
+                    self.vfs.as_ref(),
+                    &self.segments_dir,
+                    name.clone(),
+                )?);
+            }
         }
         *self.segments.write() = loaded;
         Ok(())
@@ -944,6 +1258,11 @@ impl BlockStore {
             .iter()
             .map(|s| s.name.clone())
             .collect()
+    }
+
+    /// Returns verified [`SegmentSummary`] records for all currently active packed segments.
+    pub fn active_segment_summaries(&self) -> Vec<SegmentSummary> {
+        self.segments.read().iter().map(PackedSegment::summary).collect()
     }
 
     /// Stores `plaintext` durably as a content-addressed block and returns its [`BlockId`].
@@ -1052,12 +1371,15 @@ impl BlockStore {
             return Ok(self.cache.insert(*id, plaintext));
         }
 
-        // 3. Fall back to loose block file.
+        // 3. Fall back to loose block file (direct open without redundant exists() stat).
         let path = self.loose_path(id);
-        if !self.vfs.exists(&path)? {
-            return Err(EngineError::BlockNotFound(id.to_hex()));
-        }
-        let envelope = read_file_all(self.vfs.as_ref(), &path)?;
+        let envelope = match read_file_all(self.vfs.as_ref(), &path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(EngineError::BlockNotFound(id.to_hex()));
+            }
+            Err(err) => return Err(err.into()),
+        };
         let plaintext = decode_block_envelope(id, &envelope, self.encryption_key.as_ref())?;
         Ok(self.cache.insert(*id, plaintext))
     }
@@ -1083,11 +1405,127 @@ impl BlockStore {
             return decode_block_envelope(id, &envelope, self.encryption_key.as_ref());
         }
         let path = self.loose_path(id);
-        if !self.vfs.exists(&path)? {
-            return Err(EngineError::BlockNotFound(id.to_hex()));
-        }
-        let envelope = read_file_all(self.vfs.as_ref(), &path)?;
+        let envelope = match read_file_all(self.vfs.as_ref(), &path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(EngineError::BlockNotFound(id.to_hex()));
+            }
+            Err(err) => return Err(err.into()),
+        };
         decode_block_envelope(id, &envelope, self.encryption_key.as_ref())
+    }
+
+    /// Reads the raw on-disk sealed `BlockEnvelope` for `id` (preserving Zstd
+    /// compression AND end-to-end AES-256-GCM ciphertext without re-encrypting),
+    /// after verifying magic, header `BlockId`, payload length, and CRC32C.
+    pub fn get_block_envelope(&self, id: &BlockId) -> Result<Vec<u8>> {
+        let envelope = {
+            let mut found = None;
+            {
+                let segments = self.segments.read();
+                for seg in segments.iter().rev() {
+                    if let Some(entry) = seg.find_entry(id) {
+                        found = Some(seg.read_envelope(entry)?);
+                        break;
+                    }
+                }
+            }
+            if let Some(env) = found {
+                env
+            } else if let Some(env) = self.read_wal_envelope(id)? {
+                env
+            } else {
+                let path = self.loose_path(id);
+                match read_file_all(self.vfs.as_ref(), &path) {
+                    Ok(bytes) => bytes,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(EngineError::BlockNotFound(id.to_hex()));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        };
+        validate_envelope_framing(id, &envelope, self.encryption_key.is_some())?;
+        Ok(envelope)
+    }
+
+    /// Cryptographically verifies a downloaded raw `BlockEnvelope` against
+    /// `expected_id` (CRC32C + optional AES-256-GCM authentication + Zstd
+    /// bounded decompression + `BLAKE3(plaintext) == expected_id`), caches
+    /// `plaintext`, and returns `plaintext` without writing to disk yet.
+    pub fn verify_and_cache_envelope(
+        &self,
+        expected_id: &BlockId,
+        envelope: &[u8],
+    ) -> Result<Vec<u8>> {
+        let plaintext = decode_block_envelope(expected_id, envelope, self.encryption_key.as_ref())?;
+        let _ = self.cache.insert(*expected_id, plaintext.clone());
+        Ok(plaintext)
+    }
+
+    /// Writes a batch of already-verified `(BlockId, BlockEnvelope)` pairs
+    /// directly into ONE immutable `.pseg` segment (single `sync_data` barrier
+    /// for all hydrated blocks — ideal for fast cold-start cloud hydration!).
+    pub fn import_verified_envelopes_as_segment(
+        &self,
+        entries: &[(BlockId, Vec<u8>)],
+    ) -> Result<Option<String>> {
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        self.ensure_segments_dir()?;
+        let new_seg = PackedSegment::write_new(self.vfs.as_ref(), &self.segments_dir, entries)?;
+        let seg_name = new_seg.name.clone();
+        self.segments.write().push(new_seg);
+        Ok(Some(seg_name))
+    }
+
+    /// Durably persists a batch of verified `(BlockId, BlockEnvelope)` pairs as
+    /// loose `.blk` files, coalescing `sync_directory` calls to once per bucket.
+    pub fn put_verified_envelopes_batch(&self, entries: &[(BlockId, Vec<u8>)]) -> Result<()> {
+        let mut touched_buckets: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut written: HashSet<BlockId> = HashSet::new();
+
+        for (id, envelope) in entries {
+            if !written.insert(*id) || self.is_persisted_outside_wal(id)? {
+                continue;
+            }
+            let bucket_dir = self.ensure_bucket_dir(id.as_bytes()[0])?;
+            let target = self.loose_path(id);
+            let tmp = bucket_dir.join(format!(
+                ".{}.tmp.{}",
+                id.to_hex(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            {
+                let f = self.vfs.open(&tmp, OpenRequest::create_new_rw())?;
+                if let Err(err) = f.write_all_at(0, envelope).and_then(|()| f.sync_data()) {
+                    let _ = self.vfs.remove_file(&tmp);
+                    return Err(err.into());
+                }
+            }
+            if let Err(err) = self.vfs.rename(&tmp, &target) {
+                let _ = self.vfs.remove_file(&tmp);
+                return Err(err.into());
+            }
+            touched_buckets.insert(bucket_dir);
+        }
+
+        for bucket_dir in touched_buckets {
+            self.vfs.sync_directory(&bucket_dir)?;
+        }
+        Ok(())
+    }
+
+    /// Cryptographically verifies a downloaded raw `BlockEnvelope` against
+    /// `expected_id` (CRC32C + optional AES-256-GCM authentication + Zstd
+    /// bounded decompression + `BLAKE3(plaintext) == expected_id`), durably
+    /// persists it as a loose block if not already stored, caches `plaintext`,
+    /// and returns `plaintext`.
+    pub fn put_verified_envelope(&self, expected_id: &BlockId, envelope: &[u8]) -> Result<Vec<u8>> {
+        let plaintext = self.verify_and_cache_envelope(expected_id, envelope)?;
+        self.put_verified_envelopes_batch(&[(*expected_id, envelope.to_vec())])?;
+        Ok(plaintext)
     }
 
     /// Returns `true` if `id` is present in cache, a packed segment, active WAL, or loose storage.
@@ -1172,6 +1610,7 @@ impl BlockStore {
         }
 
         let total_blocks_packed = to_pack.len() as u64;
+        self.ensure_segments_dir()?;
         let new_seg = PackedSegment::write_new(self.vfs.as_ref(), &self.segments_dir, &to_pack)?;
         let seg_name = new_seg.name.clone();
         self.segments.write().push(new_seg);
@@ -1281,6 +1720,7 @@ impl BlockStore {
         if !result.retired_segment_names.is_empty() {
             let compacted_seg = if !surviving_entries.is_empty() {
                 result.segments_compacted = 1;
+                self.ensure_segments_dir()?;
                 Some(PackedSegment::write_new(
                     self.vfs.as_ref(),
                     &self.segments_dir,
@@ -1334,7 +1774,12 @@ impl BlockStore {
     /// Returns paths of all loose `.blk` files as `(bucket_hex, file_name, full_path)`.
     pub fn list_loose_files(&self) -> Result<Vec<(String, String, PathBuf)>> {
         let mut out = Vec::new();
-        for bucket in self.vfs.read_dir(&self.blocks_dir)? {
+        let buckets = match self.vfs.read_dir(&self.blocks_dir) {
+            Ok(b) => b,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(err) => return Err(err.into()),
+        };
+        for bucket in buckets {
             if bucket.kind != FileKind::Directory {
                 continue;
             }
@@ -1443,16 +1888,33 @@ impl BlockStore {
             .join(format!("{}.blk", id.to_hex()))
     }
 
+    fn ensure_segments_dir(&self) -> Result<()> {
+        if !self.vfs.exists(&self.segments_dir)? {
+            self.vfs.create_dir_all(&self.segments_dir)?;
+            self.vfs.sync_directory(&self.segments_dir)?;
+            if let Some(parent) = self.segments_dir.parent() {
+                self.vfs.sync_directory(parent)?;
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_bucket_dir(&self, bucket: u8) -> Result<PathBuf> {
         let bucket_dir = self.blocks_dir.join(format!("{bucket:02x}"));
         if self.known_buckets.read().contains(&bucket) && self.vfs.exists(&bucket_dir)? {
             return Ok(bucket_dir);
         }
+        let created_blocks = !self.vfs.exists(&self.blocks_dir)?;
         let created = !self.vfs.exists(&bucket_dir)?;
         self.vfs.create_dir_all(&bucket_dir)?;
         if created {
             self.vfs.sync_directory(&bucket_dir)?;
             self.vfs.sync_directory(&self.blocks_dir)?;
+            if created_blocks {
+                if let Some(parent) = self.blocks_dir.parent() {
+                    self.vfs.sync_directory(parent)?;
+                }
+            }
         }
         self.known_buckets.write().insert(bucket);
         Ok(bucket_dir)
@@ -1548,5 +2010,40 @@ mod tests {
 
         let err = store.get_block(&id).unwrap_err();
         assert!(matches!(err, EngineError::Corruption(_)));
+    }
+
+    #[test]
+    fn segment_summary_fast_open_backward_compat_and_fail_closed() {
+        let vfs = Arc::new(DeterministicVfs::with_durable_root("/sum"));
+        let store =
+            BlockStore::open(vfs.clone(), Path::new("/sum"), None, 1024 * 1024, None).unwrap();
+        let id = store.put_block(b"packed-summary-block").unwrap();
+        let pack = store.pack_loose_blocks().unwrap();
+        let seg_name = pack.segment_name.unwrap();
+        let summaries = store.active_segment_summaries();
+        assert_eq!(summaries.len(), 1);
+        store.remove_loose_blocks(&pack.packed_block_ids).unwrap();
+
+        // 1. Fast open with verified SegmentSummary works and reads exact block.
+        let fast = BlockStore::open_existing_fast(vfs.clone(), Path::new("/sum"), None, 0);
+        fast.load_segments_with_summaries(std::slice::from_ref(&seg_name), &summaries)
+            .unwrap();
+        assert_eq!(fast.get_block(&id).unwrap(), b"packed-summary-block");
+
+        // 2. Legacy manifest without summaries (`&[]`) remains 100% backward compatible.
+        let legacy = BlockStore::open_existing_fast(vfs.clone(), Path::new("/sum"), None, 0);
+        legacy
+            .load_segments_with_summaries(std::slice::from_ref(&seg_name), &[])
+            .unwrap();
+        assert_eq!(legacy.get_block(&id).unwrap(), b"packed-summary-block");
+
+        // 3. Tampered summary CRC32C fails closed immediately!
+        let mut bad_summary = summaries[0].clone();
+        bad_summary.footer_crc32c ^= 0x1;
+        let bad = BlockStore::open_existing_fast(vfs, Path::new("/sum"), None, 0);
+        assert!(matches!(
+            bad.load_segments_with_summaries(&[seg_name], &[bad_summary]),
+            Err(EngineError::Corruption(_))
+        ));
     }
 }

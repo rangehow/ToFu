@@ -2,15 +2,32 @@
 name = "tofu-engine"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.83"
+rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-description = "Standalone pure-Rust embedded storage engine with content-addressed COW B+Trees, O(1) writable branches, AEAD encryption, and deterministic fault simulation"
+description = "Standalone pure-Rust embedded storage engine with content-addressed COW B+Trees, O(1) writable branches, AEAD encryption, cloud object-storage sync, automatic maintenance, and deterministic fault simulation"
 readme = "README.md"
 keywords = ["database", "storage-engine", "btree", "mvcc", "embedded"]
 categories = ["database-implementations", "data-structures"]
 
 # Standalone workspace root so cargo test/clippy/build work cleanly from any directory.
 [workspace]
+
+[features]
+default = ["s3"]
+s3 = [
+    "dep:bytes",
+    "dep:chrono",
+    "dep:hmac",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-rustls",
+    "dep:hyper-util",
+    "dep:rustls",
+    "dep:tokio",
+    "dep:url",
+    "dep:webpki-roots",
+]
 
 [dependencies]
 aes-gcm = "0.10.3"
@@ -30,5 +47,20 @@ uuid = { version = "1.26.0", features = ["v4", "serde"] }
 zeroize = "1.9.2"
 zstd = { version = "0.13.3", default-features = false }
 
+# Optional pure-Rust AWS Signature V4 S3/R2/MinIO/OSS HTTP(S) transport (enabled by default).
+bytes = { version = "1.12.1", optional = true }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"], optional = true }
+hmac = { version = "0.12.1", optional = true }
+http = { version = "1.5.0", optional = true }
+http-body-util = { version = "0.1.5", optional = true }
+hyper = { version = "1.12.0", features = ["client", "http1"], optional = true }
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "ring", "tls12", "webpki-tokio"], optional = true }
+hyper-util = { version = "0.1.21", features = ["client", "client-legacy", "http1", "tokio"], optional = true }
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+tokio = { version = "1.51.1", features = ["rt", "rt-multi-thread", "net", "time", "io-util"], optional = true }
+url = { version = "2.5.8", optional = true }
+webpki-roots = { version = "1.0.9", optional = true }
+
 [dev-dependencies]
+hyper = { version = "1.12.0", features = ["server", "http1"] }
 tempfile = "3.27.0"

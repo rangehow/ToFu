@@ -404,3 +404,84 @@ fn adversarial_corrupted_control_and_wal_never_panic() {
         Err(EngineError::ControlCorrupted(_))
     ));
 }
+
+#[test]
+fn single_fsync_multilevel_commit_and_group_commit_coalescing() {
+    let scope = Scope::new("acme", "swarm-gc").unwrap();
+    let vfs = Arc::new(DeterministicVfs::with_durable_root("/gc"));
+    let db = Arc::new(
+        TofuEngine::open_with_vfs(
+            Path::new("/gc/db"),
+            vfs.clone(),
+            EngineConfig {
+                durability: Durability::Strict,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    // Seed 300 keys (multi-level COW B+Tree) -> STILL exactly ONE sync_data!
+    let syncs_before_seed = vfs.sync_count();
+    let mut tx = db.begin_tx(&scope, MAIN_BRANCH).unwrap();
+    for i in 0..300u32 {
+        tx.put(format!("k:{i:04}"), format!("val-{i:04}-payload"));
+    }
+    db.commit_tx(tx).unwrap();
+    assert_eq!(
+        vfs.sync_count() - syncs_before_seed,
+        1,
+        "multi-page COW commit must execute exactly 1 WAL sync_data"
+    );
+
+    // Fork 8 branches, then hammer concurrent Strict commits across 8 threads.
+    for b in 0..8u32 {
+        db.create_branch(
+            &scope,
+            &format!("w-{b}"),
+            BranchOrigin::Branch(MAIN_BRANCH.into()),
+        )
+        .unwrap();
+    }
+
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for b in 0..8u32 {
+        let db = Arc::clone(&db);
+        let scope = scope.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let branch = format!("w-{b}");
+            barrier.wait();
+            for step in 0..16u32 {
+                let mut tx = db.begin_tx(&scope, &branch).unwrap();
+                tx.put(format!("step:{b}:{step:02}"), format!("data-{b}-{step}"));
+                db.commit_tx(tx).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    drop(db);
+
+    // Simulate instantaneous power loss -> EVERY committed branch and key MUST survive!
+    let crashed = Arc::new(vfs.crash_fork());
+    TofuEngine::verify_offline_with_vfs(Path::new("/gc/db"), crashed.clone(), None).unwrap();
+    let reopened =
+        TofuEngine::open_with_vfs(Path::new("/gc/db"), crashed, EngineConfig::default()).unwrap();
+    for b in 0..8u32 {
+        let snap = reopened.begin_read(&scope, &format!("w-{b}")).unwrap();
+        assert_eq!(
+            snap.get(b"k:0299").unwrap(),
+            Some(b"val-0299-payload".to_vec())
+        );
+        for step in 0..16u32 {
+            assert_eq!(
+                snap.get(format!("step:{b}:{step:02}").as_bytes()).unwrap(),
+                Some(format!("data-{b}-{step}").into_bytes())
+            );
+        }
+    }
+}

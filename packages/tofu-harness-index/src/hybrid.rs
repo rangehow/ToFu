@@ -292,11 +292,13 @@ impl HybridIndex {
             vector_distance: Option<f32>,
             vector_rank: Option<usize>,
             matched_terms: Vec<String>,
+            doc_loaded: bool,
             namespace: String,
             metadata: Value,
             created_at_ms: u64,
         }
 
+        let defer_vector_doc_meta = filter.is_empty() && query.temporal_boost.is_none();
         let mut merged: HashMap<String, Accumulator> = HashMap::new();
 
         // 1. BM25 retrieval leg.
@@ -313,6 +315,7 @@ impl HybridIndex {
                         vector_distance: None,
                         vector_rank: None,
                         matched_terms: hit.matched_terms,
+                        doc_loaded: true,
                         namespace: hit.namespace,
                         metadata: hit.metadata,
                         created_at_ms: hit.created_at_ms,
@@ -351,6 +354,23 @@ impl HybridIndex {
                     acc.vector_score = Some(vhit.score);
                     acc.vector_distance = Some(vhit.distance);
                     acc.vector_rank = Some(rank);
+                } else if defer_vector_doc_meta {
+                    // Defer DocMeta JSON decode until AFTER RRF ranking & truncation!
+                    merged.insert(
+                        vhit.doc_id,
+                        Accumulator {
+                            bm25_score: None,
+                            bm25_rank: None,
+                            vector_score: Some(vhit.score),
+                            vector_distance: Some(vhit.distance),
+                            vector_rank: Some(rank),
+                            matched_terms: Vec::new(),
+                            doc_loaded: false,
+                            namespace: String::new(),
+                            metadata: Value::Null,
+                            created_at_ms: 0,
+                        },
+                    );
                 } else {
                     let doc_opt = match doc_cache.remove(&vhit.doc_id) {
                         Some(cached) => cached,
@@ -369,6 +389,7 @@ impl HybridIndex {
                             vector_distance: Some(vhit.distance),
                             vector_rank: Some(rank),
                             matched_terms: Vec::new(),
+                            doc_loaded: true,
                             namespace,
                             metadata,
                             created_at_ms,
@@ -379,7 +400,7 @@ impl HybridIndex {
         }
 
         // 3. Reciprocal Rank Fusion + optional temporal recency boost.
-        let mut hits: Vec<HybridHit> = Vec::with_capacity(merged.len());
+        let mut ranked: Vec<(String, f64, f64, Accumulator)> = Vec::with_capacity(merged.len());
         for (doc_id, acc) in merged {
             let mut rrf_score = 0.0_f64;
             if let Some(r) = acc.bm25_rank {
@@ -394,6 +415,26 @@ impl HybridIndex {
                 Some(tb) => apply_temporal_boost(rrf_score, acc.created_at_ms, tb),
             };
 
+            ranked.push((doc_id, score, rrf_score, acc));
+        }
+
+        ranked.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        ranked.truncate(query.limit);
+
+        let mut hits: Vec<HybridHit> = Vec::with_capacity(ranked.len());
+        for (doc_id, score, rrf_score, acc) in ranked {
+            let (namespace, metadata, created_at_ms) = if acc.doc_loaded {
+                (acc.namespace, acc.metadata, acc.created_at_ms)
+            } else {
+                match self.bm25.get_document(kv, &doc_id)? {
+                    Some(doc) => (doc.namespace, doc.metadata, doc.created_at_ms),
+                    None => (String::new(), Value::Null, 0),
+                }
+            };
             hits.push(HybridHit {
                 doc_id,
                 score,
@@ -404,19 +445,11 @@ impl HybridIndex {
                 vector_distance: acc.vector_distance,
                 vector_rank: acc.vector_rank,
                 matched_terms: acc.matched_terms,
-                namespace: acc.namespace,
-                metadata: acc.metadata,
-                created_at_ms: acc.created_at_ms,
+                namespace,
+                metadata,
+                created_at_ms,
             });
         }
-
-        hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| b.rrf_score.total_cmp(&a.rrf_score))
-                .then_with(|| a.doc_id.cmp(&b.doc_id))
-        });
-        hits.truncate(query.limit);
         Ok(hits)
     }
 }

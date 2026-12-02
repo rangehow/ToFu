@@ -29,15 +29,13 @@ Dependencies: ``lib.agent_core.push``, ``lib.agent_core.push_policy``,
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import hmac
-import ipaddress
 import json
 from collections import deque
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from typing import Any
 
+from lib.agent_core import _rust_bridge
 from lib.log import get_logger, task_log_tag
 
 logger = get_logger(__name__)
@@ -48,30 +46,28 @@ BRIDGE_LABEL = b'tofu.push-bridge/v1'
 
 
 def bridge_token(secret_key: str) -> str:
-    return hmac.new(secret_key.encode('utf-8'), BRIDGE_LABEL,
-                    hashlib.sha256).hexdigest()
+    return str(_rust_bridge.call('push_bridge_token', {'secret_key': str(secret_key)}))
 
 
 def _is_loopback(peer) -> bool:
     host = peer[0] if isinstance(peer, (tuple, list)) and peer else peer
-    try:
-        address = ipaddress.ip_address(str(host or ''))
-    except ValueError:
-        return False
-    mapped = getattr(address, 'ipv4_mapped', None)
-    return address.is_loopback or bool(mapped and mapped.is_loopback)
+    return bool(_rust_bridge.call('push_is_loopback', {'host': str(host or '')}))
 
 
 def bridge_request_authorized(headers, peer, secret_key: str) -> bool:
-    """Default deny: one matching token from a loopback socket peer."""
-    if not secret_key or not _is_loopback(peer):
-        return False
-    presented = headers.getlist(BRIDGE_HEADER) if hasattr(headers, 'getlist') \
-        else [headers.get(BRIDGE_HEADER)]
-    if len(presented) != 1 or not presented[0]:
-        return False
-    return hmac.compare_digest(str(presented[0]).encode('utf-8'),
-                               bridge_token(secret_key).encode('ascii'))
+    """Default deny: one matching token from a loopback socket peer (Rust-backed)."""
+    host = peer[0] if isinstance(peer, (tuple, list)) and peer else peer
+    presented = headers.getlist(BRIDGE_HEADER) if hasattr(headers, 'getlist') else [headers.get(BRIDGE_HEADER)]
+    return bool(
+        _rust_bridge.call(
+            'push_bridge_authorized',
+            {
+                'presented_headers': [None if h is None else str(h) for h in presented],
+                'peer_host': str(host or ''),
+                'secret_key': str(secret_key or ''),
+            },
+        )
+    )
 
 
 class _FrontDoorSubscriber:
@@ -113,7 +109,7 @@ class _Socket:
     def __init__(self, user_id: str, rid: str):
         self.user_id = user_id
         self.rid = rid
-        self.rpc = None
+        self.rpc: Any = None
 
 
 class FrontDoorBridgeSession:
@@ -308,6 +304,8 @@ class FrontDoorBridgeSession:
 
     def _receive_rpc(self, op: dict) -> None:
         socket_id = op.get('socket')
+        if not isinstance(socket_id, int):
+            return
         socket = self._sockets.get(socket_id)
         if socket is None:
             return

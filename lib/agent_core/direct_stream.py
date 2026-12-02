@@ -429,17 +429,15 @@ async def run_direct_stream(messages, *, model, cfg, completion_id,
                     type(e).__name__, failure_cause)
 
         if err is not None:
+            from lib.agent_core import _rust_bridge
             envelope = make_envelope(
                 envelope_kind, model=model, detail=failure_detail,
                 context='chat_direct', source='routes.api_v1.chat_direct')
-            yield f'data: {json.dumps({
-                "error": {
-                    "message": envelope["message"],
-                    "type": "server_error",
-                    "code": failure_cause,
-                },
-                "tofu_error": envelope,
-            }, ensure_ascii=False)}\n\n'
+            yield str(_rust_bridge.call(
+                'direct_stream_error_sse',
+                {'envelope': envelope, 'failure_cause': failure_cause},
+                sanitize=True,
+            ))
             yield 'data: [DONE]\n\n'
             return
 

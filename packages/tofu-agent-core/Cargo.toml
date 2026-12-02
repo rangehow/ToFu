@@ -1,0 +1,28 @@
+[package]
+name = "tofu-agent-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust agent-core event registry, execution budget & frontier accounting, execution session FSM, run contract, progress ledger, task runtime policies, push routing, native stdio protocol validation, and CLI/JSONL RPC engine (Phase 5)"
+publish = false
+
+[workspace]
+
+[lib]
+name = "tofu_agent_core"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-agent-core-cli"
+path = "src/bin/tofu_agent_core_cli.rs"
+
+[dependencies]
+hex = "0.4"
+hmac = "0.12"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+subtle = "2.6"
+
+[lints.rust]
+unsafe_code = "forbid"

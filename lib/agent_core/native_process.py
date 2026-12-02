@@ -65,10 +65,9 @@ class NativeRoundError(NativeProcessError):
 
 
 def valid_ack_budget(profile):
-    """Shared host/application admission: explicit null or positive u64 millis."""
-    value = profile.get('ack_ms')
-    return 'ack_ms' in profile and (value is None or
-        (type(value) is int and 0 < value <= 18446744073709551615))
+    """Shared host/application admission: explicit null or positive u64 millis (Rust-backed)."""
+    from lib.agent_core import _rust_bridge
+    return bool(_rust_bridge.call('native_valid_ack_budget', {'profile': profile}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,22 +79,16 @@ class Budget:
     shutdown_seconds: float
 
     def __post_init__(self) -> None:
-        for value in (
-            self.binary_bytes,
-            self.configuration_bytes,
-            self.frame_bytes,
-        ):
-            if type(value) is not int or value <= 0:
-                raise NativeConfigurationError(
-                    "native byte/count budgets must be positive integers"
-                )
-        if type(self.shutdown_seconds) not in (
-            int,
-            float,
-        ) or not 0 < self.shutdown_seconds < float("inf"):
-            raise NativeConfigurationError(
-                "native shutdown budget must be finite and positive"
-            )
+        from lib.agent_core import _rust_bridge
+        _rust_bridge.call(
+            'native_validate_budget',
+            {
+                'binary_bytes': self.binary_bytes,
+                'configuration_bytes': self.configuration_bytes,
+                'frame_bytes': self.frame_bytes,
+                'shutdown_seconds': self.shutdown_seconds,
+            },
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,27 +141,41 @@ class _ApprovalControl:
         self.pending, self.ordinal, self.bytes, self.failed = {}, 0, 0, False
 
     def proof(self, value):
-        return json.dumps([value['name'], value['arguments'], value.get('caller')],
-                          sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
+        from lib.agent_core import _rust_bridge
+        return str(
+            _rust_bridge.call(
+                'native_approval_proof',
+                {
+                    'name': value['name'],
+                    'arguments': value['arguments'],
+                    'caller': value.get('caller'),
+                },
+                strict=True,
+            )
+        ).encode('utf-8')
 
     async def handle(self, value, process):
+        from lib.agent_core import _rust_bridge
         owner = self.client.principal.require_owner(context='native approval')
-        if (value.get('version') != self.client.protocol_version
-                or type(value.get('owner_user_id')) is not int or value['owner_user_id'] != owner
-                or value.get('task_id') != self.task_id or value.get('epoch') != self.epoch
-                or value.get('request_id') != f'{self.task_id}-approval-{self.ordinal}'
-                or not isinstance(value.get('call_id'), str) or not value['call_id']
-                or not isinstance(value.get('arguments'), dict)
-                or 'remaining_ms' not in value
-                or (value['remaining_ms'] is not None and
-                    (type(value['remaining_ms']) is not int or value['remaining_ms'] <= 0))
-                or value.get('name') not in self.tools
-                or self.tools[value['name']]['permission'] == 'read'
-                or value['call_id'] in self.pending):
-            raise NativeProcessError('native approval identity/authority differs')
-        proof = self.proof(value)
-        if len(self.pending) >= self.profile['receipts'] or self.bytes + len(proof) > self.profile['identity_bytes']:
-            raise NativeProcessError('native approval receipt budget exceeded')
+        proof = str(
+            _rust_bridge.call(
+                'native_validate_approval_request',
+                {
+                    'value': value,
+                    'protocol_version': self.client.protocol_version,
+                    'owner': owner,
+                    'task_id': self.task_id,
+                    'epoch': self.epoch,
+                    'ordinal': self.ordinal,
+                    'tools': self.tools,
+                    'pending_call_ids': list(self.pending.keys()),
+                    'pending_count': len(self.pending),
+                    'pending_bytes': self.bytes,
+                    'max_receipts': self.profile['receipts'],
+                    'max_identity_bytes': self.profile['identity_bytes'],
+                },
+            )
+        ).encode('utf-8')
         self.ordinal += 1
         cancelled, failure, decision = False, None, 'denied'
         request = ApprovalRequest(self.client.principal, self.task_id, value['request_id'],
@@ -279,16 +286,18 @@ class NativeToolOrder:
         self._plan: dict[str, list[str]] | None = None
 
     def bind(self, plan: Mapping[str, Sequence[str]]) -> None:
+        from lib.agent_core import _rust_bridge
         if self._plan is not None:
             raise ValueError('native tool order is already bound')
         if not isinstance(plan, Mapping) or any(
-                not isinstance(call, str) or not call
-                or not isinstance(earlier, Sequence) or isinstance(earlier, str)
-                or any(not isinstance(item, str) or not item for item in earlier)
-                or len(set(earlier)) != len(earlier)
-                for call, earlier in plan.items()):
+            not isinstance(k, str) or isinstance(v, (str, bytes)) or not isinstance(v, Sequence)
+            for k, v in plan.items()
+        ):
             raise ValueError('native tool order maps call IDs to unique earlier call IDs')
-        self._plan = {call: list(earlier) for call, earlier in plan.items()}
+        self._plan = _rust_bridge.call(
+            'native_validate_tool_order',
+            {'plan': {k: list(v) for k, v in plan.items()}},
+        )
 
     @property
     def plan(self) -> dict[str, list[str]] | None:
@@ -317,9 +326,14 @@ class ProgressLimits:
     nonretryable_failure_rounds: int = 0
 
     def __post_init__(self):
-        values = (self.no_progress_rounds, self.nonretryable_failure_rounds)
-        if any(type(value) is not int or not 0 <= value <= 18446744073709551615 for value in values) or not any(values):
-            raise ValueError('native progress requires explicit enabled limits')
+        from lib.agent_core import _rust_bridge
+        _rust_bridge.call(
+            'native_validate_progress_limits',
+            {
+                'no_progress_rounds': self.no_progress_rounds,
+                'nonretryable_failure_rounds': self.nonretryable_failure_rounds,
+            },
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,14 +358,21 @@ class _ProgressControl:
         self.failure = None
 
     async def handle(self, value, process, *, closing=False):
+        from lib.agent_core import _rust_bridge
         rounds = self.rounds
         rounds.identity(value)
-        if (set(value) != {'version', 'type', 'request_id', 'owner_user_id', 'task_id', 'round', 'tool_calls'}
-                or not value['request_id'] or type(value.get('tool_calls')) is not int or value['tool_calls'] <= 0
-                or rounds.pending is not None or not rounds.settled_progress_ready
-                or value['round'] != rounds.next_round - 1 or value['round'] != rounds.settled_round
-                or value['round'] <= self.last_round):
-            raise NativeProcessError('native progress preceded settlement or repeated')
+        _rust_bridge.call(
+            'native_validate_progress_request',
+            {
+                'value': value,
+                'has_pending_round': rounds.pending is not None,
+                'settled_progress_ready': bool(rounds.settled_progress_ready),
+                'next_round': rounds.next_round,
+                'settled_round': rounds.settled_round,
+                'last_progress_round': self.last_round,
+            },
+            sanitize=True,
+        )
         self.last_round = value['round']
         signal = threading.Event()
         if closing:
@@ -377,14 +398,7 @@ class _ProgressControl:
                 cancelled = True
                 signal.set()
                 result = await _joined(work)
-            keys = set(observation)
-            if (not isinstance(result, Mapping) or set(result) != keys
-                    or type(result['resultEvidenceComplete']) is not bool
-                    or any(not isinstance(result[key], str) for key in ('worldVersion', 'verification'))
-                    or any(not isinstance(result[key], list) or any(not isinstance(item, str) for item in result[key])
-                           for key in ('evidenceIds', 'nonretryableFailureSignatures'))):
-                raise TypeError('native progress observation shape invalid')
-            candidate = dict(result)
+            candidate = _rust_bridge.call('native_validate_progress_observation', {'result': result}, sanitize=True)
             rounds.client._encode(dict(version=rounds.client.protocol_version, type='progress_decision',
                                       request_id=value['request_id'], accepted=not signal.is_set(), observation=candidate),
                                   rounds.client.budget.frame_bytes)
@@ -392,8 +406,6 @@ class _ProgressControl:
         except Exception as error:
             logger.debug('handle failure handled: %s', type(error).__name__)
             self.failure = error
-        # Like preparation, an expired native deadline can already have moved
-        # the one-slot reader to terminal persistence. Never send a stale reply.
         expired = request.deadline_monotonic_ns is not None and time.monotonic_ns() >= request.deadline_monotonic_ns
         if not expired:
             async def send_reply():
@@ -443,26 +455,15 @@ class CheckpointPolicy(Protocol):
 
 
 def checkpoint_state_digest(state: Mapping[str, Any]) -> str:
-    """Bind a restored snapshot without retaining another message history."""
-    encoded = json.dumps(state, ensure_ascii=False, sort_keys=True, allow_nan=False,
-                         separators=(',', ':')).encode('utf-8')
-    return hashlib.sha256(encoded).hexdigest()
+    """Bind a restored snapshot without retaining another message history (Rust-backed)."""
+    from lib.agent_core import _rust_bridge
+    return str(_rust_bridge.call('native_checkpoint_state_digest', {'state': state}, strict=True))
 
 
 def reconciled_tool_observations(state: Mapping[str, Any], result) -> list[dict]:
-    """Freeze exactly one observation per saved occurrence in original order."""
-    messages = state.get('messages')
-    calls = (messages[-1].get('tool_calls') if isinstance(messages, list) and messages
-             and isinstance(messages[-1], Mapping) else None)
-    if (not isinstance(calls, list) or not calls or not isinstance(result, list)
-            or len(result) != len(calls) or any(
-                not isinstance(call, Mapping) or not isinstance(call.get('id'), str)
-                or not call['id'] for call in calls)
-            or len({call['id'] for call in calls}) != len(calls)
-            or any(not isinstance(row, Mapping) or set(row) != {'call_id', 'content'}
-                   or row['call_id'] != call['id'] for row, call in zip(result, calls))):
-        raise ValueError('native reconciliation requires ordered exact tool observations')
-    return json.loads(json.dumps(result, allow_nan=False))
+    """Freeze exactly one observation per saved occurrence in original order (Rust-backed)."""
+    from lib.agent_core import _rust_bridge
+    return _rust_bridge.call('native_reconciled_tool_observations', {'state': state, 'result': result}, strict=True)
 
 
 class _CheckpointControl:
@@ -484,70 +485,82 @@ class _CheckpointControl:
         self.recovery_digest = None
 
     def state_identity(self, state: object) -> None:
-        if (not isinstance(state, Mapping) or state.get('format') != 'tofu.native-agent-checkpoint/v1'
-                or type(state.get('owner_user_id')) is not int
-                or state['owner_user_id'] != self.rounds.client.principal.require_owner(context='native checkpoint')
-                or state.get('task_id') != self.rounds.task_id or state.get('epoch') != self.epoch
-                or state.get('binding') != self.binding or type(state.get('next_round')) is not int
-                or state['next_round'] < 1):
-            raise NativeProcessError('native checkpoint state identity differs')
+        from lib.agent_core import _rust_bridge
+        owner = self.rounds.client.principal.require_owner(context='native checkpoint')
+        subset = (
+            {k: state[k] for k in ('format', 'owner_user_id', 'task_id', 'epoch', 'binding', 'next_round') if k in state}
+            if isinstance(state, Mapping)
+            else None
+        )
+        _rust_bridge.call(
+            'native_validate_checkpoint_state_identity',
+            {
+                'state': subset,
+                'owner': owner,
+                'task_id': self.rounds.task_id,
+                'epoch': self.epoch,
+                'binding': self.binding,
+            },
+        )
 
     def account_identity(self, account):
-        actor = account.get('actor_task_id') if isinstance(account, Mapping) else None
-        if self.actor_usage:
-            if (actor != self.rounds.task_id or account.get('root_task_id') == actor
-                    or not isinstance(account.get('root_task_id'), str) or not account['root_task_id']
-                    or 'root_tokens' in account):
-                raise NativeProcessError('native actor checkpoint account identity differs')
-        elif isinstance(account, Mapping) and 'actor_task_id' in account:
-            raise NativeProcessError('native actor checkpoint requires explicit scope admission')
+        from lib.agent_core import _rust_bridge
+        _rust_bridge.call(
+            'native_validate_checkpoint_account_identity',
+            {
+                'account': dict(account) if isinstance(account, Mapping) else account,
+                'actor_usage': self.actor_usage,
+                'task_id': self.rounds.task_id,
+            },
+        )
 
     async def handle(self, value, process, *, closing=False):
+        from lib.agent_core import _rust_bridge
         rounds = self.rounds
         if self.failure is not None:
             raise NativeProcessError('native checkpoint authority previously failed') from self.failure
         rounds.identity(value)
-        action, number = value.get('action'), value['round']
-        state = value.get('state')
-        if value.get('binding') != self.binding or value.get('epoch') != self.epoch or rounds.pending is not None:
-            raise NativeProcessError('native checkpoint authority differs')
+        action, number, state = value.get('action'), value['round'], value.get('state')
+        _rust_bridge.call(
+            'native_validate_checkpoint_frame',
+            {
+                'binding': value.get('binding'),
+                'epoch': value.get('epoch'),
+                'expected_binding': self.binding,
+                'expected_epoch': self.epoch,
+                'has_pending_round': rounds.pending is not None,
+                'action': action,
+                'round': number,
+                'has_state': state is not None,
+                'loaded': self.loaded,
+                'inflight': self.inflight,
+                'next_round': rounds.next_round,
+                'pending_tools': self.pending_tools,
+                'pending_round': self.pending_round,
+                'settled_round': rounds.settled_round,
+                'settled_progress_ready': bool(rounds.settled_progress_ready),
+                'has_progress': rounds.progress is not None,
+                'progress_last_round': rounds.progress.last_round if rounds.progress is not None else -1,
+                'has_recovery_digest': self.recovery_digest is not None,
+                'deadline_monotonic_ns': value.get('deadline_monotonic_ns'),
+            },
+            sanitize=True,
+        )
         if action == 'load':
-            if self.loaded or number != 0 or state is not None or rounds.next_round != 0:
-                raise NativeProcessError('native checkpoint load order differs')
             self.loaded = True
-        elif action == 'begin':
-            if not self.loaded or self.inflight is not None or number != rounds.next_round or state is not None:
-                raise NativeProcessError('native checkpoint begin order differs')
         elif action == 'pending':
-            if (not self.pending_tools or not self.loaded or self.inflight != number
-                    or self.pending_round is not None or rounds.settled_round != number
-                    or rounds.next_round != number + 1):
-                raise NativeProcessError('native pending checkpoint preceded paid settlement')
             self.state_identity(state)
             if state['next_round'] != number + 1 or state.get('tools_pending') is not True:
                 raise NativeProcessError('native pending checkpoint round differs')
         elif action == 'reconcile':
-            if (not self.pending_tools or self.recovery_digest is None or self.inflight != number
-                    or self.pending_round != number or rounds.next_round != number + 1):
-                raise NativeProcessError('native tool reconciliation has no restored batch')
             self.state_identity(state)
             if checkpoint_state_digest(state) != self.recovery_digest:
                 raise NativeProcessError('native tool reconciliation changed its restored state')
         elif action == 'complete':
-            if (not self.loaded or self.inflight != number or rounds.settled_round != number
-                    or not rounds.settled_progress_ready or rounds.next_round != number + 1
-                    or (rounds.progress is not None and rounds.progress.last_round != number)
-                    or (self.pending_tools and self.pending_round != number)
-                    or self.recovery_digest is not None):
-                raise NativeProcessError('native checkpoint completion preceded settlement')
             self.state_identity(state)
             if state['next_round'] != number + 1 or 'tools_pending' in state:
                 raise NativeProcessError('native checkpoint completion round differs')
-        else:
-            raise NativeProcessError('native checkpoint action invalid')
         deadline = value.get('deadline_monotonic_ns')
-        if deadline is not None and (type(deadline) is not int or not 0 <= deadline <= 18446744073709551615):
-            raise NativeProcessError('native checkpoint deadline invalid')
         signal = threading.Event()
         if closing:
             signal.set()
@@ -713,17 +726,18 @@ class _RoundControl:
         await process.stdin.drain()
 
     def identity(self, value):
-        owner = self.client.principal.require_owner(context="native round policy")
-        if (
-            value.get("version") != self.client.protocol_version
-            or type(value.get("owner_user_id")) is not int
-            or value["owner_user_id"] != owner
-            or value.get("task_id") != self.task_id
-            or type(value.get("round")) is not int
-            or value["round"] < 0
-            or not isinstance(value.get("request_id"), str)
-        ):
-            raise NativeProcessError("native round authority differs")
+        from lib.agent_core import _rust_bridge
+        owner = self.client.principal.require_owner(context='native round policy')
+        subset = {k: value[k] for k in ('version', 'owner_user_id', 'task_id', 'round', 'request_id') if k in value}
+        _rust_bridge.call(
+            'native_validate_round_identity',
+            {
+                'value': subset,
+                'protocol_version': self.client.protocol_version,
+                'owner': owner,
+                'task_id': self.task_id,
+            },
+        )
 
     async def handle(self, value, process, *, closing=False):
         self.identity(value)
@@ -735,30 +749,21 @@ class _RoundControl:
                 raise NativeProcessError('native progress policy missing')
             return await self.progress.handle(value, process, closing=closing)
         if value["type"] == "round_request":
-            if (
-                self.pending is not None
-                or type(value.get("history_messages")) is not int
-                or value["history_messages"] < 0
-                or value["round"] != self.next_round
-            ):
-                raise NativeProcessError("native round reservation order differs")
+            from lib.agent_core import _rust_bridge
+            msgs = value.get('messages')
+            req_meta = {k: value[k] for k in ('history_messages', 'round', 'deadline_monotonic_ns') if k in value}
+            if 'messages' in value:
+                req_meta['messages'] = [{} if isinstance(r, dict) else None for r in msgs] if isinstance(msgs, list) else msgs
+            _rust_bridge.call(
+                'native_validate_round_request',
+                {'value': req_meta, 'has_pending': self.pending is not None, 'next_round': self.next_round, 'prepare_history': self.prepare_history},
+                sanitize=True,
+            )
             deadline = value.get('deadline_monotonic_ns')
-            if deadline is not None and (type(deadline) is not int or not 0 <= deadline <= 18446744073709551615):
-                raise NativeProcessError('native preparation deadline invalid')
-            messages = value.get('messages')
-            if (self.prepare_history != ('messages' in value)
-                    or (self.prepare_history and (not isinstance(messages, list)
-                        or len(messages) != value['history_messages']
-                        or any(not isinstance(row, dict) for row in messages)))):
-                raise NativeProcessError('native preparation history differs')
+            messages = msgs
             request = RoundRequest(
-                self.client.principal,
-                self.task_id,
-                value["request_id"],
-                value["round"],
-                value["history_messages"],
-                messages,
-                deadline,
+                self.client.principal, self.task_id, value["request_id"],
+                value["round"], value["history_messages"], messages, deadline,
             )
             self.next_round += 1
             cancelled = False
@@ -827,23 +832,24 @@ class _RoundControl:
                 **({'wire_tools':prepared_tools} if self.prepare_tools and approved else {}),
             )
             return
+        from lib.agent_core import _rust_bridge
         request = self.pending
-        if (
-            request is None
-            or value["request_id"] != request.request_id + "-settle"
-            or value["round"] != request.round
-            or not isinstance(value.get("evidence"), dict)
-        ):
-            raise NativeProcessError("native round settlement identity differs")
+        ev_raw = value.get("evidence")
+        _rust_bridge.call(
+            'native_validate_round_settlement',
+            {
+                'value': {
+                    'request_id': value.get('request_id'),
+                    'round': value.get('round'),
+                    'evidence': {'kind': ev_raw.get('kind')} if isinstance(ev_raw, dict) else ev_raw,
+                },
+                'pending_request_id': request.request_id if request is not None else None,
+                'pending_round': request.round if request is not None else None,
+            },
+            sanitize=True,
+        )
+        assert request is not None
         evidence = value["evidence"]
-        if evidence.get("kind") not in {
-            "returned",
-            "failed",
-            "stopped",
-            "not_dispatched",
-            "abandoned",
-        }:
-            raise NativeProcessError("native round settlement evidence differs")
         self.attempted = True
         cancelled = False
         settlement_cancelled = threading.Event()
@@ -946,21 +952,24 @@ class _TextControl:
         self.limit, self.bytes, self.sequence, self.failed = byte_limit, 0, 0, False
 
     async def handle(self, value, process):
+        from lib.agent_core import _rust_bridge
         owner = self.client.principal.require_owner(context='native text')
-        sequence = value.get('sequence')
-        text = value.get('text')
-        if (value.get('version') != self.client.protocol_version
-                or type(value.get('owner_user_id')) is not int
-                or value['owner_user_id'] != owner or value.get('task_id') != self.task_id
-                or type(sequence) is not int or sequence != self.sequence + 1
-                or value.get('request_id') != f'{self.task_id}-text-{sequence}'
-                or value.get('channel') not in {'content', 'reasoning'}
-                or not isinstance(text, str) or not text):
-            raise NativeProcessError('native text identity/order differs')
-        self.bytes += len(text.encode('utf-8'))
-        if self.limit is not None and self.bytes > self.limit:
-            raise NativeProcessError('native text output exceeds admission')
+        res = _rust_bridge.call(
+            'native_validate_text_delta',
+            {
+                'value': value,
+                'protocol_version': self.client.protocol_version,
+                'owner': owner,
+                'task_id': self.task_id,
+                'last_sequence': self.sequence,
+                'accumulated_bytes': self.bytes,
+                'byte_limit': self.limit,
+            },
+        )
+        sequence = int(res['sequence'])
+        self.bytes = int(res['bytes'])
         self.sequence = sequence
+        text = value['text']
         cancelled, failure = False, None
         if not self.failed:
             try:
@@ -999,23 +1008,10 @@ class _TextControl:
             raise asyncio.CancelledError
 
 
-@lru_cache(maxsize=1)
-def _usage_summary_validator():
-    from jsonschema import Draft202012Validator
-    from lib.agent_core.native_content_contract import ADDITIVE_USAGE_SUMMARY_SCHEMA
-    return Draft202012Validator(ADDITIVE_USAGE_SUMMARY_SCHEMA)
-
-
 def validate_usage_summary(summary):
-    """Validate the selected additive projection; no raw evidence/account authority."""
-    import math
-    if next(_usage_summary_validator().iter_errors(summary), None) is not None:
-        raise ValueError('native terminal usage summary invalid')
-    for value in summary['counts'].values():
-        for count in value.values() if isinstance(value, dict) else (value,):
-            if isinstance(count, float) and not math.isfinite(count):
-                raise ValueError('native terminal usage summary nonfinite')
-    return summary['counts']
+    """Validate the selected additive projection via pure-Rust."""
+    from lib.agent_core import _rust_bridge
+    return _rust_bridge.call('native_validate_usage_summary', {'summary': summary})
 
 
 class _TerminalControl:
@@ -1037,34 +1033,49 @@ class _TerminalControl:
     def encode(self, value):
         return self.client._encode(value, self.client.budget.frame_bytes)
 
-    def _check_checkpoint_disposition(self,suspended,status):
-        if self.checkpoint is not None:
-            if type(suspended) is not bool or (suspended and (not self.checkpoint.suspended or status!='aborted')):
-                raise NativePersistenceError('native checkpoint terminal disposition differs')
-        elif suspended is not None:
-            raise NativePersistenceError('native checkpoint terminal fence requires a policy')
+    def _check_checkpoint_disposition(self, suspended, status):
+        from lib.agent_core import _rust_bridge
+        _rust_bridge.call(
+            'native_validate_checkpoint_disposition',
+            {
+                'has_checkpoint': self.checkpoint is not None,
+                'checkpoint_suspended': bool(self.checkpoint.suspended) if self.checkpoint is not None else False,
+                'suspended': suspended,
+                'status': status if isinstance(status, str) else None,
+            },
+            sanitize=True,
+        )
 
     async def handle(self, value, process):
+        from lib.agent_core import _rust_bridge
         owner = self.client.principal.require_owner(context="native persistence")
-        if (
-            value.get("version") != self.client.protocol_version
-            or type(value.get("owner_user_id")) is not int
-            or value["owner_user_id"] != owner
-            or value.get("task_id") != self.task_id
-            or value.get("request_id") != self.operation
-            or type(value.get("attempt")) is not int
-            or value["attempt"] != self.ordinal + 1
-            or value["attempt"] > self.limit
-            or self.accepted
-            or (value.get("type") != "terminal_retry" and (not isinstance(value.get("event"), dict)
-                or not isinstance(value.get("receipt"), dict)))
-        ):
-            raise NativePersistenceError("native persistence identity/order differs")
+        _rust_bridge.call(
+            'native_validate_terminal_frame',
+            {
+                'frame': {
+                    'version': value.get('version'),
+                    'owner_user_id': value.get('owner_user_id'),
+                    'task_id': value.get('task_id'),
+                    'request_id': value.get('request_id'),
+                    'attempt': value.get('attempt'),
+                    'type': value.get('type'),
+                    'event': {} if isinstance(value.get('event'), dict) else value.get('event'),
+                    'receipt': {} if isinstance(value.get('receipt'), dict) else value.get('receipt'),
+                },
+                'protocol_version': self.client.protocol_version,
+                'owner': owner,
+                'task_id': self.task_id,
+                'operation': self.operation,
+                'ordinal': self.ordinal,
+                'limit': self.limit,
+                'accepted': self.accepted,
+            },
+            sanitize=True,
+        )
         if value.get('type')=='terminal_retry':
-            from lib.agent_core.native_content_contract import TERMINAL_RETRY_SCHEMA
-            from jsonschema import Draft202012Validator
+            from lib.agent_core import _rust_bridge
             if (not self.retry_reference or not self.retry_ready or self.frozen is None
-                    or next(Draft202012Validator(TERMINAL_RETRY_SCHEMA).iter_errors(value),None) is not None
+                    or not _rust_bridge.call('native_validate_terminal_retry_schema', {'frame': value})
                     or value.get('status')!=self.frozen_status):
                 raise NativePersistenceError('native terminal retry reference differs')
             event,receipt,suspended,summary_json=self.frozen
@@ -1179,10 +1190,9 @@ class _TerminalControl:
             raise asyncio.CancelledError
 
     def resolve_reference(self, frame):
-        from lib.agent_core.native_content_contract import TERMINAL_COMMITTED_SCHEMA
-        from jsonschema import Draft202012Validator
+        from lib.agent_core import _rust_bridge
         if (not self.completion_reference or not self.accepted or self.frozen is None
-                or next(Draft202012Validator(TERMINAL_COMMITTED_SCHEMA).iter_errors(frame),None) is not None
+                or not _rust_bridge.call('native_validate_terminal_committed_schema', {'frame': frame})
                 or frame['version'] != self.client.protocol_version
                 or frame['owner_user_id'] != self.client.principal.require_owner(context='terminal reference')
                 or frame['task_id'] != self.task_id or frame['request_id'] != self.operation
@@ -1204,24 +1214,10 @@ class _TerminalControl:
             )
 
 
-@lru_cache(maxsize=1)
-def _model_content_validators():
-    from jsonschema import Draft202012Validator
-    from lib.agent_core.native_content_contract import MODEL_CONTENT_SCHEMAS
-    return {kind:Draft202012Validator(schema) for kind,schema in MODEL_CONTENT_SCHEMAS.items()}
-
-
 def validate_model_content(content):
-    """Validate declared canonical text/image blocks; never fetch/resolve media."""
-    if not isinstance(content,list) or not content:
-        raise TypeError('native model content requires nonempty blocks')
-    validators=_model_content_validators()
-    for block in content:
-        if not isinstance(block,dict) or block.get('type') not in validators:
-            raise TypeError('native model content block unsupported')
-        if next(validators[block['type']].iter_errors(block),None) is not None:
-            raise TypeError('native model content block invalid')
-    return content
+    """Validate declared canonical text/image blocks via pure-Rust."""
+    from lib.agent_core import _rust_bridge
+    return _rust_bridge.call('native_validate_model_content', {'content': content})
 
 
 ToolCallback = Callable[[ToolRequest], Awaitable[str | list[dict]]]
@@ -1259,19 +1255,20 @@ class NativeProcessClient:
         principal: PrincipalContext,
         budget: Budget,
     ) -> None:
-        if sys.platform != "linux":
-            raise NativeConfigurationError(
-                "native host adapter requires Linux memfd execution"
-            )
+        from lib.agent_core import _rust_bridge
         if not isinstance(principal, PrincipalContext):
             raise NativeConfigurationError("native host requires an explicit principal")
         principal.require_owner(context="native process client")
-        if not isinstance(binary, Path) or not binary.is_absolute():
-            raise NativeConfigurationError("native executable path must be absolute")
-        if not isinstance(sha256,str) or len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
-            raise NativeConfigurationError("native executable checksum must be SHA-256")
-        if not protocol_version:
-            raise NativeConfigurationError("native protocol identity is required")
+        _rust_bridge.call(
+            'native_validate_client_init',
+            {
+                'platform': sys.platform,
+                'binary_is_abs': isinstance(binary, Path) and binary.is_absolute(),
+                'sha256': sha256,
+                'protocol_version': protocol_version,
+            },
+            sanitize=True,
+        )
         if not isinstance(budget, Budget):
             raise NativeConfigurationError("native host requires an explicit budget")
         self.principal = principal
@@ -1507,221 +1504,136 @@ class NativeProcessClient:
             or not working_directory.is_absolute()
         ):
             raise NativeConfigurationError("native working directory must be absolute")
+        from lib.agent_core import _rust_bridge
         config = dict(configuration)
         owner = self.principal.require_owner(context="native process run")
-        if (
-            type(config.get("owner_user_id")) is not int
-            or config["owner_user_id"] != owner
-        ):
-            raise NativeConfigurationError(
-                "native configuration owner differs from principal"
-            )
-        if (
-            config.get("version") != self.protocol_version
-            or config.get("type") != "configure"
-        ):
-            raise NativeConfigurationError("native configuration protocol differs")
-        if config.get('tool_feedback','text') not in {'text','multimodal'}:
-            raise NativeConfigurationError('native tool feedback mode invalid')
-        tools = config.get("tools")
         handlers = dict(callbacks)
-        if (
-            not isinstance(tools, dict)
-            or set(tools) != set(handlers)
-            or any(
-                not isinstance(t, dict) or t.get("permission") not in {'read','write','approval'}
-                for t in tools.values()
-            )
-            or any(not callable(handler) for handler in handlers.values())
+        _CFG_KEYS = (
+            'owner_user_id', 'version', 'type', 'tool_feedback', 'tools',
+            'parallel_tool_names', 'task_id', 'approval_control', 'epoch',
+            'output_bytes', 'rounds', 'text_progress', 'round_preparation',
+            'round_preparation_bytes', 'round_control', 'concurrent_tool_dispatch',
+            'tool_sibling_control', 'progress_control', 'no_progress_rounds',
+            'nonretryable_failure_rounds', 'checkpoint_control', 'checkpoint_binding',
+            'checkpoint_pending_tools', 'model_control', 'model_counter',
+            'token_admission', 'wire_tool_preparation', 'wire_tools',
+            'checkpoint_shared_account', 'checkpoint_fee_projection',
+            'checkpoint_fee_executor_origins', 'checkpoint_tree_usage',
+            'checkpoint_actor_account', 'checkpoint_fee_payer_origins',
+            'terminal_persistence', 'checkpoint_terminal_fence',
+        )
+        cfg_meta: dict[str, Any] = {k: config[k] for k in _CFG_KEYS if k in config}
+        if 'template' in config:
+            tpl = config['template']
+            cfg_meta['template'] = {'model': tpl.get('model')} if isinstance(tpl, dict) else tpl
+        if 'wire_tools' in cfg_meta:
+            cfg_meta['wire_tools'] = True  # only presence is checked by validator
+        progress_limits = getattr(progress_policy, 'limits', None) if progress_policy is not None else None
+        progress_valid = isinstance(progress_limits, ProgressLimits) and callable(getattr(progress_policy, 'observe', None))
+        validated = _rust_bridge.call(
+            'native_validate_run_configuration',
+            {
+                'config': cfg_meta,
+                'protocol_version': self.protocol_version,
+                'owner_user_id': owner,
+                'frame_bytes': self.budget.frame_bytes,
+                'handler_names': list(handlers.keys()),
+                'handlers_callable': all(callable(h) for h in handlers.values()),
+                'has_approval_policy': approval_policy is not None,
+                'approval_decide_callable': callable(getattr(approval_policy, 'decide', None)),
+                'has_on_text': on_text is not None,
+                'on_text_callable': callable(on_text),
+                'has_round_policy': round_policy is not None,
+                'round_reserve_settle_callable': all(callable(getattr(round_policy, n, None)) for n in ('reserve', 'settle')),
+                'round_prepare_callable': callable(getattr(round_policy, 'prepare', None)),
+                'has_progress_policy': progress_policy is not None,
+                'progress_policy_valid': progress_valid,
+                'progress_no_progress_rounds': progress_limits.no_progress_rounds if progress_valid and progress_limits else 0,
+                'progress_nonretryable_failure_rounds': progress_limits.nonretryable_failure_rounds if progress_valid and progress_limits else 0,
+                'has_checkpoint_policy': checkpoint_policy is not None,
+                'checkpoint_binding': getattr(checkpoint_policy, 'binding', None) if checkpoint_policy is not None else None,
+                'checkpoint_core_callable': all(callable(getattr(checkpoint_policy, a, None)) for a in ('load', 'begin', 'complete')),
+                'checkpoint_supports_pending_tools': getattr(checkpoint_policy, 'supports_pending_tools', False) if checkpoint_policy is not None else False,
+                'checkpoint_pending_callable': all(callable(getattr(checkpoint_policy, a, None)) for a in ('pending', 'reconcile')),
+                'checkpoint_seal_callable': callable(getattr(checkpoint_policy, 'seal', None)),
+                'has_model_policy': model_policy is not None,
+                'model_core_callable': all(callable(getattr(model_policy, a, None)) for a in ('reserve', 'dispatch', 'settle')),
+                'round_accepts_native_cost': getattr(round_policy, 'accepts_native_cost', False) is True,
+                'model_has_pricing_hooks': getattr(model_policy, 'prepare_pricing', None) is not None or getattr(model_policy, 'pricing_resolver', None) is not None,
+                'model_checkpoint_callable': all(callable(getattr(model_policy, n, None)) for n in ('capture_checkpoint', 'restore_checkpoint')),
+                'round_fee_checkpoint_callable': all(callable(getattr(round_policy, n, None)) for n in ('capture_fee_checkpoint', 'prepare_fee_checkpoint_restore')),
+                'has_terminal_policy': terminal_policy is not None,
+                'terminal_persist_callable': callable(getattr(terminal_policy, 'persist', None)),
+            },
+        )
+        norm_meta = validated['config']
+        for k in (
+            'tool_result_join', 'text_progress', 'round_preparation',
+            'round_preparation_bytes', 'round_control', 'progress_control',
+            'no_progress_rounds', 'nonretryable_failure_rounds', 'checkpoint_control',
+            'checkpoint_binding', 'checkpoint_frame_bytes', 'checkpoint_pending_tools',
+            'checkpoint_fee_projection', 'checkpoint_fee_executor_origins',
+            'checkpoint_fee_payer_origins', 'checkpoint_terminal_fence',
         ):
-            raise NativeConfigurationError("native read-tool catalog/callbacks differ")
+            if k in norm_meta:
+                config[k] = norm_meta[k]
+            elif k == 'checkpoint_pending_tools':
+                config.pop(k, None)
+        task_id = str(validated['task_id'])
+        tools = config['tools']
         parallel_names = config.get('parallel_tool_names', [])
-        if (not isinstance(parallel_names, list)
-                or any(not isinstance(name, str) or not name or name not in tools
-                       or tools[name]['permission'] != 'read' for name in parallel_names)
-                or len(parallel_names) != len(set(parallel_names))):
-            raise NativeConfigurationError('parallel tools must belong to the admitted read catalog')
-        task_id = config.get("task_id")
-        if not isinstance(task_id, str) or not task_id:
-            raise NativeConfigurationError("native task identity is required")
-        if handlers:
-            config['tool_result_join'] = True
-        profile = config.get('approval_control')
-        if approval_policy is None and (profile is not None or any(t['permission'] != 'read' for t in tools.values())):
-            raise NativeConfigurationError('non-read tools require explicit approval policy')
-        approvals = None
-        if approval_policy is not None:
-            if (not callable(getattr(approval_policy,'decide',None)) or not isinstance(profile,dict)
-                    or any(type(profile.get(key)) is not int or profile[key] <= 0 for key in ('receipts','identity_bytes'))
-                    or not isinstance(config.get('epoch'),str) or not config['epoch']):
-                raise NativeConfigurationError('native approval composition is invalid')
-            approvals = _ApprovalControl(self, approval_policy, task_id, config['epoch'], tools, profile)
-        text = None
-        if on_text is not None:
-            if (not callable(on_text)
-                    or type(config.get('output_bytes')) is not int or config['output_bytes'] <= 0
-                    or 'rounds' not in config or (config['rounds'] is not None and
-                        (type(config['rounds']) is not int or config['rounds'] <= 0))):
-                raise NativeConfigurationError('native text requires bounded explicit consumer')
-            config['text_progress'] = True
-            text = _TextControl(self, on_text, task_id, None if config['rounds'] is None
-                                else config['output_bytes'] * config['rounds'])
-        elif config.get('text_progress') is True:
-            raise NativeConfigurationError('native text progress requires a consumer')
-        if round_policy is not None:
-            if not all(
-                callable(getattr(round_policy, name, None))
-                for name in ("reserve", "settle")
-            ):
-                raise NativeConfigurationError(
-                    "native round policy requires reserve and settle"
-                )
-            prepare_history = callable(getattr(round_policy, 'prepare', None))
-            if config.get('round_preparation') is True and not prepare_history:
-                raise NativeConfigurationError('native preparation requires a prepare callback')
-            config['round_preparation'] = prepare_history
-            if prepare_history:
-                size = config.setdefault('round_preparation_bytes', self.budget.frame_bytes)
-                if type(size) is not int or not 0 < size <= self.budget.frame_bytes:
-                    raise NativeConfigurationError('native preparation frame bound invalid')
-            config["round_control"] = True
-        elif config.get("round_control") is True or config.get("round_preparation") is True:
-            raise NativeConfigurationError(
-                "native round control requires an explicit policy"
-            )
-        concurrent = config.get('concurrent_tool_dispatch', False)
-        if type(concurrent) is not bool or (concurrent and (
-                round_policy is None or config.get('tool_sibling_control') is not True
-                or 'parallel_tool_names' in config)):
-            raise NativeConfigurationError(
-                'concurrent native tools require round sibling control without read qualification')
-        if progress_policy is not None:
-            if round_policy is None or not isinstance(getattr(progress_policy, 'limits', None), ProgressLimits) or not callable(getattr(progress_policy, 'observe', None)):
-                raise NativeConfigurationError('native progress requires explicit round and observation policies')
-            config['progress_control'] = True
-            config['no_progress_rounds'] = progress_policy.limits.no_progress_rounds
-            config['nonretryable_failure_rounds'] = progress_policy.limits.nonretryable_failure_rounds
-        elif config.get('progress_control') is True or any(config.get(key, 0) != 0 for key in ('no_progress_rounds', 'nonretryable_failure_rounds')):
-            raise NativeConfigurationError('native progress configuration requires a policy')
-        if checkpoint_policy is not None:
-            if (round_policy is None or not isinstance(getattr(checkpoint_policy, 'binding', None), str)
-                    or not checkpoint_policy.binding or not all(callable(getattr(checkpoint_policy, action, None)) for action in ('load', 'begin', 'complete'))):
-                raise NativeConfigurationError('native checkpoint requires explicit round policy and binding')
-            config['checkpoint_control'] = True
-            config['checkpoint_binding'] = checkpoint_policy.binding
-            config['checkpoint_frame_bytes'] = self.budget.frame_bytes
-            pending_tools = getattr(checkpoint_policy, 'supports_pending_tools', False)
-            if type(pending_tools) is not bool or (pending_tools and not all(
-                    callable(getattr(checkpoint_policy, action, None)) for action in ('pending', 'reconcile'))):
-                raise NativeConfigurationError('native pending tools require explicit capture and reconciliation')
-            if config.get('checkpoint_pending_tools') is True and not pending_tools:
-                raise NativeConfigurationError('native pending tool configuration requires a policy')
-            if pending_tools:
-                config['checkpoint_pending_tools'] = True
-            else:
-                config.pop('checkpoint_pending_tools', None)
-        elif (config.get('checkpoint_control') is True or config.get('checkpoint_binding') is not None
-              or config.get('checkpoint_pending_tools') is True):
-            raise NativeConfigurationError('native checkpoint configuration requires a policy')
+        concurrent = bool(validated['concurrent'])
+        approvals = (
+            _ApprovalControl(self, approval_policy, task_id, config['epoch'], tools, config['approval_control'])
+            if approval_policy is not None
+            else None
+        )
+        text = _TextControl(self, on_text, task_id, validated['text_limit']) if on_text is not None else None
         model = None
         if model_policy is not None:
             from lib.agent_core.native_model_control import ModelControl
-            if (not all(callable(getattr(model_policy,action,None)) for action in ('reserve','dispatch','settle'))
-                    or not isinstance(config.get('model_control'),dict) or not isinstance(config.get('model_counter'),dict)
-                    or 'token_admission' in config):
-                raise NativeConfigurationError('native model control requires one shared authority/counter and explicit recovery')
-            ack = config['model_control'].get('ack_ms')
-            if not valid_ack_budget(config['model_control']):
-                raise NativeConfigurationError('native model callback requires an explicit valid ACK budget')
-            pricing=config['model_control'].get('pricing',False)
-            if type(pricing) is not bool or (pricing and (round_policy is None or getattr(round_policy,'accepts_native_cost',False) is not True)):
-                raise NativeConfigurationError('native pricing requires round settlement delivery')
-            if not pricing and (getattr(model_policy,'prepare_pricing',None) is not None or getattr(model_policy,'pricing_resolver',None) is not None):
-                raise NativeConfigurationError('native price resolver requires explicit pricing profile')
-            model = ModelControl(self,model_policy,task_id,pricing=pricing,unbounded_ack=ack is None)
-        elif 'model_control' in config or 'model_counter' in config:
-            raise NativeConfigurationError('native model control requires a policy')
-        if ('wire_tool_preparation' in config and type(config['wire_tool_preparation']) is not bool
-                or config.get('wire_tool_preparation') is True and (
-                    config.get('round_preparation') is not True or config.get('round_control') is not True or 'wire_tools' in config)):
-            raise NativeConfigurationError('native tools require exclusive prepared round history')
+            model = ModelControl(
+                self,
+                model_policy,
+                task_id,
+                pricing=bool(validated['pricing']),
+                unbounded_ack=bool(validated['unbounded_ack']),
+            )
+            if validated['counter_policy'] is not None:
+                model.counter_policy = validated['counter_policy']
         rounds = (
-            _RoundControl(self, round_policy, task_id, config.get("round_preparation") is True,
-                          config.get("round_preparation_bytes"), progress_policy, checkpoint_policy, config.get("epoch"),
-                          config.get('wire_tool_preparation') is True, concurrent)
+            _RoundControl(
+                self,
+                round_policy,
+                task_id,
+                config.get('round_preparation') is True,
+                config.get('round_preparation_bytes'),
+                progress_policy,
+                checkpoint_policy,
+                config.get('epoch'),
+                config.get('wire_tool_preparation') is True,
+                concurrent,
+            )
             if round_policy is not None
             else None
         )
-        shared = config.get('checkpoint_shared_account') is True
-        if model is not None and checkpoint_policy is not None:
-            if rounds is None or rounds.checkpoint is None:
-                raise NativeConfigurationError('shared checkpoint requires round control')
-            if (not shared or not all(callable(getattr(model_policy,name,None)) for name in ('capture_checkpoint','restore_checkpoint'))
-                    or not isinstance(config.get('template'),dict) or not isinstance(config['template'].get('model'),str)):
-                raise NativeConfigurationError('shared checkpoint requires explicit account capture/recovery')
-            model.counter_policy = dict(encoding=config['model_counter'].get('encoding'),output_field=config['model_counter'].get('output_field'),wire_model=config['template']['model'])
-            rounds.checkpoint.model = model
-            if pricing:
-                if not all(callable(getattr(round_policy,name,None)) for name in ('capture_fee_checkpoint','prepare_fee_checkpoint_restore')):
-                    raise NativeConfigurationError('priced checkpoint requires explicit fee capture/recovery')
-                rounds.checkpoint.priced = True
-                config['checkpoint_fee_projection'] = True
-                # Closed configure schemas make older binaries refuse this
-                # producer shape before any model or tool effect.
-                config['checkpoint_fee_executor_origins'] = True
-        elif shared:
-            raise NativeConfigurationError('shared checkpoint flag requires both policies')
-        if (config.get('checkpoint_fee_projection') is True or config.get('checkpoint_fee_executor_origins') is True) and (rounds is None or rounds.checkpoint is None or not rounds.checkpoint.priced):
-            raise NativeConfigurationError('native fee checkpoint flag requires priced shared checkpoint composition')
-        if config.get('checkpoint_tree_usage') is True:
-            if rounds is None or rounds.checkpoint is None or rounds.checkpoint.model is None:
-                raise NativeConfigurationError('tree checkpoint flag requires shared checkpoint composition')
-            rounds.checkpoint.tree_usage = True
-        if config.get('checkpoint_actor_account') is True:
-            if (rounds is None or rounds.checkpoint is None or rounds.checkpoint.model is None
-                    or rounds.checkpoint.tree_usage):
-                raise NativeConfigurationError('actor checkpoint requires exclusive shared-account scope')
-            rounds.checkpoint.actor_usage = True
-            if rounds.checkpoint.priced:
-                # Old closed configure schemas refuse before provider entry.
-                config['checkpoint_fee_payer_origins'] = True
-        if config.get('checkpoint_fee_payer_origins') is True and (
-                rounds is None or rounds.checkpoint is None or not rounds.checkpoint.priced
-                or not rounds.checkpoint.actor_usage):
-            raise NativeConfigurationError('fee payer origins require priced actor checkpoint composition')
-        profile = config.get("terminal_persistence")
-        if terminal_policy is None and profile is not None:
-            raise NativeConfigurationError(
-                "native terminal persistence requires a policy"
+        if rounds is not None and rounds.checkpoint is not None:
+            if validated['ckpt_has_model']:
+                rounds.checkpoint.model = model
+            rounds.checkpoint.priced = bool(validated['ckpt_priced'])
+            rounds.checkpoint.tree_usage = bool(validated['ckpt_tree_usage'])
+            rounds.checkpoint.actor_usage = bool(validated['ckpt_actor_usage'])
+        terminal = (
+            _TerminalControl(
+                self,
+                terminal_policy,
+                task_id,
+                config['terminal_persistence'],
+                rounds.checkpoint if rounds is not None else None,
             )
-        terminal = None
-        if terminal_policy is not None:
-            if (
-                not callable(getattr(terminal_policy, "persist", None))
-                or not isinstance(profile, dict)
-                or not isinstance(profile.get("operation_id"), str)
-                or not profile["operation_id"]
-                or any(
-                    type(profile.get(name)) is not int or profile[name] <= 0
-                    for name in ("attempts", "frame_bytes")
-                )
-                or not valid_ack_budget(profile)
-                or type(profile.get("retry_reference", False)) is not bool
-                or type(profile.get("completion_reference", False)) is not bool
-                or type(profile.get("usage_summary", False)) is not bool
-                or profile["frame_bytes"] > self.budget.frame_bytes
-            ):
-                raise NativeConfigurationError(
-                    "native persistence profile/policy is invalid"
-                )
-            checkpoint = rounds.checkpoint if rounds is not None else None
-            if checkpoint is not None:
-                if not callable(getattr(checkpoint_policy, "seal", None)):
-                    raise NativeConfigurationError("native durable checkpoint requires an explicit seal callback")
-                config["checkpoint_terminal_fence"] = True
-            terminal = _TerminalControl(self, terminal_policy, task_id, profile, checkpoint)
-        if config.get("checkpoint_terminal_fence") is True and (terminal is None or terminal.checkpoint is None):
-            raise NativeConfigurationError("native checkpoint terminal fence requires both policies")
+            if terminal_policy is not None
+            else None
+        )
         raw = self._encode(config, self.budget.configuration_bytes)
         task = asyncio.current_task()
         tool_failed = False
@@ -1885,23 +1797,25 @@ class NativeProcessClient:
                     if tool_callbacks.failure is not None:
                         raise NativeToolError('native host tool callback failed') from tool_callbacks.failure
                     return value
-                if (
-                    value.get("version") != self.protocol_version
-                    or type(value.get("owner_user_id")) is not int
-                    or value.get("owner_user_id") != owner
-                    or value.get("task_id") != task_id
-                    or not isinstance(value.get("request_id"), str)
-                    or not isinstance(value.get("arguments"), dict)
-                    or not isinstance(value.get("name"), str)
-                    or value.get("name") not in handlers
-                    or ("model_call_id" in value and (not isinstance(value["model_call_id"], str)
-                        or not value["model_call_id"]))
-                    or ((concurrent or value.get("name") in parallel_names)
-                        and not value.get("model_call_id"))
-                    or ("model_round" in value and (type(value["model_round"]) is not int
-                        or value["model_round"] < 0))
-                ):
-                    raise NativeProcessError("native tool request authority differs")
+                _rust_bridge.call(
+                    'native_validate_tool_request',
+                    {
+                        'value': {
+                            k: value[k]
+                            for k in (
+                                'version', 'owner_user_id', 'task_id', 'request_id',
+                                'arguments', 'name', 'model_call_id', 'model_round',
+                            )
+                            if k in value
+                        },
+                        'protocol_version': self.protocol_version,
+                        'owner': owner,
+                        'task_id': task_id,
+                        'handler_names': list(handlers.keys()),
+                        'parallel_names': parallel_names,
+                        'concurrent': concurrent,
+                    },
+                )
                 tool_callbacks.submit(value)
         except OSError as error:
             raise NativeProcessError("native process transport failed") from error

@@ -1,19 +1,13 @@
-"""Required terminal handoff, independent of task persistence and observers.
+"""Required terminal handoff, independent of task persistence and observers (Rust-backed)."""
 
-An application binds this port only after committing its task ownership.
-Delivery is serialized, acknowledges only success, and retries the same task
-identity after a lost acknowledgement. The receiver must be idempotent.
-No repository, worker or process-global registry lives in this module.
-"""
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass, field
 import threading
-import hashlib
-import json
-from copy import deepcopy
 
+from lib.agent_core import _rust_bridge
 
 TERMINAL_STATUSES = frozenset({'done', 'error', 'aborted', 'interrupted'})
 
@@ -25,19 +19,32 @@ class TerminalDelivery:
     receiver: Callable[[dict], object]
     persistence_preparer: Callable[[dict, str, int], dict] | None = None
     _prepared: dict | None = field(default=None, init=False)
-    _preparation_identity: tuple | None = field(default=None, init=False)
+    _preparation_identity: list | None = field(default=None, init=False)
     _preparing: bool = field(default=False, init=False)
     _acknowledged: bool = field(default=False, init=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False)
     _delivering: bool = field(default=False, init=False)
 
+    def _check_identity(self, task: dict) -> None:
+        uid = task.get('_userId')
+        _rust_bridge.call(
+            'terminal_validate_identity',
+            {
+                'expected_task_id': self.task_id,
+                'expected_owner_user_id': self.owner_user_id,
+                'actual_task_id': task.get('id') if isinstance(task.get('id'), str) else None,
+                'actual_owner_user_id': uid if type(uid) is int else None,
+            },
+        )
+
     def prepare_persistence(self, task: dict, content: str, content_epoch: int) -> dict | None:
-        """Freeze a complete portable application payload before the owned result CAS."""
-        if task.get('id') != self.task_id or task.get('_userId') != self.owner_user_id:
-            raise ValueError('terminal delivery identity changed')
+        self._check_identity(task)
         if task.get('status') not in TERMINAL_STATUSES or self.persistence_preparer is None:
             return None
-        identity = (task['status'], content_epoch, hashlib.sha256(content.encode('utf-8')).hexdigest())
+        identity = _rust_bridge.call(
+            'terminal_persistence_identity',
+            {'status': task['status'], 'content_epoch': content_epoch, 'content': content},
+        )
         with self._lock:
             if self._prepared is not None:
                 if identity != self._preparation_identity:
@@ -48,18 +55,18 @@ class TerminalDelivery:
             self._preparing = True
             try:
                 value = self.persistence_preparer(task, content, content_epoch)
-                if not isinstance(value, dict):
-                    raise ValueError('terminal persistence payload must be an object')
-                encoded = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
-                self._prepared = json.loads(encoded)
+                self._prepared = _rust_bridge.call(
+                    'terminal_canonicalize_payload',
+                    {'value': value},
+                    strict=True,
+                )
                 self._preparation_identity = identity
                 return deepcopy(self._prepared)
             finally:
                 self._preparing = False
 
     def deliver(self, task: dict) -> None:
-        if task.get('id') != self.task_id or task.get('_userId') != self.owner_user_id:
-            raise ValueError('terminal delivery identity changed')
+        self._check_identity(task)
         if task.get('status') not in TERMINAL_STATUSES:
             return
         with self._lock:
@@ -77,10 +84,11 @@ class TerminalDelivery:
 
 
 def bind_terminal_delivery(
-    task: dict, receiver: Callable[[dict], object], *,
+    task: dict,
+    receiver: Callable[[dict], object],
+    *,
     persistence_preparer: Callable[[dict, str, int], dict] | None = None,
 ) -> None:
-    """Bind server-owned authority once; config cannot install a receiver."""
     if not task.get('id') or type(task.get('_userId')) is not int or task['_userId'] < 1:
         raise ValueError('terminal delivery requires owned task identity')
     if not callable(receiver) or '_terminalDelivery' in task:

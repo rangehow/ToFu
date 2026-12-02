@@ -26,12 +26,13 @@ def site_tool(args: dict, runtime):
         return typed_tool_error(code, message=message, retryable=retryable,
                                 next_action='Inspect the site operation schema and current browser availability.')
 
+    from . import _rust_bridge
     site = str(args.get('site') or '').strip()
     operation = str(args.get('operation') or '').strip()
-    if not site and (operation or args.get('params') or args.get('action') or args.get('workflow') or args.get('session_ref')):
-        return failure('invalid_arguments', 'site is required for an operation or params')
-    if args.get('params') and not operation:
-        return failure('invalid_arguments', 'operation is required with params')
+    try:
+        _rust_bridge.call('site_tool_validate_args', {'args': args}, sanitize=True)
+    except AdapterValidationError as exc:
+        return failure('invalid_arguments', str(exc))
     try:
         if not site:
             sources = []

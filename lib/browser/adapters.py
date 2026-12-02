@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import time
 from contextlib import nullcontext
 from copy import deepcopy
@@ -11,6 +10,7 @@ from typing import Callable
 
 from lib.log import audit_log, get_logger
 
+from . import _rust_bridge
 from .access import (
     BrowserAccessDenied,
     BrowserWriteAuthorizationRequired,
@@ -51,31 +51,20 @@ class AdapterCommand:
     def __post_init__(self):
         object.__setattr__(self, 'input_schema', deepcopy(self.input_schema))
         object.__setattr__(self, 'output_schema', deepcopy(self.output_schema))
-        if self.access not in ('read', 'write'):
-            raise AdapterValidationError('command access must be read or write')
-        if self.session not in ('ephemeral', 'persistent'):
-            raise AdapterValidationError('command session must be ephemeral or persistent')
-        if not self.name or not isinstance(self.input_schema, dict) \
-                or not isinstance(self.output_schema, dict):
-            raise AdapterValidationError('command name and schemas are required')
-        if self.input_schema.get('type', 'object') != 'object':
-            raise AdapterValidationError('command input schema must be an object')
-        if self.output_schema.get('type') not in (
-                'object', 'array', 'string', 'number', 'integer', 'boolean'):
-            raise AdapterValidationError('command output schema needs a supported type')
-        unknown_caps = set(self.required_capabilities) - set(ALL_CAPABILITIES)
-        if unknown_caps:
-            raise AdapterValidationError(
-                'unknown browser capabilities: ' + ', '.join(sorted(unknown_caps)))
-        if any(isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= cap
-               for v, cap in ((self.min_interval_s, 60), (self.cooldown_s, 600))):
-            raise AdapterValidationError('invalid native pacing bounds')
-        if self.window_mode not in ('background', 'active', 'current'):
-            raise AdapterValidationError('unsupported adapter window mode')
-        if isinstance(self.timeout, bool) or not isinstance(self.timeout, int):
-            raise AdapterValidationError('command timeout must be an integer')
-        if not 1 <= self.timeout <= 300:
-            raise AdapterValidationError('command timeout must be between 1 and 300 seconds')
+        _rust_bridge.call('adapter_validate_command', {
+            'cmd': {
+                'name': self.name,
+                'access': self.access,
+                'session': self.session,
+                'input_schema': self.input_schema,
+                'output_schema': self.output_schema,
+                'required_capabilities': list(self.required_capabilities),
+                'min_interval_s': self.min_interval_s,
+                'cooldown_s': self.cooldown_s,
+                'window_mode': self.window_mode,
+                'timeout': self.timeout,
+            },
+        }, sanitize=True)
 
     def public_dict(self) -> dict:
         return {
@@ -107,15 +96,11 @@ class SiteAdapter:
     routing_hint: str = ''
 
     def __post_init__(self):
-        if not self.id or not self.domains or not self.commands:
-            raise AdapterValidationError('adapter id, domains, and commands are required')
-        if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', self.id):
-            raise AdapterValidationError('adapter id must be a lowercase slug')
-        if any(not normalize_domain(domain) for domain in self.domains):
-            raise AdapterValidationError('adapter domains must be valid hostnames')
-        names = [cmd.name for cmd in self.commands]
-        if len(names) != len(set(names)):
-            raise AdapterValidationError(f'duplicate command in adapter {self.id}')
+        _rust_bridge.call('adapter_validate_site', {
+            'id': str(self.id or ''),
+            'domains': [str(d or '') for d in (self.domains or ())],
+            'command_names': [cmd.name for cmd in (self.commands or ())],
+        })
 
     def command(self, name: str) -> AdapterCommand:
         for command in self.commands:
@@ -222,21 +207,11 @@ def adapter_health(adapter: SiteAdapter, *, client_id: str | None = None,
                    command_name: str = '') -> dict:
     try:
         info = client_protocol(client_id)
-        if not info.get('client_id'):
-            return {'status': 'offline', 'healthy': False,
-                    'missing_capabilities': [], 'client_id': ''}
-        available = set(info.get('capabilities') or [])
-        commands = (adapter.command(command_name),) if command_name \
-            else adapter.commands
-        required = {cap for cmd in commands for cap in cmd.required_capabilities}
-        missing = sorted(required - available)
-        return {
-            'status': 'upgrade_required' if missing else 'ready',
-            'healthy': not missing, 'missing_capabilities': missing,
-            'client_id': info.get('client_id'),
-            'protocol_version': info.get('protocol_version'),
-            'profile': info.get('profile', ''),
-        }
+        commands = (adapter.command(command_name),) if command_name else adapter.commands
+        required = sorted({cap for cmd in commands for cap in cmd.required_capabilities})
+        return _rust_bridge.call('adapter_compute_health', {
+            'info': info, 'required_caps': required,
+        }, sanitize=True)
     except Exception as exc:
         logger.debug('[Browser] adapter health check failed: %s', exc)
         return {'status': 'error', 'healthy': False,
@@ -280,18 +255,11 @@ def invoke_adapter(adapter_id: str, command_name: str, params: dict | None = Non
     params = dict(params or {})
     _validate_params(command.input_schema, params)
 
-    if command_name == 'search' and 'query' in params:
-        query = str(params.get('query') or '')
-        if not query.strip() or re.search(
-                r'(?i)(?<!\w)(?:site|filetype|ext|inurl|allinurl|intitle|allintitle|'
-                r'intext|allintext|before|after|cache|related|source):', query):
-            raise AdapterValidationError(
-                'Native site search does not accept web operators; use native keywords '
-                'or a scoped web engine. Constraints are never silently stripped.')
-    target_domain = normalize_domain(params.get('url') or adapter.domains[0])
-    if params.get('url') and not matches_site_domain(params['url'], adapter.domains):
-        raise AdapterValidationError(
-            f'URL is outside adapter domains: {target_domain or "invalid URL"}')
+    target_domain = str(_rust_bridge.call('adapter_validate_invocation', {
+        'command_name': command_name,
+        'params': params,
+        'adapter_domains': list(adapter.domains),
+    }, sanitize=True))
     started = time.time()
     outcome = 'error'
     used_client = str(client_id or '')

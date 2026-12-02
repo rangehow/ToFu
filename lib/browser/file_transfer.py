@@ -1,35 +1,19 @@
-"""Authenticated browser-to-server file transfer.
-
-This module owns the one transport that turns a response readable only in a
-user's browser session into a bounded file under ``data/fetched/``.  It does
-not use Chrome's download manager: the extension streams response bytes back
-to the server that issued the command.
-
-Authority is explicit at every boundary.  A transfer is addressed by owner,
-browser device, random transfer id and one-time token; redirects re-enter the
-browser read policy before bytes are accepted and again before atomic commit.
-The process-local registry and local blob writer are deliberately contained in
-one class so a future distributed deployment can replace this transient store
-without changing routes, task handlers or the extension wire contract.
-"""
+"""Authenticated browser-to-server file transfer (Rust-backed state machine)."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from functools import lru_cache
 import hashlib
-import hmac
 import mimetypes
 import os
-import re
-import secrets
 import shutil
 import threading
 import time
+from types import SimpleNamespace
 import uuid
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
-from lib.browser.log_safety import text_for_log
+from lib.browser import _rust_bridge
 from lib.config_dir import fetched_path
 from lib.log import audit_log, get_logger
 
@@ -59,127 +43,43 @@ class BrowserFileTransferError(RuntimeError):
         super().__init__(message)
 
 
-@dataclass
-class _TransferState:
-    transfer_id: str
-    token: str
-    owner_user_id: str
-    client_id: str
-    profile: str
-    source_url: str
-    max_bytes: int
-    created_at: float
-    last_activity_at: float
-    part_path: str
-    phase: str = 'created'
-    final_url: str = ''
-    content_type: str = ''
-    content_disposition: str = ''
-    suggested_filename: str = ''
-    declared_length: int | None = None
-    received_bytes: int = 0
-    next_sequence: int = 0
-    chunk_receipts: dict[int, tuple[int, str]] = field(default_factory=dict)
-    digest: object = field(default_factory=hashlib.sha256)
-    receipt: dict | None = None
-
-
 def _positive_owner(value) -> str:
-    owner = str(value or '').strip()
-    try:
-        normalized = int(owner) if owner.isascii() and owner.isdigit() else 0
-    except (TypeError, ValueError, OverflowError):
-        normalized = 0
-    if normalized < 1:
-        raise BrowserFileTransferError(
-            'browser_file_transfer_invalid_owner',
-            'owner_user_id must be a positive integer',
-        )
-    return str(normalized)
+    return str(_rust_bridge.call('ft_positive_owner', {'raw': '' if value is None else str(value)}))
 
 
 def _token_matches(expected: str, candidate: object) -> bool:
-    """Compare an untrusted header value without a Unicode TypeError path."""
-    try:
-        supplied = str(candidate or '').encode('utf-8')
-        reference = str(expected or '').encode('ascii')
-    except (TypeError, ValueError, UnicodeError):
-        return False
-    return bool(supplied) and hmac.compare_digest(supplied, reference)
+    return bool(_rust_bridge.call('ft_token_matches', {
+        'expected': '' if expected is None else str(expected),
+        'candidate': '' if candidate is None else str(candidate),
+    }))
 
 
 def _http_url(value, *, field_name: str) -> str:
-    raw = str(value or '').strip()
-    if len(raw) > _MAX_TRANSFER_URL_CHARS:
-        raise BrowserFileTransferError(
-            'browser_file_transfer_invalid_url',
-            f'{field_name} exceeds the {_MAX_TRANSFER_URL_CHARS}-character limit',
-        )
-    try:
-        parsed = urlsplit(raw)
-        # Accessing ``port`` performs validation that urlsplit deliberately
-        # defers (for example ``https://host:not-a-port``).
-        parsed.port  # noqa: B018
-    except ValueError as exc:
-        raise BrowserFileTransferError(
-            'browser_file_transfer_invalid_url',
-            f'{field_name} must be a valid HTTP(S) URL',
-        ) from exc
-    if (parsed.scheme.lower() not in ('http', 'https')
-            or not parsed.hostname
-            or any(ord(char) <= 0x20 or ord(char) == 0x7f for char in raw)):
-        raise BrowserFileTransferError(
-            'browser_file_transfer_invalid_url',
-            f'{field_name} must be a valid HTTP(S) URL',
-        )
-    return raw
+    return str(_rust_bridge.call('ft_validate_http_url', {
+        'value': '' if value is None else str(value), 'field_name': field_name,
+    }))
 
 
 def _bounded_text(value, limit: int) -> str:
-    return str(value or '').strip()[:limit]
+    return str(_rust_bridge.call('ft_bounded_text', {
+        'value': '' if value is None else str(value), 'limit': int(limit),
+    }))
 
 
 def _content_disposition_filename(value: str) -> str:
-    """Extract a bounded filename hint without treating it as a path."""
-    raw = _bounded_text(value, 1024)
-    encoded = re.search(r"filename\*\s*=\s*UTF-8''([^;]+)", raw, re.I)
-    if encoded:
-        try:
-            return unquote(encoded.group(1).strip().strip('"'))[:240]
-        except (TypeError, ValueError):
-            pass
-    plain = re.search(r'filename\s*=\s*(?:"([^"]+)"|([^;]+))', raw, re.I)
-    if plain:
-        return (plain.group(1) or plain.group(2) or '').strip()[:240]
-    return ''
+    return str(_rust_bridge.call('ft_content_disposition_filename', {
+        'value': '' if value is None else str(value),
+    }))
 
 
-def _safe_staged_filename(state: _TransferState) -> str:
-    """Return a unique basename; response metadata can never choose a path."""
-    hint = (
-        _content_disposition_filename(state.content_disposition)
-        or state.suggested_filename
-    )
-    if not hint:
-        try:
-            hint = os.path.basename(unquote(urlsplit(state.final_url).path))
-        except (TypeError, ValueError):
-            hint = ''
-    hint = os.path.basename(str(hint or '').replace('\\', '/'))
-    stem, ext = os.path.splitext(hint)
-    if not ext:
-        guessed = mimetypes.guess_extension(
-            state.content_type.split(';', 1)[0].strip().lower()) or ''
-        ext = '.jpg' if guessed == '.jpe' else guessed
-    clean_stem = re.sub(r'[^\w.-]+', '_', stem, flags=re.UNICODE)
-    clean_stem = clean_stem.strip('._-')[:72] or 'browser-file'
-    clean_ext = re.sub(r'[^A-Za-z0-9.]', '', ext.lower())[:16]
-    if clean_ext and not clean_ext.startswith('.'):
-        clean_ext = '.' + clean_ext
-    return (
-        f'{STAGING_FILENAME_PREFIX}{state.transfer_id}-'
-        f'{clean_stem}{clean_ext}'
-    )
+def _guess_ext(content_type: str) -> str | None:
+    ct = str(content_type or '').split(';', 1)[0].strip().lower()
+    if not ct:
+        return None
+    guessed = mimetypes.guess_extension(ct) or ''
+    if not guessed:
+        return None
+    return '.jpg' if guessed == '.jpe' else guessed
 
 
 def _safe_server_download_filename(
@@ -187,27 +87,15 @@ def _safe_server_download_filename(
     suggested_filename: str,
     content_type: str,
 ) -> str:
-    """Return a unique server-direct staging basename without path authority."""
-    hint = os.path.basename(str(suggested_filename or '').replace('\\', '/'))
-    if not hint:
-        try:
-            hint = os.path.basename(unquote(urlsplit(source_url).path))
-        except (TypeError, ValueError):
-            hint = ''
-    stem, ext = os.path.splitext(hint)
-    if not ext:
-        guessed = mimetypes.guess_extension(
-            str(content_type or '').split(';', 1)[0].strip().lower()) or ''
-        ext = '.jpg' if guessed == '.jpe' else guessed
-    clean_stem = re.sub(r'[^\w.-]+', '_', stem, flags=re.UNICODE)
-    clean_stem = clean_stem.strip('._-')[:72] or 'server-file'
-    clean_ext = re.sub(r'[^A-Za-z0-9.]', '', ext.lower())[:16]
-    if clean_ext and not clean_ext.startswith('.'):
-        clean_ext = '.' + clean_ext
-    return (
-        f'{SERVER_DOWNLOAD_FILENAME_PREFIX}{uuid.uuid4().hex}-'
-        f'{clean_stem}{clean_ext}'
-    )
+    return str(_rust_bridge.call('ft_safe_filename_core', {
+        'prefix': SERVER_DOWNLOAD_FILENAME_PREFIX,
+        'id': uuid.uuid4().hex,
+        'hint_primary': str(suggested_filename or ''),
+        'fallback_url': str(source_url or ''),
+        'content_type': str(content_type or ''),
+        'default_stem': 'server-file',
+        'guessed_ext_override': _guess_ext(content_type),
+    }))
 
 
 def _browser_staging_budget_bytes() -> int:
@@ -254,7 +142,7 @@ def _live_staging_headroom(growth_bytes: int) -> bool:
 
 
 class BrowserFileTransferStore:
-    """Lifecycle-owned transfer registry plus local atomic blob writer."""
+    """Lifecycle-owned transfer registry (Rust state machine) plus atomic blob writer."""
 
     def __init__(
         self,
@@ -267,11 +155,20 @@ class BrowserFileTransferStore:
         self.ttl_seconds = max(1, int(ttl_seconds))
         self._clock = clock
         self._lock = threading.RLock()
-        self._transfers: dict[str, _TransferState] = {}
+        self._handle: int = int(
+            _rust_bridge.call('ft_store_create', {'ttl_seconds': self.ttl_seconds})['handle']
+        )
+        self._digests: dict[str, hashlib._Hash] = {}
+        self._transfers: dict[str, SimpleNamespace] = {}
+
+    def __del__(self) -> None:
+        h = getattr(self, '_handle', 0)
+        bridge = _rust_bridge
+        if h and bridge is not None:
+            bridge.queue_drop('ft_store_drop', {'handle': h})
 
     @staticmethod
     def _delete_path(path: str) -> bool:
-        """Delete one reconstructible artifact and report actual reclamation."""
         if not path:
             return True
         try:
@@ -280,104 +177,106 @@ class BrowserFileTransferStore:
         except FileNotFoundError:
             return True
         except OSError as exc:
-            logger.warning('[BrowserFileTransfer] staging cleanup failed '
-                           '(errno=%s)', getattr(exc, 'errno', None))
+            logger.warning('[BrowserFileTransfer] staging cleanup failed (errno=%s)',
+                           getattr(exc, 'errno', None))
             return False
 
-    def _delete_state_files(self, state: _TransferState) -> None:
-        self._delete_path(state.part_path)
-        if state.receipt:
-            self._delete_path(str(state.receipt.get('path') or ''))
+    def _delete_paths(self, paths) -> None:
+        for path in paths or ():
+            self._delete_path(str(path))
 
-    def _reclaim_staging(
-        self,
-        additional_bytes: int,
-        additional_files: int,
-    ) -> None:
-        """Reclaim eligible cache artifacts; live/fresh files never deny new work."""
-        root = os.path.dirname(fetched_path('path-probe'))
-        protected = {
-            os.path.realpath(str(state.receipt.get('path') or ''))
-            for state in self._transfers.values()
-            if state.receipt and state.receipt.get('path')
-        }
-        protected.update(
-            os.path.realpath(state.part_path)
-            for state in self._transfers.values()
-            if state.part_path
-        )
-        now = self._clock()
-        ttl = _browser_staging_ttl_seconds()
-        rows = []
+    def _unwrap_ft_res(self, res: dict, op: str) -> dict:
+        if res.get('ok'):
+            return res['data']
+        self._delete_paths(res.get('unlink_paths'))
+        _rust_bridge.raise_rpc_error(res['error'], op)
+        raise RuntimeError(f'unreachable {op}')
+
+    @staticmethod
+    def _require_read_policy(owner_user_id: str, client_id: str, profile: str, url: str) -> None:
+        from lib.browser.access import require_access
+
         try:
-            with os.scandir(root) as entries:
-                for entry in entries:
-                    is_committed = entry.name.startswith((
-                        STAGING_FILENAME_PREFIX,
-                        SERVER_DOWNLOAD_FILENAME_PREFIX,
-                    ))
-                    is_partial = (
-                        entry.name.startswith((
-                            _STAGING_PART_PREFIX,
-                            _SERVER_DOWNLOAD_PART_PREFIX,
-                        ))
-                        and entry.name.endswith('.part'))
-                    if (not (is_committed or is_partial)
-                            or not entry.is_file(follow_symlinks=False)):
+            require_access(
+                owner_user_id, url, access='read',
+                client_id=client_id, profile=profile,
+            )
+        except Exception as exc:
+            raise BrowserFileTransferError(
+                'browser_file_transfer_redirect_denied',
+                'Browser file transfer redirect is not allowed by read policy',
+                status=403,
+            ) from exc
+
+    def _reclaim_staging(self, additional_bytes: int, additional_files: int) -> None:
+        root = os.path.dirname(fetched_path('path-probe'))
+        protected = [
+            os.path.realpath(p)
+            for p in _rust_bridge.call('ft_store_protected_paths', {'handle': self._handle})
+            if p
+        ]
+        entries = []
+        size_by_path: dict[str, int] = {}
+        try:
+            with os.scandir(root) as scanned:
+                for entry in scanned:
+                    if not entry.is_file(follow_symlinks=False):
                         continue
-                    path = os.path.realpath(entry.path)
                     try:
-                        stat = entry.stat(follow_symlinks=False)
+                        st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    # Active partials remain owned by their transfer and are never
-                    # reclaimable cache artifacts.
-                    if is_partial and path in protected:
-                        continue
-                    expiry = self.ttl_seconds if is_partial else ttl
-                    if (path not in protected
-                            and now - stat.st_mtime > expiry
-                            and self._delete_path(path)):
-                        continue
-                    # Failed deletion is still real usage. Never pretend bytes
-                    # or inodes were reclaimed because cleanup was attempted.
-                    rows.append((stat.st_mtime, stat.st_size, path))
+                    real = os.path.realpath(entry.path)
+                    size_by_path[real] = int(st.st_size)
+                    entries.append({
+                        'name': entry.name,
+                        'path': real,
+                        'mtime': float(st.st_mtime),
+                        'size': int(st.st_size),
+                    })
         except OSError as exc:
             logger.warning('[BrowserFileTransfer] staging scan failed: %s', exc)
             return
 
-        total = sum(size for _mtime, size, _path in rows)
-        file_count = len(rows)
-        budget = _browser_staging_budget_bytes()
-        for _mtime, size, path in sorted(rows):
-            if (total + additional_bytes <= budget
-                    and file_count + additional_files
-                        <= MAX_STAGING_ARTIFACTS):
+        plan = _rust_bridge.call('ft_plan_reclaim_staging', {
+            'entries': entries,
+            'protected': protected,
+            'now': float(self._clock()),
+            'partial_ttl': float(self.ttl_seconds),
+            'committed_ttl': float(_browser_staging_ttl_seconds()),
+            'budget_bytes': int(_browser_staging_budget_bytes()),
+            'additional_bytes': int(additional_bytes),
+            'additional_files': int(additional_files),
+        })
+        total = int(plan['surviving_bytes'])
+        file_count = int(plan['surviving_files'])
+        budget = int(plan['budget_bytes'])
+        max_artifacts = int(MAX_STAGING_ARTIFACTS)
+        for path in plan.get('expired_deletes') or ():
+            if not self._delete_path(path):
+                total += size_by_path.get(path, 0)
+                file_count += 1
+        for cand in plan.get('lru_candidates') or ():
+            if total + additional_bytes <= budget and file_count + additional_files <= max_artifacts:
                 break
-            if path in protected:
-                continue
-            if now - _mtime < STAGING_HANDOFF_GRACE_SECONDS:
-                # A receipt must remain useful long enough for the model/user
-                # to inspect or materialize it. Under fresh-file pressure,
-                # retain the receipt even when demand exceeds the cache target.
-                continue
-            if self._delete_path(path):
-                total -= size
+            if self._delete_path(cand['path']):
+                total -= int(cand['size'])
                 file_count -= 1
 
     def sweep_expired(self) -> int:
-        """Delete stale reconstructible transport state and partial files."""
-        now = self._clock()
         with self._lock:
-            expired = [
-                transfer_id for transfer_id, state in self._transfers.items()
-                if now - state.last_activity_at > self.ttl_seconds
-            ]
-            for transfer_id in expired:
-                state = self._transfers.pop(transfer_id)
-                if state.phase != 'completed':
-                    self._delete_state_files(state)
-        return len(expired)
+            res = _rust_bridge.call('ft_store_sweep_expired', {
+                'handle': self._handle, 'now': float(self._clock()),
+            })
+            self._delete_paths(res.get('unlink_paths'))
+            count = int(res['count'])
+            if count and self._transfers:
+                alive = set(_rust_bridge.call('ft_store_protected_paths', {'handle': self._handle}))
+                for tid, ref in list(self._transfers.items()):
+                    if ref.part_path not in alive:
+                        self._transfers.pop(tid, None)
+                        self._digests.pop(tid, None)
+            return count
 
     def stage_server_response(
         self,
@@ -388,19 +287,11 @@ class BrowserFileTransferStore:
         content_type: str = '',
         suggested_filename: str = '',
     ) -> dict:
-        """Atomically commit one bounded server-fetched response to staging.
-
-        Direct and browser-authenticated downloads share cache reclamation,
-        TTL sweep, actual-write free-space checks and fresh-receipt grace.  This
-        method owns no network policy; callers pass bytes already accepted by
-        the server fetch owner and an explicit principal for audit/evolution.
-        """
         owner = _positive_owner(owner_user_id)
         source = _http_url(source_url, field_name='source_url')
         if not isinstance(body, (bytes, bytearray, memoryview)):
             raise BrowserFileTransferError(
-                'server_download_invalid_body',
-                'Server download body must be bytes',
+                'server_download_invalid_body', 'Server download body must be bytes',
             )
         payload = bytes(body)
         size_bytes = len(payload)
@@ -420,8 +311,7 @@ class BrowserFileTransferStore:
                     status=503,
                 )
             self._reclaim_staging(size_bytes, 1)
-            filename = _safe_server_download_filename(
-                source, suggested_filename, content_type)
+            filename = _safe_server_download_filename(source, suggested_filename, content_type)
             final_path = fetched_path(filename)
             partial_path = fetched_path(f'.{filename}.{uuid.uuid4().hex}.part')
             try:
@@ -465,113 +355,27 @@ class BrowserFileTransferStore:
         source_url: str,
         max_bytes: int,
     ) -> dict:
-        owner = _positive_owner(owner_user_id)
-        device = str(client_id or '').strip()
-        if not device or len(device) > 128:
-            raise BrowserFileTransferError(
-                'browser_file_transfer_invalid_device',
-                'client_id must be a non-empty stable device ID',
-            )
-        source = _http_url(source_url, field_name='source_url')
-        try:
-            bounded_max = int(max_bytes)
-        except (TypeError, ValueError) as exc:
-            raise BrowserFileTransferError(
-                'browser_file_transfer_invalid_limit',
-                'max_bytes must be an integer',
-            ) from exc
-        if bounded_max < 1 or bounded_max > MAX_TRANSFER_BYTES:
-            raise BrowserFileTransferError(
-                'browser_file_transfer_invalid_limit',
-                f'max_bytes must be between 1 and {MAX_TRANSFER_BYTES}',
-            )
-
         self.sweep_expired()
-        now = self._clock()
+        now = float(self._clock())
         with self._lock:
-            # A maximum is a per-transfer byte bound, not a reservation of
-            # hypothetical disk growth. Actual chunks check live headroom.
             self._reclaim_staging(0, 1)
-            transfer_id = uuid.uuid4().hex
-            token = secrets.token_urlsafe(32)
-            part_path = fetched_path(
-                f'{_STAGING_PART_PREFIX}{transfer_id}.part')
-            self._transfers[transfer_id] = _TransferState(
-                transfer_id=transfer_id,
-                token=token,
-                owner_user_id=owner,
-                client_id=device,
-                profile=_bounded_text(profile, 80),
-                source_url=source,
-                max_bytes=bounded_max,
-                created_at=now,
-                last_activity_at=now,
-                part_path=part_path,
+            part_template = fetched_path('{name}')
+            res = _rust_bridge.call('ft_store_new_transfer', {
+                'handle': self._handle,
+                'owner_user_id': '' if owner_user_id is None else str(owner_user_id),
+                'client_id': str(client_id or ''),
+                'profile': str(profile or ''),
+                'source_url': str(source_url or ''),
+                'max_bytes': max_bytes,
+                'now': now,
+                'part_path_template': part_template,
+            }, sanitize=True)
+            tid = str(res['response']['transferId'])
+            self._digests[tid] = hashlib.sha256()
+            self._transfers[tid] = SimpleNamespace(
+                part_path=fetched_path(f'{_STAGING_PART_PREFIX}{tid}.part'),
             )
-        return {
-            'transferId': transfer_id,
-            'transferToken': token,
-            'maxBytes': bounded_max,
-            'chunkBytes': MAX_CHUNK_BYTES,
-            'expiresInSeconds': self.ttl_seconds,
-        }
-
-    def _authorized(
-        self,
-        transfer_id: str,
-        *,
-        owner_user_id,
-        client_id: str,
-        token: str,
-    ) -> _TransferState:
-        owner = _positive_owner(owner_user_id)
-        transfer_id = str(transfer_id or '').strip()
-        with self._lock:
-            state = self._transfers.get(transfer_id)
-            if state is None:
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_not_found',
-                    'Browser file transfer was not found',
-                    status=404,
-                )
-            if self._clock() - state.last_activity_at > self.ttl_seconds:
-                self._transfers.pop(transfer_id, None)
-                self._delete_state_files(state)
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_expired',
-                    'Browser file transfer expired',
-                    status=410,
-                )
-            token_ok = _token_matches(state.token, token)
-            if (state.owner_user_id != owner
-                    or state.client_id != str(client_id or '').strip()
-                    or not token_ok):
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_forbidden',
-                    'Browser file transfer does not belong to this owner/device',
-                    status=403,
-                )
-            state.last_activity_at = self._clock()
-            return state
-
-    @staticmethod
-    def _require_read_policy(state: _TransferState, url: str) -> None:
-        from lib.browser.access import require_access
-
-        try:
-            require_access(
-                state.owner_user_id,
-                url,
-                access='read',
-                client_id=state.client_id,
-                profile=state.profile,
-            )
-        except Exception as exc:
-            raise BrowserFileTransferError(
-                'browser_file_transfer_redirect_denied',
-                'Browser file transfer redirect is not allowed by read policy',
-                status=403,
-            ) from exc
+            return dict(res['response'])
 
     def start(
         self,
@@ -588,87 +392,39 @@ class BrowserFileTransferStore:
         suggested_filename: str = '',
     ) -> dict:
         with self._lock:
-            state = self._authorized(
-                transfer_id,
-                owner_user_id=owner_user_id,
-                client_id=client_id,
-                token=token,
-            )
+            now = float(self._clock())
+            auth_raw = _rust_bridge.call('ft_store_authorize_info', {
+                'handle': self._handle,
+                'transfer_id': str(transfer_id or ''),
+                'owner_user_id': '' if owner_user_id is None else str(owner_user_id),
+                'client_id': str(client_id or ''),
+                'token': '' if token is None else str(token),
+                'now': now,
+            })
+            info = self._unwrap_ft_res(auth_raw, 'ft_store_authorize_info')
             final = _http_url(final_url, field_name='final_url')
-            self._require_read_policy(state, state.source_url)
-            self._require_read_policy(state, final)
+            self._require_read_policy(info['owner_user_id'], info['client_id'], info['profile'], info['source_url'])
+            self._require_read_policy(info['owner_user_id'], info['client_id'], info['profile'], final)
+            prep_raw = _rust_bridge.call('ft_store_start_prepare', {
+                'handle': self._handle,
+                'transfer_id': str(transfer_id or ''),
+                'owner_user_id': '' if owner_user_id is None else str(owner_user_id),
+                'client_id': str(client_id or ''),
+                'token': '' if token is None else str(token),
+                'final_url': final,
+                'response_status': response_status,
+                'content_type': str(content_type or ''),
+                'content_disposition': str(content_disposition or ''),
+                'content_length': content_length,
+                'suggested_filename': str(suggested_filename or ''),
+                'now': now,
+            }, sanitize=True)
+            prep = self._unwrap_ft_res(prep_raw, 'ft_store_start_prepare')
+            if prep.get('idempotent'):
+                return dict(prep['response'])
+            part_path = str(prep['part_path'])
             try:
-                status = int(response_status)
-            except (TypeError, ValueError) as exc:
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_invalid_response',
-                    'response_status must be an integer',
-                ) from exc
-            if status < 200 or status >= 300:
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_upstream_status',
-                    f'Browser received upstream HTTP {status}',
-                    status=409,
-                )
-            if status == 206:
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_partial_response',
-                    'Partial upstream responses require an explicit range contract',
-                    status=409,
-                )
-            declared = None
-            if content_length not in (None, ''):
-                try:
-                    declared = int(content_length)
-                except (TypeError, ValueError) as exc:
-                    raise BrowserFileTransferError(
-                        'browser_file_transfer_invalid_length',
-                        'content_length must be an integer when present',
-                    ) from exc
-                if declared < 0:
-                    declared = None
-                elif declared > state.max_bytes:
-                    raise BrowserFileTransferError(
-                        'browser_file_transfer_too_large',
-                        f'Browser response exceeds the {state.max_bytes}-byte limit',
-                        status=413,
-                    )
-
-            metadata = (
-                final,
-                _bounded_text(content_type, 200),
-                _bounded_text(content_disposition, 1024),
-                _bounded_text(suggested_filename, 240),
-                declared,
-            )
-            if state.phase != 'created':
-                existing = (
-                    state.final_url,
-                    state.content_type,
-                    state.content_disposition,
-                    state.suggested_filename,
-                    state.declared_length,
-                )
-                if state.phase == 'started' and not state.received_bytes \
-                        and existing == metadata:
-                    return {
-                        'transferId': state.transfer_id,
-                        'maxBytes': state.max_bytes,
-                        'chunkBytes': MAX_CHUNK_BYTES,
-                        'receivedBytes': 0,
-                    }
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_state_conflict',
-                    f'Browser file transfer is already {state.phase}',
-                    status=409,
-                )
-
-            try:
-                fd = os.open(
-                    state.part_path,
-                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                    0o600,
-                )
+                fd = os.open(part_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 os.close(fd)
             except FileExistsError as exc:
                 raise BrowserFileTransferError(
@@ -682,21 +438,12 @@ class BrowserFileTransferStore:
                     'Could not create browser file-transfer staging file',
                     status=500,
                 ) from exc
-
-            (
-                state.final_url,
-                state.content_type,
-                state.content_disposition,
-                state.suggested_filename,
-                state.declared_length,
-            ) = metadata
-            state.phase = 'started'
-            return {
-                'transferId': state.transfer_id,
-                'maxBytes': state.max_bytes,
-                'chunkBytes': MAX_CHUNK_BYTES,
-                'receivedBytes': 0,
-            }
+            _rust_bridge.call('ft_store_start_commit', {
+                'handle': self._handle,
+                'transfer_id': str(transfer_id or ''),
+                'metadata': prep['metadata'],
+            })
+            return dict(prep['response'])
 
     def append_chunk(
         self,
@@ -710,119 +457,36 @@ class BrowserFileTransferStore:
         declared_sha256: str = '',
     ) -> dict:
         body = bytes(payload or b'')
-        if not body:
-            raise BrowserFileTransferError(
-                'browser_file_transfer_empty_chunk',
-                'Transfer chunks must not be empty',
-            )
-        if len(body) > MAX_CHUNK_BYTES:
-            raise BrowserFileTransferError(
-                'browser_file_transfer_chunk_too_large',
-                f'Transfer chunk exceeds the {MAX_CHUNK_BYTES}-byte limit',
-                status=413,
-            )
-        try:
-            seq = int(sequence)
-        except (TypeError, ValueError) as exc:
-            raise BrowserFileTransferError(
-                'browser_file_transfer_invalid_sequence',
-                'Chunk sequence must be an integer',
-            ) from exc
-        if seq < 0:
-            raise BrowserFileTransferError(
-                'browser_file_transfer_invalid_sequence',
-                'Chunk sequence must be non-negative',
-            )
         digest = hashlib.sha256(body).hexdigest()
-        supplied_digest = str(declared_sha256 or '').strip().lower()
-        if supplied_digest and (
-                not re.fullmatch(r'[0-9a-f]{64}', supplied_digest)
-                or not hmac.compare_digest(supplied_digest, digest)):
-            raise BrowserFileTransferError(
-                'browser_file_transfer_chunk_digest_mismatch',
-                'Transfer chunk digest did not match its body',
-                status=409,
-            )
-
         with self._lock:
-            state = self._authorized(
-                transfer_id,
-                owner_user_id=owner_user_id,
-                client_id=client_id,
-                token=token,
-            )
-            if state.phase != 'started':
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_state_conflict',
-                    f'Cannot append to a transfer in phase {state.phase}',
-                    status=409,
-                )
-            if seq < state.next_sequence:
-                prior = state.chunk_receipts.get(seq)
-                if prior == (len(body), digest):
-                    return {
-                        'transferId': state.transfer_id,
-                        'acceptedSequence': seq,
-                        'nextSequence': state.next_sequence,
-                        'receivedBytes': state.received_bytes,
-                        'duplicate': True,
-                    }
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_chunk_conflict',
-                    'A different body was already accepted for this sequence',
-                    status=409,
-                )
-            if seq != state.next_sequence:
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_out_of_order',
-                    f'Expected chunk {state.next_sequence}, received {seq}',
-                    status=409,
-                )
-            if state.next_sequence:
-                previous_size = state.chunk_receipts[
-                    state.next_sequence - 1][0]
-                if previous_size < MIN_TRANSFER_CHUNK_BYTES:
-                    raise BrowserFileTransferError(
-                        'browser_file_transfer_short_chunk_not_final',
-                        'A sub-minimum transfer chunk must be the final chunk',
-                        status=409,
-                    )
-            if (state.declared_length is not None
-                    and state.received_bytes + len(body)
-                        < state.declared_length
-                    and len(body) < MIN_TRANSFER_CHUNK_BYTES):
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_chunk_too_small',
-                    'Non-final transfer chunks must meet the minimum size',
-                    status=409,
-                )
-            max_chunks = max(
-                1,
-                (state.max_bytes + MIN_TRANSFER_CHUNK_BYTES - 1)
-                // MIN_TRANSFER_CHUNK_BYTES,
-            )
-            if seq >= max_chunks:
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_too_many_chunks',
-                    'Transfer used more chunks than its bounded byte budget allows',
-                    status=413,
-                )
-            if state.received_bytes + len(body) > state.max_bytes:
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_too_large',
-                    f'Browser response exceeds the {state.max_bytes}-byte limit',
-                    status=413,
-                )
+            now = float(self._clock())
+            val_raw = _rust_bridge.call('ft_store_append_validate', {
+                'handle': self._handle,
+                'transfer_id': str(transfer_id or ''),
+                'sequence': sequence,
+                'chunk_len': len(body),
+                'chunk_sha256': digest,
+                'declared_sha256': str(declared_sha256 or ''),
+                'owner_user_id': '' if owner_user_id is None else str(owner_user_id),
+                'client_id': str(client_id or ''),
+                'token': '' if token is None else str(token),
+                'now': now,
+            }, sanitize=True)
+            val = self._unwrap_ft_res(val_raw, 'ft_store_append_validate')
+            if val.get('duplicate'):
+                return dict(val['response'])
             if not _live_staging_headroom(len(body)):
                 raise BrowserFileTransferError(
                     'browser_file_transfer_disk_headroom',
                     'Server staging cannot preserve its live free-space reserve',
                     status=507,
                 )
+            part_path = str(val['part_path'])
+            expected_size = int(val['expected_received_bytes'])
             try:
-                if os.path.getsize(state.part_path) != state.received_bytes:
+                if os.path.getsize(part_path) != expected_size:
                     raise OSError('staging size does not match transfer state')
-                with open(state.part_path, 'ab') as stream:
+                with open(part_path, 'ab') as stream:
                     stream.write(body)
             except OSError as exc:
                 raise BrowserFileTransferError(
@@ -830,17 +494,16 @@ class BrowserFileTransferStore:
                     'Could not append browser file-transfer bytes',
                     status=500,
                 ) from exc
-            state.digest.update(body)
-            state.chunk_receipts[seq] = (len(body), digest)
-            state.received_bytes += len(body)
-            state.next_sequence += 1
-            return {
-                'transferId': state.transfer_id,
-                'acceptedSequence': seq,
-                'nextSequence': state.next_sequence,
-                'receivedBytes': state.received_bytes,
-                'duplicate': False,
-            }
+            tid = str(transfer_id or '').strip()
+            hasher = self._digests.setdefault(tid, hashlib.sha256())
+            hasher.update(body)
+            return dict(_rust_bridge.call('ft_store_append_commit', {
+                'handle': self._handle,
+                'transfer_id': tid,
+                'seq': int(val['seq']),
+                'chunk_len': len(body),
+                'chunk_sha256': digest,
+            }))
 
     def complete(
         self,
@@ -853,108 +516,60 @@ class BrowserFileTransferStore:
         chunk_count,
     ) -> dict:
         with self._lock:
-            state = self._authorized(
-                transfer_id,
-                owner_user_id=owner_user_id,
-                client_id=client_id,
-                token=token,
-            )
-            if state.phase == 'completed' and state.receipt:
-                return self._public_receipt(state.receipt)
-            if state.phase != 'started':
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_state_conflict',
-                    f'Cannot complete a transfer in phase {state.phase}',
-                    status=409,
-                )
-            try:
-                expected_bytes = int(total_bytes)
-                expected_chunks = int(chunk_count)
-            except (TypeError, ValueError) as exc:
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_invalid_completion',
-                    'total_bytes and chunk_count must be integers',
-                ) from exc
-            if (expected_bytes != state.received_bytes
-                    or expected_chunks != state.next_sequence):
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_incomplete',
-                    'Transfer completion totals do not match accepted chunks',
-                    status=409,
-                )
-            if (state.declared_length is not None
-                    and state.declared_length != state.received_bytes):
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_length_mismatch',
-                    'Received bytes do not match upstream Content-Length',
-                    status=409,
-                )
-
-            # A denial added while a long transfer was in flight wins before
-            # the file becomes durable staging.  Redirect authority is checked
-            # both at response start and here at the last possible boundary.
-            self._require_read_policy(state, state.source_url)
-            self._require_read_policy(state, state.final_url)
-            filename = _safe_staged_filename(state)
+            now = float(self._clock())
+            prep_raw = _rust_bridge.call('ft_store_complete_prepare', {
+                'handle': self._handle,
+                'transfer_id': str(transfer_id or ''),
+                'owner_user_id': '' if owner_user_id is None else str(owner_user_id),
+                'client_id': str(client_id or ''),
+                'token': '' if token is None else str(token),
+                'total_bytes': total_bytes,
+                'chunk_count': chunk_count,
+                'guessed_ext': None,
+                'now': now,
+            }, sanitize=True)
+            prep = self._unwrap_ft_res(prep_raw, 'ft_store_complete_prepare')
+            if prep.get('already_completed'):
+                return dict(prep['response'])
+            self._require_read_policy(prep['owner_user_id'], prep['client_id'], prep['profile'], prep['source_url'])
+            self._require_read_policy(prep['owner_user_id'], prep['client_id'], prep['profile'], prep['final_url'])
+            part_path = str(prep['part_path'])
+            filename = str(prep['filename'])
             final_path = fetched_path(filename)
             try:
-                # Keep every fallible file preparation step on the hidden
-                # partial.  ``os.replace`` is the single visibility boundary:
-                # a failed commit remains retryable and can never expose a
-                # half-prepared final file.
-                if os.path.getsize(state.part_path) != state.received_bytes:
+                if os.path.getsize(part_path) != int(prep['received_bytes']):
                     raise OSError('staging size does not match transfer state')
-                os.chmod(state.part_path, 0o600)
-                with open(state.part_path, 'rb') as stream:
+                os.chmod(part_path, 0o600)
+                with open(part_path, 'rb') as stream:
                     os.fsync(stream.fileno())
-                os.replace(state.part_path, final_path)
+                os.replace(part_path, final_path)
             except OSError as exc:
                 raise BrowserFileTransferError(
                     'browser_file_transfer_storage_error',
                     'Could not commit browser file-transfer staging file',
                     status=500,
                 ) from exc
-
-            receipt = {
-                'transferId': state.transfer_id,
-                'location': 'server_staging',
-                'path': final_path,
+            tid = str(transfer_id or '').strip()
+            hasher = self._digests.get(tid) or hashlib.sha256()
+            committed = _rust_bridge.call('ft_store_complete_commit', {
+                'handle': self._handle,
+                'transfer_id': tid,
+                'final_path': final_path,
                 'filename': filename,
-                'contentType': state.content_type,
-                'isAttachment': bool(re.search(
-                    r'(^|;)\s*attachment(?:\s*;|$)',
-                    state.content_disposition,
-                    re.I,
-                )),
-                'hasFilename': bool(_content_disposition_filename(
-                    state.content_disposition)),
-                'sizeBytes': state.received_bytes,
-                'sha256': state.digest.hexdigest(),
-            }
-            state.receipt = receipt
-            state.phase = 'completed'
-            state.last_activity_at = self._clock()
+                'sha256_hex': hasher.hexdigest(),
+                'now': float(self._clock()),
+            })
+            audit = committed['audit']
             audit_log(
                 'browser_file_transfer_completed',
-                owner_user_id=state.owner_user_id,
-                browser_client=state.client_id,
-                source_domain=(urlsplit(state.source_url).hostname or ''),
-                final_domain=(urlsplit(state.final_url).hostname or ''),
-                size_bytes=state.received_bytes,
-                sha256=receipt['sha256'],
+                owner_user_id=audit['owner_user_id'],
+                browser_client=audit['browser_client'],
+                source_domain=audit['source_domain'],
+                final_domain=audit['final_domain'],
+                size_bytes=audit['size_bytes'],
+                sha256=audit['sha256'],
             )
-            return self._public_receipt(receipt)
-
-    @staticmethod
-    def _public_receipt(receipt: dict) -> dict:
-        """Return only stream confirmation; all metadata stays server-side."""
-        return {
-            key: receipt[key]
-            for key in (
-                'transferId', 'location', 'sizeBytes', 'sha256',
-            )
-            if key in receipt
-        }
+            return dict(committed['response'])
 
     def consume_completed(
         self,
@@ -963,48 +578,38 @@ class BrowserFileTransferStore:
         owner_user_id,
         client_id: str,
     ) -> dict:
-        owner = _positive_owner(owner_user_id)
         with self._lock:
-            state = self._transfers.get(str(transfer_id or ''))
-            if state is None:
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_not_found',
-                    'Browser file transfer was not found',
-                    status=404,
-                )
-            if (state.owner_user_id != owner
-                    or state.client_id != str(client_id or '').strip()):
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_forbidden',
-                    'Browser file transfer does not belong to this owner/device',
-                    status=403,
-                )
-            if state.phase != 'completed' or not state.receipt:
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_incomplete',
-                    'Browser file transfer did not complete',
-                    status=409,
-                )
+            tid = str(transfer_id or '')
+            info = _rust_bridge.call('ft_store_consume_lookup', {
+                'handle': self._handle,
+                'transfer_id': tid,
+                'owner_user_id': '' if owner_user_id is None else str(owner_user_id),
+                'client_id': str(client_id or ''),
+            })
             try:
-                self._require_read_policy(state, state.source_url)
-                self._require_read_policy(state, state.final_url)
+                self._require_read_policy(info['owner_user_id'], info['client_id'], info['profile'], info['source_url'])
+                self._require_read_policy(info['owner_user_id'], info['client_id'], info['profile'], info['final_url'])
             except BrowserFileTransferError:
-                self._transfers.pop(state.transfer_id, None)
-                self._delete_state_files(state)
+                fin = _rust_bridge.call('ft_store_consume_finish', {
+                    'handle': self._handle, 'transfer_id': info['transfer_id'], 'denied': True,
+                })
+                self._digests.pop(info['transfer_id'], None)
+                self._transfers.pop(info['transfer_id'], None)
+                self._delete_paths(fin.get('unlink_paths'))
                 raise
+            receipt = dict(info['receipt'])
             try:
                 handoff_at = self._clock()
-                os.utime(
-                    str(state.receipt.get('path') or ''),
-                    (handoff_at, handoff_at),
-                    follow_symlinks=False,
-                )
+                os.utime(str(receipt.get('path') or ''), (handoff_at, handoff_at), follow_symlinks=False)
             except OSError as exc:
-                logger.debug('[BrowserFileTransfer] could not refresh handoff '
-                             'retention timestamp (errno=%s)',
+                logger.debug('[BrowserFileTransfer] could not refresh handoff retention timestamp (errno=%s)',
                              getattr(exc, 'errno', None))
-            self._transfers.pop(state.transfer_id, None)
-            return dict(state.receipt)
+            _rust_bridge.call('ft_store_consume_finish', {
+                'handle': self._handle, 'transfer_id': info['transfer_id'], 'denied': False,
+            })
+            self._digests.pop(info['transfer_id'], None)
+            self._transfers.pop(info['transfer_id'], None)
+            return receipt
 
     def abort(
         self,
@@ -1015,31 +620,26 @@ class BrowserFileTransferStore:
         token: str | None = None,
         internal: bool = False,
     ) -> bool:
-        owner = _positive_owner(owner_user_id)
         with self._lock:
-            state = self._transfers.get(str(transfer_id or ''))
-            if state is None:
-                return False
-            if (state.owner_user_id != owner
-                    or state.client_id != str(client_id or '').strip()
-                    or (not internal and (
-                        not _token_matches(state.token, token)))):
-                raise BrowserFileTransferError(
-                    'browser_file_transfer_forbidden',
-                    'Browser file transfer does not belong to this owner/device',
-                    status=403,
-                )
-            self._transfers.pop(state.transfer_id, None)
-            self._delete_state_files(state)
-            return True
+            res = _rust_bridge.call('ft_store_abort', {
+                'handle': self._handle,
+                'transfer_id': str(transfer_id or ''),
+                'owner_user_id': '' if owner_user_id is None else str(owner_user_id),
+                'client_id': str(client_id or ''),
+                'token': token,
+                'internal': bool(internal),
+            })
+            self._digests.pop(str(transfer_id or ''), None)
+            self._transfers.pop(str(transfer_id or ''), None)
+            self._delete_paths(res.get('unlink_paths'))
+            return bool(res['aborted'])
 
     def clear_for_tests(self) -> None:
-        """Remove all state/files; intentionally explicit for focused tests."""
         with self._lock:
-            states = list(self._transfers.values())
+            res = _rust_bridge.call('ft_store_clear_all', {'handle': self._handle})
+            self._digests.clear()
             self._transfers.clear()
-            for state in states:
-                self._delete_state_files(state)
+            self._delete_paths(res.get('unlink_paths'))
 
 
 file_transfer_store = BrowserFileTransferStore()
@@ -1053,11 +653,7 @@ def fetch_file_via_browser(
     client_id: str,
     owner_user_id,
 ) -> dict:
-    """Stream one authenticated browser response into server staging.
-
-    Returns a server-authored receipt.  Transport/protocol/policy failures are
-    raised so host adapters can report or intentionally degrade them.
-    """
+    """Stream one authenticated browser response into server staging."""
     from lib.browser.access import require_access
     from lib.browser.protocol import BrowserCapability, require_capabilities
     from lib.browser.queue import is_extension_connected, send_browser_command
@@ -1072,25 +668,15 @@ def fetch_file_via_browser(
             status=503,
         )
     info = require_capabilities(device, [BrowserCapability.FILE_EXPORT])
-    require_access(
-        owner,
-        source,
-        access='read',
-        client_id=device,
-        profile=info.get('profile', ''),
-    )
+    require_access(owner, source, access='read', client_id=device, profile=info.get('profile', ''))
     transfer = file_transfer_store.create(
-        owner_user_id=owner,
-        client_id=device,
-        profile=info.get('profile', ''),
-        source_url=source,
-        max_bytes=max_bytes,
+        owner_user_id=owner, client_id=device, profile=info.get('profile', ''),
+        source_url=source, max_bytes=max_bytes,
     )
     transfer_id = transfer['transferId']
     consumed = False
     try:
-        command_timeout = max(35, min(
-            MAX_TRANSFER_COMMAND_TIMEOUT_SECONDS, int(timeout or 35)))
+        command_timeout = max(35, min(MAX_TRANSFER_COMMAND_TIMEOUT_SECONDS, int(timeout or 35)))
         result, error = send_browser_command(
             'fetch_file_to_server',
             {
@@ -1099,77 +685,27 @@ def fetch_file_via_browser(
                 'transferToken': transfer['transferToken'],
                 'maxBytes': transfer['maxBytes'],
                 'chunkBytes': transfer['chunkBytes'],
-                # Reserve five seconds for failed-transfer cleanup, then five
-                # more for command-result settlement (both on the same budget).
                 'timeoutMs': (command_timeout - 10) * 1000,
             },
             timeout=command_timeout,
             client_id=device,
             owner_user_id=owner,
         )
-        # Current extensions enforce the issued byte ceiling locally before
-        # /start and between reads, returning this exact legacy error string.
-        # Normalize only that bounded refusal, never arbitrary error text or
-        # client-claimed success. Completion still requires the server receipt.
-        limit_message = f"Browser response exceeds the {transfer['maxBytes']}-byte limit"
-        if error in (
-            limit_message,
-            f'browser_file_transfer_too_large: {limit_message}',
-        ):
-            raise BrowserFileTransferError(
-                'browser_file_transfer_too_large',
-                f"Browser response exceeds the {transfer['maxBytes']}-byte limit",
-                status=413,
-            )
-        if (isinstance(error, str)
-                and error.startswith('browser_file_transfer_timeout: ')):
-            raise BrowserFileTransferError(
-                'browser_file_transfer_timeout',
-                text_for_log(error),
-                status=504,
-            )
-        if error == 'signal is aborted without reason':
-            # Old workers dropped the AbortSignal reason. The cause/stage is
-            # unknown; this is not evidence of a timeout or a source failure.
-            raise BrowserFileTransferError(
-                'browser_file_transfer_aborted',
-                'Browser file transfer was aborted; cause and stage are unknown '
-                '(the browser extension returned no abort reason).',
-                status=502,
-            )
-        if error:
-            raise BrowserFileTransferError(
-                'browser_file_transfer_command_failed',
-                f'Browser file transfer failed: {text_for_log(error)}',
-                status=502,
-            )
-        if not isinstance(result, dict):
-            raise BrowserFileTransferError(
-                'browser_file_transfer_invalid_receipt',
-                'Browser returned an invalid file-transfer receipt',
-                status=502,
-            )
-        if (str(result.get('transferId') or '') != transfer_id
-                or result.get('location') != 'server_staging'):
-            raise BrowserFileTransferError(
-                'browser_file_transfer_invalid_receipt',
-                'Browser returned a mismatched file-transfer receipt',
-                status=502,
-            )
+        _rust_bridge.call('ft_classify_fetch_file_result', {
+            'transfer_id': transfer_id,
+            'max_bytes': int(transfer['maxBytes']),
+            'result': result,
+            'error': error,
+        }, sanitize=True)
         receipt = file_transfer_store.consume_completed(
-            transfer_id,
-            owner_user_id=owner,
-            client_id=device,
+            transfer_id, owner_user_id=owner, client_id=device,
         )
         consumed = True
         return receipt
     finally:
         if not consumed:
             file_transfer_store.abort(
-                transfer_id,
-                owner_user_id=owner,
-                client_id=device,
-                internal=True,
+                transfer_id, owner_user_id=owner, client_id=device, internal=True,
             )
 
 

@@ -56,59 +56,27 @@ import uuid
 
 from lib.log import get_logger
 from lib.identity import require_user_id
+from lib.research import _rust_bridge as _rb
 
 logger = get_logger(__name__)
 
 __all__ = ['research_direction_hash', 'persist_survey', 'persist_ideate',
            'load_research_artifacts', 'list_research_directions']
 
-#: Namespace prefix for direction identities. Keeps a direction's hash in a
-#: different space from ``lib.paper_identity._paper_hash`` (paper CONTENT), so a
-#: research row can never be written onto a real paper's report row.
 _DIRECTION_NS = 'tofu-research-direction:v1:'
 
 
 def research_direction_hash(direction) -> str:
-    """Stable ``paper_reports.paper_hash`` identity for a research direction.
-
-    Normalised (casefold + whitespace-collapsed) so the same direction retyped
-    slightly differently resolves to one row — a miss here means re-running the
-    entire harvest→survey→ideate pipeline at full cost. Namespaced so it never
-    collides with a paper content hash. Returns ``''`` for empty input; every
-    writer below refuses to write under a blank identity.
-    """
-    if not isinstance(direction, str):
-        return ''
-    norm = ' '.join(direction.split()).casefold()
-    if not norm:
-        return ''
-    return hashlib.sha256(
-        (_DIRECTION_NS + norm).encode('utf-8')).hexdigest()[:32]
+    """Stable ``paper_reports.paper_hash`` identity for a research direction."""
+    return str(_rb.call('research_direction_hash', {'direction': direction}, sanitize=True))
 
 
 def _direction_read_candidates(direction: str) -> list:
-    """``(paper_hash, direction_text)`` lookup candidates, exact identity first.
-
-    A reverse proxy that re-escapes an already percent-encoded query string
-    (see docs/PROXY_RUNTIME.md) delivers the direction still encoded — Flask
-    undoes only one layer — so the hash of what the server receives differs
-    from the hash the writers used (POST/PUT bodies are never re-escaped),
-    and every direction-keyed GET masquerades as "no stored research". On a
-    miss, one level of percent-decoding is retried. Exact identity always
-    wins, so a direction that literally contains a ``%XX`` sequence keeps its
-    own row.
-    """
-    primary = research_direction_hash(direction)
-    if not primary:
+    """``(paper_hash, direction_text)`` lookup candidates, exact identity first."""
+    if not isinstance(direction, str):
         return []
-    candidates = [(primary, direction)]
-    if '%' in direction:
-        decoded = urllib.parse.unquote(direction)
-        if decoded != direction:
-            alternate = research_direction_hash(decoded)
-            if alternate and alternate != primary:
-                candidates.append((alternate, decoded))
-    return candidates
+    rows = _rb.call('research_direction_read_candidates', {'direction': direction})
+    return [(h, text) for h, text in rows]
 
 
 def _upsert_row(phash: str, lang_key: str, report: str, meta: dict,
@@ -230,27 +198,8 @@ def persist_ideate(direction: str, lang: str, artifact: dict, *,
 
 
 def _ideate_digest(artifact: dict) -> str:
-    """A short human-readable body for the ``report`` column.
-
-    The structured truth lives in ``meta``; this exists so anyone opening the
-    row directly (psql, the report cache viewer) sees prose rather than raw
-    JSON. Deliberately a DIGEST, never a second source of truth — no reader
-    parses it back.
-    """
-    acc = artifact.get('accepted') or []
-    rej = artifact.get('rejected') or []
-    lines = [f'# Auto-research ideas ({len(acc)} accepted / {len(rej)} rejected)',
-             '']
-    for idea in acc:
-        lines.append(f'## {idea.get("title") or "(untitled)"}')
-        if idea.get('core_mechanism'):
-            lines.append(f'**Mechanism:** {idea["core_mechanism"]}')
-        if idea.get('overall') is not None:
-            lines.append(f'**Score:** {idea["overall"]}')
-        lines.append('')
-    if not acc:
-        lines.append('_No idea cleared the gate._')
-    return '\n'.join(lines)
+    """A short human-readable body for the ``report`` column."""
+    return str(_rb.call('research_ideate_digest', {'artifact': artifact}, sanitize=True))
 
 
 def list_research_directions(*, user_id: int, limit: int = 50) -> list:
@@ -333,44 +282,8 @@ def load_research_artifacts(
                        direction, e)
         return out
 
-    stage_usage = {
-        'harvest': {}, 'survey': {}, 'ideate': {}, 'evaluate': None,
-    }
-    for row in rows or []:
-        meta = row.get('meta') if isinstance(row, dict) else None
-        if not isinstance(meta, dict):
-            continue
-        out['found'] = True
-        if meta.get('kind') == 'survey':
-            out['survey_md'] = row.get('report') or ''
-            out['open_gaps'] = meta.get('open_gaps') or {}
-            stage_usage['survey'] = meta.get('usage') or {}
-            stage_usage['harvest'] = meta.get('harvest_usage') or {}
-        elif meta.get('kind') == 'ideate':
-            out['accepted'] = meta.get('accepted') or []
-            out['rejected'] = meta.get('rejected') or []
-            out['threshold'] = meta.get('threshold')
-            out['gate_reached'] = meta.get('gate_reached') or ''
-            out['degraded'] = bool(meta.get('degraded'))
-            out['degraded_reason'] = meta.get('degraded_reason') or ''
-
-            if isinstance(meta.get('research_cycle'), dict):
-                out['research_cycle'] = meta['research_cycle']
-
-            for key in ('candidate_audit', 'repair_records', 'retired'):
-                if isinstance(meta.get(key), list):
-                    out[key] = meta[key]
-            stage_usage['ideate'] = meta.get('usage') or {}
-            if isinstance(meta.get('evaluation'), dict):
-                out['evaluation'] = meta['evaluation']
-                stage_usage['evaluate'] = (
-                    meta.get('evaluation_usage')
-                    if isinstance(meta.get('evaluation_usage'), dict)
-                    else meta['evaluation'].get('usage') or {})
-    if any(stage_usage.values()):
-        from lib.research.telemetry import aggregate_research_usage
-        out['usage'] = aggregate_research_usage(stage_usage['survey'],
-                                                 stage_usage['ideate'],
-                                                 stage_usage['evaluate'],
-                                                 harvest_usage=stage_usage['harvest'])
-    return out
+    return _rb.call(
+        'research_fold_artifacts',
+        {'direction': direction, 'lang': lang, 'rows': list(rows or [])},
+        sanitize=True,
+    )

@@ -17,6 +17,7 @@ from contextlib import ExitStack, contextmanager
 from typing import Any
 
 from lib.identity import require_user_id
+from lib.research import _rust_bridge as _rb
 from lib.storage.errors import StorageError
 from lib.storage.retry import is_transient_storage_error
 from lib.error_envelope import BadRequest
@@ -47,18 +48,10 @@ def _text(value: Any, *, maximum: int = MAX_TEXT) -> str:
 
 
 def empty_workspace(direction: str, lang: str = 'en') -> dict[str, Any]:
-    return {
-        'contract_version': WORKSPACE_CONTRACT_VERSION,
-        'revision': 0,
-        'direction': _text(direction, maximum=2_000),
-        'lang': 'zh' if lang == 'zh' else 'en',
-        'stage': 'selection',
-        'selected_idea_id': '',
-        'selected_idea_source_task_id': '',
-        'hypothesis': '',
-        **default_program_fields(),
-        'updated_at': 0,
-    }
+    return _rb.call(
+        'research_empty_workspace',
+        {'direction': str(direction or ''), 'lang': str(lang or 'en')},
+    )
 
 
 def normalize_workspace(
@@ -68,21 +61,16 @@ def normalize_workspace(
     *,
     revision: int,
 ) -> dict[str, Any]:
-    base = empty_workspace(direction, lang)
-    raw = raw if isinstance(raw, Mapping) else {}
-    base['revision'] = max(0, int(revision))
-    stage = _text(raw.get('stage'), maximum=40)
-    if stage in {'selection', 'experiment', 'evidence', 'writing', 'submission'}:
-        base['stage'] = stage
-    base['selected_idea_id'] = _text(raw.get('selected_idea_id'), maximum=160)
-    source_task_id = raw.get('selected_idea_source_task_id', '')
-    if not isinstance(source_task_id, str) or len(source_task_id) > 160:
-        raise ValueError('invalid selected research idea source identity')
-    base['selected_idea_source_task_id'] = source_task_id
-    base['hypothesis'] = _text(raw.get('hypothesis'))
-    base.update(normalize_program_fields(raw))
-    base['updated_at'] = max(0, int(raw.get('updated_at') or 0))
-    return base
+    return _rb.call(
+        'research_normalize_workspace',
+        {
+            'direction': str(direction or ''),
+            'lang': str(lang or 'en'),
+            'raw': raw,
+            'revision': int(revision),
+        },
+        sanitize=True,
+    )
 
 
 def validate_selection_source(workspace, *, user_id):
@@ -171,20 +159,18 @@ def save_workspace(
     # Evidence is immutable across every application write, including direct
     # workspace PUT. Derived validity is intentionally recomputed when the
     # owner changes the hypothesis or protocol; the observation itself stays.
-    incoming_runs = {row['id']: row for row in
-                     normalize_run_evidence(candidate.get('runs'))}
-    for observation in normalize_run_evidence(prior.get('runs')):
-        if (observation['execution_status'] == 'completed'
-                and incoming_runs.get(observation['id']) != observation):
-            raise BadRequest('Completed research observations cannot be removed or rewritten; retain the original and add a new result', field='runs')
-    from .receipt_pages import empty_reference, ReceiptPagePublication
+    _rb.call(
+        'research_validate_workspace_save_runs',
+        {
+            'candidate_runs': candidate.get('runs'),
+            'prior_runs': prior.get('runs'),
+            'pre_settlement_only': True,
+        },
+        sanitize=True,
+    )
+    incoming_runs = {row['id']: row for row in normalize_run_evidence(candidate.get('runs'))}
+    from .receipt_pages import ReceiptPagePublication
     previous_runs = {row['id']: row for row in normalize_run_evidence(prior.get('runs'))}
-    for run in incoming_runs.values():
-        old = previous_runs.get(run['id'])
-        if run.get('receipt_progress') != (old.get('receipt_progress') if old else None):
-            raise BadRequest('Research receipt progress is server-owned', field='receipt_progress')
-        if run.get('receipt_evidence') != (old.get('receipt_evidence') if old else None):
-            raise BadRequest('Research complete receipt evidence is server-owned', field='receipt_evidence')
     settled_success = None
     if success_settlement is not None:
         from .receipt_settlement import ReceiptSuccessSettlement
@@ -202,27 +188,17 @@ def save_workspace(
             raise ValueError('Research failure settlement requires an application-verified result')
         settled_failure = failure_settlement.validate(_storage(), candidate, prior,
             user_id=owner, paper_hash=paper_hash, lang='zh' if lang == 'zh' else 'en', revision=expected_revision)
-    for run in incoming_runs.values():
-        old = previous_runs.get(run['id'])
-        reference = run.get('receipt_history', empty_reference())
-        published = old.get('receipt_history', empty_reference()) if old else empty_reference()
-        if reference != published:
-            raise ValueError('Research receipt history is server-owned')
-        if published['head']:
-            if old['execution_status'] == 'failed':
-                if run != old:
-                    raise ValueError('Failed paged research observations cannot be rewritten')
-            elif (run['execution_status'] not in {'planned', 'queued', 'running'}
-                    and not (run['id'] == settled_failure and run['execution_status'] == 'failed')
-                    and not (run['id'] == settled_success and run['execution_status'] == 'completed')
-                    and not (old['execution_status'] == 'completed' and run == old)):
-                raise ValueError('Research paged receipt settlement requires complete evidence reduction')
-            if (run['tool_receipts'][:len(old['tool_receipts'])] != old['tool_receipts']
-                    or any(run[key] != old[key] for key in ('hypothesis_digest', 'protocol_digest'))):
-                raise ValueError('Research published pending receipts cannot be rewritten')
-    if any(run.get('receipt_history', {}).get('head') and run['id'] not in incoming_runs
-           for run in previous_runs.values()):
-        raise ValueError('Research published pending receipts cannot be removed')
+    _rb.call(
+        'research_validate_workspace_save_runs',
+        {
+            'candidate_runs': list(incoming_runs.values()),
+            'prior_runs': prior.get('runs'),
+            'settled_failure': settled_failure,
+            'settled_success': settled_success,
+            'pre_settlement_only': False,
+        },
+        sanitize=True,
+    )
     if receipt_publication is not None:
         if not isinstance(receipt_publication, ReceiptPagePublication):
             raise ValueError('Research receipt publication requires an application-verified result')

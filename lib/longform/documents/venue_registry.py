@@ -1,58 +1,31 @@
-"""Versioned registry of official venue templates: one pinned edition per
-venue, year and track, and the only source the document pipeline builds on.
-
-Responsibility: load and validate ``venue_templates.json`` (catalogue format
-``tofu.venue-templates/1``, shared with project-local gates), resolve a
-paper's venue/year/track/stage to one pinned edition or refuse, fetch that
-edition's official archive and verify it byte-for-byte against the pin, and
-re-check every pinned edition against the venue's own pages (freshness).
-
-Why pinned, not "newest": a template is per year, and a probe that falls back
-from a missing year to the previous one silently builds a paper on the wrong
-template, which venues desk-reject. Every edition therefore records the
-official archive URL, its retrieval date and SHA-256, the SHA-256 of each
-style file, the rules (page limits per paper type and stage, anonymity,
-required and exempt sections) each with the official URL and a verbatim
-quote, and the layout measured from the official sample. An explicit official
-not-yet-published statement is ``not_released``; HTTP 404 or a failed fetch is
-only ``unverified``, never proof of non-release. Resolving either refuses,
-or, only when the brief names ``template_draft_on``, builds a
-labelled draft on the named earlier edition that can never be
-submission-ready. A ``superseded`` edition (deadline passed, newer one
-pinned) is kept so its style files are recognised as the wrong year.
-
-Entry points: ``load_catalogue``, ``validate_catalogue``, ``resolve``,
-``fetch_pinned_kit``, ``check_freshness``, ``known_style_hashes``.
-Dependencies: ``lib.http_transport.client`` (shared network authority) for
-downloads; the caller's ``download`` seam replaces it in tests.
-"""
+"""Versioned registry of official venue templates (Rust-backed pure domain logic)."""
 from __future__ import annotations
 
+import base64
 import functools
 import hashlib
-import html
 import io
 import json
+from pathlib import Path
 import re
 import time
 import zipfile
-from pathlib import Path
 
-__all__ = ['SCHEMA', 'CATALOGUE_PATH', 'TemplateRefused', 'load_catalogue',
-           'validate_catalogue', 'editions', 'edition', 'resolve', 'fetch_pinned_kit',
-           'check_freshness', 'known_style_hashes', 'STAGES', 'STATUSES']
+from lib.research import _rust_bridge as _rb
+
+__all__ = ['SCHEMA', 'CATALOGUE_PATH', 'TemplateRefused', 'TemplateUnverifiable',
+           'load_catalogue', 'validate_catalogue', 'editions', 'edition', 'resolve',
+           'fetch_pinned_kit', 'check_freshness', 'known_style_hashes',
+           'STAGES', 'STATUSES', 'strip_root', 'verify_pinned_archive',
+           'page_text', 'normalise', 'rule_quotes', 'http_download', 'pin_archive']
 
 SCHEMA = 'tofu.venue-templates/1'
 CATALOGUE_PATH = Path(__file__).with_name('venue_templates.json')
 STAGES = ('submission', 'rebuttal', 'camera_ready')
 STATUSES = ('pinned', 'not_released', 'superseded', 'unpinned', 'unverified')
 
-#: Official template archives are a few MiB at most (AAAI's, with Word files,
-#: is ~5.5 MiB); this bounds a hostile or wrong response before the disk.
 _ARCHIVE_MAX_BYTES = 64 * 1024 * 1024
 _FETCH_DEADLINE_S = 120
-_SHA_RE = re.compile(r'[0-9a-f]{64}')
-_DATE_RE = re.compile(r'\d{4}-\d{2}-\d{2}')
 
 
 class TemplateRefused(ValueError):
@@ -60,7 +33,9 @@ class TemplateRefused(ValueError):
     says why and what to do."""
 
 
-# ── catalogue ───────────────────────────────────────────────────────────────
+class TemplateUnverifiable(TemplateRefused):
+    """Source identity cannot be established; never a current/released verdict."""
+
 
 @functools.lru_cache(maxsize=4)
 def _load(path: str, mtime_ns: int) -> dict:
@@ -72,221 +47,68 @@ def load_catalogue(path: str | Path | None = None) -> dict:
     return _load(str(path), path.stat().st_mtime_ns)
 
 
-def _cited(rule, where: str) -> list[str]:
-    source = (rule or {}).get('source') or {}
-    errors = []
-    if not str(source.get('url') or '').startswith('https://'):
-        errors.append(f'{where}: source.url must be an official https URL')
-    if not str(source.get('quote') or '').strip():
-        errors.append(f'{where}: source.quote (verbatim official text) is missing')
-    return errors
-
-
 def validate_catalogue(catalogue: dict) -> list[str]:
     """Every defect that would let a paper build on an unproven template."""
-    errors = []
-    if catalogue.get('schema') != SCHEMA:
-        return [f'catalogue schema must be {SCHEMA!r}']
-    ids = set()
-    for ed in catalogue.get('editions') or []:
-        eid = str(ed.get('id') or '')
-        where = eid or '(edition without id)'
-        if not eid or eid in ids:
-            errors.append(f'{where}: id missing or duplicated')
-        ids.add(eid)
-        if ed.get('status') not in STATUSES:
-            errors.append(f'{where}: status must be one of {list(STATUSES)}')
-        if not ed.get('venue') or not ed.get('conference'):
-            errors.append(f'{where}: venue and conference are required')
-        if not _DATE_RE.fullmatch(str(ed.get('checked') or '')):
-            errors.append(f'{where}: checked (YYYY-MM-DD) is required')
-        if ed.get('status') in ('not_released', 'unpinned', 'unverified'):
-            tried = ed.get('not_released_evidence') or []
-            if not tried or not all(str(row.get('url') or '').startswith('https://')
-                                    and row.get('result') for row in tried):
-                errors.append(f'{where}: {ed.get("status")} needs the official URLs tried '
-                              'and what each returned')
-            if ed.get('status') == 'not_released' and not any(
-                    str(row.get('result') or '').startswith('HTTP 200')
-                    and row.get('quote') for row in tried):
-                errors.append(f'{where}: not_released needs a quoted affirmative official '
-                              'statement; HTTP failure alone is only unverified')
-            if ed.get('status') == 'unpinned' and not ed.get('unpinned_reason'):
-                errors.append(f'{where}: unpinned needs unpinned_reason')
-            continue
-        archive = ed.get('archive') or {}
-        if not str(archive.get('url') or '').startswith('https://'):
-            errors.append(f'{where}: archive.url must be the official https download')
-        if not _SHA_RE.fullmatch(str(archive.get('sha256') or '')):
-            errors.append(f'{where}: archive.sha256 must be a sha256 hex digest')
-        if not _DATE_RE.fullmatch(str(archive.get('retrieved') or '')):
-            errors.append(f'{where}: archive.retrieved (YYYY-MM-DD) is required')
-        files = ed.get('files') or {}
-        if not files or not all(_SHA_RE.fullmatch(str(v)) for v in files.values()):
-            errors.append(f'{where}: files must map every official style file to its sha256')
-        if ed.get('status') == 'superseded':
-            continue   # kept so its files are recognised as the wrong year
-        if ed.get('main_style_file') not in files:
-            errors.append(f'{where}: main_style_file must name a pinned file')
-        if not set(ed.get('owned_files') or ()) <= set(files):
-            errors.append(f'{where}: owned_files must be pinned files')
-        errors += _cited(ed.get('archive_source'), f'{where}: archive_source')
-        limits = ed.get('page_limits') or {}
-        if not limits or not all((stages or {}).get('submission') for stages in limits.values()):
-            errors.append(f'{where}: page_limits needs a submission limit per paper type')
-        errors += _cited(ed.get('page_limits_rule'), f'{where}: page_limits_rule')
-        anonymity = ed.get('anonymity') or {}
-        if not anonymity.get('rule'):
-            errors.append(f'{where}: anonymity.rule is required')
-        errors += _cited(anonymity, f'{where}: anonymity')
-        for row in ed.get('required_sections') or []:
-            if not row.get('heading'):
-                errors.append(f'{where}: a required section has no heading')
-            errors += _cited(row, f'{where}: required section {row.get("heading")!r}')
-        exempt = ed.get('exempt_sections') or {}
-        if exempt.get('headings'):
-            errors += _cited(exempt, f'{where}: exempt_sections')
-        if not ed.get('layout'):
-            errors.append(f'{where}: layout (measured from the official sample) is required')
-        for track, row in (ed.get('tracks') or {}).items():
-            if row.get('source'):
-                errors += _cited(row, f'{where}: track {track!r}')
-    for ed in catalogue.get('editions') or []:
-        for key in ('draft_fallback',):
-            if ed.get(key) and ed[key] not in ids:
-                errors.append(f'{ed.get("id")}: {key} {ed[key]!r} is not an edition')
-    return errors
+    return _rb.call('longform_validate_catalogue', {'catalogue': catalogue}, sanitize=True)
 
 
 def editions(venue: str | None = None, catalogue: dict | None = None) -> list[dict]:
-    rows = (catalogue or load_catalogue()).get('editions') or []
-    return [row for row in rows if venue is None or row['venue'] == venue]
+    cat = catalogue if catalogue is not None else load_catalogue()
+    return _rb.call('longform_editions', {'venue': venue, 'catalogue': cat}, sanitize=True)
 
 
 def edition(edition_id: str, catalogue: dict | None = None) -> dict:
-    for row in editions(catalogue=catalogue):
-        if row['id'] == edition_id:
-            return row
-    raise TemplateRefused(f'no venue template edition {edition_id!r} in the registry')
+    cat = catalogue if catalogue is not None else load_catalogue()
+    return _rb.call('longform_edition', {'edition_id': edition_id, 'catalogue': cat}, sanitize=True)
 
 
 def known_style_hashes(catalogue: dict | None = None) -> dict[str, list[str]]:
     """sha256 -> ids of the editions whose official kit ships that file."""
-    index: dict[str, list[str]] = {}
-    for row in editions(catalogue=catalogue):
-        for digest in (row.get('files') or {}).values():
-            index.setdefault(digest, []).append(row['id'])
-    return index
-
-
-# ── resolution ──────────────────────────────────────────────────────────────
-
-def _describe(rows: list[dict]) -> str:
-    return ', '.join(f'{row.get("year") or "rolling"} ({row["status"]})' for row in rows)
-
-
-def _not_released_message(ed: dict) -> str:
-    tried = '; '.join(f'{row["url"]} -> {row["result"]}' for row in
-                      ed.get('not_released_evidence') or [])
-    fallback = ed.get('draft_fallback')
-    advice = (f' To draft now, set brief "template_draft_on": "{fallback}"; that build is '
-              'labelled a previous-year draft and can never be submission-ready.'
-              if fallback else '')
-    state = ('unable to verify template availability' if ed['status'] == 'unverified'
-             else 'template not yet released')
-    return (f'{ed["conference"]}: {state} (checked {ed["checked"]}: '
-            f'{tried}). The pipeline never builds on another year\'s template '
-            f'silently.{advice} When the venue publishes the kit, pin it '
-            '(docs/DOCUMENT_PIPELINE.md, "Updating a venue template").')
+    cat = catalogue if catalogue is not None else load_catalogue()
+    return _rb.call('longform_known_style_hashes', {'catalogue': cat}, sanitize=True)
 
 
 def resolve(venue: str, year: int | str | None = None, *, track: str | None = None,
             paper_type: str | None = None, stage: str = 'submission',
             draft_on: str | None = None, catalogue: dict | None = None) -> dict:
-    """The pinned edition and terms for one paper, or ``TemplateRefused``.
-
-    Returns ``{'edition', 'target', 'submission_ready', 'draft_label',
-    'paper_type', 'track', 'stage', 'page_limit'}``; ``edition`` is the pinned
-    edition the build uses, ``target`` the one the paper is for."""
-    catalogue = catalogue or load_catalogue()
-    rows = editions(venue, catalogue)
-    if not rows:
-        known = sorted({row['venue'] for row in editions(catalogue=catalogue)})
-        raise TemplateRefused(f'venue {venue!r} has no official template in the registry; '
-                              f'one of {known}')
-    if year in (None, ''):
-        rolling = [row for row in rows if row.get('year') is None]
-        if not rolling:
-            raise TemplateRefused(
-                f'{venue} templates are per year: brief field "venue_year" is required '
-                f'(registry: {_describe(rows)})')
-        target = rolling[0]
-    else:
-        matches = [row for row in rows if row.get('year') == int(year)]
-        if not matches:
-            raise TemplateRefused(
-                f'no {venue} {year} template is pinned (registry: {_describe(rows)}). '
-                'If the venue has published it, pin it (docs/DOCUMENT_PIPELINE.md, '
-                '"Updating a venue template"); a previous year\'s template is never used '
-                'silently.')
-        target = matches[0]
-    built, ready, label = target, True, ''
-    if target['status'] == 'unpinned':
-        tried = '; '.join(f'{row["url"]} -> {row["result"]}' for row in
-                          target.get('not_released_evidence') or [])
-        raise TemplateRefused(f'{target["conference"]}: the official template is not pinned '
-                              f'({target["unpinned_reason"]}; checked {target["checked"]}: '
-                              f'{tried}). Pin it before building '
-                              '(docs/DOCUMENT_PIPELINE.md, "Updating a venue template").')
-    if target['status'] in ('not_released', 'unverified'):
-        if not draft_on:
-            raise TemplateRefused(_not_released_message(target))
-        built = edition(draft_on, catalogue)
-        if (built['venue'] != target['venue'] or built['status'] != 'pinned'
-                or built.get('year') is None or target.get('year') is None
-                or built['year'] >= target['year']):
-            raise TemplateRefused(f'template_draft_on {draft_on!r} must be a pinned earlier '
-                                  f'{venue} edition')
-        ready = False
-        label = (f'DRAFT on the {built["conference"]} template: {target["conference"]} has '
-                 'no verified pinned template; not submission-ready')
-    elif draft_on:
-        raise TemplateRefused(f'{target["conference"]} has a pinned template; remove '
-                              f'template_draft_on {draft_on!r}')
-    elif target['status'] == 'superseded':
-        reason = target.get('superseded_reason') or 'its submission cycle has closed'
-        raise TemplateRefused(
-            f'{target["conference"]} is superseded ({reason}); target a current edition '
-            f'(registry: {_describe(rows)})')
-    terms = _terms(built, paper_type=paper_type, track=track, stage=stage)
-    return {'edition': built, 'target': target, 'submission_ready': ready,
-            'draft_label': label, **terms}
+    """The pinned edition and terms for one paper, or ``TemplateRefused``."""
+    cat = catalogue if catalogue is not None else load_catalogue()
+    return _rb.call(
+        'longform_resolve_edition',
+        {
+            'venue': venue,
+            'year': year,
+            'track': track,
+            'paper_type': paper_type,
+            'stage': stage,
+            'draft_on': draft_on,
+            'catalogue': cat,
+        },
+        sanitize=True,
+    )
 
 
 def _terms(ed: dict, *, paper_type, track, stage) -> dict:
-    limits = ed['page_limits']
-    types = list(limits)
-    paper_type = paper_type or types[0]
-    if paper_type not in limits:
-        raise TemplateRefused(f'{ed["conference"]} paper_type {paper_type!r} is not one of '
-                              f'{types}')
-    if stage not in STAGES:
-        raise TemplateRefused(f'stage {stage!r} is not one of {list(STAGES)}')
-    limit = limits[paper_type].get(stage)
-    if not limit:
-        raise TemplateRefused(f'{ed["conference"]} publishes no {stage} page limit for '
-                              f'{paper_type} papers ({ed["page_limits_rule"]["source"]["url"]})')
-    tracks = ed.get('tracks') or {}
-    if track and not tracks:
-        raise TemplateRefused(f'{ed["conference"]} has no tracks; omit track {track!r}')
-    track = track or next(iter(tracks), '')
-    if tracks and track not in tracks:
-        raise TemplateRefused(f'{ed["conference"]} track {track!r} is not one of '
-                              f'{list(tracks)}')
-    return {'paper_type': paper_type, 'track': track, 'stage': stage, 'page_limit': limit}
+    res = _rb.call(
+        'longform_resolve_edition',
+        {
+            'venue': ed['venue'],
+            'year': ed.get('year'),
+            'track': track,
+            'paper_type': paper_type,
+            'stage': stage,
+            'draft_on': None,
+            'catalogue': {'schema': SCHEMA, 'editions': [{**ed, 'status': 'pinned'}]},
+        },
+        sanitize=True,
+    )
+    return {
+        'paper_type': res['paper_type'],
+        'track': res['track'],
+        'stage': res['stage'],
+        'page_limit': res['page_limit'],
+    }
 
-
-# ── fetch ───────────────────────────────────────────────────────────────────
 
 def http_download(url: str) -> tuple[bytes, str]:
     """GET ``url`` through the shared network authority; (body, final URL)."""
@@ -303,84 +125,35 @@ def http_download(url: str) -> tuple[bytes, str]:
 
 
 def strip_root(names: list[str]) -> list[str]:
-    """Drop a top-level folder shared by every entry (GitHub snapshots, AuthorKitYY/)."""
-    tops = {name.split('/', 1)[0] for name in names}
-    if len(tops) == 1 and all('/' in name for name in names):
-        root = tops.pop() + '/'
-        return [name[len(root):] for name in names]
-    return list(names)
+    """Drop a top-level folder shared by every entry."""
+    return _rb.call('longform_strip_root', {'names': list(names)})
 
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _safe_archive_names(archive: zipfile.ZipFile) -> list[str]:
-    """Official downloads are still untrusted bytes: never escape extraction."""
-    names = archive.namelist()
-    for name in names:
-        if (name.startswith('/') or chr(92) in name
-                or '..' in name.split('/') or re.match(r'^[A-Za-z]:', name)):
-            raise TemplateRefused(f'unsafe archive member {name!r}; no kit extracted')
-    return names
-
-
-class TemplateUnverifiable(TemplateRefused):
-    """Source identity cannot be established; never a current/released verdict."""
-
-
 def _verify_destination(ed: dict, requested: str, final: str) -> None:
-    pin = ed.get('archive') or {}
-    expected = (pin.get('final_url') if requested == pin.get('url') else
-                (ed.get('source_redirects') or {}).get(requested)) or requested
-    if final.rstrip('/') != expected.rstrip('/'):
-        raise TemplateUnverifiable(f'unrecorded redirect from {requested} to {final}; '
-                                   f'expected {expected}; verify and pin the destination')
+    _rb.call(
+        'longform_verify_destination',
+        {'ed': ed, 'requested': requested, 'final_url': final},
+        sanitize=True,
+    )
 
 
 def verify_pinned_archive(ed: dict, data: bytes, final_url: str) -> dict:
-    """Single archive/member verifier shared by intake and freshness.
-
-    A matching ZIP comment alone proves nothing: regenerated bytes require
-    BOTH the pinned commit marker and every pinned member's hash.
-    """
-    archive_pin = ed['archive']
-    _verify_destination(ed, archive_pin['url'], final_url)
-    digest = _sha(data)
-    try:
-        archive = zipfile.ZipFile(io.BytesIO(data))
-    except zipfile.BadZipFile as exc:
-        raise TemplateRefused(f'{archive_pin["url"]} is not a zip archive ({exc})') from exc
-    commit = archive.comment.decode('ascii', 'replace').strip()
-    note = ''
-    if digest != archive_pin['sha256']:
-        # GitHub regenerates snapshot zips (compression changes) for the same
-        # commit; the commit and every pinned file prove the content instead.
-        if not (archive_pin.get('upstream_commit') and commit == archive_pin['upstream_commit']):
-            raise TemplateRefused(
-                f'{ed["conference"]}: the official archive changed since it was pinned on '
-                f'{archive_pin["retrieved"]} ({archive_pin["url"]} is sha256 {digest}, pinned '
-                f'{archive_pin["sha256"]}). Run `scripts/document_pipeline.py venue-freshness '
-                f'{ed["id"]}` and re-pin before building.')
-        note = (f'archive bytes regenerated by the host; content verified by commit {commit} '
-                'and every pinned file hash')
-    names = _safe_archive_names(archive)
-    kit_dir = str(ed.get('kit_dir') or '')
-    members = {}
-    for name, rel in zip(names, strip_root(names)):
-        if name.endswith('/') or not rel.startswith(kit_dir):
-            continue
-        leaf = rel[len(kit_dir):]
-        if leaf in members:
-            raise TemplateRefused(f'duplicate official kit member {leaf!r}')
-        members[leaf] = archive.read(name)
-    wrong = sorted(leaf for leaf, pin in ed['files'].items()
-                   if leaf not in members or _sha(members[leaf]) != pin)
-    if wrong:
-        raise TemplateRefused(f'{ed["conference"]}: official kit files {wrong} are missing or '
-                              'differ from the pinned sha256; the venue changed its kit. '
-                              f'Run `scripts/document_pipeline.py venue-freshness {ed["id"]}`.')
-    return {'members': members, 'digest': digest, 'note': note}
+    """Single archive/member verifier shared by intake and freshness."""
+    res = _rb.call(
+        'longform_verify_pinned_archive',
+        {
+            'ed': ed,
+            'data_b64': base64.b64encode(data).decode('ascii'),
+            'final_url': final_url,
+        },
+        sanitize=True,
+    )
+    members = {k: base64.b64decode(v) for k, v in (res.get('members_b64') or {}).items()}
+    return {'members': members, 'digest': res['digest'], 'note': res['note']}
 
 
 def fetch_pinned_kit(ed: dict, destination: str | Path, *, download=http_download) -> dict:
@@ -420,14 +193,19 @@ def fetch_pinned_kit(ed: dict, destination: str | Path, *, download=http_downloa
     }
 
 
-def pin_archive(url: str, *, kit_dir: str = '', suffixes: tuple[str, ...] = ('.sty', '.cls',
-                                                                         '.bst'),
+def _safe_archive_names(archive: zipfile.ZipFile) -> list[str]:
+    names = archive.namelist()
+    for name in names:
+        if (name.startswith('/') or chr(92) in name
+                or '..' in name.split('/') or re.match(r'^[A-Za-z]:', name)):
+            raise TemplateRefused(f'unsafe archive member {name!r}; no kit extracted')
+    return names
+
+
+def pin_archive(url: str, *, kit_dir: str = '', suffixes: tuple[str, ...] = ('.sty', '.cls', '.bst'),
                 sample: str = '', engine: str = 'pdflatex', workdir: str | Path,
                 download=http_download) -> dict:
-    """Measure a new edition's pin: archive sha256, kit file hashes, and the
-    official sample's layout and printed text (for the anonymous author block).
-    The rules and their quotes are written by the person pinning, from the
-    official pages; this only measures what can be measured."""
+    """Measure a new edition's pin: archive sha256, kit file hashes, and layout."""
     from lib.longform.documents.conformance import measure_layout
     from lib.longform.documents.render import pdf_text
     data, final = download(url)
@@ -459,52 +237,26 @@ def pin_archive(url: str, *, kit_dir: str = '', suffixes: tuple[str, ...] = ('.s
     return out
 
 
-# ── freshness ───────────────────────────────────────────────────────────────
-
 def page_text(raw: bytes) -> str:
     """Visible text of an HTML page or Markdown file, whitespace-normalised."""
-    text = raw.decode('utf-8', 'replace')
-    text = re.sub(r'(?is)<(script|style)\b.*?</\1>', ' ', text)
-    text = re.sub(r'<[^>]+>', ' ', text)
-    return normalise(html.unescape(text))
+    return str(_rb.call(
+        'longform_page_text',
+        {'raw_b64': base64.b64encode(raw).decode('ascii')},
+    ))
 
 
 def normalise(text: str) -> str:
-    text = text.replace('\u2019', "'").replace('\u2018', "'")
-    text = text.replace('\u201c', '"').replace('\u201d', '"').replace('\u00a0', ' ')
-    text = re.sub(r'[*_`]+', '', text)      # Markdown emphasis in kit READMEs
-    text = re.sub(r'\s+', ' ', text)
-    # Removing tags leaves "icml2027.zip )" where the HTML had a link.
-    text = re.sub(r'\s+([).,;:!?\]])', r'\1', re.sub(r'([(\[])\s+', r'\1', text))
-    return text.strip().casefold()
+    return str(_rb.call('longform_normalise_text', {'text': text or ''}))
 
 
 def rule_quotes(ed: dict) -> list[tuple[str, str, str]]:
     """(rule, official URL, verbatim quote) for every cited rule of an edition."""
-    rows = [('page limits', ed.get('page_limits_rule')), ('anonymity', ed.get('anonymity')),
-            ('archive link', ed.get('archive_source')), ('exempt sections',
-                                                         ed.get('exempt_sections'))]
-    rows += [(f'required section {row.get("heading")!r}', row)
-             for row in ed.get('required_sections') or []]
-    rows += [(f'track {name!r}', row) for name, row in (ed.get('tracks') or {}).items()]
-    rows += [(f'rule {row.get("name")!r}', row) for row in ed.get('extra_rules') or []]
-    rows.append(('forbidden packages', ed.get('forbidden_packages_rule')))
-    out = []
-    for name, rule in rows:
-        source = (rule or {}).get('source') or {}
-        if source.get('url') and source.get('quote'):
-            out.append((name, source['url'] + (f'#{source["archive_member"]}'
-                                               if source.get('archive_member') else ''),
-                        source['quote']))
-    return out
+    rows = _rb.call('longform_rule_quotes', {'ed': ed}, sanitize=True)
+    return [(a, b, c) for a, b, c in rows]
 
 
 def check_freshness(ed: dict, *, download=http_download) -> dict:
-    """Re-fetch the edition's official pages and archive; report what changed.
-
-    ``verdict``: ``current`` (archive and every quoted rule unchanged, no
-    newer edition answering), ``changed`` (re-pin before building) or
-    ``unverifiable`` (a source could not be fetched)."""
+    """Re-fetch the edition's official pages and archive; report what changed."""
     report = {'edition': ed['id'], 'conference': ed['conference'], 'status': ed['status'],
               'checked_at': time.strftime('%Y-%m-%d', time.gmtime()),
               'archive': None, 'rules': [], 'newer': [], 'released': []}
@@ -520,8 +272,6 @@ def check_freshness(ed: dict, *, download=http_download) -> dict:
         return responses[url]
 
     def text_of(url):
-        # ``archive#member`` is a file inside an official archive (rules a
-        # venue states only in its kit, e.g. IJCAI's length rule).
         if url not in pages:
             base, _, member = url.partition('#')
             try:
@@ -536,9 +286,6 @@ def check_freshness(ed: dict, *, download=http_download) -> dict:
         return pages[url]
 
     if ed['status'] in ('not_released', 'unpinned', 'unverified'):
-        # A page that failed when checked and now answers, or a page whose
-        # recorded text ("will be posted here soon") is gone, may announce
-        # the release: re-check by hand and pin.
         for row in ed.get('not_released_evidence') or []:
             text = text_of(row['url'])
             if isinstance(text, Exception):
@@ -572,8 +319,6 @@ def check_freshness(ed: dict, *, download=http_download) -> dict:
                                         'present': normalise(quote) in text})
     head = ed.get('upstream_head')
     if head:
-        # A kit published as a moving branch (ACL): the branch head must still
-        # be the pinned commit.
         try:
             body = get(head['url'])[0].decode('utf-8', 'replace')
             match = re.search(head.get('pattern') or r'"sha":\s*"([0-9a-f]{40})"', body)
@@ -584,7 +329,6 @@ def check_freshness(ed: dict, *, download=http_download) -> dict:
             report['upstream_head'] = {'url': head['url'], 'error': str(exc)}
     for url in ed.get('newer_edition_probes') or []:
         text = text_of(url)
-        # aaai.org redirects an unknown edition's page to an old one.
         moved = finals.get(url, url).rstrip('/') != url.rstrip('/')
         report['newer'].append({
             'url': url, 'answers': not isinstance(text, Exception) and not moved,

@@ -16,6 +16,7 @@ import uuid
 
 from lib.identity import require_user_id
 from lib.log import get_logger
+from lib.research import _rust_bridge as _rb
 from lib.storage.errors import StorageError
 
 logger = get_logger(__name__)
@@ -81,144 +82,34 @@ def _put(namespace, key, value):
 
 def paper_projection(raw):
     """Whitelist external metadata; unknown counts are never represented by zero."""
-    from .literature import nonnegative_integer
-    aliases = {'arxivId': 'arxiv_id', 'paperId': 'paper_id',
-               'semanticScholarId': 'semantic_scholar_id', 'citationCount': 'citation_count',
-               'metadataSource': 'metadata_source', 'citationCountSource': 'citation_count_source'}
-    paper = {}
-    for field, limit in (('arxivId', 160), ('paperId', 320), ('doi', 256),
-                         ('semanticScholarId', 64), ('phash', 128), ('title', 500),
-                         ('status', 40), ('error', 500), ('venue', 500),
-                         ('metadataSource', 80), ('citationCountSource', 80)):
-        value = raw.get(field, raw.get(aliases.get(field, field)))
-        if isinstance(value, str):
-            paper[field] = value[:limit]
-    for field in ('year', 'citationCount', 'pageCount', 'textLength'):
-        if field in raw or aliases.get(field) in raw:
-            value = nonnegative_integer(raw.get(field, raw.get(aliases.get(field, field))))
-            if field == 'year' and value is not None and value > 9999:
-                value = None
-            paper[field] = value if field in ('year', 'citationCount') else value or 0
-    if 'degraded' in raw:
-        paper['degraded'] = bool(raw['degraded'])
-    paper.setdefault('arxivId', '')
-    paper.setdefault('paperId', ('doi:' + paper['doi']) if paper.get('doi') else
-                     ('arxiv:' + paper['arxivId']) if paper['arxivId'] else
-                     ('s2:' + paper['semanticScholarId']) if paper.get('semanticScholarId') else '')
-    return paper
+    return _rb.call('research_paper_projection', {'raw': raw}, sanitize=True)
 
 
 def merge_paper(papers, raw):
-    paper = paper_projection(raw)
-    if not paper.get('paperId') and not paper.get('arxivId'):
-        return
-    previous = next((p for p in papers if any(p.get(k) and p.get(k) == paper.get(k)
-                    for k in ('paperId', 'arxivId', 'doi', 'semanticScholarId'))), None)
-    if previous is not None:
-        # Sparse parser receipts cannot erase discovery metadata or graph identity.
-        canonical, status = previous.get('paperId'), previous.get('status')
-        previous.update({k: v for k, v in paper.items() if v not in (None, '')})
-        if canonical:
-            previous['paperId'] = canonical
-        if status and status not in ('discovered', 'metadata_only') and paper.get('status') in ('discovered', 'metadata_only'):
-            previous['status'] = status
-        return previous
-    elif len(papers) < MAX_PAPERS:
-        papers.append(paper)
-        return paper
-    else:
-        raise ValueError('research paper record ceiling exceeded')
+    res = _rb.call('research_merge_paper', {'papers': papers, 'raw': raw}, sanitize=True)
+    papers[:] = res['papers']
+    return res['entry']
 
 
 def literature_projection(discovery):
-    papers = []
-    for raw in (discovery.get('papers') or [])[:MAX_PAPERS]:
-        if isinstance(raw, dict):
-            paper = paper_projection(raw)
-            paper.setdefault('year', None)
-            paper.setdefault('citationCount', None)
-            for field in ('venue', 'metadataSource', 'citationCountSource'):
-                paper.setdefault(field, '')
-            paper.setdefault('status', 'discovered' if paper.get('arxivId') else 'metadata_only')
-            merge_paper(papers, paper)
-    ids = {p['paperId'] for p in papers}
-    edges = []
-    for edge in (discovery.get('citation_edges') or [])[:MAX_CITATION_EDGES]:
-        if (isinstance(edge, dict) and edge.get('relation') == 'cites'
-                and edge.get('from') in ids and edge.get('to') in ids
-                and edge['from'] != edge['to']):
-            clean = {k: edge[k] for k in ('from', 'to', 'relation')}
-            if clean not in edges:
-                edges.append(clean)
-    statuses = []
-    for raw in (discovery.get('source_statuses') or [])[:64]:
-        if isinstance(raw, dict):
-            receipt = {k: v[:500 if k == 'error' else 80] for k, v in raw.items()
-                       if k in ('source', 'operation', 'status', 'error') and isinstance(v, str)}
-            if isinstance(raw.get('retrieved'), int) and not isinstance(raw['retrieved'], bool):
-                receipt['retrieved'] = max(0, raw['retrieved'])
-            statuses.append(receipt)
-    return {'papers': papers, 'citation_edges': edges, 'source_statuses': statuses}
+    return _rb.call('research_literature_projection', {'discovery': discovery}, sanitize=True)
 
 
 def survey_failure_projection(rows):
     """Keep only bounded map error evidence; never raw provider bodies."""
-    if not isinstance(rows, list):
-        return []
-    result = []
-    for row in rows[:200]:
-        if not isinstance(row, dict) or not isinstance(row.get('batch'), int) or isinstance(row['batch'], bool):
-            continue
-        ids = row.get('paper_ids')
-        if not 0 <= row['batch'] < 200 or not isinstance(ids, list):
-            continue
-        result.append({'batch': row['batch'],
-                       'paper_ids': [aid[:160] for aid in ids[:25] if isinstance(aid, str)],
-                       'error': str(row.get('error') or '')[:300]})
-    return result
+    return _rb.call('research_survey_failure_projection', {'rows': rows}, sanitize=True)
 
 
 def _error_text(error):
     """Project canonical diagnostic fields only; never expose raw error bodies."""
-    if isinstance(error, dict):
-        error = ': '.join(dict.fromkeys(str(error.get(k) or '')[:2000]
-                          for k in ('message', 'detail') if error.get(k))) or error.get('kind') or ''
-    return str(error or '')[:2000]
+    return str(_rb.call('research_error_text', {'error': error}, sanitize=True))
 
 
 def _recover_evidence(record):
     """Read only acknowledged historical evidence; no dispatch or library lookup."""
-    stages = (record.get('checkpoint') or {}).get('stages') or {}
-    harvest = (stages.get('harvest') or {}).get('artifact') or {}
-    discovery = harvest.get('discovery')
-    if isinstance(discovery, dict):
-        projection = literature_projection(discovery)
-        old = record.get('papers') or []
-        discovered = projection.pop('papers')
-        if record.get('citation_edges'):
-            # New records already have a canonical graph. An older checkpoint
-            # can enrich metadata but cannot replace its endpoint identities.
-            record['papers'] = old[:MAX_PAPERS]
-            for paper in discovered:
-                merge_paper(record['papers'], paper)
-        else:
-            # Historical parser-only rows had no graph identity. The actual
-            # checkpoint discovery supplies the IDs for its recovered edges.
-            record['papers'] = discovered
-            for paper in old[:MAX_PAPERS]:
-                merge_paper(record['papers'], paper)
-        for key, value in projection.items():
-            if not record.get(key):
-                record[key] = value
-    if record.get('status') in ('error', 'interrupted', 'aborted'):
-
-        progress = record.get('research_progress') or {}
-        if progress.get('activity') == 'stage_failed' and progress.get('stage'):
-            record.setdefault('failed_stage', str(progress['stage'])[:80])
-        for stage, receipt in list(stages.items())[:20]:
-            if isinstance(receipt, dict) and receipt.get('error'):
-                record.setdefault('error', str(receipt['error'])[:2000])
-                record.setdefault('failed_stage', str(stage)[:80])
+    updated = _rb.call('research_recover_evidence', {'record': record}, sanitize=True)
+    record.clear()
+    record.update(updated)
 
 
 def persist_record(task, *, event=None, status=None, result=None):

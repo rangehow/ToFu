@@ -13,7 +13,9 @@ import time
 
 from collections import deque
 from itertools import islice
-from urllib.parse import quote, unquote
+from urllib.parse import quote
+
+from lib.research import _rust_bridge as _rb
 
 MAX_API_REQUESTS = 18
 MAX_RESPONSE_BYTES = 1024 * 1024
@@ -23,55 +25,23 @@ CROSSREF_BASE = 'https://api.crossref.org/works'
 
 
 def normalize_doi(value):
-    if not isinstance(value, str):
-        return ''
-    value = unquote(value.strip()).lower()
-    value = re.sub(r'^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)', '', value)
-    return value if len(value) <= 256 and re.fullmatch(r'10\.\d{4,9}/[^\s]+', value) else ''
+    return str(_rb.call('research_normalize_doi', {'value': value}, sanitize=True))
 
 
 def nonnegative_integer(value):
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+    return _rb.call('research_nonnegative_integer', {'value': value}, sanitize=True)
 
 
 def bibliometrics(item):
-    year = nonnegative_integer(item.get('year'))
-
-    if year is None:
-        published = item.get('published')
-        if isinstance(published, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}(?:T.*)?', published):
-            year = int(published[:4])
-    count = nonnegative_integer(item.get('citation_count'))
-    source = str(item.get('metadata_source') or item.get('source') or '')[:80]
-    return {'year': year if year is not None and year <= 9999 else None,
-            'venue': item.get('venue', '')[:500] if isinstance(item.get('venue'), str) else '',
-            'citation_count': count, 'metadata_source': source,
-            'citation_count_source': str(item.get('citation_count_source') or source)[:80] if count is not None else ''}
+    return _rb.call('research_bibliometrics', {'item': item}, sanitize=True)
 
 
 def semantic_record(item):
-    ext = item.get('externalIds') if isinstance(item.get('externalIds'), dict) else {}
-    publication_venue = item.get('publicationVenue')
-    publication_venue = publication_venue if isinstance(publication_venue, dict) else {}
-    return {'arxiv_id': ext.get('ArXiv', ''), 'doi': ext.get('DOI', ''),
-            'semantic_scholar_id': item.get('paperId', ''),
-            'title': item.get('title', ''), 'abstract': item.get('abstract', ''),
-            'year': item.get('year'), 'source': 'semantic_scholar',
-            'venue': item.get('venue') or publication_venue.get('name', ''),
-            'citation_count': nonnegative_integer(item.get('citationCount'))}
+    return _rb.call('research_semantic_record', {'item': item}, sanitize=True)
 
 
 def crossref_record(item):
-    titles = item.get('title') or []
-    date = item.get('published') or item.get('issued') or {}
-    parts = (date.get('date-parts') or []) if isinstance(date, dict) else []
-    year = parts[0][0] if parts and isinstance(parts[0], list) and parts[0] else None
-    venues = item.get('container-title') or []
-    return {'doi': item.get('DOI', ''),
-            'title': titles[0] if isinstance(titles, list) and titles else '',
-            'abstract': item.get('abstract', ''), 'source': 'crossref',
-            'year': year, 'venue': venues[0] if isinstance(venues, list) and venues else '',
-            'citation_count': nonnegative_integer(item.get('is-referenced-by-count'))}
+    return _rb.call('research_crossref_record', {'item': item}, sanitize=True)
 
 
 class AcademicDiscovery:

@@ -16,16 +16,15 @@ filesystem write access from deleting files or grant permission to run code.
 """
 from __future__ import annotations
 
+import base64
 from contextlib import contextmanager
-import hashlib
-import io
 import json
 import os
 from pathlib import Path
-import stat
 import secrets
-import zipfile
+import stat
 
+from lib.research import _rust_bridge as _rb
 
 _DIRECTORY = '.experiment-sources'
 
@@ -36,42 +35,33 @@ def _canonical(value):
 
 
 def _bundle(actor, code, code_sha256, plan, provider, cell_name, arm, seed, attempt):
-    if not isinstance(code, bytes) or hashlib.sha256(code).hexdigest() != code_sha256:
+    if not isinstance(code, bytes):
         raise ValueError('Supplied code does not match audited code_sha256')
     if not isinstance(plan, dict):
         raise ValueError('Scientific plan must be a JSON object')
-    if any(not isinstance(value, str) or not value for value in (provider, cell_name, arm)):
-        raise ValueError('provider, cell_name and arm must be nonempty strings')
-    if type(seed) is not int or type(attempt) is not int or attempt < 1:
-        raise ValueError('seed must be an integer and attempt a positive integer')
+    if json.loads(_canonical(plan)) != plan:
+        raise ValueError('Scientific plan must contain only JSON values and string keys')
     if not actor.project_root:
         raise ValueError('Explicit actor.project_root is required')
     root = Path(actor.project_root)
-    if not root.is_absolute() or '..' in root.parts:
-        raise ValueError('project_root must be absolute without traversal')
-    plan_bytes = _canonical(plan)
-    # Round-trip rejects non-JSON objects and keys whose coercion would lose identity.
-    if json.loads(plan_bytes) != plan:
-        raise ValueError('Scientific plan must contain only JSON values and string keys')
-    manifest = {
-        'schema': 'tofu.experiment-source/v1',
-        'owner_scope': actor.scope, 'project_root': str(root),
-        'provider': provider, 'cell': {'name': cell_name, 'arm': arm, 'seed': seed},
-        'attempt': attempt, 'code_sha256': code_sha256,
-        'scientific_plan_sha256': hashlib.sha256(plan_bytes).hexdigest(),
-    }
-    stream = io.BytesIO()
-    with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_STORED) as archive:
-        for name, content in (('experiment.py', code), ('plan.json', plan_bytes),
-                              ('manifest.json', _canonical(manifest))):
-            entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-            entry.create_system = 3
-            entry.external_attr = (stat.S_IFREG | 0o444) << 16
-            archive.writestr(entry, content)
-    payload = stream.getvalue()
-    digest = hashlib.sha256(payload).hexdigest()
-    source = {'uri': (root / _DIRECTORY / f'{digest}.zip').as_uri(), 'sha256': digest}
-    return root, payload, source, manifest
+    res = _rb.call(
+        'longform_bundle_experiment_source',
+        {
+            'actor_scope': actor.scope,
+            'project_root': str(root),
+            'code_b64': base64.b64encode(code).decode('ascii'),
+            'code_sha256': str(code_sha256 or ''),
+            'plan': plan,
+            'provider': provider,
+            'cell_name': cell_name,
+            'arm': arm,
+            'seed': seed,
+            'attempt': attempt,
+        },
+        sanitize=True,
+    )
+    payload = base64.b64decode(res['payload_b64'])
+    return root, payload, res['source'], res['manifest']
 
 
 @contextmanager

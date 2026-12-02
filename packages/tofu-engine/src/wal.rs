@@ -46,8 +46,12 @@ const WAL_MAGIC: &[u8; 8] = b"TENGWAL1";
 const WAL_HASH_DOMAIN: &[u8] = b"tofu-engine:wal:v1\0";
 /// Overhead per frame: len(4) + magic(8) + seq(8) + parent_hash(32) + crc32c(4) + record_hash(32) + len_trailer(4).
 pub const WAL_FRAME_OVERHEAD: usize = 4 + 8 + 8 + 32 + 4 + 32 + 4; // 92 bytes
+/// Byte offset of `wire_payload` relative to the start of a WAL frame.
+pub const WAL_FRAME_PAYLOAD_OFFSET: usize = 56;
 /// Upper bound on a single WAL frame (64 MiB) to avoid OOM on corrupted `len` prefixes.
 const MAX_WAL_FRAME_LEN: usize = 64 * 1024 * 1024;
+/// Upper bound on a single inline-block WAL payload before spilling blocks to loose files (32 MiB).
+pub const MAX_INLINE_WAL_PAYLOAD_LEN: usize = MAX_WAL_FRAME_LEN / 2;
 
 /// Durability policy controlling when WAL writes flush to stable storage.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -60,12 +64,23 @@ pub enum Durability {
     Normal,
 }
 
+/// Positional metadata for a frame appended to the active WAL segment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WalAppendMeta {
+    pub seq: u64,
+    pub record_hash: [u8; 32],
+    pub frame_offset: u64,
+    pub frame_len: u32,
+}
+
 /// One decoded WAL frame returned during recovery.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecoveredWalFrame {
     pub seq: u64,
     pub parent_hash: [u8; 32],
     pub record_hash: [u8; 32],
+    pub frame_offset: u64,
+    pub frame_len: u32,
     pub payload: Vec<u8>,
 }
 
@@ -83,7 +98,7 @@ pub struct WalRecovery {
 pub struct Wal {
     path: PathBuf,
     generation: u64,
-    file: Box<dyn VfsFile>,
+    file: Arc<dyn VfsFile>,
     write_offset: u64,
     last_seq: u64,
     tip_hash: [u8; 32],
@@ -126,7 +141,7 @@ impl Wal {
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
         let path = Self::path_for(data_dir, generation);
-        let file = vfs.open(&path, OpenRequest::create_truncate_rw())?;
+        let file: Arc<dyn VfsFile> = Arc::from(vfs.open(&path, OpenRequest::create_truncate_rw())?);
         file.sync_data()?;
         vfs.sync_directory(data_dir)?;
         Ok(Self {
@@ -183,7 +198,7 @@ impl Wal {
             });
         }
 
-        let file = vfs.open(&path, OpenRequest::read_write_create())?;
+        let file: Arc<dyn VfsFile> = Arc::from(vfs.open(&path, OpenRequest::read_write_create())?);
         let file_len = file.len()?;
         let mut raw = vec![0u8; file_len as usize];
         if file_len > 0 {
@@ -269,6 +284,8 @@ impl Wal {
                 seq,
                 parent_hash,
                 record_hash: computed_hash,
+                frame_offset: offset as u64,
+                frame_len: frame_len as u32,
                 payload: plaintext_payload,
             });
             recovered_seq = seq;
@@ -312,13 +329,81 @@ impl Wal {
     /// Appends one payload as an atomic hash-chained frame, syncing immediately
     /// when `Durability::Strict` is active.
     pub fn append(&mut self, payload: &[u8]) -> Result<(u64, [u8; 32])> {
-        let next_seq = self.last_seq + 1;
-        let parent_hash = self.tip_hash;
-        let wire_payload: Vec<u8> = if let Some(key) = &self.encryption_key {
+        let mut combined = Vec::new();
+        let (meta, _) = self.encode_frame_into(
+            self.last_seq + 1,
+            self.tip_hash,
+            self.write_offset,
+            payload,
+            &mut combined,
+        )?;
+
+        // Write atomically at current append offset (NEVER mutates prior frames!).
+        self.file.write_all_at(self.write_offset, &combined)?;
+        if self.durability == Durability::Strict {
+            self.file.sync_data()?;
+        }
+
+        self.write_offset += combined.len() as u64;
+        self.last_seq = meta.seq;
+        self.tip_hash = meta.record_hash;
+        Ok((meta.seq, meta.record_hash))
+    }
+
+    /// Appends a batch of payloads as consecutive hash-chained frames in ONE
+    /// contiguous `write_all_at` and at most ONE `sync_data` barrier (group commit!).
+    pub fn append_batch(&mut self, payloads: &[Vec<u8>]) -> Result<Vec<WalAppendMeta>> {
+        if payloads.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let est_bytes: usize = payloads
+            .iter()
+            .map(|p| p.len() + WAL_FRAME_OVERHEAD + 32)
+            .sum();
+        let mut combined = Vec::with_capacity(est_bytes);
+        let mut metas = Vec::with_capacity(payloads.len());
+
+        let mut cur_seq = self.last_seq;
+        let mut cur_hash = self.tip_hash;
+        let mut cur_offset = self.write_offset;
+
+        for payload in payloads {
+            cur_seq += 1;
+            let (meta, frame_len) =
+                self.encode_frame_into(cur_seq, cur_hash, cur_offset, payload, &mut combined)?;
+            cur_hash = meta.record_hash;
+            cur_offset += frame_len as u64;
+            metas.push(meta);
+        }
+
+        // Single contiguous pwrite + single Strict fdatasync for the entire commit group!
+        self.file.write_all_at(self.write_offset, &combined)?;
+        if self.durability == Durability::Strict {
+            self.file.sync_data()?;
+        }
+
+        self.write_offset = cur_offset;
+        self.last_seq = cur_seq;
+        self.tip_hash = cur_hash;
+        Ok(metas)
+    }
+
+    fn encode_frame_into(
+        &self,
+        next_seq: u64,
+        parent_hash: [u8; 32],
+        frame_offset: u64,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(WalAppendMeta, usize)> {
+        let sealed_storage: Vec<u8>;
+        let wire_payload: &[u8] = if let Some(key) = &self.encryption_key {
             let aad_ctx = wal_aad_context(self.generation, next_seq, &parent_hash);
-            key.seal(AAD_DOMAIN_WAL, &aad_ctx, payload)?
+            sealed_storage = key.seal(AAD_DOMAIN_WAL, &aad_ctx, payload)?;
+            &sealed_storage
         } else {
-            payload.to_vec()
+            payload
         };
 
         let frame_len = WAL_FRAME_OVERHEAD + wire_payload.len();
@@ -328,32 +413,109 @@ impl Wal {
             )));
         }
 
-        let mut frame = Vec::with_capacity(frame_len);
-        frame.extend_from_slice(&(frame_len as u32).to_le_bytes());
-        frame.extend_from_slice(WAL_MAGIC);
-        frame.extend_from_slice(&next_seq.to_le_bytes());
-        frame.extend_from_slice(&parent_hash);
+        let frame_start = out.len();
+        out.reserve(frame_len);
+        out.extend_from_slice(&(frame_len as u32).to_le_bytes());
+        out.extend_from_slice(WAL_MAGIC);
+        out.extend_from_slice(&next_seq.to_le_bytes());
+        out.extend_from_slice(&parent_hash);
 
-        let mut crc = crc32c::crc32c(&frame[4..52]);
-        crc = crc32c::crc32c_append(crc, &wire_payload);
-        frame.extend_from_slice(&crc.to_le_bytes());
-        frame.extend_from_slice(&wire_payload);
+        let mut crc = crc32c::crc32c(&out[frame_start + 4..frame_start + 52]);
+        crc = crc32c::crc32c_append(crc, wire_payload);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(wire_payload);
 
-        let record_hash = compute_record_hash(next_seq, &parent_hash, &wire_payload);
-        frame.extend_from_slice(&record_hash);
-        frame.extend_from_slice(&(frame_len as u32).to_le_bytes());
-        debug_assert_eq!(frame.len(), frame_len);
+        let record_hash = compute_record_hash(next_seq, &parent_hash, wire_payload);
+        out.extend_from_slice(&record_hash);
+        out.extend_from_slice(&(frame_len as u32).to_le_bytes());
+        debug_assert_eq!(out.len() - frame_start, frame_len);
 
-        // Write atomically at current append offset (NEVER mutates prior frames!).
-        self.file.write_all_at(self.write_offset, &frame)?;
-        if self.durability == Durability::Strict {
-            self.file.sync_data()?;
+        Ok((
+            WalAppendMeta {
+                seq: next_seq,
+                record_hash,
+                frame_offset,
+                frame_len: frame_len as u32,
+            },
+            frame_len,
+        ))
+    }
+
+    /// Reads and verifies a single plaintext slice directly from an unencrypted WAL frame.
+    pub fn read_plaintext_slice_at(
+        file: &dyn VfsFile,
+        frame_offset: u64,
+        inner_offset: u32,
+        slice_len: u32,
+    ) -> Result<Vec<u8>> {
+        let abs_offset = frame_offset
+            .checked_add(WAL_FRAME_PAYLOAD_OFFSET as u64)
+            .and_then(|v| v.checked_add(inner_offset as u64))
+            .ok_or_else(|| EngineError::WalCorruption("WAL inline block offset overflow".into()))?;
+        let mut buf = vec![0u8; slice_len as usize];
+        file.read_exact_at(abs_offset, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Reads, checksum-verifies, and optionally AEAD-decrypts an entire WAL frame at `frame_offset`.
+    pub fn read_frame_payload_at(
+        file: &dyn VfsFile,
+        generation: u64,
+        frame_offset: u64,
+        frame_len: u32,
+        encryption_key: Option<&EncryptionKey>,
+    ) -> Result<Vec<u8>> {
+        let len = frame_len as usize;
+        if !(WAL_FRAME_OVERHEAD..=MAX_WAL_FRAME_LEN).contains(&len) {
+            return Err(EngineError::WalCorruption(format!(
+                "invalid WAL frame length {len} at offset {frame_offset}"
+            )));
+        }
+        let mut frame = vec![0u8; len];
+        file.read_exact_at(frame_offset, &mut frame)?;
+
+        let prefix_len = u32::from_le_bytes(frame[0..4].try_into().unwrap()) as usize;
+        let trailer_len = u32::from_le_bytes(frame[len - 4..len].try_into().unwrap()) as usize;
+        if prefix_len != len || trailer_len != len || &frame[4..12] != WAL_MAGIC {
+            return Err(EngineError::WalCorruption(format!(
+                "corrupt WAL frame header/trailer at offset {frame_offset}"
+            )));
         }
 
-        self.write_offset += frame_len as u64;
-        self.last_seq = next_seq;
-        self.tip_hash = record_hash;
-        Ok((next_seq, record_hash))
+        let seq = u64::from_le_bytes(frame[12..20].try_into().unwrap());
+        let mut parent_hash = [0u8; 32];
+        parent_hash.copy_from_slice(&frame[20..52]);
+        let stored_crc = u32::from_le_bytes(frame[52..56].try_into().unwrap());
+        let payload_end = len - 36;
+        let wire_payload = &frame[WAL_FRAME_PAYLOAD_OFFSET..payload_end];
+        let mut stored_hash = [0u8; 32];
+        stored_hash.copy_from_slice(&frame[payload_end..len - 4]);
+
+        let mut crc = crc32c::crc32c(&frame[4..52]);
+        crc = crc32c::crc32c_append(crc, wire_payload);
+        if crc != stored_crc {
+            return Err(EngineError::WalCorruption(format!(
+                "WAL frame CRC32C mismatch at offset {frame_offset}"
+            )));
+        }
+        let computed_hash = compute_record_hash(seq, &parent_hash, wire_payload);
+        if computed_hash != stored_hash {
+            return Err(EngineError::WalCorruption(format!(
+                "WAL frame BLAKE3 mismatch at offset {frame_offset}"
+            )));
+        }
+
+        if let Some(key) = encryption_key {
+            let aad_ctx = wal_aad_context(generation, seq, &parent_hash);
+            key.open(AAD_DOMAIN_WAL, &aad_ctx, wire_payload)
+        } else {
+            Ok(wire_payload.to_vec())
+        }
+    }
+
+    /// Returns a thread-safe shared handle to the underlying WAL file for positional reads.
+    pub fn file_handle(&self) -> Arc<dyn VfsFile> {
+        Arc::clone(&self.file)
     }
 
     /// Explicitly flushes all appended WAL frames to durable storage.

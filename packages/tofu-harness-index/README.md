@@ -27,7 +27,7 @@ All keys are prefixed by `<prefix>` from [`IndexScope`]:
 | BM25 | `<prefix>/meta` | 16-byte LE `CorpusStats { doc_count, total_tokens }` |
 | BM25 | `<prefix>/doc/<doc_id>` | JSON `DocMeta` |
 | BM25 | `<prefix>/df/<term>` | 8-byte LE `u64` (deleted at `0`) |
-| BM25 | `<prefix>/post/<term>\0<doc_id>` | 4-byte LE `u32` term frequency (`tf`) |
+| BM25 | `<prefix>/post/<term>\0<doc_id>` | 8-byte LE `(tf: u32, doc_token_len: u32)` (4-byte legacy readable) |
 | Vector | `<prefix>/vmeta` | 31-byte binary `VectorIndexMeta` |
 | Vector | `<prefix>/vid/<doc_id>` | 8-byte LE `u64` internal node ID |
 | Vector | `<prefix>/vdoc/<u64_be>` | UTF-8 `doc_id` |

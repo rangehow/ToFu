@@ -18,8 +18,20 @@
 //!   via [`ReadOnlyShadowVfs`].
 //!
 //! ## Invariants
-//! - **Write-before-WAL ordering**: every newly referenced `BlockId` is written
-//!   and synced to `BlockStore` BEFORE the referencing `WalOp` is appended to WAL.
+//! - **Atomic WAL-inline durability (single-fsync commits)**: newly created COW
+//!   B+Tree pages are sealed (`BlockEnvelope`: Zstd + optional AES-256-GCM +
+//!   CRC32C) and bundled inline inside the referencing `TWB1` WAL frame so every
+//!   `Durability::Strict` commit executes at most ONE `fdatasync` (oversized
+//!   batches > 32 MiB spill cleanly to `BlockStore::put_blocks_batch` BEFORE WAL
+//!   append). `checkpoint()` materializes WAL-resident blocks to loose storage
+//!   (and `pack_segments()` packs them directly into `.pseg` segments) BEFORE
+//!   rotating `CONTROL` and unlinking the prior WAL.
+//! - **Lock-driven Leader-Follower group commit**: concurrent writers on
+//!   disjoint branches pre-compute COW B+Tree pages & sealed envelopes in
+//!   parallel outside the writer mutex, and the active leader coalesces queued
+//!   WAL frames into ONE contiguous `write_all_at` + ONE `sync_data` barrier
+//!   with zero artificial delay, zero speculative dirty reads, and zero
+//!   weakening of `Durability::Strict`.
 //! - **GC safety**: `collect_garbage()` checkpoints first and marks every live
 //!   branch root, branch merge-base root, snapshot pin root, live in-memory
 //!   `ReadSnapshot`/`WriteTx` root, registered blob (manifest + chunks), and
@@ -27,17 +39,17 @@
 //! - **Zero hardware limits / zero env-var knobs**: all behavior is controlled
 //!   explicitly via [`EngineConfig`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::blob::{self, BlobRef};
-use crate::block::{BlockId, BlockStore, DEFAULT_BLOCK_CACHE_BYTES};
+use crate::block::{BlockId, BlockStore, WalBlockLoc, DEFAULT_BLOCK_CACHE_BYTES};
 use crate::control::{
     control_path, read_control_state, write_control_state, ControlState, CONTROL_FILE_NAME,
 };
@@ -50,7 +62,7 @@ use crate::scope::{validate_identifier, Scope};
 use crate::vfs::{
     read_file_all, write_file_atomic, OpenRequest, ReadOnlyShadowVfs, RealVfs, Vfs, VfsFile,
 };
-use crate::wal::{Durability, Wal};
+use crate::wal::{Durability, Wal, MAX_INLINE_WAL_PAYLOAD_LEN};
 
 /// Name of the default branch present in every [`Scope`].
 pub const MAIN_BRANCH: &str = "main";
@@ -668,6 +680,171 @@ fn virtual_main_branch(scope: &Scope) -> BranchInfo {
     }
 }
 
+const WAL_BUNDLE_MAGIC: &[u8; 4] = b"TWB1";
+
+struct PreparedBlock {
+    id: BlockId,
+    plaintext: Vec<u8>,
+    envelope: Vec<u8>,
+}
+
+struct PrecomputedCommit {
+    expected_root: Option<BlockId>,
+    new_root: Option<BlockId>,
+    prepared_blocks: Vec<PreparedBlock>,
+}
+
+enum GroupWriteRequest {
+    CommitTx {
+        tx: Box<WriteTx>,
+        precomputed: Option<PrecomputedCommit>,
+    },
+    CreateBranch {
+        scope: Scope,
+        name: String,
+        from: BranchOrigin,
+    },
+    DeleteBranch {
+        scope: Scope,
+        name: String,
+        expected_gen: u64,
+    },
+    MergeBranch {
+        scope: Scope,
+        src_branch: String,
+        dst_branch: String,
+        policy: ConflictPolicy,
+    },
+    CreateSnapshotPin {
+        scope: Scope,
+        pin_id: String,
+        branch_name: String,
+    },
+    ReleaseSnapshotPin {
+        scope: Scope,
+        pin_id: String,
+    },
+    RegisterBlob {
+        record: RegisteredBlob,
+    },
+    DeleteBlob {
+        scope: Scope,
+        blob_id: BlockId,
+    },
+}
+
+enum GroupWriteReply {
+    CommitTx(Result<CommitReceipt>),
+    CreateBranch(Result<BranchInfo>),
+    DeleteBranch(Result<()>),
+    MergeBranch(Result<MergeOutcome>),
+    CreateSnapshotPin(Result<SnapshotPinInfo>),
+    ReleaseSnapshotPin(Result<()>),
+    RegisterBlob(Result<()>),
+    DeleteBlob(Result<bool>),
+}
+
+enum SlotState {
+    Waiting,
+    PromotedToLeader,
+    Done(GroupWriteReply),
+}
+
+enum SlotEvent {
+    PromotedToLeader,
+    Done(GroupWriteReply),
+}
+
+struct ReplySlot {
+    state: Mutex<SlotState>,
+    ready: Condvar,
+}
+
+impl ReplySlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SlotState::Waiting),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn complete(&self, reply: GroupWriteReply) {
+        let mut st = self.state.lock();
+        *st = SlotState::Done(reply);
+        self.ready.notify_one();
+    }
+
+    fn promote_to_leader(&self) {
+        let mut st = self.state.lock();
+        if matches!(*st, SlotState::Waiting) {
+            *st = SlotState::PromotedToLeader;
+            self.ready.notify_one();
+        }
+    }
+
+    fn wait_for_event(&self) -> SlotEvent {
+        let mut st = self.state.lock();
+        loop {
+            match std::mem::replace(&mut *st, SlotState::Waiting) {
+                SlotState::Waiting => {
+                    self.ready.wait(&mut st);
+                }
+                SlotState::PromotedToLeader => {
+                    return SlotEvent::PromotedToLeader;
+                }
+                SlotState::Done(reply) => {
+                    return SlotEvent::Done(reply);
+                }
+            }
+        }
+    }
+}
+
+struct QueuedWrite {
+    request: GroupWriteRequest,
+    slot: Arc<ReplySlot>,
+}
+
+struct StagedWalEntry {
+    op: WalOp,
+    blocks: Vec<PreparedBlock>,
+    inner_locs: Vec<(BlockId, u32, u32)>,
+    reply_builder: StagedReplyBuilder,
+    slot: Arc<ReplySlot>,
+}
+
+enum StagedReplyBuilder {
+    CommitTx {
+        branch_generation: u64,
+        root_block_id: Option<BlockId>,
+        keys_written: usize,
+    },
+    CreateBranch {
+        info: BranchInfo,
+    },
+    DeleteBranch,
+    MergeBranch {
+        dst_generation: u64,
+        merged_root: Option<BlockId>,
+        applied_from_src: u64,
+        conflicts: Vec<MergeConflict>,
+        src_diff_stats: DiffStats,
+        dst_diff_stats: DiffStats,
+    },
+    CreateSnapshotPin {
+        info: SnapshotPinInfo,
+    },
+    ReleaseSnapshotPin,
+    RegisterBlob,
+    DeleteBlob,
+}
+
+#[derive(Default)]
+struct PendingQueueState {
+    leader_active: bool,
+    pending: VecDeque<QueuedWrite>,
+}
+
 struct WriterRuntime {
     wal: Wal,
     control: ControlState,
@@ -682,6 +859,7 @@ pub struct TofuEngine {
     block_store: Arc<BlockStore>,
     state: RwLock<EngineState>,
     writer: Mutex<WriterRuntime>,
+    commit_queue: Mutex<PendingQueueState>,
     active_roots: Arc<ActiveRootRegistry>,
     _lock_file: Box<dyn VfsFile>,
 }
@@ -764,6 +942,7 @@ impl TofuEngine {
                 config.durability,
                 config.encryption_key.clone(),
             )?;
+            block_store.bind_active_wal(wal.generation(), wal.file_handle());
             write_control_state(vfs.as_ref(), data_dir, &control)?;
 
             let engine = Self {
@@ -777,6 +956,7 @@ impl TofuEngine {
                     durability: config.durability,
                     encryption_key: config.encryption_key,
                 }),
+                commit_queue: Mutex::new(PendingQueueState::default()),
                 active_roots: Arc::new(ActiveRootRegistry::default()),
                 _lock_file: lock_file,
             };
@@ -850,14 +1030,19 @@ impl TofuEngine {
             config.encryption_key.clone(),
         )?;
 
+        let active_wal_gen = wal_rec.wal.generation();
+        block_store.bind_active_wal(active_wal_gen, wal_rec.wal.file_handle());
+
         let wal_frames_replayed = wal_rec.frames.len() as u64;
         for frame in wal_rec.frames {
-            let op: WalOp = serde_json::from_slice(&frame.payload).map_err(|e| {
-                EngineError::WalCorruption(format!(
-                    "corrupt WAL record payload at seq {}: {e}",
-                    frame.seq
-                ))
-            })?;
+            let (op, locs) =
+                decode_wal_record(frame.seq, frame.frame_offset, frame.frame_len, &frame.payload)?;
+            if !locs.is_empty() {
+                block_store.register_wal_blocks(
+                    active_wal_gen,
+                    locs.into_iter().map(|(id, loc)| (id, loc, None)).collect(),
+                );
+            }
             engine_state.apply_wal_op(frame.seq, op);
         }
         engine_state.current_seq = wal_rec.recovered_seq;
@@ -874,6 +1059,7 @@ impl TofuEngine {
                 durability: config.durability,
                 encryption_key: config.encryption_key,
             }),
+            commit_queue: Mutex::new(PendingQueueState::default()),
             active_roots: Arc::new(ActiveRootRegistry::default()),
             _lock_file: lock_file,
         };
@@ -917,56 +1103,24 @@ impl TofuEngine {
                 branch: name.to_string(),
             });
         }
-
-        let mut writer = self.writer.lock();
-        let (root_block_id, parent_branch) = {
-            let st = self.state.read();
-            if st.branches.contains_key(&(scope.clone(), name.to_string())) {
-                return Err(EngineError::BranchAlreadyExists {
-                    scope: scope.to_string(),
-                    branch: name.to_string(),
-                });
+        match &from {
+            BranchOrigin::Empty => {}
+            BranchOrigin::Branch(src_name) => {
+                validate_identifier("source branch name", src_name)?;
             }
-            match from {
-                BranchOrigin::Empty => (None, None),
-                BranchOrigin::Branch(src_name) => {
-                    validate_identifier("source branch name", &src_name)?;
-                    let src = st.resolve_branch(scope, &src_name)?;
-                    (src.root_block_id, Some(src_name))
-                }
-                BranchOrigin::SnapshotPin(pin_id) => {
-                    validate_identifier("snapshot pin id", &pin_id)?;
-                    let pin = st
-                        .snapshot_pins
-                        .get(&(scope.clone(), pin_id.clone()))
-                        .ok_or_else(|| EngineError::SnapshotPinNotFound {
-                            scope: scope.to_string(),
-                            pin_id,
-                        })?;
-                    (pin.root_block_id, Some(pin.source_branch.clone()))
-                }
+            BranchOrigin::SnapshotPin(pin_id) => {
+                validate_identifier("snapshot pin id", pin_id)?;
             }
-        };
+        }
 
-        let next_seq = writer.wal.last_seq() + 1;
-        let info = BranchInfo {
+        match self.submit_group_write(GroupWriteRequest::CreateBranch {
             scope: scope.clone(),
             name: name.to_string(),
-            generation: 1,
-            root_block_id,
-            parent_branch,
-            base_root_block_id: root_block_id,
-            created_seq: next_seq,
-            updated_seq: next_seq,
-        };
-
-        let op = WalOp::CreateBranch { info: info.clone() };
-        let (seq, tip_hash) = append_wal_op(&mut writer.wal, &op)?;
-
-        let mut st = self.state.write();
-        st.apply_wal_op(seq, op);
-        st.wal_tip_hash = tip_hash;
-        Ok(info)
+            from,
+        }) {
+            GroupWriteReply::CreateBranch(res) => res,
+            _ => unreachable!("mismatched group write reply for CreateBranch"),
+        }
     }
 
     /// Returns metadata for `name` within `scope`.
@@ -998,29 +1152,14 @@ impl TofuEngine {
             return Err(EngineError::CannotDeleteMainBranch);
         }
 
-        let mut writer = self.writer.lock();
-        {
-            let st = self.state.read();
-            let info = st.resolve_branch(scope, name)?;
-            if info.generation != expected_gen {
-                return Err(EngineError::GenerationMismatch {
-                    branch: name.to_string(),
-                    expected: expected_gen,
-                    actual: info.generation,
-                });
-            }
-        }
-
-        let op = WalOp::DeleteBranch {
+        match self.submit_group_write(GroupWriteRequest::DeleteBranch {
             scope: scope.clone(),
-            branch: name.to_string(),
-        };
-        let (seq, tip_hash) = append_wal_op(&mut writer.wal, &op)?;
-
-        let mut st = self.state.write();
-        st.apply_wal_op(seq, op);
-        st.wal_tip_hash = tip_hash;
-        Ok(())
+            name: name.to_string(),
+            expected_gen,
+        }) {
+            GroupWriteReply::DeleteBranch(res) => res,
+            _ => unreachable!("mismatched group write reply for DeleteBranch"),
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1063,59 +1202,30 @@ impl TofuEngine {
     }
 
     /// Validates OCC witnesses / CAS generation, builds COW B+Tree pages, logs
-    /// to WAL, syncs according to `Durability`, and atomically advances the branch.
+    /// to WAL (with inline blocks & concurrent group commit), syncs according to
+    /// `Durability`, and atomically advances the branch.
     pub fn commit_tx(&self, tx: WriteTx) -> Result<CommitReceipt> {
-        let mut writer = self.writer.lock();
-
-        let (current_gen, current_root, current_seq) = {
-            let st = self.state.read();
-            let info = st.resolve_branch(&tx.scope, &tx.branch_name)?;
-            (info.generation, info.root_block_id, st.current_seq)
+        // Pre-compute COW B+Tree pages & sealed block envelopes OUTSIDE the commit
+        // lock so concurrent workers on distinct branches scale across CPU cores!
+        let precomputed = if !tx.writes.is_empty() {
+            let staged = cow_btree::apply_batch_staged(&self.block_store, tx.base_root, &tx.writes)?;
+            let prepared_blocks = self.prepare_blocks_for_wal(staged.new_blocks)?;
+            Some(PrecomputedCommit {
+                expected_root: tx.base_root,
+                new_root: staged.new_root,
+                prepared_blocks,
+            })
+        } else {
+            None
         };
 
-        if current_gen != tx.base_generation {
-            if tx.strict_generation {
-                return Err(EngineError::GenerationMismatch {
-                    branch: tx.branch_name,
-                    expected: tx.base_generation,
-                    actual: current_gen,
-                });
-            }
-            self.validate_occ_witnesses(&tx, current_root)?;
+        match self.submit_group_write(GroupWriteRequest::CommitTx {
+            tx: Box::new(tx),
+            precomputed,
+        }) {
+            GroupWriteReply::CommitTx(res) => res,
+            _ => unreachable!("mismatched group write reply for CommitTx"),
         }
-
-        if tx.writes.is_empty() {
-            return Ok(CommitReceipt {
-                sequence: current_seq,
-                branch_generation: current_gen,
-                root_block_id: current_root,
-                keys_written: 0,
-            });
-        }
-
-        // Write & sync all newly touched COW B+Tree pages BEFORE logging to WAL!
-        let new_root = cow_btree::apply_batch(&self.block_store, current_root, &tx.writes)?;
-        let new_generation = current_gen + 1;
-        let keys_written = tx.writes.len();
-
-        let op = WalOp::CommitBranch {
-            scope: tx.scope,
-            branch: tx.branch_name,
-            new_generation,
-            new_root,
-        };
-        let (seq, tip_hash) = append_wal_op(&mut writer.wal, &op)?;
-
-        let mut st = self.state.write();
-        st.apply_wal_op(seq, op);
-        st.wal_tip_hash = tip_hash;
-
-        Ok(CommitReceipt {
-            sequence: seq,
-            branch_generation: new_generation,
-            root_block_id: new_root,
-            keys_written,
-        })
     }
 
     fn validate_occ_witnesses(&self, tx: &WriteTx, current_root: Option<BlockId>) -> Result<()> {
@@ -1212,76 +1322,15 @@ impl TofuEngine {
         validate_identifier("src_branch", src_branch)?;
         validate_identifier("dst_branch", dst_branch)?;
 
-        let mut writer = self.writer.lock();
-
-        let (src, dst, current_seq) = {
-            let st = self.state.read();
-            let src = st.resolve_branch(scope, src_branch)?;
-            let dst = st.resolve_branch(scope, dst_branch)?;
-            (src, dst, st.current_seq)
-        };
-
-        // Determine 3-way merge base root.
-        let base_root = if dst.parent_branch.as_deref() == Some(src_branch)
-            && src.parent_branch.as_deref() != Some(dst_branch)
-        {
-            dst.base_root_block_id
-        } else {
-            src.base_root_block_id
-        };
-
-        let merge_res = cow_btree::merge_trees(
-            &self.block_store,
-            base_root,
-            src.root_block_id,
-            dst.root_block_id,
-            policy,
-        )?;
-
-        if merge_res.aborted {
-            return Ok(MergeOutcome {
-                merged: false,
-                sequence: current_seq,
-                dst_generation: dst.generation,
-                merged_root: dst.root_block_id,
-                applied_from_src: 0,
-                conflicts: merge_res.conflicts,
-                src_diff_stats: merge_res.src_diff_stats,
-                dst_diff_stats: merge_res.dst_diff_stats,
-            });
-        }
-
-        let dst_new_generation = dst.generation + 1;
-        let update_src_base = if src.parent_branch.as_deref() == Some(dst_branch) {
-            Some(src.root_block_id)
-        } else {
-            None
-        };
-
-        let op = WalOp::MergeBranch {
+        match self.submit_group_write(GroupWriteRequest::MergeBranch {
             scope: scope.clone(),
             src_branch: src_branch.to_string(),
             dst_branch: dst_branch.to_string(),
-            dst_new_generation,
-            merged_root: merge_res.merged_root,
-            update_src_base,
-        };
-        let (seq, tip_hash) = append_wal_op(&mut writer.wal, &op)?;
-
-        let mut st = self.state.write();
-        st.apply_wal_op(seq, op);
-        st.wal_tip_hash = tip_hash;
-
-        Ok(MergeOutcome {
-            merged: true,
-            sequence: seq,
-            dst_generation: dst_new_generation,
-            merged_root: merge_res.merged_root,
-            applied_from_src: merge_res.applied_from_src,
-            conflicts: merge_res.conflicts,
-            src_diff_stats: merge_res.src_diff_stats,
-            dst_diff_stats: merge_res.dst_diff_stats,
-        })
+            policy,
+        }) {
+            GroupWriteReply::MergeBranch(res) => res,
+            _ => unreachable!("mismatched group write reply for MergeBranch"),
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1299,36 +1348,27 @@ impl TofuEngine {
         validate_identifier("snapshot pin id", pin_id)?;
         validate_identifier("branch name", branch_name)?;
 
-        let mut writer = self.writer.lock();
-        let root_block_id = {
-            let st = self.state.read();
-            if st
-                .snapshot_pins
-                .contains_key(&(scope.clone(), pin_id.to_string()))
-            {
-                return Err(EngineError::SnapshotPinAlreadyExists {
-                    scope: scope.to_string(),
-                    pin_id: pin_id.to_string(),
-                });
-            }
-            st.resolve_branch(scope, branch_name)?.root_block_id
-        };
+        // Fast read-lock pre-check (avoids entering commit queue on idempotent pin checks!).
+        if self
+            .state
+            .read()
+            .snapshot_pins
+            .contains_key(&(scope.clone(), pin_id.to_string()))
+        {
+            return Err(EngineError::SnapshotPinAlreadyExists {
+                scope: scope.to_string(),
+                pin_id: pin_id.to_string(),
+            });
+        }
 
-        let next_seq = writer.wal.last_seq() + 1;
-        let info = SnapshotPinInfo {
+        match self.submit_group_write(GroupWriteRequest::CreateSnapshotPin {
             scope: scope.clone(),
             pin_id: pin_id.to_string(),
-            source_branch: branch_name.to_string(),
-            root_block_id,
-            created_seq: next_seq,
-        };
-        let op = WalOp::CreateSnapshotPin { info: info.clone() };
-        let (seq, tip_hash) = append_wal_op(&mut writer.wal, &op)?;
-
-        let mut st = self.state.write();
-        st.apply_wal_op(seq, op);
-        st.wal_tip_hash = tip_hash;
-        Ok(info)
+            branch_name: branch_name.to_string(),
+        }) {
+            GroupWriteReply::CreateSnapshotPin(res) => res,
+            _ => unreachable!("mismatched group write reply for CreateSnapshotPin"),
+        }
     }
 
     /// Opens a lock-free [`ReadSnapshot`] for a previously created snapshot pin.
@@ -1369,30 +1409,13 @@ impl TofuEngine {
         scope.validate()?;
         validate_identifier("snapshot pin id", pin_id)?;
 
-        let mut writer = self.writer.lock();
-        {
-            let st = self.state.read();
-            if !st
-                .snapshot_pins
-                .contains_key(&(scope.clone(), pin_id.to_string()))
-            {
-                return Err(EngineError::SnapshotPinNotFound {
-                    scope: scope.to_string(),
-                    pin_id: pin_id.to_string(),
-                });
-            }
-        }
-
-        let op = WalOp::ReleaseSnapshotPin {
+        match self.submit_group_write(GroupWriteRequest::ReleaseSnapshotPin {
             scope: scope.clone(),
             pin_id: pin_id.to_string(),
-        };
-        let (seq, tip_hash) = append_wal_op(&mut writer.wal, &op)?;
-
-        let mut st = self.state.write();
-        st.apply_wal_op(seq, op);
-        st.wal_tip_hash = tip_hash;
-        Ok(())
+        }) {
+            GroupWriteReply::ReleaseSnapshotPin(res) => res,
+            _ => unreachable!("mismatched group write reply for ReleaseSnapshotPin"),
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1406,24 +1429,24 @@ impl TofuEngine {
         // Write & sync chunks + manifest block BEFORE logging to WAL!
         let blob_ref = blob::put_blob(&self.block_store, data)?;
 
-        let mut writer = self.writer.lock();
-        let already_registered = self
+        if self
             .state
             .read()
             .blobs
-            .contains_key(&(scope.clone(), blob_ref.id));
-        if !already_registered {
-            let record = RegisteredBlob {
-                scope: scope.clone(),
-                blob_id: blob_ref.id,
-                total_bytes: blob_ref.total_bytes,
-                sha256: blob_ref.sha256,
-            };
-            let op = WalOp::RegisterBlob { record };
-            let (seq, tip_hash) = append_wal_op(&mut writer.wal, &op)?;
-            let mut st = self.state.write();
-            st.apply_wal_op(seq, op);
-            st.wal_tip_hash = tip_hash;
+            .contains_key(&(scope.clone(), blob_ref.id))
+        {
+            return Ok(blob_ref);
+        }
+
+        let record = RegisteredBlob {
+            scope: scope.clone(),
+            blob_id: blob_ref.id,
+            total_bytes: blob_ref.total_bytes,
+            sha256: blob_ref.sha256,
+        };
+        match self.submit_group_write(GroupWriteRequest::RegisterBlob { record }) {
+            GroupWriteReply::RegisterBlob(res) => res?,
+            _ => unreachable!("mismatched group write reply for RegisterBlob"),
         }
         Ok(blob_ref)
     }
@@ -1459,7 +1482,6 @@ impl TofuEngine {
     /// Deregisters a blob in `scope` so its unique chunks can be reclaimed by GC.
     pub fn delete_blob(&self, scope: &Scope, blob_id: &BlockId) -> Result<bool> {
         scope.validate()?;
-        let mut writer = self.writer.lock();
         if !self
             .state
             .read()
@@ -1468,15 +1490,820 @@ impl TofuEngine {
         {
             return Ok(false);
         }
-        let op = WalOp::DeleteBlob {
+        match self.submit_group_write(GroupWriteRequest::DeleteBlob {
             scope: scope.clone(),
             blob_id: *blob_id,
+        }) {
+            GroupWriteReply::DeleteBlob(res) => res,
+            _ => unreachable!("mismatched group write reply for DeleteBlob"),
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Leader-Follower Group Commit Engine & WAL-Inline Block Bundling
+    // ------------------------------------------------------------------------
+
+    fn prepare_blocks_for_wal(&self, raw_blocks: Vec<(BlockId, Vec<u8>)>) -> Result<Vec<PreparedBlock>> {
+        let mut out = Vec::with_capacity(raw_blocks.len());
+        let mut seen = HashSet::with_capacity(raw_blocks.len());
+        for (id, plaintext) in raw_blocks {
+            if !seen.insert(id) || self.block_store.is_persisted(&id)? {
+                continue;
+            }
+            let envelope = self.block_store.encode_envelope(&id, &plaintext)?;
+            out.push(PreparedBlock {
+                id,
+                plaintext,
+                envelope,
+            });
+        }
+        Ok(out)
+    }
+
+    fn submit_group_write(&self, request: GroupWriteRequest) -> GroupWriteReply {
+        let slot = Arc::new(ReplySlot::new());
+        let become_leader = {
+            let mut q = self.commit_queue.lock();
+            q.pending.push_back(QueuedWrite {
+                request,
+                slot: Arc::clone(&slot),
+            });
+            if !q.leader_active {
+                q.leader_active = true;
+                true
+            } else {
+                false
+            }
         };
-        let (seq, tip_hash) = append_wal_op(&mut writer.wal, &op)?;
-        let mut st = self.state.write();
-        st.apply_wal_op(seq, op);
-        st.wal_tip_hash = tip_hash;
-        Ok(true)
+
+        if become_leader {
+            self.run_as_leader();
+        }
+
+        loop {
+            match slot.wait_for_event() {
+                SlotEvent::Done(reply) => return reply,
+                SlotEvent::PromotedToLeader => {
+                    self.run_as_leader();
+                }
+            }
+        }
+    }
+
+    fn run_as_leader(&self) {
+        struct LeaderDropGuard<'a> {
+            queue: &'a Mutex<PendingQueueState>,
+            handed_off: bool,
+        }
+        impl Drop for LeaderDropGuard<'_> {
+            fn drop(&mut self) {
+                if !self.handed_off {
+                    let mut q = self.queue.lock();
+                    if let Some(front) = q.pending.front() {
+                        front.slot.promote_to_leader();
+                    } else {
+                        q.leader_active = false;
+                    }
+                }
+            }
+        }
+
+        let mut guard = LeaderDropGuard {
+            queue: &self.commit_queue,
+            handed_off: false,
+        };
+
+        let mut writer = self.writer.lock();
+
+        let batch: Vec<QueuedWrite> = {
+            let mut q = self.commit_queue.lock();
+            q.pending.drain(..).collect()
+        };
+
+        if !batch.is_empty() {
+            self.execute_commit_batch(&mut writer, batch);
+        }
+
+        // Hand off leadership to the next waiting thread (if any arrived while we
+        // were in `sync_data()`), then drop `writer` so this thread returns IMMEDIATELY.
+        {
+            let mut q = self.commit_queue.lock();
+            if let Some(front) = q.pending.front() {
+                front.slot.promote_to_leader();
+            } else {
+                q.leader_active = false;
+            }
+            guard.handed_off = true;
+        }
+    }
+
+    fn execute_commit_batch(&self, writer: &mut WriterRuntime, mut pending: Vec<QueuedWrite>) {
+        // Loop in sub-batches if two queued ops in the same wave touch overlapping
+        // branches/pins/blobs so the second sees the first's committed blocks cleanly.
+        while !pending.is_empty() {
+            let mut deferred: Vec<QueuedWrite> = Vec::new();
+            let mut modified_branches: HashSet<(Scope, String)> = HashSet::new();
+            let mut read_branches: HashSet<(Scope, String)> = HashSet::new();
+            let mut modified_pins: HashSet<(Scope, String)> = HashSet::new();
+            let mut read_pins: HashSet<(Scope, String)> = HashSet::new();
+            let mut modified_blobs: HashSet<(Scope, BlockId)> = HashSet::new();
+
+            let mut staged_entries: Vec<StagedWalEntry> = Vec::with_capacity(pending.len());
+            let mut wal_payloads: Vec<Vec<u8>> = Vec::with_capacity(pending.len());
+            let mut batch_inlined_blocks: HashSet<BlockId> = HashSet::new();
+            let mut next_seq = writer.wal.last_seq();
+
+            for item in pending {
+                // Check intra-batch dependency conflicts; defer conflicting second op to next sub-batch.
+                let conflicts_with_wave = match &item.request {
+                    GroupWriteRequest::CommitTx { tx, .. } => {
+                        let key = (tx.scope.clone(), tx.branch_name.clone());
+                        modified_branches.contains(&key) || read_branches.contains(&key)
+                    }
+                    GroupWriteRequest::CreateBranch { scope, name, from } => {
+                        let dst_key = (scope.clone(), name.clone());
+                        let dst_hit =
+                            modified_branches.contains(&dst_key) || read_branches.contains(&dst_key);
+                        let src_hit = match from {
+                            BranchOrigin::Empty => false,
+                            BranchOrigin::Branch(src) => {
+                                modified_branches.contains(&(scope.clone(), src.clone()))
+                            }
+                            BranchOrigin::SnapshotPin(pin) => {
+                                modified_pins.contains(&(scope.clone(), pin.clone()))
+                            }
+                        };
+                        dst_hit || src_hit
+                    }
+                    GroupWriteRequest::DeleteBranch { scope, name, .. } => {
+                        let key = (scope.clone(), name.clone());
+                        modified_branches.contains(&key) || read_branches.contains(&key)
+                    }
+                    GroupWriteRequest::MergeBranch {
+                        scope,
+                        src_branch,
+                        dst_branch,
+                        ..
+                    } => {
+                        let src_key = (scope.clone(), src_branch.clone());
+                        let dst_key = (scope.clone(), dst_branch.clone());
+                        modified_branches.contains(&src_key)
+                            || read_branches.contains(&src_key)
+                            || modified_branches.contains(&dst_key)
+                            || read_branches.contains(&dst_key)
+                    }
+                    GroupWriteRequest::CreateSnapshotPin {
+                        scope,
+                        pin_id,
+                        branch_name,
+                    } => {
+                        let pkey = (scope.clone(), pin_id.clone());
+                        let bkey = (scope.clone(), branch_name.clone());
+                        modified_pins.contains(&pkey)
+                            || read_pins.contains(&pkey)
+                            || modified_branches.contains(&bkey)
+                    }
+                    GroupWriteRequest::ReleaseSnapshotPin { scope, pin_id } => {
+                        let pkey = (scope.clone(), pin_id.clone());
+                        modified_pins.contains(&pkey) || read_pins.contains(&pkey)
+                    }
+                    GroupWriteRequest::RegisterBlob { record } => {
+                        modified_blobs.contains(&(record.scope.clone(), record.blob_id))
+                    }
+                    GroupWriteRequest::DeleteBlob { scope, blob_id } => {
+                        modified_blobs.contains(&(scope.clone(), *blob_id))
+                    }
+                };
+
+                if conflicts_with_wave {
+                    deferred.push(item);
+                    continue;
+                }
+
+                let QueuedWrite { request, slot } = item;
+                match request {
+                    GroupWriteRequest::CommitTx { tx, precomputed } => {
+                        let res: Result<Option<(WalOp, Vec<PreparedBlock>, StagedReplyBuilder)>> =
+                            (|| {
+                                let (current_gen, current_root, current_seq) = {
+                                    let st = self.state.read();
+                                    let info = st.resolve_branch(&tx.scope, &tx.branch_name)?;
+                                    (info.generation, info.root_block_id, st.current_seq)
+                                };
+
+                                if current_gen != tx.base_generation {
+                                    if tx.strict_generation {
+                                        return Err(EngineError::GenerationMismatch {
+                                            branch: tx.branch_name.clone(),
+                                            expected: tx.base_generation,
+                                            actual: current_gen,
+                                        });
+                                    }
+                                    self.validate_occ_witnesses(&tx, current_root)?;
+                                }
+
+                                if tx.writes.is_empty() {
+                                    slot.complete(GroupWriteReply::CommitTx(Ok(CommitReceipt {
+                                        sequence: current_seq,
+                                        branch_generation: current_gen,
+                                        root_block_id: current_root,
+                                        keys_written: 0,
+                                    })));
+                                    return Ok(None);
+                                }
+
+                                let (new_root, prepared_blocks) = match precomputed {
+                                    Some(pre)
+                                        if current_gen == tx.base_generation
+                                            && current_root == pre.expected_root =>
+                                    {
+                                        (pre.new_root, pre.prepared_blocks)
+                                    }
+                                    _ => {
+                                        let staged = cow_btree::apply_batch_staged(
+                                            &self.block_store,
+                                            current_root,
+                                            &tx.writes,
+                                        )?;
+                                        let prepped =
+                                            self.prepare_blocks_for_wal(staged.new_blocks)?;
+                                        (staged.new_root, prepped)
+                                    }
+                                };
+
+                                let new_generation = current_gen + 1;
+                                let keys_written = tx.writes.len();
+                                let bkey = (tx.scope.clone(), tx.branch_name.clone());
+                                modified_branches.insert(bkey);
+
+                                let op = WalOp::CommitBranch {
+                                    scope: tx.scope,
+                                    branch: tx.branch_name,
+                                    new_generation,
+                                    new_root,
+                                };
+                                Ok(Some((
+                                    op,
+                                    prepared_blocks,
+                                    StagedReplyBuilder::CommitTx {
+                                        branch_generation: new_generation,
+                                        root_block_id: new_root,
+                                        keys_written,
+                                    },
+                                )))
+                            })();
+
+                        match res {
+                            Ok(Some((op, blocks, rb))) => {
+                                if let Err(e) = self.stage_wal_frame(
+                                    op,
+                                    blocks,
+                                    rb,
+                                    slot,
+                                    &mut next_seq,
+                                    &mut batch_inlined_blocks,
+                                    &mut wal_payloads,
+                                    &mut staged_entries,
+                                ) {
+                                    // stage_wal_frame already completed slot on error if needed;
+                                    // handle any encoding/spill error cleanly.
+                                    let _ = e;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => slot.complete(GroupWriteReply::CommitTx(Err(err))),
+                        }
+                    }
+
+                    GroupWriteRequest::CreateBranch { scope, name, from } => {
+                        let res: Result<(WalOp, StagedReplyBuilder)> = (|| {
+                            let (root_block_id, parent_branch) = {
+                                let st = self.state.read();
+                                if st.branches.contains_key(&(scope.clone(), name.clone())) {
+                                    return Err(EngineError::BranchAlreadyExists {
+                                        scope: scope.to_string(),
+                                        branch: name.clone(),
+                                    });
+                                }
+                                match from {
+                                    BranchOrigin::Empty => (None, None),
+                                    BranchOrigin::Branch(src_name) => {
+                                        let src = st.resolve_branch(&scope, &src_name)?;
+                                        read_branches.insert((scope.clone(), src_name.clone()));
+                                        (src.root_block_id, Some(src_name))
+                                    }
+                                    BranchOrigin::SnapshotPin(pin_id) => {
+                                        let pin = st
+                                            .snapshot_pins
+                                            .get(&(scope.clone(), pin_id.clone()))
+                                            .ok_or_else(|| EngineError::SnapshotPinNotFound {
+                                                scope: scope.to_string(),
+                                                pin_id: pin_id.clone(),
+                                            })?;
+                                        read_pins.insert((scope.clone(), pin_id));
+                                        (pin.root_block_id, Some(pin.source_branch.clone()))
+                                    }
+                                }
+                            };
+
+                            let assigned_seq = next_seq + 1;
+                            let info = BranchInfo {
+                                scope: scope.clone(),
+                                name: name.clone(),
+                                generation: 1,
+                                root_block_id,
+                                parent_branch,
+                                base_root_block_id: root_block_id,
+                                created_seq: assigned_seq,
+                                updated_seq: assigned_seq,
+                            };
+                            modified_branches.insert((scope, name));
+                            Ok((
+                                WalOp::CreateBranch { info: info.clone() },
+                                StagedReplyBuilder::CreateBranch { info },
+                            ))
+                        })();
+
+                        match res {
+                            Ok((op, rb)) => {
+                                let _ = self.stage_wal_frame(
+                                    op,
+                                    Vec::new(),
+                                    rb,
+                                    slot,
+                                    &mut next_seq,
+                                    &mut batch_inlined_blocks,
+                                    &mut wal_payloads,
+                                    &mut staged_entries,
+                                );
+                            }
+                            Err(err) => slot.complete(GroupWriteReply::CreateBranch(Err(err))),
+                        }
+                    }
+
+                    GroupWriteRequest::DeleteBranch {
+                        scope,
+                        name,
+                        expected_gen,
+                    } => {
+                        let res: Result<WalOp> = (|| {
+                            let st = self.state.read();
+                            let info = st.resolve_branch(&scope, &name)?;
+                            if info.generation != expected_gen {
+                                return Err(EngineError::GenerationMismatch {
+                                    branch: name.clone(),
+                                    expected: expected_gen,
+                                    actual: info.generation,
+                                });
+                            }
+                            modified_branches.insert((scope.clone(), name.clone()));
+                            Ok(WalOp::DeleteBranch {
+                                scope,
+                                branch: name,
+                            })
+                        })();
+
+                        match res {
+                            Ok(op) => {
+                                let _ = self.stage_wal_frame(
+                                    op,
+                                    Vec::new(),
+                                    StagedReplyBuilder::DeleteBranch,
+                                    slot,
+                                    &mut next_seq,
+                                    &mut batch_inlined_blocks,
+                                    &mut wal_payloads,
+                                    &mut staged_entries,
+                                );
+                            }
+                            Err(err) => slot.complete(GroupWriteReply::DeleteBranch(Err(err))),
+                        }
+                    }
+
+                    GroupWriteRequest::MergeBranch {
+                        scope,
+                        src_branch,
+                        dst_branch,
+                        policy,
+                    } => {
+                        let res: Result<Option<(WalOp, Vec<PreparedBlock>, StagedReplyBuilder)>> =
+                            (|| {
+                                let (src, dst, current_seq) = {
+                                    let st = self.state.read();
+                                    let src = st.resolve_branch(&scope, &src_branch)?;
+                                    let dst = st.resolve_branch(&scope, &dst_branch)?;
+                                    (src, dst, st.current_seq)
+                                };
+
+                                let base_root = if dst.parent_branch.as_deref()
+                                    == Some(src_branch.as_str())
+                                    && src.parent_branch.as_deref() != Some(dst_branch.as_str())
+                                {
+                                    dst.base_root_block_id
+                                } else {
+                                    src.base_root_block_id
+                                };
+
+                                let cow_btree::StagedMerge {
+                                    result: merge_res,
+                                    new_blocks,
+                                } = cow_btree::merge_trees_staged(
+                                    &self.block_store,
+                                    base_root,
+                                    src.root_block_id,
+                                    dst.root_block_id,
+                                    policy,
+                                )?;
+
+                                if merge_res.aborted {
+                                    slot.complete(GroupWriteReply::MergeBranch(Ok(
+                                        MergeOutcome {
+                                            merged: false,
+                                            sequence: current_seq,
+                                            dst_generation: dst.generation,
+                                            merged_root: dst.root_block_id,
+                                            applied_from_src: 0,
+                                            conflicts: merge_res.conflicts,
+                                            src_diff_stats: merge_res.src_diff_stats,
+                                            dst_diff_stats: merge_res.dst_diff_stats,
+                                        },
+                                    )));
+                                    return Ok(None);
+                                }
+
+                                let prepared_blocks = self.prepare_blocks_for_wal(new_blocks)?;
+                                let dst_new_generation = dst.generation + 1;
+                                let update_src_base =
+                                    if src.parent_branch.as_deref() == Some(dst_branch.as_str()) {
+                                        modified_branches
+                                            .insert((scope.clone(), src_branch.clone()));
+                                        Some(src.root_block_id)
+                                    } else {
+                                        read_branches.insert((scope.clone(), src_branch.clone()));
+                                        None
+                                    };
+                                modified_branches.insert((scope.clone(), dst_branch.clone()));
+
+                                let op = WalOp::MergeBranch {
+                                    scope,
+                                    src_branch,
+                                    dst_branch,
+                                    dst_new_generation,
+                                    merged_root: merge_res.merged_root,
+                                    update_src_base,
+                                };
+                                Ok(Some((
+                                    op,
+                                    prepared_blocks,
+                                    StagedReplyBuilder::MergeBranch {
+                                        dst_generation: dst_new_generation,
+                                        merged_root: merge_res.merged_root,
+                                        applied_from_src: merge_res.applied_from_src,
+                                        conflicts: merge_res.conflicts,
+                                        src_diff_stats: merge_res.src_diff_stats,
+                                        dst_diff_stats: merge_res.dst_diff_stats,
+                                    },
+                                )))
+                            })();
+
+                        match res {
+                            Ok(Some((op, blocks, rb))) => {
+                                let _ = self.stage_wal_frame(
+                                    op,
+                                    blocks,
+                                    rb,
+                                    slot,
+                                    &mut next_seq,
+                                    &mut batch_inlined_blocks,
+                                    &mut wal_payloads,
+                                    &mut staged_entries,
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(err) => slot.complete(GroupWriteReply::MergeBranch(Err(err))),
+                        }
+                    }
+
+                    GroupWriteRequest::CreateSnapshotPin {
+                        scope,
+                        pin_id,
+                        branch_name,
+                    } => {
+                        let res: Result<(WalOp, StagedReplyBuilder)> = (|| {
+                            let root_block_id = {
+                                let st = self.state.read();
+                                if st
+                                    .snapshot_pins
+                                    .contains_key(&(scope.clone(), pin_id.clone()))
+                                {
+                                    return Err(EngineError::SnapshotPinAlreadyExists {
+                                        scope: scope.to_string(),
+                                        pin_id: pin_id.clone(),
+                                    });
+                                }
+                                st.resolve_branch(&scope, &branch_name)?.root_block_id
+                            };
+
+                            let assigned_seq = next_seq + 1;
+                            let info = SnapshotPinInfo {
+                                scope: scope.clone(),
+                                pin_id: pin_id.clone(),
+                                source_branch: branch_name.clone(),
+                                root_block_id,
+                                created_seq: assigned_seq,
+                            };
+                            read_branches.insert((scope.clone(), branch_name));
+                            modified_pins.insert((scope, pin_id));
+                            Ok((
+                                WalOp::CreateSnapshotPin { info: info.clone() },
+                                StagedReplyBuilder::CreateSnapshotPin { info },
+                            ))
+                        })();
+
+                        match res {
+                            Ok((op, rb)) => {
+                                let _ = self.stage_wal_frame(
+                                    op,
+                                    Vec::new(),
+                                    rb,
+                                    slot,
+                                    &mut next_seq,
+                                    &mut batch_inlined_blocks,
+                                    &mut wal_payloads,
+                                    &mut staged_entries,
+                                );
+                            }
+                            Err(err) => {
+                                slot.complete(GroupWriteReply::CreateSnapshotPin(Err(err)))
+                            }
+                        }
+                    }
+
+                    GroupWriteRequest::ReleaseSnapshotPin { scope, pin_id } => {
+                        let res: Result<WalOp> = (|| {
+                            let st = self.state.read();
+                            if !st
+                                .snapshot_pins
+                                .contains_key(&(scope.clone(), pin_id.clone()))
+                            {
+                                return Err(EngineError::SnapshotPinNotFound {
+                                    scope: scope.to_string(),
+                                    pin_id: pin_id.clone(),
+                                });
+                            }
+                            modified_pins.insert((scope.clone(), pin_id.clone()));
+                            Ok(WalOp::ReleaseSnapshotPin { scope, pin_id })
+                        })();
+
+                        match res {
+                            Ok(op) => {
+                                let _ = self.stage_wal_frame(
+                                    op,
+                                    Vec::new(),
+                                    StagedReplyBuilder::ReleaseSnapshotPin,
+                                    slot,
+                                    &mut next_seq,
+                                    &mut batch_inlined_blocks,
+                                    &mut wal_payloads,
+                                    &mut staged_entries,
+                                );
+                            }
+                            Err(err) => {
+                                slot.complete(GroupWriteReply::ReleaseSnapshotPin(Err(err)))
+                            }
+                        }
+                    }
+
+                    GroupWriteRequest::RegisterBlob { record } => {
+                        let already = self
+                            .state
+                            .read()
+                            .blobs
+                            .contains_key(&(record.scope.clone(), record.blob_id));
+                        if already {
+                            slot.complete(GroupWriteReply::RegisterBlob(Ok(())));
+                        } else {
+                            modified_blobs.insert((record.scope.clone(), record.blob_id));
+                            let op = WalOp::RegisterBlob { record };
+                            let _ = self.stage_wal_frame(
+                                op,
+                                Vec::new(),
+                                StagedReplyBuilder::RegisterBlob,
+                                slot,
+                                &mut next_seq,
+                                &mut batch_inlined_blocks,
+                                &mut wal_payloads,
+                                &mut staged_entries,
+                            );
+                        }
+                    }
+
+                    GroupWriteRequest::DeleteBlob { scope, blob_id } => {
+                        let present = self
+                            .state
+                            .read()
+                            .blobs
+                            .contains_key(&(scope.clone(), blob_id));
+                        if !present {
+                            slot.complete(GroupWriteReply::DeleteBlob(Ok(false)));
+                        } else {
+                            modified_blobs.insert((scope.clone(), blob_id));
+                            let op = WalOp::DeleteBlob { scope, blob_id };
+                            let _ = self.stage_wal_frame(
+                                op,
+                                Vec::new(),
+                                StagedReplyBuilder::DeleteBlob,
+                                slot,
+                                &mut next_seq,
+                                &mut batch_inlined_blocks,
+                                &mut wal_payloads,
+                                &mut staged_entries,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Flush all staged WAL frames in ONE contiguous pwrite + ONE Strict fdatasync!
+            if !staged_entries.is_empty() {
+                let wal_gen = writer.wal.generation();
+                match writer.wal.append_batch(&wal_payloads) {
+                    Ok(metas) => {
+                        debug_assert_eq!(metas.len(), staged_entries.len());
+
+                        // 1. Register inline WAL blocks in BlockStore BEFORE publishing EngineState!
+                        let mut wal_block_registrations: Vec<(
+                            BlockId,
+                            WalBlockLoc,
+                            Option<Vec<u8>>,
+                        )> = Vec::new();
+                        for (entry, meta) in staged_entries.iter_mut().zip(metas.iter()) {
+                            for (block, &(_, inner_offset, envelope_len)) in
+                                entry.blocks.drain(..).zip(entry.inner_locs.iter())
+                            {
+                                wal_block_registrations.push((
+                                    block.id,
+                                    WalBlockLoc {
+                                        frame_offset: meta.frame_offset,
+                                        frame_len: meta.frame_len,
+                                        inner_offset,
+                                        envelope_len,
+                                    },
+                                    Some(block.plaintext),
+                                ));
+                            }
+                        }
+                        if !wal_block_registrations.is_empty() {
+                            self.block_store
+                                .register_wal_blocks(wal_gen, wal_block_registrations);
+                        }
+
+                        // 2. Atomically publish all committed state mutations!
+                        {
+                            let mut st = self.state.write();
+                            for (entry, meta) in staged_entries.iter().zip(metas.iter()) {
+                                st.apply_wal_op(meta.seq, entry.op.clone());
+                                st.wal_tip_hash = meta.record_hash;
+                            }
+                        }
+
+                        // 3. Wake every caller in the commit group with its exact receipt!
+                        for (entry, meta) in staged_entries.into_iter().zip(metas) {
+                            let reply = match entry.reply_builder {
+                                StagedReplyBuilder::CommitTx {
+                                    branch_generation,
+                                    root_block_id,
+                                    keys_written,
+                                } => GroupWriteReply::CommitTx(Ok(CommitReceipt {
+                                    sequence: meta.seq,
+                                    branch_generation,
+                                    root_block_id,
+                                    keys_written,
+                                })),
+                                StagedReplyBuilder::CreateBranch { mut info } => {
+                                    info.created_seq = meta.seq;
+                                    info.updated_seq = meta.seq;
+                                    GroupWriteReply::CreateBranch(Ok(info))
+                                }
+                                StagedReplyBuilder::DeleteBranch => {
+                                    GroupWriteReply::DeleteBranch(Ok(()))
+                                }
+                                StagedReplyBuilder::MergeBranch {
+                                    dst_generation,
+                                    merged_root,
+                                    applied_from_src,
+                                    conflicts,
+                                    src_diff_stats,
+                                    dst_diff_stats,
+                                } => GroupWriteReply::MergeBranch(Ok(MergeOutcome {
+                                    merged: true,
+                                    sequence: meta.seq,
+                                    dst_generation,
+                                    merged_root,
+                                    applied_from_src,
+                                    conflicts,
+                                    src_diff_stats,
+                                    dst_diff_stats,
+                                })),
+                                StagedReplyBuilder::CreateSnapshotPin { mut info } => {
+                                    info.created_seq = meta.seq;
+                                    GroupWriteReply::CreateSnapshotPin(Ok(info))
+                                }
+                                StagedReplyBuilder::ReleaseSnapshotPin => {
+                                    GroupWriteReply::ReleaseSnapshotPin(Ok(()))
+                                }
+                                StagedReplyBuilder::RegisterBlob => {
+                                    GroupWriteReply::RegisterBlob(Ok(()))
+                                }
+                                StagedReplyBuilder::DeleteBlob => {
+                                    GroupWriteReply::DeleteBlob(Ok(true))
+                                }
+                            };
+                            entry.slot.complete(reply);
+                        }
+                    }
+                    Err(wal_err) => {
+                        // WAL write or fdatasync failed -> DO NOT publish any state; fail every op in batch!
+                        let total = staged_entries.len();
+                        let mut first_err = Some(wal_err);
+                        for (idx, entry) in staged_entries.into_iter().enumerate() {
+                            let err = if idx + 1 == total {
+                                first_err
+                                    .take()
+                                    .expect("first_err present on final entry")
+                            } else {
+                                clone_engine_error(
+                                    first_err.as_ref().expect("first_err present"),
+                                )
+                            };
+                            complete_slot_with_err(&entry.slot, &entry.reply_builder, err);
+                        }
+                    }
+                }
+            }
+
+            pending = deferred;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_wal_frame(
+        &self,
+        op: WalOp,
+        blocks: Vec<PreparedBlock>,
+        reply_builder: StagedReplyBuilder,
+        slot: Arc<ReplySlot>,
+        next_seq: &mut u64,
+        batch_inlined_blocks: &mut HashSet<BlockId>,
+        wal_payloads: &mut Vec<Vec<u8>>,
+        staged_entries: &mut Vec<StagedWalEntry>,
+    ) -> Result<()> {
+        // Deduplicate against blocks already inlined by earlier frames in this same group.
+        let mut unique_blocks = Vec::with_capacity(blocks.len());
+        let mut est_inline_bytes = 0usize;
+        for b in blocks {
+            if batch_inlined_blocks.contains(&b.id) {
+                continue;
+            }
+            est_inline_bytes += 36 + b.envelope.len();
+            unique_blocks.push(b);
+        }
+
+        // Giant-batch safety valve: if inline blocks exceed 32 MiB, flush to loose
+        // storage before appending a compact JSON WalOp frame (zero hard size limit!).
+        let inline_blocks = if est_inline_bytes > MAX_INLINE_WAL_PAYLOAD_LEN {
+            let plaintexts: Vec<Vec<u8>> =
+                unique_blocks.into_iter().map(|b| b.plaintext).collect();
+            if let Err(err) = self.block_store.put_blocks_batch(&plaintexts) {
+                complete_slot_with_err(&slot, &reply_builder, err);
+                return Ok(());
+            }
+            Vec::new()
+        } else {
+            unique_blocks
+        };
+
+        let (payload, inner_locs) = match encode_wal_record(&op, &inline_blocks) {
+            Ok(v) => v,
+            Err(err) => {
+                complete_slot_with_err(&slot, &reply_builder, err);
+                return Ok(());
+            }
+        };
+
+        for b in &inline_blocks {
+            batch_inlined_blocks.insert(b.id);
+        }
+        *next_seq += 1;
+        wal_payloads.push(payload);
+        staged_entries.push(StagedWalEntry {
+            op,
+            blocks: inline_blocks,
+            inner_locs,
+            reply_builder,
+            slot,
+        });
+        Ok(())
     }
 
     // ------------------------------------------------------------------------
@@ -1499,6 +2326,10 @@ impl TofuEngine {
     fn checkpoint_locked(&self, writer: &mut WriterRuntime) -> Result<CheckpointReport> {
         // Ensure all active WAL frames are durable before advancing checkpoint.
         writer.wal.sync()?;
+
+        // Materialize any WAL-inline blocks not yet in packed segments or loose storage
+        // BEFORE rotating CONTROL and removing the old WAL file!
+        self.block_store.flush_wal_blocks_to_loose()?;
 
         let (branch_manifest, snap_manifest, root_block_id, cur_seq, tip_hash) = {
             let st = self.state.read();
@@ -1537,9 +2368,14 @@ impl TofuEngine {
         })?;
 
         // Persist all manifest blocks durably BEFORE rotating CONTROL!
-        let branch_dir_id = self.block_store.put_block(&branch_dir_bytes)?;
-        let snap_dir_id = self.block_store.put_block(&snap_dir_bytes)?;
-        let seg_manifest_id = self.block_store.put_block(&seg_manifest_bytes)?;
+        let manifest_ids = self.block_store.put_blocks_batch(&[
+            branch_dir_bytes,
+            snap_dir_bytes,
+            seg_manifest_bytes,
+        ])?;
+        let branch_dir_id = manifest_ids[0];
+        let snap_dir_id = manifest_ids[1];
+        let seg_manifest_id = manifest_ids[2];
 
         let old_wal_gen = writer.wal.generation();
         let new_wal_gen = old_wal_gen + 1;
@@ -1569,6 +2405,8 @@ impl TofuEngine {
         };
         write_control_state(self.vfs.as_ref(), &self.data_dir, &next_control)?;
 
+        self.block_store
+            .bind_active_wal(new_wal.generation(), new_wal.file_handle());
         let old_wal_path = Wal::path_for(&self.data_dir, old_wal_gen);
         writer.wal = new_wal;
         writer.control = next_control.clone();
@@ -1585,12 +2423,13 @@ impl TofuEngine {
         })
     }
 
-    /// Packs loose block files into an immutable `.pseg` segment, checkpoints
-    /// `CONTROL`'s segment manifest, and removes the now-packed loose files.
+    /// Packs loose and WAL-resident content-addressed blocks into an immutable
+    /// `.pseg` segment, checkpoints `CONTROL`'s segment manifest, and removes the
+    /// now-packed loose files.
     pub fn pack_segments(&self) -> Result<PackReport> {
         let mut writer = self.writer.lock();
         let plan = self.block_store.pack_loose_blocks()?;
-        if plan.packed_block_ids.is_empty() {
+        if plan.total_blocks_packed == 0 && plan.packed_block_ids.is_empty() {
             return Ok(PackReport::default());
         }
 
@@ -1604,7 +2443,7 @@ impl TofuEngine {
 
         Ok(PackReport {
             segment_name: plan.segment_name,
-            blocks_packed: plan.packed_block_ids.len() as u64,
+            blocks_packed: plan.total_blocks_packed,
             loose_files_removed: removed,
             bytes_packed: plan.bytes_packed,
         })
@@ -2197,10 +3036,191 @@ struct OpenRecoveryMeta {
     torn_wal_tail_bytes: u64,
 }
 
-fn append_wal_op(wal: &mut Wal, op: &WalOp) -> Result<(u64, [u8; 32])> {
-    let payload = serde_json::to_vec(op)
+type InnerBlockLoc = (BlockId, u32, u32);
+type EncodedWalRecord = (Vec<u8>, Vec<InnerBlockLoc>);
+
+/// Encodes `op` and any inline sealed block envelopes into a WAL frame payload.
+///
+/// Frames without inline blocks remain plain UTF-8 JSON (100% backward compatible);
+/// frames carrying inline COW blocks use the compact binary `TWB1` bundle prefix.
+fn encode_wal_record(op: &WalOp, blocks: &[PreparedBlock]) -> Result<EncodedWalRecord> {
+    let op_json = serde_json::to_vec(op)
         .map_err(|e| EngineError::InvalidArgument(format!("serialize WalOp failed: {e}")))?;
-    wal.append(&payload)
+    if blocks.is_empty() {
+        return Ok((op_json, Vec::new()));
+    }
+
+    let total_env_bytes: usize = blocks.iter().map(|b| 36 + b.envelope.len()).sum();
+    let total_len = 4 + 4 + op_json.len() + 4 + total_env_bytes;
+    let mut payload = Vec::with_capacity(total_len);
+    payload.extend_from_slice(WAL_BUNDLE_MAGIC);
+    payload.extend_from_slice(&(op_json.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&op_json);
+    payload.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+
+    let mut locs = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        payload.extend_from_slice(b.id.as_bytes());
+        payload.extend_from_slice(&(b.envelope.len() as u32).to_le_bytes());
+        let inner_offset = payload.len() as u32;
+        payload.extend_from_slice(&b.envelope);
+        locs.push((b.id, inner_offset, b.envelope.len() as u32));
+    }
+    Ok((payload, locs))
+}
+
+/// Decodes either a plain JSON `WalOp` frame or a `TWB1` WAL-inline block bundle.
+fn decode_wal_record(
+    seq: u64,
+    frame_offset: u64,
+    frame_len: u32,
+    payload: &[u8],
+) -> Result<(WalOp, Vec<(BlockId, WalBlockLoc)>)> {
+    if payload.starts_with(WAL_BUNDLE_MAGIC) {
+        if payload.len() < 12 {
+            return Err(EngineError::WalCorruption(format!(
+                "truncated TWB1 WAL frame at seq {seq}"
+            )));
+        }
+        let op_len = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+        let op_end = 8usize.checked_add(op_len).ok_or_else(|| {
+            EngineError::WalCorruption(format!("TWB1 op_len overflow at seq {seq}"))
+        })?;
+        if op_end + 4 > payload.len() {
+            return Err(EngineError::WalCorruption(format!(
+                "truncated TWB1 op JSON at seq {seq}"
+            )));
+        }
+        let op: WalOp = serde_json::from_slice(&payload[8..op_end]).map_err(|e| {
+            EngineError::WalCorruption(format!("corrupt TWB1 WalOp JSON at seq {seq}: {e}"))
+        })?;
+        let block_count =
+            u32::from_le_bytes(payload[op_end..op_end + 4].try_into().unwrap()) as usize;
+        let mut cursor = op_end + 4;
+        let mut locs = Vec::with_capacity(block_count);
+        for _ in 0..block_count {
+            if cursor + 36 > payload.len() {
+                return Err(EngineError::WalCorruption(format!(
+                    "truncated TWB1 block header at seq {seq}"
+                )));
+            }
+            let mut id_bytes = [0u8; 32];
+            id_bytes.copy_from_slice(&payload[cursor..cursor + 32]);
+            let id = BlockId::from_bytes(id_bytes);
+            let env_len =
+                u32::from_le_bytes(payload[cursor + 32..cursor + 36].try_into().unwrap()) as usize;
+            cursor += 36;
+            let inner_offset = cursor as u32;
+            let env_end = cursor.checked_add(env_len).ok_or_else(|| {
+                EngineError::WalCorruption(format!("TWB1 block length overflow at seq {seq}"))
+            })?;
+            if env_end > payload.len() {
+                return Err(EngineError::WalCorruption(format!(
+                    "truncated TWB1 block envelope at seq {seq}"
+                )));
+            }
+            locs.push((
+                id,
+                WalBlockLoc {
+                    frame_offset,
+                    frame_len,
+                    inner_offset,
+                    envelope_len: env_len as u32,
+                },
+            ));
+            cursor = env_end;
+        }
+        if cursor != payload.len() {
+            return Err(EngineError::WalCorruption(format!(
+                "trailing bytes in TWB1 WAL frame at seq {seq}"
+            )));
+        }
+        Ok((op, locs))
+    } else {
+        let op: WalOp = serde_json::from_slice(payload).map_err(|e| {
+            EngineError::WalCorruption(format!("corrupt WAL record payload at seq {seq}: {e}"))
+        })?;
+        Ok((op, Vec::new()))
+    }
+}
+
+fn complete_slot_with_err(slot: &ReplySlot, builder: &StagedReplyBuilder, err: EngineError) {
+    let reply = match builder {
+        StagedReplyBuilder::CommitTx { .. } => GroupWriteReply::CommitTx(Err(err)),
+        StagedReplyBuilder::CreateBranch { .. } => GroupWriteReply::CreateBranch(Err(err)),
+        StagedReplyBuilder::DeleteBranch => GroupWriteReply::DeleteBranch(Err(err)),
+        StagedReplyBuilder::MergeBranch { .. } => GroupWriteReply::MergeBranch(Err(err)),
+        StagedReplyBuilder::CreateSnapshotPin { .. } => {
+            GroupWriteReply::CreateSnapshotPin(Err(err))
+        }
+        StagedReplyBuilder::ReleaseSnapshotPin => GroupWriteReply::ReleaseSnapshotPin(Err(err)),
+        StagedReplyBuilder::RegisterBlob => GroupWriteReply::RegisterBlob(Err(err)),
+        StagedReplyBuilder::DeleteBlob => GroupWriteReply::DeleteBlob(Err(err)),
+    };
+    slot.complete(reply);
+}
+
+fn clone_engine_error(err: &EngineError) -> EngineError {
+    match err {
+        EngineError::Io(io_err) => {
+            EngineError::Io(std::io::Error::new(io_err.kind(), io_err.to_string()))
+        }
+        EngineError::InvalidArgument(s) => EngineError::InvalidArgument(s.clone()),
+        EngineError::EncryptionFailed(s) => EngineError::EncryptionFailed(s.clone()),
+        EngineError::DecryptionFailed(s) => EngineError::DecryptionFailed(s.clone()),
+        EngineError::EncryptionKeyRequired => EngineError::EncryptionKeyRequired,
+        EngineError::EncryptionKeyMismatch => EngineError::EncryptionKeyMismatch,
+        EngineError::StoreNotEncrypted => EngineError::StoreNotEncrypted,
+        EngineError::ControlCorrupted(s) => EngineError::ControlCorrupted(s.clone()),
+        EngineError::WalTruncatedBelowDurable {
+            recovered_seq,
+            durable_sequence,
+        } => EngineError::WalTruncatedBelowDurable {
+            recovered_seq: *recovered_seq,
+            durable_sequence: *durable_sequence,
+        },
+        EngineError::WalCorruption(s) => EngineError::WalCorruption(s.clone()),
+        EngineError::BlockNotFound(s) => EngineError::BlockNotFound(s.clone()),
+        EngineError::Corruption(s) => EngineError::Corruption(s.clone()),
+        EngineError::BranchNotFound { scope, branch } => EngineError::BranchNotFound {
+            scope: scope.clone(),
+            branch: branch.clone(),
+        },
+        EngineError::BranchAlreadyExists { scope, branch } => EngineError::BranchAlreadyExists {
+            scope: scope.clone(),
+            branch: branch.clone(),
+        },
+        EngineError::CannotDeleteMainBranch => EngineError::CannotDeleteMainBranch,
+        EngineError::SnapshotPinNotFound { scope, pin_id } => EngineError::SnapshotPinNotFound {
+            scope: scope.clone(),
+            pin_id: pin_id.clone(),
+        },
+        EngineError::SnapshotPinAlreadyExists { scope, pin_id } => {
+            EngineError::SnapshotPinAlreadyExists {
+                scope: scope.clone(),
+                pin_id: pin_id.clone(),
+            }
+        }
+        EngineError::BlobNotFound { scope, blob_id } => EngineError::BlobNotFound {
+            scope: scope.clone(),
+            blob_id: blob_id.clone(),
+        },
+        EngineError::OccConflict { branch, reason } => EngineError::OccConflict {
+            branch: branch.clone(),
+            reason: reason.clone(),
+        },
+        EngineError::GenerationMismatch {
+            branch,
+            expected,
+            actual,
+        } => EngineError::GenerationMismatch {
+            branch: branch.clone(),
+            expected: *expected,
+            actual: *actual,
+        },
+        EngineError::StoreLocked(s) => EngineError::StoreLocked(s.clone()),
+        EngineError::BackupError(s) => EngineError::BackupError(s.clone()),
+    }
 }
 
 fn validate_encryption_config(control: &ControlState, key: Option<&EncryptionKey>) -> Result<()> {

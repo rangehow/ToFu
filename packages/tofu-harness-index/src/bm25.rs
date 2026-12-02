@@ -12,7 +12,7 @@
 //! - `<prefix>/meta` -> 16-byte LE [`CorpusStats`] (`doc_count: u64`, `total_tokens: u64`)
 //! - `<prefix>/doc/<doc_id>` -> JSON [`DocMeta`]
 //! - `<prefix>/df/<term>` -> 8-byte LE `u64` (deleted when `df` reaches `0`)
-//! - `<prefix>/post/<term>\0<doc_id>` -> 4-byte LE `u32` term frequency (`tf`)
+//! - `<prefix>/post/<term>\0<doc_id>` -> 8-byte LE `(tf: u32, doc_token_len: u32)` (legacy 4-byte `tf`-only postings remain readable for backward compatibility)
 //!
 //! # Why One Key Per `(term, doc)` Posting?
 //!
@@ -265,7 +265,10 @@ impl Bm25Index {
         match existing {
             None => {
                 for (term, &tf) in &new_counts {
-                    kv.put(self.post_key(term, doc_id), tf.to_le_bytes().to_vec())?;
+                    kv.put(
+                        self.post_key(term, doc_id),
+                        encode_posting(tf, new_token_len),
+                    )?;
                     self.adjust_df(kv, term, 1)?;
                 }
                 stats.doc_count = stats.doc_count.checked_add(1).ok_or_else(|| {
@@ -291,7 +294,10 @@ impl Bm25Index {
 
                 // Write postings for all current terms; only increment df for newly introduced terms.
                 for (term, &tf) in &new_counts {
-                    kv.put(self.post_key(term, doc_id), tf.to_le_bytes().to_vec())?;
+                    kv.put(
+                        self.post_key(term, doc_id),
+                        encode_posting(tf, new_token_len),
+                    )?;
                     if !old_terms.contains(term.as_str()) {
                         self.adjust_df(kv, term, 1)?;
                     }
@@ -386,9 +392,15 @@ impl Bm25Index {
             stats.total_tokens as f64 / n
         };
 
-        // Gather exact IDF and per-document term frequencies across all matching query terms.
+        // Gather exact IDF and per-document term frequencies (+ inline token_len) across
+        // all matching query terms.
+        struct CandidateAccum {
+            doc_len: Option<u32>,
+            postings: Vec<(usize, u32)>,
+        }
+
         let mut query_idfs: Vec<f64> = Vec::with_capacity(query_terms.len());
-        let mut candidates: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
+        let mut candidates: HashMap<String, CandidateAccum> = HashMap::new();
 
         for (term_idx, term) in query_terms.iter().enumerate() {
             let df = self.document_frequency(kv, term)?;
@@ -408,12 +420,18 @@ impl Bm25Index {
                 let doc_id = std::str::from_utf8(doc_id_bytes).map_err(|e| {
                     IndexError::Codec(format!("non-UTF8 doc_id in posting key: {e}"))
                 })?;
-                let tf = decode_u32_le(&val, "posting tf")?;
+                let (tf, doc_len_opt) = decode_posting(&val)?;
                 if tf > 0 {
-                    candidates
+                    let entry = candidates
                         .entry(doc_id.to_string())
-                        .or_default()
-                        .push((term_idx, tf));
+                        .or_insert_with(|| CandidateAccum {
+                            doc_len: doc_len_opt,
+                            postings: Vec::new(),
+                        });
+                    if entry.doc_len.is_none() {
+                        entry.doc_len = doc_len_opt;
+                    }
+                    entry.postings.push((term_idx, tf));
                 }
             }
         }
@@ -422,50 +440,98 @@ impl Bm25Index {
             return Ok(Vec::new());
         }
 
-        let mut hits = Vec::with_capacity(candidates.len());
-        for (doc_id, postings) in candidates {
-            let Some(doc) = self.get_document(kv, &doc_id)? else {
-                return Err(IndexError::Codec(format!(
-                    "dangling posting references missing DocMeta '{doc_id}'"
-                )));
+        // Phase 1: Compute exact Okapi BM25 scores for all candidates using the inline
+        // `doc_token_len` (zero `DocMeta` JSON decodes on the fast path!), falling back to
+        // `get_document` only for legacy 4-byte postings.
+        struct ScoredCandidate {
+            doc_id: String,
+            score: f64,
+            term_indices: Vec<usize>,
+            loaded_doc: Option<DocMeta>,
+        }
+
+        let mut scored: Vec<ScoredCandidate> = Vec::with_capacity(candidates.len());
+        for (doc_id, acc) in candidates {
+            let (token_len, loaded_doc) = match acc.doc_len {
+                Some(dl) => (dl, None),
+                None => {
+                    let Some(doc) = self.get_document(kv, &doc_id)? else {
+                        return Err(IndexError::Codec(format!(
+                            "dangling posting references missing DocMeta '{doc_id}'"
+                        )));
+                    };
+                    (doc.token_len, Some(doc))
+                }
             };
-            if !filter.matches(&doc.namespace, &doc.metadata) {
-                continue;
-            }
-            if doc.token_len == 0 {
+            if token_len == 0 {
                 continue;
             }
 
-            let dl = f64::from(doc.token_len);
+            let dl = f64::from(token_len);
             let length_norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl));
             let mut score = 0.0_f64;
-            let mut matched_terms = Vec::with_capacity(postings.len());
+            let mut term_indices = Vec::with_capacity(acc.postings.len());
 
-            for (term_idx, tf) in postings {
+            for (term_idx, tf) in acc.postings {
                 let tf_f = f64::from(tf);
                 let idf = query_idfs[term_idx];
                 score += idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + length_norm);
-                matched_terms.push(query_terms[term_idx].clone());
+                term_indices.push(term_idx);
             }
 
             if score > 0.0 {
-                hits.push(SearchHit {
+                scored.push(ScoredCandidate {
                     doc_id,
                     score,
-                    matched_terms,
-                    metadata: doc.metadata,
-                    namespace: doc.namespace,
-                    created_at_ms: doc.created_at_ms,
+                    term_indices,
+                    loaded_doc,
                 });
             }
         }
 
-        hits.sort_by(|a, b| {
+        scored.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
                 .then_with(|| a.doc_id.cmp(&b.doc_id))
         });
-        hits.truncate(limit);
+
+        // Phase 2: Materialize `DocMeta` and apply `SearchFilter` in descending score order,
+        // stopping immediately once `limit` matching hits are collected!
+        let mut hits = Vec::with_capacity(limit.min(scored.len()));
+        for cand in scored {
+            let doc = match cand.loaded_doc {
+                Some(d) => d,
+                None => match self.get_document(kv, &cand.doc_id)? {
+                    Some(d) => d,
+                    None => {
+                        return Err(IndexError::Codec(format!(
+                            "dangling posting references missing DocMeta '{}'",
+                            cand.doc_id
+                        )));
+                    }
+                },
+            };
+            if !filter.matches(&doc.namespace, &doc.metadata) {
+                continue;
+            }
+            let matched_terms = cand
+                .term_indices
+                .into_iter()
+                .map(|idx| query_terms[idx].clone())
+                .collect();
+            hits.push(SearchHit {
+                doc_id: cand.doc_id,
+                score: cand.score,
+                matched_terms,
+                metadata: doc.metadata,
+                namespace: doc.namespace,
+                created_at_ms: doc.created_at_ms,
+            });
+            if hits.len() >= limit {
+                break;
+            }
+        }
+
         Ok(hits)
     }
 
@@ -519,16 +585,27 @@ fn decode_u64_le(bytes: &[u8], label: &str) -> Result<u64, IndexError> {
     Ok(u64::from_le_bytes(arr))
 }
 
-fn decode_u32_le(bytes: &[u8], label: &str) -> Result<u32, IndexError> {
-    if bytes.len() != 4 {
-        return Err(IndexError::Codec(format!(
-            "expected 4 bytes for {label}, got {}",
+fn encode_posting(tf: u32, doc_token_len: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.extend_from_slice(&tf.to_le_bytes());
+    out.extend_from_slice(&doc_token_len.to_le_bytes());
+    out
+}
+
+fn decode_posting(bytes: &[u8]) -> Result<(u32, Option<u32>), IndexError> {
+    if bytes.len() == 8 {
+        let tf = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let dl = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        Ok((tf, Some(dl)))
+    } else if bytes.len() == 4 {
+        let tf = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        Ok((tf, None))
+    } else {
+        Err(IndexError::Codec(format!(
+            "expected 4 or 8 bytes for posting value, got {}",
             bytes.len()
-        )));
+        )))
     }
-    let mut arr = [0u8; 4];
-    arr.copy_from_slice(bytes);
-    Ok(u32::from_le_bytes(arr))
 }
 
 #[cfg(test)]

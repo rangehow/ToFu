@@ -349,7 +349,7 @@ fn read_varint(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
 }
 
 fn load_node(store: &BlockStore, id: &BlockId) -> Result<BTreeNode> {
-    let bytes = store.get_block(id)?;
+    let bytes = store.get_block_shared(id)?;
     BTreeNode::decode(&bytes)
 }
 
@@ -357,6 +357,149 @@ fn child_index_for_key(keys: &[Vec<u8>], key: &[u8]) -> usize {
     // Find first separator > key -> that index IS the child index!
     // (All keys in child[i] are < keys[i], and >= keys[i - 1].)
     keys.partition_point(|sep| sep.as_slice() <= key)
+}
+
+enum PageLookup {
+    Found(Vec<u8>),
+    NotFound,
+    Descend(BlockId),
+}
+
+/// Performs a direct point lookup against an encoded front-coded page without
+/// allocating `Vec<Vec<u8>>` for all keys or copying non-matching values.
+fn lookup_in_encoded_page(
+    bytes: &[u8],
+    target: &[u8],
+    key_buf: &mut Vec<u8>,
+) -> Result<PageLookup> {
+    if bytes.len() < 8 {
+        return Err(EngineError::Corruption("B+Tree page truncated".into()));
+    }
+    if &bytes[0..4] != PAGE_MAGIC {
+        return Err(EngineError::Corruption("invalid B+Tree page magic".into()));
+    }
+    if bytes[4] != PAGE_VERSION {
+        return Err(EngineError::Corruption(format!(
+            "unsupported B+Tree page version {}",
+            bytes[4]
+        )));
+    }
+    let kind = bytes[5];
+    let count = u16::from_le_bytes(bytes[6..8].try_into().unwrap()) as usize;
+    let mut cursor = 8usize;
+
+    match kind {
+        PAGE_KIND_LEAF => {
+            key_buf.clear();
+            let mut match_idx: Option<usize> = None;
+            for idx in 0..count {
+                let shared = read_varint(bytes, &mut cursor)? as usize;
+                let suffix_len = read_varint(bytes, &mut cursor)? as usize;
+                if shared > key_buf.len() {
+                    return Err(EngineError::Corruption(format!(
+                        "front-coded shared prefix {shared} exceeds previous key len {}",
+                        key_buf.len()
+                    )));
+                }
+                let end = cursor
+                    .checked_add(suffix_len)
+                    .ok_or_else(|| EngineError::Corruption("key suffix length overflow".into()))?;
+                if end > bytes.len() {
+                    return Err(EngineError::Corruption("front-coded key truncated".into()));
+                }
+                key_buf.truncate(shared);
+                key_buf.extend_from_slice(&bytes[cursor..end]);
+                cursor = end;
+                if match_idx.is_none() && key_buf.as_slice() == target {
+                    match_idx = Some(idx);
+                }
+            }
+
+            let mut matched_val: Option<Vec<u8>> = None;
+            for idx in 0..count {
+                let vlen = read_varint(bytes, &mut cursor)? as usize;
+                let end = cursor
+                    .checked_add(vlen)
+                    .ok_or_else(|| EngineError::Corruption("leaf value length overflow".into()))?;
+                if end > bytes.len() {
+                    return Err(EngineError::Corruption("leaf value truncated".into()));
+                }
+                if match_idx == Some(idx) {
+                    matched_val = Some(bytes[cursor..end].to_vec());
+                }
+                cursor = end;
+            }
+            if cursor != bytes.len() {
+                return Err(EngineError::Corruption(
+                    "trailing bytes in B+Tree leaf page".into(),
+                ));
+            }
+            Ok(match matched_val {
+                Some(v) => PageLookup::Found(v),
+                None => PageLookup::NotFound,
+            })
+        }
+        PAGE_KIND_INTERNAL => {
+            if cursor >= bytes.len() {
+                return Err(EngineError::Corruption(
+                    "internal page missing height byte".into(),
+                ));
+            }
+            let height = bytes[cursor];
+            cursor += 1;
+            if height == 0 {
+                return Err(EngineError::Corruption(
+                    "internal page height must be >= 1".into(),
+                ));
+            }
+
+            key_buf.clear();
+            let mut child_idx = 0usize;
+            for _ in 0..count {
+                let shared = read_varint(bytes, &mut cursor)? as usize;
+                let suffix_len = read_varint(bytes, &mut cursor)? as usize;
+                if shared > key_buf.len() {
+                    return Err(EngineError::Corruption(format!(
+                        "front-coded shared prefix {shared} exceeds previous key len {}",
+                        key_buf.len()
+                    )));
+                }
+                let end = cursor
+                    .checked_add(suffix_len)
+                    .ok_or_else(|| EngineError::Corruption("key suffix length overflow".into()))?;
+                if end > bytes.len() {
+                    return Err(EngineError::Corruption("front-coded key truncated".into()));
+                }
+                key_buf.truncate(shared);
+                key_buf.extend_from_slice(&bytes[cursor..end]);
+                cursor = end;
+                if key_buf.as_slice() <= target {
+                    child_idx += 1;
+                }
+            }
+
+            let child_count = count + 1;
+            let children_bytes = child_count
+                .checked_mul(32)
+                .ok_or_else(|| EngineError::Corruption("child count overflow".into()))?;
+            let end = cursor
+                .checked_add(children_bytes)
+                .ok_or_else(|| EngineError::Corruption("child section overflow".into()))?;
+            if end != bytes.len() {
+                return Err(EngineError::Corruption(format!(
+                    "internal page child bytes mismatch: expected {end}, got {}",
+                    bytes.len()
+                )));
+            }
+            let start = cursor + child_idx * 32;
+            let mut raw = [0u8; 32];
+            raw.copy_from_slice(&bytes[start..start + 32]);
+            Ok(PageLookup::Descend(BlockId::from_bytes(raw)))
+        }
+        other => Err(EngineError::Corruption(format!(
+            "unknown B+Tree page kind {other}"
+        ))),
+    }
 }
 
 // ============================================================================
@@ -368,19 +511,13 @@ pub fn get(store: &BlockStore, root: Option<BlockId>, key: &[u8]) -> Result<Opti
     let Some(mut current_id) = root else {
         return Ok(None);
     };
+    let mut key_buf = Vec::with_capacity(64);
     loop {
-        match load_node(store, &current_id)? {
-            BTreeNode::Leaf(leaf) => {
-                return Ok(leaf
-                    .entries
-                    .binary_search_by(|(k, _)| k.as_slice().cmp(key))
-                    .ok()
-                    .map(|idx| leaf.entries[idx].1.clone()));
-            }
-            BTreeNode::Internal(internal) => {
-                let idx = child_index_for_key(&internal.keys, key);
-                current_id = internal.children[idx];
-            }
+        let page_bytes = store.get_block_shared(&current_id)?;
+        match lookup_in_encoded_page(&page_bytes, key, &mut key_buf)? {
+            PageLookup::Found(val) => return Ok(Some(val)),
+            PageLookup::NotFound => return Ok(None),
+            PageLookup::Descend(next_id) => current_id = next_id,
         }
     }
 }
@@ -521,14 +658,16 @@ impl PendingBlocks {
         self.blocks.remove(id);
     }
 
-    fn flush(self, store: &BlockStore) -> Result<()> {
-        if self.blocks.is_empty() {
-            return Ok(());
-        }
-        let payloads: Vec<Vec<u8>> = self.blocks.into_values().collect();
-        let _ = store.put_blocks_batch(&payloads)?;
-        Ok(())
+    fn into_blocks(self) -> Vec<(BlockId, Vec<u8>)> {
+        self.blocks.into_iter().collect()
     }
+}
+
+/// Newly staged COW B+Tree pages produced by [`apply_batch_staged`] prior to persistence.
+#[derive(Clone, Debug, Default)]
+pub struct StagedBatch {
+    pub new_root: Option<BlockId>,
+    pub new_blocks: Vec<(BlockId, Vec<u8>)>,
 }
 
 struct ChildSlot {
@@ -539,15 +678,34 @@ struct ChildSlot {
 }
 
 /// Applies a sorted batch of mutations (`Some(val)` = upsert, `None` = delete)
-/// to `root` in a single bottom-up COW pass, touching ONLY modified paths and
-/// performing tombstone-free deletion with full B+Tree rebalancing.
+/// to `root` in a single bottom-up COW pass and immediately flushes all new pages
+/// via `store.put_blocks_batch`.
 pub fn apply_batch(
     store: &BlockStore,
     root: Option<BlockId>,
     mutations: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
 ) -> Result<Option<BlockId>> {
+    let staged = apply_batch_staged(store, root, mutations)?;
+    if !staged.new_blocks.is_empty() {
+        let payloads: Vec<Vec<u8>> = staged.new_blocks.into_iter().map(|(_, b)| b).collect();
+        let _ = store.put_blocks_batch(&payloads)?;
+    }
+    Ok(staged.new_root)
+}
+
+/// Applies a sorted batch of mutations to `root` without flushing newly created
+/// pages to disk, returning the new root and staged `(BlockId, plaintext)` pairs
+/// so `TofuEngine` can inline them into a single atomic WAL frame.
+pub fn apply_batch_staged(
+    store: &BlockStore,
+    root: Option<BlockId>,
+    mutations: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+) -> Result<StagedBatch> {
     if mutations.is_empty() {
-        return Ok(root);
+        return Ok(StagedBatch {
+            new_root: root,
+            new_blocks: Vec::new(),
+        });
     }
 
     let mut pending = PendingBlocks::new();
@@ -559,12 +717,17 @@ pub fn apply_batch(
             .filter_map(|(k, v)| v.as_ref().map(|val| (k.clone(), val.clone())))
             .collect();
         if inserted.is_empty() {
-            return Ok(None);
+            return Ok(StagedBatch {
+                new_root: None,
+                new_blocks: Vec::new(),
+            });
         }
         let leaf_slots = build_leaf_slots(inserted, &mut pending);
         let final_root = build_root_from_slots(leaf_slots, 1, &mut pending);
-        pending.flush(store)?;
-        return Ok(Some(final_root));
+        return Ok(StagedBatch {
+            new_root: Some(final_root),
+            new_blocks: pending.into_blocks(),
+        });
     };
 
     let batch: Vec<(&[u8], Option<&[u8]>)> = mutations
@@ -580,7 +743,10 @@ pub fn apply_batch(
 
     let mut pieces = apply_node(store, root_node, None, &batch, &mut pending)?;
     if pieces.is_empty() {
-        return Ok(None);
+        return Ok(StagedBatch {
+            new_root: None,
+            new_blocks: Vec::new(),
+        });
     }
 
     let final_root = if pieces.len() == 1 {
@@ -611,8 +777,10 @@ pub fn apply_batch(
         build_root_from_slots(pieces, root_height + 1, &mut pending)
     };
 
-    pending.flush(store)?;
-    Ok(Some(final_root))
+    Ok(StagedBatch {
+        new_root: Some(final_root),
+        new_blocks: pending.into_blocks(),
+    })
 }
 
 fn apply_node(
@@ -1340,8 +1508,15 @@ pub fn diff_trees(
 // 3-Way Structural COW Merge
 // ============================================================================
 
+/// Outcome of a staged 3-way COW merge prior to flushing newly created pages.
+pub struct StagedMerge {
+    pub result: TreeMergeResult,
+    pub new_blocks: Vec<(BlockId, Vec<u8>)>,
+}
+
 /// Performs a 3-way structural COW merge of `src_root` into `dst_root` relative
-/// to their common ancestor `base_root`, resolving conflicts according to `policy`.
+/// to their common ancestor `base_root`, resolving conflicts according to `policy`
+/// and immediately flushing any newly created pages to `store`.
 pub fn merge_trees(
     store: &BlockStore,
     base_root: Option<BlockId>,
@@ -1349,32 +1524,55 @@ pub fn merge_trees(
     dst_root: Option<BlockId>,
     policy: ConflictPolicy,
 ) -> Result<TreeMergeResult> {
+    let staged = merge_trees_staged(store, base_root, src_root, dst_root, policy)?;
+    if !staged.new_blocks.is_empty() {
+        let payloads: Vec<Vec<u8>> = staged.new_blocks.into_iter().map(|(_, b)| b).collect();
+        let _ = store.put_blocks_batch(&payloads)?;
+    }
+    Ok(staged.result)
+}
+
+/// Performs a 3-way structural COW merge without flushing new pages to disk,
+/// returning [`StagedMerge`] for WAL-inline single-fsync commit.
+pub fn merge_trees_staged(
+    store: &BlockStore,
+    base_root: Option<BlockId>,
+    src_root: Option<BlockId>,
+    dst_root: Option<BlockId>,
+    policy: ConflictPolicy,
+) -> Result<StagedMerge> {
     // O(1) fast paths when trees are identical or fast-forwardable.
     if src_root == dst_root || base_root == src_root {
-        return Ok(TreeMergeResult {
-            merged_root: dst_root,
-            applied_from_src: 0,
-            conflicts: Vec::new(),
-            aborted: false,
-            src_diff_stats: DiffStats {
-                subtrees_skipped: u64::from(src_root.is_some()),
-                ..Default::default()
+        return Ok(StagedMerge {
+            result: TreeMergeResult {
+                merged_root: dst_root,
+                applied_from_src: 0,
+                conflicts: Vec::new(),
+                aborted: false,
+                src_diff_stats: DiffStats {
+                    subtrees_skipped: u64::from(src_root.is_some()),
+                    ..Default::default()
+                },
+                dst_diff_stats: DiffStats::default(),
             },
-            dst_diff_stats: DiffStats::default(),
+            new_blocks: Vec::new(),
         });
     }
     if base_root == dst_root {
         let (src_diffs, src_diff_stats) = diff_trees(store, base_root, src_root)?;
-        return Ok(TreeMergeResult {
-            merged_root: src_root,
-            applied_from_src: src_diffs.len() as u64,
-            conflicts: Vec::new(),
-            aborted: false,
-            src_diff_stats,
-            dst_diff_stats: DiffStats {
-                subtrees_skipped: u64::from(dst_root.is_some()),
-                ..Default::default()
+        return Ok(StagedMerge {
+            result: TreeMergeResult {
+                merged_root: src_root,
+                applied_from_src: src_diffs.len() as u64,
+                conflicts: Vec::new(),
+                aborted: false,
+                src_diff_stats,
+                dst_diff_stats: DiffStats {
+                    subtrees_skipped: u64::from(dst_root.is_some()),
+                    ..Default::default()
+                },
             },
+            new_blocks: Vec::new(),
         });
     }
 
@@ -1435,25 +1633,31 @@ pub fn merge_trees(
     }
 
     if policy == ConflictPolicy::AbortOnConflict && !conflicts.is_empty() {
-        return Ok(TreeMergeResult {
-            merged_root: dst_root,
-            applied_from_src: 0,
-            conflicts,
-            aborted: true,
-            src_diff_stats,
-            dst_diff_stats,
+        return Ok(StagedMerge {
+            result: TreeMergeResult {
+                merged_root: dst_root,
+                applied_from_src: 0,
+                conflicts,
+                aborted: true,
+                src_diff_stats,
+                dst_diff_stats,
+            },
+            new_blocks: Vec::new(),
         });
     }
 
     let applied_from_src = mutations.len() as u64;
-    let merged_root = apply_batch(store, dst_root, &mutations)?;
-    Ok(TreeMergeResult {
-        merged_root,
-        applied_from_src,
-        conflicts,
-        aborted: false,
-        src_diff_stats,
-        dst_diff_stats,
+    let staged = apply_batch_staged(store, dst_root, &mutations)?;
+    Ok(StagedMerge {
+        result: TreeMergeResult {
+            merged_root: staged.new_root,
+            applied_from_src,
+            conflicts,
+            aborted: false,
+            src_diff_stats,
+            dst_diff_stats,
+        },
+        new_blocks: staged.new_blocks,
     })
 }
 

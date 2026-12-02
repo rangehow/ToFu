@@ -33,6 +33,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::crypto::{EncryptionKey, AAD_DOMAIN_BLOCK};
 use crate::error::{EngineError, Result};
 use crate::vfs::{read_file_all, FileKind, OpenRequest, Vfs, VfsFile};
+use crate::wal::Wal;
 
 const BLOCK_HASH_DOMAIN: &[u8] = b"tofu-engine:block:v1\0";
 const BLOCK_MAGIC: &[u8; 4] = b"TBLK";
@@ -640,28 +641,34 @@ impl BlockCache {
         }
     }
 
-    /// Shared-lock concurrent cache lookup (never takes write lock on hit!).
-    fn get(&self, id: &BlockId) -> Option<Vec<u8>> {
+    /// Shared-lock concurrent cache lookup returning a zero-copy `Arc<[u8]>` handle.
+    fn get_shared(&self, id: &BlockId) -> Option<Arc<[u8]>> {
         let guard = self.inner.read();
         let entry = guard.map.get(id)?;
         let tick = self.clock.fetch_add(1, Ordering::Relaxed);
         entry.last_access.store(tick, Ordering::Relaxed);
-        Some(entry.data.to_vec())
+        Some(Arc::clone(&entry.data))
     }
 
     fn contains(&self, id: &BlockId) -> bool {
         self.inner.read().map.contains_key(id)
     }
 
-    fn insert(&self, id: BlockId, data: Vec<u8>) {
+    fn insert(&self, id: BlockId, data: Vec<u8>) -> Arc<[u8]> {
+        let arc: Arc<[u8]> = Arc::from(data.into_boxed_slice());
+        self.insert_arc(id, Arc::clone(&arc));
+        arc
+    }
+
+    fn insert_arc(&self, id: BlockId, arc: Arc<[u8]>) {
         let mut guard = self.inner.write();
-        if guard.max_bytes == 0 || data.len() > guard.max_bytes {
+        if guard.max_bytes == 0 || arc.len() > guard.max_bytes {
             return;
         }
         if guard.map.contains_key(&id) {
             return;
         }
-        let size = data.len();
+        let size = arc.len();
         while guard.current_bytes + size > guard.max_bytes {
             let Some((cand_id, queued_tick)) = guard.queue.pop_front() else {
                 break;
@@ -684,7 +691,7 @@ impl BlockCache {
         guard.map.insert(
             id,
             CacheEntry {
-                data: Arc::from(data.into_boxed_slice()),
+                data: arc,
                 last_access: AtomicU64::new(tick),
             },
         );
@@ -703,11 +710,32 @@ impl BlockCache {
 // BlockStore Public Surface
 // ============================================================================
 
-/// Summary returned after packing loose blocks into a new immutable segment.
+/// Location of a sealed `BlockEnvelope` stored inline inside the active WAL file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WalBlockLoc {
+    pub frame_offset: u64,
+    pub frame_len: u32,
+    pub inner_offset: u32,
+    pub envelope_len: u32,
+}
+
+#[derive(Default)]
+struct WalBlockRegistry {
+    generation: u64,
+    file: Option<Arc<dyn VfsFile>>,
+    entries: HashMap<BlockId, WalBlockLoc>,
+}
+
+type WalBlockSnapshot = (u64, Arc<dyn VfsFile>, Vec<(BlockId, WalBlockLoc)>);
+
+/// Summary returned after packing loose and WAL-resident blocks into a new immutable segment.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PackLooseResult {
     pub segment_name: Option<String>,
+    /// Loose `.blk` block IDs eligible for unlink after `CONTROL` checkpoints the new segment.
     pub packed_block_ids: Vec<BlockId>,
+    /// Total distinct blocks packed into the new segment (loose + WAL-resident).
+    pub total_blocks_packed: u64,
     pub bytes_packed: u64,
 }
 
@@ -731,6 +759,7 @@ pub struct BlockStore {
     cache: BlockCache,
     segments: RwLock<Vec<PackedSegment>>,
     known_buckets: RwLock<HashSet<u8>>,
+    wal_blocks: RwLock<WalBlockRegistry>,
 }
 
 impl BlockStore {
@@ -792,7 +821,105 @@ impl BlockStore {
             cache: BlockCache::new(cache_bytes),
             segments: RwLock::new(loaded_segments),
             known_buckets: RwLock::new(known_buckets),
+            wal_blocks: RwLock::new(WalBlockRegistry::default()),
         })
+    }
+
+    /// Binds this `BlockStore` to the currently active WAL generation and file handle,
+    /// resetting any prior generation's WAL-inline block index.
+    pub fn bind_active_wal(&self, generation: u64, file: Arc<dyn VfsFile>) {
+        let mut reg = self.wal_blocks.write();
+        reg.generation = generation;
+        reg.file = Some(file);
+        reg.entries.clear();
+    }
+
+    /// Encodes `plaintext` into a self-verifying sealed `BlockEnvelope` (Zstd +
+    /// optional AES-256-GCM + CRC32C) without writing to loose storage.
+    pub fn encode_envelope(&self, id: &BlockId, plaintext: &[u8]) -> Result<Vec<u8>> {
+        encode_block_envelope(id, plaintext, self.encryption_key.as_ref())
+    }
+
+    /// Registers blocks that were durably written inline inside `generation`'s WAL file
+    /// and optionally populates the in-memory clock-LRU cache with their plaintexts.
+    pub fn register_wal_blocks(
+        &self,
+        generation: u64,
+        blocks: Vec<(BlockId, WalBlockLoc, Option<Vec<u8>>)>,
+    ) {
+        if blocks.is_empty() {
+            return;
+        }
+        {
+            let mut reg = self.wal_blocks.write();
+            if reg.generation == generation {
+                for &(id, loc, _) in &blocks {
+                    reg.entries.entry(id).or_insert(loc);
+                }
+            }
+        }
+        for (id, _, plaintext_opt) in blocks {
+            if let Some(pt) = plaintext_opt {
+                let _ = self.cache.insert(id, pt);
+            }
+        }
+    }
+
+    /// Materializes any WAL-resident blocks not already stored in packed `.pseg`
+    /// segments or loose `.blk` files into durable loose `.blk` files (called by
+    /// `checkpoint()` right before rotating `CONTROL` and unlinking the old WAL).
+    pub fn flush_wal_blocks_to_loose(&self) -> Result<u64> {
+        let (wal_gen, wal_file, snapshot): (u64, Arc<dyn VfsFile>, Vec<(BlockId, WalBlockLoc)>) = {
+            let reg = self.wal_blocks.read();
+            if reg.entries.is_empty() {
+                return Ok(0);
+            }
+            let Some(ref f) = reg.file else {
+                return Err(EngineError::Corruption(
+                    "WAL block registry has entries without an active WAL file handle".into(),
+                ));
+            };
+            (
+                reg.generation,
+                Arc::clone(f),
+                reg.entries.iter().map(|(&id, &loc)| (id, loc)).collect(),
+            )
+        };
+
+        let mut flushed = 0u64;
+        let mut touched_buckets: BTreeSet<PathBuf> = BTreeSet::new();
+
+        for (id, loc) in snapshot {
+            if self.is_in_segments(&id) || self.vfs.exists(&self.loose_path(&id))? {
+                continue;
+            }
+            let envelope = self.read_wal_envelope_with_file(&wal_file, wal_gen, loc)?;
+            let bucket_dir = self.ensure_bucket_dir(id.as_bytes()[0])?;
+            let target = self.loose_path(&id);
+            let tmp = bucket_dir.join(format!(
+                ".{}.tmp.{}",
+                id.to_hex(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            {
+                let f = self.vfs.open(&tmp, OpenRequest::create_new_rw())?;
+                if let Err(err) = f.write_all_at(0, &envelope).and_then(|()| f.sync_data()) {
+                    let _ = self.vfs.remove_file(&tmp);
+                    return Err(err.into());
+                }
+            }
+            if let Err(err) = self.vfs.rename(&tmp, &target) {
+                let _ = self.vfs.remove_file(&tmp);
+                return Err(err.into());
+            }
+            touched_buckets.insert(bucket_dir);
+            flushed += 1;
+        }
+
+        for bucket_dir in touched_buckets {
+            self.vfs.sync_directory(&bucket_dir)?;
+        }
+        Ok(flushed)
     }
 
     /// Reloads the active segment table from an explicit manifest list (used
@@ -822,8 +949,8 @@ impl BlockStore {
     /// Stores `plaintext` durably as a content-addressed block and returns its [`BlockId`].
     pub fn put_block(&self, plaintext: &[u8]) -> Result<BlockId> {
         let id = BlockId::from_plaintext(plaintext);
-        if self.is_persisted(&id)? {
-            self.cache.insert(id, plaintext.to_vec());
+        if self.is_persisted_outside_wal(&id)? {
+            let _ = self.cache.insert(id, plaintext.to_vec());
             return Ok(id);
         }
 
@@ -849,7 +976,7 @@ impl BlockStore {
         }
         self.vfs.sync_directory(&bucket_dir)?;
 
-        self.cache.insert(id, plaintext.to_vec());
+        let _ = self.cache.insert(id, plaintext.to_vec());
         Ok(id)
     }
 
@@ -863,8 +990,8 @@ impl BlockStore {
         for plaintext in payloads {
             let id = BlockId::from_plaintext(plaintext);
             ids.push(id);
-            if written_in_batch.contains(&id) || self.is_persisted(&id)? {
-                self.cache.insert(id, plaintext.clone());
+            if written_in_batch.contains(&id) || self.is_persisted_outside_wal(&id)? {
+                let _ = self.cache.insert(id, plaintext.clone());
                 continue;
             }
 
@@ -890,7 +1017,7 @@ impl BlockStore {
             }
             touched_buckets.insert(bucket_dir);
             written_in_batch.insert(id);
-            self.cache.insert(id, plaintext.clone());
+            let _ = self.cache.insert(id, plaintext.clone());
         }
 
         for bucket_dir in touched_buckets {
@@ -899,13 +1026,14 @@ impl BlockStore {
         Ok(ids)
     }
 
-    /// Retrieves and cryptographically verifies the block identified by `id`.
-    pub fn get_block(&self, id: &BlockId) -> Result<Vec<u8>> {
-        if let Some(cached) = self.cache.get(id) {
+    /// Retrieves and cryptographically verifies the block identified by `id`,
+    /// returning a zero-copy shared slice on cache hit.
+    pub fn get_block_shared(&self, id: &BlockId) -> Result<Arc<[u8]>> {
+        if let Some(cached) = self.cache.get_shared(id) {
             return Ok(cached);
         }
 
-        // Check packed segments first (single positional pread after Bloom + binary search).
+        // 1. Check packed segments first (single positional pread after Bloom + binary search).
         {
             let segments = self.segments.read();
             for seg in segments.iter().rev() {
@@ -913,21 +1041,30 @@ impl BlockStore {
                     let envelope = seg.read_envelope(entry)?;
                     let plaintext =
                         decode_block_envelope(id, &envelope, self.encryption_key.as_ref())?;
-                    self.cache.insert(*id, plaintext.clone());
-                    return Ok(plaintext);
+                    return Ok(self.cache.insert(*id, plaintext));
                 }
             }
         }
 
-        // Fall back to loose block file.
+        // 2. Check WAL-resident inline blocks (positional pread from active WAL).
+        if let Some(envelope) = self.read_wal_envelope(id)? {
+            let plaintext = decode_block_envelope(id, &envelope, self.encryption_key.as_ref())?;
+            return Ok(self.cache.insert(*id, plaintext));
+        }
+
+        // 3. Fall back to loose block file.
         let path = self.loose_path(id);
         if !self.vfs.exists(&path)? {
             return Err(EngineError::BlockNotFound(id.to_hex()));
         }
         let envelope = read_file_all(self.vfs.as_ref(), &path)?;
         let plaintext = decode_block_envelope(id, &envelope, self.encryption_key.as_ref())?;
-        self.cache.insert(*id, plaintext.clone());
-        Ok(plaintext)
+        Ok(self.cache.insert(*id, plaintext))
+    }
+
+    /// Retrieves and cryptographically verifies the block identified by `id`.
+    pub fn get_block(&self, id: &BlockId) -> Result<Vec<u8>> {
+        Ok(self.get_block_shared(id)?.to_vec())
     }
 
     /// Reads and verifies a block directly from storage, bypassing the in-memory
@@ -942,6 +1079,9 @@ impl BlockStore {
                 }
             }
         }
+        if let Some(envelope) = self.read_wal_envelope(id)? {
+            return decode_block_envelope(id, &envelope, self.encryption_key.as_ref());
+        }
         let path = self.loose_path(id);
         if !self.vfs.exists(&path)? {
             return Err(EngineError::BlockNotFound(id.to_hex()));
@@ -950,7 +1090,7 @@ impl BlockStore {
         decode_block_envelope(id, &envelope, self.encryption_key.as_ref())
     }
 
-    /// Returns `true` if `id` is present in cache, a packed segment, or loose storage.
+    /// Returns `true` if `id` is present in cache, a packed segment, active WAL, or loose storage.
     pub fn has_block(&self, id: &BlockId) -> Result<bool> {
         if self.cache.contains(id) {
             return Ok(true);
@@ -958,13 +1098,28 @@ impl BlockStore {
         self.is_persisted(id)
     }
 
-    /// Packs all loose `.blk` files into a new immutable `.pseg` segment.
+    /// Packs all loose `.blk` files AND WAL-resident blocks into a new immutable `.pseg` segment.
     ///
     /// Does NOT delete the loose files yet; the caller persists the updated
     /// segment manifest in `CONTROL` first, then calls [`Self::remove_loose_blocks`].
     pub fn pack_loose_blocks(&self) -> Result<PackLooseResult> {
         let loose_ids = self.list_loose_block_ids()?;
-        if loose_ids.is_empty() {
+        let wal_snapshot: Option<WalBlockSnapshot> = {
+            let reg = self.wal_blocks.read();
+            if reg.entries.is_empty() {
+                None
+            } else {
+                reg.file.as_ref().map(|f| {
+                    (
+                        reg.generation,
+                        Arc::clone(f),
+                        reg.entries.iter().map(|(&id, &loc)| (id, loc)).collect(),
+                    )
+                })
+            }
+        };
+
+        if loose_ids.is_empty() && wal_snapshot.is_none() {
             return Ok(PackLooseResult::default());
         }
 
@@ -980,9 +1135,11 @@ impl BlockStore {
         }
 
         let mut to_pack: Vec<(BlockId, Vec<u8>)> = Vec::new();
+        let mut seen_to_pack: HashSet<BlockId> = HashSet::new();
         let mut bytes_packed = 0u64;
+
         for id in &loose_ids {
-            if already_packed.contains(id) {
+            if already_packed.contains(id) || !seen_to_pack.insert(*id) {
                 continue;
             }
             let path = self.loose_path(id);
@@ -993,14 +1150,28 @@ impl BlockStore {
             to_pack.push((*id, envelope));
         }
 
+        if let Some((wal_gen, wal_file, wal_entries)) = wal_snapshot {
+            for (id, loc) in wal_entries {
+                if already_packed.contains(&id) || !seen_to_pack.insert(id) {
+                    continue;
+                }
+                let envelope = self.read_wal_envelope_with_file(&wal_file, wal_gen, loc)?;
+                let _ = decode_block_envelope(&id, &envelope, self.encryption_key.as_ref())?;
+                bytes_packed += envelope.len() as u64;
+                to_pack.push((id, envelope));
+            }
+        }
+
         if to_pack.is_empty() {
             return Ok(PackLooseResult {
                 segment_name: None,
                 packed_block_ids: loose_ids,
+                total_blocks_packed: 0,
                 bytes_packed: 0,
             });
         }
 
+        let total_blocks_packed = to_pack.len() as u64;
         let new_seg = PackedSegment::write_new(self.vfs.as_ref(), &self.segments_dir, &to_pack)?;
         let seg_name = new_seg.name.clone();
         self.segments.write().push(new_seg);
@@ -1008,6 +1179,7 @@ impl BlockStore {
         Ok(PackLooseResult {
             segment_name: Some(seg_name),
             packed_block_ids: loose_ids,
+            total_blocks_packed,
             bytes_packed,
         })
     }
@@ -1032,13 +1204,16 @@ impl BlockStore {
         Ok(removed)
     }
 
-    /// Lists all `BlockId`s currently stored in loose files and active packed segments.
+    /// Lists all `BlockId`s currently stored in loose files, active WAL, and packed segments.
     pub fn list_stored_block_ids(&self) -> Result<HashSet<BlockId>> {
         let mut ids: HashSet<BlockId> = self.list_loose_block_ids()?.into_iter().collect();
         for seg in self.segments.read().iter() {
             for entry in &seg.index {
                 ids.insert(entry.block_id);
             }
+        }
+        for &id in self.wal_blocks.read().entries.keys() {
+            ids.insert(id);
         }
         Ok(ids)
     }
@@ -1183,16 +1358,83 @@ impl BlockStore {
             .collect()
     }
 
-    fn is_persisted(&self, id: &BlockId) -> Result<bool> {
-        {
-            let segments = self.segments.read();
-            for seg in segments.iter() {
-                if seg.find_entry(id).is_some() {
-                    return Ok(true);
-                }
+    /// Returns `true` if `id` is durably stored in packed segments, active WAL, or loose storage.
+    pub fn is_persisted(&self, id: &BlockId) -> Result<bool> {
+        if self.wal_blocks.read().entries.contains_key(id) {
+            return Ok(true);
+        }
+        self.is_persisted_outside_wal(id)
+    }
+
+    fn is_in_segments(&self, id: &BlockId) -> bool {
+        let segments = self.segments.read();
+        for seg in segments.iter() {
+            if seg.find_entry(id).is_some() {
+                return true;
             }
         }
+        false
+    }
+
+    fn is_persisted_outside_wal(&self, id: &BlockId) -> Result<bool> {
+        if self.is_in_segments(id) {
+            return Ok(true);
+        }
         Ok(self.vfs.exists(&self.loose_path(id))?)
+    }
+
+    fn read_wal_envelope(&self, id: &BlockId) -> Result<Option<Vec<u8>>> {
+        let found: Option<(u64, Arc<dyn VfsFile>, WalBlockLoc)> = {
+            let reg = self.wal_blocks.read();
+            let loc = reg.entries.get(id).copied();
+            match (loc, &reg.file) {
+                (Some(loc), Some(file)) => Some((reg.generation, Arc::clone(file), loc)),
+                _ => None,
+            }
+        };
+        match found {
+            Some((wal_gen, file, loc)) => {
+                Ok(Some(self.read_wal_envelope_with_file(&file, wal_gen, loc)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn read_wal_envelope_with_file(
+        &self,
+        file: &Arc<dyn VfsFile>,
+        wal_gen: u64,
+        loc: WalBlockLoc,
+    ) -> Result<Vec<u8>> {
+        if self.encryption_key.is_none() {
+            Wal::read_plaintext_slice_at(
+                file.as_ref(),
+                loc.frame_offset,
+                loc.inner_offset,
+                loc.envelope_len,
+            )
+        } else {
+            let payload = Wal::read_frame_payload_at(
+                file.as_ref(),
+                wal_gen,
+                loc.frame_offset,
+                loc.frame_len,
+                self.encryption_key.as_ref(),
+            )?;
+            let start = loc.inner_offset as usize;
+            let end = start
+                .checked_add(loc.envelope_len as usize)
+                .ok_or_else(|| {
+                    EngineError::WalCorruption("WAL inline block envelope length overflow".into())
+                })?;
+            if end > payload.len() {
+                return Err(EngineError::WalCorruption(format!(
+                    "WAL inline block envelope [{start}..{end}] exceeds decrypted frame payload {}",
+                    payload.len()
+                )));
+            }
+            Ok(payload[start..end].to_vec())
+        }
     }
 
     fn loose_path(&self, id: &BlockId) -> PathBuf {

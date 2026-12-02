@@ -44,6 +44,11 @@ from __future__ import annotations
 
 import atexit
 import copy
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
+import hashlib
 import json
 import math
 import operator
@@ -57,11 +62,8 @@ import threading
 from itertools import islice
 from typing import Any
 
-try:
-    import tofu_conversation_sync as _native
-except ImportError:
-    _native = None
-
+_PKG_DIR = Path(__file__).resolve().parent
+_RUST_DIR = _PKG_DIR.parents[1] / "packages" / "tofu-conversation-sync"
 _DERIVE_LOCK = threading.Lock()
 _DERIVE_PROC: subprocess.Popen | None = None
 _DERIVE_BIN = ""
@@ -69,30 +71,100 @@ _DERIVE_REQ_ID = 0
 _BIN_NAME = "tofu-conversation-sync-cli.exe" if sys.platform == "win32" else "tofu-conversation-sync-cli"
 
 
+def _rust_sources_mtime() -> float:
+    latest = 0.0
+    for candidate in (_RUST_DIR / "Cargo.toml", _RUST_DIR / "Cargo.lock"):
+        if candidate.is_file():
+            latest = max(latest, candidate.stat().st_mtime)
+    src_dir = _RUST_DIR / "src"
+    if src_dir.is_dir():
+        for path in src_dir.rglob("*.rs"):
+            latest = max(latest, path.stat().st_mtime)
+    return latest
+
+
+def _is_fresh_exec(path: Path, sources_mtime: float) -> bool:
+    if not (path.is_file() and os.access(path, os.X_OK)):
+        return False
+    if sources_mtime <= 0.0:
+        return True
+    try:
+        return path.stat().st_mtime >= sources_mtime
+    except OSError:
+        return False
+
+
+try:
+    import tofu_conversation_sync as _imported_native
+except ImportError:
+    _imported_native = None
+
+if _imported_native is not None and hasattr(_imported_native, "derive_rows"):
+    _src_mtime = _rust_sources_mtime()
+    _ext_file = getattr(_imported_native, "__file__", None)
+    if (
+        _src_mtime > 0.0
+        and shutil.which("cargo") is not None
+        and _ext_file
+        and Path(_ext_file).is_file()
+        and Path(_ext_file).stat().st_mtime < _src_mtime
+    ):
+        _native = None
+    else:
+        _native = _imported_native
+else:
+    _native = None
+
+
 def _resolve_derive_bin() -> str:
+    sources_mtime = _rust_sources_mtime()
     on_path = shutil.which("tofu-conversation-sync-cli")
-    if on_path and os.access(on_path, os.X_OK):
+    if on_path and _is_fresh_exec(Path(on_path), sources_mtime):
         return on_path
-    pkg = Path(__file__).resolve().parent
-    rust_dir = pkg.parents[1] / "packages" / "tofu-conversation-sync"
-    cache_dir = Path(tempfile.gettempdir()) / "tofu-conversation-sync-cli-rust-cache"
+    repo_hash = hashlib.sha256(str(_RUST_DIR).encode("utf-8")).hexdigest()[:12]
+    cache_dir = Path(tempfile.gettempdir()) / f"tofu-conversation-sync-cli-rust-cache-{repo_hash}"
+    bundled = _PKG_DIR / "_bin" / _BIN_NAME
     for cand in (
-        pkg / "_bin" / _BIN_NAME, rust_dir / "target" / "release" / _BIN_NAME,
-        rust_dir / "target" / "debug" / _BIN_NAME, cache_dir / "release" / _BIN_NAME,
+        bundled,
+        _RUST_DIR / "target" / "release" / _BIN_NAME,
+        _RUST_DIR / "target" / "debug" / _BIN_NAME,
+        cache_dir / "release" / _BIN_NAME,
         cache_dir / "debug" / _BIN_NAME,
     ):
-        if cand.is_file() and os.access(cand, os.X_OK):
+        if _is_fresh_exec(cand, sources_mtime):
             return str(cand)
     cargo = shutil.which("cargo")
-    if cargo and (rust_dir / "Cargo.toml").is_file():
-        subprocess.run(
-            [cargo, "build", "--locked", "--offline", "--no-default-features", "--bin", "tofu-conversation-sync-cli"],
-            cwd=str(rust_dir), env={**os.environ, "CARGO_TARGET_DIR": str(cache_dir)},
-            capture_output=True, text=True, check=False,
-        )
+    if cargo and (_RUST_DIR / "Cargo.toml").is_file():
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = cache_dir / ".tofu-conversation-sync-cli-build.lock"
         built = cache_dir / "debug" / _BIN_NAME
-        if built.is_file() and os.access(built, os.X_OK):
-            return str(built)
+        with lock_path.open("a+", encoding="utf-8") as lock_file:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                for profile in ("release", "debug"):
+                    cached = cache_dir / profile / _BIN_NAME
+                    if _is_fresh_exec(cached, sources_mtime):
+                        return str(cached)
+                subprocess.run(
+                    [
+                        cargo, "build", "--locked", "--offline", "--no-default-features",
+                        "--target-dir", str(cache_dir),
+                        "--bin", "tofu-conversation-sync-cli",
+                    ],
+                    cwd=str(_RUST_DIR),
+                    capture_output=True, text=True, check=False,
+                )
+                if built.is_file() and os.access(built, os.X_OK):
+                    return str(built)
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    if cargo is None:
+        if on_path and os.access(on_path, os.X_OK):
+            return on_path
+        if bundled.is_file() and os.access(bundled, os.X_OK):
+            return str(bundled)
     raise RuntimeError("Rust tofu-conversation-sync-cli binary not found")
 
 

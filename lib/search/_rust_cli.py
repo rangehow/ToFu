@@ -25,6 +25,10 @@ import atexit
 from collections.abc import Mapping
 import hashlib
 import itertools
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
 import json
 import math
 import os
@@ -79,6 +83,25 @@ def _rust_sources_mtime() -> float:
     return latest
 
 
+def _is_fresh(path: Path, sources_mtime: float) -> bool:
+    if not _is_exec(path):
+        return False
+    if sources_mtime <= 0.0:
+        return True
+    try:
+        return path.stat().st_mtime >= sources_mtime
+    except OSError:
+        return False
+
+
+def _find_fresh_cached_binary(cache_dir: Path, sources_mtime: float) -> str:
+    for profile in ('release', 'debug'):
+        candidate = cache_dir / profile / _BIN_NAME
+        if _is_fresh(candidate, sources_mtime):
+            return str(candidate)
+    return ''
+
+
 def set_cli_bin(path: str | os.PathLike[str] | None) -> None:
     """Override the `tofu-search-cli` executable path programmatically."""
     global _explicit_bin
@@ -90,44 +113,58 @@ def set_cli_bin(path: str | os.PathLike[str] | None) -> None:
 def _auto_build_cli() -> str:
     global _cached_auto_bin
     sources_mtime = _rust_sources_mtime()
-    if _cached_auto_bin and _is_exec(Path(_cached_auto_bin)):
-        if Path(_cached_auto_bin).stat().st_mtime >= sources_mtime:
+    if _cached_auto_bin:
+        if _is_fresh(Path(_cached_auto_bin), sources_mtime):
             return _cached_auto_bin
         _cached_auto_bin = ''
     cargo = shutil.which('cargo')
     if not cargo or not (_RUST_DIR / 'Cargo.toml').is_file():
         return ''
     repo_hash = hashlib.sha256(str(_RUST_DIR).encode('utf-8')).hexdigest()[:12]
-    cache_dir = Path(tempfile.gettempdir()) / f'tofu-search-cli-cache-{repo_hash}'
-    candidate = cache_dir / 'debug' / _BIN_NAME
-    if _is_exec(candidate) and candidate.stat().st_mtime >= sources_mtime:
-        _cached_auto_bin = str(candidate)
+    cache_dir = Path(tempfile.gettempdir()) / f'tofu-search-cli-rust-cache-{repo_hash}'
+    fresh = _find_fresh_cached_binary(cache_dir, sources_mtime)
+    if fresh:
+        _cached_auto_bin = fresh
         return _cached_auto_bin
-    proc = subprocess.run(
-        [
-            cargo,
-            'build',
-            '--locked',
-            '--offline',
-            '--no-default-features',
-            '--target-dir',
-            str(cache_dir),
-            '--bin',
-            'tofu-search-cli',
-        ],
-        cwd=str(_RUST_DIR),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode == 0 and _is_exec(candidate):
-        _cached_auto_bin = str(candidate)
-        return _cached_auto_bin
-    return ''
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_dir / '.tofu-search-cli-build.lock'
+    debug_candidate = cache_dir / 'debug' / _BIN_NAME
+    with lock_path.open('a+', encoding='utf-8') as lock_file:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            fresh = _find_fresh_cached_binary(cache_dir, sources_mtime)
+            if fresh:
+                _cached_auto_bin = fresh
+                return _cached_auto_bin
+            proc = subprocess.run(
+                [
+                    cargo,
+                    'build',
+                    '--locked',
+                    '--offline',
+                    '--no-default-features',
+                    '--target-dir',
+                    str(cache_dir),
+                    '--bin',
+                    'tofu-search-cli',
+                ],
+                cwd=str(_RUST_DIR),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0 and _is_exec(debug_candidate):
+                _cached_auto_bin = str(debug_candidate)
+                return _cached_auto_bin
+            return ''
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def resolve_cli_bin() -> str:
-    """Resolve the pure-Rust `tofu-search-cli` binary or fail closed."""
+    """Resolve the pure-Rust `tofu-search-cli` executable path or fail closed."""
     if _explicit_bin:
         p = Path(_explicit_bin).expanduser()
         if _is_exec(p):
@@ -135,23 +172,30 @@ def resolve_cli_bin() -> str:
         raise RuntimeError(
             f'Explicit tofu-search-cli binary is not executable: {_explicit_bin!r}'
         )
-    on_path = shutil.which('tofu-search-cli')
-    if on_path and _is_exec(Path(on_path)):
-        return on_path
-    if _is_exec(_PKG_BIN):
-        return str(_PKG_BIN)
     sources_mtime = _rust_sources_mtime()
+    on_path = shutil.which('tofu-search-cli')
+    if on_path and _is_fresh(Path(on_path), sources_mtime):
+        return on_path
+    bundled = _PKG_BIN
     for candidate in (
+        bundled,
         _RUST_DIR / 'target' / 'release' / _BIN_NAME,
         _RUST_DIR / 'target' / 'debug' / _BIN_NAME,
+        _REPO_ROOT / 'target' / 'release' / _BIN_NAME,
+        _REPO_ROOT / 'target' / 'debug' / _BIN_NAME,
     ):
-        if _is_exec(candidate) and candidate.stat().st_mtime >= sources_mtime:
+        if _is_fresh(candidate, sources_mtime):
             return str(candidate)
-    if _initial_path_bin and _is_exec(Path(_initial_path_bin)):
+    if _initial_path_bin and _is_fresh(Path(_initial_path_bin), sources_mtime):
         return _initial_path_bin
     built = _auto_build_cli()
     if built:
         return built
+    if shutil.which('cargo') is None:
+        if on_path and _is_exec(Path(on_path)):
+            return on_path
+        if _is_exec(bundled):
+            return str(bundled)
     raise RuntimeError(
         'Rust tofu-search-cli binary not found on PATH or in '
         'packages/tofu-search/rust/target'

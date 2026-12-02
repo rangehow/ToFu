@@ -17,6 +17,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 import atexit
 import hashlib
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
 import json
 import math
 import os
@@ -98,80 +102,111 @@ def _rust_sources_mtime() -> float:
     return latest
 
 
+def _is_fresh(path: Path, sources_mtime: float) -> bool:
+    if not _is_exec(path):
+        return False
+    if sources_mtime <= 0.0:
+        return True
+    try:
+        return path.stat().st_mtime >= sources_mtime
+    except OSError:
+        return False
+
+
+def _find_fresh_cached_binary(cache_dir: Path, sources_mtime: float) -> str:
+    for profile in ('release', 'debug'):
+        candidate = cache_dir / profile / _BIN_NAME
+        if _is_fresh(candidate, sources_mtime):
+            return str(candidate)
+    return ''
+
+
 def _auto_build_cli() -> str:
     global _cached_auto_bin
     sources_mtime = _rust_sources_mtime()
-    if (
-        _cached_auto_bin
-        and _is_exec(Path(_cached_auto_bin))
-        and Path(_cached_auto_bin).stat().st_mtime >= sources_mtime
-    ):
-        return _cached_auto_bin
-    cargo = shutil.which("cargo")
-    if not cargo or not (_RUST_DIR / "Cargo.toml").is_file():
-        return ""
-    repo_hash = hashlib.sha256(str(_RUST_DIR).encode("utf-8")).hexdigest()[:12]
-    cache_dir = Path(tempfile.gettempdir()) / f"tofu-llm-cli-cache-{repo_hash}"
-    for profile in ("release", "debug"):
-        candidate = cache_dir / profile / _BIN_NAME
-        if _is_exec(candidate) and candidate.stat().st_mtime >= sources_mtime:
-            _cached_auto_bin = str(candidate)
+    if _cached_auto_bin:
+        if _is_fresh(Path(_cached_auto_bin), sources_mtime):
             return _cached_auto_bin
-    env = dict(os.environ)
-    env.update(CARGO_TARGET_DIR=str(cache_dir))
-    proc = subprocess.run(
-        [
-            cargo,
-            "build",
-            "--locked",
-            "--offline",
-            "--bin",
-            "tofu-llm-cli",
-        ],
-        cwd=str(_RUST_DIR),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    debug_candidate = cache_dir / "debug" / _BIN_NAME
-    if proc.returncode == 0 and _is_exec(debug_candidate):
-        _cached_auto_bin = str(debug_candidate)
+        _cached_auto_bin = ''
+    cargo = shutil.which('cargo')
+    if not cargo or not (_RUST_DIR / 'Cargo.toml').is_file():
+        return ''
+    repo_hash = hashlib.sha256(str(_RUST_DIR).encode('utf-8')).hexdigest()[:12]
+    cache_dir = Path(tempfile.gettempdir()) / f'tofu-llm-cli-rust-cache-{repo_hash}'
+    fresh = _find_fresh_cached_binary(cache_dir, sources_mtime)
+    if fresh:
+        _cached_auto_bin = fresh
         return _cached_auto_bin
-    logger.warning(
-        "[LlmRustBridge] cargo build failed (rc=%s): %s",
-        proc.returncode,
-        (proc.stderr or "")[-400:],
-    )
-    return ""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_dir / '.tofu-llm-cli-build.lock'
+    debug_candidate = cache_dir / 'debug' / _BIN_NAME
+    with lock_path.open('a+', encoding='utf-8') as lock_file:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            fresh = _find_fresh_cached_binary(cache_dir, sources_mtime)
+            if fresh:
+                _cached_auto_bin = fresh
+                return _cached_auto_bin
+            proc = subprocess.run(
+                [
+                    cargo,
+                    'build',
+                    '--locked',
+                    '--offline',
+                    '--target-dir',
+                    str(cache_dir),
+                    '--bin',
+                    'tofu-llm-cli',
+                ],
+                cwd=str(_RUST_DIR),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0 and _is_exec(debug_candidate):
+                _cached_auto_bin = str(debug_candidate)
+                return _cached_auto_bin
+            return ''
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def resolve_cli_bin() -> str:
-    """Resolve the pure-Rust `tofu-llm-cli` executable path."""
+    """Resolve the pure-Rust `tofu-llm-cli` executable path or fail closed."""
     if _explicit_bin:
         p = Path(_explicit_bin).expanduser()
         if _is_exec(p):
             return str(p)
         raise RuntimeError(
-            f"Explicit tofu-llm-cli binary is not executable: {_explicit_bin!r}"
+            f'Explicit tofu-llm-cli binary is not executable: {_explicit_bin!r}'
         )
-    on_path = shutil.which("tofu-llm-cli")
-    if on_path and _is_exec(Path(on_path)):
+    sources_mtime = _rust_sources_mtime()
+    on_path = shutil.which('tofu-llm-cli')
+    if on_path and _is_fresh(Path(on_path), sources_mtime):
         return on_path
+    bundled = _MOD_DIR / '_bin' / _BIN_NAME
     for candidate in (
-        _MOD_DIR / "_bin" / _BIN_NAME,
-        _RUST_DIR / "target" / "release" / _BIN_NAME,
-        _RUST_DIR / "target" / "debug" / _BIN_NAME,
-        _REPO_ROOT / "target" / "release" / _BIN_NAME,
-        _REPO_ROOT / "target" / "debug" / _BIN_NAME,
+        bundled,
+        _RUST_DIR / 'target' / 'release' / _BIN_NAME,
+        _RUST_DIR / 'target' / 'debug' / _BIN_NAME,
+        _REPO_ROOT / 'target' / 'release' / _BIN_NAME,
+        _REPO_ROOT / 'target' / 'debug' / _BIN_NAME,
     ):
-        if _is_exec(candidate):
+        if _is_fresh(candidate, sources_mtime):
             return str(candidate)
     built = _auto_build_cli()
     if built:
         return built
+    if shutil.which('cargo') is None:
+        if on_path and _is_exec(Path(on_path)):
+            return on_path
+        if _is_exec(bundled):
+            return str(bundled)
     raise RuntimeError(
-        "Rust tofu-llm-cli binary not found on PATH or in packages/tofu-llm/target"
+        'Rust tofu-llm-cli binary not found on PATH or in '
+        'packages/tofu-llm/target'
     )
 
 

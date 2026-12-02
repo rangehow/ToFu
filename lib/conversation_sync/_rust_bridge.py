@@ -16,6 +16,11 @@ from __future__ import annotations
 
 import atexit
 from collections.abc import Mapping
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
+import hashlib
 import json
 import math
 import os
@@ -47,14 +52,83 @@ _daemon_proc: subprocess.Popen | None = None
 _daemon_epoch = 0
 _next_req_id = 0
 
-try:
-    import tofu_conversation_sync as native_ext
-except ImportError:
-    native_ext = None
+_REQUIRED_NATIVE_EXT_SYMBOLS: tuple[str, ...] = (
+    "bind_accepted_capabilities",
+    "decode_cancellation",
+    "decode_cursor",
+    "decode_stored_turn_image",
+    "encode_cancellation",
+    "encode_cursor",
+    "encode_sequence_hint",
+    "is_conversation_attempt",
+    "is_lineage_value",
+    "persisted_result_is_conversation_attempt",
+    "public_conversation_settings",
+    "public_execution_fields",
+    "stream_start_cursor",
+    "turn_image_owner_scope",
+)
 
 
 def _is_exec(path: Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
+
+
+def _is_fresh(path: Path, sources_mtime: float) -> bool:
+    if not _is_exec(path):
+        return False
+    if sources_mtime <= 0.0:
+        return True
+    try:
+        return path.stat().st_mtime >= sources_mtime
+    except OSError:
+        return False
+
+
+def _rust_sources_mtime() -> float:
+    latest = 0.0
+    for candidate in (_RUST_DIR / 'Cargo.toml', _RUST_DIR / 'Cargo.lock'):
+        if candidate.is_file():
+            latest = max(latest, candidate.stat().st_mtime)
+    src_dir = _RUST_DIR / 'src'
+    if src_dir.is_dir():
+        for path in src_dir.rglob('*.rs'):
+            latest = max(latest, path.stat().st_mtime)
+    return latest
+
+
+def _select_native_ext(mod: Any) -> Any:
+    """Accept an installed PyO3 wheel only when it exposes all current symbols and is fresh."""
+    if mod is None:
+        return None
+    if not all(hasattr(mod, sym) for sym in _REQUIRED_NATIVE_EXT_SYMBOLS):
+        return None
+    sources_mtime = _rust_sources_mtime()
+    if sources_mtime > 0.0 and shutil.which("cargo") is not None:
+        ext_file = getattr(mod, "__file__", None)
+        if ext_file:
+            try:
+                if Path(ext_file).stat().st_mtime < sources_mtime:
+                    return None
+            except OSError:
+                return None
+    return mod
+
+
+try:
+    import tofu_conversation_sync as _imported_native_ext
+except ImportError:
+    _imported_native_ext = None
+
+native_ext = _select_native_ext(_imported_native_ext)
+
+
+def _find_fresh_cached_binary(cache_dir: Path, sources_mtime: float) -> str:
+    for profile in ('release', 'debug'):
+        candidate = cache_dir / profile / _BIN_NAME
+        if _is_fresh(candidate, sources_mtime):
+            return str(candidate)
+    return ''
 
 
 def set_cli_bin(path: str | os.PathLike[str] | None) -> None:
@@ -67,64 +141,91 @@ def set_cli_bin(path: str | os.PathLike[str] | None) -> None:
 
 def _auto_build_cli() -> str:
     global _cached_auto_bin
-    if _cached_auto_bin and _is_exec(Path(_cached_auto_bin)):
+    sources_mtime = _rust_sources_mtime()
+    if _cached_auto_bin:
+        if _is_fresh(Path(_cached_auto_bin), sources_mtime):
+            return _cached_auto_bin
+        _cached_auto_bin = ''
+    cargo = shutil.which('cargo')
+    if not cargo or not (_RUST_DIR / 'Cargo.toml').is_file():
+        return ''
+    repo_hash = hashlib.sha256(str(_RUST_DIR).encode('utf-8')).hexdigest()[:12]
+    cache_dir = Path(tempfile.gettempdir()) / f'tofu-conversation-sync-cli-rust-cache-{repo_hash}'
+    fresh = _find_fresh_cached_binary(cache_dir, sources_mtime)
+    if fresh:
+        _cached_auto_bin = fresh
         return _cached_auto_bin
-    cargo = shutil.which("cargo")
-    if not cargo or not (_RUST_DIR / "Cargo.toml").is_file():
-        return ""
-    cache_dir = Path(tempfile.gettempdir()) / "tofu-conversation-sync-cli-rust-cache"
-    candidate = cache_dir / "release" / _BIN_NAME
-    if _is_exec(candidate):
-        _cached_auto_bin = str(candidate)
-        return _cached_auto_bin
-    debug_candidate = cache_dir / "debug" / _BIN_NAME
-    if _is_exec(debug_candidate):
-        _cached_auto_bin = str(debug_candidate)
-        return _cached_auto_bin
-    env = dict(os.environ)
-    env["CARGO_TARGET_DIR"] = str(cache_dir)
-    proc = subprocess.run(
-        [
-            cargo, "build", "--locked", "--offline", "--no-default-features",
-            "--bin", "tofu-conversation-sync-cli",
-        ],
-        cwd=str(_RUST_DIR),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode == 0 and _is_exec(debug_candidate):
-        _cached_auto_bin = str(debug_candidate)
-        return _cached_auto_bin
-    return ""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_dir / '.tofu-conversation-sync-cli-build.lock'
+    debug_candidate = cache_dir / 'debug' / _BIN_NAME
+    with lock_path.open('a+', encoding='utf-8') as lock_file:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            fresh = _find_fresh_cached_binary(cache_dir, sources_mtime)
+            if fresh:
+                _cached_auto_bin = fresh
+                return _cached_auto_bin
+            proc = subprocess.run(
+                [
+                    cargo,
+                    'build',
+                    '--locked',
+                    '--offline',
+                    '--no-default-features',
+                    '--target-dir',
+                    str(cache_dir),
+                    '--bin',
+                    'tofu-conversation-sync-cli',
+                ],
+                cwd=str(_RUST_DIR),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0 and _is_exec(debug_candidate):
+                _cached_auto_bin = str(debug_candidate)
+                return _cached_auto_bin
+            return ''
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def resolve_cli_bin() -> str:
-    """Resolve the pure-Rust `tofu-conversation-sync-cli` executable path."""
+    """Resolve the pure-Rust `tofu-conversation-sync-cli` executable path or fail closed."""
     if _explicit_bin:
         p = Path(_explicit_bin).expanduser()
         if _is_exec(p):
             return str(p)
         raise RuntimeError(
-            f"Explicit tofu-conversation-sync-cli binary is not executable: {_explicit_bin!r}"
+            f'Explicit tofu-conversation-sync-cli binary is not executable: {_explicit_bin!r}'
         )
-    on_path = shutil.which("tofu-conversation-sync-cli")
-    if on_path and _is_exec(Path(on_path)):
+    sources_mtime = _rust_sources_mtime()
+    on_path = shutil.which('tofu-conversation-sync-cli')
+    if on_path and _is_fresh(Path(on_path), sources_mtime):
         return on_path
+    bundled = _PKG_DIR / '_bin' / _BIN_NAME
     for candidate in (
-        _PKG_DIR / "_bin" / _BIN_NAME,
-        _RUST_DIR / "target" / "release" / _BIN_NAME,
-        _RUST_DIR / "target" / "debug" / _BIN_NAME,
+        bundled,
+        _RUST_DIR / 'target' / 'release' / _BIN_NAME,
+        _RUST_DIR / 'target' / 'debug' / _BIN_NAME,
+        _REPO_ROOT / 'target' / 'release' / _BIN_NAME,
+        _REPO_ROOT / 'target' / 'debug' / _BIN_NAME,
     ):
-        if _is_exec(candidate):
+        if _is_fresh(candidate, sources_mtime):
             return str(candidate)
     built = _auto_build_cli()
     if built:
         return built
+    if shutil.which('cargo') is None:
+        if on_path and _is_exec(Path(on_path)):
+            return on_path
+        if _is_exec(bundled):
+            return str(bundled)
     raise RuntimeError(
-        "Rust tofu-conversation-sync-cli binary not found on PATH or in "
-        "packages/tofu-conversation-sync/target"
+        'Rust tofu-conversation-sync-cli binary not found on PATH or in '
+        'packages/tofu-conversation-sync/target'
     )
 
 

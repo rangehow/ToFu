@@ -23,6 +23,7 @@ import requests
 from lib.http_transport.outbound import RoutingHTTPAdapter, managed_session
 from lib.http_transport.connection_setup import connection_http_adapter
 
+from lib._core_lib_rust_bridge import call as _rust_call
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -34,22 +35,7 @@ class SafeFetchError(RuntimeError):
 
 def ip_is_public(ip_string: str) -> bool:
     """Return whether an address is suitable for an untrusted public fetch."""
-    try:
-        ip = ipaddress.ip_address(ip_string)
-    except ValueError as exc:
-        logger.debug('[SafeFetch] invalid IP address %r: %s', ip_string, exc)
-        return False
-    mapped = getattr(ip, 'ipv4_mapped', None)
-    if mapped is not None:
-        ip = mapped
-    return not (
-        not ip.is_global
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+    return bool(_rust_call('safe_fetch.ip_is_public', {'ip': str(ip_string or '')}))
 
 
 def _allowed_hosts(env_name: str) -> set[str]:

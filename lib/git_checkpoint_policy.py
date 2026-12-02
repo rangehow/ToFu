@@ -20,6 +20,7 @@ import subprocess
 import time
 from typing import Callable
 
+from lib._core_lib_rust_bridge import RustRpcError, call as _rust_call
 from lib.git_runtime import git_executable
 
 
@@ -28,24 +29,13 @@ FORBIDDEN_CHECKPOINT_PARTS = frozenset({
     '.pytest_cache', '.ruff_cache', '.tofu_trash', '__pycache__',
     'node_modules',
 })
-
-# Prefix forms of the same refusal. project_dispatch.scope fences every
-# '.tofu*' segment at any depth for every grant, so a checkpoint that admitted
-# one could never publish.
 FORBIDDEN_CHECKPOINT_PREFIXES = ('.tofu',)
-# Credential names project_dispatch.scope also refuses for every grant. A
-# publication-bound task checkpoint refuses them so it can never mint an
-# unpublishable tree; a local linear checkpoint leaves them to
-# semantic_gate_paths, which requires a project gate for any '.env*' change.
 PUBLICATION_CREDENTIAL_PARTS = frozenset({'.env'})
 PUBLICATION_CREDENTIAL_PREFIXES = ('.env.',)
-
-# Root-owned runtime/reconstructible trees. A nested source package stays legal.
 FORBIDDEN_CHECKPOINT_ROOTS = frozenset({
     '.eval-runs', 'abtest_workdir', 'data', 'eval-runs',
     'evaluation_results', 'logs', 'output', 'swebench_workdir', 'uploads',
 })
-
 PROJECT_GATE_REQUIRED_SUFFIXES = frozenset({
     '.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.rs', '.go',
     '.java', '.kt', '.swift', '.rb', '.php', '.ini', '.cfg', '.env',
@@ -56,77 +46,38 @@ PROJECT_GATE_REQUIRED_SUFFIXES = frozenset({
 
 def normalize_checkpoint_path(path: str) -> str:
     """Return one repository-relative path in canonical slash form."""
-    normalized = str(path or '').replace('\\', '/').strip('/')
-    while normalized.startswith('./'):
-        normalized = normalized[2:]
-    return normalized
+    return str(_rust_call('gcp.normalize_checkpoint_path', {'path': str(path or '')}))
 
 
 def forbidden_checkpoint_paths(paths: list[str], *,
                                publication_bound: bool = False) -> list[str]:
-    """Return generated, dependency, runtime or credential paths that may not land.
-
-    ``publication_bound`` additionally refuses the credential names the
-    publication fence rejects for every grant, so a task checkpoint destined for
-    publication cannot carry a path that could never land.
-    """
-    refused: list[str] = []
-    for raw in paths:
-        normalized = normalize_checkpoint_path(raw)
-        parts = tuple(part for part in normalized.split('/') if part)
-        def metadata(part: str) -> bool:
-            name = part.lower()
-            return (name in FORBIDDEN_CHECKPOINT_PARTS
-                    or name.startswith(FORBIDDEN_CHECKPOINT_PREFIXES)
-                    or (publication_bound and (
-                        name in PUBLICATION_CREDENTIAL_PARTS
-                        or name.startswith(PUBLICATION_CREDENTIAL_PREFIXES))))
-        if (
-            not normalized
-            or (parts and parts[0] in FORBIDDEN_CHECKPOINT_ROOTS)
-            or any(metadata(part) for part in parts)
-            or normalized.endswith(('.pyc', '.pyo'))
-            or normalized.startswith('data/integration/worktrees/')
-        ):
-            refused.append(raw)
-    return refused[:64]
+    """Return generated, dependency, runtime or credential paths that may not land."""
+    return list(_rust_call('gcp.forbidden_checkpoint_paths', {
+        'paths': [str(p) for p in paths],
+        'publication_bound': bool(publication_bound),
+    }))
 
 
 def semantic_gate_paths(paths: list[str]) -> list[str]:
     """Return changed paths whose suffix requires a semantic project gate."""
-    return [path for path in paths
-            if Path(normalize_checkpoint_path(path)).suffix.lower()
-            in PROJECT_GATE_REQUIRED_SUFFIXES
-            or Path(normalize_checkpoint_path(path)).name.lower()
-            in {'dockerfile', 'makefile', 'gnumakefile'}
-            or Path(normalize_checkpoint_path(path)).name.lower().startswith('.env')]
+    return list(_rust_call('gcp.semantic_gate_paths', {
+        'paths': [str(p) for p in paths],
+    }))
 
 
-# Collection's names for the same refusal set. Staging withholds these names
-# before Git reads them (``managed_repository.checkpoint_credential_paths``);
-# the fence still owns refusal of anything already committed. Aliased, not
-# duplicated: collection and the fence must agree, or a checkpoint could mint a
-# tree that publication would never take.
 HARNESS_METADATA_PREFIXES = FORBIDDEN_CHECKPOINT_PREFIXES
 CHECKPOINT_METADATA_PARTS = PUBLICATION_CREDENTIAL_PARTS
 CHECKPOINT_METADATA_PREFIXES = PUBLICATION_CREDENTIAL_PREFIXES
 
 
-def _named_path(path: str, parts: frozenset, prefixes: tuple[str, ...]) -> bool:
-    return any(name in parts or name.startswith(prefixes)
-               for name in (part.lower() for part in normalize_checkpoint_path(path).split('/')
-                            if part))
-
-
 def checkpoint_harness_path(path: str) -> bool:
     """Whether PATH is the harness's own metadata, which is never checkpoint content."""
-    return _named_path(path, frozenset(), HARNESS_METADATA_PREFIXES)
+    return bool(_rust_call('gcp.checkpoint_harness_path', {'path': str(path or '')}))
 
 
 def checkpoint_metadata_path(path: str) -> bool:
     """Whether PATH names harness metadata or a credential at any depth."""
-    return (checkpoint_harness_path(path)
-            or _named_path(path, CHECKPOINT_METADATA_PARTS, CHECKPOINT_METADATA_PREFIXES))
+    return bool(_rust_call('gcp.checkpoint_metadata_path', {'path': str(path or '')}))
 
 
 class GatePolicyError(RuntimeError):
@@ -296,13 +247,12 @@ def unrelated_publication_refs(git: GitRunner, head_sha: str) -> dict[str, str]:
                   *PUBLICATION_REFS])
     if listed.returncode:
         raise PublicationRefError('Cannot list publication refs')
-    present = {}
-    for line in listed.stdout.splitlines():
-        name, _, sha = line.partition(' ')
-        if name in PUBLICATION_REFS:  # for-each-ref also matches name/ children
-            if not _OBJECT_ID.fullmatch(sha):
-                raise PublicationRefError(f'Cannot resolve {name}')
-            present[name] = sha
+    try:
+        present = dict(_rust_call('gcp.parse_publication_refs', {'stdout': listed.stdout}))
+    except RustRpcError as exc:
+        if exc.error_type == 'PublicationRefError':
+            raise PublicationRefError(exc.message) from None
+        raise
     unrelated = {}
     for name, sha in present.items():
         base = git(['merge-base', head_sha, sha])

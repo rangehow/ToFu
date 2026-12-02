@@ -1,0 +1,42 @@
+[package]
+name = "tofu-core-lib"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust top-level lib domain engine (turn projection/timeline/patch, cost/telemetry/trajectory, network/proxy/auth, queue/approval/observability, git-checkpoint/integration/benchmark, vault/API/utils) with CLI & persistent JSONL daemon for Tofu (Phase 5 Wave 12F)"
+publish = false
+
+# Standalone pure-Rust crate (never joins the root Cargo workspace).
+[workspace]
+
+[lib]
+name = "tofu_core_lib"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-core-lib-cli"
+path = "src/bin/tofu_core_lib_cli.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+crc32fast = "1.5"
+flate2 = "1.1"
+hex = "0.4"
+hmac = "0.12"
+indexmap = { version = "2", features = ["serde"] }
+percent-encoding = "2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+subtle = "2"
+url = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

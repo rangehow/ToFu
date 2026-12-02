@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 
+from lib._core_lib_rust_bridge import call as _rust_call
 from lib.agent_core.storage_errors import StorageError
 from lib.artifacts.core import create_artifact, get_artifact, ArtifactNotFoundError
 from lib.conversations.repository import get_conversation
@@ -128,94 +129,21 @@ def validate_rich(payload, *, conv_id, user_id):
     owned_conversation(conv_id, user_id)
     from lib.response_surfaces.validation import validate_surface_semantics
     validate_surface_semantics(payload)
-    ids = set()
     checked_assets = set()
     checked_artifacts = set()
-    def asset_reference(target):
-        if target not in checked_assets:
-            load_asset(target, user_id=user_id, conv_id=conv_id)
-            checked_assets.add(target)
-    def artifact_reference(target):
-        if target in checked_artifacts:
-            return
-        row = get_artifact(target)
-        if row['conv_id'] != conv_id:
-            raise PermissionError('Artifact reference unavailable')
-        owned_conversation(row['conv_id'], user_id)
-        checked_artifacts.add(target)
-    for block in payload['blocks']:
-
-        if block['id'] in ids:
-            raise ValueError('Duplicate block id')
-        ids.add(block['id'])
-        kind = block['type']
-        if kind == 'table' and any(len(row) != len(block['columns']) for row in block['rows']):
-            raise ValueError('Table row width must match columns')
-
-        if kind == 'citations':
-            from urllib.parse import urlsplit
-            if len({source['id'] for source in block['sources']}) != len(block['sources']):
-                raise ValueError('Duplicate citation source id')
-            for source in block['sources']:
-                url = source['url']
-                if not re.match(r'^https?://', url, re.IGNORECASE) or re.search(r'[\s\x00-\x1f\x7f\\\\]', url):
-                    raise ValueError('Citation URL must be an unambiguous HTTP(S) URL')
-                try:
-                    parsed = urlsplit(url)
-                    valid = parsed.hostname and parsed.username is None and parsed.password is None
-                    _ = parsed.port  # Validate malformed and out-of-range ports.
-                except ValueError:
-                    valid = False
-                if not valid:
-                    raise ValueError('Citation URL must have a host without credentials')
-
-        if kind == 'data_chart':
-            series = block['series']
-            points = [point for item in series for point in item['points']]
-            if len({item['id'] for item in series}) != len(series):
-                raise ValueError('Duplicate chart series id')
-            if block['kind'] in ('line', 'scatter') and any('x' not in point for point in points):
-                raise ValueError('Cartesian charts require numeric x coordinates')
-            if block['kind'] in ('bar', 'pie') and any(not point.get('label') for point in points):
-                raise ValueError('Categorical charts require point labels')
-            if block['kind'] == 'pie' and (len(series) != 1 or any(point['value'] < 0 for point in points)
-                                           or sum(point['value'] for point in points) <= 0):
-                raise ValueError('Pie charts require one nonnegative series with a positive total')
-
-        if kind == 'timeline':
-            start, end = block['axis']['start'], block['axis']['end']
-            lane_ids = {lane['id'] for lane in block['lanes']}
-            if not start < end:
-                raise ValueError('Timeline axis start must precede end')
-            if len(lane_ids) != len(block['lanes']):
-                raise ValueError('Duplicate timeline lane id')
-            for lane in block['lanes']:
-                for interval in lane['intervals']:
-                    if not start <= interval['start'] < interval['end'] <= end:
-                        raise ValueError('Timeline interval must be ordered within axis bounds')
-            for marker in block['markers']:
-                if not start <= marker['time'] <= end:
-                    raise ValueError('Timeline marker must be within axis bounds')
-                if 'laneId' in marker and marker['laneId'] not in lane_ids:
-                    raise ValueError('Timeline marker lane unavailable')
-
-        if kind in ('comparison', 'chart'):
-            for metric in block['metrics']:
-                if metric['status'] == 'passed' and 'budget' in metric and (
-                        metric['candidate'] > metric['budget'] if metric['direction'] == 'lower'
-                        else metric['candidate'] < metric['budget']):
-                    raise ValueError('Declared pass contradicts the absolute budget')
-        if kind == 'image_gallery':
-            for image in block['images']:
-                asset_reference(image['id'])
-        if kind == 'artifact_reference':
-            artifact_reference(block['artifactId'])
-        if kind == 'action_panel':
-            for action in block['actions']:
-                if action['kind'].endswith('_asset'):
-                    asset_reference(action['targetId'])
-                else:
-                    artifact_reference(action['targetId'])
+    refs = _rust_call('rich_resp.validate_blocks', {'blocks': payload['blocks']})
+    for kind, target in refs:
+        if kind == 'asset':
+            if target not in checked_assets:
+                load_asset(target, user_id=user_id, conv_id=conv_id)
+                checked_assets.add(target)
+        else:
+            if target not in checked_artifacts:
+                row = get_artifact(target)
+                if row['conv_id'] != conv_id:
+                    raise PermissionError('Artifact reference unavailable')
+                owned_conversation(row['conv_id'], user_id)
+                checked_artifacts.add(target)
     return text
 
 

@@ -37,6 +37,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
+from lib._core_lib_rust_bridge import RustRpcError, call as _rust_call
 from lib.log import audit_log, get_logger
 
 from lib.observability import measure_task_startup
@@ -196,22 +197,11 @@ def task_workspace_roots() -> list[Path]:
 def _checkout_estimate(root: Path, revision: str) -> tuple[int, int]:
     """Bytes and inodes a checkout of REVISION writes: its files and their directories."""
     if not _rev(root, revision + '^{tree}'):
-        return 0, 0  # An unborn branch: the snapshot holds only working files.
+        return 0, 0
     listing = _git(root, ['ls-tree', '-r', '-l', '-z', '--full-tree', revision], check=True,
                    stall_seconds=GIT_STALL_SECONDS).stdout
-    size, files, directories = 0, 0, set()
-    for entry in listing.split('\0'):
-        meta, _tab, path = entry.partition('\t')
-        if not path:
-            continue
-        fields = meta.split()
-        size += int(fields[3]) if fields[3].isdigit() else 0
-        files += 1
-        parent = os.path.dirname(path)
-        while parent and parent not in directories:
-            directories.add(parent)
-            parent = os.path.dirname(parent)
-    return size, files + len(directories)
+    res = _rust_call('ic.parse_ls_tree_estimate', {'stdout': listing})
+    return int(res['size']), int(res['inodes'])
 
 
 def _checkout_root(root: Path, revision: str) -> Path:
@@ -413,9 +403,7 @@ def _short(sha: str) -> str:
 
 
 def _safe_task(task_id: str) -> str:
-    slug = re.sub(r'[^A-Za-z0-9._-]+', '-', task_id).strip('.-')[:48] or 'task'
-    digest = hashlib.sha256(task_id.encode('utf-8')).hexdigest()[:10]
-    return f'{slug}-{digest}'
+    return str(_rust_call('ic.safe_task', {'task_id': str(task_id)}))
 
 
 def _require_user_id(user_id: int) -> int:
@@ -661,29 +649,15 @@ def _ensure_refs(root: Path) -> tuple[str, str]:
 
 
 def _clean_origin(origin: Any) -> dict[str, Any]:
-    """Validate bounded caller-supplied work/conversation provenance.
-
-    Origin is how a workspace row answers "who started this and why" — the
-    automatic work ID, the conversation that owns it, and the creation
-    channel. Keys and values are coerced to short strings so the row stays
-    small.
-    """
+    """Validate bounded caller-supplied work/conversation provenance."""
     if not origin:
         return {}
     if not isinstance(origin, dict):
         raise IntegrationError('origin must be an object')
-    cleaned: dict[str, Any] = {}
-    for key, value in origin.items():
-        k = str(key or '').strip()[:64]
-        if not k:
-            continue
-        if isinstance(value, (list, tuple)):
-            cleaned[k] = [str(v)[:300] for v in value[:64]]
-        elif value is None:
-            continue
-        else:
-            cleaned[k] = str(value)[:300]
-    return cleaned
+    try:
+        return dict(_rust_call('ic.clean_origin', {'origin': origin}, sanitize=True, strict=False))
+    except (RustRpcError, ValueError) as exc:
+        raise IntegrationError(str(exc)) from None
 
 
 def register_workspace(project_path: str, task_id: str, workspace_path: str,
@@ -1247,41 +1221,28 @@ def _borrow_index_stat_cache(workspace: Path, index_path: str, *, cancel=None,
 
 
 def _restore_parent_vite_graph(git, env: dict[str, str], parent: str) -> None:
-    """Keep a captured tree's Vite serving graph at its checkpoint parent.
-
-    ``static/vite`` is rebuilt output: a task worktree's build records its own
-    ``node_modules`` depth and moves content hashes on every source change.
-    Staging that graph would put checkout-local bytes in the task delta, where
-    they can only conflict with the receiving checkout's build. The landing
-    rebuilds the graph from the merged sources (``frontend_refresh``), so the
-    delta carries the parent's graph and never a workspace build.
-    """
+    """Keep a captured tree's Vite serving graph at its checkpoint parent."""
     from lib.project_mod.generated_integration import VITE_GRAPH_ROOT
-    current = [path for path in git(
-        ['ls-files', '-z', '--', VITE_GRAPH_ROOT], env=env).stdout.split('\0') if path]
-    entries = {}
-    if parent:
-        for record in git(['ls-tree', '-r', '-z', parent, '--',
-                           VITE_GRAPH_ROOT]).stdout.split('\0'):
-            if not record:
-                continue
-            meta, path = record.split('\t', 1)
-            mode, kind, oid = meta.split()
-            if kind != 'blob' or mode not in ('100644', '100755', '120000'):
-                raise IntegrationError(
-                    f'Checkpoint Vite graph has an unsupported entry: {path}')
-            entries[path] = (mode, oid)
-    if not current and not entries:
-        return
-    if not parent:
+    current_stdout = git(['ls-files', '-z', '--', VITE_GRAPH_ROOT], env=env).stdout
+    ls_tree_stdout = (
+        git(['ls-tree', '-r', '-z', parent, '--', VITE_GRAPH_ROOT]).stdout
+        if parent else ''
+    )
+    try:
+        plan = _rust_call('ic.restore_vite_graph_plan', {
+            'current_stdout': current_stdout,
+            'ls_tree_stdout': ls_tree_stdout,
+            'parent': str(parent or ''),
+        })
+    except (RustRpcError, RuntimeError) as exc:
+        raise IntegrationError(str(exc)) from None
+    action = plan['action']
+    if action == 'force_remove':
         git(['update-index', '--force-remove', '-z', '--stdin'], env=env,
-            input_text=''.join(path + '\0' for path in current))
-        return
-    zero = '0' * len(parent)
-    records = [f'{entries[path][0]} {entries[path][1]}\t{path}\0' if path in entries
-               else f'0 {zero}\t{path}\0'
-               for path in sorted(set(current) | set(entries))]
-    git(['update-index', '-z', '--index-info'], env=env, input_text=''.join(records))
+            input_text=plan['input_text'])
+    elif action == 'index_info':
+        git(['update-index', '-z', '--index-info'], env=env,
+            input_text=plan['input_text'])
 
 
 def _alternate_index_tree(workspace: Path, parent: str, index_path: str, *,
@@ -1713,16 +1674,8 @@ _CONFLICT_IN_FILE_RE = re.compile(r'merge conflict in (.+)', re.IGNORECASE)
 
 
 def _conflict_files_from(text: str) -> list[str]:
-    """Extract conflicting file paths from merge output (git merge stderr or
-    merge-tree detail). Best-effort; an empty list just means 'unparsed'."""
-    files: list[str] = []
-    for line in (text or '').splitlines():
-        match = _CONFLICT_IN_FILE_RE.search(line)
-        if match:
-            path = match.group(1).strip().strip('"').rstrip('.')
-            if path and path not in files:
-                files.append(path)
-    return files[:64]
+    """Extract conflicting file paths from merge output."""
+    return list(_rust_call('ic.conflict_files_from', {'text': str(text or '')}))
 
 
 def _gate_argv(configured_command: str, old: str, target: str, workspace: Path | None = None) -> list[str]:
@@ -1774,33 +1727,17 @@ def _evaluate_gate_commands(root: Path, old: str, target: str,
         ['diff', '--name-status', '--find-renames',
          '--diff-filter=ACMRD', '-z', old, target],
         check=True)
-    tokens = [token for token in status_cp.stdout.split('\0') if token]
-    changed_entries: list[tuple[str, list[str]]] = []
-    index = 0
-    while index < len(tokens):
-        status = tokens[index]
-        index += 1
-        path_count = 2 if status[:1] in {'R', 'C'} else 1
-        paths = tokens[index:index + path_count]
-        if len(paths) != path_count:
-            return False, 'Git returned a malformed name-status gate payload'
-        index += path_count
-        changed_entries.append((status[:1], paths))
-    all_changed = [
-        path for _status, paths in changed_entries for path in paths
-    ]
-    # Existing forbidden artifacts must be removable. Reject every added or
-    # modified destination, but allow a pure deletion (and a rename out of a
-    # forbidden tree) so historical debt cannot become permanent.
-    forbidden_candidates = [
-        paths[-1] for status, paths in changed_entries if status != 'D'
-    ]
-    forbidden = _forbidden_checkpoint_paths(forbidden_candidates)
+    try:
+        parsed = _rust_call('ic.parse_name_status_z', {'stdout': status_cp.stdout})
+    except (RustRpcError, ValueError) as exc:
+        return False, str(exc)
+    all_changed = list(parsed['all_changed'])
+    forbidden = list(parsed['forbidden'])
     if forbidden:
         return False, (
             'Checkpoint contains forbidden dependency/generated/runtime paths: '
             + ', '.join(forbidden))
-    project_gate_files = semantic_gate_paths(all_changed)
+    project_gate_files = list(parsed['project_gate_files'])
     if project_gate_files and not configured_command:
         return False, (
             'Project integration tests are required for semantic code/config '
@@ -2710,24 +2647,7 @@ def _diffstat(root: Path, old: str, new: str, *, cap: int = 200) -> dict[str, An
         return {'files': [], 'totalFiles': 0, 'adds': 0, 'dels': 0}
     if cp.returncode != 0:
         return {'files': [], 'totalFiles': 0, 'adds': 0, 'dels': 0}
-    files: list[dict[str, Any]] = []
-    adds = dels = 0
-    total = 0
-    for line in cp.stdout.splitlines():
-        parts = line.split('\t')
-        if len(parts) < 3:
-            continue
-        total += 1
-        try:
-            a = int(parts[0]) if parts[0] != '-' else 0
-            d = int(parts[1]) if parts[1] != '-' else 0
-        except ValueError:
-            a = d = 0
-        adds += a
-        dels += d
-        if len(files) < cap:
-            files.append({'path': parts[-1], 'adds': a, 'dels': d})
-    return {'files': files, 'totalFiles': total, 'adds': adds, 'dels': dels}
+    return dict(_rust_call('ic.parse_numstat', {'stdout': cp.stdout, 'cap': int(cap)}))
 
 
 def prune_worktree_metadata(project_path: str, *, user_id: int) -> dict[str, Any]:
@@ -2768,52 +2688,14 @@ def _porcelain(path: Path, timeout: float = 12.0) -> dict[str, Any]:
         return {'modified': 0, 'deleted': 0, 'untracked': 0, 'total': 0,
                 'timedOut': isinstance(exc.__cause__, subprocess.TimeoutExpired),
                 'scanned': False, 'error': str(exc)}
-    modified = deleted = untracked = 0
-    entries = [part for part in cp.stdout.split('\0') if part]
-    index = 0
-    while index < len(entries):
-        entry = entries[index]
-        code = entry[:2]
-        if code == '??':
-            untracked += 1
-        elif 'D' in code:
-            deleted += 1
-        else:
-            modified += 1
-        # In -z form a rename/copy has a second path entry with no status
-        # prefix. It belongs to this record and must not inflate the count.
-        index += 2 if ('R' in code or 'C' in code) else 1
-    return {'modified': modified, 'deleted': deleted, 'untracked': untracked,
-            'total': modified + deleted + untracked, 'timedOut': False,
-            'scanned': True}
+    return dict(_rust_call('ic.parse_porcelain_z', {'stdout': cp.stdout}))
 
 
 def _worktree_inventory(root: Path) -> list[dict[str, Any]]:
     cp = _git(root, ['worktree', 'list', '--porcelain'], stall_seconds=GIT_STALL_SECONDS)
     if cp.returncode != 0:
         return []
-    blocks = [block for block in cp.stdout.split('\n\n') if block.strip()]
-    inventory: list[dict[str, Any]] = []
-    for block in blocks:
-        item: dict[str, Any] = {
-            'path': '', 'head': '', 'branch': '',
-            'detached': False, 'prunable': False,
-        }
-        for line in block.splitlines():
-            key, _sep, value = line.partition(' ')
-            if key == 'worktree':
-                item['path'] = value
-            elif key == 'HEAD':
-                item['head'] = value
-            elif key == 'branch':
-                item['branch'] = value.removeprefix('refs/heads/')
-            elif key == 'detached':
-                item['detached'] = True
-            elif key == 'prunable':
-                item['prunable'] = True
-                item['prunableReason'] = value
-        inventory.append(item)
-    return inventory
+    return list(_rust_call('ic.parse_worktree_inventory', {'stdout': cp.stdout}))
 
 
 def _worktree_count(root: Path) -> tuple[int, int]:
@@ -3102,18 +2984,10 @@ def _resolve_writer_task_id(
     except Exception as exc:
         logger.warning('[Integration] status_rows failed for tool executor: %s', exc)
         return '', f'Error: could not read integration state: {exc}'
-    owned = [r for r in rows
-             if r.get('state') in _ACTIVE_WRITER_STATES
-             and str((r.get('origin') or {}).get('convId') or '') == conv_id]
-    if len(owned) == 1:
-        return str(owned[0]['task_id']), ''
-    if not owned:
-        return '', ('Error: this conversation owns no active isolated workspace. '
-                    'These tools are only for an execution started in an isolated '
-                    'workspace; pass its work ID (pw_…) explicitly if needed.')
-    ids = ', '.join(str(r['task_id']) for r in owned)
-    return '', (f'Error: ambiguous — this conversation owns {len(owned)} active '
-                f'isolated workspaces ({ids}). Pass task_id explicitly.')
+    res = _rust_call('ic.resolve_writer_task_id', {
+        'rows': rows, 'conv_id': str(conv_id),
+    }, sanitize=True, strict=False)
+    return str(res['task_id']), str(res['error'])
 
 
 def execute_integration_tool(fn_name: str, fn_args: dict, *,

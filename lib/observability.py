@@ -15,7 +15,6 @@ import asyncio
 import inspect
 import logging
 import math
-import re
 import threading
 import time
 import weakref
@@ -23,12 +22,13 @@ from bisect import bisect_left
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
-from itertools import accumulate, groupby
+from itertools import accumulate
 
 from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, AsyncIterator, Iterable
 
+from lib._core_lib_rust_bridge import call as _rust_call
 from lib.log import get_logger
 
 
@@ -94,38 +94,17 @@ _TASK_PHASE_OUTCOMES = frozenset({'success', 'error', 'deferred'})
 _EXECUTION_RESOURCE_DISPOSITIONS = frozenset({
     'released', 'deferred', 'failed',
 })
-_LABEL_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f]")
-
-_DYNAMIC_SEGMENT = re.compile(
-    r'^(?:\d+|[0-9a-f]{8,}|[A-Za-z0-9_-]{16,})$', re.IGNORECASE)
-
-
 def _bounded(value: Any, *, fallback: str = 'unknown', limit: int = 96) -> str:
-    text = str(value or fallback).strip()
-    if not text:
-        text = fallback
-    # Prometheus escaping happens at rendering.  Drop control characters here
-    # so labels remain one logical value even when fed hostile provider names.
-    # Replacement preserves character count, so bounded prefixes are sufficient.
-    return _LABEL_CONTROL_CHARACTERS.sub(' ', text[:limit])
+    return str(_rust_call('obs.bounded', {
+        'value': value, 'fallback': str(fallback), 'limit': int(limit),
+    }, sanitize=True, strict=False))
 
 
 def normalize_route_template(value: Any) -> str:
-    """Return a bounded-cardinality route label.
-
-    Prefer Quart's matched rule (``/api/tasks/<task_id>``).  The fallback is
-    intentionally lossy: identifier-looking path segments collapse to
-    ``<id>`` and all static assets collapse to one template.
-    """
-    path = _bounded(value, fallback='unmatched', limit=180).split('?', 1)[0]
-    if path.startswith('/static/'):
-        return '/static/<path>'
-    if path in ('', '/'):
-        return path or '/'
-    parts = []
-    for segment in path.split('/'):
-        parts.append('<id>' if _DYNAMIC_SEGMENT.match(segment or '') else segment)
-    return _bounded('/'.join(parts), fallback='unmatched', limit=140)
+    """Return a bounded-cardinality route label (pure-Rust backed)."""
+    return str(_rust_call('obs.normalize_route_template', {
+        'value': value,
+    }, sanitize=True, strict=False))
 
 
 def route_template_for_request(req: Any) -> str:
@@ -379,25 +358,22 @@ logger.addFilter(_PairedAnchorEvidence())
 
 def _admit_phase_identity(fields: dict, identity) -> None:
     """Copy bounded identifiers that exist; a blank one stays absent."""
-    for key in ('conversation_id', 'turn_id', 'attempt_id', 'task_id', 'user_id'):
-        value = (identity or {}).get(key)
-        if isinstance(value, (str, int)) and not isinstance(value, bool):
-            text = str(value).strip()
-            if text:
-                fields[key] = _bounded(text, limit=128)
+    if not identity:
+        return
+    updated = _rust_call('obs.admit_phase_identity', {
+        'fields': fields, 'identity': dict(identity) if isinstance(identity, dict) else identity,
+    }, sanitize=True, strict=False)
+    fields.clear()
+    fields.update(updated)
 
 
 def _admit_phase_details(details) -> dict:
     """Closed detail keys only: short labels and finite durations."""
-    admitted = {}
-    for key, value in (details or {}).items():
-        if key not in _TASK_STARTUP_DETAILS or isinstance(value, bool):
-            continue
-        if isinstance(value, str):
-            admitted[key] = _bounded(value, limit=32)
-        elif isinstance(value, (int, float)) and math.isfinite(value):
-            admitted[key] = round(float(value), 3)
-    return admitted
+    if not details:
+        return {}
+    return dict(_rust_call('obs.admit_phase_details', {
+        'details': dict(details) if isinstance(details, dict) else details,
+    }, sanitize=True, strict=False))
 
 
 def _phase_anchor(log_format, stage, boundary, fields, observed_at_ms=None, **values):
@@ -1155,106 +1131,32 @@ def record_executor_idle_retirement(pool: str, resident_threads: int) -> None:
     )
 
 
-_HELP = {
-    'tofu_http_requests_total': 'HTTP requests grouped by method, route template and status.',
-    'tofu_http_request_duration_seconds': 'HTTP request duration in seconds.',
-    'tofu_event_loop_lag_seconds': 'Latest measured event-loop scheduling lag.',
-    'tofu_runtime_probe_failures_total': 'Best-effort runtime host probe failures.',
-    'tofu_cgroup_relief_attempts_total': 'Process-local memory relief passes.',
-    'tofu_cgroup_relief_reclaimed_bytes_total': 'Observed bytes reclaimed during memory relief.',
-    'tofu_cgroup_relief_reclaimed_bytes_latest': 'Latest observed bytes reclaimed during memory relief.',
-    'tofu_cgroup_relief_cache_entries_dropped_total': 'TTL cache entries dropped by memory relief.',
-    'tofu_cgroup_relief_log_files_advised_total': 'Log files given a DONTNEED page-cache hint.',
-    'tofu_cgroup_relief_log_bytes_advised_total': 'Apparent log bytes covered by DONTNEED hints.',
-    'tofu_cgroup_relief_duration_seconds': 'Memory relief pass duration in seconds.',
-    'tofu_task_queue_wait_seconds': 'Task queue wait before a worker starts.',
-    'tofu_task_startup_stage_seconds': 'Conversation executor startup stage duration.',
-    'tofu_llm_first_token_seconds': 'LLM time to first token.',
-    'tofu_llm_route_selection_seconds': 'Dispatcher slot selection, including dispatcher-lock wait.',
-    'tofu_llm_tasks_total': 'Terminal LLM tasks by bounded outcome.',
-    'tofu_llm_total_duration_seconds': 'End-to-end LLM task duration.',
-    'tofu_llm_api_rounds': 'Model API rounds per terminal task.',
-    'tofu_llm_context_tokens': 'Context tokens consumed per terminal task.',
-    'tofu_llm_estimated_cost_usd': 'Estimated USD cost per terminal task.',
-    'tofu_llm_context_tokens_total': 'Context tokens consumed by LLM tasks.',
-    'tofu_llm_cache_read_tokens_total': 'Cached prompt tokens read by LLM tasks.',
-    'tofu_llm_output_tokens_total': 'Output tokens produced by LLM tasks.',
-    'tofu_llm_estimated_cost_usd_total': 'Estimated USD cost of LLM tasks.',
-    'tofu_llm_cache_hit_tasks_total': 'LLM tasks with at least one cached token.',
-    'tofu_stream_connections_total': 'SSE and WebSocket connections opened.',
-    'tofu_stream_connections_active': 'Currently open SSE and WebSocket connections.',
-    'tofu_stream_disconnects_total': 'Stream connection terminal outcomes.',
-    'tofu_stream_replayed_events_total': 'Events replayed after reconnect.',
-    'tofu_stream_admission_total': 'Bounded stream admission and ownership decisions.',
-    'tofu_task_registry_evictions_total': 'Tasks removed from an in-process registry.',
-    'tofu_task_event_evictions_total': 'Task replay events removed at the retention limit.',
-    'tofu_execution_sessions_started_total': 'Resource-owning execution sessions started.',
-    'tofu_execution_sessions_active': 'Active execution sessions by monotonic phase.',
-    'tofu_execution_sessions_terminal_total': 'Execution terminal outcomes and invariant verdicts.',
-    'tofu_execution_session_duration_seconds': 'Execution lifetime through terminal resource settlement.',
-    'tofu_execution_resource_releases_total': 'Execution resources released, deferred to recovery, or failed.',
-    'tofu_execution_deadlines_total': 'Execution deadlines that requested owner cancellation.',
-    'tofu_executor_workers': 'Configured executor worker capacity.',
-    'tofu_executor_resident_threads': 'Currently materialized executor worker threads.',
-    'tofu_executor_active': 'Executor jobs currently running.',
-    'tofu_executor_queued': 'Executor jobs waiting to start.',
-    'tofu_executor_abandoned': 'Wedged executor jobs quarantined behind replacement workers.',
-    'tofu_executor_rejected_total': 'Executor submissions rejected before acceptance.',
-    'tofu_executor_rejection_reasons_total': 'Executor submission refusals grouped by bounded reason.',
-    'tofu_executor_abandonments_total': 'Wedged executor jobs grouped by bounded recovery outcome.',
-    'tofu_executor_queue_wait_seconds': 'Executor queue wait before work starts.',
-    'tofu_executor_idle_retirements_total': 'Idle executor generations retired.',
-    'tofu_executor_idle_retired_threads_total': 'Worker threads released by idle retirement.',
-    'tofu_background_jobs_started_total': 'Owned process-local background jobs started.',
-    'tofu_background_jobs_active': 'Owned process-local background jobs currently active.',
-    'tofu_background_jobs_completed_total': 'Owned background job terminal outcomes.',
-    'tofu_background_job_duration_seconds': 'Owned background job duration in seconds.',
-}
-
-
-def _escape(value: str) -> str:
-    return value.replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ')
-
-
-def _label_text(labels: tuple[tuple[str, str], ...]) -> str:
-    if not labels:
-        return ''
-    return '{' + ','.join(f'{key}="{_escape(value)}"' for key, value in labels) + '}'
-
-
 def prometheus_lines() -> list[str]:
-    """Render a consistent snapshot in Prometheus text format."""
+    """Render a consistent snapshot in Prometheus text format (pure-Rust backed)."""
     with _EXECUTOR_SCRAPE_LOCK:
         _publish_executor_observations()
         counters, gauges, histograms = _STORE.snapshot()
-    lines: list[str] = []
-    counter_names = {key[0] for key in counters}
-    scalar_values = {key: value for key, value in gauges.items()
-                     if key[0] not in counter_names}
-    scalar_values.update(counters)
-    for name, samples in groupby(
-            sorted(scalar_values.items()), key=lambda item: item[0][0]):
-        metric_type = 'counter' if name in counter_names else 'gauge'
-        lines.extend((f'# HELP {name} {_HELP.get(name, name)}',
-                      f'# TYPE {name} {metric_type}'))
-        for (_, labels), value in samples:
-            lines.append(f'{name}{_label_text(labels)} {value}')
-
-    for name, samples in groupby(
-            sorted(histograms.items()), key=lambda item: item[0][0]):
-        lines.extend((f'# HELP {name} {_HELP.get(name, name)}',
-                      f'# TYPE {name} histogram'))
-        for (_, labels), state in samples:
-            label_text = _label_text(labels)
-            bucket_prefix = label_text[:-1] + ',' if labels else '{'
-            for upper, count in zip(state['buckets'], state['counts']):
-                lines.append(
-                    f'{name}_bucket{bucket_prefix}le="{upper}"}} {count}')
-            lines.append(f'{name}_bucket{bucket_prefix}le="+Inf"}} '
-                         f'{state["count"]}')
-            lines.append(f'{name}_sum{label_text} {state["sum"]}')
-            lines.append(f'{name}_count{label_text} {state["count"]}')
-    return lines
+    return list(_rust_call('obs.render_prometheus_lines', {
+        'counters': [
+            {'name': name, 'labels': [[k, v] for k, v in labels], 'value': float(val)}
+            for (name, labels), val in counters.items()
+        ],
+        'gauges': [
+            {'name': name, 'labels': [[k, v] for k, v in labels], 'value': float(val)}
+            for (name, labels), val in gauges.items()
+        ],
+        'histograms': [
+            {
+                'name': name,
+                'labels': [[k, v] for k, v in labels],
+                'buckets': list(st['buckets']),
+                'counts': list(st['counts']),
+                'sum': float(st['sum']),
+                'count': int(st['count']),
+            }
+            for (name, labels), st in histograms.items()
+        ],
+    }, sanitize=True, strict=False))
 
 
 def reset_for_tests() -> None:

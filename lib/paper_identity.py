@@ -1,14 +1,8 @@
-"""Dependency-light paper identity and storage paths.
+"""Dependency-light paper identity and storage paths (pure-Rust backed)."""
 
-This module deliberately lives outside the eager ``lib.paper`` package so
-identity and path consumers do not import PDF, OCR, or LLM runtimes. It is the
-single import path for paper hashes and paper storage directories.
-"""
-
-import hashlib
 import os
-import re
 
+from lib._core_lib_rust_bridge import call as _rust_call
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -27,26 +21,18 @@ os.makedirs(PAPER_IMG_DIR, exist_ok=True)
 
 
 def _paper_hash(text):
-    """Canonical content identity: SHA-256 of stripped text, shortened to 32."""
     if not text:
         return ''
-    text = text.strip()
-    if not text:
-        return ''
-    return hashlib.sha256(text.encode('utf-8')).hexdigest()[:32]
+    return str(_rust_call('paper.hash', {'text': str(text)}))
 
 
 def _safe_hash_dir(phash):
-    """Return a validated hexadecimal paper identity or ``None``."""
     if not phash or not isinstance(phash, str):
         return None
-    if not re.fullmatch(r'[a-f0-9]{8,64}', phash):
-        return None
-    return phash
+    return _rust_call('paper.safe_hash_dir', {'phash': phash})
 
 
 def resolve_paper_hash(client_hash, text):
-    """Prefer a valid ingest-minted identity; otherwise derive from text."""
     phash = _safe_hash_dir((client_hash or '').strip())
     return phash if phash else _paper_hash(text)
 

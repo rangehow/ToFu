@@ -1,68 +1,4 @@
-"""lib/auth_sources.py — Per-domain authenticated-fetch source store.
-
-Some sites (Xiaohongshu / RED, Weibo, Zhihu, …) serve a login wall to
-anonymous server-side requests: a plain HTTP GET returns an SPA shell, not
-content, and their anti-bot signing rotates too fast to reimplement. The
-only robust way to read them server-side is to replay a *logged-in browser
-session* — i.e. drive Playwright with the user's own cookies (and, when the
-host bans datacenter IPs, an optional proxy).
-
-This module is the persistence + lookup layer for those per-domain
-credentials. It is deliberately generic: Xiaohongshu is merely the first
-entry. The fetch pipeline (``tofu_search.fetch``, via the chatui auth-source
-provider seam) calls :func:`match_source`
-for every URL; when an *enabled* source matches the host, the request is
-routed through ``tofu_search.fetch.playwright_pool`` ``fetch_authenticated``
-with the stored cookies + proxy instead of the anonymous path.
-
-Persistence
------------
-``data/config/auth_sources.json`` via :mod:`lib.json_store` (atomic, locked)::
-
-    {
-      "version": 1,
-      "sources": [
-        {
-          "domain":     "xiaohongshu.com",   # bare registrable host (no scheme)
-          "label":      "Xiaohongshu",
-          "enabled":    true,
-          "cookies":    [{"name": "web_session", "value": "…",
-                          "domain": ".xiaohongshu.com", "path": "/"}],
-          "proxy":      "http://user:pass@host:port",   # optional, '' = none
-          "updated_at": 1701000000.0
-        }
-      ]
-    }
-
-Cookies are stored in Playwright's cookie shape. Operators normally supply them
-as a ``{cookie_name: value}`` mapping — the Settings UI renders one labelled
-input per cookie declared in :data:`DEFAULT_SOURCES` (see
-:func:`cookies_from_fields`), so there is no delimiter syntax for a user to get
-wrong. Two other paths remain: a raw ``Cookie:`` header copied from devtools
-(:func:`parse_cookie_header`) and the interactive-login flow's
-``storage_state`` (:func:`cookies_from_storage_state`).
-
-Security
---------
-Cookie *values* are session secrets. They live in plaintext on disk (the
-fetch path needs them) under ``data/config/`` — which ``export.py`` already
-excludes wholesale — and the public listing (:func:`list_sources`) never
-echoes a value back, only a count + ``updated_at``.
-
-Public API
-----------
-  list_sources()                         → list[dict]   (redacted, no values)
-  get_source(domain)                     → dict | None  (FULL, incl. cookies)
-  match_source(url)                      → dict | None  (FULL; enabled only)
-  upsert_source(domain, **fields)        → dict         (redacted)
-  set_enabled(domain, enabled)           → bool
-  delete_source(domain)                  → bool
-  parse_cookie_header(raw, domain)       → list[dict]
-  cookies_from_fields(mapping, domain)   → list[dict]
-  cookies_from_storage_state(state, …)   → list[dict]
-  source_spec(domain) / source_fields(domain)
-  missing_required_fields(cookies, domain) → list[str]
-"""
+"""lib/auth_sources.py — Per-domain authenticated-fetch source store (pure-Rust backed)."""
 
 from __future__ import annotations
 
@@ -72,9 +8,10 @@ import time
 from typing import Optional
 from urllib.parse import urlparse
 
+from lib._core_lib_rust_bridge import RustRpcError, call as _rust_call
 from lib.config_dir import config_path
-from lib.json_store import read_json, update_json_atomic
 from lib.error_envelope import BadRequest
+from lib.json_store import read_json, update_json_atomic
 from lib.log import audit_log, get_logger
 from lib.ttl_cache import TTLCache
 from runtime_guards import resolve_resource_budget
@@ -82,21 +19,11 @@ from runtime_guards import resolve_resource_budget
 logger = get_logger(__name__)
 
 __all__ = [
-    'list_sources',
-    'get_source',
-    'match_source',
-    'upsert_source',
-    'set_enabled',
-    'delete_source',
-    'parse_cookie_header',
-    'cookies_from_storage_state',
-    'cookies_from_fields',
-    'source_spec',
-    'source_fields',
-    'missing_required_fields',
-    'normalize_domain',
-    'invalidate_cache',
-    'live_session_status',
+    'list_sources', 'get_source', 'match_source', 'upsert_source',
+    'set_enabled', 'delete_source', 'parse_cookie_header',
+    'cookies_from_storage_state', 'cookies_from_fields',
+    'source_spec', 'source_fields', 'missing_required_fields',
+    'normalize_domain', 'invalidate_cache', 'live_session_status',
     'DEFAULT_SOURCES',
 ]
 
@@ -106,271 +33,125 @@ _STORE_VERSION = 1
 _lock = threading.RLock()
 _cache: list[dict] = []
 _cache_loaded = False
-# mtime of the store when _cache was filled — the cache's validity key. A
-# different mtime means another process wrote the file, so we must re-read.
 _cache_mtime = 0.0
 
+DEFAULT_SOURCES: list[dict] = []
+_VALID_IMPORTANCE = ('required', 'recommended', 'optional')
+_VALID_STRATEGIES = ('browser_first', 'cookies_replay', 'public')
+_LIVE_SESSION_TTL_S = 20.0
 
-# ── Default catalog ─────────────────────────────────────────────────
-# Shipped disabled + cookie-less. They make the sites show up in the
-# Settings panel so a user can "connect" them, and they prime the fetch
-# router to treat the host as login-walled (skip the doomed anonymous
-# attempt) ONLY once enabled with cookies. A source with no cookies is
-# always treated as not-configured regardless of ``enabled``.
-# ``fields`` declares the individual cookies that carry the session, so the UI
-# can ask for each one in its OWN input instead of making the user hand-assemble
-# a ``name=value; name=value`` string (the delimiters were a reliable source of
-# silent typos). ``importance`` is a single axis:
-#   required     — refuse to store without it; the login genuinely cannot work
-#   recommended  — store, but warn: usually needed for the site's request signing
-#   optional     — nice to have
-# The catalog is the union of site-pack auth sections (lib/site_packs/, see
-# docs/SITE_PACKS.md) and the not-yet-migrated DEFAULT_SOURCES below. Pack
-# projections win on a domain conflict so a user-tier pack can refine a
-# built-in entry.
+
 def _static_catalog() -> list[dict]:
     try:
         from lib.site_packs import pack_auth_catalog
         projected = pack_auth_catalog()
-    except Exception as exc:  # pragma: no cover - defensive
+    except Exception as exc:
         logger.debug('[AuthSources] site-pack catalog unavailable: %s', exc)
         projected = []
     pack_domains = {d['domain'] for d in projected}
-    return projected + [d for d in DEFAULT_SOURCES
-                        if d['domain'] not in pack_domains]
-
-
-# The built-in catalog is empty: every packaged auth source ships as a site
-# pack auth section (core: lib/site_packs/data/; release-tiered: bundles/).
-# The constant stays exported for import compatibility only.
-DEFAULT_SOURCES: list[dict] = []
-
-
-_VALID_IMPORTANCE = ('required', 'recommended', 'optional')
-
-#: Registry field (Site Knowledge Layer P2): WHO opens the door for this
-#: site's identity paths. Consumed by tofu-search's engines + fetch core
-#: (unknown keys pass through the provider row untouched):
-#:   browser_first  — live browser primary, pool replay fallback (default)
-#:   cookies_replay — pool replay primary, browser fallback (risk-tolerant
-#:                    sites / a browser that is usually offline)
-#:   public         — no identity needed; engines/fetch skip identity paths
-_VALID_STRATEGIES = ('browser_first', 'cookies_replay', 'public')
+    return projected + [d for d in DEFAULT_SOURCES if d['domain'] not in pack_domains]
 
 
 def normalize_domain(value: str) -> str:
-    """Reduce a URL or host to its bare lowercase host (no scheme/port/path).
-
-    ``https://www.Xiaohongshu.com/explore`` → ``xiaohongshu.com``.
-    A leading ``www.`` is stripped; everything else is preserved so
-    ``open.feishu.cn`` stays distinct from ``feishu.cn``.
-    """
-    if not value:
-        return ''
-    raw = value.strip().lower()
-    if '://' in raw:
-        raw = urlparse(raw).netloc or raw
-    raw = raw.split('/')[0].split('@')[-1].split(':')[0].strip()
-    if raw.startswith('www.'):
-        raw = raw[4:]
-    return raw
+    return str(_rust_call('auth_src.normalize_domain', {'value': value}, sanitize=True, strict=False))
 
 
 def source_spec(domain: str) -> dict:
-    """Return the static catalog spec for ``domain`` (``{}`` when unknown).
-
-    The spec is the SINGLE source of truth for a site's login URL and the
-    individual cookies its session is made of. Both the REST listing and the
-    Settings UI read it from here — neither keeps its own copy.
-    """
     dom = normalize_domain(domain)
     for d in _static_catalog():
         if d['domain'] == dom:
             return d
-    # Custom (user-declared) source: its spec lives on the stored row — the
-    # same shape the catalog uses, so the Settings UI and the login flow read
-    # it through the same single-source-of-truth accessor.
     _ensure_loaded()
     with _lock:
         for r in _cache:
             if r.get('domain') == dom and (r.get('login_url') or r.get('fields')):
-                return {'domain': dom,
-                        'label': r.get('label') or dom,
-                        'aliases': list(r.get('aliases') or []),
-                        'access_strategy': r.get('access_strategy')
-                                           or 'browser_first',
-                        'login_url': r.get('login_url') or '',
-                        'fields': [dict(f) for f in (r.get('fields') or [])]}
+                return {
+                    'domain': dom,
+                    'label': r.get('label') or dom,
+                    'aliases': list(r.get('aliases') or []),
+                    'access_strategy': r.get('access_strategy') or 'browser_first',
+                    'login_url': r.get('login_url') or '',
+                    'fields': [dict(f) for f in (r.get('fields') or [])],
+                }
     return {}
 
 
 def source_fields(domain: str) -> list[dict]:
-    """The declared cookie fields for ``domain`` (``[]`` when unknown)."""
     fields = source_spec(domain).get('fields') or []
     return [dict(f) for f in fields]
 
 
 def cookies_from_fields(fields: dict, domain: str) -> list[dict]:
-    """Build Playwright cookie dicts from a ``{cookie_name: value}`` mapping.
-
-    This is the structured counterpart to :func:`parse_cookie_header`: the UI
-    collects one input per cookie, so there is no delimiter for the user to get
-    wrong. Blank values are dropped (an untouched optional input is not an
-    instruction to store an empty cookie).
-
-    A value may also be a ``{'value': ..., 'domain': ..., 'path': ...}`` dict to
-    pin that ONE cookie's scope. This matters: the previous version stamped
-    EVERY cookie with ``'.' + domain``, which silently broke host-only cookies.
-    A session cookie issued for ``app.internal.example`` (no leading dot) became
-    ``.internal.example``; the browser then treats it as a DIFFERENT cookie, the
-    site's auth probe never receives it, and the fetch lands on the login wall
-    while the store still reports "connected". Host-only is therefore the
-    DEFAULT (narrower scope = the safer guess, and it is what devtools shows for
-    such cookies); a parent-domain cookie must be asked for explicitly by
-    passing a leading-dot ``domain``.
-    """
-    out: list[dict] = []
     if not isinstance(fields, dict):
-        return out
-    dom = normalize_domain(domain)
-    for name, raw in fields.items():
-        name = str(name or '').strip()
-        if not name:
-            continue
-        # Per-cookie scope override, or a bare value.
-        if isinstance(raw, dict):
-            value = str(raw.get('value') if raw.get('value') is not None else '').strip()
-            c_dom = str(raw.get('domain') or '').strip().lower() or dom
-            c_path = str(raw.get('path') or '').strip() or '/'
-        else:
-            value = str(raw if raw is not None else '').strip()
-            c_dom = dom          # host-only default — NO leading dot
-            c_path = '/'
-        if not value:
-            continue
-        entry = {'name': name, 'value': value, 'domain': c_dom, 'path': c_path}
-        if isinstance(raw, dict) and raw.get('secure') is not None:
-            entry['secure'] = bool(raw.get('secure'))
-        out.append(entry)
-    return out
+        return []
+    return list(
+        _rust_call(
+            'auth_src.cookies_from_fields',
+            {'fields': fields, 'domain': str(domain or '')},
+            sanitize=True,
+            strict=False,
+        )
+    )
 
 
-def missing_required_fields(cookies: list, domain: str, *,
-                           fields: Optional[list] = None) -> list[str]:
-    """Names of ``required`` spec fields absent (or blank) in ``cookies``.
-
-    Without this the store happily accepted a mistyped paste and then reported
-    the source as "connected", so the failure only surfaced much later as an
-    unexplained empty fetch.
-    """
-    present = {
-        str(c.get('name', '')).strip()
-        for c in (cookies or [])
-        if isinstance(c, dict) and str(c.get('value', '')).strip()
-    }
-    return [f['name'] for f in (fields if fields is not None
-                                else source_fields(domain))
-            if f.get('importance') == 'required' and f['name'] not in present]
+def missing_required_fields(cookies: list, domain: str, *, fields: Optional[list] = None) -> list[str]:
+    effective_fields = fields if fields is not None else source_fields(domain)
+    return list(
+        _rust_call(
+            'auth_src.missing_required_fields',
+            {'cookies': list(cookies or ()), 'fields': list(effective_fields or ())},
+            sanitize=True,
+            strict=False,
+        )
+    )
 
 
 def _host_matches(host: str, domain: str) -> bool:
-    """True if ``host`` equals ``domain`` or is a sub-domain of it."""
-    return host == domain or host.endswith('.' + domain)
+    return bool(
+        _rust_call(
+            'auth_src.host_matches',
+            {'host': str(host or ''), 'domain': str(domain or '')},
+            sanitize=True,
+            strict=False,
+        )
+    )
 
 
 def parse_cookie_header(raw: str, domain: str) -> list[dict]:
-    """Parse a raw ``Cookie:`` header string into Playwright cookie dicts.
-
-    ``"a=1; b=2"`` → ``[{name:'a', value:'1', domain:'<domain>', path:'/'},
-    …]``. This is the format a user copies from devtools → Network → any
-    request → Request Headers → Cookie. Returns ``[]`` on empty/garbage
-    input (logged at debug).
-
-    The scope is HOST-ONLY (no leading dot) for the same reason as
-    :func:`cookies_from_fields`: a ``Cookie:`` header carries no scope
-    information at all, so inventing ``.<domain>`` for every entry breaks any
-    host-only session cookie the site issued. A request to the host itself
-    matches a host-only cookie, which is exactly the case this input covers.
-    """
-    out: list[dict] = []
-    if not raw or not raw.strip():
-        return out
-    dom = normalize_domain(domain)
-    # Strip an accidental leading "Cookie:" prefix the user may have pasted.
-    text = raw.strip()
-    if text.lower().startswith('cookie:'):
-        text = text.split(':', 1)[1].strip()
-    for pair in text.split(';'):
-        pair = pair.strip()
-        if not pair or '=' not in pair:
-            continue
-        name, _, value = pair.partition('=')
-        name = name.strip()
-        value = value.strip()
-        if not name:
-            continue
-        out.append({
-            'name': name,
-            'value': value,
-            'domain': dom,
-            'path': '/',
-        })
-    if not out:
-        logger.debug('[AuthSrc] cookie header parsed to 0 cookies for domain=%s', dom)
-    return out
+    if not raw or not str(raw).strip():
+        return []
+    return list(
+        _rust_call(
+            'auth_src.parse_cookie_header',
+            {'raw': str(raw), 'domain': str(domain or '')},
+            sanitize=True,
+            strict=False,
+        )
+    )
 
 
 def cookies_from_storage_state(state, domain: Optional[str] = None) -> list[dict]:
-    """Extract Playwright cookie dicts from a ``storage_state`` payload.
-
-    The interactive-login flow (headful persistent context) yields a
-    ``storage_state`` dict ``{"cookies": [...], "origins": [...]}``. We keep
-    only the cookie list, optionally filtered to ``domain`` (and its
-    sub-domains) so connecting one site can't smuggle in another's cookies.
-    """
     if not isinstance(state, dict):
         return []
-    cookies = state.get('cookies')
-    if not isinstance(cookies, list):
-        return []
-    dom = normalize_domain(domain) if domain else ''
-    out: list[dict] = []
-    for c in cookies:
-        if not isinstance(c, dict) or not c.get('name'):
-            continue
-        if dom:
-            cdom = str(c.get('domain', '')).lstrip('.').lower()
-            if not (cdom == dom or cdom.endswith('.' + dom) or dom.endswith('.' + cdom)):
-                continue
-        out.append(c)
-    return out
+    return list(
+        _rust_call(
+            'auth_src.cookies_from_storage_state',
+            {'state': state, 'domain': domain},
+            sanitize=True,
+            strict=False,
+        )
+    )
 
 
 def _store_mtime() -> float:
-    """Store file mtime, or 0.0 when it does not exist / cannot be stat'ed."""
     try:
         return os.path.getmtime(_STORE_PATH)
     except OSError as e:
-        # Expected on first run (store not yet written) — debug, not warning.
-        logger.debug('[AuthSrc] store mtime stat failed for %s: %s',
-                     _STORE_PATH, e)
+        logger.debug('[AuthSrc] store mtime stat failed for %s: %s', _STORE_PATH, e)
         return 0.0
 
 
 def invalidate_cache() -> None:
-    """Drop the in-memory cache so the next read re-loads from disk.
-
-    The cache is normally self-invalidating (see :func:`_ensure_loaded` — it
-    re-reads whenever the file's mtime moves), so callers rarely need this.
-    It exists for the cases mtime cannot cover:
-
-      * a same-second write on a coarse-mtime filesystem;
-      * a test that swaps ``_STORE_PATH`` and wants a guaranteed clean read;
-      * an operator forcing a re-read after editing the JSON by hand.
-
-    Public on purpose: reaching into ``_cache_loaded`` from outside the module
-    is what this replaces.
-    """
     global _cache_loaded, _cache_mtime
     with _lock:
         _cache_loaded = False
@@ -380,17 +161,6 @@ def invalidate_cache() -> None:
 
 
 def _ensure_loaded() -> None:
-    """Load the store into the module cache, re-reading when the file changed.
-
-    The cache used to be load-once-per-process, which made a LONG-LIVED reader
-    (a scheduler / optimizer worker, or any non-server entrypoint) keep the
-    snapshot it took at startup forever: credentials connected later through
-    the Settings UI — written by a DIFFERENT process — were never picked up,
-    and the fetch path kept hitting the login wall with no way to recover short
-    of a restart. Keying the cache on the file's mtime makes it self-healing
-    across processes; :func:`invalidate_cache` remains for the cases mtime
-    cannot see.
-    """
     global _cache_loaded, _cache_mtime
     mtime = _store_mtime()
     if _cache_loaded and mtime == _cache_mtime:
@@ -402,10 +172,7 @@ def _ensure_loaded() -> None:
         store = read_json(_STORE_PATH, default=None)
         rows: list[dict] = []
         if isinstance(store, dict) and isinstance(store.get('sources'), list):
-            rows = [r for r in store['sources']
-                    if isinstance(r, dict) and r.get('domain')]
-        # Merge in any default sources not already persisted, so they appear
-        # in the Settings catalog. Defaults arrive disabled + cookie-less.
+            rows = [r for r in store['sources'] if isinstance(r, dict) and r.get('domain')]
         known = {r['domain'] for r in rows}
         for d in _static_catalog():
             if d['domain'] not in known:
@@ -429,44 +196,22 @@ def _persist() -> None:
     global _cache_mtime
     payload = {'version': _STORE_VERSION, 'sources': list(_cache)}
     update_json_atomic(_STORE_PATH, lambda _: payload, default=payload, mode=0o600)
-    # Our own write must not look like someone else's: record the new mtime so
-    # the next read trusts the cache we just updated in memory.
     _cache_mtime = _store_mtime()
 
 
 def _redact(row: dict) -> dict:
-    """Redacted credential metadata; owned executable rules need a scoped reader."""
-    out = dict(row)
-    cookies = out.get('cookies') or []
-    out['cookie_count'] = len(cookies)
-    out['has_cookies'] = bool(cookies)
-    out.pop('cookies', None)
-    spec = source_spec(out.get('domain', ''))
-    if not out.get('access_strategy'):
-        out['access_strategy'] = spec.get('access_strategy') or 'browser_first'
-    out['knowledge'] = {'pinned': False}
-    proxy = out.get('proxy') or ''
-    out['has_proxy'] = bool(proxy)
-    # Show only the proxy host, never embedded credentials.
-    if proxy:
-        try:
-            out['proxy_hint'] = urlparse(proxy).hostname or '(set)'
-        except Exception as e:
-            logger.debug('[AuthSrc] proxy hint parse failed: %s', e)
-            out['proxy_hint'] = '(set)'
-    else:
-        out['proxy_hint'] = ''
-    out.pop('proxy', None)
-    # Catalog spec (login URL + the individual cookies that make up the
-    # session) travels with the row so the UI never hardcodes a second copy.
-    out['login_url'] = spec.get('login_url', '')
-    out['fields'] = [dict(f) for f in (spec.get('fields') or [])]
-    out['risk_note_key'] = spec.get('risk_note_key', '')
-    return out
+    spec = source_spec(row.get('domain', ''))
+    return dict(
+        _rust_call(
+            'auth_src.redact_row',
+            {'row': dict(row), 'spec': dict(spec)},
+            sanitize=True,
+            strict=False,
+        )
+    )
 
 
 def list_sources() -> list[dict]:
-    """All configured sources, redacted (no cookie values / proxy creds)."""
     _ensure_loaded()
     with _lock:
         rows = [dict(r) for r in _cache]
@@ -485,33 +230,18 @@ def list_sources() -> list[dict]:
 
 
 def _with_spec(row: dict) -> dict:
-    """Merge catalog spec fields into a FULL row copy (consumer chain).
-
-    tofu-search receives rows via the provider seam — per the registry
-    browser automation contract (docs/modules/browser_automation.md) requires
-    the row to carry the
-    new registry fields with it: access_strategy (path ORDER is data),
-    login_url, cookie ``fields`` (the login flow's hint source). The stored
-    row's own value wins when present; spec fills the rest;
-    ``browser_first`` is the schema default.
-    """
-    out = dict(row)
-    spec = source_spec(out.get('domain', ''))
-    out.setdefault('aliases', list(spec.get('aliases', [])))
-    if not out.get('access_strategy'):
-        out['access_strategy'] = spec.get('access_strategy') or 'browser_first'
-    if not out.get('login_url'):
-        out['login_url'] = spec.get('login_url', '')
-    if not out.get('fields'):
-        out['fields'] = [dict(f) for f in (spec.get('fields') or [])]
-    if not out.get('risk_note_key'):
-        out['risk_note_key'] = spec.get('risk_note_key', '')
-    return out
+    spec = source_spec(row.get('domain', ''))
+    return dict(
+        _rust_call(
+            'auth_src.with_spec',
+            {'row': dict(row), 'spec': dict(spec)},
+            sanitize=True,
+            strict=False,
+        )
+    )
 
 
 def get_source(domain: str) -> Optional[dict]:
-    """Internal lookup by exact domain — returns the FULL row (incl. cookies)
-    with catalog spec fields merged in."""
     dom = normalize_domain(domain)
     if not dom:
         return None
@@ -524,19 +254,6 @@ def get_source(domain: str) -> Optional[dict]:
 
 
 def match_source(url: str) -> Optional[dict]:
-    """Return the enabled source governing ``url``'s host.
-
-    Matches the host against each source's ``domain`` and ``aliases``
-    (sub-domains included). Credential rule (P2 后修订——live session is
-    a first-class credential):
-
-      * stored cookies present → match (any strategy: replay can fire);
-      * no cookies but ``access_strategy == 'browser_first'`` → match:
-        the credential is the user's LIVE browser session, not anything
-        stored here. Requiring a cookie paste for such rows forced users
-        through a devtools copy-paste the browser path never needed.
-      * otherwise (cookies_replay without cookies / public) → no match.
-    """
     try:
         host = urlparse(url).netloc.lower().split(':')[0]
     except Exception as e:
@@ -549,11 +266,13 @@ def match_source(url: str) -> Optional[dict]:
         for r in _cache:
             if not r.get('enabled'):
                 continue
-            strategy = (r.get('access_strategy')
-                        or source_spec(r.get('domain', '')).get('access_strategy')
-                        or 'browser_first')
+            strategy = (
+                r.get('access_strategy')
+                or source_spec(r.get('domain', '')).get('access_strategy')
+                or 'browser_first'
+            )
             if strategy == 'public':
-                continue          # no identity needed — never matches
+                continue
             if not r.get('cookies') and strategy != 'browser_first':
                 continue
             domains = [r.get('domain', '')] + list(r.get('aliases', []))
@@ -572,54 +291,26 @@ def upsert_source(domain: str, *, label: Optional[str] = None,
                   access_strategy: Optional[str] = None,
                   login_url: Optional[str] = None,
                   fields: Optional[list] = None) -> dict:
-    """Create or update a source. Returns the redacted row.
-
-    Only the fields you pass are touched (None = leave unchanged), except that
-    supplying ``cookie_fields`` (a ``{cookie_name: value}`` mapping — the
-    structured path the Settings UI uses) or ``cookie_header`` (a raw devtools
-    ``Cookie:`` string) parses + replaces ``cookies``.
-
-    Raises ``ValueError`` on a bad domain or when
-    the supplied cookies omit a cookie the catalog marks ``required`` — storing
-    a credential set that cannot possibly authenticate only defers the failure
-    to a later, much less explainable, empty fetch.
-    """
     dom = normalize_domain(domain)
     if not dom:
         raise BadRequest('domain is required', field='domain')
-
-    if access_strategy is not None \
-            and access_strategy not in _VALID_STRATEGIES:
-        raise BadRequest(
-            f'access_strategy must be one of {_VALID_STRATEGIES}', field='access_strategy')
-
-    if fields is not None:
-        if not isinstance(fields, list):
-            raise BadRequest('fields must be a list of declarations', field='fields')
-        normalized_fields = []
-        seen_names: set = set()
-        for f in fields:
-            if not isinstance(f, dict):
-                raise BadRequest('each cookie field must be an object', field='fields')
-            name = str(f.get('name') or '').strip()
-            importance = str(f.get('importance') or '').strip()
-            if not name or len(name) > 128:
-                raise BadRequest('cookie field name is required (max 128 chars)', field='fields')
-            if importance not in _VALID_IMPORTANCE:
-                raise BadRequest(
-                    f'cookie field {name!r}: importance must be one of '
-                    f'{_VALID_IMPORTANCE}', field='fields')
-            if name in seen_names:
-                raise BadRequest(f'duplicate cookie field: {name!r}', field='fields')
-            seen_names.add(name)
-            normalized_fields.append({'name': name, 'importance': importance})
-        fields = normalized_fields
-
+    if access_strategy is not None or fields is not None:
+        try:
+            validated_fields = _rust_call(
+                'auth_src.validate_fields',
+                {'access_strategy': access_strategy, 'fields': fields},
+                sanitize=True,
+                strict=False,
+            )
+        except RustRpcError as exc:
+            err_field = 'access_strategy' if 'access_strategy' in exc.message else 'fields'
+            raise BadRequest(exc.message, field=err_field) from None
+        if fields is not None:
+            fields = validated_fields
     if cookie_fields is not None:
         cookies = cookies_from_fields(cookie_fields, dom)
     elif cookie_header is not None:
         cookies = parse_cookie_header(cookie_header, dom)
-
     if cookies is not None and cookies:
         missing = missing_required_fields(cookies, dom, fields=fields)
         if missing:
@@ -627,16 +318,11 @@ def upsert_source(domain: str, *, label: Optional[str] = None,
 
     _ensure_loaded()
     with _lock:
-        row = None
-        for r in _cache:
-            if r.get('domain') == dom:
-                row = r
-                break
+        row = next((r for r in _cache if r.get('domain') == dom), None)
         if row is None:
             row = {'domain': dom, 'label': dom, 'aliases': [],
                    'enabled': False, 'cookies': [], 'proxy': '', 'updated_at': 0.0}
             _cache.append(row)
-
         if label is not None:
             row['label'] = str(label).strip()[:80] or dom
         if aliases is not None:
@@ -657,18 +343,14 @@ def upsert_source(domain: str, *, label: Optional[str] = None,
         _persist()
         snapshot = dict(row)
 
-    audit_log('auth_source_upsert', domain=dom,
-              enabled=snapshot.get('enabled'),
-              cookie_count=len(snapshot.get('cookies') or []),
-              has_proxy=bool(snapshot.get('proxy')))
+    audit_log('auth_source_upsert', domain=dom, enabled=snapshot.get('enabled'),
+              cookie_count=len(snapshot.get('cookies') or []), has_proxy=bool(snapshot.get('proxy')))
     logger.info('[AuthSrc] upsert domain=%s enabled=%s cookies=%d proxy=%s',
-                dom, snapshot.get('enabled'),
-                len(snapshot.get('cookies') or []), bool(snapshot.get('proxy')))
+                dom, snapshot.get('enabled'), len(snapshot.get('cookies') or []), bool(snapshot.get('proxy')))
     return _redact(snapshot)
 
 
 def set_enabled(domain: str, enabled: bool) -> bool:
-    """Toggle a source on/off. Returns True iff the source exists."""
     dom = normalize_domain(domain)
     _ensure_loaded()
     with _lock:
@@ -681,11 +363,6 @@ def set_enabled(domain: str, enabled: bool) -> bool:
                 logger.info('[AuthSrc] toggle domain=%s enabled=%s', dom, bool(enabled))
                 return True
     return False
-
-
-#: Live-session probe cache — asking the bridge costs a command round-trip,
-#: and the Settings panel re-renders on every toggle.
-_LIVE_SESSION_TTL_S = 20.0
 
 
 def _live_session_cache_capacity() -> int:
@@ -712,35 +389,19 @@ def live_session_status(
     client_id: str = '',
     refresh: bool = False,
 ) -> dict:
-    """Probe the user's REAL browser for a live login on ``domain``.
-
-    The bridge's ``get_cookies`` reads the browser's own jar (never stored
-    here) and we match cookie NAMES against the catalog's declared fields:
-    any ``required``/``recommended`` name present = the user is logged in.
-    Returns ``{extension, live_session, matched, missing_required}``:
-
-      * ``extension`` False — the bridge is offline; detection impossible
-        (the browser-first path is unavailable too);
-      * ``live_session`` True — the user is logged into the site in their
-        browser RIGHT NOW; a browser_first entry works with zero stored
-        cookies (OpenCLI-parity: login once in the daily browser, done).
-    """
     dom = normalize_domain(domain)
     owner_user_id = str(owner_user_id or '').strip()
     if not owner_user_id.isdigit() or int(owner_user_id) < 1:
         raise ValueError('owner_user_id must be a positive integer')
     if not dom:
-        return {'extension': False, 'live_session': False,
-                'matched': [], 'missing_required': []}
+        return {'extension': False, 'live_session': False, 'matched': [], 'missing_required': []}
     client_id = str(client_id or '').strip()
     if not client_id:
         try:
             from lib.browser.queue import get_connected_clients
             clients = get_connected_clients(owner_user_id=owner_user_id)
             if clients:
-                client_id = str(max(
-                    clients, key=lambda row: row.get('last_poll', 0)
-                ).get('client_id') or '')
+                client_id = str(max(clients, key=lambda row: row.get('last_poll', 0)).get('client_id') or '')
         except Exception as exc:
             logger.debug('[AuthSrc] browser selection failed: %s', exc)
     cache_key = (owner_user_id, client_id, dom)
@@ -748,39 +409,25 @@ def live_session_status(
         hit = _live_session_cache.get(cache_key)
         if hit is not None:
             return dict(hit)
-    out = {'extension': False, 'live_session': False,
-           'matched': [], 'missing_required': []}
+    out = {'extension': False, 'live_session': False, 'matched': [], 'missing_required': []}
     try:
-        from lib.browser.queue import (
-            is_extension_connected,
-            send_browser_command,
-        )
-        if is_extension_connected(
-                client_id, owner_user_id=owner_user_id):
+        from lib.browser.queue import is_extension_connected, send_browser_command
+        if is_extension_connected(client_id, owner_user_id=owner_user_id):
             out['extension'] = True
             res, err = send_browser_command(
-                'get_cookies',
-                {'domain': dom},
-                timeout=10,
-                client_id=client_id,
-                owner_user_id=owner_user_id,
+                'get_cookies', {'domain': dom}, timeout=10,
+                client_id=client_id, owner_user_id=owner_user_id,
             )
             if err:
-                logger.info('[AuthSrc] live-session probe failed for %s: %s',
-                            dom, str(err)[:120])
-            names = {str(c.get('name', '')) for c in (res or [])
-                     if isinstance(c, dict)}
+                logger.info('[AuthSrc] live-session probe failed for %s: %s', dom, str(err)[:120])
+            names = {str(c.get('name', '')) for c in (res or []) if isinstance(c, dict)}
             fields = source_fields(dom)
-            wanted = [f['name'] for f in fields
-                      if f.get('importance') in ('required', 'recommended')]
+            wanted = [f['name'] for f in fields if f.get('importance') in ('required', 'recommended')]
             matched = [n for n in wanted if n in names]
             out['matched'] = matched
             out['missing_required'] = [
-                f['name'] for f in fields
-                if f.get('importance') == 'required' and f['name'] not in names]
-            # Logged-in verdict: any declared session cookie present. For an
-            # unknown domain (no declared fields) ANY cookie on the domain is
-            # the best available signal.
+                f['name'] for f in fields if f.get('importance') == 'required' and f['name'] not in names
+            ]
             out['live_session'] = bool(matched) if wanted else bool(names)
     except Exception as e:
         logger.debug('[AuthSrc] live-session probe crashed for %s: %s', dom, e)
@@ -789,11 +436,6 @@ def live_session_status(
 
 
 def delete_source(domain: str) -> bool:
-    """Remove a source (or, if it's a default, reset it to disabled/empty).
-
-    Idempotent. Default-catalog domains are kept (reset) so they reappear in
-    the Settings panel rather than vanishing.
-    """
     dom = normalize_domain(domain)
     is_default = any(d['domain'] == dom for d in _static_catalog())
     _ensure_loaded()
@@ -806,14 +448,9 @@ def delete_source(domain: str) -> bool:
                 r['enabled'] = False
                 r['cookies'] = []
                 r['proxy'] = ''
-                # A reset must restore the whole mutable catalog contract, not
-                # just credentials. Keeping a user-selected cookies_replay
-                # strategy made a reset browser-first source stay unusable with
-                # no cookies and leaked that state across processes/tests.
                 r['label'] = spec.get('label', dom)
                 r['aliases'] = list(spec.get('aliases', []))
-                r['access_strategy'] = (
-                    spec.get('access_strategy') or 'browser_first')
+                r['access_strategy'] = spec.get('access_strategy') or 'browser_first'
                 r['updated_at'] = time.time()
             else:
                 _cache.pop(i)

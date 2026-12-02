@@ -250,52 +250,10 @@ def _writers_excluded(path: str):
 
 # ── JSONC stripping ────────────────────────────────────────────────
 
-_TRAILING_COMMA_RE = re.compile(r',(\s*[}\]])')
-
-
 def _strip_jsonc(text: str) -> str:
-    """Remove JSONC line/block comments + trailing commas, string-aware.
-
-    Walks the input character-by-character so glob patterns like
-    ``"**/data/**"`` (which contain ``*/`` and ``//``) inside JSON
-    strings are not mistaken for comment delimiters.
-    """
-    out = []
-    i = 0
-    n = len(text)
-    in_string = False
-    string_quote = ''
-    while i < n:
-        ch = text[i]
-        if in_string:
-            out.append(ch)
-            if ch == '\\' and i + 1 < n:
-                out.append(text[i + 1])
-                i += 2
-                continue
-            if ch == string_quote:
-                in_string = False
-            i += 1
-            continue
-        if ch == '"' or ch == "'":
-            in_string = True
-            string_quote = ch
-            out.append(ch)
-            i += 1
-            continue
-        if ch == '/' and i + 1 < n:
-            nxt = text[i + 1]
-            if nxt == '/':
-                j = text.find('\n', i + 2)
-                i = n if j == -1 else j
-                continue
-            if nxt == '*':
-                j = text.find('*/', i + 2)
-                i = n if j == -1 else j + 2
-                continue
-        out.append(ch)
-        i += 1
-    return _TRAILING_COMMA_RE.sub(r'\1', ''.join(out))
+    """Remove JSONC line/block comments + trailing commas, string-aware."""
+    from lib._core_lib_rust_bridge import call as _rust_call
+    return str(_rust_call('jsonc.strip', {'text': str(text), 'allow_single_quote': True}))
 
 
 # ── Reads ──────────────────────────────────────────────────────────

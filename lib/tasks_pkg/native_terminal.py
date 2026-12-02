@@ -23,17 +23,23 @@ from lib.identity import PrincipalContext
 
 def task_lifetime_matches(task: dict, transient: bool) -> bool:
     """An explicit borrowed lifetime cannot acquire Turn, wallet or recovery authority."""
-    if type(transient) is not bool:
-        return False
-    if transient:
-        configuration = task.get('config') or {}
-        if not isinstance(configuration, dict):
-            return False
-        return (task.get('_transientRuntime') is True
-                and not any(task.get(key) for key in
-                    ('_attemptId', '_turnId', '_billingUserId', '_nativeBillingSettlement'))
-                and not configuration.get('_resumeSource'))
-    return not task.get('_transientRuntime')
+    from lib.tasks_pkg import _core_rust_bridge as _core_bridge
+    configuration = task.get('config') or {}
+    config_is_dict = isinstance(configuration, dict)
+    task_meta = {
+        'config_is_dict': config_is_dict,
+        '_transientRuntime': task.get('_transientRuntime'),
+        '_attemptId': task.get('_attemptId'),
+        '_turnId': task.get('_turnId'),
+        '_billingUserId': task.get('_billingUserId'),
+        '_nativeBillingSettlement': task.get('_nativeBillingSettlement'),
+        '_resumeSource': configuration.get('_resumeSource') if config_is_dict else None,
+    }
+    return bool(_core_bridge.call(
+        'runtime_and_workspace.task_lifetime_matches',
+        {'task_meta': task_meta, 'transient': transient},
+        sanitize=True,
+    ))
 
 
 def _persist(task: dict) -> bool:

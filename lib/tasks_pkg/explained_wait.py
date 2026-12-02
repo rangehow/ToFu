@@ -1,77 +1,9 @@
-"""Reasons a silent task is not a wedged one.
-
-Entry point: ``explained_wait(task) -> str``. Empty means the caller's own
-liveness clocks are the only evidence available, i.e. silence that no other
-component owns and that therefore may be a real wedge.
-
-The one silence judge for root and child agents (``tasks_pkg.liveness``) asks
-this owner instead of testing one marker itself. Enumerating the wait class
-separately in each consumer is exactly how a 20-minute writer-admission wait
-was force-failed as "no progress" while it was queued behind another writer.
-The judge also stamps when it last saw a wait explained, so the silence that
-follows restarts from the wait's end (``liveness.silence_origin``).
-
-Markers are published for the DURATION of the wait only, by the module that
-owns the wait:
-
-- ``_storageWaits`` — persistence ACK backpressure
-  (``persistence_wait.wait_for_persistence``). The write is unacknowledged;
-  storage may take as long as it takes.
-- ``_workspaceAdmission`` — a task-bound internal workspace lease acquisition
-  (``project_mod.workspace_lease._publish_admission_wait``): dependency setup
-  before a worker command, or a stable integration snapshot. Model tool calls
-  take no lease and never publish it. The key itself is owned by
-  ``project_mod.tool_admission``. No process exists yet, no output can
-  arrive, and ``tool_admission.admission_timeout()`` defaults to waiting until
-  admitted. The marker is dropped before execution, where the ordinary process
-  clock applies again.
-- ``_childInvocationWaits`` — a parent blocked synchronously on child
-  invocation carriers (:func:`child_invocation_wait`, published by the Flow
-  step runner ``orchestration.agent_runner``). The parent's clocks advance
-  only when a child emits events, so a child inside one silent 30-minute
-  command froze both parent clocks and the reaper force-failed the Flow turn
-  on the very tick it correctly interrupted the child's command (2026-11-01).
-  The wait is explained only while a published child is itself live: the
-  child is a registered task judged by its own clocks and command watch, and
-  once it is reaped or finished the parent's silence is unexplained again.
-- ``_deviceWaits`` — a task blocked in ``desktop.bridge.send_desktop_command``
-  while its queued command is claimed by a device that is still connected
-  (the bridge's own ``_command_active_locked`` rule: same owner, a poll inside
-  the connection window, the command in the device's active set). An unclaimed
-  command, a settled one or a device that stopped polling explains nothing:
-  the command's pickup deadline, a transport timeout, the stale-mount verdict
-  or an explicit Stop still owns that silence.
-- host filesystem stall — a keepalive ``stat`` unanswered past the stale-mount
-  bound (``lib.fs_keepalive.filesystem_unresponsive``). Worktrees, logs and the
-  storage authority share that mount, so blocked I/O silences every agent at
-  once and no stop can interrupt it; a verdict could only take effect when the
-  I/O returns, i.e. exactly when the agent could continue (2026-11-02).
-
-- provider quota/limit — a dispatcher wait on a provider-named hold
-  (``Retry-After``, a reset header, ``resets_at``/``resets_in_seconds``, or a
-  pacing-lane provider hold), published by ``provider_wait.provider_wait`` for
-  the hold's duration. ``until`` is the provider's own deadline; once it
-  passes the wait explains nothing and the reaper's normal verdict applies.
-
-A Coordinator waiting on live Workers publishes no marker here. That silence is
-owned by the observation itself: ``conversations.coordinator_workers`` refreshes
-the waiter's existing dispatch heartbeat after every COMPLETED status poll, and
-only then, exactly like a ratified human wait. Delegation's worker-root
-preparation (``project_mod.managed_repository``) and a Worker's workspace
-admission (``integration_control.create_task_workspace``) refresh it the same
-way, on each observed advance and never while a step is blocked. A declared-wait marker whose
-freshness is the same stall threshold would be redundant while polls complete
-and would delay the reap of a genuinely blocked status read from one threshold
-to two, because the reaper restarts silence from the last explained verdict.
-
-An explained wait never grants cancellation immunity: explicit Stop, an
-execution deadline, and the operator bound
-``TOFU_WORKSPACE_TOOL_WAIT_SECONDS`` all remain owned by the invocation.
-"""
+"""Reasons a silent task is not a wedged one (single-path Rust selector)."""
 
 from contextlib import contextmanager
 import time
 
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 from lib.tasks_pkg.provider_wait import PROVIDER_WAIT_KEY, live_provider_wait
 
 STORAGE_WAIT_KEY = '_storageWaits'
@@ -82,8 +14,6 @@ DEVICE_WAIT_KEY = '_deviceWaits'
 @contextmanager
 def child_invocation_wait(parent, child):
     """Publish that ``parent`` is blocked on ``child`` for the wait's duration."""
-    # Never removed: concurrent Flow branches share one mapping, and an empty
-    # mapping already means no wait.
     waits = parent.setdefault(CHILD_INVOCATION_WAIT_KEY, {})
     waits[child['id']] = child
     try:
@@ -99,14 +29,7 @@ def _live_child(child):
 
 @contextmanager
 def device_wait(task, command):
-    """Publish one task's queued desktop command for the duration of its wait.
-
-    ``command`` is the bridge's own queued-command mapping, read under
-    ``command_queue_lock`` by :func:`_live_device_claim`, so a claim follows the
-    device's real presence instead of a second copy. Several commands of one task
-    share the wait mapping, keyed by command id; an empty mapping means no device
-    wait owns the silence.
-    """
+    """Publish one task's queued desktop command for the duration of its wait."""
     waits = task.setdefault(DEVICE_WAIT_KEY, {})
     waits[command['id']] = command
     try:
@@ -124,35 +47,29 @@ def _live_device_claim(command, now):
 
 
 def explained_wait(task, now=None):
-    """Name the external owner of this task's silence, or '' when none does.
-
-    ``now`` is the caller's wall clock (the liveness judge passes its own, so a
-    test's controlled clock and the verdict never disagree).
-    """
+    """Name the external owner of this task's silence, or '' when none does."""
     if not isinstance(task, dict):
         return ''
     now = time.time() if now is None else now
-    if task.get(PROVIDER_WAIT_KEY) and live_provider_wait(task, now):
-        # A provider-named quota/limit window: the dispatcher is blocked on the
-        # provider's own reset signal, not on this process. The marker expires
-        # at the provider's deadline, where ordinary silence judging resumes.
-        return 'provider'
-    if task.get(STORAGE_WAIT_KEY):
-        return 'storage'
-    # Deferred: the task manager imports this module at server boot, and the
-    # project tool package must stay unloaded until a task actually runs.
+    provider = bool(task.get(PROVIDER_WAIT_KEY) and live_provider_wait(task, now))
+    storage = bool(task.get(STORAGE_WAIT_KEY))
     from lib.project_mod.tool_admission import WORKSPACE_ADMISSION_KEY
-    if isinstance(task.get(WORKSPACE_ADMISSION_KEY), dict):
-        return 'workspace-admission'
-    children = task.get(CHILD_INVOCATION_WAIT_KEY)
-    if isinstance(children, dict) and any(
-            _live_child(child) for child in list(children.values())):
-        return 'child-invocation'
+    ws_adm = isinstance(task.get(WORKSPACE_ADMISSION_KEY), dict)
+    children_map = task.get(CHILD_INVOCATION_WAIT_KEY)
+    children = (
+        [{'aborted': bool(c.get('aborted')), 'status': c.get('status')}
+         for c in list(children_map.values()) if isinstance(c, dict)]
+        if isinstance(children_map, dict) else []
+    )
     devices = task.get(DEVICE_WAIT_KEY)
-    if isinstance(devices, dict) and any(
-            _live_device_claim(claim, now) for claim in list(devices.values())):
-        return 'device'
+    device = bool(isinstance(devices, dict) and any(
+        _live_device_claim(claim, now) for claim in list(devices.values())))
     from lib.fs_keepalive import filesystem_unresponsive
-    if filesystem_unresponsive():
-        return 'filesystem'
-    return ''
+    fs = False if (provider or storage or ws_adm or children or device) else bool(filesystem_unresponsive())
+    if not fs and not (provider or storage or ws_adm or device) and children:
+        if not any(_live_child(c) for c in children):
+            fs = bool(filesystem_unresponsive())
+    return str(_bridge.call('lifecycle_and_delivery.explained_wait_select', {
+        'provider': provider, 'storage': storage, 'workspace_admission': ws_adm,
+        'children': children, 'device': device, 'filesystem': fs,
+    }))

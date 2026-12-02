@@ -6,6 +6,8 @@ lease, budget charge, effect replay or successor execution authority.
 """
 from functools import lru_cache
 
+from lib.tasks_pkg import _core_rust_bridge as _core_bridge
+
 
 @lru_cache(maxsize=1)
 def _validator():
@@ -16,35 +18,35 @@ def _validator():
 
 def pending_tool_calls(state):
     """Read the exact paid batch without granting any replay capability."""
-    messages = state.get('messages')
-    calls = messages[-1].get('tool_calls') if (isinstance(messages, list) and messages
-        and isinstance(messages[-1], dict)) else None
-    if (not isinstance(calls, list) or not calls or any(
-            not isinstance(call, dict) or not isinstance(call.get('id'), str) or not call['id']
-            or not isinstance(call.get('function'), dict)
-            or not isinstance(call['function'].get('name'), str)
-            or not call['function']['name'] for call in calls)
-            or len({call['id'] for call in calls}) != len(calls)):
-        raise ValueError('native tool recovery requires a complete uniquely identified batch')
-    return calls
+    slim = {'messages': state.get('messages')} if isinstance(state, dict) else None
+    return _core_bridge.call(
+        'runtime_and_workspace.validate_pending_tool_calls',
+        {'state': slim, 'require_write_file': False},
+        sanitize=True,
+    )
 
 
 def file_recovery_calls(state):
-    calls = pending_tool_calls(state)
-    if any(call['function']['name'] != 'write_file' for call in calls):
-        raise ValueError('native file recovery supports complete write_file batches only')
-    return calls
+    slim = {'messages': state.get('messages')} if isinstance(state, dict) else None
+    return _core_bridge.call(
+        'runtime_and_workspace.validate_pending_tool_calls',
+        {'state': slim, 'require_write_file': True},
+        sanitize=True,
+    )
 
 
 def file_recovery_occurrences(state, references):
     """Use each producer tool counter; legacy coordinates must still match exactly."""
-    occurrences = []
-    for item, reference in zip(state['tool_recovery']['calls'], references):
-        number = item.get('tool_round', state.get('next_round'))
-        if type(number) is not int or not 1 <= number <= 18446744073709551615:
-            raise ValueError('native file recovery tool round is invalid')
-        occurrences.append((item['call_id'], reference['operationId'], number))
-    return occurrences
+    slim = {
+        'tool_recovery': state['tool_recovery'],
+        'next_round': state.get('next_round'),
+    }
+    rows = _core_bridge.call(
+        'runtime_and_workspace.build_file_recovery_occurrences',
+        {'state': slim, 'references': list(references)},
+        sanitize=True,
+    )
+    return [tuple(row) for row in rows]
 
 
 def file_recovery_batch(state, *, owner, conversation_id, producer_task_id, turn_id=None):

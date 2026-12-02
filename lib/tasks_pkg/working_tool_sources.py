@@ -1,13 +1,9 @@
-"""Canonical tool provenance at existing execution and settlement boundaries.
-
-The bounded bank keeps metadata only. Inline text must still match its original
-canonical digest in the existing task round; spilled results use the existing
-owner-scoped artifact reader. No replay, new archive, result-body cache or timer.
-"""
+"""Canonical tool provenance at existing execution and settlement boundaries."""
 from dataclasses import dataclass
 import hashlib
 import time
 
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 from lib.tools.resource_policy import tool_result_cache_capacity
 from lib.tools.result_value import CapturedToolResult, INLINE_LIMIT
 from .working_source_scope import source_scope, source_receipt_lock, source_task_is_live
@@ -43,8 +39,10 @@ class _Receipt:
 def _bounded_put(task, key, identifier, value):
     bank = task.get(key)
     if not isinstance(bank, dict):
-        bank = {}; task[key] = bank
-    bank.pop(identifier, None); bank[identifier] = value
+        bank = {}
+        task[key] = bank
+    bank.pop(identifier, None)
+    bank[identifier] = value
     capacity = tool_result_cache_capacity()
     while len(bank) > capacity:
         bank.pop(next(iter(bank)))
@@ -57,7 +55,7 @@ def begin_tool_source(task, name, call_id):
     try:
         scope = source_scope(task)
     except (ValueError, PermissionError):
-        return  # Scope-less compatibility callers cannot issue source authority.
+        return
     started = _Started(scope, str(task.get('id') or ''), name)
     with source_receipt_lock:
         _bounded_put(task, '_working_tool_source_starts', call_id, started)
@@ -77,13 +75,11 @@ def settle_tool_source(task, name, call_id, row, canonical):
     from lib.memory.working_facts.repository import digest
     reference = canonical.artifact_ref if canonical.artifact_owner == started.scope[0] else ''
     if reference:
-        # The canonical owner issued this exact retained tree; an advisory
-        # artifact-origin row or JSON-shaped reference is never consulted.
         version = digest(['canonical_tool_result', reference])
     elif len(canonical.parts) == 1 and not canonical.children and canonical.parts[0].kind in {'text', 'json'}:
         text = canonical.parts[0].text
         if not isinstance(text, str) or len(text) > INLINE_LIMIT or row.get('toolContent') != text:
-            return  # A preview/compacted carrier cannot stand in for original bytes.
+            return
         version = hashlib.sha256(text.encode('utf-8')).hexdigest()
     else:
         return
@@ -100,15 +96,11 @@ def available_tool_sources(task, cursor=''):
     scope = source_scope(task)
     with source_receipt_lock:
         receipts = list((task.get('_working_tool_sources') or {}).values())
-    rows = [row.descriptor() for row in reversed(receipts) if isinstance(row, _Receipt)
-            and row.started.scope == scope and row.started.task_id == str(task.get('id') or '')]
-    if cursor:
-        index = next((i for i, row in enumerate(rows) if row['id'] == cursor), None)
-        if index is None:
-            raise ValueError('Tool source cursor expired; request the latest source page')
-        rows = rows[index + 1:]
-    count = limit('toolSourcePageSize')
-    return {'toolSources': rows[:count], 'toolSourcesNextCursor': rows[count - 1]['id'] if len(rows) > count else ''}
+    descriptors = [row.descriptor() for row in receipts if isinstance(row, _Receipt)
+                   and row.started.scope == scope and row.started.task_id == str(task.get('id') or '')]
+    return _bridge.call('lifecycle_and_delivery.working_tool_sources_paginate', {
+        'descriptors': descriptors, 'cursor': str(cursor or ''), 'page_size': limit('toolSourcePageSize'),
+    })
 
 
 def tool_quote_resolver(task):
@@ -145,38 +137,28 @@ def tool_quote_resolver(task):
 
 
 def _retained_quote(owner, reference, quote, check):
-    from lib.memory.working_facts.repository import digest
     from lib.tool_results.tool_result_artifacts import ToolResultArtifactRepository
     repository = ToolResultArtifactRepository()
     cursor, seen = 0, set()
-    previous, previous_end, tail = None, 0, ''
+    previous_key, previous_end, tail = None, 0, ''
     while True:
         check()
         result = repository.read_range(user_id=owner, artifact_ref=reference, offset=cursor, limit=65536)
         if not result:
             return False
-        encoded, consumed = result.get('content', '').encode('utf-8'), 0
-        for span in result.get('provenance', []):
-            # A root-relative segment identity prevents combining independent
-            # outputs, even when repeated child calls share a name/call ID.
-            segment = span.get('segment')
-            start, end = span.get('start'), span.get('end')
-            if (not isinstance(segment, list) or any(type(i) is not int or i < 0 for i in segment)
-                    or type(start) is not int or type(end) is not int or end <= start
-                    or consumed + end - start > len(encoded)):
-                return False
-            key = (span.get('artifactRef'), tuple(segment), digest(span.get('path')))
-            piece = encoded[consumed:consumed + end - start].decode('utf-8')
-            if key != previous or start != previous_end:
-                tail = ''
-            candidate = tail + piece
-            if quote in candidate:
-                return True
-            tail = candidate[-(len(quote) - 1):] if len(quote) > 1 else ''
-            previous, previous_end = key, end
-            consumed += end - start
-        if consumed != len(encoded):
+        step = _bridge.call('lifecycle_and_delivery.working_tool_sources_match_quote_spans', {
+            'content': result.get('content', ''),
+            'provenance': result.get('provenance', []),
+            'quote': quote,
+            'previous_key': previous_key,
+            'previous_end': previous_end,
+            'tail': tail,
+        }, sanitize=True)
+        if step['status'] == 'found':
+            return True
+        if step['status'] != 'continue':
             return False
+        previous_key, previous_end, tail = step['previous_key'], step['previous_end'], step['tail']
         cursor = result.get('nextCursor')
         if not cursor or cursor in seen:
             return False

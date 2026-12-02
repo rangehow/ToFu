@@ -45,8 +45,6 @@ INJECTION_PREVIEW_CHARS = 1200
 # from this process's inbox; it carries no accepted config of its own.
 COMMITTED_STEER = '_committedSteer'
 _VIEW_KEY = '_committedSteerView'
-_PARTIAL_NOTE = ('\n[Steered from another server process: only the stored preview of this '
-                 'nonhuman text reached you, so it may be cut off.]')
 
 
 def executes_attempt_here(attempt_id: str, *, user_id: Any) -> bool:
@@ -122,50 +120,21 @@ def _taken(task: Mapping[str, Any], records: Iterable[Mapping[str, Any]]) -> set
     return taken
 
 
-def _committed_item(record: Mapping[str, Any]) -> dict[str, Any]:
-    """The inbox item ``_deliver_while_running`` would have published for ``record``.
-
-    A complete stored preview is the exact steered text (reply quotes and any
-    input translation included). Past the preview bound an owner's message
-    falls back to its committed authored text; nonhuman text has no other copy
-    and says it may be cut off.
-    """
-    block_id = record['blockId']
-    previews = record.get('previews')
-    preview = previews[0] if isinstance(previews, list) and previews and isinstance(
-        previews[0], Mapping) else {}
-    text = preview.get('text') if isinstance(preview.get('text'), str) else ''
-    author = record.get('author') if isinstance(record.get('author'), Mapping) else None
-    if len(text) >= INJECTION_PREVIEW_CHARS:
-        authored = author.get('text') if author else None
-        text = authored if isinstance(authored, str) and authored else text + _PARTIAL_NOTE
-    message: dict[str, Any] = {'role': 'user', 'content': text}
-    images = preview.get('images')
-    if isinstance(images, list) and images:
-        message['images'] = [dict(image) for image in images if isinstance(image, Mapping)]
-    item = {'value': text, 'priority': 'next', 'mode': 'user-steer', 'agent_id': '',
-            'enqueued': time.time(),
-            'injectionId': str(record.get('commandId') or block_id[len(STEER_BLOCK_PREFIX):]),
-            'blockId': block_id, '_user_msg': message, COMMITTED_STEER: True}
-    if author is not None:
-        item['steerAuthor'] = dict(author)
-    return item
-
-
 def _pending(records: Iterable[Mapping[str, Any]], taken: set[str]) -> list[dict[str, Any]]:
-    return [_committed_item(record) for record in records
-            if record.get('deliveryState') == 'pending'
-            and isinstance(record.get('blockId'), str)
-            and record['blockId'].startswith(STEER_BLOCK_PREFIX)
-            and record['blockId'] not in taken]
+    from lib.tasks_pkg import _core_rust_bridge as _bridge
+    return list(_bridge.call(
+        'execution_and_rounds.pending_committed_steers',
+        {
+            'records': [dict(r) for r in records if isinstance(r, Mapping)],
+            'taken': sorted(str(t) for t in taken),
+            'now_ts': time.time(),
+        },
+        sanitize=True,
+    ))
 
 
 def committed_steers(task: dict[str, Any], *, taken_elsewhere: Iterable[str] = ()) -> list[dict[str, Any]]:
-    """Steers committed to this executor's live Turn that it has not taken, in commit order.
-
-    Observation only: the round boundary (``take_steers``) or the finalizer
-    takes them. ``taken_elsewhere`` names blocks the caller already holds.
-    """
+    """Steers committed to this executor's live Turn that it has not taken, in commit order."""
     records = _live_turn_records(task)
     if not records:
         return []
@@ -173,13 +142,8 @@ def committed_steers(task: dict[str, Any], *, taken_elsewhere: Iterable[str] = (
 
 
 def take_steers(task: dict[str, Any], local_items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The steers this round boundary injects: commit order, each block once.
-
-    ``local_items`` were just drained from this process's inbox. Steers another
-    process committed to this executor's live Turn join them, and a block this
-    executor already took (a replayed steer command) is dropped. When the Turn
-    cannot be read the drained items are delivered as before.
-    """
+    """The steers this round boundary injects: commit order, each block once."""
+    from lib.tasks_pkg import _core_rust_bridge as _bridge
     local_items = list(local_items)
     from lib.tasks_pkg.round_reads import round_reads
     try:
@@ -189,18 +153,19 @@ def take_steers(task: dict[str, Any], local_items: Iterable[dict[str, Any]]) -> 
                        str(task.get('id') or ''), error)
         records = []
     taken = _taken(task, records)
-    chosen, blocks, dropped = [], set(), []
-    for item in local_items + _pending(records, taken):
-        block_id = item.get('blockId')
-        if isinstance(block_id, str) and block_id:
-            if block_id in taken or block_id in blocks:
-                dropped.append(block_id)
-                continue
-            blocks.add(block_id)
-        chosen.append(item)
-    order = {record.get('blockId'): index for index, record in enumerate(records)}
-    chosen.sort(key=lambda item: order.get(item.get('blockId'), len(order)))
-    adopted = [item['blockId'] for item in chosen if item.get(COMMITTED_STEER)]
+    res = _bridge.call(
+        'execution_and_rounds.merge_and_order_steers',
+        {
+            'local_items': local_items,
+            'records': records,
+            'taken': sorted(str(t) for t in taken),
+            'now_ts': time.time(),
+        },
+        sanitize=True,
+    )
+    chosen = res['chosen']
+    adopted = res['adopted']
+    dropped = res['dropped']
     if adopted or dropped:
         logger.info('[Steer] conv=%s attempt=%s delivering blocks=%s (adopted from another process=%s, '
                     'already taken=%s)', task.get('convId'), task.get('_attemptId'),

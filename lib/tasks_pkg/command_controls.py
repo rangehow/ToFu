@@ -170,15 +170,12 @@ def channel_outbox_state(*, user_id: int, deadline_unix_ms: int | None = None) -
 
 def merge_background_activity(*views):
     """Union per-process views; one swarm run or command appears once."""
-    merged = {'swarms': [], 'backgroundCommands': []}
-    for field, identity in (('swarms', 'swarm_id'), ('backgroundCommands', 'command_id')):
-        seen = set()
-        for view in views:
-            for row in view[field]:
-                if row.get(identity) not in seen:
-                    seen.add(row.get(identity))
-                    merged[field].append(row)
-    return merged
+    from lib.tasks_pkg import _core_rust_bridge as _bridge
+    return _bridge.call(
+        'delivery_and_events.merge_background_activity',
+        {'views': [dict(v) for v in views]},
+        sanitize=True,
+    )
 
 
 def apply_command_control(method, task_id, *, user_id, deadline_unix_ms=None, **params):

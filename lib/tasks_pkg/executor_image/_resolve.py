@@ -63,93 +63,13 @@ def _resolve_source_image(image_ref: str) -> dict | None:
 
 
 def _extract_image_gen_history(task, messages=None):
-    """Extract prior image generation history for multi-turn editing.
-
-    Scans two sources (oldest-first order):
-
-    1. **Conversation messages** — tool result messages with ``image_url``
-       content blocks from previous tasks (cross-turn history).
-    2. **Current task toolRounds** — successful ``generate_image`` rounds
-       from this task that have ``imageDataUri`` (intra-turn history).
-
-    Returns:
-        List of dicts ``{prompt, image_b64, text, mime_type}`` — oldest first.
-    """
-    history = []
-
-    # ── Phase 1: Scan conversation messages ──
-    if messages:
-        for i, msg in enumerate(messages):
-            if msg.get('role') != 'tool':
-                continue
-            content = msg.get('content')
-            if not isinstance(content, list):
-                continue
-            image_b64 = ''
-            mime_type = 'image/png'
-            text_desc = ''
-            has_image = False
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                if block.get('type') == 'image_url':
-                    url = block.get('image_url', {}).get('url', '')
-                    if url.startswith('data:'):
-                        try:
-                            header, b64_part = url.split(',', 1)
-                            mime_type = header.split(':')[1].split(';')[0]
-                            image_b64 = b64_part
-                            has_image = True
-                        except (ValueError, IndexError) as e:
-                            logger.debug('Failed to parse base64 image data: %s', e)
-                elif block.get('type') == 'text':
-                    text_desc = block.get('text', '')
-            if has_image and image_b64 and 'Image generated' in text_desc:
-                prompt = ''
-                for line in text_desc.split('\n'):
-                    if line.startswith('Prompt: '):
-                        prompt = line[len('Prompt: '):]
-                        break
-                history.append({
-                    'prompt': prompt,
-                    'image_b64': image_b64,
-                    'text': '',
-                    'mime_type': mime_type,
-                })
-
-    # ── Phase 2: Scan current task's toolRounds ──
-    for sr in (task.get('toolRounds') or []):
-        if sr.get('toolName') != 'generate_image':
-            continue
-        results = sr.get('results') or []
-        if not results:
-            continue
-        meta = results[0] if isinstance(results, list) else results
-        data_uri = meta.get('imageDataUri', '')
-        if not data_uri:
-            continue
-
-        image_b64 = ''
-        mime_type = 'image/png'
-        if data_uri.startswith('data:'):
-            try:
-                header, b64_part = data_uri.split(',', 1)
-                mime_type = header.split(':')[1].split(';')[0]
-                image_b64 = b64_part
-            except (ValueError, IndexError):
-                logger.warning('[Tool:generate_image] Failed to parse imageDataUri for history')
-                continue
-        else:
-            image_b64 = data_uri
-
-        if not image_b64:
-            continue
-
-        history.append({
-            'prompt': meta.get('imagePrompt', ''),
-            'image_b64': image_b64,
-            'text': meta.get('imageText', ''),
-            'mime_type': mime_type,
-        })
-
-    return history
+    """Extract prior image generation history for multi-turn editing."""
+    from lib.tasks_pkg import _core_rust_bridge as _core_bridge
+    return _core_bridge.call(
+        'runtime_and_workspace.extract_image_gen_history',
+        {
+            'messages': list(messages) if messages else [],
+            'tool_rounds': list(task.get('toolRounds') or []),
+        },
+        sanitize=True,
+    )

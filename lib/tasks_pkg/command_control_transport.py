@@ -7,7 +7,6 @@ physically owned until joined, including when their network observer leaves.
 import asyncio
 from contextlib import nullcontext
 import json
-import re
 import secrets
 import struct
 import socket
@@ -17,6 +16,7 @@ import uuid
 
 from lib.human_gate_contract import MAX_HUMAN_GATE_RESPONSE_LENGTH
 from lib.log import get_logger
+from lib.tasks_pkg import _core_rust_bridge as _core_bridge
 from tofu_db._loopback import create_connection
 
 logger = get_logger(__name__)
@@ -28,15 +28,6 @@ from lib.tasks_pkg.generated_command_control import (
 )
 
 _LENGTH = struct.Struct('!I')
-# The boolean outcome of each task-addressed method and its optional fields.
-_RESULT_FIELDS = {
-    'interrupt': ('interrupted', {'reason', 'pid'}),
-    'background': ('backgrounded', {'reason'}),
-    'swarm_abort': ('aborted', {'reason'}),
-    'swarm_agent_stop': ('stopped', {'reason', 'status'}),
-    'task_abort': ('aborting', {'status'}),
-    'guidance_answer': ('resolved', set()),
-}
 
 
 class CommandControlUnavailable(RuntimeError):
@@ -67,16 +58,14 @@ def _read_exact(connection, count, deadline):
 
 
 def _valid_histogram(row):
-    return (isinstance(row, dict) and set(row) == {'labels', 'buckets', 'counts', 'sum', 'count'}
-            and isinstance(row['labels'], dict)
-            and all(isinstance(key, str) and isinstance(value, str)
-                    for key, value in row['labels'].items())
-            and isinstance(row['buckets'], list) and isinstance(row['counts'], list)
-            and len(row['buckets']) == len(row['counts'])
-            and all(type(bound) in (int, float) for bound in row['buckets'])
-            and all(type(count) is int and count >= 0 for count in row['counts'])
-            and type(row['count']) is int and row['count'] >= 0
-            and type(row['sum']) in (int, float))
+    try:
+        return bool(_core_bridge.call(
+            'runtime_and_workspace.valid_histogram',
+            {'row': row},
+            strict=True,
+        ))
+    except (TypeError, ValueError):
+        return False
 
 
 def _response_seconds(method):
@@ -87,58 +76,20 @@ def _response_seconds(method):
 
 
 def _valid_result(method, result):
-    if method == 'manual_detect':
-        return (isinstance(result, dict) and set(result) == set(MANUAL_DETECT_RESULT_FIELDS)
-                and (result['success'] is None or type(result['success']) is bool)
-                and isinstance(result['result'], str) and len(result['result']) <= MANUAL_DETECT_RESULT_MAX)
-    if method == 'task_view':
-        return result is None or (
-            isinstance(result, dict) and set(result) == {'task', 'workUnit'}
-            and isinstance(result['task'], dict)
-            and (result['workUnit'] is None or isinstance(result['workUnit'], dict)))
-    if method == 'retained_source_fingerprint':
-        return (isinstance(result, dict) and set(result) == {'sourceSha256', 'sourceFiles'}
-                and isinstance(result['sourceSha256'], str)
-                and re.fullmatch(r'[0-9a-f]{64}', result['sourceSha256']) is not None
-                and type(result['sourceFiles']) is int and result['sourceFiles'] >= 0)
-    if method == 'storage_rpc_metrics':
-        return (isinstance(result, dict) and set(result) == {'histograms'}
-                and isinstance(result['histograms'], list)
-                and all(_valid_histogram(row) for row in result['histograms']))
-    if method == 'swarm_status':
-        agents = result.get('agents', []) if isinstance(result, dict) else None
-        return result is None or (
-            isinstance(result, dict) and result.get('known') is True
-            and type(result.get('active')) is bool
-            and all(type(result[name]) is bool
-                    for name in ('terminated', 'awaitingContinue') if name in result)
-            and isinstance(agents, list) and all(isinstance(row, dict) for row in agents))
-    if method == 'mcp_reconcile':
-        return isinstance(result, dict) and set(result) == {'scheduled'} and type(result['scheduled']) is bool
-    if method == 'device_policy_reconcile':
-        return isinstance(result, dict) and set(result) == {'applied'} and type(result['applied']) is bool
-    if method == 'channel_outbox_wake':
-        return isinstance(result, dict) and set(result) == {'woken'} and type(result['woken']) is bool
-    if method == 'channel_outbox_state':
-        return (isinstance(result, dict) and set(result) == {'channels'}
-                and isinstance(result['channels'], list)
-                and all(isinstance(channel, str) and channel for channel in result['channels']))
-    if method in OWNER_METHODS:
-        return (isinstance(result, dict) and set(result) == {'swarms', 'backgroundCommands'}
-                and all(isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
-                        for rows in result.values()))
-    if result is None:
-        return True  # The authenticated owner has no such task or session.
-    key, optional = _RESULT_FIELDS[method]
-    if (not isinstance(result, dict) or type(result.get(key)) is not bool
-            or set(result) - {key, *optional}
-            or any(name in result and not isinstance(result[name], str)
-                   for name in optional - {'pid'})):
+    try:
+        return bool(_core_bridge.call(
+            'runtime_and_workspace.valid_control_result',
+            {
+                'method': method,
+                'result': result,
+                'owner_methods': list(OWNER_METHODS),
+                'manual_detect_result_fields': list(MANUAL_DETECT_RESULT_FIELDS),
+                'manual_detect_result_max': MANUAL_DETECT_RESULT_MAX,
+            },
+            strict=True,
+        ))
+    except (TypeError, ValueError):
         return False
-    if method != 'interrupt':
-        return True
-    return (type(result.get('pid')) is int and result['pid'] > 0
-            if result[key] else 'pid' not in result)
 
 
 def call(endpoint, method, task_id, *, user_id, params=None, deadline_unix_ms=None, cancellation=None):
@@ -147,11 +98,15 @@ def call(endpoint, method, task_id, *, user_id, params=None, deadline_unix_ms=No
     ``deadline_unix_ms`` carries a forwarded request's own deadline, so a
     hop (the primary asking its execution shards) never extends it.
     """
-    if (not isinstance(endpoint, dict) or endpoint.get('format') != FORMAT
-            or endpoint.get('host') != '127.0.0.1'
-            or type(endpoint.get('port')) is not int or not 0 < endpoint['port'] < 65536
-            or not isinstance(endpoint.get('serviceId'), str)
-            or not isinstance(endpoint.get('token'), str)):
+    try:
+        endpoint_ok = bool(_core_bridge.call(
+            'runtime_and_workspace.validate_control_endpoint',
+            {'endpoint': endpoint, 'format': FORMAT},
+            strict=True,
+        ))
+    except (TypeError, ValueError):
+        endpoint_ok = False
+    if not endpoint_ok:
         raise CommandControlUnavailable('Execution control endpoint is unavailable')
     identity = uuid.uuid4().hex
     seconds = _response_seconds(method)
@@ -211,37 +166,24 @@ def call_until_shutdown(deliver, endpoint, task_id, *, user_id, params, shutdown
 
 
 def _valid_request(request):
-    if (not isinstance(request, dict) or set(request) != set(REQUEST_FIELDS)
-            or request['format'] != FORMAT or request['method'] not in METHODS
-            or type(request['ownerId']) is not int or request['ownerId'] <= 0
-            or not isinstance(request['taskId'], str)
-            # Owner methods address no task; every other method names one.
-            or (request['taskId'] == '') != (request['method'] in OWNER_METHODS)
-            or not isinstance(request['requestId'], str) or not request['requestId']
-            or type(request['deadlineUnixMs']) is not int
-            or not isinstance(request['params'], dict)):
+    try:
+        return bool(_core_bridge.call(
+            'runtime_and_workspace.valid_control_request',
+            {
+                'request': request,
+                'format': FORMAT,
+                'methods': list(METHODS),
+                'owner_methods': list(OWNER_METHODS),
+                'request_fields': list(REQUEST_FIELDS),
+                'manual_detect_fields': list(MANUAL_DETECT_FIELDS),
+                'manual_detect_task_id_max': MANUAL_DETECT_TASK_ID_MAX,
+                'manual_detect_param_id_max': MANUAL_DETECT_PARAM_ID_MAX,
+                'max_response_len': MAX_HUMAN_GATE_RESPONSE_LENGTH,
+            },
+            strict=True,
+        ))
+    except (TypeError, ValueError):
         return False
-    params, method = request['params'], request['method']
-    if method == 'manual_detect':
-        return (len(request['taskId']) <= MANUAL_DETECT_TASK_ID_MAX and set(params) == set(MANUAL_DETECT_FIELDS)
-                and all(isinstance(value, str) and 0 < len(value) <= MANUAL_DETECT_PARAM_ID_MAX
-                        for value in params.values()))
-    if method == 'background':
-        return (set(params) == {'round_num', 'tool_call_id'}
-                and type(params['round_num']) is int and params['round_num'] >= 1
-                and isinstance(params['tool_call_id'], str) and bool(params['tool_call_id']))
-    if method == 'swarm_agent_stop':
-        return (set(params) == {'agent_id'}
-                and isinstance(params['agent_id'], str) and bool(params['agent_id']))
-    if method == 'guidance_answer':
-        return (set(params) == {'response'} and isinstance(params['response'], str)
-                and bool(params['response'].strip())
-                and len(params['response']) <= MAX_HUMAN_GATE_RESPONSE_LENGTH)
-    if method == 'mcp_reconcile':
-        return (set(params) == {'server', 'action'} and isinstance(params['server'], str)
-                and bool(params['server'].strip())
-                and params['action'] in ('connect', 'disconnect', 'tools'))
-    return params == {}
 
 
 async def _join_owned(awaitable):

@@ -9,6 +9,7 @@ from __future__ import annotations
 from uuid import uuid4
 
 from lib.agent_core.events import EventType, build_event
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 
 
 def begin_round_evidence(task: dict, task_id: str, round_num: int,
@@ -43,34 +44,10 @@ _SNAPSHOT_DROPPED_FIELDS = ('_responses_items', '_anthropic_content_blocks', '_t
 
 
 def _projects_to_itself(message) -> bool:
-    """Whether the snapshot projection of a settled row equals the row.
-
-    True when nothing the projection rewrites is present: no dropped sidecar,
-    no image block, no text over its 100,000-character cut and no tool-call
-    arguments over their 50,000-character cut. The projection then copies
-    the containers without changing a value.
-    """
-    if any(field in message for field in _SNAPSHOT_DROPPED_FIELDS):
-        return False
-    content = message.get('content')
-    if isinstance(content, str):
-        if len(content) > 100000:
-            return False
-    elif isinstance(content, list):
-        if any(isinstance(block, dict) and block.get('type') == 'image_url'
-               for block in content):
-            return False
-    calls = message.get('tool_calls')
-    if calls is not None:
-        if not isinstance(calls, list):
-            return False
-        for call in calls:
-            if not isinstance(call, dict):
-                return False
-            arguments = (call.get('function') or {}).get('arguments', '')
-            if isinstance(arguments, str) and len(arguments) > 50000:
-                return False
-    return True
+    """Whether the snapshot projection of a settled row equals the row."""
+    return bool(_bridge.call('execution_and_rounds.projects_to_itself', {
+        'message': message,
+    }))
 
 
 def _snapshot_rows(wire: list, project) -> list:

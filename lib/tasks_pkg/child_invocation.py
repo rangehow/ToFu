@@ -12,6 +12,7 @@ import threading as threading
 from lib.agent_core.publication import (
     ChildPublicationFence, commit_child_publication,
 )
+from lib.tasks_pkg import _core_rust_bridge as _core_bridge
 from lib.tasks_pkg.invocation import (
     AFFINITY_LINEAGE_KEY, InvocationPolicy, execute_invocation,
     settle_invocation_evidence,
@@ -34,54 +35,18 @@ def close_child_ingress(child):
 
     child['_invocationPublicationClosed'] = True
 
-# Resolved environment/policy only: never inherit Turn/attempt IDs, checkpoint
-# state, route-group disposal, kickoff, or a parent's mutable execution buffers.
-_INHERITED_CONFIG = frozenset({
-    'projectPath', 'projectPaths', 'readOnlyPaths', 'canonicalProjectPath', 'canonicalProjectPaths',
-    'workspaceRuntimeRoots', 'project_remote', 'browserClientId',
-    'runtimeScope', 'systemPromptMode', 'systemPromptBlocks', '_storageFreeRuntime',
-    'contextExperiments', 'contextPolicy', 'grantedToolPermissions',
-    'memoryEnabled', 'preferencesEnabled', 'searchMode', 'fetchEnabled', 'codeExecEnabled',
-    'browserEnabled', 'desktopEnabled', 'imageGenEnabled', 'schedulerEnabled',
-    'thinkingEnabled', 'thinkingDepth', 'defaultThinkingDepth', 'maxTokens', 'temperature',
-    'enabledPlugins', 'toolApprovals', 'toolPermissions', 'planMode',
-    'workspace', 'workspacePolicy', 'compaction', 'responseFormat', '_toolOrchestration',
-    'disableModelFallback', 'disableAutoTurnRetry', 'autoTurnRetryMax', '_pinned_provider_id',
-})
-
 
 def inherit_child_config(parent_config: dict, overrides: dict | None = None) -> dict:
     """Copy declared input policy; never borrow runtime state or invent defaults."""
-    aliases = {'thinking_enabled': 'thinkingEnabled', 'thinking_depth': 'thinkingDepth',
-               'max_tokens': 'maxTokens', 'search_mode': 'searchMode'}
-    config = {}
-    for source in (parent_config, overrides or {}):
-        config.update({key: copy.deepcopy(value) for key, value in source.items()
-                       if key in _INHERITED_CONFIG})
-        config.update({product: copy.deepcopy(source[key]) for key, product in aliases.items()
-                       if key in source})
-        # Carry explicit discovery/schema-cost policy, not tool visibility or
-        # execution-scope overrides. Child authority still has its own owner.
-        tools = source.get('tools')
-        for key in ('schemaBudgetTokens', 'toolSearch', 'programmaticCalling',
-                    'programmaticExposure', 'resultEnvelope'):
-            if isinstance(tools, dict) and key in tools:
-                config.setdefault('tools', {})[key] = copy.deepcopy(tools[key])
-            elif 'tools.' + key in source:
-                config.setdefault('tools', {})[key] = copy.deepcopy(source['tools.' + key])
-    return config
+    return _core_bridge.call(
+        'runtime_and_workspace.inherit_child_config',
+        {'parent_config': parent_config or {}, 'overrides': overrides},
+        sanitize=True,
+    )
 
 
 def delegated_tool_discovery_policy(parent: dict, tools: list, direct_names=()) -> dict:
-    """Copy discovery metadata only for the child's already-authorized catalog.
-
-    ``direct_names`` were selected by exact name (a spawn ``tools`` allowlist):
-    the child sees them directly, because a narrowed catalog may hold none of
-    the discovery tools through which the parent reached a deferred tool. An
-    MCP tool stays search-only (lib/tools/mcp_exposure.py): the child reaches
-    it through search_tools/execute_tools, which a withheld MCP tool keeps on
-    the wire.
-    """
+    """Copy discovery metadata only for the child's already-authorized catalog."""
     from lib.tools.contracts import tool_schema_name
     from lib.tools.mcp_exposure import without_mcp_names
     names = {tool_schema_name(tool) for tool in tools}
@@ -90,22 +55,31 @@ def delegated_tool_discovery_policy(parent: dict, tools: list, direct_names=()) 
     initial = source.get('_toolInitialVisibleNames')
     if initial is None and isinstance(parent.get('_tool_schema'), list):
         initial = [tool_schema_name(tool) for tool in parent['_tool_schema']]
-    policy = {}
+    parent_names = set()
     if initial is not None:
         catalog = source.get('_executable_tool_catalog', source.get('_executableToolCatalog', tools))
         parent_names = {tool_schema_name(tool) for tool in catalog}
-        # New child-owned helpers (e.g. artifacts) are not inherited hidden tools.
-        policy['_toolInitialVisibleNames'] = sorted(
-            direct_candidates & (set(initial) | (names - parent_names)))
-    for key in ('_toolDiscoveryPolicyByName', '_executableToolNamespaceByName',
-                '_executableToolSearchTextByName'):
-        policy[key] = {name: copy.deepcopy(value)
-                       for name, value in (source.get(key) or {}).items() if name in names}
-    for key in ('_requiredDirectToolNames', '_frontendSelectedToolNames'):
-        policy[key] = [name for name in (source.get(key) or []) if name in direct_candidates]
-    policy['_requiredDirectToolNames'] += sorted(
-        (set(direct_names) & direct_candidates) - set(policy['_requiredDirectToolNames']))
-    return policy
+    source_subset = {
+        key: source.get(key)
+        for key in (
+            '_toolDiscoveryPolicyByName', '_executableToolNamespaceByName',
+            '_executableToolSearchTextByName', '_requiredDirectToolNames',
+            '_frontendSelectedToolNames',
+        )
+        if key in source
+    }
+    return _core_bridge.call(
+        'runtime_and_workspace.delegated_tool_discovery_policy',
+        {
+            'source': source_subset,
+            'names': sorted(names),
+            'direct_candidates': sorted(direct_candidates),
+            'parent_names': sorted(parent_names),
+            'initial_names': list(initial) if initial is not None else None,
+            'direct_names': sorted(direct_names),
+        },
+        sanitize=True,
+    )
 
 
 def build_child_messages(*, objective: str, context: str = '', system_prompt: str = '',
@@ -113,18 +87,7 @@ def build_child_messages(*, objective: str, context: str = '', system_prompt: st
                          checkpoint_messages: list | None = None,
                          swarm_message_binding: dict | None = None,
                          output_contract: str = '') -> list:
-    """Retain dialogue and exact current-run input, never stale mailbox authority.
-
-    The scheduler must supply the same binding during both checkpoint rebuild
-    and task allocation. Its liveness/scope is revalidated at provider dispatch.
-    ``output_contract`` extends only a fresh objective message; a checkpoint's
-    retained objective message already carries its Result contract section.
-    The binding's per-run identifiers end the role part of ``worker_policy``,
-    so concurrent same-role siblings never send byte-identical tools+system
-    prefixes; with identical prefixes the Sankuai Claude route spread their
-    rounds across upstream cache domains (docs/LLM_COST_OPTIMIZATION.md,
-    "Sibling cache affinity").
-    """
+    """Retain dialogue and exact current-run input, never stale mailbox authority."""
     from lib.tasks_pkg.context_composer import append_injection
     fresh = []
     if system_prompt.strip():
@@ -132,45 +95,27 @@ def build_child_messages(*, objective: str, context: str = '', system_prompt: st
     team = ''
     if swarm_message_binding is not None:
         from lib.swarm.team_messages import team_guidance
-        team = '\n' + team_guidance(swarm_message_binding)
-    append_injection(fresh, 'worker_policy', (
-        f'{role_policy}{team}\n\nWork only on the delegated objective. The supplied '
-        'tool catalog is your authority; never emulate missing privileged tools. '
-        'You share a workspace: preserve changes made by the user and other agents. '
-        'You cannot ask the human or delegate further; report missing capabilities '
-        'in your result. Return findings, evidence, artifact paths and remaining work.'))
+        team = team_guidance(swarm_message_binding)
+    append_injection(fresh, 'worker_policy', _core_bridge.call(
+        'runtime_and_workspace.build_child_worker_policy_text',
+        {'role_policy': role_policy, 'team_guidance': team},
+    ))
     if checkpoint_messages is not None:
-        if (not isinstance(checkpoint_messages, list) or not checkpoint_messages
-                or any(not isinstance(message, dict) for message in checkpoint_messages)):
-            raise ValueError('Child checkpoint requires nonempty message objects')
         mailbox = None
         if swarm_message_binding is not None:
             from lib.swarm.run_messages import RunMessageRepository
             mailbox = RunMessageRepository(swarm_message_binding).key
-        dialogue = []
-        for message in copy.deepcopy(checkpoint_messages):
-            # worker_team carriers come from checkpoints written while the
-            # identity rode after the objective; worker_policy now holds it.
-            if message.get('_contextInjectionId') in {'worker_policy', 'worker_team', 'worker_artifacts'}:
-                continue
-            if message.get('_projectMessageIds'):
-                continue  # A child never owns its parent's project mailbox.
-            if message.get('_swarmMessageIds'):
-                if mailbox is None or message.get('_swarmMessageMailbox') != mailbox:
-                    continue  # Old active steering is not a new assignment's context.
-            else:
-                message.pop('_swarmMessageMailbox', None)
-                message.pop('_swarmMessageIds', None)
-            message.pop('_projectMailbox', None)
-            message.pop('_projectMessageIds', None)
-            dialogue.append(message)
-        if dialogue and dialogue[0].get('role') == 'system' and not dialogue[0].get('_contextInjectionId'):
-            dialogue.pop(0)
+        dialogue = _core_bridge.call(
+            'runtime_and_workspace.filter_child_checkpoint_messages',
+            {'checkpoint_messages': checkpoint_messages, 'mailbox_key': mailbox},
+            sanitize=True,
+        )
         fresh.extend(dialogue)
     else:
-        fresh.append({'role': 'user', 'content': objective + (
-            '\n\n## Context\n' + context if context else '') + (
-            '\n\n## Result contract\n' + output_contract if output_contract else '')})
+        fresh.append({'role': 'user', 'content': _core_bridge.call(
+            'runtime_and_workspace.build_child_objective_content',
+            {'objective': objective, 'context': context, 'output_contract': output_contract},
+        )})
     if artifact_hint:
         append_injection(fresh, 'worker_artifacts', artifact_hint)
     return fresh

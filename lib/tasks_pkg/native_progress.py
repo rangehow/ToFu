@@ -46,20 +46,37 @@ class NativeGatewayProgress:
         with self._lock:
             if self.gateway is None:
                 return
-            batch = self.batch if self.batch is not None and self.batch.round == round_num else _Batch(round_num)
-            all_failed = batch.all_failed and signature is not None
-            evidence, failures, size, complete = batch.evidence, batch.failures, batch.bytes, batch.complete
-            if complete:
-                if digest is not None:
-                    counts = dict(evidence)
-                    counts[digest] = counts.get(digest, 0) + 1
-                    evidence = tuple(counts.items())
-                failures = tuple(sorted(set(failures) | {signature})) if all_failed else ()
-                size = sum(len(digest) + len(str(count)) + 1 for digest, count in evidence)
-                size += sum(len(value.encode('utf-8')) for value in failures)
-                if size > self.feedback_bytes:
-                    evidence, failures, size, complete = (), (), 0, False
-            self.batch = _Batch(round_num, batch.calls + 1, evidence, failures, all_failed, complete, size)
+            from lib.tasks_pkg import _core_rust_bridge as _core_bridge
+            current = None
+            if self.batch is not None:
+                current = {
+                    'round': self.batch.round,
+                    'calls': self.batch.calls,
+                    'evidence': [[d, c] for d, c in self.batch.evidence],
+                    'failures': list(self.batch.failures),
+                    'all_failed': self.batch.all_failed,
+                    'complete': self.batch.complete,
+                    'bytes': self.batch.bytes,
+                }
+            res = _core_bridge.call(
+                'runtime_and_workspace.update_native_progress_batch',
+                {
+                    'batch': current,
+                    'round_num': round_num,
+                    'digest': digest,
+                    'signature': signature,
+                    'feedback_bytes': self.feedback_bytes,
+                },
+            )
+            self.batch = _Batch(
+                res['round'],
+                res['calls'],
+                tuple((d, c) for d, c in res['evidence']),
+                tuple(res['failures']),
+                res['all_failed'],
+                res['complete'],
+                res['bytes'],
+            )
 
     async def observe(self, request):
         gateway = self.gateway

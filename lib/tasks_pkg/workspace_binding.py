@@ -69,17 +69,15 @@ def _signature(path: Path | None):
     return stat.st_mtime_ns, stat.st_size
 
 
-def _dedupe(paths) -> list[str]:
-    seen, result = set(), []
-    for value in paths or ():
-        if not isinstance(value, str) or not value:
-            continue
-        key = _resolved(value)
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(value)
-    return result
+def _dedupe(paths, *, excluded=()) -> list[str]:
+    from lib.tasks_pkg import _core_rust_bridge as _bridge
+    pairs = [[v, _resolved(v)] for v in (paths or ()) if isinstance(v, str) and v]
+    if not pairs:
+        return []
+    return list(_bridge.call(
+        'delivery_and_events.dedupe_resolved_pairs',
+        {'pairs': pairs, 'excluded_resolved': sorted(excluded)},
+    ))
 
 
 def _apply(task: dict, cfg: dict, *, canonical: Path, root: Path,

@@ -1,36 +1,30 @@
 """Exact mailbox carrier witnesses for the final physical provider attempt.
 
-Injection is not delivery. Each retry independently filters immutable carrier
-text against its actual request body. Only a verified response publishes the
-matched IDs; a dropped or summarized carrier cannot be acknowledged.
-
-Delivered history is not re-authorized every round. A carrier the provider
-verifiably consumed (found in the request, its IDs in the verified physical
-input) is recorded by exact signature; later sends skip scanning and
-re-validating it unless one of its IDs is still pending acknowledgement in
-the current attempt. Every undelivered or pending carrier is scanned and
-validated on every send, and carried history still passes the cheap mailbox
-and run-target checks, so a rebound task or stopped child never sends.
+Pure witness extraction, partitioning, body scanning, consumption tracking,
+diagnostic formatting, and history detachment run single-path in Rust
+(`tofu-tasks-core::delivery_and_events`).
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
-import re
 
 from lib.agent_core.context_errors import MessageInputScopeError
 from lib.llm.llm_errors import AbortedError
 from lib.log import get_logger
+from lib.tasks_pkg import _core_rust_bridge as _bridge
 from lib.tasks_pkg.round_prep_timing import round_prep_lap, round_prep_step
 
-
 logger = get_logger(__name__)
+
+DISPATCH_ROUND_FIELD = '_messageInputDispatchRound'
+_CONSUMED_FIELD = '_messageInputConsumedWitnesses'
 
 
 def diagnostic_id(value):
     """Log only bounded opaque identifiers, never arbitrary strings or objects."""
-    if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,256}', value):
-        return value
-    return '-'
+    if not isinstance(value, str):
+        return '-'
+    return str(_bridge.call('delivery_and_events.diagnostic_id', {'value': value}))
 
 
 class _CarrierScopeError(PermissionError):
@@ -65,42 +59,23 @@ def _log_scope_rejection(task, error):
 
 
 def mailbox_log_fields(owner, conversation, run):
-    return {'user_id': owner if type(owner) is int and 0 < owner < 2**63 else '-',
-            'conversation_id': diagnostic_id(conversation), 'swarm_run_id': diagnostic_id(run)}
-
-
-DISPATCH_ROUND_FIELD = '_messageInputDispatchRound'
-# Exact signatures of carriers the provider verifiably consumed.
-_CONSUMED_FIELD = '_messageInputConsumedWitnesses'
+    owner_val = owner if type(owner) is int and 0 < owner < 2**63 else None
+    return _bridge.call(
+        'delivery_and_events.mailbox_log_fields',
+        {
+            'owner': owner_val,
+            'conversation': conversation if isinstance(conversation, str) else None,
+            'run': run if isinstance(run, str) else None,
+        },
+    )
 
 
 def historical_swarm_context(messages: list[dict], *, binding=None) -> list[dict]:
-    """Detach trusted restored history without transferring run receipt rights.
-
-    Only server-owned history restoration calls this projection. It never
-    derives a binding from carrier metadata or touches durable mailbox rows.
-    Explicit same-run recovery preserves every witness, including malformed or
-    foreign ones: the normal dispatch gate must reject those, not hide them.
-    """
-    from copy import deepcopy
-    restored = deepcopy(messages)
-    if binding is None:
-        for message in restored:
-            message.pop('_swarmMessageIds', None)
-            message.pop('_swarmMessageMailbox', None)
-    return restored
-
-
-def _signature(witness: dict) -> tuple:
-    return witness['family'], witness.get('mailbox'), tuple(witness['ids']), witness['text']
-
-
-def _pending_ids(task: dict) -> set:
-    """IDs the current attempt may still acknowledge: always scanned."""
-    attempt = task.get('_projectMessageAttempt')
-    pending = {('project', i) for i in (attempt or {}).get('ids') or ()} if isinstance(attempt, Mapping) else set()
-    pending.update(('swarm', i) for i in task.get('_swarmMessageAttemptIds') or ())
-    return pending
+    """Detach trusted restored history without transferring run receipt rights."""
+    return list(_bridge.call(
+        'delivery_and_events.historical_swarm_context',
+        {'messages': list(messages), 'has_binding': binding is not None},
+    ))
 
 
 def _partition(task: dict) -> tuple[list, list]:
@@ -109,24 +84,39 @@ def _partition(task: dict) -> tuple[list, list]:
     consumed = task.get(_CONSUMED_FIELD)
     if not consumed:
         return list(witnesses), []
-    pending = _pending_ids(task)
-    scan, carried = [], []
-    for witness in witnesses:
-        if (_signature(witness) in consumed
-                and not any((witness['family'], i) in pending for i in witness['ids'])):
-            carried.append(witness)
-        else:
-            scan.append(witness)
-    return scan, carried
+    attempt = task.get('_projectMessageAttempt')
+    pending_project = list((attempt or {}).get('ids') or ()) if isinstance(attempt, Mapping) else []
+    pending_swarm = list(task.get('_swarmMessageAttemptIds') or ())
+    res = _bridge.call(
+        'delivery_and_events.partition_witnesses',
+        {
+            'witnesses': list(witnesses),
+            'consumed_sigs': sorted(consumed),
+            'pending_project': pending_project,
+            'pending_swarm': pending_swarm,
+        },
+        sanitize=True,
+    )
+    return res['scan'], res['carried']
 
 
 def _record_consumed(task: dict, found: list, verified: dict) -> None:
-    current = {_signature(w) for w in task.get('_messageInputWitnesses') or []}
-    consumed = (task.get(_CONSUMED_FIELD) or set()) & current
-    for witness in found:
-        if set(witness['ids']) <= set(verified.get(witness['family']) or ()):
-            consumed.add(_signature(witness))
-    task[_CONSUMED_FIELD] = consumed
+    witnesses = task.get('_messageInputWitnesses') or []
+    prev = task.get(_CONSUMED_FIELD) or set()
+    updated = _bridge.call(
+        'delivery_and_events.record_consumed_sigs',
+        {
+            'witnesses': list(witnesses),
+            'prev_consumed': sorted(prev),
+            'found': list(found),
+            'verified': {
+                'swarm': list(verified.get('swarm') or ()),
+                'project': list(verified.get('project') or ()),
+            },
+        },
+        sanitize=True,
+    )
+    task[_CONSUMED_FIELD] = set(updated)
 
 
 def _validate_input_scope(task: dict, matches: dict) -> None:
@@ -140,11 +130,7 @@ def _validate_input_scope(task: dict, matches: dict) -> None:
 
 
 class _ReceiptLease:
-    """Decorate the existing physical-attempt lease, never authorize a route.
-
-    Without a budget delegate this is only an input observer. Dispatch, slot
-    reservation, cancellation, and settlement remain with their existing owners.
-    """
+    """Decorate the existing physical-attempt lease, never authorize a route."""
 
     def __init__(self, admission, delegate, max_output_tokens):
         self.admission = admission
@@ -163,13 +149,14 @@ class _ReceiptLease:
         self._dispatched = True
 
     def prepare_input(self, body):
-        # Recompute from the sealed, translated input after every dispatcher
-        # wait. Canonical-body membership cannot prove physical consumption.
         self.admission.matches = None
         from lib.tasks_pkg.context_dependencies import observe_wire
         try:
-            observe_wire(self.admission.task, [{'role': 'user', 'content': text} for text in _strings(body)]
-                         if self.admission.task.get('_workingFactDependencyPending') else None)
+            observe_wire(
+                self.admission.task,
+                [{'role': 'user', 'content': text} for text in _strings(body)]
+                if self.admission.task.get('_workingFactDependencyPending') else None,
+            )
         except PermissionError as error:
             raise MessageInputScopeError('Working fact input scope is no longer available') from error
         matches, _found = _scan(self.admission.task, body)
@@ -190,8 +177,6 @@ class _ReceiptLease:
                 confirm(successful=successful)
 
     def note_provider_refusal(self):
-        # Only the budget delegate distinguishes proven-zero from unconfirmed
-        # spend; a plain input observer has no account to settle.
         note = getattr(self.delegate, 'note_provider_refusal', None)
         if callable(note):
             note()
@@ -221,34 +206,19 @@ def receipt_admission(task: dict, budget_admit):
 
 
 def remember(task: dict, messages: list[dict]) -> None:
-    witnesses = []
-    for message in messages:
-        content = message.get('content')
-        if isinstance(content, list) and content and isinstance(content[-1], Mapping):
-            # A carrier with media (attached files) ends with its own text block
-            # (context_composer.append_injection); that block is the witness.
-            content = content[-1].get('text')
-        if not isinstance(content, str) or not content:
-            continue
-        for family, id_key in (('swarm', '_swarmMessageIds'), ('project', '_projectMessageIds')):
-            ids = message.get(id_key)
-            if ids:
-                mailbox_key = '_swarmMessageMailbox' if family == 'swarm' else '_projectMailbox'
-                witnesses.append({'family': family, 'ids': list(ids), 'text': content,
-                                  'mailbox': message.get(mailbox_key)})
-    task['_messageInputWitnesses'] = witnesses
+    task['_messageInputWitnesses'] = _bridge.call(
+        'delivery_and_events.remember_witnesses',
+        {'messages': list(messages)},
+        sanitize=True,
+    )
 
 
 def _strings(value):
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, Mapping):
-        for key in ('content', 'text', 'parts', 'messages', 'input', 'instructions', 'system', 'prompt'):
-            if key in value:
-                yield from _strings(value[key])
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            yield from _strings(item)
+    return list(_bridge.call(
+        'delivery_and_events.extract_body_strings',
+        {'body': value},
+        sanitize=True,
+    ))
 
 
 def _scan(task: dict, body: dict) -> tuple[dict, list]:
@@ -256,27 +226,12 @@ def _scan(task: dict, body: dict) -> tuple[dict, list]:
     scan, _carried = _partition(task)
     if not scan:
         return {'swarm': [], 'project': []}, []
-    # Provider input fields only: tools, metadata, routing and diagnostics are
-    # not proof that the model received an injected mailbox carrier.
-    strings = list(_strings(body))
-    exact = set(strings)
-    found = [witness for witness in scan if witness['text'] in exact]
-    residual = [witness for witness in scan if witness['text'] not in exact]
-    # A translated request may embed a carrier inside a larger string. New
-    # carriers sit at the end of the request, so search from the end.
-    for text in reversed(strings):
-        if not residual:
-            break
-        remaining = []
-        for witness in residual:
-            (found if witness['text'] in text else remaining).append(witness)
-        residual = remaining
-    found_ids = {id(witness) for witness in found}
-    found = [witness for witness in scan if id(witness) in found_ids]
-    matched = {'swarm': [], 'project': []}
-    for witness in found:
-        matched[witness['family']].extend(witness['ids'])
-    return {key: list(dict.fromkeys(ids)) for key, ids in matched.items()}, found
+    res = _bridge.call(
+        'delivery_and_events.scan_body_witnesses',
+        {'scan': scan, 'body': body},
+        sanitize=True,
+    )
+    return res['matched'], res['found']
 
 
 def matched_ids(task: dict, body: dict) -> dict:
@@ -292,11 +247,7 @@ def _carriers_by_id(witnesses: list) -> dict:
 
 
 def validate_matches(task: dict, matches: dict) -> None:
-    """Authorize matched carriers, plus the cheap scope checks of carried ones.
-
-    One durable ``find`` for every matched project ID and one sender check per
-    distinct sender: the authority being checked is the sender's, not the row's.
-    """
+    """Authorize matched carriers, plus the cheap scope checks of carried ones."""
     _scan_set, carried = _partition(task)
     index = _carriers_by_id(task.get('_messageInputWitnesses') or [])
 
@@ -333,9 +284,6 @@ def stream_with_receipts(stream, task: dict, body: dict, **kwargs):
     from lib.llm.stream_result import ensure_provider_stream_result
     task.pop('_verifiedMessageInputIds', None)
     task.pop('_messageInputPhysicalIds', None)
-    # Only the root loop's dispatch of its active round shares that round's
-    # target check: the loop drops the round memo when that dispatch ends, so
-    # a later model call (e.g. post-loop synthesis) starts with a complete check.
     task[DISPATCH_ROUND_FIELD] = task.get('_activeRoundNum')
     try:
         round_prep_lap(task, 'dispatch')
@@ -344,8 +292,6 @@ def stream_with_receipts(stream, task: dict, body: dict, **kwargs):
             _validate_input_scope(task, matches)
         result = stream(task, body, **kwargs)
         if ensure_provider_stream_result(result).is_verified_complete:
-            # Named non-transport/test seams retain canonical matching. The
-            # production manager always supplies the selected physical input.
             verified = task.get('_messageInputPhysicalIds', matches)
             task['_verifiedMessageInputIds'] = verified
             _record_consumed(task, found, verified)

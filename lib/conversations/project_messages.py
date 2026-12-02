@@ -14,7 +14,6 @@ Watchdog (R7).
 from __future__ import annotations
 import bisect
 import copy
-from html import escape
 import hashlib
 from itertools import chain
 import json
@@ -25,6 +24,7 @@ import threading
 import time
 import uuid
 
+from lib.conversations import _rust_bridge as _rb
 from lib.conversations.project_identity import normalize_project_path
 from lib.conversations.repository import ConversationRepository
 from lib.identity import require_user_id
@@ -131,10 +131,7 @@ def _pending(m: dict) -> bool:
 
 
 def _is_message_id(value) -> bool:
-    try:
-        return isinstance(value, str) and str(uuid.UUID(value)) == value
-    except ValueError:
-        return False
+    return bool(_rb.call('project_domain', {'action': 'is_message_id', 'value': value}))
 
 
 def _digest(text: str) -> str:
@@ -148,29 +145,15 @@ def _integers(value, *names) -> bool:
 
 def _claim(locator) -> tuple[str, int]:
     """A message locator: ('ticket', n) for a send, ('segment', n) for a head-era append."""
-    if isinstance(locator, dict) and len(locator) == 1:
-        claimed = next(iter(locator))
-        if claimed in ('ticket', 'segment') and _integers(locator, claimed) and locator[claimed] >= (claimed == 'ticket'):
-            return claimed, locator[claimed]
-    raise StorageError('database_integrity', 'Invalid project message locator')
+    res = _rb.call('project_domain', {'action': 'claim_locator', 'locator': locator})
+    return res['claim_id'], res['ticket']
 
 
 def _valid_messages(messages) -> bool:
-    if not isinstance(messages, list):
-        return False
-    seen = set()
-    for m in messages:
-        if (not isinstance(m, dict) or not isinstance(m.get('id'), str) or m['id'] in seen
-                or m.get('state') not in INPUT_STATES
-                or not isinstance(m.get('content'), str) or len(m['content']) > LIMITS['messageChars']
-                or not isinstance(m.get('sender'), str) or not isinstance(m.get('revision'), int)
-                or not isinstance(m.get('kind'), str)
-                or m.get('kind') not in {'reference', 'consult', 'report', 'question', 'assign', 'steer'}
-                or (m.get('decision') is not None and
-                    (not isinstance(m.get('decision'), str) or m['decision'] not in DECISIONS))):
-            return False
-        seen.add(m['id'])
-    return True
+    return bool(_rb.invoke('project_domain', 'valid_messages',
+        messages=messages, input_states=list(INPUT_STATES), decisions=list(DECISIONS),
+        message_chars=LIMITS['messageChars'],
+    ))
 
 
 class ProjectMailbox:
@@ -190,7 +173,9 @@ class ProjectMailbox:
     def __init__(self, owner: int, project: str, recipient: str, *, client=None):
         require_user_id(owner, context='project mailbox')
         self.binding = {'owner': owner, 'project': project, 'recipient': recipient}
-        self.key = hashlib.sha256(json.dumps(self.binding, sort_keys=True).encode()).hexdigest()
+        self.key = _rb.invoke('project_domain', 'mailbox_binding_key',
+            owner=int(owner), project=project, recipient=recipient,
+        )
         self.size = LIMITS['messagesPerSegment']
         if client is None:
             from lib.storage import get_storage_client
@@ -258,52 +243,13 @@ class ProjectMailbox:
         raise ProjectMessageError(UNCERTAIN)
 
     def head(self):
-        """The absorbed history: open segment, sealed count and ticket state, normalized.
-
-        A head without ``sealed`` is a legacy single-record mailbox: open
-        segment 0 whose originals have no locators until it is sealed. A head
-        with ``messages`` predates tickets, so its tickets start after its
-        originals, or was converted back to that form for an earlier version.
-        Writers that predate tickets keep head fields they do not know, so a
-        converted head resumes the ``tickets`` and ``voided`` it carries: the
-        next ticket lands after every original it holds, earlier writers'
-        appends included. The recipient's next head write stores the ticketed
-        form (open segment under ``open``), which writers that predate tickets
-        refuse.
-        """
+        """The absorbed history: open segment, sealed count and ticket state, normalized."""
         value, version = self._get(self.key)
-        if value is None:
-            value = {'binding': self.binding, 'messages': [], 'sealed': 0, 'unlocated': 0}
-        if 'open' in value:
-            head = {key: value.get(key) for key in
-                    ('binding', 'sealed', 'unlocated', 'ticketBase', 'tickets', 'voided', 'stalled')}
-            head.update(messages=value['open'], ticketed=True)
-        else:
-            messages = value.get('messages')
-            if 'sealed' not in value and isinstance(messages, list):
-                value = {**value, 'sealed': 0, 'unlocated': len(messages)}
-            head = {'binding': value.get('binding'), 'messages': messages, 'sealed': value.get('sealed'),
-                    'unlocated': value.get('unlocated'), 'ticketBase': None, 'tickets': value.get('tickets', 0),
-                    'voided': value.get('voided', []), 'stalled': None, 'ticketed': False}
-            if _integers(head, 'sealed', 'tickets') and isinstance(messages, list) and isinstance(head['voided'], list):
-                head['ticketBase'] = (head['sealed'] * self.size + len(messages)
-                                      - head['tickets'] + len(head['voided']))
-        if not self._valid_head(head):
-            raise StorageError('database_integrity', 'Invalid project mailbox')
+        head = _rb.invoke('project_domain', 'normalize_and_validate_head',
+            value=value, binding=self.binding, segment_size=int(self.size), input_states=list(INPUT_STATES),
+            decisions=list(DECISIONS), message_chars=int(LIMITS['messageChars']),
+        )
         return head, version
-
-    def _valid_head(self, head) -> bool:
-        voided, stalled = head['voided'], head['stalled']
-        return (head['binding'] == self.binding
-                and _integers(head, 'sealed', 'unlocated', 'ticketBase', 'tickets')
-                and min(head['sealed'], head['ticketBase'], head['tickets']) >= 0
-                and _valid_messages(head['messages']) and len(head['messages']) <= self.size
-                and 0 <= head['unlocated'] <= len(head['messages'])
-                and isinstance(voided, list) and all(type(ticket) is int for ticket in voided)
-                and voided == sorted(set(voided)) and all(1 <= ticket <= head['tickets'] for ticket in voided)
-                and (stalled is None or type(stalled) is int and stalled == head['tickets'] + 1)
-                and head['sealed'] * self.size + len(head['messages'])
-                == head['ticketBase'] + head['tickets'] - len(voided))
 
     def _stored(self, head) -> dict:
         """The ticketed head record; writers that predate tickets find no ``messages`` and refuse it."""
@@ -314,17 +260,15 @@ class ProjectMailbox:
     @staticmethod
     def _position(head, ticket: int) -> int:
         """The stable position of an absorbed ticket that holds an original."""
-        return head['ticketBase'] + ticket - 1 - bisect.bisect_left(head['voided'], ticket)
+        return _rb.invoke('project_domain', 'ticket_position', head=head, ticket=int(ticket))
 
     def _segment(self, number: int):
         value, version = self._get(self._key('segment', segment=number))
-        senders = value.get('senders') if value is not None else None
-        if (value is None or value.get('binding') != self.binding or value.get('segment') != number
-                or not _integers(value, 'sourceRevision') or not _valid_messages(value.get('messages'))
-                or len(value['messages']) != self.size or not isinstance(senders, dict)
-                or set(senders) != {m['sender'] for m in value['messages']}
-                or not all(_integers(link, 'count', 'cumulative', 'previous') for link in senders.values())):
-            raise StorageError('database_integrity', 'Invalid project mailbox segment')
+        _rb.invoke('conversations_ext', 'validate_mailbox_segment',
+            value=value, binding=self.binding, number=int(number), size=int(self.size),
+            input_states=list(INPUT_STATES), decisions=list(DECISIONS),
+            message_chars=int(LIMITS['messageChars']),
+        )
         return value, version
 
     def _where(self, head, ids) -> dict[str, tuple[str, int]]:
@@ -516,37 +460,20 @@ class ProjectMailbox:
         value, version = self._get(self._key('pending'))
         if value is None:
             return {}, 0
-        senders = value.get('senders')
-        if (value.get('binding') != self.binding or not isinstance(senders, dict)
-                or not all(isinstance(owned, list) and all(
-                    isinstance(p, int) and not isinstance(p, bool) for p in owned) for owned in senders.values())):
-            raise StorageError('database_integrity', 'Invalid project mailbox pending index')
-        return senders, version
+        _rb.invoke('conversations_ext', 'validate_mailbox_pending_index', value=value, binding=self.binding)
+        return value['senders'], version
 
     def _sync_pending(self, number: int, messages: list[dict]):
-        """Make the pending index exact for one sealed segment's observed receipts.
-
-        Pending only ever ends, so an older observation can re-add a consumed
-        position (readers verify it) but never drops one still pending.
-        """
-        start = number * self.size
-        observed = {}
-        for i, m in enumerate(messages):
-            if _pending(m):
-                observed.setdefault(m['sender'], []).append(start + i)
+        """Make the pending index exact for one sealed segment's observed receipts."""
         for _ in range(LIMITS['casAttempts']):
             senders, version = self._pending_index()
-            updated = {}
-            for sender, owned in senders.items():
-                kept = [p for p in owned if not start <= p < start + self.size]
-                if kept:
-                    updated[sender] = kept
-            for sender, owned in observed.items():
-                updated[sender] = sorted(updated.get(sender, []) + owned)
-            if updated == senders:
+            res = _rb.invoke('conversations_ext', 'compute_sync_pending',
+                senders=senders, number=int(number), size=int(self.size), messages=messages,
+            )
+            if not res['changed']:
                 return
             try:
-                self._put(self._key('pending'), {'binding': self.binding, 'senders': updated}, version)
+                self._put(self._key('pending'), {'binding': self.binding, 'senders': res['updated']}, version)
                 return
             except StorageError as exc:
                 if exc.code != 'database_conflict' and not exc.retryable:
@@ -928,25 +855,18 @@ class ProjectMailbox:
         have lost. A claimed ticket found void (its sender was lost before
         writing it) is replaced by a new ticket, so the original lands exactly once.
         """
-        text, key, kind = args.get('content'), args.get('idempotency_key'), args.get('kind', 'reference')
-
+        text = args.get('content')
         if isinstance(text, str):
             try:
                 text.encode('utf-8')
             except UnicodeEncodeError as error:
                 raise ProjectMessageError('Message is not valid UTF-8 text') from error
-        if (not isinstance(text, str) or not text.strip() or len(text) > LIMITS['messageChars']
-                or len(text.encode()) > LIMITS['messageBytes'] or not isinstance(key, str) or not 1 <= len(key) <= 256
-                or kind not in {'reference', 'consult', 'report', 'question', 'assign', 'steer'}):
-            raise ProjectMessageError('Invalid message content, kind or idempotency identity')
-        message_id = str(uuid.uuid5(uuid.NAMESPACE_URL, self.key + ':' + sender + ':' + key))
-        body = {'sender': sender, 'content': text, 'kind': kind, 'replyTo': args.get('reply_to') or ''}
-        if args.get('attachments'):
-            body['attachments'] = copy.deepcopy(args['attachments'])
-        if sender_project:
-            body['senderProject'] = sender_project
-        message = {**body, 'id': message_id, 'state': 'submitted', 'revision': 1,
-                   'senderTaskId': task_id, 'submittedAt': int(time.time() * 1000), 'decision': None}
+        prepared = _rb.invoke('project_domain', 'prepare_submit_message',
+            mailbox_key=self.key, sender=sender, args=args, task_id=task_id, sender_project=sender_project,
+            now_ms=int(time.time() * 1000), max_chars=int(LIMITS['messageChars']),
+            max_bytes=int(LIMITS['messageBytes']),
+        )
+        message_id, body, message = prepared['message_id'], prepared['body'], prepared['message']
 
         def same(old):
             if old['id'] != message_id:
@@ -982,36 +902,31 @@ class ProjectMailbox:
     def confirm(self, ids: list[str], task_id: str, round_num: int, *, turn_id='', attempt_id=''):
         wanted = set(ids)
         def ack(m):
-            if m['id'] not in wanted or m['state'] != 'submitted':
+            res = _rb.invoke('conversations_ext', 'apply_confirm_messages',
+                rows=[m], wanted_ids=list(wanted), task_id=str(task_id), round_num=int(round_num),
+                turn_id=str(turn_id), attempt_id=str(attempt_id), now_ms=int(time.time() * 1000),
+                auto_accept_note=AUTO_ACCEPT_NOTE,
+            )
+            if not res['changed']:
                 return False
-            now = int(time.time() * 1000)
-            m.update(state='input_confirmed', inputTaskId=task_id, inputRound=round_num + 1,
-                     inputConfirmedAt=now, revision=m['revision'] + 1,
-                     inputTurnId=turn_id, inputAttemptId=attempt_id)
-            if m['decision'] is None:
-                # Accepted on delivery (owner decision 2026-11-18): rejected, deferred
-                # and conflict stay explicit, decided against the revision delivered.
-                m.update(decision='accepted', decisionNote=AUTO_ACCEPT_NOTE, decisionTaskId=task_id,
-                         consideredAt=now, decisionAuto=True, deliveredRevision=m['revision'] - 1)
+            m.clear()
+            m.update(res['rows'][0])
             return True
         self._apply(wanted, ack)
 
     def consider(self, args: dict, task_id: str):
-        decision, note, expected = args.get('decision'), args.get('note'), args.get('expected_revision')
-        if (decision not in DECISIONS or not isinstance(note, str) or len(note) > 2048
-                or isinstance(expected, bool) or not isinstance(expected, int) or expected < 1):
-            raise ProjectMessageError('Invalid consideration decision/revision')
-        message_id = args.get('message_id')
+        parsed = _rb.invoke('conversations_ext', 'validate_consider_args', args=args, decisions=list(DECISIONS))
+        decision, note, expected, message_id = (
+            parsed['decision'], parsed['note'], parsed['expected'], parsed['message_id'])
         def considered(m):
-            if m['decision'] == decision and m.get('decisionNote') == note and m.get('decisionTaskId') == task_id:
+            res = _rb.invoke('conversations_ext', 'apply_consider_message',
+                message=m, decision=decision, note=note, expected=expected, task_id=str(task_id),
+                now_ms=int(time.time() * 1000),
+            )
+            if not res['changed']:
                 return False
-            # The revision its delivery showed stays valid while only the delivery
-            # itself (input confirmation and acceptance on delivery) changed it.
-            if m['revision'] != expected and not (m.get('decisionAuto') and expected == m.get('deliveredRevision')):
-                raise ProjectMessageError('Message revision changed; read before deciding again')
-            m.pop('decisionAuto', None)
-            m.update(decision=decision, decisionNote=note, decisionTaskId=task_id,
-                     consideredAt=int(time.time() * 1000), revision=m['revision'] + 1)
+            m.clear()
+            m.update(res['message'])
             return True
         changed = self._apply({message_id}, considered)
         if message_id not in changed:
@@ -1214,10 +1129,7 @@ _WAKE_HEADER = '[Project message wake: nonhuman notice, not the owner\u2019s wor
 
 
 def render_wake_notice(count: int) -> str:
-    return '\n'.join([
-        _WAKE_HEADER,
-        f'{count} project message(s) wait for you; they are delivered right after this notice. '
-        'Act on what they ask within your own authority, or end the Turn when nothing is needed.'])
+    return _rb.call('project_domain', {'action': 'render_wake_notice', 'count': int(count)})
 
 
 def wake_idle_lead(owner: int, recipient: str, *, dispatch=None) -> str:
@@ -1314,19 +1226,11 @@ def inject(task: dict, messages: list[dict], round_num: int):
             from lib.router.home import is_router_home
 
             def render(m):
-                attributes = (f'id="{m["id"]}" kind="{m["kind"]}" sender="{escape(m["sender"])}" '
-                              f'revision="{m["revision"]}"')
-                body = escape(m['content'])
-                if m.get('senderProject'):
-                    role = 'global_router' if is_router_home(owner, m['senderProject']) else 'project_router'
-                    attributes += f' sender-role="{role}" sender-project="{escape(m["senderProject"])}"'
-                    body = CROSS_PROJECT['label'] + '\n' + body
-                for item in m.get('attachments') or ():
-                    facts = (('attachment_ref', 'att_media_' + item['attachmentId']), ('name', item['name']),
-                             ('mime_type', item.get('mimeType') or ''))
-                    body += '\n<attachment ' + ' '.join(
-                        f'{name}="{escape(value)}"' for name, value in facts if value) + '/>'
-                return f'<project-message {attributes}>\n{body}\n</project-message>'
+                role = (None if not m.get('senderProject')
+                        else ('global_router' if is_router_home(owner, m['senderProject']) else 'project_router'))
+                return _rb.invoke('project_domain', 'render_project_message_block',
+                    message=m, cross_project_label=CROSS_PROJECT['label'], sender_role=role,
+                )
             offered = {}
             def fresh():
                 for position, m in chain([first], candidates):

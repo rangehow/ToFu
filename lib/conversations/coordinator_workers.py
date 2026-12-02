@@ -17,6 +17,7 @@ from collections import deque
 from copy import deepcopy
 from threading import RLock
 
+from lib.conversations import _rust_bridge as _rb
 from lib.project_dispatch.acceptance import own_checks
 from lib.project_dispatch.admission import require_isolated_worker_root, reread_on_contention
 from lib.project_dispatch.repository import (
@@ -62,37 +63,13 @@ _REPORTS_KEY = '_coordinatorWorkerReports'
 
 
 def _phase(row) -> str:
-    """Where a Worker is: running, needs_review, reviewed, delivering, delivered, held, on_hold or ended.
-
-    A completed execution needs review until its Coordinator reviews it; any
-    other end is final. Once an accepted result's publication was requested,
-    the Worker is delivering until the delivery is canonical or held (blocked,
-    failed or preserved), which the Coordinator acts on.
-    """
-    if row['status'] == 'cancelled':
-        return 'cancelled'  # Revoked by its Coordinator or owner: their own act, never news.
-    if row['status'] == 'held':
-        return 'on_hold'  # Its lead holds it (control_conversation action=hold) until resume.
-    if row['status'] not in _TERMINAL:
-        return 'running'
-    if row['status'] != 'completed':
-        return 'ended'
-    if row['publication_requested']:
-        if row['canonical_delivery']:
-            return 'delivered'
-        if (row['delivery'] or {}).get('status') == 'closed':
-            return 'reviewed'  # A later rework or reject closed the pinned publication.
-        return 'held' if (row['delivery'] or {}).get('status') in _HELD_DELIVERY else 'delivering'
-    return 'reviewed' if row.get('review') is not None else 'needs_review'
+    """Where a Worker is: running, needs_review, reviewed, delivering, delivered, held, on_hold or ended."""
+    return _rb.call('restart_session', {'action': 'worker_phase', 'row': row})
 
 
 def _settlement(row) -> tuple:
-    """The identity of one settlement: a new phase, attempt or delivery receipt is a new one.
-
-    Not the result revision: a settled Turn's projection still changes (title,
-    translation), which is no new settlement.
-    """
-    return (_phase(row), row['task_id'], row.get('attempt_id'), (row['delivery'] or {}).get('status'))
+    """The identity of one settlement: a new phase, attempt or delivery receipt is a new one."""
+    return tuple(_rb.call('restart_session', {'action': 'worker_settlement_key', 'row': row}))
 
 
 def _reports(task) -> dict:
@@ -190,12 +167,10 @@ def _current_request(task, repository):
 
 def _own_workers(candidates, scope, principal, origin):
     """This Coordinator's Worker rows: its binding epoch and tenant, and ``origin``'s request when given."""
-    return [row for row in candidates
-            if row['request']['coordinatorId'] == scope['conversation_id']
-            and row['grant'].get('bindingRevision') == scope['binding_revision']
-            and row['grant']['tenant'] == principal.tenant_id
-            and (origin is None or row['request'].get('delegation', {}).get('attemptId') == origin['attemptId'])
-            and row['request']['profile']['mode'] != 'coordinator']
+    return _rb.invoke('restart_session', 'own_workers_filter',
+        candidates=list(candidates), scope=scope, tenant_id=principal.tenant_id,
+        origin_attempt_id=origin['attemptId'] if origin is not None else None,
+    )
 
 
 def _readable_page(task, result, key, cursor_after):
@@ -225,8 +200,9 @@ class DelegationCancelled(PermissionError):
 
 
 def _delegation_key(origin_attempt_id, idempotency_key):
-    return hashlib.sha256(json.dumps([origin_attempt_id, idempotency_key],
-                                     separators=(',', ':')).encode()).hexdigest()
+    return _rb.invoke('restart_session', 'delegation_key',
+        origin_attempt_id=str(origin_attempt_id), idempotency_key=str(idempotency_key),
+    )
 
 
 def delegate(task, scope, arguments, *, repository=None, service=None, create=None, early=False,
@@ -557,23 +533,8 @@ _USER_ACTION_FIELDS = ('scope', 'tool', 'errorCode', 'requiredAction', 'modelAct
 
 def _settled_failure(service, conversation_id, owner, turn_id):
     """Bounded cause from the settled worker Turn; the dispatch view carries none."""
-    from lib.conversations.restart_resume import unknown_effects_to_review
     turn = service.turn_get(conversation_id, turn_id, user_id=owner) or {}
-    error = (turn.get('settlement') or {}).get('error') or (turn.get('projection') or {}).get('error')
-    if not isinstance(error, dict):
-        return None
-    failure = {key: str(error[key])[:1000] for key in ('kind', 'detail', 'hint') if error.get(key)}
-    # A restart hold's hint asks for a check of the cut-off calls; only these name them.
-    effects = unknown_effects_to_review(turn)
-    if effects:
-        failure['unknownEffects'] = effects
-    # The user-action guard's stop names what only the owner can do.
-    user_action = error.get('userAction')
-    if isinstance(user_action, dict):
-        failure['userAction'] = {
-            key: user_action[key][:1000] for key in _USER_ACTION_FIELDS
-            if isinstance(user_action.get(key), str)}
-    return failure or None
+    return _rb.invoke('conversations_ext', 'settled_failure_from_turn', turn=turn)
 
 
 def poll_workers(task, scope, arguments, *, runtime_context=None):
@@ -792,25 +753,10 @@ def _await_born(task, scope, ids, *, deadline, mode, interruption, repository, s
         # One observation of the coordination binding serves every Worker view.
         with one_decision():
             for identity in identities:
-                # The view checks the Coordinator, its binding epoch and the grant's.
                 view = service.view_for_coordinator(identity, scope=scope)
-                execution = view.get('execution') or {}
-                result = execution.get('result') or {}
-                content = result.get('content') or ''
-                recipient = view['request']['recipientId']
-                row = {'assignment_id': identity, 'conversation_id': recipient,
-                       'task_id': execution.get('taskId'), 'turn_id': execution.get('turnId'),
-                       'attempt_id': execution.get('attemptId'),
-                       'result_revision': execution.get('resultRevision'), 'delivery': view.get('delivery'),
-                       'canonical_delivery': view.get('canonicalDelivery', False),
-                       'publication_requested': bool(view.get('publication')), 'review': view.get('review'),
-                       'status': 'cancelled' if view['revoked'] else execution.get('status', 'queued'),
-                       # News is reported once, so its answer comes whole: an excerpt
-                       # sent the lead back to get_conversation for the rest.
-                       'result': content if isinstance(content, str) else ''}
-                row['phase'] = _phase(row)
+                row = _rb.invoke('conversations_ext', 'format_worker_snapshot_row', identity=identity, view=view)
                 if row['status'] in ('failed', 'interrupted', 'truncated') and row['turn_id']:
-                    failure = _settled_failure(service, recipient, repository.owner, row['turn_id'])
+                    failure = _settled_failure(service, row['conversation_id'], repository.owner, row['turn_id'])
                     if failure:
                         row['error'] = failure
                 if row['status'] == 'interrupted' and row['turn_id']:
@@ -823,21 +769,13 @@ def _await_born(task, scope, ids, *, deadline, mode, interruption, repository, s
     def read_settlements(identities):
         """Execution status and delivery receipt; no projection, excerpt or dependency reads."""
         rows = {}
-        # One observation of the coordination binding serves every Worker of a pass.
         with one_decision():
             for identity in identities:
                 if rows and not waiting_at_start and interruption():
                     break
                 view = service.view_for_coordinator(identity, scope=scope, settlement_only=True)
-                execution = view.get('execution') or {}
-                rows[identity] = {
-                    'assignment_id': identity, 'task_id': execution.get('taskId'),
-                    'attempt_id': execution.get('attemptId'),
-                    'result_revision': execution.get('resultRevision'),
-                    'status': 'cancelled' if view['revoked'] else execution.get('status', 'queued'),
-                    'review': view.get('review'), 'delivery': view.get('delivery'),
-                    'canonical_delivery': view.get('canonicalDelivery', False),
-                    'publication_requested': bool(view.get('publication'))}
+                rows[identity] = _rb.invoke('conversations_ext', 'format_worker_settlement_row',
+                                            identity=identity, view=view)
         # A completed observation proves this waiter is responsive even when
         # Workers have no new output. A blocked read or transport-only ticker
         # must not refresh liveness or exempt a genuinely wedged handler.
@@ -1001,10 +939,11 @@ def _await_born(task, scope, ids, *, deadline, mode, interruption, repository, s
                 durable[row['assignment_id']] = {
                     'attemptId': row['attempt_id'], 'resultRevision': row['result_revision'],
                     'deliveryStatus': (row.get('delivery') or {}).get('status')}
-    running = [row['assignment_id'] for row in rows if _phase(row) == 'running']
-    delivering = [row['assignment_id'] for row in rows if _phase(row) == 'delivering']
-    # An empty poll still observed these delivering Workers; record that durable
-    # identity so another process's recovery pass can withhold a no-news wake.
+    summary = _rb.invoke('conversations_ext', 'finalize_worker_wait_summary',
+                         rows=rows, fresh_ids=[row['assignment_id'] for row in fresh],
+                         named_ids=list(named), outcome=outcome, is_loop=loop_attempts is not None)
+    running, delivering, held, unchanged, status = (
+        summary['running'], summary['delivering'], summary['held'], summary['unchanged'], summary['status'])
     with reports['lock']:
         for row in rows:
             if (row['assignment_id'] in delivering and row.get('attempt_id')
@@ -1012,21 +951,11 @@ def _await_born(task, scope, ids, *, deadline, mode, interruption, repository, s
                 durable[row['assignment_id']] = {
                     'attemptId': row['attempt_id'], 'resultRevision': row['result_revision'],
                     'deliveryStatus': (row.get('delivery') or {}).get('status')}
-    reported = {row['assignment_id'] for row in fresh}
-    held = [row['assignment_id'] for row in rows if _phase(row) == 'on_hold']
-    unchanged = [row['assignment_id'] for row in rows
-                 if row['assignment_id'] in named and _phase(row) not in _PENDING
-                 and row['assignment_id'] not in reported and row['assignment_id'] not in held]
     result = {'workers': settled, 'pending': {'running': running, 'delivering': delivering}}
     if held:
         result['held'] = held
     if unchanged:
         result['unchanged'] = unchanged
-    status = ('timeout' if outcome == 'timeout' and not fresh
-              else 'pending_input' if outcome == 'pending_input' and (running or delivering)
-              else 'progress' if running or delivering else 'settled')
-    if loop_attempts is not None and outcome in ('timeout', 'pending_input'):
-        status = outcome
     if status == 'pending_input':
         result['waiting'] = interruption.waiting()
     yields = status == 'timeout' and _settlement_resumes(task, repository, running + delivering)
@@ -1076,55 +1005,11 @@ def _settlement_resumes(task, repository, pending_ids) -> bool:
 
 
 def _wait_instruction(status, settled, running, delivering, unchanged, named, *, yields=False):
-    """What the Coordinator does next with a wait's news and what is still pending.
-
-    It refers to the result's fields by name and never repeats their IDs: those
-    lists already name every Worker once (``workers``, ``pending``, ``unchanged``).
-    """
-    parts = []
-    if settled:
-        parts.append('workers holds the settlements new since your last poll, each reported once with its '
-                     'whole result. Review that evidence and arrange follow-up work now. Failed/cancelled '
-                     'work is not delivery.'
-                     + (' Some of them were not in this poll: they are your Workers too.'
-                        if any(row['assignment_id'] not in named for row in settled) else ''))
-        if any(row['status'] == 'completed' and not row['canonical_delivery']
-               and (row['delivery'] or {}).get('status') in _HELD_DELIVERY for row in settled):
-            parts.append('A worker with phase held has a blocked, failed or preserved delivery, not canonical: '
-                         'act on its delivery.reason (review_project_work with the exact checkpoint_sha if '
-                         'publication was never requested; for a conflict, delegate_project_work with '
-                         'delivery.conflict.rework as the brief, which names the exact files and settles '
-                         'the held delivery once it lands; rework for a failed gate) or report a cause you '
-                         'cannot resolve.')
-    if status == 'pending_input':
-        parts.insert(0, 'New input is waiting for you and arrives right after this result: a human message or '
-                        'steer, a project message, or a background completion. The waiting list names its kind, '
-                        'source and preview. Answer or act on that input first; Workers keep running. Ending a '
-                        'wait for input is not failure.')
-    elif status == 'timeout' and yields:
-        parts.append('Nothing new settled; a timeout is not failure. When every call of this round is a wait '
-                     'like this one, your Turn ends here without another model request: the next settlement '
-                     'or delivery change of these Workers, or a message to you, resumes you with their states.')
-    elif status == 'timeout':
-        parts.append('Nothing new settled; a timeout is not failure.')
-    elif not settled:
-        parts.append('Nothing new: every Worker you named was already reported.')
-    if any(row.get('phase') == 'needs_decision' for row in settled):
-        parts.append('A worker with phase needs_decision had a call of unknown effect cut off by a restart '
-                     '(error.unknownEffects): check what each named call changed, then control_conversation '
-                     'checkpoint_resume, stop or follow_up that Worker. Nothing resumes it until you decide.')
-    if any(row.get('phase') == 'resuming' for row in settled):
-        parts.append('A worker with phase resuming was interrupted by a restart and resumes from its checkpoint '
-                     'by itself. Do not resume it; its next settlement is reported here.')
-    if delivering:
-        parts.append('pending.delivering are accepted and publishing without you, not yet canonical; each one\'s '
-                     'canonical or held delivery is reported here once.')
-    if unchanged:
-        parts.append('unchanged were already reported: leave them out of later polls.')
-    if (running or delivering) and not yields:
-        parts.append('Poll pending.running and pending.delivering again with wait_s to wait for the next '
-                     'settlement; a settlement of any Worker of yours ends that wait.')
-    return ' '.join(parts)
+    """What the Coordinator does next with a wait's news and what is still pending."""
+    return _rb.invoke('conversations_ext', 'wait_instruction',
+        status=status, settled=list(settled), running=list(running), delivering=list(delivering),
+        unchanged=list(unchanged), named=list(named), yields=bool(yields),
+    )
 
 
 def _unnamed_pending(task, scope, reports):

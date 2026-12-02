@@ -22,10 +22,9 @@ and PostgreSQL details remain inside the storage adapter.
 from __future__ import annotations
 
 import copy
-import hashlib
-import json
 from typing import Any, Callable
 
+from lib.conversations import _rust_bridge as _rb
 from lib.log import get_logger
 
 
@@ -59,14 +58,9 @@ def _command_id(
     before: dict,
     after: dict,
 ) -> str:
-    material = json.dumps(
-        {"before": before, "after": after},
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    digest = hashlib.sha256(material).hexdigest()
-    return f"conversation-settings:{user_id}:{conversation_id}:{digest}"
+    return _rb.invoke("conversations_ext", "settings_command_id",
+        conversation_id=conversation_id, user_id=int(user_id), before=before, after=after,
+    )
 
 
 def update_conversation_settings(

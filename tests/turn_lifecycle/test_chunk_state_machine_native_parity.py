@@ -1,33 +1,35 @@
-"""Native batch chunk state machine matches the Python transaction oracle."""
+"""Single-path Rust batch chunk state machine (zero Python fallback)."""
 from __future__ import annotations
-
-import copy
 
 import pytest
 
 from lib import turn_lifecycle as life
 from lib.agent_core.storage_errors import StorageError
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(life._native is None,
-                       reason='native turn-lifecycle extension absent'),
-]
+pytestmark = [pytest.mark.unit]
 
 
-@pytest.mark.parametrize('code,message', [
-    ('unknown_operation', 'x'),
-    ('operation_not_implemented', 'x'),
-    ('database_internal', 'unknown_operation'),
-    ('database_internal', 'other'),
-    ('database_protocol_error', 'Unknown storage operation'),
-    ('database_protocol_error', 'other'),
-    ('storage_payload_too_large', 'x'),
+def test_python_chunk_state_machine_fallbacks_are_deleted():
+    for name in (
+        '_python_authority_lacks_turn_event_batch',
+        '_python_classify_batch_error',
+        '_python_unknown_batch_outcome',
+    ):
+        assert not hasattr(life, name)
+
+
+@pytest.mark.parametrize('code,message,expected', [
+    ('unknown_operation', 'x', True),
+    ('operation_not_implemented', 'x', False),
+    ('database_internal', 'unknown_operation', True),
+    ('database_internal', 'other', False),
+    ('database_protocol_error', 'Unknown storage operation', True),
+    ('database_protocol_error', 'other', False),
+    ('storage_payload_too_large', 'x', False),
 ])
-def test_authority_batch_support_matches_oracle(code, message):
+def test_authority_batch_support(code, message, expected):
     exc = StorageError(code, message)
-    assert (life._authority_lacks_turn_event_batch(exc)
-            == life._python_authority_lacks_turn_event_batch(exc))
+    assert life._authority_lacks_turn_event_batch(exc) is expected
 
 
 @pytest.mark.parametrize('marker,pending,expected', [
@@ -43,24 +45,23 @@ def test_unknown_marker_prefix(marker, pending, expected):
     assert life._unknown_batch_prefix_length(marker, 'a', pending) == expected
 
 
-@pytest.mark.parametrize('code,request_not_dispatched,chunk_len,allow_rebase', [
-    ('database_timeout', False, 3, True),
-    ('database_timeout', True, 3, True),
-    ('database_resource_exhausted', False, 1, True),
-    ('database_resource_exhausted', False, 2, True),
-    ('unknown_operation', False, 2, True),
-    ('database_protocol_error', False, 2, True),
-    ('storage_payload_too_large', False, 2, True),
-    ('turn_projection_stale', False, 2, True),
-    ('turn_projection_stale', False, 2, False),
-    ('database_integrity', False, 2, True),
-    ('database_conflict', False, 2, True),
+@pytest.mark.parametrize('code,request_not_dispatched,chunk_len,allow_rebase,expected', [
+    ('database_timeout', False, 3, True, 'unknown'),
+    ('database_timeout', True, 3, True, 'raise'),
+    ('database_resource_exhausted', False, 1, True, 'per_event'),
+    ('database_resource_exhausted', False, 2, True, 'bisect'),
+    ('unknown_operation', False, 2, True, 'per_event_unsupported'),
+    ('database_protocol_error', False, 2, True, 'per_event_refused'),
+    ('storage_payload_too_large', False, 2, True, 'per_event_refused'),
+    ('turn_projection_stale', False, 2, True, 'stale'),
+    ('turn_projection_stale', False, 2, False, 'stale_rebase'),
+    ('database_integrity', False, 2, True, 'integrity'),
+    ('database_conflict', False, 2, True, 'raise'),
 ])
 def test_batch_error_classification(code, request_not_dispatched, chunk_len,
-                                    allow_rebase):
+                                    allow_rebase, expected):
     exc = StorageError(code, 'message', request_not_dispatched=request_not_dispatched)
-    assert (life._classify_batch_error(exc, chunk_len, allow_rebase)
-            == life._python_classify_batch_error(exc, chunk_len, allow_rebase))
+    assert life._classify_batch_error(exc, chunk_len, allow_rebase) == expected
 
 
 def _result(applied=True, revision=5, count=1, task_event=...):
@@ -114,25 +115,17 @@ def _state():
             'conversationId': 'c', 'turnId': 'u'}
 
 
-def test_chunk_planning_matches_oracle(monkeypatch):
+def test_chunk_planning_respects_event_budget(monkeypatch):
     monkeypatch.setattr(life, '_now_ms', lambda: 123456789)
     entries = [_entry(1), _entry(2), _entry(3)]
-    with monkeypatch.context() as patch:
-        patch.setattr(life, '_native', None)
-        oracle = life._plan_task_event_batch_chunk(
-            _task(), entries, 'a', 7, 'assistant', _state(),
-            type('B', (), {'batch_max_events': 2, 'batch_max_bytes': 10**9})(),
-            True, False)
-    native = life._plan_task_event_batch_chunk(
+    chunk, progress, structural = life._plan_task_event_batch_chunk(
         _task(), entries, 'a', 7, 'assistant', _state(),
         type('B', (), {'batch_max_events': 2, 'batch_max_bytes': 10**9})(),
         True, False)
-    assert len(native[0]) == len(oracle[0]) == 2
-    assert native[1:] == oracle[1:]
-    for left, right in zip(native[0], oracle[0]):
-        assert dict(left.payload) == dict(right.payload)
-        assert left.wire == right.wire
-        assert left.applied_projection == right.applied_projection
+    assert len(chunk) == 2
+    assert progress is True
+    assert structural is True
+    assert [prepared.entry.sequence for prepared in chunk] == [1, 2]
 
 
 def test_chunk_planning_keeps_the_first_entry_over_budget(monkeypatch):
@@ -144,7 +137,7 @@ def test_chunk_planning_keeps_the_first_entry_over_budget(monkeypatch):
     assert [prepared.entry.sequence for prepared in chunk] == [1]
 
 
-def test_unknown_batch_outcome_matches_oracle():
+def test_unknown_batch_outcome():
     chunk = []
     for sequence in (1, 2):
         prepared = life._PreparedBatchEntry(
@@ -152,11 +145,9 @@ def test_unknown_batch_outcome_matches_oracle():
             payload={}, applied_projection={'content': str(sequence)},
             slim=sequence == 2, progress=False, rows=1, wire=b'')
         chunk.append(prepared)
-    native = life._unknown_batch_outcome(
+    result = life._unknown_batch_outcome(
         'a', _state(), chunk, 4, True, False)
-    oracle = life._python_unknown_batch_outcome(
-        'a', _state(), chunk, 4, True, False)
-    assert native == oracle
-    assert native['sequences'] == [1, 2]
-    assert native['revision'] == 6
-    assert native['segmentsStable'] is False
+    assert result['sequences'] == [1, 2]
+    assert result['revision'] == 6
+    assert result['segmentsStable'] is False
+    assert result['projection'] == {'content': '2'}

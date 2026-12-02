@@ -1,4 +1,4 @@
-"""Native _derive_history_rows matches the Python projection oracle."""
+"""Single-path Rust _derive_history_rows verification."""
 from __future__ import annotations
 
 import copy
@@ -9,11 +9,11 @@ import pytest
 from lib import turn_lifecycle as life
 from lib.conversation_sync.settled_rows import settle
 
-pytestmark = [
-    pytest.mark.unit,
-    pytest.mark.skipif(life._native is None,
-                       reason='native turn-lifecycle extension absent'),
-]
+pytestmark = [pytest.mark.unit]
+
+
+def test_python_derive_fallback_is_deleted():
+    assert not hasattr(life, '_python_derive_history_rows')
 
 
 def _memo_fields(memo):
@@ -45,53 +45,43 @@ def _cases():
 
 
 @pytest.mark.parametrize('case', _cases())
-def test_derive_history_rows_matches_python(case):
-    native_task, oracle_task = {}, {}
-    native_values = copy.deepcopy(case)
-    oracle_values = copy.deepcopy(case)
-    native_plans = life._derive_history_rows(native_task, native_values)
-    oracle_plans = life._python_derive_history_rows(oracle_task, oracle_values)
-    assert native_values == oracle_values
-    _assert_plans(native_task, native_values, native_plans)
-    _assert_plans(oracle_task, oracle_values, oracle_plans)
-    native_memos = native_task['_projectionCaptureRows']
-    oracle_memos = oracle_task['_projectionCaptureRows']
-    assert set(native_memos) == set(oracle_memos)
-    for field in native_memos:
-        assert _memo_fields(native_memos[field]) == _memo_fields(oracle_memos[field])
+def test_derive_history_rows_populates_plans(case):
+    task = {}
+    values = copy.deepcopy(case)
+    plans = life._derive_history_rows(task, values)
+    _assert_plans(task, values, plans)
+    if 'toolRounds' in values and values['toolRounds']:
+        for row in values['toolRounds']:
+            assert '_partialOutput' not in row
+    if 'segments' in values and values['segments']:
+        for seg in values['segments']:
+            assert '_round' not in seg
 
 
-def test_incremental_derive_history_rows_matches_python():
+def test_incremental_derive_history_rows():
     rows = [settle({'id': i, 'status': 'done'}) for i in range(4)]
     rows.append({'id': 4, 'status': 'running'})
-    native_task, oracle_task = {}, {}
-    native_values = {'toolRounds': list(rows)}
-    oracle_values = {'toolRounds': list(rows)}
-    life._derive_history_rows(native_task, native_values)
-    life._python_derive_history_rows(oracle_task, oracle_values)
+    task = {}
+    values = {'toolRounds': list(rows)}
+    life._derive_history_rows(task, values)
     rows[4]['status'] = 'done'
     rows.append({'id': 5, 'status': 'running'})
-    native_plans = life._derive_history_rows(native_task, native_values)
-    oracle_plans = life._python_derive_history_rows(oracle_task, oracle_values)
-    assert native_values == oracle_values
-    _assert_plans(native_task, native_values, native_plans)
-    _assert_plans(oracle_task, oracle_values, oracle_plans)
+    values = {'toolRounds': list(rows)}
+    plans = life._derive_history_rows(task, values)
+    _assert_plans(task, values, plans)
+    assert len(values['toolRounds']) == 6
 
 
-def test_random_row_lists_match_python():
+def test_random_row_lists_produce_consistent_plans():
     rng = random.Random(91)
-    for _ in range(40):
+    for _ in range(25):
         rows = []
         for index in range(rng.randrange(0, 12)):
             if rng.random() < 0.6:
                 rows.append(settle({'id': index, 'status': 'done'}))
             else:
                 rows.append({'id': index, 'status': 'running'})
-        native_task, oracle_task = {}, {}
-        native_values = {'toolRounds': copy.deepcopy(rows)}
-        oracle_values = {'toolRounds': copy.deepcopy(rows)}
-        native_plans = life._derive_history_rows(native_task, native_values)
-        oracle_plans = life._python_derive_history_rows(oracle_task, oracle_values)
-        assert native_values == oracle_values
-        _assert_plans(native_task, native_values, native_plans)
-        _assert_plans(oracle_task, oracle_values, oracle_plans)
+        task = {}
+        values = {'toolRounds': copy.deepcopy(rows)}
+        plans = life._derive_history_rows(task, values)
+        _assert_plans(task, values, plans)

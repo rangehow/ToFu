@@ -22,6 +22,7 @@ import time
 import uuid
 from typing import Any
 
+from lib.conversations import _rust_bridge as _rb
 from lib.log import get_logger
 from lib.runtime.work_process_priority import work_process_argv
 from lib.tools.process_environment import inherited_child_environment
@@ -120,17 +121,7 @@ def read_projection(project_path: str, *, user_id: int) -> dict:
 
 def board_projection(project_path: str, *, user_id: int) -> dict:
     projection = read_projection(project_path, user_id=user_id)
-    items = list(projection.get('workItems') or ())
-    active = [item for item in items if item.get('status') == 'active']
-    recent = [item for item in items if item.get('status') in WORK_TERMINAL_STATUSES]
-    recent.sort(key=lambda item: int(item.get('finishedAt') or 0), reverse=True)
-    active.sort(key=lambda item: int(item.get('startedAt') or 0), reverse=True)
-    return {
-        'project': projection.get('projectKey') or '',
-        'headSequence': int(projection.get('headSequence') or 0),
-        'active': active,
-        'recentOutcomes': recent,
-    }
+    return _rb.invoke('project_domain', 'project_board_projection', projection=projection)
 
 
 def feed_projection(
@@ -141,28 +132,14 @@ def feed_projection(
     limit: int = 100,
 ) -> dict:
     projection = read_projection(project_path, user_id=user_id)
-    events = [dict(item) for item in projection.get('narratives') or ()
-              if int(item.get('sequence') or 0) > int(since_sequence or 0)]
-    events.sort(key=lambda item: int(item.get('sequence') or 0), reverse=True)
-    return {
-        'events': events[:max(1, int(limit or 100))],
-        'headSequence': int(projection.get('headSequence') or 0),
-    }
+    return _rb.invoke('project_domain', 'project_feed_projection',
+        projection=projection, since_sequence=int(since_sequence or 0), limit=int(limit or 100),
+    )
 
 
 def status_projection(project_path: str, *, user_id: int) -> dict:
     projection = read_projection(project_path, user_id=user_id)
-    work = list(projection.get('workItems') or ())
-    return {
-        'project': projection.get('projectKey') or '',
-        'headSequence': int(projection.get('headSequence') or 0),
-        'activeCount': sum(1 for item in work if item.get('status') == 'active'),
-        'recentOutcomeCount': sum(
-            1 for item in work if item.get('status') in WORK_TERMINAL_STATUSES),
-        'checkerCount': sum(
-            1 for item in projection.get('checkers') or () if item.get('enabled')),
-        'watchCount': len(projection.get('watch') or ()),
-    }
+    return _rb.invoke('project_domain', 'project_status_projection', projection=projection)
 
 
 def charter_projection(project_path: str, *, user_id: int) -> dict:
@@ -175,10 +152,7 @@ def charter_projection(project_path: str, *, user_id: int) -> dict:
 
 def checker_catalog(project_path: str, *, user_id: int) -> dict:
     projection = read_projection(project_path, user_id=user_id)
-    items = list(projection.get('checkers') or ())
-    items.sort(key=lambda item: (
-        str(item.get('checkerId') or ''), int(item.get('version') or 0)))
-    return {'project': projection.get('projectKey') or '', 'items': items}
+    return _rb.invoke('project_domain', 'project_checker_catalog', projection=projection)
 
 
 def watch_projection(project_path: str, *, user_id: int) -> dict:
@@ -188,20 +162,15 @@ def watch_projection(project_path: str, *, user_id: int) -> dict:
 
 
 def deterministic_work_id(task_id: str) -> str:
-    return 'pw_' + hashlib.sha256(
-        str(task_id).encode('utf-8', 'replace')).hexdigest()[:24]
+    return _rb.invoke('project_domain', 'deterministic_work_id', task_id=str(task_id))
 
 
 def _first_line(value: Any, limit: int = 500) -> str:
-    text = str(value or '').strip()
-    return (text.splitlines()[0].strip() if text else '')[:limit]
+    return _rb.invoke('text', 'first_line', text=str(value or ''), limit=int(limit))
 
 
 def _bounded_utf8(value: Any, max_bytes: int) -> str:
-    encoded = str(value or '').strip().encode('utf-8', 'replace')
-    if len(encoded) <= max_bytes:
-        return encoded.decode('utf-8')
-    return encoded[:max_bytes].decode('utf-8', 'ignore').rstrip()
+    return _rb.invoke('text', 'bounded_utf8', text=str(value or ''), max_bytes=int(max_bytes))
 
 
 def _title_candidate(
@@ -210,28 +179,20 @@ def _title_candidate(
     todos: list[dict] | None = None,
     first_path: str = '',
 ) -> tuple[str, int]:
-    todo_rows = [item for item in (todos or task.get('_todos') or ())
-                 if isinstance(item, dict)]
-    active = next((item for item in todo_rows
-                   if item.get('status') == 'in_progress'), None)
-    if active and _first_line(active.get('content')):
-        return _first_line(active.get('content')), _TITLE_TODO_ACTIVE
-    unfinished = next((item for item in todo_rows
-                       if item.get('status') != 'completed'), None)
-    if unfinished and _first_line(unfinished.get('content')):
-        return _first_line(unfinished.get('content')), _TITLE_TODO_UNFINISHED
-    config = task.get('config') or {}
-    goal_title = (
-        task.get('goalTitle') or config.get('goalTitle')
-        or (task.get('_goal') or {}).get('title')
+    config = task.get('config') if isinstance(task.get('config'), dict) else {}
+    goal = task.get('_goal') if isinstance(task.get('_goal'), dict) else {}
+    slim_task = {
+        '_todos': [item for item in (task.get('_todos') or ()) if isinstance(item, dict)],
+        'goalTitle': task.get('goalTitle'),
+        'config': {'goalTitle': config.get('goalTitle')},
+        '_goal': {'title': goal.get('title')},
+        'lastUserQuery': task.get('lastUserQuery'),
+    }
+    res = _rb.invoke('project_domain', 'title_candidate',
+        task=slim_task, todos=[item for item in todos if isinstance(item, dict)] if todos else None,
+        first_path=str(first_path or ''),
     )
-    if _first_line(goal_title):
-        return _first_line(goal_title), _TITLE_GOAL
-    if _first_line(task.get('lastUserQuery')):
-        return _first_line(task.get('lastUserQuery')), _TITLE_REQUEST
-    if _first_line(first_path):
-        return _first_line(first_path), _TITLE_PATH
-    return 'Project work', _TITLE_PATH
+    return res['title'], res['priority']
 
 
 def ensure_work_item(
@@ -372,14 +333,8 @@ def changed_paths_from_tool(
 
 
 def _tool_succeeded(tool_content: Any) -> bool:
-    if isinstance(tool_content, dict):
-        return bool(tool_content.get('ok', True)) and not bool(
-            tool_content.get('error'))
-    text = str(tool_content or '').lstrip().lower()
-    return not text.startswith((
-        'error:', 'write failed', 'edit failed', 'apply failed',
-        'insert failed', 'failed:', '❌',
-    ))
+    payload = tool_content if isinstance(tool_content, dict) else str(tool_content or '')
+    return bool(_rb.invoke('project_domain', 'tool_succeeded', tool_content=payload))
 
 
 def note_file_signal(
@@ -583,37 +538,18 @@ def queue_radar_notices(task: dict) -> None:
 
 
 def _compose_work_result_summary(task: dict, *, result_summary: str = '') -> str:
-    """Compose the durable work-result summary for settlement.
-
-    The first line stays the human/assistant outcome so the project board
-    keeps its single-line shape. A bounded ``完成项:`` line appends the
-    final completed checklist items: structured, sign-off-independent
-    evidence of what the work actually did. The whole composition stays
-    inside the narrative row's storage budget so delivery never clips it.
-    """
-    first = _first_line(
-        result_summary or task.get('error') or task.get('content'), 4000)
+    """Compose the durable work-result summary for settlement."""
     try:
         from lib.tools.todo import todo_state_from_task
-        todos = todo_state_from_task(task).get('todos') or ()
+        todos = [item for item in (todo_state_from_task(task).get('todos') or ())
+                 if isinstance(item, dict)]
     except Exception as _e:
         logger.debug('compose work result summary failed: %s', _e)
-        todos = ()
-    done = [
-        text for text in (
-            _first_line(item.get('content'), 80)
-            for item in todos
-            if isinstance(item, dict) and item.get('status') == 'completed')
-        if text
-    ]
-    if not done:
-        return first
-    todo_line = _bounded_utf8('完成项: ' + '; '.join(done[-5:]), 360)
-    remaining = _MAX_NARRATIVE_BYTES - 20 - len(todo_line.encode('utf-8')) - 1
-    if remaining < 40:
-        return todo_line
-    first = _bounded_utf8(first, remaining)
-    return f'{first}\n{todo_line}' if first else todo_line
+        todos = []
+    return _rb.invoke('project_domain', 'compose_work_result_summary',
+        result_summary=str(result_summary or ''), error_text=str(task.get('error') or ''),
+        content_text=str(task.get('content') or ''), todos=todos,
+    )
 
 
 def settle_work_item(
@@ -728,44 +664,11 @@ def _render_work_result_lines(
     titles: dict[str, str],
     viewer_conversation_id: str,
 ) -> list[str]:
-    """Render one work_result narrative row as one plain-language line.
-
-    No sequence numbers, entry kinds or field labels in the model-visible
-    text: who did it (relative to the viewer), what got done (the completed
-    checklist items, falling back to the stored outcome when no checklist
-    exists), and which files changed.
-    """
-    text = str(entry.get('text') or '')
-    conversation_id = str(entry.get('conversationId') or '')
-    work = work_by_id.get(str(entry.get('workId') or '')) or {}
-    body = [line.strip() for line in text.splitlines() if line.strip()]
-    if not conversation_id:
-        return [f'- {line}' for line in body]
-    label = titles.get(conversation_id) or ''
-    label = f'「{label}」' if label else ''
-    if conversation_id == viewer_conversation_id:
-        who = f'本会话{label}({conversation_id})'
-    else:
-        who = f'同一项目的其他工作者 会话{label}({conversation_id})'
-    verb = _WORK_RESULT_VERBS.get(str(work.get('status') or ''), '完成了')
-    done = next(
-        (line[len('完成项: '):] for line in body
-         if line.startswith('完成项: ')),
-        '',
-    ) or ' '.join(body)
-    line = f'- {who} {verb}: {done}' if done else f'- {who} {verb}'
-    paths = [
-        str(path).strip()
-        for path in (work.get('changedPaths') or ())
-        if str(path or '').strip()
-    ]
-    if paths:
-        shown = paths[-5:]
-        line += '。改动文件: ' + ', '.join(
-            _bounded_utf8(path, 60) for path in shown)
-        if len(paths) > len(shown):
-            line += f' (+{len(paths) - len(shown)} more)'
-    return [line]
+    """Render one work_result narrative row as one plain-language line."""
+    return _rb.invoke('project_domain', 'render_work_result_lines',
+        entry=entry, work_by_id=work_by_id, titles=titles,
+        viewer_conversation_id=str(viewer_conversation_id or ''),
+    )
 
 
 def _task_matches_project_context(
@@ -832,30 +735,9 @@ def prepare_project_context(
         }, None,
     )
     projection = read_projection(project_key, user_id=user_id)
-    latest_active: dict[str, dict] = {}
-    for item in projection.get('workItems') or ():
-        owner_id = item.get('conversationId')
-        if (item.get('status') != 'active' or owner_id == conversation_id
-                or live_conversations is None or owner_id not in live_conversations):
-            continue
-        current = latest_active.get(owner_id)
-        if current is None or int(item.get('startedAt') or 0) >= int(current.get('startedAt') or 0):
-            latest_active[owner_id] = item
-    active = list(latest_active.values())
-    decisions = list((projection.get('charter') or {}).get('decisions') or ())
-    watch = [item for item in projection.get('watch') or ()
-             if item.get('status', 'active') == 'active']
     entries = list(page.get('entries') or ())
-    # A Project Context suffix exists only to deliver an unseen narrative
-    # page. New/switching conversations initialize at head and receive no
-    # state snapshot; steady-state rounds therefore add zero prompt tokens.
     if not entries:
         return ''
-    work_by_id = {
-        str(item.get('id') or ''): dict(item)
-        for item in projection.get('workItems') or ()
-        if isinstance(item, dict) and item.get('id')
-    }
     titles = _conversation_titles(
         [
             str(item.get('conversationId') or '')
@@ -864,39 +746,12 @@ def prepare_project_context(
         ],
         user_id=user_id,
     )
-    lines: list[str] = ['项目动态:']
-    for item in entries:
-        if item.get('kind') == 'work_result':
-            lines.extend(_render_work_result_lines(
-                item, work_by_id=work_by_id, titles=titles,
-                viewer_conversation_id=conversation_id))
-        else:
-            text = str(item.get('text') or '')
-            label = _NARRATIVE_KIND_LABELS.get(str(item.get('kind') or ''), '')
-            lines.append(f'- {label}: {text}' if label else f'- {text}')
-    if decisions:
-        lines.append('Executable Charter:')
-        for item in decisions[-32:]:
-            ref = item.get('checkerRef') or {}
-            lines.append(
-                f"- {str(item.get('text') or '')[:300]} "
-                f"[checker {ref.get('id')}@{ref.get('version')}]")
-        if len(decisions) > 32:
-            lines.append(f'- … {len(decisions) - 32} older decisions omitted')
-    if watch:
-        lines.append('Watch:')
-        lines.extend(
-            f"- {str(item.get('text') or '')[:300]}" for item in watch[-20:])
-        if len(watch) > 20:
-            lines.append(f'- … {len(watch) - 20} older Watch items omitted')
-    if active:
-        lines.append('Active work:')
-        lines.extend(
-            f"- {str(item.get('title') or '')[:220]} "
-            f"({item.get('conversationId')}, paths: "
-            f"{', '.join((item.get('changedPaths') or ())[-10:]) or 'none yet'})"
-            for item in active
-        )
+    rendered = _rb.invoke('project_domain', 'render_project_context',
+        projection=projection, entries=entries, titles=titles,
+        viewer_conversation_id=str(conversation_id or ''),
+        live_conversations=list(live_conversations.keys())
+                               if live_conversations is not None else None,
+    )
     if task is not None:
         task['_projectNarrativeDelivery'] = {
             'projectPath': project_key,
@@ -906,7 +761,7 @@ def prepare_project_context(
             'deliveryToken': str(page.get('deliveryToken') or ''),
             'userId': int(user_id),
         }
-    return '[Project Context]\n' + '\n'.join(lines)
+    return rendered
 
 
 def confirm_project_context_delivery(task: dict) -> bool:
@@ -931,41 +786,12 @@ def register_checker(
     *,
     user_id: int,
 ) -> dict:
-    checker_id = str(definition.get('checkerId') or '').strip()
-    version = int(definition.get('version') or 0)
-    label = str(definition.get('label') or '').strip()
-    argv = definition.get('argv')
-    cwd = str(definition.get('cwd') or '.').strip()
-    globs = definition.get('pathGlobs')
-    timeout_ms = int(definition.get('timeoutMs') or 0)
-    if not checker_id or version < 1 or not label:
-        raise ValueError('checkerId, positive version, and label are required')
-    if len(checker_id) > 128 or len(label) > 256:
-        raise ValueError('checkerId and label exceed their size limits')
-    if (not isinstance(argv, list) or not argv or len(argv) > 32
-            or any(not isinstance(arg, str) or not arg or len(arg) > 4096
-                   for arg in argv)):
-        raise ValueError('argv must contain 1-32 strings of at most 4096 chars')
-    if (not isinstance(globs, list) or not globs or len(globs) > 64
-            or any(not isinstance(pattern, str) or not pattern
-                   or len(pattern) > 4096 for pattern in globs)):
-        raise ValueError(
-            'pathGlobs must contain 1-64 strings of at most 4096 chars')
-    if len(cwd) > 4096:
-        raise ValueError('cwd must contain at most 4096 chars')
-    if timeout_ms < 100 or timeout_ms > 3_600_000:
-        raise ValueError('timeoutMs must be between 100 and 3600000')
-    normalized = {
-        'checkerId': checker_id, 'version': version,
-        'label': label, 'argv': argv, 'cwd': cwd,
-        'pathGlobs': globs, 'timeoutMs': timeout_ms,
-        'enabled': bool(definition.get('enabled', True)),
-    }
+    normalized = _rb.invoke('project_domain', 'validate_checker_definition', definition=definition)
     digest = hashlib.sha256(repr(normalized).encode()).hexdigest()[:24]
     _command(
         'project_brain.checker.register', project_path,
         user_id=user_id,
-        command_id=f'project-checker-register:{checker_id}:{version}:{digest}',
+        command_id=f"project-checker-register:{normalized['checkerId']}:{normalized['version']}:{digest}",
         definition=normalized,
     )
     return normalized
@@ -1132,15 +958,9 @@ def _enabled_checker_definitions(
     user_id: int,
 ) -> list[dict]:
     """Return only the newest version of each logical checker when enabled."""
-    latest: dict[str, dict] = {}
-    for definition in checker_catalog(project_path, user_id=user_id)['items']:
-        checker_id = str(definition.get('checkerId') or '')
-        current = latest.get(checker_id)
-        if current is None or int(definition.get('version') or 0) > int(
-                current.get('version') or 0):
-            latest[checker_id] = definition
-    return [latest[key] for key in sorted(latest)
-            if latest[key].get('enabled')]
+    return _rb.invoke('project_domain', 'select_enabled_checkers',
+        items=checker_catalog(project_path, user_id=user_id)['items'],
+    )
 
 
 def promote_decision(
@@ -1154,28 +974,13 @@ def promote_decision(
     source_turn_id: str,
     user_id: int,
 ) -> dict:
-    decision_id = str(decision_id or '').strip() or (
-        'pd_' + uuid.uuid4().hex[:20])
-    text = str(text or '').strip()
-    source_conversation_id = str(source_conversation_id or '').strip()
-    source_turn_id = str(source_turn_id or '').strip()
-    if not text:
-        raise ValueError('decision text is required')
-    if not source_conversation_id or not source_turn_id:
-        raise ValueError('decision source conversation and turn are required')
-    if (len(decision_id) > 128 or len(text) > 4000
-            or len(source_conversation_id) > 256 or len(source_turn_id) > 256):
-        raise ValueError('decision fields exceed their size limits')
+    did = str(decision_id or '').strip() or ('pd_' + uuid.uuid4().hex[:20])
+    decision = _rb.invoke('conversations_ext', 'validate_promote_decision',
+        decision_id=did, text=str(text or ''), checker_id=str(checker_id), checker_version=int(checker_version),
+        source_conversation_id=str(source_conversation_id or ''), source_turn_id=str(source_turn_id or ''),
+    )
     _checker_definition(
         project_path, checker_id, checker_version, user_id=user_id)
-    decision = {
-        'decisionId': decision_id,
-        'text': text,
-        'checkerRef': {'id': checker_id, 'version': int(checker_version)},
-        'sourceConversationId': source_conversation_id,
-        'sourceTurnId': source_turn_id,
-        'latestVerification': None,
-    }
     _command(
         'project_brain.decision.promote', project_path,
         user_id=user_id,
@@ -1253,15 +1058,10 @@ def add_watch_item(
     source_conversation_id: str = '',
 ) -> dict:
     item_id = 'pw_' + uuid.uuid4().hex[:20]
-    item = {
-        'id': item_id, 'kind': str(kind or 'concern')[:64],
-        'text': str(text or '').strip()[:4000], 'status': 'active',
-        'sourceConversationId': str(source_conversation_id or '')[:256],
-        'createdAt': int(time.time() * 1000), 'updatedAt': int(time.time() * 1000),
-        'latestResult': None,
-    }
-    if not item['text']:
-        raise ValueError('watch text is required')
+    item = _rb.invoke('conversations_ext', 'validate_watch_add',
+        item_id=item_id, kind=str(kind or 'concern'), text=str(text or ''),
+        source_conversation_id=str(source_conversation_id or ''), now_ms=int(time.time() * 1000),
+    )
     _command(
         'project_brain.watch.add', project_path, user_id=user_id,
         command_id=f'project-watch-add:{item_id}', item=item,
@@ -1280,22 +1080,13 @@ def update_watch_item(
 ) -> dict:
     current = next((item for item in watch_projection(
         project_path, user_id=user_id)['items'] if item.get('id') == item_id), None)
-    if current is None:
-        raise ValueError('watch item not found')
-    item = dict(current)
-    if text is not None:
-        item['text'] = str(text).strip()[:4000]
-    if status is not None:
-        if status not in {'active', 'resolved'}:
-            raise ValueError('watch status must be active or resolved')
-        item['status'] = status
-    if latest_result is not None:
-        item['latestResult'] = dict(latest_result)
-    item['updatedAt'] = int(time.time() * 1000)
+    item = _rb.invoke('conversations_ext', 'validate_watch_update',
+        current=current, text=str(text) if text is not None else None, status=status,
+        latest_result=dict(latest_result) if latest_result is not None else None,
+        now_ms=int(time.time() * 1000),
+    )
     _command(
         'project_brain.watch.update', project_path, user_id=user_id,
-        # One id per logical update: a millisecond timestamp let two
-        # different updates in the same millisecond collide on one receipt.
         command_id=f'project-watch-update:{item_id}:{uuid.uuid4().hex}', item=item,
     )
     return item

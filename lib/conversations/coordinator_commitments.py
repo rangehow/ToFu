@@ -1,46 +1,15 @@
 """Commitments: a task-board task carrying ``due`` is a promise to the owner.
 
-Owner: docs/PROJECT_COORDINATION.md "Commitments on the task board" and
-docs/ROUTER.md R10. The board the owner reads is the promise ledger. This module
-holds the board rules and the platform's due wake; the records live in the board
-head (``coordinator_progress``), which merges the receipts into the same CAS as
-the board so the two never disagree.
-
-Rules (every board write, both update_task_progress and todo_write):
-- a new or moved ``due`` must be in the future;
-- an open commitment (pending or in_progress) may not vanish from the board or
-  lose its ``due``: close it completed/cancelled, or re-date it;
-- two open commitments cannot share a title, which identifies the commitment.
-
-Wake: a board write arms one owner-visible scheduler ``once:`` row for the
-earliest open due time (deterministic id per owner, Coordinator and minute).
-Its handler, ``run_commitment_due``, re-reads the head and wakes the lead once
-for every open commitment due by then that has no wake receipt for its current
-due time. Inside an open request with a continuation policy the wake is that
-request's continuation (``continuation._proposal`` reads the same head and
-reasons ``commitment_due``); otherwise one nonhuman notice goes through
-``dispatch_scheduled_turn(..., inject_mode='steer')``. A one-time row is spent once
-it runs, so every run arms the row of the next open due time itself; an
-undelivered wake (``busy``/``start_failed``) keeps the obligation and is retried
-at the next minute. An accepted delivery receipts it, and the same
-due time never wakes again — a commitment still open afterwards is overdue and
-surfaces in the digest and ``get_router_projects`` instead of re-waking.
-
-Entry points: check_commitments, next_commitments, merge_commitments,
-arm_due_commitments, run_commitment_due, render_due_notice, due_ms,
-commitment_identity, DUE_TASK_TYPE.
-Dependencies: scheduler.manager (the owner-visible timer), scheduler.
-conversation_dispatch (the wake), project_dispatch.continuation (the
-authority-bearing wake), conversations.coordinator_progress (the head).
+Date parsing, commitment rules, receipt merging, due filtering, identity
+hashing, notice rendering, and deterministic schedule keys run single-path in
+Rust via ``tofu-turn-lifecycle-cli``.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-import hashlib
 import json
-import re
 import time
 
+from lib.conversations import _rust_bridge as _rb
 from lib.identity import PrincipalContext, require_user_id
 from lib.log import get_logger
 
@@ -54,170 +23,48 @@ _OPEN = frozenset({'pending', 'in_progress'})
 
 def due_ms(value):
     """Epoch milliseconds of an ISO 8601 date-time; naive means server local time."""
-    if not isinstance(value, str):
-        raise ValueError('due must be an ISO 8601 date-time string')
-    try:
-        parsed = datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
-    except ValueError as error:
-        raise ValueError(f'due {value!r} is not a date-time') from error
-    if parsed.tzinfo is None:
-        parsed = parsed.astimezone()
-    return int(parsed.timestamp() * 1000)
+    return _rb.call('commitments', {'action': 'due_ms', 'value': value})
 
 
 def iso_ms(milliseconds):
-    return datetime.fromtimestamp(milliseconds / 1000, tz=timezone.utc).isoformat(timespec='seconds')
+    return _rb.call('commitments', {'action': 'iso_ms', 'milliseconds': int(milliseconds)})
 
 
 def check_commitments(previous, request, *, now):
-    """Validate the commitment rules of one board write (raises ValueError).
-
-    ``now`` is epoch seconds (the repository/board clock).
-    """
-    previous_due = {task['title']: task for task in (previous or {}).get('tasks', ()) if task.get('due')}
-    previous_open = {task['title']: task for task in (previous or {}).get('tasks', ())
-                     if task.get('due') and task['status'] in _OPEN}
-    now_ms = int(now * 1000)
-    seen = set()
-    for task in request['tasks']:
-        if not task.get('due'):
-            continue
-        moment = due_ms(task['due'])
-        if task['status'] in _OPEN:
-            if task['title'] in seen:
-                raise ValueError(f'two open commitments share the title {task["title"]!r}; '
-                                 'a title identifies a commitment')
-            seen.add(task['title'])
-        earlier = previous_open.get(task['title']) or previous_due.get(task['title'])
-        unchanged = (earlier is not None and earlier['due'] == task['due']
-                     and (earlier['status'] in _OPEN or task['status'] not in _OPEN))
-        if not unchanged and moment <= now_ms:
-            raise ValueError(f'the due time of {task["title"]!r} must be in the future '
-                             f'({task["due"]} already passed)')
-    # Preserve the first matching row for legacy snapshots with duplicate titles.
-    by_title = {task['title']: task for task in reversed(request['tasks']) if task['title'] in previous_open}
-    for title in previous_open:
-        task = by_title.get(title)
-        if task is None:
-            raise ValueError(f'the open commitment {title!r} must not disappear from the board: '
-                             'mark it completed when done, cancelled when dropped, or set a new due')
-        if not task.get('due') and task['status'] in _OPEN:
-            raise ValueError(f'the write removes its due time from the open commitment {title!r}: '
-                             'set a new due, or cancel it and tell the owner why')
+    """Validate the commitment rules of one board write (raises ValueError)."""
+    _rb.invoke('commitments', 'check_commitments', previous=previous, request=request, now_seconds=float(now))
 
 
 def merge_commitments(previous, request, receipts, *, now):
     """The commitment receipts a board write leaves, in board order."""
-    stored = {row['title']: row for row in (receipts or ())}
-    old_open = {task['title'] for task in (previous or {}).get('tasks', ())
-                if task.get('due') and task['status'] in _OPEN}
-    merged = []
-    for task in request['tasks']:
-        if not task.get('due'):
-            continue
-        moment = due_ms(task['due'])
-        row = stored.get(task['title'])
-        if row is None:
-            row = {'title': task['title'], 'firstDueAt': moment, 'dueAt': moment,
-                   'slips': 0, 'createdAt': now, 'state': 'open'}
-        else:
-            # A status/note change elsewhere cannot retroactively move the
-            # closure time of a promise already kept, late or cancelled.
-            closed = row['state'] == 'cancelled' if task['status'] == 'cancelled' else (
-                task['status'] == 'completed' and row['state'] in {'kept', 'late'})
-            if closed and row['dueAt'] == moment and task['title'] not in old_open:
-                merged.append(row)
-                continue
-            row = dict(row)
-            if task['title'] in old_open and row['dueAt'] != moment:
-                row['slips'] = int(row.get('slips', 0)) + 1
-                if row.get('wake', {}).get('dueAt') != moment:
-                    row.pop('wake', None)
-            row['dueAt'] = moment
-        if task['status'] in _OPEN:
-            row['state'] = 'open'
-            row.pop('closedAt', None)
-        else:
-            row['state'] = 'cancelled' if task['status'] == 'cancelled' else (
-                'kept' if now <= moment else 'late')
-            row['closedAt'] = now
-        merged.append(row)
-    return merged
+    return _rb.invoke('commitments', 'merge_commitments',
+        previous=previous, request=request, receipts=receipts, now_ms=int(now),
+    )
 
 
 def next_commitments(board, receipts, *, now):
     """The earliest open due time still needing a wake, else None (epoch seconds)."""
-    woken = {row['title']: row.get('wake', {}).get('dueAt') for row in (receipts or ())}
-    pending = []
-    for task in (board or {}).get('tasks', ()):
-        if not task.get('due') or task['status'] not in _OPEN:
-            continue
-        moment = due_ms(task['due'])
-        if woken.get(task['title']) == moment:
-            continue
-        pending.append(moment)
-    return min(pending) / 1000 if pending else None
+    return _rb.invoke('commitments', 'next_commitments', board=board, receipts=receipts)
 
 
 def due_commitments(board, receipts, *, now):
     """Open commitments due by ``now`` whose current due time never woke (ms due)."""
-    woken = {row['title']: row.get('wake', {}).get('dueAt') for row in (receipts or ())}
-    slips = {row['title']: row.get('slips', 0) for row in (receipts or ())}
-    due = []
-    for task in (board or {}).get('tasks', ()):
-        if not task.get('due') or task['status'] not in _OPEN:
-            continue
-        moment = due_ms(task['due'])
-        if moment > now * 1000 or woken.get(task['title']) == moment:
-            continue
-        due.append({'title': task['title'], 'dueAt': moment, 'slips': slips.get(task['title'], 0)})
-    return due
+    return _rb.invoke('commitments', 'due_commitments', board=board, receipts=receipts, now_seconds=float(now))
 
 
 def commitment_identity(owner, coordinator_id, commitments):
-    return 'commitment-due:' + hashlib.sha256(json.dumps(
-        [int(owner), coordinator_id, [{'title': row['title'], 'dueAt': row['dueAt']}
-                                      for row in commitments]],
-        separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
-
-
-_DUE_LINE = re.compile(r'^- "(?P<title>.*)" \u2014 due ', re.MULTILINE)
+    return _rb.invoke('commitments', 'commitment_identity',
+        owner=int(owner), coordinator_id=str(coordinator_id), commitments=list(commitments),
+    )
 
 
 def due_notice_subject(text):
-    """The due promises' titles of a commitment-due notice, else None.
-
-    Memory selection reads only them (lib/memory/prefetch/_query.py); the
-    rest is this module's fixed instruction.
-    """
-    if not text.lstrip().startswith(_NOTICE_HEADER):
-        return None
-    return '\n'.join(match['title'] for match in _DUE_LINE.finditer(text))
+    """The due promises' titles of a commitment-due notice, else None."""
+    return _rb.call('commitments', {'action': 'due_notice_subject', 'text': text})
 
 
 def render_due_notice(commitments):
-    lines = [_NOTICE_HEADER, 'These promises you made to the owner on your task board are due:']
-    for row in commitments:
-        line = f'- "{row["title"]}" — due {iso_ms(row["dueAt"])}'
-        if row.get('slips'):
-            line += f' (moved {row["slips"]} time(s))'
-        lines.append(line)
-    lines += [
-        '',
-        'For each one, do what you promised: finish it and report_to_user, or report where it '
-        'stands with the evidence you have. If it needs more time, set a new due on that task with '
-        'update_task_progress and tell the owner why with report_to_user; if it is no longer '
-        'wanted, cancel it and tell the owner. '
-        'Leaving it open without a new due makes it overdue: the owner sees it in the daily digest, '
-        'and you are not woken again for the same due time.',
-        'This wake grants no authority. If it started a turn of its own, you can read, report, ask '
-        'and update the board, but you cannot delegate or continue Workers until the owner\u2019s own '
-        'message reaches this turn: one they send while it runs authorizes it. Otherwise that work '
-        'belongs to an open request of the owner, or to your next conversation with them. Owner-facing '
-        'pushes are for decisions, blockers and verified delivery, and only urgent ones during quiet '
-        'hours.',
-    ]
-    return '\n'.join(lines)
+    return _rb.invoke('commitments', 'render_due_notice', commitments=list(commitments))
 
 
 def _scheduler():
@@ -232,23 +79,14 @@ def due_principal(owner):
 
 def _due_row(owner, scope, moment_seconds):
     """The deterministic ``once:`` schedule of one owner/Coordinator/due minute."""
-    local = datetime.fromtimestamp(moment_seconds)
-    due = local.replace(second=0, microsecond=0)
-    if due < local:
-        due += timedelta(minutes=1)
-    minute = due.strftime('%Y-%m-%d %H:%M')
-    digest = hashlib.sha256(json.dumps([int(owner), scope['coordinatorId'], minute],
-                                       separators=(',', ':')).encode()).hexdigest()
-    return _DUE_ROW_PREFIX + digest[:24], 'once:' + minute
+    res = _rb.invoke('commitments', 'due_row',
+        owner=int(owner), coordinator_id=scope['coordinatorId'], moment_seconds=float(moment_seconds),
+    )
+    return res['row_id'], res['due_iso']
 
 
 def arm_due_commitments(owner, scope, moment_seconds, *, scheduler=None):
-    """Arm the owner-visible one-shot wake of the earliest open due time.
-
-    The row's identity is deterministic, so a repeated write, a replay or a
-    lost acknowledgement never schedules twice. A row whose minute passed while
-    the scheduler was down fires on the first tick afterwards.
-    """
+    """Arm the owner-visible one-shot wake of the earliest open due time."""
     if moment_seconds is None:
         return None
     scheduler = scheduler or _scheduler()
@@ -267,7 +105,6 @@ def arm_due_commitments(owner, scope, moment_seconds, *, scheduler=None):
                         '(docs/PROJECT_COORDINATION.md, Commitments on the task board).',
             target_conv_id=scope['coordinatorId'])
     except Exception:
-        # A concurrent identical write may have won the create; its row is the answer.
         existing = scheduler.get_task(task_id, user_id=int(owner))
         if existing is None:
             raise
@@ -281,10 +118,7 @@ def _recover(repository):
 
 def run_commitment_due(task, *, client=None, bindings=None, dispatch=None, recover=None,
                        clock=time.time, arm=None):
-    """Scheduler handler of ``coordinator_commitment_due`` rows; returns (ok, result).
-
-    ``arm`` arms the row of the next open due time (default ``arm_due_commitments``).
-    """
+    """Scheduler handler of ``coordinator_commitment_due`` rows; returns (ok, result)."""
     from lib.conversations.coordinator_progress import CoordinatorTaskProgress
     from lib.turn_initiation import INITIATOR_PROACTIVE, stamp_initiator
     try:
@@ -302,9 +136,6 @@ def run_commitment_due(task, *, client=None, bindings=None, dispatch=None, recov
     now = clock()
 
     def arm_next(board, receipts):
-        # The row that ran is spent (a one-time row runs once) and a board write arms only
-        # the earliest open due, so every run arms the next open due itself; one that
-        # already passed (an undelivered wake) is retried at the next minute.
         moment = next_commitments(board, receipts, now=now) if board is not None else None
         if moment is None:
             return
@@ -327,8 +158,6 @@ def run_commitment_due(task, *, client=None, bindings=None, dispatch=None, recov
     if not due:
         arm_next(board, receipts)
         return True, 'No open commitment is due.'
-    # An open request wakes under its own authority. The continuation reads this
-    # same head and receipts its wake there; only what it did not cover is noticed.
     outcomes = []
     try:
         from lib.project_dispatch.repository import ProjectDispatchRepository
@@ -361,7 +190,6 @@ def run_commitment_due(task, *, client=None, bindings=None, dispatch=None, recov
         return True, f'Woke {coordinator_id} for {len(due)} due commitment(s) ({disposition}).'
     if disposition == 'target_missing':
         return True, 'The Coordinator conversation no longer exists.'
-    # busy/start_failed: nothing was accepted, so no receipt; the retry row carries the obligation.
     arm_next(board, receipts)
     return False, f'The lead was not woken ({disposition}); the commitments stay open.'
 

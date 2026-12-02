@@ -9,6 +9,7 @@
 pub mod crypto;
 pub mod model;
 pub mod policy;
+pub mod store;
 
 pub use crypto::{key_id_for_public_bytes, verify_and_evaluate, SigningKeypair};
 pub use model::{
@@ -17,6 +18,7 @@ pub use model::{
     LICENSE_TOKEN_PREFIX,
 };
 pub use policy::{community_report, evaluate_feature_for_tier, evaluate_features};
+pub use store::{LicenseStore, OwnerLicenseSnapshot, StoreError};
 
 #[cfg(test)]
 mod tests {

@@ -1,35 +1,48 @@
 /* Welcome screen 2x2 Studio Launchpad grid (docs/COMMERCIALIZATION.md).
- * Consumes design tokens exclusively so Tofu, Light, and Dark themes adapt
- * cleanly without theme-specific overrides. */
+ * Artisanal warm-paper craft using design tokens exclusively across Tofu,
+ * Light, and Warm Dark themes — zero raw hex or px layout literals. */
+.welcome-studio-wrap {
+  width: 100%;
+  max-width: var(--conversation-reading-measure);
+  margin-top: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
 .welcome-studio-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-3);
   width: 100%;
-  max-width: var(--conversation-reading-measure);
-  margin-top: var(--space-5);
   text-align: left;
 }
 .welcome-studio-card {
+  position: relative;
   display: flex;
   align-items: flex-start;
   gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
+  padding: var(--space-4);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  background: var(--bg-secondary);
+  background: linear-gradient(
+    145deg,
+    var(--bg-primary) 0%,
+    var(--bg-secondary) 100%
+  );
   color: var(--text-primary);
   font-family: var(--font-ui);
   text-align: left;
   cursor: pointer;
+  box-shadow: var(--shadow-sm, none);
   transition: border-color var(--motion-fast) var(--ease-standard),
     background-color var(--motion-fast) var(--ease-standard),
-    transform var(--motion-fast) var(--ease-standard);
+    transform var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard);
 }
 .welcome-studio-card:hover {
   border-color: var(--accent);
   background: var(--bg-primary);
-  transform: translateY(-1px);
+  transform: translateY(-2px);
 }
 .welcome-studio-card:focus-visible {
   outline: none;
@@ -42,15 +55,30 @@
   flex-shrink: 0;
   width: var(--control-h-md);
   height: var(--control-h-md);
+  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg-tertiary);
   color: var(--accent);
+  transition: border-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+.welcome-studio-card:hover .welcome-studio-card__icon {
+  border-color: var(--accent);
 }
 .welcome-studio-card__body {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
+  flex: 1;
   min-width: 0;
+}
+.welcome-studio-card__eyebrow {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.06em;
+  color: var(--accent);
+  line-height: var(--leading-tight);
 }
 .welcome-studio-card__title {
   color: var(--text-primary);
@@ -61,10 +89,53 @@
 .welcome-studio-card__desc {
   color: var(--text-secondary);
   font-size: var(--font-size-xs);
-  line-height: var(--leading-tight);
+  line-height: var(--leading-body);
+}
+.welcome-studio-card__arrow {
+  align-self: center;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  opacity: 0.45;
+  transition: transform var(--motion-fast) var(--ease-standard),
+    opacity var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+.welcome-studio-card:hover .welcome-studio-card__arrow {
+  transform: translateX(2px);
+  opacity: 1;
+  color: var(--accent);
+}
+.welcome-studio-edition-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+.welcome-studio-edition-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+}
+.welcome-studio-edition-link:hover {
+  text-decoration: underline;
 }
 @media (max-width: 640px) {
   .welcome-studio-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .welcome-studio-edition-bar {
+    flex-direction: column;
+    align-items: flex-start;
   }
 }

@@ -30,6 +30,7 @@ import hljsRuby from 'highlight.js/lib/languages/ruby';
 import hljsRust from 'highlight.js/lib/languages/rust';
 import hljsScala from 'highlight.js/lib/languages/scala';
 import hljsScss from 'highlight.js/lib/languages/scss';
+import hljsSql from 'highlight.js/lib/languages/sql';
 import hljsSwift from 'highlight.js/lib/languages/swift';
 import hljsVbnet from 'highlight.js/lib/languages/vbnet';
 import hljsWasm from 'highlight.js/lib/languages/wasm';
@@ -59,6 +60,7 @@ export const lazyHljsGrammars = {
   rust: hljsRust,
   scala: hljsScala,
   scss: hljsScss,
+  sql: hljsSql,
   swift: hljsSwift,
   vbnet: hljsVbnet,
   wasm: hljsWasm,

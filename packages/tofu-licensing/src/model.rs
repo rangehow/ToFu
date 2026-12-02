@@ -16,6 +16,8 @@ pub const LICENSE_TOKEN_PREFIX: &str = "tofu.license.v1";
 pub enum LicenseError {
     #[error("invalid commercial tier: {0}")]
     InvalidTier(String),
+    #[error("invalid commercial feature: {0}")]
+    InvalidFeature(String),
     #[error("invalid license payload: {0}")]
     InvalidPayload(String),
     #[error("invalid key material: {0}")]
@@ -102,6 +104,41 @@ impl CommercialFeature {
         Self::TeamPrivateOverlay,
         Self::PrioritySupport,
     ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OfficeWorldFull => "office_world_full",
+            Self::PaperStudioCleanExport => "paper_studio_clean_export",
+            Self::PdfRelayoutFullExport => "pdf_relayout_full_export",
+            Self::SlidesMorphCleanExport => "slides_morph_clean_export",
+            Self::MotionVideoHdExport => "motion_video_hd_export",
+            Self::CloudChannelRelay => "cloud_channel_relay",
+            Self::MultiSubscriptionOverflow => "multi_subscription_overflow",
+            Self::ResourceFabricCluster => "resource_fabric_cluster",
+            Self::TeamPrivateOverlay => "team_private_overlay",
+            Self::PrioritySupport => "priority_support",
+        }
+    }
+}
+
+impl FromStr for CommercialFeature {
+    type Err = LicenseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "office_world_full" => Ok(Self::OfficeWorldFull),
+            "paper_studio_clean_export" => Ok(Self::PaperStudioCleanExport),
+            "pdf_relayout_full_export" => Ok(Self::PdfRelayoutFullExport),
+            "slides_morph_clean_export" => Ok(Self::SlidesMorphCleanExport),
+            "motion_video_hd_export" => Ok(Self::MotionVideoHdExport),
+            "cloud_channel_relay" => Ok(Self::CloudChannelRelay),
+            "multi_subscription_overflow" => Ok(Self::MultiSubscriptionOverflow),
+            "resource_fabric_cluster" => Ok(Self::ResourceFabricCluster),
+            "team_private_overlay" => Ok(Self::TeamPrivateOverlay),
+            "priority_support" => Ok(Self::PrioritySupport),
+            other => Err(LicenseError::InvalidFeature(other.to_string())),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

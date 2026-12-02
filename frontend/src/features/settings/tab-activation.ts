@@ -12,6 +12,7 @@ const panels: Readonly<Record<string, {populate: string; destroy?: string; refre
   knowledge: {populate: '_populateKnowledgeTab', destroy: '_destroyKnowledgeTab', refreshOnVisit: true},
   preferences: {populate: '_populatePreferencesTab', destroy: '_destroyPreferences'},
   database: {populate: '_populateDatabaseTab', destroy: '_destroyDatabaseTab', refreshOnVisit: true},
+  edition: {populate: '_populateEditionTab', destroy: '_destroyEditionTab', refreshOnVisit: true},
   dx: {populate: '_populateDxTab', destroy: '_destroyDxTab', refreshOnVisit: true},
   github: {populate: '_populateGitHubTab', destroy: '_destroyGitHubTab', refreshOnVisit: true},
   wecom: {populate: '_populateWecomTab', destroy: '_destroyWecomTab', refreshOnVisit: true},

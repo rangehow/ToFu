@@ -34,6 +34,7 @@ pub mod daily_report;
 pub mod devices;
 pub mod folders;
 pub mod knowledge;
+pub mod licensing;
 pub mod logs;
 pub mod media;
 pub mod memory;
@@ -211,6 +212,7 @@ pub struct NativeRoutes {
     last_desktop_poll_ms: AtomicU64,
     push_hub: Option<Arc<PushHub>>,
     wake_broker: Option<Arc<ConversationWakeBroker>>,
+    license_store: OnceLock<Arc<tofu_licensing::LicenseStore>>,
 }
 
 impl NativeRoutes {
@@ -236,6 +238,7 @@ impl NativeRoutes {
             last_desktop_poll_ms: AtomicU64::new(0),
             push_hub: None,
             wake_broker: None,
+            license_store: OnceLock::new(),
         })
     }
 
@@ -282,6 +285,20 @@ impl NativeRoutes {
             .expect("data dir attaches before NativeRoutes is shared")
             .data_dir_override = Some(data_dir.into());
         self
+    }
+
+    /// Attach a preconfigured commercial license store (used by deterministic tests).
+    pub fn with_license_store(
+        self: Arc<Self>,
+        store: Arc<tofu_licensing::LicenseStore>,
+    ) -> Arc<Self> {
+        let _ = self.license_store.set(store);
+        self
+    }
+
+    pub(crate) fn license_store(&self) -> &Arc<tofu_licensing::LicenseStore> {
+        self.license_store
+            .get_or_init(|| Arc::new(tofu_licensing::LicenseStore::from_env(self.data_dir())))
     }
 
     /// Override the resolved `logs/` directory (used by deterministic tests).
@@ -524,6 +541,7 @@ impl NativeRoutes {
             || projects::claims_mutation(method, path)
             || knowledge::claims_mutation(method, path)
             || billing::claims_mutation(method, path)
+            || licensing::claims_mutation(method, path)
             || devices::claims_mutation(method, path)
             || channels::claims_mutation(method, path)
             || automations::claims_mutation(method, path)
@@ -646,6 +664,13 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) = billing::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
+        {
+            return Some(response);
+        }
+        if let Some(response) = licensing::handle(
             self, method, path, query, headers, &body, principal, request_id,
         )
         .await

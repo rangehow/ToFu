@@ -6,6 +6,7 @@ Each bridge call uses an explicit request-scoped runtime.
 
 import json
 
+from lib.browser import _rust_bridge
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -63,13 +64,7 @@ def _handle_execute_js(fn_args, runtime):
     }, timeout=30)
     if error:
         return f'Error executing JS in tab {tab_id}: {error}'
-    if result is None:
-        return 'Executed successfully (no return value)'
-    if isinstance(result, dict) and result.get('__error'):
-        return f'JS Error: {result.get("message", "unknown error")}'
-    if isinstance(result, (dict, list)):
-        return json.dumps(result, ensure_ascii=False, indent=2)
-    return str(result)
+    return str(_rust_bridge.call('handlers_format_execute_js', {'result': result}, sanitize=True))
 
 
 def _handle_screenshot(fn_args, runtime):
@@ -208,24 +203,7 @@ def _handle_get_cookies(fn_args, runtime):
         except Exception as exc:
             logger.debug('cookie access filtering failed closed: %s', exc)
             result = []
-        lines = [f'{len(result)} cookies found (values redacted):\n']
-        for c in result:
-            lines.append(f'  {c.get("name", "?")} = <redacted>')
-            lines.append(
-                f'    domain={c.get("domain", "")} '
-                f'path={c.get("path", "")} '
-                f'secure={c.get("secure", "")} '
-                f'httpOnly={c.get("httpOnly", "")} '
-                f'sameSite={c.get("sameSite", "")}'
-            )
-        lines.extend([
-            '',
-            'Cookie values stay in the browser and cannot be replayed by shell commands.',
-            'For an authenticated server file, call '
-            'browser_download_url_to_server({"url":"<exact file URL>"}); it selects '
-            'server HTTP or the logged-in browser automatically.',
-        ])
-        return '\n'.join(lines)
+        return str(_rust_bridge.call('handlers_format_cookies_list', {'cookies': result}, sanitize=True))
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
@@ -246,10 +224,5 @@ def _handle_get_history(fn_args, runtime):
         except Exception as exc:
             logger.debug('history access filtering failed closed: %s', exc)
             result = []
-        lines = [f'History ({len(result)} entries):\n']
-        for h in result:
-            lines.append(f'  {h.get("title", "(no title)")}')
-            lines.append(f'    URL: {h.get("url", "")}')
-            lines.append(f'    Visits: {h.get("visitCount", 0)}, Last: {h.get("lastVisitTime", "")}')
-        return '\n'.join(lines)
+        return str(_rust_bridge.call('handlers_format_history_list', {'rows': result}, sanitize=True))
     return json.dumps(result, ensure_ascii=False, indent=2)

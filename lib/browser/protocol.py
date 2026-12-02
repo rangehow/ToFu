@@ -1,14 +1,10 @@
-"""Current Browser Bridge protocol and strict capability negotiation.
-
-The bridge has one accepted wire version. A poll that omits or disagrees with
-the version/capability contract is rejected before registration or command
-settlement; it cannot silently downgrade into a smaller authority surface.
-"""
+"""Current Browser Bridge protocol and strict capability negotiation (Rust-backed)."""
 
 from __future__ import annotations
 
 from enum import Enum
 
+from . import _rust_bridge
 
 PROTOCOL_VERSION = 2
 
@@ -30,22 +26,14 @@ class BrowserCapability(str, Enum):
     NETWORK_CAPTURE = 'network_capture'
     NETWORK_BODY = 'network_body'
     DEEP_COLLECT = 'deep_collect'
-    # Optional, passive-only response-retention bias for generic research.
-    # It never permits endpoint replay or bypasses per-response policy.
     RESEARCH_HINTS = 'research_hints'
     RESEARCH_ORIGIN_GUARD = 'research_origin_guard'
     DEVTOOLS_CONSOLE = 'devtools_console'
     JS_DEBUGGER = 'js_debugger'
     UPLOAD = 'upload'
-    # Authenticated response bytes streamed to server staging.  This is
-    # intentionally distinct from DOWNLOADS, which writes on the browser
-    # device through chrome.downloads.
     FILE_EXPORT = 'file_export'
     DOWNLOADS = 'downloads'
     SCREENSHOT = 'screenshot'
-    # Internal, never model-facing: report which cookies equal credentials the
-    # owner's server already stores, compared in the browser on one-time keyed
-    # digests so no value crosses the bridge (lib/mcp/browser_credentials.py).
     COOKIE_MATCH = 'cookie_match'
 
 
@@ -74,33 +62,19 @@ class BrowserUpgradeRequired(RuntimeError):
 
 def normalize_protocol_version(value) -> int:
     """Return the one supported wire version or an actionable rejection."""
-    if isinstance(value, bool):
-        raise BrowserProtocolRejected(
-            f'Browser protocol {PROTOCOL_VERSION} is required')
-    try:
-        normalized = int(value)
-    except (TypeError, ValueError):
-        raise BrowserProtocolRejected(
-            f'Browser protocol {PROTOCOL_VERSION} is required') from None
-    if normalized != PROTOCOL_VERSION:
-        raise BrowserProtocolRejected(
-            f'Browser protocol {PROTOCOL_VERSION} is required')
-    return normalized
+    return int(_rust_bridge.call('protocol_normalize_version', {'value': value}, sanitize=True))
 
 
 def normalize_capabilities(values, *, protocol_version: int) -> frozenset[str]:
     """Validate and normalize one current-protocol capability declaration."""
-    normalize_protocol_version(protocol_version)
-    if not isinstance(values, (list, tuple, set)):
-        raise BrowserProtocolRejected('Browser capabilities must be an array')
-    normalized = frozenset(
-        str(value).strip() for value in values if str(value).strip()
+    is_seq = isinstance(values, (list, tuple, set, frozenset))
+    wire_values = list(values) if is_seq else values
+    caps = _rust_bridge.call(
+        'protocol_normalize_capabilities',
+        {'values': wire_values, 'protocol_version': protocol_version},
+        sanitize=True,
     )
-    unknown = normalized - ALL_CAPABILITIES
-    if unknown:
-        raise BrowserProtocolRejected(
-            'Unknown browser capabilities: ' + ', '.join(sorted(unknown)))
-    return normalized
+    return frozenset(caps)
 
 
 def client_protocol(client_id: str) -> dict:
@@ -111,39 +85,25 @@ def client_protocol(client_id: str) -> dict:
     relay = selected_relay()
     if relay is not None:
         return relay.call('client_protocol', {'client_id': str(client_id or '')})
-    client_id = str(client_id or '').strip()
-    if not client_id:
-        return {
-            'client_id': '',
-            'protocol_version': 0,
-            'capabilities': [],
-            'profile': '',
-        }
-    with _state._clients_lock:
-        row = dict(_state._clients.get(client_id) or {})
-    version = int(row.get('protocol_version') or 0)
-    caps = (
-        normalize_capabilities(
-            row.get('capabilities'), protocol_version=version)
-        if row else frozenset()
+    cid = str(client_id or '').strip()
+    row = None
+    if cid:
+        with _state._clients_lock:
+            raw = _state._clients.get(cid)
+            if raw:
+                row = dict(raw)
+    return _rust_bridge.call(
+        'protocol_client_snapshot',
+        {'client_id': cid, 'row': row},
+        sanitize=True,
     )
-    return {
-        'client_id': client_id if row else '',
-        'protocol_version': version,
-        'capabilities': sorted(caps),
-        'profile': str(row.get('profile') or ''),
-    }
 
 
 def require_capabilities(client_id: str, required) -> dict:
     """Return protocol info or raise :class:`BrowserUpgradeRequired`."""
     info = client_protocol(client_id)
-    wanted = {str(getattr(v, 'value', v)) for v in (required or ())}
-    missing = wanted - set(info['capabilities'])
-    if missing:
-        raise BrowserUpgradeRequired(
-            missing, client_id=info['client_id'],
-            protocol_version=info['protocol_version'])
+    wanted = [str(getattr(v, 'value', v)) for v in (required or ())]
+    _rust_bridge.call('protocol_check_capabilities', {'info': info, 'required': wanted})
     return info
 
 

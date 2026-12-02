@@ -1,125 +1,100 @@
-"""Display-side cache of browser tab titles.
-
-Tool-round labels must not expose raw tab ids, but a bare ``tab`` is not
-informative either. The bridge already reports ``{id, title, url}`` rows on
-every ``list_tabs`` sighting (handlers call it constantly — work-tab
-resolution, action receipts, snapshots), so this module keeps the most
-recent sighting per ``(owner, client, tab)`` and lets the DISPLAY path
-render ``Read "Friday MCP Hub"`` instead of ``Read tab``.
-
-Strictly read-through for labels: execution routing never consults it,
-entries expire, and a miss simply yields the old generic label. Lookups
-require a UNIQUE title across the candidate devices because tab ids are
-only unique per device — that is what keeps a multi-device setup from
-cross-labeling one device's round with another device's page.
-"""
+"""Display-side cache of browser tab titles (Rust-backed)."""
 
 from __future__ import annotations
 
-import threading
 import time
 
 from lib.log import get_logger
+
+from . import _rust_bridge
 
 logger = get_logger(__name__)
 
 __all__ = ['ingest_tab_list', 'tab_title', 'work_tab_title']
 
-_lock = threading.Lock()
-# (owner_user_id, client_id) -> {tab_id: (title, url, seen_at)}
-_tabs: dict[tuple[str, str], dict[int, tuple[str, str, float]]] = {}
-_ROUTE_CAP = 64          # distinct (owner, client) routes kept
-_PER_ROUTE_CAP = 200     # tabs remembered per route
-_ENTRY_TTL_SEC = 1800.0  # a title sighting goes stale after 30 min
+# Kept solely so tests monkeypatching ``tab_titles._tabs`` can seed or reset
+# the Rust-owned cache without duplicating any lookup/eviction logic in Python.
+_tabs: dict[tuple[str, str], dict[int, tuple[str, object, float]]] = {}
+_SYNCED_TABS_ID = id(_tabs)
 
 
-def _norm_owner(owner_user_id) -> str:
-    owner = str(owner_user_id or '').strip()
-    return owner if owner.isdigit() and int(owner) >= 1 else ''
+def _sync_tabs_if_replaced() -> None:
+    global _SYNCED_TABS_ID
+    cur_id = id(_tabs)
+    if cur_id == _SYNCED_TABS_ID:
+        return
+    entries: list[dict[str, object]] = []
+    if isinstance(_tabs, dict):
+        for route, table in _tabs.items():
+            if not (isinstance(route, tuple) and len(route) == 2 and isinstance(table, dict)):
+                continue
+            owner, client_id = route
+            for tab_id, row in table.items():
+                if not (isinstance(row, tuple) and len(row) == 3):
+                    continue
+                try:
+                    tid = int(tab_id)
+                    seen_at = float(row[2])
+                except (TypeError, ValueError):
+                    continue
+                entries.append({
+                    'owner': '' if owner is None else str(owner),
+                    'client_id': '' if client_id is None else str(client_id),
+                    'tab_id': tid,
+                    'title': '' if row[0] is None else str(row[0]),
+                    'url': None if row[1] is None else str(row[1]),
+                    'seen_at': seen_at,
+                })
+    _rust_bridge.call('tab_titles_replace_all', {'entries': entries}, sanitize=True)
+    _SYNCED_TABS_ID = cur_id
 
 
 def ingest_tab_list(owner_user_id, client_id, tabs) -> None:
     """Record one ``list_tabs`` sighting for later label lookups."""
-    owner = _norm_owner(owner_user_id)
-    client = str(client_id or '').strip()
-    if not owner or not client or not isinstance(tabs, list):
+    _sync_tabs_if_replaced()
+    if not isinstance(tabs, list):
         return
-    now = time.time()
-    rows: dict[int, tuple[str, str, float]] = {}
-    for t in tabs:
-        if not isinstance(t, dict):
-            continue
-        try:
-            tab_id = int(t.get('id'))
-        except (TypeError, ValueError):
-            continue
-        title = str(t.get('title') or '').strip()
-        url = str(t.get('url') or '').strip()
-        if title or url:
-            rows[tab_id] = (title, url, now)
-    with _lock:
-        route = (owner, client)
-        # list_tabs is a complete snapshot, not a delta. Evict disappeared
-        # tabs even for an empty snapshot so old labels cannot be revived.
-        if not rows:
-            _tabs.pop(route, None)
-            return
-        table = _tabs[route] = rows
-        if len(table) > _PER_ROUTE_CAP:
-            stale_first = sorted(table.items(), key=lambda kv: kv[1][2])
-            for old_id, _ in stale_first[:len(table) - _PER_ROUTE_CAP]:
-                table.pop(old_id, None)
-        if len(_tabs) > _ROUTE_CAP:
-            oldest_route = min(
-                _tabs,
-                key=lambda r: max((e[2] for e in _tabs[r].values()), default=0.0))
-            if oldest_route != route:
-                _tabs.pop(oldest_route, None)
-
-
-def _route_rows(owner: str, client_id) -> list[tuple[int, tuple[str, str, float]]]:
-    route = (owner, str(client_id or '').strip())
-    with _lock:
-        return list(_tabs.get(route, {}).items())
+    _rust_bridge.call('tab_titles_ingest', {
+        'owner_user_id': '' if owner_user_id is None else str(owner_user_id),
+        'client_id': '' if client_id is None else str(client_id),
+        'tabs': tabs,
+        'now': time.time(),
+    }, sanitize=True)
 
 
 def tab_title(owner_user_id, tab_id, *, client_ids) -> str:
     """Title of ``tab_id`` when exactly one candidate device reports one."""
-    owner = _norm_owner(owner_user_id)
+    _sync_tabs_if_replaced()
     try:
         wanted = int(tab_id)
     except (TypeError, ValueError):
         return ''
-    if not owner:
+    owner = str(owner_user_id or '').strip()
+    candidates = _rust_bridge.call('tab_titles_lookup_tab', {
+        'owner_user_id': owner,
+        'tab_id': wanted,
+        'client_ids': [str(c or '') for c in (client_ids or ())],
+        'now': time.time(),
+    })
+    if not candidates:
         return ''
-    now = time.time()
     from .presentation import page_display_allowed
     titles: set[str] = set()
-    for cid in client_ids or ():
-        for tid, (title, raw_url, seen) in _route_rows(owner, cid):
-            if tid == wanted and title and now - seen < _ENTRY_TTL_SEC:
-                # A current deny or unprovable URL must not leak a cached
-                # title; check every candidate before resolving ambiguity.
-                if not page_display_allowed(owner, raw_url):
-                    return ''
-                titles.add(title)
+    for row in candidates:
+        if not page_display_allowed(owner, row['url']):
+            return ''
+        titles.add(str(row['title']))
     return titles.pop() if len(titles) == 1 else ''
 
 
 def work_tab_title(owner_user_id, *, client_ids, work_key='') -> tuple[int | None, str]:
-    """(tab_id, title) of the owner's remembered working tab, when unique.
-
-    Reads the working-tab memory from ``lib.browser._resolve`` and resolves
-    its title through this cache; the same single-distinct-title guard as
-    :func:`tab_title` applies across the candidate devices.
-    """
-    owner = _norm_owner(owner_user_id)
+    """(tab_id, title) of the owner's remembered working tab, when unique."""
+    _sync_tabs_if_replaced()
+    owner = str(owner_user_id or '').strip()
     if not owner:
         return None, ''
     from lib.browser._resolve import current_work_tab
-    from .presentation import page_display_allowed
-    now = time.time()
-    found: dict[str, int] = {}
+    client_tabs: list[list] = []
     for cid in client_ids or ():
         client = str(cid or '').strip()
         if not client:
@@ -129,13 +104,23 @@ def work_tab_title(owner_user_id, *, client_ids, work_key='') -> tuple[int | Non
             tab_id = current_work_tab(route)
         except ValueError:
             continue
-        if tab_id is None:
-            continue
-        for tid, (title, raw_url, seen) in _route_rows(owner, client):
-            if tid == tab_id and title and now - seen < _ENTRY_TTL_SEC:
-                if not page_display_allowed(owner, raw_url):
-                    return None, ''
-                found[title] = tab_id
+        if tab_id is not None:
+            client_tabs.append([client, int(tab_id)])
+    if not client_tabs:
+        return None, ''
+    candidates = _rust_bridge.call('tab_titles_lookup_work_tab', {
+        'owner_user_id': owner,
+        'client_tabs': client_tabs,
+        'now': time.time(),
+    })
+    if not candidates:
+        return None, ''
+    from .presentation import page_display_allowed
+    found: dict[str, int] = {}
+    for row in candidates:
+        if not page_display_allowed(owner, row['url']):
+            return None, ''
+        found[str(row['title'])] = int(row['tab_id'])
     if len(found) == 1:
         title, tab_id = next(iter(found.items()))
         return tab_id, title
@@ -143,5 +128,8 @@ def work_tab_title(owner_user_id, *, client_ids, work_key='') -> tuple[int | Non
 
 
 def _reset_for_tests() -> None:
-    with _lock:
+    global _SYNCED_TABS_ID
+    if isinstance(_tabs, dict):
         _tabs.clear()
+    _SYNCED_TABS_ID = id(_tabs)
+    _rust_bridge.call('tab_titles_reset')

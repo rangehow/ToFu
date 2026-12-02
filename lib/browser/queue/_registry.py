@@ -7,7 +7,7 @@ enter the registry.
 
 import time
 
-from lib.error_envelope import BadRequest
+from lib.browser import _rust_bridge
 from lib.log import get_logger
 
 from ._state import (
@@ -36,58 +36,31 @@ _LOCKED_OUT_MAX = 32
 _INCOMPATIBLE_TTL_S = 900
 _INCOMPATIBLE_MAX = 32
 def _normalize_credit_hub_quota(snapshot):
-    if not isinstance(snapshot, dict) or not snapshot:
-        return None
-    try:
-        return {
-            'total': int(snapshot.get('total') or 0),
-            'used': int(snapshot.get('used') or 0),
-            'remaining': int(snapshot.get('remaining') or 0),
-            'fetched_at': int(snapshot.get('fetchedAt')
-                              or snapshot.get('fetched_at') or 0),
-        }
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise BadRequest('creditHubQuota counts must be integers',
-                         field='creditHubQuota') from exc
+    return _rust_bridge.call(
+        'queue_normalize_credit_hub_quota', {'snapshot': snapshot}, sanitize=True,
+    )
 
 
 def mark_poll(client_id, *, owner_user_id, protocol_version, capabilities,
               chrome_major=0, ext_version='', profile='',
               credit_hub_quota=None):
-    """Validate and record one authenticated current-protocol poll.
-
-    Args:
-        client_id: Stable per-device extension id.
-        chrome_major: Chromium major version reported by the extension (0 if
-            unknown). Stored so the UI can surface Chrome 142+ Local Network
-            Access prompt guidance for the browser actually running the bridge.
-        owner_user_id: The bridge caller this poll authenticated as. Mirrors the
-            desktop bridge's per-user scoping (``lib/desktop/bridge.py``):
-            without it a multi-tenant relay lets tenant A's extension collect
-            tenant B's commands — and a browser command can read cookies and
-            attach the debugger, so that is a session-takeover primitive.
-            HTTP callers always provide a positive numeric owner string.
-        ext_version: The extension's own manifest version (2026-08-04).
-            Compared against the version the server would serve, this is how
-            the panel tells an outdated-but-working install from a current
-            one. A poll that SUCCEEDED also clears any locked-out note for
-            the client — the cure (re-downloaded preseeded zip) arrived.
-    """
-    from lib.browser.protocol import (
-        normalize_capabilities,
-        normalize_protocol_version,
-    )
-
+    """Validate and record one authenticated current-protocol poll."""
     now = time.time()
-    client_id = str(client_id or '').strip()
-    owner_user_id = str(owner_user_id or '').strip()
-    if not client_id or len(client_id) > 128:
-        raise ValueError('client_id must be a non-empty stable device ID')
-    if not owner_user_id.isdigit() or int(owner_user_id) < 1:
-        raise ValueError('owner_user_id must be a positive integer')
-    negotiated_version = normalize_protocol_version(protocol_version)
-    negotiated_caps = sorted(normalize_capabilities(
-        capabilities, protocol_version=negotiated_version))
+    is_seq = isinstance(capabilities, (list, tuple, set, frozenset))
+    validated = _rust_bridge.call('queue_validate_mark_poll', {
+        'client_id': '' if client_id is None else str(client_id),
+        'owner_user_id': '' if owner_user_id is None else str(owner_user_id),
+        'protocol_version': protocol_version,
+        'capabilities': list(capabilities) if is_seq else capabilities,
+        'profile': '' if profile is None else str(profile),
+        'credit_hub_quota': credit_hub_quota,
+    }, sanitize=True)
+    client_id = str(validated['client_id'])
+    owner_user_id = str(validated['owner_user_id'])
+    negotiated_version = int(validated['protocol_version'])
+    negotiated_caps = list(validated['capabilities'])
+    bounded_profile = str(validated['profile'])
+    _quota = validated.get('credit_hub_quota')
     with _clients_lock:
         if client_id not in _clients:
             _clients[client_id] = {
@@ -100,9 +73,8 @@ def mark_poll(client_id, *, owner_user_id, protocol_version, capabilities,
                 'ext_version': str(ext_version or ''),
                 'protocol_version': negotiated_version,
                 'capabilities': negotiated_caps,
-                'profile': str(profile or '')[:80],
+                'profile': bounded_profile,
             }
-            _quota = _normalize_credit_hub_quota(credit_hub_quota)
             if _quota:
                 _clients[client_id]['credit_hub_quota'] = _quota
             logger.info('[Browser] New client registered: %s (total clients: %d)',
@@ -117,19 +89,14 @@ def mark_poll(client_id, *, owner_user_id, protocol_version, capabilities,
                 row['ext_version'] = str(ext_version)
             row['protocol_version'] = negotiated_version
             row['capabilities'] = negotiated_caps
-            row['profile'] = str(profile or '')[:80]
-            # Re-pairing intentionally transfers this stable device address.
-            # Existing commands remain owner-scoped and therefore cannot cross.
+            row['profile'] = bounded_profile
             row['owner_user_id'] = owner_user_id
-            _quota = _normalize_credit_hub_quota(credit_hub_quota)
             if _quota:
                 row['credit_hub_quota'] = _quota
     with _clients_changed:
         _clients_changed.notify_all()
     with _locked_out_lock:
-        for recovery_key in [
-            key for key in _locked_out if key[1] == client_id
-        ]:
+        for recovery_key in [key for key in _locked_out if key[1] == client_id]:
             _locked_out.pop(recovery_key, None)
     with _incompatible_clients_lock:
         _incompatible_clients.pop((owner_user_id, client_id), None)
@@ -175,22 +142,19 @@ def mark_locked_out(client_id, *, owner_user_id, ext_version=''):
 
 def get_locked_out_clients(*, owner_user_id):
     """Return fresh recovery notes for exactly one authenticated owner."""
-    owner_user_id = str(owner_user_id or '').strip()
-    if not owner_user_id.isdigit() or int(owner_user_id) < 1:
-        raise ValueError('owner_user_id must be a positive integer')
     now = time.time()
     with _locked_out_lock:
-        rows = [
-            {'client_id': cid,
-             'ext_version': info.get('ext_version', ''),
-             'fail_count': info.get('fail_count', 0),
-             'seconds_ago': round(now - info['last_seen'], 1)}
+        entries = [
+            {**info, 'owner': owner, 'client_id': cid}
             for (owner, cid), info in _locked_out.items()
-            if owner == owner_user_id
-            and now - info['last_seen'] < _LOCKED_OUT_TTL_S
         ]
-    rows.sort(key=lambda r: r['seconds_ago'])
-    return rows
+    return list(_rust_bridge.call('queue_project_recovery_notes', {
+        'entries': entries,
+        'owner_user_id': '' if owner_user_id is None else str(owner_user_id),
+        'ttl_s': float(_LOCKED_OUT_TTL_S),
+        'now': now,
+        'include_incompatible_fields': False,
+    }, sanitize=True))
 
 
 def mark_incompatible_client(
@@ -252,26 +216,19 @@ def mark_incompatible_client(
 
 def get_incompatible_clients(*, owner_user_id):
     """Return fresh handshake-rejection notes for one authenticated owner."""
-    owner_user_id = str(owner_user_id or '').strip()
-    if not owner_user_id.isdigit() or int(owner_user_id) < 1:
-        raise ValueError('owner_user_id must be a positive integer')
     now = time.time()
     with _incompatible_clients_lock:
-        rows = [
-            {
-                'client_id': client_id,
-                'ext_version': info.get('ext_version', ''),
-                'protocol_version': int(info.get('protocol_version') or 0),
-                'reason': info.get('reason', ''),
-                'fail_count': info.get('fail_count', 0),
-                'seconds_ago': round(now - info['last_seen'], 1),
-            }
+        entries = [
+            {**info, 'owner': owner, 'client_id': client_id}
             for (owner, client_id), info in _incompatible_clients.items()
-            if owner == owner_user_id
-            and now - info['last_seen'] < _INCOMPATIBLE_TTL_S
         ]
-    rows.sort(key=lambda row: row['seconds_ago'])
-    return rows
+    return list(_rust_bridge.call('queue_project_recovery_notes', {
+        'entries': entries,
+        'owner_user_id': '' if owner_user_id is None else str(owner_user_id),
+        'ttl_s': float(_INCOMPATIBLE_TTL_S),
+        'now': now,
+        'include_incompatible_fields': True,
+    }, sanitize=True))
 
 
 def client_owner_user_id(client_id):
@@ -284,38 +241,15 @@ def client_owner_user_id(client_id):
 
 
 def get_connected_clients(*, owner_user_id: str | None):
-    """Return list of currently connected client dicts.
-
-    ``owner_user_id``: when given, only clients registered by that bridge
-    caller are returned — a tenant must never see another tenant's browsers.
-    Callers needing the unfiltered operator view must pass ``None`` explicitly;
-    omitting identity is never an implicit authority fallback.
-    """
+    """Return list of currently connected client dicts."""
     now = time.time()
     with _clients_lock:
-        out = [
-            {'client_id': cid, 'last_poll': info['last_poll'],
-             'seconds_ago': round(now - info['last_poll'], 1),
-             'name': info.get('name', ''),
-             'poll_count': info.get('poll_count', 0),
-             'chrome_major': info.get('chrome_major', 0),
-             'first_seen': info.get('first_seen', 0),
-             'owner_user_id': info.get('owner_user_id', ''),
-             'ext_version': info.get('ext_version', ''),
-             'protocol_version': int(info.get('protocol_version') or 0),
-             'capabilities': list(info.get('capabilities') or []),
-             'profile': info.get('profile', ''),
-             'credit_hub_quota': dict(info.get('credit_hub_quota') or {}) or None}
-            for cid, info in _clients.items()
-            if now - info['last_poll'] < 15
-        ]
-    if owner_user_id is not None:
-        wanted_owner = str(owner_user_id or '')
-        out = [
-            client for client in out
-            if (client.get('owner_user_id') or '') == wanted_owner
-        ]
-    return out
+        snapshot = {cid: dict(info) for cid, info in _clients.items()}
+    return list(_rust_bridge.call('queue_project_connected_clients', {
+        'clients': snapshot,
+        'owner_user_id': None if owner_user_id is None else str(owner_user_id or ''),
+        'now': now,
+    }, sanitize=True))
 
 
 def wait_for_connected_clients(*, owner_user_id, client_id=None, timeout=0,
@@ -348,22 +282,15 @@ def wait_for_connected_clients(*, owner_user_id, client_id=None, timeout=0,
 
 
 def get_credit_hub_quota(*, owner_user_id):
-    """Latest Credit-Hub quota snapshot reported by any of this owner's
-    connected bridges (``None`` when no bridge has sniffed one yet)."""
-    owner_user_id = str(owner_user_id or '').strip()
+    """Latest Credit-Hub quota snapshot reported by any of this owner's connected bridges."""
     now = time.time()
-    best = None
     with _clients_lock:
-        for info in _clients.values():
-            if (info.get('owner_user_id') or '') != owner_user_id:
-                continue
-            if now - info.get('last_poll', 0) >= 15:
-                continue
-            snap = info.get('credit_hub_quota')
-            if isinstance(snap, dict) and snap:
-                if best is None or snap.get('fetched_at', 0) > best.get('fetched_at', 0):
-                    best = dict(snap)
-    return best
+        snapshot = {cid: dict(info) for cid, info in _clients.items()}
+    return _rust_bridge.call('queue_select_best_credit_hub_quota', {
+        'clients': snapshot,
+        'owner_user_id': '' if owner_user_id is None else str(owner_user_id),
+        'now': now,
+    }, sanitize=True)
 
 
 def has_retained_client(*, owner_user_id: str) -> bool:

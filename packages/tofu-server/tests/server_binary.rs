@@ -52,7 +52,10 @@ fn base_command() -> Command {
         .env_remove("TOFU_FRONT_PROXY_SECRET")
         .env_remove("TOFU_STORAGE_CONNECTION_FILE")
         .env_remove("TOFUDB_OWNER_ID")
-        .env_remove("TOFU_AUTH_MODE");
+        .env_remove("TOFU_AUTH_MODE")
+        .env_remove("TOFU_NATIVE_PROVIDER_BASE_URL")
+        .env_remove("TOFU_NATIVE_PROVIDER_API_KEY")
+        .env_remove("TOFU_NATIVE_PROVIDER_PROTOCOL");
     command
 }
 
@@ -64,6 +67,7 @@ fn start_server(name: &str) -> RunningServer {
         .env("TOFU_FRONT_STATIC", root.join("static"))
         .env("TOFU_FRONT_INDEX", root.join("index.html"))
         .env("TOFU_DATA_DIR", root.join("data"))
+        .env("TOFU_NATIVE_PROVIDER_BASE_URL", "http://127.0.0.1:9/v1")
         .env("HOME", &root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -223,20 +227,60 @@ fn serves_native_routes_and_never_proxies_or_spawns_python() {
         "unknown v4 path carries the native code:\n{unknown_v4}"
     );
 
+    let native_body = serde_json::json!({
+        "kind": "native-turn",
+        "taskId": "native-task-1",
+        "conversationId": "conv-native-1",
+        "turnId": "turn-native-1",
+        "attemptId": "attempt-native-1",
+        "model": "native-model",
+        "messages": [{"role": "user", "content": "native start"}]
+    });
+    let native_body = native_body.to_string();
+    let started = request(
+        address,
+        &format!(
+            "POST /api/v4/tasks/start HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            native_body.len(),
+            native_body
+        ),
+    );
+    assert!(
+        started.starts_with("HTTP/1.1 200"),
+        "the native start must be admitted by the route:\n{started}"
+    );
+    assert!(
+        started.contains("\"kind\":\"native-turn\""),
+        "the native start receipt is rendered:\n{started}"
+    );
+    assert!(
+        started.contains("\"deduped\":false"),
+        "the first native start is not a duplicate:\n{started}"
+    );
+
+    let aborted = request(
+        address,
+        "POST /api/v4/chat/abort/native-task-1 HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        aborted.starts_with("HTTP/1.1 200"),
+        "the native chat-abort route is admitted:\n{aborted}"
+    );
+
     let refused = request(
         address,
         "POST /api/v4/tasks/start HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
     );
     assert!(
-        refused.starts_with("HTTP/1.1 503"),
-        "resident execution must fail closed:\n{refused}"
+        refused.starts_with("HTTP/1.1 501"),
+        "a non-native task start must be a typed unsupported operation:\n{refused}"
     );
     assert!(
-        refused.contains("execution_host_unavailable"),
+        refused.contains("execution_operation_unsupported"),
         "typed execution code is rendered:\n{refused}"
     );
     assert!(
-        refused.contains("no Python child was spawned"),
+        refused.contains("never proxies or spawns the retained Python task starters"),
         "refusal names the boundary:\n{refused}"
     );
 
@@ -264,8 +308,8 @@ fn serves_native_routes_and_never_proxies_or_spawns_python() {
         "startup is logged:\n{stderr}"
     );
     assert!(
-        stderr.contains("resident-python-execution-host"),
-        "boot report names the execution owner gap:\n{stderr}"
+        stderr.contains("native-core"),
+        "boot report names the native execution owner:\n{stderr}"
     );
 }
 
@@ -293,11 +337,8 @@ fn check_reports_the_truthful_composition_without_binding() {
     assert_eq!(report["storage"]["mode"], "unconfigured");
     assert_eq!(report["conversationSse"]["mounted"], false);
     assert_eq!(report["push"]["socketDoor"], false);
-    assert_eq!(report["execution"]["available"], false);
-    assert_eq!(
-        report["execution"]["owner"],
-        "resident-python-execution-host"
-    );
+    assert_eq!(report["execution"]["available"], true);
+    assert_eq!(report["execution"]["owner"], "native-core");
     assert_eq!(report["engine"]["available"], false);
     assert_eq!(report["engine"]["owner"], "tofu-core-rs");
     assert_eq!(report["manager"]["kind"], "external-supervisor");

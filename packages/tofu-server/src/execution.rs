@@ -1,28 +1,25 @@
-//! Resident task-execution port and the fail-closed HTTP gate.
+//! Resident task-execution port and the HTTP gate.
 //!
 //! The native front claims the storage-backed API surface, and several domains
 //! (single-turn LLM calls, paper pipelines, media inspection) execute directly
-//! in Rust. What is **not** composed is the resident task/agent execution host:
-//! the multi-round tool loop, live steers, background commands, scheduler
-//! triggers and channel outbox delivery still belong to the Python execution
-//! host today. `tofu-core-rs` is an evidence-only prototype and is not wired
-//! into the product, so this crate must not pretend those routes work.
+//! in Rust. The resident multi-round tool loop is owned by
+//! `tofu-execution-host`, which drives the `tofu-core-rs` engine in-process
+//! and is composed below by [`crate::composition`]. This module remains the
+//! explicit boundary: [`ExecutionPort`] lets the composition decide before a
+//! route consumes a body, and [`ExecutionGate`] turns a refusal into a typed
+//! RFC 7807 problem instead of an ambiguous `404` fallthrough.
 //!
-//! [`ExecutionPort`] is that boundary. The default [`UnavailableExecution`]
-//! refuses `preflight` with a typed [`ExecutionError`]. [`ExecutionGate`]
-//! consults the port after authentication and before native routing, turning
-//! the old ambiguous `404` fallthrough into an explicit RFC 7807
-//! `503 execution_host_unavailable`. No Python child is spawned as a fallback.
-//!
-//! When a native executor exists, implement [`ExecutionPort`] and replace the
-//! port in the composition; the gate then admits the requests and the route
-//! owner must call [`ExecutionPort::submit`]. The route table below is the
-//! explicit list of endpoints that start or steer resident work; it is not a
-//! second HTTP route table (routing still belongs to `tofu-front-host`).
+//! [`UnavailableExecution`] is the honest default for a composition without
+//! the native owner: it refuses with [`ExecutionError::HostNotComposed`]
+//! (`503 execution_host_unavailable`) and spawns nothing. The composed native
+//! owner admits start/abort, returns a typed
+//! [`ExecutionError::UnsupportedOperation`] (`501`) for the remaining
+//! execution routes, and never falls back to Python.
 
 use std::sync::Arc;
 
 use http::{Method, StatusCode};
+use serde_json::Value;
 use tofu_front_host::{RequestGate, RequestRefusal};
 
 /// Who owns live task execution for this process.
@@ -56,9 +53,15 @@ pub struct ExecutionCapability {
 pub struct ExecutionRequest {
     pub method: Method,
     pub path: String,
+    /// Authenticated owner when the request reached a route. `None` at the
+    /// pre-route gate.
+    pub owner_user_id: Option<u64>,
+    /// Parsed JSON body for a submit, never consumed by `preflight`.
+    pub body: Option<Value>,
 }
 
-/// Typed refusal when no resident execution host is composed.
+/// Typed refusal when no resident execution host is composed, or when the
+/// composed owner does not implement the requested operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExecutionError {
     HostNotComposed {
@@ -66,11 +69,42 @@ pub enum ExecutionError {
         owner: ExecutionOwner,
         reason: &'static str,
     },
+    UnsupportedOperation {
+        endpoint: String,
+        owner: ExecutionOwner,
+        reason: &'static str,
+    },
+    NativeRefusal {
+        endpoint: String,
+        status: StatusCode,
+        code: String,
+        detail: String,
+    },
 }
 
 impl ExecutionError {
-    pub const fn code(&self) -> &'static str {
-        "execution_host_unavailable"
+    pub fn code(&self) -> &str {
+        match self {
+            Self::HostNotComposed { .. } => "execution_host_unavailable",
+            Self::UnsupportedOperation { .. } => "execution_operation_unsupported",
+            Self::NativeRefusal { code, .. } => code,
+        }
+    }
+
+    pub fn status(&self) -> StatusCode {
+        match self {
+            Self::HostNotComposed { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Self::UnsupportedOperation { .. } => StatusCode::NOT_IMPLEMENTED,
+            Self::NativeRefusal { status, .. } => *status,
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::HostNotComposed { .. } => "Execution host unavailable",
+            Self::UnsupportedOperation { .. } => "Execution operation unsupported",
+            Self::NativeRefusal { .. } => "Execution request refused",
+        }
     }
 
     pub fn detail(&self) -> String {
@@ -86,6 +120,18 @@ impl ExecutionError {
                  was spawned.",
                 owner.as_str()
             ),
+            Self::UnsupportedOperation {
+                endpoint,
+                owner,
+                reason,
+            } => format!(
+                "`{endpoint}` is not supported by the composed resident execution owner \
+                 (owner: {}): {reason}. No Python execution host was spawned.",
+                owner.as_str()
+            ),
+            Self::NativeRefusal {
+                endpoint, detail, ..
+            } => format!("`{endpoint}` was refused by the native execution owner: {detail}"),
         }
     }
 }
@@ -115,14 +161,18 @@ pub trait ExecutionPort: Send + Sync {
 
     /// Hand a preflighted request to the native executor.
     fn submit(&self, request: ExecutionRequest) -> Result<ExecutionReceipt, ExecutionError>;
+
+    /// Cancel active work and stop accepting starts. The default is a no-op
+    /// for a port that owns no live task.
+    fn shutdown(&self) {}
 }
 
 /// The honest default: execution remains with the resident Python host.
 pub struct UnavailableExecution;
 
 pub const RESIDENT_HOST_REASON: &str =
-    "tofu-core-rs is an evidence-only prototype and the resident Python execution host is not \
-     composed in this process";
+    "this composition did not compose the native resident execution host; the retained Python \
+     execution host is not spawned as a fallback in this process";
 
 impl ExecutionPort for UnavailableExecution {
     fn capability(&self) -> ExecutionCapability {
@@ -246,13 +296,15 @@ impl RequestGate for ExecutionGate {
         let request = ExecutionRequest {
             method: method.clone(),
             path: path.to_owned(),
+            owner_user_id: None,
+            body: None,
         };
         match self.port.preflight(&request) {
             Ok(()) => None,
             Err(error) => Some(RequestRefusal::new(
-                StatusCode::SERVICE_UNAVAILABLE,
+                error.status(),
                 error.code(),
-                "Execution host unavailable",
+                error.title(),
                 error.detail(),
             )),
         }
@@ -318,7 +370,9 @@ mod tests {
         assert_eq!(refusal.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(refusal.code, "execution_host_unavailable");
         assert!(refusal.detail.contains("no Python child was spawned"));
-        assert!(refusal.detail.contains("tofu-core-rs"));
+        assert!(refusal
+            .detail
+            .contains("did not compose the native resident execution host"));
     }
 
     #[test]

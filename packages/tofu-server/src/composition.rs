@@ -7,7 +7,8 @@
 //!   not;
 //! - one shared `PushHub` for native wake hints (the WS socket door needs the
 //!   Python publish bridge and is not composed);
-//! - the [`ExecutionGate`] before native routing;
+//! - the [`ExecutionGate`] before native routing, backed by the composed
+//!   `tofu-execution-host` native owner;
 //! - an in-process [`Lifecycle`] and an explicit [`ManagerPort`] whose default
 //!   names the external supervisor as the restart owner.
 //!
@@ -27,11 +28,18 @@ use tofu_front_push::hub::PushHub;
 
 use crate::config::ServerConfig;
 use crate::engine::{EngineCapability, EnginePort, UnavailableEngine};
-use crate::execution::{ExecutionCapability, ExecutionGate, ExecutionPort, UnavailableExecution};
+use crate::execution::{ExecutionCapability, ExecutionGate, ExecutionPort};
 use crate::lifecycle::{Lifecycle, LifecycleState};
 use crate::manager::{ExternalSupervisor, ManagerPort, ManagerStatus};
+use crate::native_execution::NativeExecution;
 use crate::storage::{self, OpenedStorage, StorageMode, UnconfiguredStorage};
 use crate::ServerError;
+use tofu_execution_host::{
+    CoreSessionLauncher, NativeEngineConfig, NativeEnginePortsFactory, NativeExecutionHost,
+    NullEventSink, SessionLauncher,
+};
+use tofu_front_host::routes::execution::TaskExecutionPort;
+use tofu_storage_client::StorageV2Client;
 
 /// Push truth for this composition: native wake delivery exists, the WS socket
 /// door does not (its only publisher bridge is Python).
@@ -57,6 +65,44 @@ pub struct Composition {
     _storage: OpenedStorage,
 }
 
+/// Build the one native resident-execution owner. `tofu-server` always
+/// composes it; whether a start can run a model round depends on the
+/// per-request provider route or the explicit environment default, not on a
+/// Python fallback.
+fn native_execution(
+    config: &ServerConfig,
+    storage_client: Option<Arc<StorageV2Client>>,
+) -> Arc<NativeExecution> {
+    let data_root = config
+        .static_root
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let engine_config = NativeEngineConfig {
+        data_root,
+        storage_client,
+        default_provider_base_url: std::env::var("TOFU_NATIVE_PROVIDER_BASE_URL")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
+        default_provider_api_key: std::env::var("TOFU_NATIVE_PROVIDER_API_KEY")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
+        default_protocol: std::env::var("TOFU_NATIVE_PROVIDER_PROTOCOL")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
+    };
+    let factory = Arc::new(NativeEnginePortsFactory::new(engine_config));
+    let launcher: Arc<dyn SessionLauncher> = Arc::new(CoreSessionLauncher::new(factory));
+    let host = Arc::new(NativeExecutionHost::with_event_sink(
+        launcher,
+        Arc::new(NullEventSink),
+    ));
+    Arc::new(NativeExecution::new(host))
+}
+
 /// Build the composition. Configuration/storage errors are typed and abort
 /// startup; no fallback owner is selected.
 pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
@@ -66,7 +112,9 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
         .as_ref()
         .map(|storage| storage.owner_id)
         .unwrap_or_else(default_owner_id);
-    let execution: Arc<dyn ExecutionPort> = Arc::new(UnavailableExecution);
+    let execution = native_execution(&config, storage.client.clone());
+    let execution_port: Arc<dyn ExecutionPort> = execution.clone();
+    let task_execution: Arc<dyn TaskExecutionPort> = execution.clone();
     let engine: Arc<dyn EnginePort> = Arc::new(UnavailableEngine);
     let manager: Arc<dyn ManagerPort> = Arc::new(ExternalSupervisor);
     let push_hub = Arc::new(PushHub::new());
@@ -80,9 +128,11 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
             storage.client.as_ref().expect("SSE implies a client"),
         ))
         .with_wake_broker(Arc::clone(sse.broker()))
-        .with_push_hub(Arc::clone(&push_hub)),
+        .with_push_hub(Arc::clone(&push_hub))
+        .with_task_execution(Arc::clone(&task_execution)),
         None => NativeRoutes::with_store(Arc::new(UnconfiguredStorage))
-            .with_push_hub(Arc::clone(&push_hub)),
+            .with_push_hub(Arc::clone(&push_hub))
+            .with_task_execution(Arc::clone(&task_execution)),
     };
 
     let front_config = FrontConfig {
@@ -101,7 +151,7 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
             &storage, owner_id,
         ))))
         .with_native_routes(routes)
-        .with_request_gate(ExecutionGate::new(Arc::clone(&execution)));
+        .with_request_gate(ExecutionGate::new(Arc::clone(&execution_port)));
     if let Some(sse) = conversation_sse {
         host = host.with_conversation_sse(sse);
     }
@@ -109,7 +159,7 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
     Ok(Composition {
         host,
         lifecycle: Lifecycle::new(),
-        execution,
+        execution: execution_port,
         engine,
         manager,
         listen: config.listen,
@@ -235,8 +285,8 @@ mod tests {
         assert_eq!(json["conversationSse"]["mounted"], false);
         assert_eq!(json["push"]["wakeHub"], true);
         assert_eq!(json["push"]["socketDoor"], false);
-        assert_eq!(json["execution"]["available"], false);
-        assert_eq!(json["execution"]["owner"], "resident-python-execution-host");
+        assert_eq!(json["execution"]["available"], true);
+        assert_eq!(json["execution"]["owner"], "native-core");
         assert_eq!(json["engine"]["available"], false);
         assert_eq!(json["engine"]["owner"], "tofu-core-rs");
         assert_eq!(json["manager"]["kind"], "external-supervisor");

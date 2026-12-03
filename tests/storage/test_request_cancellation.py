@@ -42,25 +42,12 @@ def test_detach_waits_for_interrupt_before_connection_can_be_reused():
             pytest.fail('cancelled request dispatched')
 
 
-def test_native_pool_retires_interrupted_exchange_even_if_response_completed():
-    from lib.storage.v2_client import StorageV2Client
-    cancellation = RequestCancellation()
-    interrupted, releases = [], []
-    def request(*args, **kwargs):
-        cancellation.cancel()
-        return SimpleNamespace(status=0, json=lambda: {'complete': True})
-    session = SimpleNamespace(interrupt=lambda: interrupted.append(True), request=request)
-    client = object.__new__(StorageV2Client)
-    client._pool = SimpleNamespace(acquire=lambda timeout, **kwargs: session,
-        release=lambda returned, *, broken: releases.append((returned, broken)))
-    result = client._request_once('worker_control.watch', {}, timeout=1,
-        command_id=None, deadline_unix_ms=1, cancellation=cancellation)
-    assert result == {'complete': True}
-    assert interrupted == [True]
-    assert releases == [(session, True)]
+# The retired-exchange proof moved to the Rust pool: a transport or protocol
+# failure releases its session as broken (``tests/client.rs``). The Python
+# boundary keeps the cold-watch shutdown and pre-dispatch cancellation below.
 
 
-@pytest.mark.parametrize('transport', ['sidecar-connect', 'native-connect', 'native-hello'])
+@pytest.mark.parametrize('transport', ['sidecar-connect', 'native-hello'])
 def test_worker_stop_joins_cold_watch_before_storage_close(monkeypatch, transport):
     import socket
     from tofu_db import _loopback, wire

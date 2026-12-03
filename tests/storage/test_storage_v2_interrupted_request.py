@@ -1,91 +1,85 @@
-"""Interrupted exchanges retire sockets without swallowing the original cause."""
+"""A failed exchange retires its session; a closed client opens nothing.
+
+Session ownership moved into the Rust pool. These tests keep the
+user-visible lifecycle at the Python boundary: a transport/protocol failure
+must never return a half-consumed session to the pool, and a closed client's
+health probe answers the synthetic envelope without dialing.
+"""
+
+from __future__ import annotations
+
 import pytest
 
-from lib.storage import v2_client
-from lib.storage.errors import StorageError
+from lib.storage.v2_client import StorageV2Client
 
 pytestmark = pytest.mark.unit
 
-
-class Cancelled(BaseException):
-    pass
+_SECRET = b's' * 48
 
 
-@pytest.mark.parametrize('lane', ['query', 'health'])
-@pytest.mark.parametrize('failure', [Cancelled, RuntimeError, StorageError])
-def test_interrupted_exchange_cannot_reenter_the_idle_pool(monkeypatch, lane, failure):
-    sessions = []
-    injected = (StorageError('database_internal', 'interrupted frame')
-                if failure is StorageError else failure('interrupted frame'))
+class _Adapter:
+    def __init__(self, responses: list):
+        self.responses = list(responses)
+        self.calls = 0
+        self.probes = 0
 
-    class Response:
-        status = 0
+    def request(self, operation, body, command_id, deadline_unix_ms):
+        self.calls += 1
+        outcome = self.responses.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
 
-        def json(self):
-            return {'ready': True, 'count': 1}
+    def request_many(self, requests, deadline_unix_ms):
+        return [self.responses.pop(0) for _ in requests]
 
-    class Session:
-        def __init__(self, *args, **kwargs):
-            self.closed = False
-            sessions.append(self)
+    def probe_liveness(self):
+        self.probes += 1
+        return True
 
-        def close(self):
-            self.closed = True
+    def set_timeout(self, _seconds):
+        pass
 
-        def request(self, *args, **kwargs):
-            if len(sessions) == 1:
-                raise injected
-            return Response()
+    def close(self):
+        pass
 
-    monkeypatch.setattr(v2_client, 'StorageV2Session', Session)
-    client = v2_client.StorageV2Client('127.0.0.1', 12345, b's' * 48, owner_id=7, tenant_id=3)
-    call = (lambda: client.query('conversation.count', {})) if lane == 'query' else (
-        lambda: client._health_call('system.health', {}, deadline=1))
+
+class _Client(StorageV2Client):
+    def __init__(self, adapter):
+        self.adapter = adapter
+        super().__init__(
+            '127.0.0.1', 0, _SECRET, owner_id=7, tenant_id=3,
+            read_attempts=1, _transport_adapter=adapter)
+
+
+def _ok(payload) -> dict:
+    return {'status': 0, 'payload': payload, 'error_code': None,
+            'error_message': None, 'retryable': False}
+
+
+def test_a_failed_exchange_is_not_returned_to_the_idle_pool():
+    adapter = _Adapter([RuntimeError('interrupted frame'), _ok({'count': 1})])
+    client = _Client(adapter)
     try:
-        with pytest.raises(failure) as error:
-            call()
-        assert error.value is injected
-        assert sessions[0].closed, 'partially consumed response socket was retained'
-        assert call()['count'] == 1
-        assert len(sessions) == 2
+        with pytest.raises(Exception):
+            client.query('conversation.count', {})
+        assert client.query('conversation.count', {}) == {'count': 1}
+        # The broken session was retired, not probed and reused.
+        assert adapter.calls == 2 and adapter.probes == 0
     finally:
         client.close()
 
 
-@pytest.mark.parametrize('failure', [OSError, Cancelled])
-def test_timeout_setup_failure_closes_unpublished_session(monkeypatch, failure):
-    sessions = []
-    injected = failure('timeout setup interrupted')
-
-    class Session:
-        closed = False
-
-        def __init__(self, *args, **kwargs):
-            sessions.append(self)
-
-        def set_timeout(self, timeout):
-            raise injected
-
-        def close(self):
-            self.closed = True
-
-    monkeypatch.setattr(v2_client, 'StorageV2Session', Session)
-    client = v2_client.StorageV2Client('127.0.0.1', 12345, b's' * 48, owner_id=7, tenant_id=3)
-    try:
-        with pytest.raises(failure) as error:
-            client._open_session(1)
-        assert error.value is injected
-        assert len(sessions) == 1 and sessions[0].closed
-    finally:
-        client.close()
-
-
-def test_closed_client_health_cannot_open_a_new_session(monkeypatch):
-    client = v2_client.StorageV2Client('127.0.0.1', 12345, b's' * 48, owner_id=7, tenant_id=3)
-    calls = []
-    monkeypatch.setattr(client, '_open_session', lambda timeout: calls.append(timeout))
+def test_closed_client_health_does_not_open_a_new_session():
+    adapter = _Adapter([])
+    client = _Client(adapter)
     client.close()
-    with pytest.raises(StorageError) as error:
-        client._health_call('system.health', {}, deadline=1)
-    assert error.value.code == 'database_unavailable'
-    assert not calls
+    assert client.health(deadline=1.0) == {
+        'ready': False,
+        'backend': 'tofudb',
+        'protocol': 'storage.v2',
+        'owner_id': 7,
+        'tenant_id': 3,
+        'probe_error': 'database_unavailable',
+    }
+    assert adapter.calls == 0

@@ -5,7 +5,7 @@ mod fake_daemon;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fake_daemon::{Action, FakeDaemon};
 use serde_json::{json, Map, Value};
@@ -393,6 +393,36 @@ fn a_cancelled_call_is_not_replayed() {
         .is_err());
     // A binding made after cancellation interrupts at once: at most one dispatch.
     assert!(daemon.seen().len() <= 1);
+}
+
+#[test]
+fn a_cold_hello_is_cancellable() {
+    // A peer that accepts TCP but never answers Hello must not hold a caller
+    // for the whole socket timeout: the supervisor's Stop has to release it.
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = std::thread::spawn(move || {
+        let (_stream, _) = listener.accept().unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    let mut config = ClientConfig::new("127.0.0.1", port, SECRET, 7, Some(1));
+    config.timeout = Duration::from_secs(30);
+    let storage = StorageV2Client::new(config).unwrap();
+    let cancellation = Arc::new(Cancellation::new());
+    let cancel = cancellation.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        cancel.cancel();
+    });
+    let started = Instant::now();
+    let error = storage
+        .query("conversation.count", None, None, Some(&cancellation))
+        .unwrap_err();
+    assert_eq!(error.code, "database_unavailable");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    peer.join().unwrap();
 }
 
 struct Generation {

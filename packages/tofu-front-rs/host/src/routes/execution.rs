@@ -1,0 +1,80 @@
+//! Native resident-execution hook for the task-start/abort routes.
+//!
+//! `tofu-front-host` must not depend on a concrete execution owner. A
+//! composition that owns resident execution attaches this port; the task
+//! routes then hand the already-authenticated owner and parsed body to it
+//! instead of falling through to a proxy or an ambiguous `404`. A port that
+//! refuses returns a typed problem document.
+
+use std::sync::Arc;
+
+use http::StatusCode;
+use serde_json::Value;
+
+/// A typed refusal from the composed execution owner.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskExecutionFailure {
+    pub status: StatusCode,
+    pub code: String,
+    pub title: String,
+    pub detail: String,
+}
+
+impl TaskExecutionFailure {
+    pub fn new(
+        status: StatusCode,
+        code: impl Into<String>,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            title: title.into(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Build from the execution owner's numeric status without exposing an
+    /// invalid status to the route.
+    pub fn from_status(
+        status: u16,
+        code: impl Into<String>,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        Self::new(status, code, title, detail)
+    }
+
+    pub fn not_found(task_id: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "task_not_found",
+            "Task not found",
+            format!("no live task `{task_id}` is owned by this caller"),
+        )
+    }
+}
+
+/// The resident execution owner's route-facing operations.
+pub trait TaskExecutionPort: Send + Sync {
+    /// Start one task from the parsed `/api/v4/tasks/start` body. The port
+    /// returns the v4 `data` payload.
+    fn start_task(
+        &self,
+        owner_user_id: i64,
+        body: &Value,
+    ) -> Result<Value, TaskExecutionFailure>;
+
+    /// Abort one task. A `404` lets the route fall back to the durable task
+    /// row path; any other error is rendered directly.
+    fn abort_task(
+        &self,
+        owner_user_id: i64,
+        task_id: &str,
+    ) -> Result<Value, TaskExecutionFailure>;
+}
+
+/// Shared handle stored in `NativeRoutes`.
+pub type SharedTaskExecutionPort = Arc<dyn TaskExecutionPort>;

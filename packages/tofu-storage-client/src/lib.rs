@@ -25,6 +25,7 @@
 //! `tests/storage/test_storage_v2_rust_client_differential.py`, driven
 //! through the `tofu-storage-client-diff` binary.
 
+mod cancel;
 mod checkpoint;
 mod client;
 pub mod contract;
@@ -32,14 +33,17 @@ mod error;
 mod model_routing_secrets;
 pub mod policy;
 mod pool;
+#[cfg(feature = "python")]
+mod python;
 pub mod redaction;
 pub mod semantics;
 mod session;
 mod timed_lock;
 
+pub use cancel::Cancellation;
 pub use client::{
-    Cancellation, ClientConfig, RetryNotice, RuntimeRecovery, StorageObserver, StorageV2Client,
-    WriteRedactor, SLOW_RPC_WARN,
+    ClientConfig, RetryNotice, RuntimeRecovery, StorageObserver, StorageV2Client, WriteRedactor,
+    SLOW_RPC_WARN,
 };
 pub use error::{StorageError, StorageResult};
 pub use model_routing_secrets::ModelRoutingKnownSecrets;

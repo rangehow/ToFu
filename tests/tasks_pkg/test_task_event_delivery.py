@@ -463,11 +463,11 @@ def test_persist_failures_are_counted_and_exported_by_storage_code(coordinator, 
     lane = DeliveryLane({'id': 'invalid-request'})
     recovered = False
 
-    from types import SimpleNamespace
-    from lib.storage.v2_client import StorageV2Client
-    refusal = StorageV2Client._to_storage_error(SimpleNamespace(
-        error_code='invalid_request', error_message='payload exceeds the single-frame bound',
-        retryable=False), 'turn.event.record')
+    from lib.storage.errors import StorageError
+    refusal = StorageError(
+        'invalid_request',
+        'payload exceeds the single-frame bound',
+        retryable=False)
     assert refusal.code == 'database_internal'  # classification is unchanged
 
     def persist():

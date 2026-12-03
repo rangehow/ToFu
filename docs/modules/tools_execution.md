@@ -722,6 +722,30 @@ separate handlers per tool would duplicate admission; a generic phase framework
 would hide early refusals and add a second execution state machine. Read/freshness,
 working-file witness, remote, background, image and artifact tests verify these seams.
 
+## Handler planner cutover to Rust
+
+Problem: `handlers/tool_gateway.py`, `project.py`, `code_exec.py` and
+`misc/{_human,_agents}.py` duplicated deterministic admission, pairing, gate and
+display decisions in Python even though `packages/tofu-tasks-handlers` already
+exposed `wave4_handlers_a/b` planners. Decision (2026-12-03): Python calls those
+existing RPCs for the deterministic part and keeps only transport/OS glue,
+filesystem/evidence collection and settlement. `project.py` delegates direct
+remote-call admission (including retired edit operations), workspace target and
+placement context, SSH action/result formatting, remote run-command routing and
+formatting, remote preflight refusals and batch read/freshness gate outcomes.
+`tool_gateway.py` delegates direct-sibling pairing, disabled-tool refusal shapes,
+search finalization, program gating/limits/settlement and execute settlement
+classification; receipt ordering and `CanonicalReceipt` carriers stay Python
+because they are object-identity state. `code_exec.py` delegates terminal,
+preflight and kill display metadata. `_human.py` delegates ask_human request
+normalization, outcomes and withdrawal receipts; `_agents.py` delegates desktop
+parameter validation, error/screenshot/scheduler refusal text. Alternatives
+considered: moving whole handlers would cross transport, cancellation and
+object-identity boundaries; duplicating the planners in Python would create a
+second authority. Targeted gateway, program, gate, command, human, remote-worktree
+and scheduler suites verify the call sites; the Rust planner unit tests live
+beside their implementations in `wave4_handlers_a/b`.
+
 ## Failed command output settlement
 Problem: command adapters had separate output-finalization branches: project execution could mask an execution failure with a cleanup error, while standalone execution skipped captured-output finalization on failure. Decision: both adapters call `code_exec.finalize_command_output` from their execution `finally`, after live callback retirement. Failed execution finalizes retained output as incomplete and keeps its original exception; secondary output errors are logged. Output failure after successful execution remains a visible failure. The helper shares artifact projection, provenance and terminal metadata without changing command admission, background ownership or final tool settlement. Alternatives rejected: independent copies drift; swallowing the execution error reports success; skipping cleanup loses partial evidence; inventing a timeout misstates the cause. The handoff suite drives both real handlers through execution and cleanup failures.
 

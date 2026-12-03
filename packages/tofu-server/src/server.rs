@@ -78,6 +78,7 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     tofu_front_host::serve(listener, host, shutdown_rx)
         .await
         .map_err(|error| ServerError::Serve(error.to_string()))?;
+    composition.execution.shutdown();
     composition.lifecycle.transition(LifecycleState::Stopped);
     logger.info(
         "server.stopped",

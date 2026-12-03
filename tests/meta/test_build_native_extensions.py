@@ -26,10 +26,11 @@ EXPECTED_CRATES = (
     'tofu-event-log',
     'tofu-repo-kernel',
     'tofu-search',
+    'tofu-storage-client',
 )
 
 
-def test_registry_contains_all_nine_native_extension_crates():
+def test_registry_contains_all_native_extension_crates():
     names = tuple(spec.name for spec in bne.NATIVE_EXTENSIONS)
     assert names == EXPECTED_CRATES
     assert len({spec.import_name for spec in bne.NATIVE_EXTENSIONS}) == len(EXPECTED_CRATES)
@@ -68,7 +69,7 @@ def test_registry_dual_path_modules_cover_all_lib_native_imports():
 
 
 def test_registry_parity_tests_cover_all_pyo3_native_parity_files():
-    """Drift guard: every tests/*/test_*native_parity.py for the 7 PyO3 crates is registered."""
+    """Drift guard: every tests/*/test_*native_parity.py for the 8 PyO3 crates is registered."""
     roots = (
         'tests/memory',
         'tests/conversation_sync',
@@ -77,6 +78,7 @@ def test_registry_parity_tests_cover_all_pyo3_native_parity_files():
         'tests/scheduler',
         'tests/turn_lifecycle',
         'tests/tasks_pkg',
+        'tests/storage',
     )
     discovered = {
         path.relative_to(ROOT).as_posix()
@@ -167,7 +169,7 @@ def test_probe_repo_kernel_status_distinguishes_loaded_and_missing_manifest(monk
     assert row_unbuilt['reason'] == 'manifest-or-library-absent'
 
 
-def test_cli_status_json_reports_all_nine_crates():
+def test_cli_status_json_reports_all_native_crates():
     proc = subprocess.run(
         [sys.executable, str(ROOT / 'scripts/build_native_extensions.py'), '--status', '--json'],
         cwd=ROOT,
@@ -177,8 +179,8 @@ def test_cli_status_json_reports_all_nine_crates():
         check=True,
     )
     payload = json.loads(proc.stdout)
-    assert payload['total'] == 9
-    assert payload['native_active'] + payload['python_fallback'] + payload['errors'] == 9
+    assert payload['total'] == 10
+    assert payload['native_active'] + payload['python_fallback'] + payload['errors'] == 10
     assert [row['name'] for row in payload['extensions']] == list(EXPECTED_CRATES)
 
 

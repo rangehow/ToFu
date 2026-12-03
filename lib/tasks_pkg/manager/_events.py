@@ -50,6 +50,18 @@ _SWARM_OBSERVER_EVENT_TYPES = frozenset({
     'swarm_message_receipt',
 })
 
+# The ordered-event planner needs the whole frame only for the phase
+# transition. Every other frame keeps its (potentially multi-MiB) payload
+# Python-side; wire defaults read just these identity/clock keys.
+_ORDERED_PLAN_EVENT_TYPES = frozenset({
+    'phase', 'delta', 'compaction_done', 'tool_start',
+    *TASK_REPLAY_TERMINAL_EVENT_TYPES,
+})
+_ORDERED_WIRE_KEYS = (
+    'type', 'executionAtMs', 'executionOriginAtMs', 'executionClockId',
+    'taskId', 'attemptId',
+)
+
 
 def is_post_tool_state_evidence(event) -> bool:
     """The post-tool Request Inspector state snapshot: evidence, never a receipt."""
@@ -247,13 +259,12 @@ def _try_readopt_task(task) -> bool:
     task_id = str((task or {}).get('id') or '')
     if not task_id:
         return False
-    if task.get('status') in TASK_REPLAY_TERMINAL_STATUSES:
-        return False
-    if task.get('_discarded_at'):
-        return False
-    seeded = _probe_durable_next_seq(task_id)
-    if seeded is None:
-        return False
+    seeded = (
+        None
+        if (task.get('status') in TASK_REPLAY_TERMINAL_STATUSES
+            or task.get('_discarded_at'))
+        else _probe_durable_next_seq(task_id)
+    )
     with task.get('events_lock') or nullcontext():
         retained = task.get('events')
         last_seq = None
@@ -264,19 +275,28 @@ def _try_readopt_task(task) -> bool:
                     last_seq = raw_seq
             except (AttributeError, TypeError):
                 last_seq = None
-        rec = _rust_bridge.call(
-            'manager.reconcile_readopt_seq',
-            {'has_retained': bool(retained), 'retained_last_seq': last_seq, 'seeded': seeded},
+        plan = _rust_bridge.call(
+            'manager.plan_readopt',
+            {
+                'task_id_present': True,
+                'status': task.get('status'),
+                'discarded_at': bool(task.get('_discarded_at')),
+                'seeded': seeded,
+                'has_retained': bool(retained),
+                'retained_last_seq': last_seq,
+            },
             sanitize=True)
-        if rec['clear_retained']:
+        if plan['action'] != 'adopt':
+            return False
+        if plan['clear_retained']:
             logger.warning('[Manager] task %s retained %d fallback-minted '
                            'event(s) diverged from the durable log '
                            '(next=%d < seed=%d) — resetting the replay window',
-                           task_log_tag(task_id), len(retained), rec['retained_next'], seeded)
+                           task_log_tag(task_id), len(retained), plan['retained_next'], seeded)
             retained.clear()
-        if rec['set_base_seq']:
+        if plan['set_base_seq']:
             task['_eventBaseSeq'] = seeded
-        task['_eventNextSeq'] = rec['next_seq']
+        task['_eventNextSeq'] = plan['next_seq']
     if not chat_task_runtime.adopt(task):
         return False
     logger.warning('[Manager] re-registered live task %s into the chat '
@@ -503,20 +523,29 @@ def _append_event_ordered(task, event, *, lane=None):
 
     from lib.tool_results.tool_round_identity import execution_identity
     _producer_attempt, _producer_task = execution_identity(event)
-    defaults = _rust_bridge.call(
-        'manager.compute_event_envelope_defaults',
+    ordered = _rust_bridge.call(
+        'manager.prepare_ordered_event',
         {
+            'event': (
+                event if event.get('type') in _ORDERED_PLAN_EVENT_TYPES
+                else {key: event[key] for key in _ORDERED_WIRE_KEYS if key in event}
+            ),
             'producer_task': _producer_task,
             'producer_attempt': _producer_attempt,
             'task_id': str(task.get('id') or ''),
             'attempt_id': str(task.get('_attemptId') or ''),
             'request_id': str(task.get('_requestId') or ''),
-            'event_type': str(event.get('type') or ''),
+            'conv_id': str(task.get('convId') or ''),
+            'turn_id': str(task.get('_turnId') or ''),
+            'is_conversation_attempt': is_conversation_attempt(task),
             'content_epoch': int(task.get('_contentEpoch') or 0),
+            'current_phase': task.get('phase'),
+            'interrupted_by_compaction': task.get('_phaseInterruptedByCompaction'),
+            'observed_at': _trace_observed_at,
         },
         sanitize=True,
     )
-    for k, v in defaults.items():
+    for k, v in ordered['event_defaults'].items():
         event.setdefault(k, v)
 
     _wire = event
@@ -529,20 +558,18 @@ def _append_event_ordered(task, event, *, lane=None):
                            'emitting raw frame', task_log_tag(task['id']), e)
             _wire = event
 
-    _installs_phase_snapshot = _advance_phase_snapshot(task, event, _trace_observed_at)
+    _phase_update = ordered['phase_update']
+    if _phase_update['changed']:
+        if _phase_update.get('setInterrupted'):
+            task['_phaseInterruptedByCompaction'] = _phase_update.get('newInterrupted')
+        elif _phase_update.get('popInterrupted'):
+            task.pop('_phaseInterruptedByCompaction', None)
+        task['phase'] = _phase_update.get('newPhase')
+    _installs_phase_snapshot = bool(_phase_update.get('installsPhaseSnapshot'))
 
     if _wire is not None:
-        for _clock_key in ('executionAtMs', 'executionOriginAtMs', 'executionClockId'):
-            if _clock_key in event:
-                _wire.setdefault(_clock_key, event[_clock_key])
-        for _identity_key in ('taskId', 'attemptId'):
-            if event.get(_identity_key):
-                _wire.setdefault(_identity_key, event[_identity_key])
-        if task.get('_requestId'):
-            _wire.setdefault('requestId', task['_requestId'])
-        if is_conversation_attempt(task):
-            _wire.setdefault('conversationId', task.get('convId', ''))
-            _wire.setdefault('turnId', task.get('_turnId', ''))
+        for _wire_key, _wire_value in ordered['wire_defaults'].items():
+            _wire.setdefault(_wire_key, _wire_value)
 
     if _wire is not None:
         _ingress_token = active_provider_ingress_token(task)
@@ -623,20 +650,28 @@ def _append_event_ordered(task, event, *, lane=None):
                     reset_persistent_event_projection(
                         task['id'], durable_wire)
                     raise
-                if (not outcome and event.get('type') in TASK_REPLAY_TERMINAL_EVENT_TYPES
-                        and task.get('_terminalTurnPending')):
+                outcome_plan = _rust_bridge.call(
+                    'manager.plan_terminal_event_outcome',
+                    {
+                        'outcome': outcome,
+                        'is_terminal_event': (
+                            event.get('type') in TASK_REPLAY_TERMINAL_EVENT_TYPES),
+                        'terminal_pending': bool(task.get('_terminalTurnPending')),
+                        'is_tool_effect': event.get('type') == EventType.TOOL_EFFECT,
+                    },
+                    sanitize=True)
+                if outcome_plan['reset_projection']:
                     reset_persistent_event_projection(task['id'], durable_wire)
+                if outcome_plan['terminal_pending_raise']:
                     raise RuntimeError('terminal Turn settlement remains pending')
-                if not outcome:
-                    reset_persistent_event_projection(task['id'], durable_wire)
+                if outcome_plan['refuse']:
                     _refuse_rejected_task_event(task)
-                if (outcome and event.get('type') in
-                        TASK_REPLAY_TERMINAL_EVENT_TYPES):
+                if outcome_plan['schedule_translations']:
                     from lib.translate.terminal import (
                         schedule_terminal_turn_translations,
                     )
                     schedule_terminal_turn_translations(task)
-                if outcome not in ('carried', 'logged'):
+                if outcome_plan['append_after_turn']:
                     try:
                         from lib.tasks_pkg.manager._registry import task_user_id
                         append_persistent_event(
@@ -647,7 +682,7 @@ def _append_event_ordered(task, event, *, lane=None):
                                if 'worker_claim' in fence else {}))
                     except EventAttemptStaleError:
                         _revoke_stale_attempt(task)
-                if event.get('type') == EventType.TOOL_EFFECT and (outcome is True or outcome == 'carried'):
+                if outcome_plan['effect_durable']:
                     effect_durable = True
             else:
                 # Inline/headless tasks have no conversation-attempt row; the
@@ -787,20 +822,26 @@ def _append_event_ordered(task, event, *, lane=None):
         if admission_errors:
             raise admission_errors[0]
         if seq is None:
-            if task.get('status') in TASK_REPLAY_TERMINAL_STATUSES \
-                    or task.get('_discarded_at'):
+            withheld = _rust_bridge.call(
+                'manager.plan_withheld_event',
+                {
+                    'status': task.get('status'),
+                    'discarded_at': bool(task.get('_discarded_at')),
+                    'prior_count': int(task.get('_registryWithheldCount') or 0),
+                },
+                sanitize=True)
+            if withheld['action'] == 'ignore_retired':
                 logger.debug(
                     '[Manager] ignored event for retired task=%s type=%s',
                     task_log_tag(task['id']), event.get('type'))
             else:
-                withheld_count = int(task.get('_registryWithheldCount') or 0) + 1
-                task['_registryWithheldCount'] = withheld_count
+                task['_registryWithheldCount'] = withheld['count']
                 task.setdefault('_registryWithheldAt', time.time())
-                if withheld_count == 1 or withheld_count & (withheld_count - 1) == 0:
+                if withheld['should_log']:
                     logger.warning(
                         '[Manager] withheld event for unregistered task=%s '
                         'type=%s count=%d; no alternate sequence authority exists',
-                        task_log_tag(task['id']), event.get('type'), withheld_count)
+                        task_log_tag(task['id']), event.get('type'), withheld['count'])
             return None
         if _ingress_token and lane is None:
             if (event.get('type') == 'phase'

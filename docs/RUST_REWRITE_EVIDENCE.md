@@ -2580,6 +2580,28 @@ fallback until their cutovers delete them.
 | Durable task-event I/O (`lib/tasks_pkg/event_log.py`: `read_events` pagination/cursor/envelope filtering, `read_event_bounds` normalization, `has_terminal_event` probe, append input/fence validation, batch/fallback payloads, stale rejection handling and event-batcher pending payload/byte accounting, batch planning, response classification, prefix/barrier failure state, storage request-frame construction, committed-event envelope parsing and response protocol/correlation/error classification and one-attempt orchestration with timeout/OSError mapping, and native send/receive framing over a real loopback socket and the retry/deadline replay loop) | `packages/tofu-event-log` (PyO3) | Python keeps the session pool/transport callbacks, batcher thread/queue/spill, logger, `EventFormatError` policy and the `_python_*` oracles | native parity (132) |
 | Turn projection helpers (`lib/turn_lifecycle.py`: delta text, preview, injection lanes, provenance, progress classification, steer folding and committed authors, file-change blocks/undo, batch-progress folding, plain-dict row transforms, `_derive_history_rows` orchestration, `_task_projection` base + injection/file/API-round tail, evidence/payload/patch builders, storage-free projection state, frame-failure classification/abort stamping, projection-frame decisions, batch-entry preparation, chunk state machine, durable-row reconciliation and the retry/bisection loop) | `packages/tofu-turn-lifecycle` (PyO3) | Cost, timeline, trace, stable segments, storage calls/durable reads and the event-store oracle stay Python; native `DerivedRows` owns the row memo | `cargo test` (1); native parity (262) |
 
+Durable task-manager and event-delivery planners (2026-12-03). The
+`tofu-tasks-handlers` manager domain now owns the ordered-event envelope and
+phase transition (`prepare_ordered_event`), transport-wait beat dedupe and
+phase composition (`advance_transport_wait_beat`), the complete checkpoint
+witness/CAS conflict/transient retry table (`evaluate_checkpoint_witness`,
+`classify_checkpoint_storage_error`), terminal
+result diagnostics (`classify_terminal_result_diagnostic`), registration base
+fields and routed model resolution (`build_initial_task_fields`,
+`resolve_routed_model_id`), and partial checkpoint admission
+(`plan_partial_checkpoint`). New Wave 24 planners own re-adoption sequence
+reconciliation and retired-frame withholding (`plan_readopt`,
+`plan_withheld_event`), Turn-event append outcomes
+(`plan_terminal_event_outcome`), terminal heavy-state/tool-graph release
+(`plan_heavy_task_release`, `plan_terminal_tool_release`), delivery queue merge
+and run claims (`plan_delivery_submit`, `plan_delivery_run`), event retention
+page/tier admission (`event_log.plan_prune_page`,
+`event_log.plan_retention_next`) and recovery-row folding
+(`fold_recovery_rows`). Python keeps the task/lane containers, storage client
+calls, batcher/coordinator threads, process-local signalling and callbacks.
+`cargo test -p tofu-tasks-handlers` (80); Python manager/event/delivery suites
+including `tests/tasks_pkg/test_manager_events_native.py`.
+
 Desktop bridge cutover (2026-11-30): the last stateful owner behind
 `/api/desktop/poll` moved from Python dictionaries to `packages/tofu-desktop`.
 `DesktopEngine` owns the agent registry and liveness window, last poll,

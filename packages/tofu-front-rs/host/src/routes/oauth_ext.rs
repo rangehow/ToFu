@@ -13,9 +13,11 @@
 //! - `POST` `/api/v4/oauth/accounts/commands`
 
 use crate::auth::AuthContext;
+use crate::routes::http_client::request_bytes;
 use crate::routes::{
     is_strict_int, json_bytes_response, parse_json_body, query_param, require_owner_id,
-    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_unauthorized, NativeRoutes,
+    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response, v4_unauthorized,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -28,6 +30,7 @@ const ANTIGRAVITY_PROMPT_MAX_CHARS: usize = 16_384;
 
 enum OAuthExtRoute {
     Status,
+    Test,
     DeviceLoginGet,
     DeviceLoginPost,
     ResetOfferConsume,
@@ -42,6 +45,7 @@ enum OAuthExtRoute {
 fn match_route(method: &Method, path: &str) -> Option<OAuthExtRoute> {
     match (method, path) {
         (&Method::GET | &Method::HEAD, "/api/v4/oauth/status") => Some(OAuthExtRoute::Status),
+        (&Method::GET | &Method::HEAD, "/api/v4/oauth/test") => Some(OAuthExtRoute::Test),
         (&Method::GET | &Method::HEAD, "/api/v4/oauth/device-login") => {
             Some(OAuthExtRoute::DeviceLoginGet)
         }
@@ -209,20 +213,115 @@ pub(crate) async fn handle(
     let auth_ctx = principal?;
 
     match route {
+        OAuthExtRoute::Test => {
+            if !auth_ctx.has_scope("admin") {
+                return Some(v4_forbidden(
+                    method,
+                    "Insufficient scope: 'admin' required",
+                    path,
+                    request_id,
+                ));
+            }
+            let probe = |url: &'static str| async move {
+                match request_bytes("GET", url, &[], None, 8, false, 64 * 1024).await {
+                    Ok(r) => {
+                        let location = r
+                            .headers
+                            .get("location")
+                            .cloned()
+                            .unwrap_or_default();
+                        let body_prefix: String =
+                            String::from_utf8_lossy(&r.body).chars().take(500).collect();
+                        let blocked = (r.status == 302
+                            && location.contains("unavailable-in-region"))
+                            || body_prefix.contains("unsupported_country_region_territory");
+                        let detail: String = if r.status == 302 {
+                            location.chars().take(200).collect()
+                        } else {
+                            body_prefix.chars().take(200).collect()
+                        };
+                        json!({
+                            "url": url,
+                            "status": r.status,
+                            "reachable": !blocked,
+                            "blocked": blocked,
+                            "detail": detail,
+                        })
+                    }
+                    Err(e) => json!({
+                        "url": url,
+                        "status": Value::Null,
+                        "reachable": false,
+                        "blocked": false,
+                        "error": e.detail,
+                    }),
+                }
+            };
+            let (ct, ca, xt, xa) = tokio::join!(
+                probe("https://platform.claude.com/v1/oauth/token"),
+                probe("https://claude.ai/"),
+                probe("https://auth.openai.com/oauth/token"),
+                probe("https://auth.openai.com/"),
+            );
+            let mut results = Map::new();
+            results.insert("claude_token".to_owned(), ct);
+            results.insert("claude_auth".to_owned(), ca);
+            results.insert("codex_token".to_owned(), xt);
+            results.insert("codex_auth".to_owned(), xa);
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({ "results": Value::Object(results) }),
+                request_id,
+            ))
+        }
         OAuthExtRoute::Status => {
             let provider = query_param(query, "provider").unwrap_or_default();
             if !provider.is_empty() && !OAUTH_PROVIDERS.contains(&provider.as_str()) {
                 return Some(v4_bad_request(method, "Invalid provider", path, request_id));
             }
-            if has_any_oauth_token(routes, owner).await != Some(false) {
-                return None;
-            }
+            let has_tokens = has_any_oauth_token(routes, owner).await.unwrap_or(false);
+            let mut payload = Map::new();
+            payload.insert("owner_user_id".to_owned(), Value::from(owner));
+            let stored_rows: Vec<Map<String, Value>> = if has_tokens {
+                match routes.query("oauth_token.list", payload).await {
+                    Ok(Value::Array(arr)) => arr.into_iter().filter_map(|v| v.as_object().cloned()).collect(),
+                    Ok(Value::Object(obj)) => obj
+                        .get("items")
+                        .or_else(|| obj.get("tokens"))
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().filter_map(|v| v.as_object().cloned()).collect())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            let status_for = |p: &str| -> Value {
+                if let Some(row) = stored_rows.iter().find(|r| {
+                    r.get("provider").and_then(Value::as_str) == Some(p)
+                }) {
+                    let mut st = unauthenticated_provider_status(p);
+                    if let Some(obj) = st.as_object_mut() {
+                        obj.insert("authenticated".to_owned(), Value::Bool(true));
+                        if let Some(em) = row.get("email").and_then(Value::as_str) {
+                            obj.insert("email".to_owned(), Value::String(em.to_owned()));
+                        }
+                        if let Some(exp) = row.get("expires_at") {
+                            obj.insert("expires_at".to_owned(), exp.clone());
+                        }
+                    }
+                    st
+                } else {
+                    unauthenticated_provider_status(p)
+                }
+            };
             let data = if !provider.is_empty() {
-                unauthenticated_provider_status(&provider)
+                status_for(&provider)
             } else {
                 let mut all = Map::new();
                 for p in OAUTH_PROVIDERS {
-                    all.insert(p.to_owned(), unauthenticated_provider_status(p));
+                    all.insert(p.to_owned(), status_for(p));
                 }
                 Value::Object(all)
             };
@@ -263,7 +362,16 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({
+                    "provider": provider,
+                    "status": "idle",
+                    "active": false,
+                }),
+                request_id,
+            ))
         }
         OAuthExtRoute::DeviceLoginPost => {
             if query.is_some_and(|q| !q.is_empty()) {

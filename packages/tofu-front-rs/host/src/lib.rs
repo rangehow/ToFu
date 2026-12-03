@@ -101,10 +101,21 @@ impl Config {
             .unwrap_or_else(|_| "127.0.0.1:15010".to_string())
             .parse()
             .map_err(|error| format!("TOFU_FRONT_LISTEN is not a socket address: {error}"))?;
-        let upstream = std::env::var("TOFU_FRONT_UPSTREAM")
-            .unwrap_or_else(|_| "http://127.0.0.1:15000".to_string())
-            .parse()
-            .map_err(|error| format!("TOFU_FRONT_UPSTREAM is not an absolute URI: {error}"))?;
+        let raw_upstream = std::env::var("TOFU_FRONT_UPSTREAM")
+            .unwrap_or_else(|_| "http://127.0.0.1:15000".to_string());
+        let trimmed_upstream = raw_upstream.trim();
+        let upstream = if trimmed_upstream.is_empty()
+            || trimmed_upstream.eq_ignore_ascii_case("none")
+            || trimmed_upstream.eq_ignore_ascii_case("standalone")
+        {
+            "http://127.0.0.1:1"
+                .parse()
+                .expect("static placeholder URI is valid")
+        } else {
+            trimmed_upstream.parse().map_err(|error| {
+                format!("TOFU_FRONT_UPSTREAM is not an absolute URI: {error}")
+            })?
+        };
         let static_root = std::env::var("TOFU_FRONT_STATIC")
             .unwrap_or_else(|_| "static".to_string())
             .into();
@@ -142,6 +153,7 @@ pub struct FrontHost {
     auth: Option<Arc<AuthGate>>,
     conversation_sse: Option<Arc<ConversationSse>>,
     native_routes: Option<Arc<NativeRoutes>>,
+    standalone: bool,
 }
 
 impl FrontHost {
@@ -171,7 +183,17 @@ impl FrontHost {
             auth: None,
             conversation_sse: None,
             native_routes: None,
+            standalone: false,
         }))
+    }
+
+    /// Enable standalone zero-upstream mode: unknown paths return structured
+    /// `404 Not Found` (RFC 7807 on `/api/v4/*`) instead of proxying or `502`.
+    pub fn with_standalone(mut self: Arc<Self>, standalone: bool) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("standalone mode attaches before the host is shared")
+            .standalone = standalone;
+        self
     }
 
     /// Attach the storage-backed auth gate. Without it the host keeps the
@@ -221,6 +243,15 @@ impl FrontHost {
             }
         }
         let request_id = resolve_request_id(request.headers(), request.uri().query());
+        if self.native_routes.is_some() || self.standalone {
+            if let Some(resp) = routes::pages::retired_api_major_response(
+                request.method(),
+                request.uri().path(),
+                &request_id,
+            ) {
+                return Ok(with_request_id(resp, &request_id));
+            }
+        }
         if let Some(routes) = &self.native_routes {
             if matches!(
                 request.uri().path(),
@@ -235,13 +266,35 @@ impl FrontHost {
             // Match Python's `_API_PREFIXES`; an Upgrade header is not an
             // authentication bypass. `/api/push` is handled above by the push
             // door or by the upstream's own socket gate. Retired legacy majors
-            // (`/api/v1`, `/api/v3`) bypass auth so Python's pre-auth 426 gate
-            // answers `api_version_upgrade_required` before authentication.
+            // (`/api/v1`, `/api/v3`) bypass auth so pre-auth 426 gate answers
+            // `api_version_upgrade_required` before authentication.
             let retired_legacy = path == "/api/v1"
                 || path.starts_with("/api/v1/")
                 || path == "/api/v3"
                 || path.starts_with("/api/v3/");
-            let gated = path.starts_with("/api/") || path.starts_with("/v1/") || path == "/metrics";
+            let is_private_index = self.native_routes.is_some()
+                && matches!(request.method(), &Method::GET | &Method::HEAD)
+                && matches!(path, "/" | "/index.html");
+            let public_endpoint = matches!(
+                path,
+                "/api/openapi.json"
+                    | "/api/openapi.yaml"
+                    | "/api/docs"
+                    | "/api/redoc"
+                    | "/api/health"
+                    | "/health/live"
+                    | "/health/ready"
+                    | "/health/startup"
+                    | "/health/quiescence"
+                    | "/favicon.svg"
+                    | "/login"
+                    | "/dashboard"
+            );
+            let gated = (path.starts_with("/api/")
+                || path.starts_with("/v1/")
+                || path == "/metrics"
+                || is_private_index)
+                && !public_endpoint;
             if gated && path != "/api/push" && !retired_legacy {
                 let host = request
                     .headers()
@@ -249,18 +302,35 @@ impl FrontHost {
                     .and_then(|value| value.to_str().ok())
                     .unwrap_or_default()
                     .to_string();
+                let auth_path = if is_private_index { "/" } else { path };
                 match auth
                     .authorize(
                         request.headers(),
                         request.method().as_str(),
-                        path,
+                        auth_path,
                         request.uri().query(),
                         peer,
                         &host,
                     )
                     .await
                 {
-                    GateDecision::Allow(context) => principal = context,
+                    GateDecision::Allow(context) => {
+                        if is_private_index && context.is_none() {
+                            return Ok(with_request_id(
+                                routes::pages::private_index_unauthorized_response(request.method()),
+                                &request_id,
+                            ));
+                        }
+                        principal = context
+                    }
+                    GateDecision::Unauthorized | GateDecision::NotFound
+                        if is_private_index =>
+                    {
+                        return Ok(with_request_id(
+                            routes::pages::private_index_unauthorized_response(request.method()),
+                            &request_id,
+                        ));
+                    }
                     decision => {
                         return Ok(with_request_id(
                             gate_response(decision, path, &request_id),
@@ -294,6 +364,23 @@ impl FrontHost {
             }
         }
         if let Some(routes) = &self.native_routes {
+            // True streaming video upload: stream chunks straight from `Incoming`
+            // directly to disk with bounded memory — NEVER buffered via `collect_bounded_body`.
+            if routes::video_upload::is_video_upload_path(request.method(), request.uri().path()) {
+                let (parts, incoming) = request.into_parts();
+                let path = parts.uri.path().to_owned();
+                let response = routes::video_upload::handle_streaming_video_upload(
+                    routes,
+                    &parts.method,
+                    &path,
+                    &parts.headers,
+                    incoming,
+                    principal.as_ref(),
+                    &request_id,
+                )
+                .await;
+                return Ok(with_request_id(response, &request_id));
+            }
             if matches!(request.method(), &Method::GET | &Method::HEAD) {
                 if let Some(response) = routes
                     .handle_with_peer(
@@ -361,6 +448,12 @@ impl FrontHost {
                     .await
                 {
                     return Ok(with_request_id(response, &request_id));
+                }
+                if self.standalone {
+                    return Ok(with_request_id(
+                        standalone_not_found_response(&parts.method, &path, &request_id),
+                        &request_id,
+                    ));
                 }
                 // Dynamic mutation fallthrough (e.g. live running task, project
                 // router provisioning, or external witness verification): forward
@@ -482,6 +575,12 @@ impl FrontHost {
         }
         let req_method = request.method().clone();
         let req_path = request.uri().path().to_owned();
+        if self.standalone {
+            return Ok(with_request_id(
+                standalone_not_found_response(&req_method, &req_path, &request_id),
+                &request_id,
+            ));
+        }
         if let Some(routes) = &self.native_routes {
             Self::record_proxied_liveness(routes, &req_method, &req_path);
         }
@@ -1281,6 +1380,45 @@ fn content_type(path: &Path) -> Option<HeaderValue> {
         _ => return None,
     };
     HeaderValue::from_static(value).into()
+}
+
+fn standalone_not_found_response(
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if path == "/api/v4" || path.starts_with("/api/v4/") {
+        return v4_problem_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Not found",
+            "The requested URL was not found on the server.",
+            path,
+            request_id,
+        );
+    }
+    if path.starts_with("/api/") || path.starts_with("/v1/") {
+        let payload = serde_json::json!({"error": "Not found"});
+        let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        let len = bytes.len();
+        let body = if *method == Method::HEAD {
+            full_body(Bytes::new())
+        } else {
+            full_body(Bytes::from(bytes))
+        };
+        let mut resp = Response::new(body);
+        *resp.status_mut() = StatusCode::NOT_FOUND;
+        resp.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(len));
+        resp.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
+    }
+    static_error_response(method, StatusCode::NOT_FOUND, "Not Found")
 }
 
 #[cfg(test)]

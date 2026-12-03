@@ -26,6 +26,7 @@ pub mod activity;
 pub mod adapter;
 pub mod agents;
 pub mod artifacts;
+pub mod audio;
 pub mod auth_sources;
 pub mod automations;
 pub mod billing;
@@ -33,6 +34,7 @@ pub mod browser;
 pub mod capabilities;
 pub mod channels;
 pub mod client_support;
+pub mod compat_llm;
 pub mod config_surface;
 pub mod conversations;
 pub mod conversations_ext;
@@ -44,8 +46,10 @@ pub mod devices;
 pub mod dispatch;
 pub(crate) mod fernet;
 pub mod folders;
+pub(crate) mod http_client;
 pub mod knowledge;
 pub mod licensing;
+pub mod llm_live;
 pub mod local_serve;
 pub mod logs;
 pub mod mcp;
@@ -59,14 +63,17 @@ pub mod model_routing;
 pub mod motion;
 pub(crate) mod multipart;
 pub mod myday;
+pub mod non_v4;
 pub mod oauth;
 pub mod oauth_accounts;
 pub mod oauth_ext;
 pub mod optimizer;
 pub mod orchestrations;
 pub mod orchestrations_ext;
+pub mod pages;
 pub mod paper;
 pub mod paper_builds_ext;
+pub mod paper_pipeline;
 pub mod pricing;
 pub mod project_workspace;
 pub mod projects;
@@ -87,10 +94,12 @@ pub mod tasks;
 pub mod translate;
 pub mod translate_agents_ext;
 pub mod turn_review;
+pub mod update;
 pub mod uploads;
 pub mod usage;
 pub mod user_context;
 pub mod users;
+pub mod video_upload;
 pub mod webhooks;
 
 use crate::auth::AuthContext;
@@ -236,7 +245,6 @@ impl ApiStoragePort for StorageV2ApiPort {
 const DESKTOP_POLL_LIVENESS_WINDOW_MS: u64 = 30_000;
 const BROWSER_POLL_LIVENESS_WINDOW_MS: u64 = 30_000;
 const MCP_ACTIVITY_LIVENESS_WINDOW_MS: u64 = 300_000;
-const DAILY_REPORT_GENERATE_WINDOW_MS: u64 = 600_000;
 const PROBE_CELLS_START_WINDOW_MS: u64 = 300_000;
 const OAUTH_FLOW_LIVENESS_WINDOW_MS: u64 = 1_800_000;
 const PAPER_TASK_LIVENESS_WINDOW_MS: u64 = 3_600_000;
@@ -497,15 +505,6 @@ impl NativeRoutes {
             .store(now_millis().max(0) as u64, Ordering::Relaxed);
     }
 
-    pub(crate) fn has_recent_daily_report_generate(&self) -> bool {
-        let last = self.last_daily_report_generate_ms.load(Ordering::Relaxed);
-        if last == 0 {
-            return false;
-        }
-        let now = now_millis().max(0) as u64;
-        now.saturating_sub(last) <= DAILY_REPORT_GENERATE_WINDOW_MS
-    }
-
     pub fn note_probe_cells_start(&self) {
         self.last_probe_cells_start_ms
             .store(now_millis().max(0) as u64, Ordering::Relaxed);
@@ -536,10 +535,6 @@ impl NativeRoutes {
     pub fn note_vlm_parse_start(&self) {
         self.last_vlm_parse_start_ms
             .store(now_millis().max(1) as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_vlm_parse_start(&self) -> bool {
-        self.last_vlm_parse_start_ms.load(Ordering::Relaxed) != 0
     }
 
     pub fn note_oauth_accounts_command(&self) {
@@ -806,6 +801,14 @@ impl NativeRoutes {
         }
     }
 
+    pub(crate) fn store_arc(&self) -> Arc<dyn ApiStoragePort> {
+        Arc::clone(&self.store)
+    }
+
+    pub(crate) fn push_hub(&self) -> Option<&Arc<PushHub>> {
+        self.push_hub.as_ref()
+    }
+
     pub(crate) async fn query(
         &self,
         operation: &'static str,
@@ -851,7 +854,7 @@ impl NativeRoutes {
     /// Multipart upload routes receive a 32 MiB ceiling (with per-handler exact
     /// limits); JSON routes keep the 2 MiB ceiling.
     pub fn max_mutation_body_bytes(&self, method: &Method, path: &str) -> usize {
-        if *method == Method::POST
+        if (*method == Method::POST
             && matches!(
                 path,
                 "/api/v4/media/attachments"
@@ -861,7 +864,17 @@ impl NativeRoutes {
                     | "/api/v4/slides/import-template"
                     | "/api/v4/project/upload"
                     | "/api/v4/project/upload-archive"
-            )
+                    | "/api/v4/audio/transcribe"
+                    | "/api/paper/upload"
+                    | "/api/images/upload"
+                    | "/api/pdf/parse"
+                    | "/api/pdf/vlm-parse"
+                    | "/api/doc/parse"
+                    | "/api/translate/pptx"
+            ))
+            || (*method == Method::PUT
+                && path.starts_with("/api/browser/file-transfers/")
+                && path.contains("/chunks/"))
         {
             32 * 1024 * 1024
         } else {
@@ -900,6 +913,7 @@ impl NativeRoutes {
             || artifacts::claims_mutation(method, path)
             || paper::claims_mutation(method, path)
             || paper_builds_ext::claims_mutation(method, path)
+            || paper_pipeline::claims_mutation(method, path)
             || myday::claims_mutation(method, path)
             || optimizer::claims_mutation(method, path)
             || daily_report::claims_mutation(method, path)
@@ -910,6 +924,9 @@ impl NativeRoutes {
             || slides::claims_mutation(method, path)
             || motion::claims_mutation(method, path)
             || media::claims_mutation(method, path)
+            || video_upload::is_video_upload_path(method, path)
+            || audio::claims_mutation(method, path)
+            || llm_live::claims_mutation(method, path)
             || mobile::claims_mutation(method, path)
             || config_surface::claims_mutation(method, path)
             || server_config::claims_mutation(method, path)
@@ -931,9 +948,12 @@ impl NativeRoutes {
             || translate_agents_ext::claims_mutation(method, path)
             || user_context::claims_mutation(method, path)
             || model_intelligence::claims_mutation(method, path)
+            || update::claims_mutation(method, path)
             || dispatch::claims_mutation(method, path)
             || adapter::claims_mutation(method, path)
             || uploads::claims_mutation(method, path)
+            || compat_llm::claims_mutation(method, path)
+            || non_v4::claims_mutation(method, path)
     }
 
     /// Dispatch a request to the first matching native domain module.
@@ -970,6 +990,11 @@ impl NativeRoutes {
         principal: Option<&AuthContext>,
         request_id: &str,
     ) -> Option<Response<BoxBody>> {
+        if let Some(response) =
+            pages::handle(self, method, path, headers, request_id).await
+        {
+            return Some(response);
+        }
         if let Some(response) =
             meta::handle(self, method, path, headers, &body, principal, request_id).await
         {
@@ -1365,6 +1390,44 @@ impl NativeRoutes {
         }
         if let Some(response) =
             pricing::handle(self, method, path, headers, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            llm_live::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if video_upload::is_video_upload_path(method, path) {
+            return Some(
+                video_upload::handle_buffered_video_upload(
+                    self, method, path, headers, &body, principal, request_id,
+                )
+                .await,
+            );
+        }
+        if let Some(response) =
+            audio::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            paper_pipeline::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            update::handle(self, method, path, query, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            compat_llm::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            non_v4::handle(self, method, path, query, headers, &body, principal, request_id).await
         {
             return Some(response);
         }
@@ -2049,6 +2112,40 @@ pub(crate) fn v4_status_title(status: StatusCode) -> &'static str {
         StatusCode::SERVICE_UNAVAILABLE => "Service unavailable",
         _ => "HTTP error",
     }
+}
+
+pub(crate) fn raw_json_response(
+    method: &Method,
+    status: StatusCode,
+    value: &Value,
+) -> Response<BoxBody> {
+    let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    json_bytes_response(method, status, bytes, Some("no-store"), &[])
+}
+
+pub(crate) fn v4_status_problem(
+    method: &Method,
+    status: StatusCode,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let code = match status {
+        StatusCode::BAD_GATEWAY => "bad_gateway",
+        StatusCode::GATEWAY_TIMEOUT => "gateway_timeout",
+        StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+        StatusCode::BAD_REQUEST => "bad_request",
+        _ => "http_error",
+    };
+    v4_problem(
+        method,
+        status,
+        code,
+        v4_status_title(status),
+        detail,
+        instance,
+        request_id,
+    )
 }
 
 pub(crate) fn v4_bad_request(

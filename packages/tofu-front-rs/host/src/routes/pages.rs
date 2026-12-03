@@ -1,0 +1,799 @@
+//! Native Rust HTML shell page rendering (`/`, `/index.html`, `/admin`, `/admin/`,
+//! `/login`, `/login/`, `/signup`, `/signup/`, `/dashboard`, `/dashboard/`,
+//! `/favicon.ico`, `/favicon.svg`) and pre-auth retired API major 426 gate
+//! (`/api/v1/*`, `/api/v3/*`), matching `routes/common.py` and `lib/api_v4.py`
+//! byte-for-byte.
+
+use crate::routes::{random_hex, serve_conditional_file, sha256_hex, NativeRoutes};
+use crate::{full_body, BoxBody};
+use bytes::Bytes;
+use hmac::{Hmac, Mac};
+use http::header::{
+    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LINK, SET_COOKIE,
+};
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde_json::{json, Value};
+use sha2::Sha256;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+type HmacSha256 = Hmac<Sha256>;
+
+const APP_ASSET_MARKER: &str = "<!-- TOFU_APP_ASSETS -->";
+const ADMIN_ASSET_MARKER: &str = "<!-- TOFU_ADMIN_ASSETS -->";
+const UPGRADE_URL: &str = "/api/v4/meta";
+const SESSION_COOKIE_MAX_AGE: u64 = 86_400 * 30;
+const PUSH_SESSION_COOKIE: &str = "tofu_push_session";
+const SESSION_COOKIE: &str = "tofu_session";
+const UI_LANG_COOKIE: &str = "tofu_ui_lang";
+
+const FONT_PRELOAD_BASENAMES: &[&str] = &[
+    "LDIbaomQNQcsA88c7O9yZ4KMCoOg4IA6-91aHEjcWuA_qU7NSg",
+    "LDIbaomQNQcsA88c7O9yZ4KMCoOg4IA6-91aHEjcWuA_d0nNSg",
+    "LDIbaomQNQcsA88c7O9yZ4KMCoOg4IA6-91aHEjcWuA_TknNSg",
+];
+
+const EMBEDDED_FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+<defs><linearGradient id="t" x1="0" y1="0" x2=".5" y2="1"><stop offset="0%" stop-color="#fef8ec"/><stop offset="100%" stop-color="#fdf2d7"/></linearGradient>
+<linearGradient id="f" x1="0" y1="0" x2=".2" y2="1"><stop offset="0%" stop-color="#fdf4dc"/><stop offset="100%" stop-color="#f5e8c8"/></linearGradient>
+<linearGradient id="r" x1="0" y1="0" x2="1" y2=".7"><stop offset="0%" stop-color="#ecdcc0"/><stop offset="100%" stop-color="#dcc8a4"/></linearGradient></defs>
+<path d="M15.3 4.6 L6.4 9.6 L16.3 16 L26.2 10.5Z" fill="url(#t)"/>
+<path d="M6.4 9.6 L6.1 21.1 L17.2 27.2 L16.3 16Z" fill="url(#f)"/>
+<path d="M16.3 16 L17.2 27.2 L25.9 22.3 L26.2 10.5Z" fill="url(#r)"/>
+<path d="M15.3 4.6 L6.4 9.6 L6.1 21.1 L17.2 27.2 L25.9 22.3 L26.2 10.5Z" stroke="#1a1520" stroke-width=".6" stroke-linejoin="round" fill="none"/>
+<rect x="7.8" y="14.2" width="2.6" height="3.3" rx=".3" fill="#1a1520"/><rect x="9.2" y="14.5" width=".9" height="1.2" rx=".2" fill="white" opacity=".9"/>
+<rect x="13.1" y="16.5" width="2.6" height="3.8" rx=".3" fill="#1a1520"/><rect x="14.5" y="16.9" width=".9" height="1.3" rx=".2" fill="white" opacity=".9"/>
+<path d="M10.1 20.1 Q12 21.6 13.9 20.1" stroke="#1a1520" stroke-width=".5" fill="none" stroke-linecap="round" opacity=".45"/>
+<ellipse cx="8" cy="18.4" rx="1" ry=".7" fill="#ffaaa2" opacity=".5"/><ellipse cx="15" cy="21.3" rx="1.1" ry=".7" fill="#feaca5" opacity=".5"/>
+</svg>"##;
+
+const PRIVATE_INDEX_401_HTML: &str = "<!doctype html><meta charset=\"utf-8\">\
+<title>Sign in required \u{2014} Tofu</title>\
+<style>body{font:14px/1.5 system-ui,sans-serif;margin:6em auto;\
+max-width:36em;padding:0 1.5em;color:#222}h2{margin:0 0 .5em}\
+code{background:#f3f3f3;padding:.1em .4em;border-radius:3px}</style>\
+<h2>\u{1f512} Sign in required</h2>\
+<p>This Tofu instance is private. Open this URL with \
+<code>?token=YOUR_TOKEN</code> appended, or send \
+<code>Authorization: Bearer YOUR_TOKEN</code>.</p>\
+<p>The token is printed on first server boot and saved to \
+<code>data/config/.first_run_token</code>.</p>\
+<p>If you copied a token from that file but still get \
+<em>Invalid or expired API key</em>, the key was rotated \u{2014} \
+restart the server to mint a fresh one.</p>";
+
+pub(crate) fn private_index_unauthorized_response(method: &Method) -> Response<BoxBody> {
+    let bytes = PRIVATE_INDEX_401_HTML.as_bytes();
+    let body = if *method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from_static(bytes))
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::UNAUTHORIZED;
+    resp.headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp
+}
+
+/// Return RFC 7807 `426 Upgrade Required` for retired API major prefixes
+/// (`/api/v1`, `/api/v1/*`, `/api/v3`, `/api/v3/*`), matching
+/// `lib/api_v4.py:legacy_upgrade_response` byte-for-byte.
+pub(crate) fn retired_api_major_response(
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let retired = path == "/api/v1"
+        || path.starts_with("/api/v1/")
+        || path == "/api/v3"
+        || path.starts_with("/api/v3/");
+    if !retired {
+        return None;
+    }
+    let payload = json!({
+        "type": "urn:tofu:problem:api_version_upgrade_required",
+        "title": "API client upgrade required",
+        "status": 426,
+        "detail": "This API major has been retired. Read the v4 metadata endpoint and install a compatible client before retrying.",
+        "instance": path,
+        "code": "api_version_upgrade_required",
+        "requestId": if request_id.is_empty() { "unassigned" } else { request_id },
+        "upgradeUrl": UPGRADE_URL,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    let len = bytes.len();
+    let body = if *method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from(bytes))
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::UPGRADE_REQUIRED;
+    resp.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(len));
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(
+        LINK,
+        HeaderValue::from_static("</api/v4/meta>; rel=\"latest-version\""),
+    );
+    Some(resp)
+}
+
+fn parse_cookies(headers: &HeaderMap) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for hv in headers.get_all(COOKIE) {
+        if let Ok(s) = hv.to_str() {
+            for part in s.split(';') {
+                if let Some((k, v)) = part.split_once('=') {
+                    let k = k.trim();
+                    if !k.is_empty() {
+                        out.insert(k.to_owned(), v.trim().to_owned());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn html_escape_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn resolve_ui_lang(project_root: &Path, cookies: &HashMap<String, String>) -> String {
+    let manifest_path = project_root
+        .join("frontend")
+        .join("src")
+        .join("i18n")
+        .join("languages.json");
+    let (default_lang, allowed) = std::fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .map(|v| {
+            let def = v
+                .get("default")
+                .and_then(Value::as_str)
+                .unwrap_or("zh")
+                .to_owned();
+            let list: HashSet<String> = v
+                .get("languages")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|e| e.get("code").and_then(Value::as_str).map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (def, list)
+        })
+        .unwrap_or_else(|| {
+            let mut set = HashSet::new();
+            set.insert("zh".to_owned());
+            set.insert("en".to_owned());
+            ("zh".to_owned(), set)
+        });
+    let raw = cookies
+        .get(UI_LANG_COOKIE)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !raw.is_empty() && allowed.contains(&raw) {
+        raw
+    } else {
+        default_lang
+    }
+}
+
+fn browser_transport_profile() -> &'static str {
+    if let Ok(raw) = std::env::var("TOFU_PROXY_TRANSPORT_PROFILE") {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "direct" {
+            return "direct";
+        }
+        if lower == "constrained-proxy" {
+            return "constrained-proxy";
+        }
+    }
+    if std::env::var("VSCODE_PROXY_URI")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        "constrained-proxy"
+    } else {
+        "direct"
+    }
+}
+
+fn compute_push_session(
+    headers: &HeaderMap,
+) -> (String, Option<String>) {
+    let cookies = parse_cookies(headers);
+    let existing_nonce = cookies
+        .get(PUSH_SESSION_COOKIE)
+        .map(|s| s.trim())
+        .filter(|s| s.len() >= 16 && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        .map(str::to_owned);
+    let minted = if existing_nonce.is_none() {
+        Some(random_hex(24).unwrap_or_else(|_| "00000000000000000000000000000000".to_owned()))
+    } else {
+        None
+    };
+    let nonce = existing_nonce
+        .as_deref()
+        .or(minted.as_deref())
+        .unwrap_or("");
+    let session_tok = cookies
+        .get(SESSION_COOKIE)
+        .map(String::as_str)
+        .unwrap_or("");
+    let secret = std::env::var("TOFU_PUSH_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "tofu-native-push-proof".to_owned());
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(b"push-origin-proof:");
+    mac.update(session_tok.as_bytes());
+    mac.update(b":");
+    mac.update(nonce.as_bytes());
+    let proof = hex::encode(mac.finalize().into_bytes());
+    (proof, minted)
+}
+
+fn boot_config_tag(entry: &str, push_origin_proof: &str, ui_lang: &str) -> String {
+    let payload = serde_json::to_string(&json!({
+        "entry": entry,
+        "pushOriginProof": push_origin_proof,
+        "uiLanguageHint": ui_lang,
+        "viteBase": "static/vite/",
+        "transportProfile": browser_transport_profile(),
+    }))
+    .unwrap_or_else(|_| "{}".to_owned());
+    let safe = payload.replace('<', "\\u003c").replace('>', "\\u003e");
+    format!("<script type=\"application/json\" id=\"tofu-boot-config\">{safe}</script>")
+}
+
+fn font_preload_basename(asset: &str) -> &str {
+    let name = asset.rsplit('/').next().unwrap_or(asset);
+    let Some((stem, _suffix)) = name.rsplit_once('.') else {
+        return "";
+    };
+    stem.rsplit_once('-').map(|(base, _)| base).unwrap_or(stem)
+}
+
+fn font_mime_type(asset: &str) -> Option<&'static str> {
+    let lower = asset.to_ascii_lowercase();
+    if lower.ends_with(".woff2") {
+        Some("font/woff2")
+    } else if lower.ends_with(".woff") {
+        Some("font/woff")
+    } else if lower.ends_with(".ttf") {
+        Some("font/ttf")
+    } else if lower.ends_with(".otf") {
+        Some("font/otf")
+    } else {
+        None
+    }
+}
+
+fn resolve_vite_entry_key(project_root: &Path, entry_name: &str) -> String {
+    let authoring = project_root.join("frontend").join("authoring-inputs.json");
+    if let Ok(text) = std::fs::read_to_string(&authoring) {
+        if let Ok(val) = serde_json::from_str::<Value>(&text) {
+            if let Some(key) = val
+                .get("entries")
+                .and_then(|e| e.get(entry_name))
+                .and_then(Value::as_str)
+            {
+                return key.to_owned();
+            }
+        }
+    }
+    match entry_name {
+        "admin" => "frontend/src/admin.ts".to_owned(),
+        "plugin" => "frontend/src/plugin.ts".to_owned(),
+        _ => "frontend/src/main.ts".to_owned(),
+    }
+}
+
+fn build_vite_asset_tags(project_root: &Path, entry_name: &str) -> Result<String, String> {
+    let vite_dir = project_root.join("static").join("vite");
+    let manifest_path = vite_dir.join("manifest.json");
+    let text = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("Vite manifest missing: {e}"))?;
+    let manifest: serde_json::Map<String, Value> =
+        serde_json::from_str(&text).map_err(|e| format!("Vite manifest invalid JSON: {e}"))?;
+    let entry_key = resolve_vite_entry_key(project_root, entry_name);
+    let entry = manifest
+        .get(&entry_key)
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("Vite manifest missing entry {entry_key}"))?;
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut imports: Vec<String> = Vec::new();
+    let mut styles: Vec<String> = Vec::new();
+    let mut fonts: Vec<String> = Vec::new();
+
+    fn visit(
+        key: &str,
+        entry_key: &str,
+        manifest: &serde_json::Map<String, Value>,
+        seen: &mut HashSet<String>,
+        imports: &mut Vec<String>,
+        styles: &mut Vec<String>,
+        fonts: &mut Vec<String>,
+    ) {
+        if !seen.insert(key.to_owned()) {
+            return;
+        }
+        let Some(row) = manifest.get(key).and_then(Value::as_object) else {
+            return;
+        };
+        if let Some(imps) = row.get("imports").and_then(Value::as_array) {
+            for imp in imps.iter().filter_map(Value::as_str) {
+                visit(imp, entry_key, manifest, seen, imports, styles, fonts);
+            }
+        }
+        if key != entry_key {
+            if let Some(file) = row.get("file").and_then(Value::as_str) {
+                if !imports.iter().any(|x| x == file) {
+                    imports.push(file.to_owned());
+                }
+            }
+        }
+        if let Some(css_list) = row.get("css").and_then(Value::as_array) {
+            for css in css_list.iter().filter_map(Value::as_str) {
+                if !styles.iter().any(|x| x == css) {
+                    styles.push(css.to_owned());
+                }
+            }
+        }
+        if let Some(assets) = row.get("assets").and_then(Value::as_array) {
+            for asset in assets.iter().filter_map(Value::as_str) {
+                if font_mime_type(asset).is_some()
+                    && FONT_PRELOAD_BASENAMES.contains(&font_preload_basename(asset))
+                    && !fonts.iter().any(|x| x == asset)
+                {
+                    fonts.push(asset.to_owned());
+                }
+            }
+        }
+    }
+
+    visit(
+        &entry_key,
+        &entry_key,
+        &manifest,
+        &mut seen,
+        &mut imports,
+        &mut styles,
+        &mut fonts,
+    );
+    let source = entry
+        .get("file")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("Vite entry {entry_key} missing file"))?;
+
+    let mut tags = Vec::new();
+    for font in &fonts {
+        if let Some(mime) = font_mime_type(font) {
+            tags.push(format!(
+                "<link rel=\"preload\" as=\"font\" type=\"{mime}\" crossorigin href=\"static/vite/{}\">",
+                html_escape_attr(font)
+            ));
+        }
+    }
+    for css in &styles {
+        tags.push(format!(
+            "<link rel=\"stylesheet\" href=\"static/vite/{}\">",
+            html_escape_attr(css)
+        ));
+    }
+    for imp in &imports {
+        tags.push(format!(
+            "<link rel=\"modulepreload\" href=\"static/vite/{}\">",
+            html_escape_attr(imp)
+        ));
+    }
+    tags.push(format!(
+        "<script type=\"module\" src=\"static/vite/{}\"></script>",
+        html_escape_attr(source)
+    ));
+    Ok(tags.join("\n"))
+}
+
+fn css_link_tag(project_root: &Path, stem: &str) -> String {
+    let static_dir = project_root.join("static");
+    let src_path = static_dir.join(format!("{stem}.css"));
+    let Ok(bytes) = std::fs::read(&src_path) else {
+        return format!("<link rel=\"stylesheet\" href=\"static/{stem}.css\">");
+    };
+    let hash = &sha256_hex(&bytes)[..8];
+    let hashed_name = format!("{stem}-{hash}.css");
+    let hashed_path = static_dir.join(&hashed_name);
+    if !hashed_path.exists() {
+        let _ = std::fs::write(&hashed_path, &bytes);
+    }
+    format!("<link rel=\"stylesheet\" href=\"static/{hashed_name}\">")
+}
+
+fn replace_stylesheet_link(html: &str, stem: &str, replacement: &str) -> String {
+    let prefix = format!("<link rel=\"stylesheet\" href=\"static/{stem}.css");
+    let Some(start) = html.find(&prefix) else {
+        return html.to_owned();
+    };
+    let Some(gt_rel) = html[start..].find("\">") else {
+        return html.to_owned();
+    };
+    let end = start + gt_rel + 2;
+    let mut out = String::with_capacity(html.len() + replacement.len());
+    out.push_str(&html[..start]);
+    out.push_str(replacement);
+    out.push_str(&html[end..]);
+    out
+}
+
+fn strip_opensource_experiments_tab(mut html: String) -> String {
+    let opensource = std::env::var("TOFU_OPENSOURCE_BUILD")
+        .unwrap_or_else(|_| "1".to_owned());
+    if !matches!(
+        opensource.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    ) {
+        return html;
+    }
+    // Strip `<button class="settings-tab" data-tab="experiments" ...>...</button>\n?`
+    let needle = "<button class=\"settings-tab\" data-tab=\"experiments\"";
+    if let Some(btn_pos) = html.find(needle) {
+        let line_start = html[..btn_pos]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        if html[line_start..btn_pos].bytes().all(|b| b == b' ' || b == b'\t') {
+            if let Some(close_rel) = html[btn_pos..].find("</button>") {
+                let mut end = btn_pos + close_rel + "</button>".len();
+                if html.as_bytes().get(end) == Some(&b'\n') {
+                    end += 1;
+                }
+                html.replace_range(line_start..end, "");
+            }
+        }
+    }
+    // Strip `<!-- SETTINGS_PANEL:experiments -->\n?`
+    let marker = "<!-- SETTINGS_PANEL:experiments -->";
+    if let Some(mpos) = html.find(marker) {
+        let line_start = html[..mpos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        if html[line_start..mpos].bytes().all(|b| b == b' ' || b == b'\t') {
+            let mut end = mpos + marker.len();
+            while matches!(html.as_bytes().get(end), Some(b' ' | b'\t')) {
+                end += 1;
+            }
+            if html.as_bytes().get(end) == Some(&b'\n') {
+                end += 1;
+            }
+            html.replace_range(line_start..end, "");
+        }
+    }
+    html
+}
+
+fn inject_named_markers(
+    mut html: String,
+    prefix: &str,
+    dir: &Path,
+) -> String {
+    let mut search_from = 0;
+    while let Some(rel_start) = html[search_from..].find("<!--") {
+        let start = search_from + rel_start;
+        let Some(rel_end) = html[start..].find("-->") else {
+            break;
+        };
+        let end = start + rel_end + 3;
+        let inner = html[start + 4..end - 3].trim();
+        if let Some(name) = inner.strip_prefix(prefix) {
+            let valid = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            if valid {
+                let frag_path = dir.join(format!("{name}.html"));
+                if let Ok(content) = std::fs::read_to_string(&frag_path) {
+                    let trimmed = content.trim_end_matches('\n');
+                    html.replace_range(start..end, trimmed);
+                    search_from = start + trimmed.len();
+                    continue;
+                }
+            }
+        }
+        search_from = end;
+    }
+    html
+}
+
+fn frontend_unavailable_response(method: &Method) -> Response<BoxBody> {
+    let html = "<!doctype html><meta charset=\"utf-8\"><title>Frontend unavailable</title>\
+                <h1>Frontend build unavailable</h1><p>Run npm run build:frontend and restart.</p>";
+    let bytes = html.as_bytes();
+    let body = if *method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from_static(bytes))
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    resp.headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn render_index_html_sync(
+    project_root: &Path,
+    ui_lang: &str,
+    push_proof: &str,
+) -> Result<String, String> {
+    let vite_tag = build_vite_asset_tags(project_root, "main")?;
+    let index_path = project_root.join("index.html");
+    let mut html = std::fs::read_to_string(&index_path)
+        .map_err(|e| format!("Failed to read index.html: {e}"))?;
+    if html.matches(APP_ASSET_MARKER).count() != 1 {
+        return Err("index.html must contain exactly one app asset marker".to_owned());
+    }
+    let boot_tag = boot_config_tag("main", push_proof, ui_lang);
+    let assets = format!("{boot_tag}\n{vite_tag}\n");
+    html = html.replacen(APP_ASSET_MARKER, &assets, 1);
+
+    let styles_tag = css_link_tag(project_root, "styles");
+    let settings_tag = css_link_tag(project_root, "settings");
+    html = replace_stylesheet_link(&html, "styles", &styles_tag);
+    html = replace_stylesheet_link(&html, "settings", &settings_tag);
+
+    let app_frags_dir = project_root
+        .join("frontend")
+        .join("src")
+        .join("application-shell")
+        .join("fragments");
+    html = inject_named_markers(html, "APPLICATION_SHELL_FRAGMENT:", &app_frags_dir);
+    html = strip_opensource_experiments_tab(html);
+    let panels_dir = project_root.join("static").join("settings_panels");
+    html = inject_named_markers(html, "SETTINGS_PANEL:", &panels_dir);
+    Ok(html)
+}
+
+fn render_admin_html_sync(
+    project_root: &Path,
+    ui_lang: &str,
+    push_proof: &str,
+) -> Result<String, String> {
+    let vite_tag = build_vite_asset_tags(project_root, "admin")?;
+    let admin_path = project_root.join("static").join("admin.html");
+    let mut html = std::fs::read_to_string(&admin_path)
+        .map_err(|e| format!("Failed to read static/admin.html: {e}"))?;
+    if html.matches(ADMIN_ASSET_MARKER).count() != 1 {
+        return Err("admin.html must contain exactly one app asset marker".to_owned());
+    }
+    let boot_tag = boot_config_tag("admin", push_proof, ui_lang);
+    let assets = format!("{boot_tag}\n{vite_tag}\n");
+    html = html.replacen(ADMIN_ASSET_MARKER, &assets, 1);
+    Ok(html)
+}
+
+fn html_page_response(
+    method: &Method,
+    html: String,
+    minted_nonce: Option<String>,
+    with_crash_reporting: bool,
+) -> Response<BoxBody> {
+    let bytes = html.into_bytes();
+    let len = bytes.len();
+    let body = if *method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from(bytes))
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(len));
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if with_crash_reporting {
+        resp.headers_mut().insert(
+            HeaderName::from_static("reporting-endpoints"),
+            HeaderValue::from_static("crash-reporting=\"api/v4/client/browser-reports\""),
+        );
+        resp.headers_mut().insert(
+            HeaderName::from_static("document-policy"),
+            HeaderValue::from_static("include-js-call-stacks-in-crash-reports"),
+        );
+    }
+    if let Some(nonce) = minted_nonce {
+        let cookie = format!(
+            "{PUSH_SESSION_COOKIE}={nonce}; Max-Age={SESSION_COOKIE_MAX_AGE}; HttpOnly; Path=/; SameSite=Strict"
+        );
+        if let Ok(hv) = HeaderValue::from_str(&cookie) {
+            resp.headers_mut().append(SET_COOKIE, hv);
+        }
+    }
+    resp
+}
+
+fn resolve_checkout_root(routes: &NativeRoutes) -> PathBuf {
+    let root = routes.project_root();
+    if root.join("index.html").is_file() || root.join("static").is_dir() {
+        return root;
+    }
+    std::env::current_dir().unwrap_or(root)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    // Pre-auth retired API majors (426) for any HTTP method when NativeRoutes is active.
+    if let Some(resp) = retired_api_major_response(method, path, request_id) {
+        return Some(resp);
+    }
+
+    if !matches!(method, &Method::GET | &Method::HEAD) {
+        return None;
+    }
+
+    let root = resolve_checkout_root(routes);
+    match path {
+        "/" | "/index.html" => {
+            let cookies = parse_cookies(headers);
+            let ui_lang = resolve_ui_lang(&root, &cookies);
+            let (push_proof, minted_nonce) = compute_push_session(headers);
+            let root_clone = root.clone();
+            let rendered = tokio::task::spawn_blocking(move || {
+                render_index_html_sync(&root_clone, &ui_lang, &push_proof)
+            })
+            .await;
+            match rendered {
+                Ok(Ok(html)) => Some(html_page_response(method, html, minted_nonce, true)),
+                _ => {
+                    // Fallback to raw pre-rendered index.html if present without marker
+                    let idx = root.join("index.html");
+                    if let Ok(raw) = tokio::fs::read_to_string(&idx).await {
+                        if !raw.contains(APP_ASSET_MARKER) {
+                            return Some(html_page_response(method, raw, minted_nonce, true));
+                        }
+                    }
+                    Some(frontend_unavailable_response(method))
+                }
+            }
+        }
+        "/admin" | "/admin/" => {
+            let cookies = parse_cookies(headers);
+            let ui_lang = resolve_ui_lang(&root, &cookies);
+            let (push_proof, minted_nonce) = compute_push_session(headers);
+            let root_clone = root.clone();
+            let rendered = tokio::task::spawn_blocking(move || {
+                render_admin_html_sync(&root_clone, &ui_lang, &push_proof)
+            })
+            .await;
+            match rendered {
+                Ok(Ok(html)) => Some(html_page_response(method, html, minted_nonce, false)),
+                _ => Some(frontend_unavailable_response(method)),
+            }
+        }
+        "/login" | "/login/" | "/signup" | "/signup/" => {
+            let file = root.join("static").join("login.html");
+            if file.is_file() {
+                return Some(
+                    serve_conditional_file(
+                        method,
+                        headers,
+                        &file,
+                        "text/html; charset=utf-8",
+                        "public, max-age=43200",
+                        &[],
+                        "Not found",
+                        path,
+                        request_id,
+                    )
+                    .await,
+                );
+            }
+            Some(html_page_response(
+                method,
+                "<!doctype html><meta charset=\"utf-8\"><title>Sign in</title>".to_owned(),
+                None,
+                false,
+            ))
+        }
+        "/dashboard" | "/dashboard/" => {
+            let file = root.join("static").join("dashboard.html");
+            if file.is_file() {
+                return Some(
+                    serve_conditional_file(
+                        method,
+                        headers,
+                        &file,
+                        "text/html; charset=utf-8",
+                        "public, max-age=43200",
+                        &[],
+                        "Not found",
+                        path,
+                        request_id,
+                    )
+                    .await,
+                );
+            }
+            Some(html_page_response(
+                method,
+                "<!doctype html><meta charset=\"utf-8\"><title>Dashboard</title>".to_owned(),
+                None,
+                false,
+            ))
+        }
+        "/favicon.ico" | "/favicon.svg" => {
+            let fname = path.trim_start_matches('/');
+            let file = root.join("static").join(fname);
+            if file.is_file() {
+                let ct = if path.ends_with(".ico") {
+                    "image/x-icon"
+                } else {
+                    "image/svg+xml; charset=utf-8"
+                };
+                return Some(
+                    serve_conditional_file(
+                        method,
+                        headers,
+                        &file,
+                        ct,
+                        "public, max-age=86400",
+                        &[],
+                        "Not found",
+                        path,
+                        request_id,
+                    )
+                    .await,
+                );
+            }
+            let bytes = EMBEDDED_FAVICON_SVG.as_bytes();
+            let body = if *method == Method::HEAD {
+                full_body(Bytes::new())
+            } else {
+                full_body(Bytes::from_static(bytes))
+            };
+            let mut resp = Response::new(body);
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+            resp.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+            );
+            resp.headers_mut().insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            );
+            Some(resp)
+        }
+        _ => None,
+    }
+}

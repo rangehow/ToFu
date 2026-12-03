@@ -614,18 +614,26 @@ def _run_prefix_domain(
     progress = _resume_or_empty(checkpoint, domain)
     if progress is None and preflight_fn is not None:
         preflight_fn()
-    after: Sequence[Any] | None = None
+    observed = None
     if progress is not None:
-        rows, digest = verify_fn(None if progress['complete'] else progress['cursor'], progress['complete'])
-        if rows != progress['rows'] or digest != progress['sha256']:
-            raise MigrationImportError(resume_err)
-        if progress['complete']:
-            return rows, digest
-        after = progress['cursor']
-    if allow_missing_table_short_circuit and table['name'] not in source.tables:
+        observed = verify_fn(
+            None if progress['complete'] else progress['cursor'],
+            progress['complete'])
+    plan = _imp_call('migration.runner.plan', {
+        'kind': 'prefix', 'progress': progress, 'observed': {
+            'rows': observed[0], 'sha256': observed[1]} if observed else None,
+        'table_present': table['name'] in source.tables,
+        'allow_missing_table_short_circuit': allow_missing_table_short_circuit,
+        'resume_err': resume_err,
+    })
+    if plan['mode'] == 'complete':
+        return int(plan['rows']), str(plan['digest'])
+    if plan['mode'] == 'missing_table':
         rows, digest = verify_fn(None, True)
         _publish(checkpoint, domain, cursor=[], rows=rows, digest=digest, complete=True, after_verified_prefix=after_verified_prefix)
         return rows, digest
+    after: Sequence[Any] | None = (
+        None if plan['after'] is None else list(plan['after']))
     if before_loop_fn is not None:
         before_loop_fn()
     last: list[Any] | None = None if after is None else list(after)
@@ -656,18 +664,25 @@ def _run_chained_domain(
     replay_chain_fn: Callable[[dict[str, Any], str], str] | None = None,
 ) -> tuple[int, str]:
     progress = _resume_or_empty(checkpoint, domain)
-    rows, digest, after = 0, hashlib.sha256(chain_seed.encode()).hexdigest(), None
+    observed = None
     if progress is not None:
-        rows, digest = verify_prefix_fn(None if progress['complete'] else progress['cursor'], progress['complete'])
-        if rows != progress['rows'] or digest != progress['sha256']:
-            raise MigrationImportError(resume_err)
-        if progress['complete']:
-            return rows, digest
-        after = progress['cursor']
-    elif preflight_fn is not None:
+        observed = verify_prefix_fn(
+            None if progress['complete'] else progress['cursor'],
+            progress['complete'])
+    plan = _imp_call('migration.runner.plan', {
+        'kind': 'chained', 'progress': progress, 'observed': {
+            'rows': observed[0], 'sha256': observed[1]} if observed else None,
+        'chain_seed': chain_seed,
+        'resume_err': resume_err,
+    })
+    if plan['mode'] == 'complete':
+        return int(plan['rows']), str(plan['digest'])
+    if progress is None and preflight_fn is not None:
         preflight_fn()
     if before_loop_fn is not None:
         before_loop_fn()
+    rows, digest = int(plan['rows']), str(plan['digest'])
+    after = None if plan['after'] is None else list(plan['after'])
     last, pending = ([] if after is None else list(after)), 0
     iterator = source.rows(table['name'], table['columns'], table['keys'], after=after, batch_rows=batch_rows) if table['name'] in source.tables else ()
     for row in iterator:

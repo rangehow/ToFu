@@ -2949,6 +2949,84 @@ the same session later without changing the retry contract.
   retries, slow waits, committed notices and committed operations. The
   composing process attaches its logger and histogram.
 
+## Phase 5 leaf: storage supervisor and migration planners
+
+Status (2026-12-03): incremental cutover. The Rust owners already held the
+storage.v2 client (`packages/tofu-storage-client`), the offline migration
+documents/digests (`packages/tofu-storage-ops`), event-batch planning and
+fastpath decisions. Two remaining pure control-flow owners moved in this
+phase, and `lib/storage/supervisor.py` keeps only threads, process spawning,
+probes and logging.
+
+### Supervisor lifecycle decisions
+
+**Problem.** `lib/storage/supervisor.py` still decided, in Python, when a
+sidecar startup stalls or expires, whether a probe streak expired, and which
+native transport a configuration selects. Those decisions gate durability and
+restart behaviour, so a Python edit could silently weaken them.
+
+**Decision.** `packages/tofu-storage-ops/src/storage/lifecycle.rs` owns four
+deterministic operations, exposed through the existing JSON-lines bridge:
+
+| Python owner | Rust op |
+|---|---|
+| `_StartupDeadline` | `storage.supervisor.startup_deadline` (`init`, `observe`, `remaining`, `timeout_error`) |
+| `_LivenessStreak` accounting | `storage.supervisor.liveness_streak` (`init`, `served`, `failed`, `evaluate`, `report_due`) |
+| `_configured_transport` | `storage.supervisor.configured_transport` |
+| `_resolve_transport` | `storage.supervisor.resolve_transport` |
+
+The Python classes are thin handles over the same public methods their
+monitors already used. Probe threads, the episode-reporter lease, kernel-wait
+evidence and every log line stay in Python. The Rust planners are clock-free:
+the caller passes `now`, and each call returns the next state, so the
+verified-prefix and startup tests replay deterministically.
+
+**Alternatives considered.** *Move the monitor threads too.* Rejected for this
+phase: they own subprocess liveness and logging, which are Python process
+state, not a pure planner. *Keep the state machines in Python and port only
+the constants.* Rejected: the constants were never the failure mode; the
+branching was.
+
+### Migration runner resume planning
+
+**Problem.** `_run_prefix_domain` and `_run_chained_domain` compared a stored
+verified prefix against a fresh target scan in Python before resuming. That is
+the fail-closed boundary for an interrupted import; the comparison belonged
+with the other Rust migration verifiers.
+
+**Decision.** `packages/tofu-storage-ops/src/migration/runner.rs` owns
+`migration.runner.plan`. It validates the recorded progress shape, compares
+`rows`/`sha256` with the observed target prefix, refuses an incomplete prefix
+without a cursor, and returns `complete`, `resume`, `missing_table` or
+`fresh` plus the cursor/digest the runner continues from. A chained plan seeds
+its digest chain in Rust (`sha256(chain_seed)`) rather than Python. SQLite
+reads, storage.v2 restores and checkpoint writes remain in Python because they
+are I/O ports with callbacks.
+
+**Verification.** `cargo test --locked --offline` in
+`packages/tofu-storage-ops`: 23 cases, including the new startup-deadline,
+liveness-streak, transport-resolution and migration-runner tables and the
+dispatch test. Python:
+`tests/storage/test_storage_startup_control.py`,
+`tests/storage/test_transport_resolution.py`,
+`tests/storage/test_storage_monitor_alignment.py`,
+`tests/storage/test_storage_ops_vertical_cutover.py` and
+`tests/storage/test_storage_v2_client.py` pass.
+
+### Remaining for this leaf
+
+- The storage.v2 client remains the production Python client; the Rust client
+  is complete and differentially verified (Phase 3a) but is not yet wired
+  through PyO3, so `lib/storage/v2_client.py` still holds its own transport,
+  pool and retry loop.
+- `lib/storage/supervisor.py` keeps process spawn/reap, stderr draining,
+  embedded-runtime fencing, binary discovery and monitor threads.
+- `lib/storage/admitted_engine.py` still stages and leases engine copies;
+  `tofu-storage-ops` owns admission collection and digest checks.
+- Event batching already delegates preparation/planning to `tofu_event_log`;
+  `lib/storage/event_batcher.py` keeps the queue, spill files and condition
+  variable.
+
 ## Phase 5 leaf: tofu-search
 
 Status (2026-11-18): two steps landed, not complete. The package's CPU-bound

@@ -496,27 +496,52 @@ class _TransportWaitBeats:
         self._task, self._budget = task, retry_phase_budget
         self._announced_tool_call = None
 
-    def emit(self, status, status_kind, phase_fields, *, model):
-        phase, detail_key, detail, args = phase_fields
-        tool_call_id = str(getattr(status, 'tool_call_id', '') or '')
-        tool_call = ((tool_call_id, getattr(status, 'tool_call_count', 0))
-                     if status_kind == 'preparing_tool_call' else None)
-        if tool_call is not None and tool_call != self._announced_tool_call:
-            # A newly opened call is a state change bounded by the model's own
-            # output, not a repeated wait beat, so sampling never drops it.
-            self._announced_tool_call = tool_call
-        elif not self._budget.should_emit(
-                ('transport_wait', status_kind,
-                 str(getattr(status, 'cooldown_cause', '') or ''))):
+    def emit(self, status, status_kind, *, model, label, secs, idle_secs):
+        cooldown_cause = str(getattr(status, 'cooldown_cause', '') or '')
+        hold_until = float(getattr(status, 'cooldown_until', 0.0) or 0.0)
+        now_epoch = time.time()
+        reset_clock = ''
+        if (cooldown_cause == 'quota' or cooldown_cause) and hold_until > now_epoch:
+            from lib.tasks_pkg.provider_wait import format_reset_clock
+            reset_clock = format_reset_clock(hold_until)
+        beat = _rust_bridge.call(
+            'manager.advance_transport_wait_beat',
+            {
+                'status_kind': str(status_kind or ''),
+                'tool_name': str(getattr(status, 'tool_name', '') or ''),
+                'tool_call_elapsed_s': int(getattr(status, 'tool_call_elapsed_s', 0) or 0),
+                'tool_call_id': str(getattr(status, 'tool_call_id', '') or ''),
+                'tool_call_count': int(getattr(status, 'tool_call_count', 0) or 0),
+                'cooldown_cause': cooldown_cause,
+                'cooldown_until': hold_until,
+                'requires_user_action': bool(getattr(status, 'requires_user_action', False)),
+                'reset_clock': reset_clock,
+                'now_epoch': now_epoch,
+                'label': str(label or ''),
+                'model': str(model or ''),
+                'request_elapsed_s': int(secs or 0),
+                'semantic_idle_s': int(idle_secs or 0),
+                'announced_tool_call': self._announced_tool_call,
+            },
+            sanitize=True,
+        )
+        announced = beat.get('new_announced_tool_call')
+        self._announced_tool_call = tuple(announced) if isinstance(announced, list) else announced
+        if beat['useWaitPhaseFields']:
+            from lib.tasks_pkg.provider_wait import wait_phase_fields
+            detail, detail_key, args = wait_phase_fields({'model': label, 'providerNamed': False})
+            phase = Phase.WAITING_MODEL
+            phase_kwargs = {
+                'detail': detail, 'detailKey': detail_key,
+                'detailArgs': args, 'model': model,
+            }
+        else:
+            phase = Phase(beat['phase'])
+            phase_kwargs = dict(beat['phase_kwargs'])
+        if not beat['bypass_budget'] and not self._budget.should_emit(
+                tuple(beat['budget_signature'])):
             return
-        append_event(self._task, build_phase(
-            phase,
-            detail=detail,
-            detailKey=detail_key,
-            detailArgs=args,
-            model=model,
-            **({'toolCallId': tool_call_id} if tool_call and tool_call_id else {}),
-        ))
+        append_event(self._task, build_phase(phase, **phase_kwargs))
 
 
 def _retire_attempt(task, text_deltas, tool_callback, base_content, base_thinking, log_prefix,
@@ -854,9 +879,9 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
                 _started = bool(task['content'] != _round_base_content
                                 or task['thinking'] != _round_base_thinking)
             _status_kind = 'stream_stalled' if _started else 'waiting_event'
-        _wait_beats.emit(status, _status_kind, _waiting_phase_fields(
-            status, _status_kind, label=_label, secs=_secs, idle_secs=_idle_secs),
-            model=_attempt_model or model)
+        _wait_beats.emit(
+            status, _status_kind, model=_attempt_model or model,
+            label=_label, secs=_secs, idle_secs=_idle_secs)
 
     from lib.tasks_pkg.provider_wait import provider_wait_publisher
     _begin_provider_wait = provider_wait_publisher(task, model=model)

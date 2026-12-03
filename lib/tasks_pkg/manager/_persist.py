@@ -396,22 +396,27 @@ def _upsert_task_row(task, conv_id, *, content, thinking, status,
                 'key': task['id'], 'user_id': owner_user_id,
             },
             )
-        current_value = current_record or {}
-        current_status = current_value.get('status')
-        if current_status == 'interrupted':
-            if not is_conversation_attempt(task):
-                logger.warning('[Task %s] task result fenced after recovery',
-                               task_log_tag(task['id']))
-                return None
-            logger.info('[Task %s] attempt %s claims the task result recovery '
-                        'interrupted', task_log_tag(task['id']),
-                        str(task.get('_attemptId')))
-        elif status in ('pending', 'running') and current_status not in (
-                None, 'pending', 'running'):
-            logger.warning('[Task %s] nonterminal checkpoint cannot regress %s',
-                           task_log_tag(task['id']), current_status)
+        witness_projection = None if current_record is None else {
+            key: current_record[key]
+            for key in ('status', 'version', 'abort_requested_at', 'abort_source')
+            if key in current_record
+        }
+        verdict = _rust_bridge.call(
+            'manager.evaluate_checkpoint_witness',
+            {
+                'current_record': witness_projection,
+                'status': status,
+                'is_conversation_attempt': is_conversation_attempt(task),
+                'task_tag': task_log_tag(task['id']),
+                'attempt_id': str(task.get('_attemptId') or ''),
+            },
+            sanitize=True)
+        if verdict.get('log_message'):
+            getattr(logger, verdict.get('log_level') or 'info')(
+                verdict['log_message'])
+        if not verdict['ok']:
             return None
-        return int((current_record or {}).get('version') or 0), current_value
+        return int(verdict['expected_version']), (current_record or {})
 
     if not prep['guarded']:
         if (parent_required
@@ -602,7 +607,21 @@ def _upsert_task_row(task, conv_id, *, content, thinking, status,
                     persist_cache_settings_with_legacy_peer()
             return True
         except StorageError as exc:
-            if exc.code == 'database_conflict':
+            remaining_deadline = (
+                None if checkpoint_deadline is None
+                else max(0.0, checkpoint_deadline - time.monotonic())
+            )
+            verdict = _rust_bridge.call(
+                'manager.classify_checkpoint_storage_error',
+                {
+                    'code': exc.code,
+                    'best_effort': best_effort_checkpoint,
+                    'attempt': attempt,
+                    'maximum_attempts': maximum_attempts,
+                    'remaining_deadline_s': remaining_deadline,
+                },
+                sanitize=True)
+            if verdict['action'] == 'conflict_rewitness':
                 conflict_error = exc
                 witness = witnessed_version_and_value()
                 if witness is None:
@@ -612,25 +631,18 @@ def _upsert_task_row(task, conv_id, *, content, thinking, status,
                     if tombstone_key in current_value:
                         value[tombstone_key] = current_value[tombstone_key]
                 continue
-            if exc.code not in {
-                'database_busy', 'database_timeout', 'database_unavailable',
-            }:
+            if verdict['action'] == 'reraise':
                 raise
             transient_error = exc
-            transient_attempt = 1 if best_effort_checkpoint else attempt + 1
-            transient_limit = (
-                1 if best_effort_checkpoint else _TERMINAL_CHECKPOINT_ATTEMPTS
-            )
             logger.warning(
                 '[Task %s] task result write attempt %d/%d failed: %s',
-                task_log_tag(task['id']), transient_attempt, transient_limit, exc,
+                task_log_tag(task['id']), verdict['transient_attempt'],
+                verdict['transient_limit'], exc,
             )
-            if best_effort_checkpoint:
+            if verdict['action'] == 'break_transient':
                 break
-            if attempt + 1 < maximum_attempts:
-                delay=0.05*(attempt+1)
-                if checkpoint_deadline is not None:delay=min(delay,max(0,checkpoint_deadline-time.monotonic()))
-                time.sleep(delay)
+            if verdict['action'] == 'sleep_retry':
+                time.sleep(float(verdict['delay_s'] or 0.0))
     if transient_error is not None:
         raise transient_error
     if conflict_error is not None:
@@ -675,19 +687,35 @@ def _release_heavy_task_state(task) -> int:
         if (task.get('status') not in TASK_REPLAY_TERMINAL_STATUSES
                 or task.get('_terminalPersistencePending')):
             return 0
-        release_fields = _HEAVY_TERMINAL_FIELDS
-        if task.get('_transientRuntime'):
-            release_fields = tuple(field for field in release_fields if field != 'messages')
+        candidates = _HEAVY_TERMINAL_FIELDS
         if is_conversation_attempt(task):
-            release_fields += _CONVERSATION_TERMINAL_PROJECTION_FIELDS
-        released = 0
-        for f in release_fields:
+            candidates += _CONVERSATION_TERMINAL_PROJECTION_FIELDS
+        present_fields = []
+        for f in candidates:
             value = task.get(f)
             if value is not None and (f == '_modelImageReuse' or value):
-                if f == '_modelImageReuse':
+                present_fields.append(f)
+        plan = _rust_bridge.call(
+            'manager.plan_heavy_task_release',
+            {
+                'status': task.get('status'),
+                'terminal_persistence_pending': bool(
+                    task.get('_terminalPersistencePending')),
+                'transient_runtime': bool(task.get('_transientRuntime')),
+                'is_conversation_attempt': is_conversation_attempt(task),
+                'present_fields': present_fields,
+            },
+            sanitize=True)
+        if not plan['eligible']:
+            return 0
+        released = 0
+        for f in plan['release_fields']:
+            if f == '_modelImageReuse':
+                value = task.get(f)
+                if value is not None:
                     value.clear()
-                task[f] = None
-                released += 1
+            task[f] = None
+            released += 1
         if released:
             # The 60-second maintenance owner coalesces completions and calls
             # malloc_trim outside the latency-sensitive terminal persist path.
@@ -725,24 +753,54 @@ def _release_terminal_tool_state(task) -> int:
     """
     if (task.get('status') not in TASK_REPLAY_TERMINAL_STATUSES
             or task.get('_terminalPersistencePending')
-            or task.get('_transientRuntime') or not is_conversation_attempt(task)):
+            or task.get('_transientRuntime')
+            or not is_conversation_attempt(task)):
         return 0
     configuration = task.get('config')
+    task_fields_present = [
+        task_key for task_key, _config_key, _empty in _TERMINAL_TOOL_GRAPH_FIELDS
+        if task.get(task_key)
+    ]
+    config_fields_present = [
+        config_key for _task_key, config_key, _empty in _TERMINAL_TOOL_GRAPH_FIELDS
+        if config_key is not None and isinstance(configuration, dict)
+        and configuration.get(config_key)
+    ]
+    from lib.tasks_pkg.delegate_mode import DELEGATION_VIEW_KEY
+    plan = _rust_bridge.call(
+        'manager.plan_terminal_tool_release',
+        {
+            'status': task.get('status'),
+            'terminal_persistence_pending': bool(task.get('_terminalPersistencePending')),
+            'transient_runtime': bool(task.get('_transientRuntime')),
+            'is_conversation_attempt': is_conversation_attempt(task),
+            'task_fields_present': task_fields_present,
+            'config_fields_present': config_fields_present,
+            'delegation_present': bool(task.get(DELEGATION_VIEW_KEY)),
+        },
+        sanitize=True)
+    if not plan['eligible']:
+        return 0
+    empty_kind = {
+        task_key: empty for task_key, _config_key, empty in _TERMINAL_TOOL_GRAPH_FIELDS
+    }
+    config_empty_kind = {
+        config_key: empty for _task_key, config_key, empty in _TERMINAL_TOOL_GRAPH_FIELDS
+        if config_key is not None
+    }
     replacement = None
     released = 0
-    for task_key, config_key, empty in _TERMINAL_TOOL_GRAPH_FIELDS:
-        if task.get(task_key):
-            task[task_key] = empty()
-            released += 1
-        if config_key is not None and isinstance(configuration, dict) and configuration.get(config_key):
-            if replacement is None:
-                replacement = dict(configuration)
-            replacement[config_key] = empty()
-            released += 1
+    for task_key in plan['task_fields']:
+        task[task_key] = empty_kind[task_key]()
+        released += 1
+    for config_key in plan['config_fields']:
+        if replacement is None:
+            replacement = dict(configuration)
+        replacement[config_key] = config_empty_kind[config_key]()
+        released += 1
     if replacement is not None:
         task['config'] = replacement
-    from lib.tasks_pkg.delegate_mode import DELEGATION_VIEW_KEY
-    if task.get(DELEGATION_VIEW_KEY):
+    if plan['delegation']:
         # Admitted workers already hold their own derived policy copies.
         task[DELEGATION_VIEW_KEY] = {}
         released += 1
@@ -871,22 +929,23 @@ def persist_task_result(task, *, _defer_heavy_release: bool = False):
     model = task.get('model') or '?'
     provider = task.get('provider_id') or '?'
 
-    # Diagnostic: warn about suspiciously empty results
-    if status == 'done' and content_len == 0 and thinking_len == 0 and not error and not task.get('aborted'):
-        logger.warning('[Task %s] conv=%s ⚠️ PERSISTING EMPTY RESULT — task completed with no content, no thinking, no error. '
-                       'finishReason=%s model=%s provider=%s. '
-                       'This likely indicates a stream that never received LLM tokens.',
-                       task_tag, conv_id_short, finish_reason, model, provider)
-    elif status == 'done' and content_len == 0 and thinking_len > 0:
-        logger.warning('[Task %s] conv=%s ⚠️ PERSISTING THINKING-ONLY result — content is empty but thinking has %d chars. '
-                       'finishReason=%s model=%s provider=%s. '
-                       'The LLM may have been interrupted after thinking but before generating content.',
-                       task_tag, conv_id_short, thinking_len, finish_reason, model, provider)
-    else:
-        logger.info('[Task %s] conv=%s Persisting result: status=%s content=%dchars thinking=%dchars '
-                    'finishReason=%s model=%s provider=%s error=%s',
-                     task_tag, conv_id_short, status, content_len, thinking_len,
-                     finish_reason, model, provider, error or 'none')
+    diagnostic = _rust_bridge.call(
+        'manager.classify_terminal_result_diagnostic',
+        {
+            'status': status,
+            'content_len': content_len,
+            'thinking_len': thinking_len,
+            'has_error': bool(error),
+            'error_str': str(error) if error else '',
+            'aborted': bool(task.get('aborted')),
+            'task_tag': task_tag,
+            'conv_id': conv_id_short,
+            'finish_reason': finish_reason,
+            'model': model,
+            'provider_id': provider,
+        },
+        sanitize=True)
+    getattr(logger, diagnostic['level'])(diagnostic['message'])
 
     try:
         meta = build_result_meta(task)

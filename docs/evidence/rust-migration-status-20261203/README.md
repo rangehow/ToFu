@@ -32,6 +32,7 @@ their verification, not a production-readiness claim.
 | `rust-cutover/w31-paper-native-part2` | `2ad52f6e` | paper tool/ideate/survey/harvest/citation/layout planners | 47 Rust tests; paper targeted suites passed; 11 full-tools failures reproduce on main |
 | `rust-cutover/w32-llm-native-part2` | `f6171597` | LLM SSE probe, non-stream parse, request tool names, Responses projection and payload capture | 46 Rust tests; 331 targeted Python tests passed; full `tests/llm` failures remain a main subset |
 | `rust-cutover/w33-native-execution-host` | `029e7feb` | `tofu-execution-host` resident native task owner over `tofu-core-rs`; wired into `tofu-server` and task routes | core 187, execution-host 7, server 26 Rust tests; front-host suites pass |
+| `rust-cutover/w34-retire-python-entrypoint` | `da5a8305` | `server.py`/`asgi.py` become exec shims; Docker/supervisor/bootstrap resolve `tofu-server`; no Python server backend | server 30 + 6, execution-host 7 + 1, front-host all suites, 226 entrypoint/deploy tests |
 
 ## Measured size after those merges
 
@@ -41,7 +42,7 @@ From the repository root, tracked files only:
 git ls-files 'lib/**/*.py' 'routes/**/*.py' 'serverctl_pkg/**/*.py' \
   'bootstrap_pkg/**/*.py' 'tofu_agent/**/*.py' 'tofu_db/**/*.py' \
   'tofu_workers/**/*.py' 'export_pkg/**/*.py' | xargs wc -l | tail -1
-# 486554 total
+# 486555 total
 
 git ls-files 'packages/**/*.rs' | xargs wc -l | tail -1
 # 2272811 total
@@ -53,6 +54,21 @@ is thin transport or domain logic whose Rust owner now exists; the literal
 "zero Python" target additionally requires deleting those bridges after every
 caller moves, which is the next phase.
 
+## Production entrypoint
+
+`server.py` and `asgi.py` no longer construct a Python application. `server.py`
+resolves the compiled `tofu-server` binary and `execv`s it in the same process;
+`asgi.py` raises a retirement error. The container `CMD` and the supervisor
+template launch `tofu-server serve`, and `bootstrap_pkg.server_entry` execs the
+same binary. Black-box `packages/tofu-server/tests/server_binary.rs` asserts the
+process has no Python child and no `libpython` mapping.
+
+This means the production backend runtime is Rust-only. The remaining Python
+tree is operational tooling (`serverctl.py`, `bootstrap.py`, `debug/`,
+`scripts/`), native-extension build shims, and the behavioral test oracle
+suite. Deleting that oracle tree is a separate decision from retiring the
+production backend; it is not required for the runtime to boot.
+
 ## Active follow-up lanes
 
 - `rust-cutover/w14-phase5-tofu-paper-llm-agent-deep-retire-part2` — paper,
@@ -63,10 +79,9 @@ caller moves, which is the next phase.
   registry/gateway and project Git landing. Rust crates are green; wire
   diagnostic and artifact contract gaps are being closed. Baseline main
   `tests/tools`: 207 failed, 162 errors; the lane is already below that.
-- `rust-cutover/w34-retire-python-entrypoint` — makes `tofu-server` the
-  production HTTP/API entrypoint and retires the Python server launcher path.
-  This is the last backend entrypoint gate before deleting the Python bridges
-  whose Rust owners are already complete.
+- `rust-cutover/w35-retire-python-ops-entrypoints` — converts
+  `serverctl.py`/`bootstrap.py` to `tofu` CLI exec shims and retires the
+  remaining Python lifecycle launch path.
 
 ## Verification rule used
 

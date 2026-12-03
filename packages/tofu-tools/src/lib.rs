@@ -12,6 +12,7 @@ pub mod effect_interruption;
 pub mod error;
 pub mod gateway_schema;
 pub mod gateway_search;
+pub mod hope_queue;
 pub mod json_exact;
 pub mod mcp_and_direct;
 pub mod meta;

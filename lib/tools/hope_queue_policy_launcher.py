@@ -33,7 +33,7 @@ _SHIM_SOURCE = PinnedHelperSource(Path(__file__).with_name('hope_queue_policy.py
 _COMMANDS = ('hope', 'mlp')
 _DIRECTORY_PREFIX = 'tofu-hope-queue-shims'
 _LAUNCHER = '''#!/bin/sh
-exec {python} -I -S {helper} --policy {policy} --project {project} --real {real} -- {real} "$@"
+exec {python} -I -S {helper} --root {root} --policy {policy} --project {project} --real {real} -- {real} "$@"
 '''
 
 
@@ -162,9 +162,11 @@ def prepare_shim_directory(environment: dict[str, str], *, owner_user_id: Option
     directory = _private_root() / hashlib.sha256(identity).hexdigest()[:32]
     directory.mkdir(mode=0o700, exist_ok=True)
     python = shlex.quote(os.path.abspath(sys.executable))
+    root = shlex.quote(str(Path(__file__).resolve().parents[2]))
     for name, executable in real.items():
         body = _LAUNCHER.format(
-            python=python, helper=shlex.quote(helper), policy=shlex.quote(policy),
+            python=python, helper=shlex.quote(helper), root=root,
+            policy=shlex.quote(policy),
             project=shlex.quote(project), real=shlex.quote(executable))
         _write_launcher(directory / name, body)
     return str(directory)

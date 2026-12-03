@@ -40,6 +40,11 @@ use crate::gateway_schema::{
     source_wire_tool_schema_error, tool_schema_fingerprint, wire_tool_schema_error,
     without_json_schema_annotations, without_schema_annotations, EXECUTE_NAME,
 };
+use crate::hope_queue::{
+    applicable_entries as hope_queue_applicable_entries, default_entries as hope_queue_default_entries,
+    queues_in_conf as hope_queue_queues_in_conf, refusal as hope_queue_refusal,
+    validate_document as hope_queue_validate_document,
+};
 use crate::gateway_search::{
     cursor_decode, cursor_encode, finalize_gateway_call, normalize_schema_value,
     normalize_unified_execute_payload, resolve_catalog_name_detail, search_executable_catalog,
@@ -837,6 +842,31 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> ToolsResu
                 str_arg(payload, "attempt_id"),
                 str_arg(payload, "task_id"),
             ),
+        )),
+
+        "hope_queue_default_entries" => Ok(hope_queue_default_entries()),
+        "hope_queue_validate_document" => Ok(Value::Array(hope_queue_validate_document(
+            payload.get("document").unwrap_or(&Value::Null),
+        )?)),
+        "hope_queue_queues_in_conf" => Ok(Value::Array(
+            hope_queue_queues_in_conf(payload.get("text").unwrap_or(&Value::Null))
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        )),
+        "hope_queue_applicable_entries" => Ok(Value::Array(hope_queue_applicable_entries(
+            &vec_arg(payload, "entries"),
+            opt_str_arg(payload, "project"),
+            opt_str_arg(payload, "canonical_project"),
+            &vec_arg(payload, "canonical_projects"),
+        ))),
+        "hope_queue_refusal" => Ok(hope_queue_refusal(
+            &vec_arg(payload, "applicable"),
+            &vec_arg(payload, "queues"),
+            bool_arg(payload, "conf_unknown", false),
+            str_arg(payload, "policy_path"),
+            str_arg(payload, "policy_source"),
+            str_arg(payload, "policy_described"),
         )),
 
         // ── result_projections ───────────────────────────────────────────

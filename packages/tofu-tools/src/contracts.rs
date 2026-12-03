@@ -1626,6 +1626,42 @@ mod tests {
     }
 
     #[test]
+    fn contract_tables_match_the_enforcement_functions() {
+        let tables = contract_tables();
+        assert_eq!(
+            tables["retired_arguments"]["execute"],
+            json!(["execution"])
+        );
+        assert_eq!(
+            tables["never_clamp_params"]["delegate_project_work"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        assert_eq!(
+            tables["display_text_params"]["edit_file"],
+            json!(["description"])
+        );
+        assert_eq!(
+            tables["long_content_params"]["send_project_message"],
+            json!(["content"])
+        );
+        assert_eq!(
+            tables["argument_alternatives"]["read_files"]["names"],
+            json!(["path", "reads"])
+        );
+        assert_eq!(
+            tables["argument_alternatives"]["update_task_progress"]["exactly_one"],
+            true
+        );
+        assert_eq!(
+            tables["argument_alternatives"]["read_files"]["next_action"],
+            argument_alternatives_rule("read_files").unwrap().next_action
+        );
+    }
+
+    #[test]
     fn wait_timeout_derivation() {
         let schema = json!({
             "function": {

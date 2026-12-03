@@ -516,9 +516,9 @@ def turn_dispatch(conversation_id, turn, accepted_config, *, user_id):
     repository = ProjectDispatchRepository(user_id, normalize_project_path(project.strip()))
     # Absence means an ordinary Turn; every read failure still propagates.
     assignment = next((row for row in repository.list() if row['id'] == assignment_id), None)
-    execution = (assignment or {}).get('execution') or {}
-    if (assignment is None or assignment['request']['recipientId'] != conversation_id
-            or execution.get('turnId') != turn.get('turnId')):
+    if assignment is None or not _rust_bridge.call('pd_adm_turn_dispatch_matches', {
+            'assignment': assignment, 'conversation_id': conversation_id,
+            'turn_id': turn.get('turnId')}, sanitize=True):
         return None
     return TrustedDispatch(repository.admission(assignment_id))
 
@@ -587,10 +587,17 @@ def _model_admitted(config, assignment):
     model = config.get('model')
     if model == assignment['request']['model']:
         return True
-    # Only the grants capture() applies a session choice to may run one.
-    if (not isinstance(model, str) or not model
-            or profile_for(assignment)['mode'] not in ('project', 'coordinator')):
+    if not isinstance(model, str) or not model:
         return False
+    gate = _rust_bridge.call('pd_adm_model_admitted_gate', {
+        'model': model, 'request_model': assignment['request']['model'],
+        'mode': profile_for(assignment)['mode'],
+    })
+    if gate == 'allow':
+        return True
+    if gate == 'deny':
+        return False
+    # Only the grants capture() applies a session choice to may run one.
     binding = config[KEY]
     if model == session_model(binding['recipientId'], owner=binding['owner']):
         return True
@@ -719,6 +726,10 @@ def _validated_binding(task, *, require_account, admission=None):
             'assignment': assignment,
             'attempt': attempt if isinstance(attempt, dict) else None,
             'check_attempt': check_attempt,
+            'check_account': bool(require_account),
+            'has_account': task.get('_executionBudget') is not None,
+            'account_bound': task.get('_executionBudget') is not None
+                             and id(task['_executionBudget']) == task.get('_projectDispatchAccountId'),
         },
         sanitize=True,
     )
@@ -726,9 +737,6 @@ def _validated_binding(task, *, require_account, admission=None):
         if verdict['errorKind'] == 'mismatch':
             raise DispatchIdentityMismatch(verdict['mismatchKind'], verdict['message'])
         raise AbortedError(verdict['message'])
-    if require_account and (task.get('_executionBudget') is None
-            or id(task['_executionBudget']) != task.get('_projectDispatchAccountId')):
-        raise AbortedError('Project dispatch requires its bound conserved execution account')
     return config[KEY], assignment
 
 
@@ -752,12 +760,6 @@ def granted_coordinator_scope(task):
     return True, (None if role['coordinatorScope'] is None else dict(role['coordinatorScope']))
 
 
-def _granted_role(binding, assignment):
-    from .scope import coordinator_grant_scope
-    return {'binding': deepcopy(binding), 'coordinatorScope': coordinator_grant_scope(assignment),
-            'mode': profile_for(assignment)['mode']}
-
-
 def bind_account(task):
     validated = validated_dispatch(task, require_account=False)
     if validated is None:
@@ -765,11 +767,9 @@ def bind_account(task):
     binding, validated_row = validated
 
     task['_projectDispatchBinding'] = deepcopy(binding)
-    task[ROLE_KEY] = _granted_role(binding, validated_row)
     from lib.agent_core.execution_budget import _ensure_execution_budget
     budget = _ensure_execution_budget(task)
 
-    from .accounting import holder_consumption
     assigned = wait_for_dispatch(task,
         lambda: repository_for(binding).read(binding['assignmentId']),
         label='project dispatch account', effect_free=True)
@@ -781,24 +781,26 @@ def bind_account(task):
     work_id = repository_for(binding).workspace_task_id(assigned)
     task[WORKSPACE_WORK_ID_KEY] = work_id
 
-    # A Coordinator follow-up starts a new Turn, so storage issues it no
-    # _resumeSource; its accepted witness names the settled predecessor instead.
     config = task.get('config') or {}
-    follow_up = config.get(FOLLOW_UP_KEY) if not config.get('_resumeSource') else None
-    resume = config.get('_resumeSource') or follow_up or {}
+    plan = _rust_bridge.call('pd_adm_bind_account_plan', {
+        'assigned': assigned, 'binding': binding, 'config': config,
+        'follow_up_key': FOLLOW_UP_KEY,
+    }, sanitize=True)
+    task[ROLE_KEY] = plan['role']
+    resume = plan['resume']
     account_nonce = _rust_bridge.call('pd_adm_select_account_nonce', {
-        'assigned': assigned, 'is_resume': bool(resume),
+        'assigned': assigned, 'is_resume': bool(plan['is_resume']),
     }, sanitize=True)
     if account_nonce is None:
         import uuid
         account_nonce = uuid.uuid4().hex
-    shared_id = assigned['request'].get('delegation', {}).get('policy', {}).get('requestBudgetId')
-    limited = not unbounded_dispatch(assigned)
+    shared_id = plan['shared_id']
+    limited = bool(plan['limited'])
     # Every successor Attempt of the bound Turn continues the assignment's one
     # account, whatever settled its predecessor. task_start supplies the
     # authority-issued _resumeSource through restore_accepted_attempt_config.
     execution = assigned.get('execution') or {}
-    continued = bool(resume.get('attemptId')) and resume.get('attemptId') != execution.get('attemptId')
+    continued = bool(plan['continued'])
     if continued:
         from lib.turn_lifecycle import LIVE_ATTEMPT_STATUSES
         predecessor = repository_for(binding).get_attempt(resume['attemptId'])
@@ -810,7 +812,7 @@ def bind_account(task):
                     'resume': resume,
                     'execution': execution,
                     'recipient_id': assigned['request']['recipientId'],
-                    'is_follow_up': bool(follow_up),
+                    'is_follow_up': bool(plan['is_follow_up']),
                     'live_statuses': list(LIVE_ATTEMPT_STATUSES),
                 },
                 sanitize=True,
@@ -969,9 +971,9 @@ def bind_account(task):
         observe_repeatable_tools=limited,
         repeatable_tool_admission=None if limited else (lambda _actor: validate_task(task)))
     if continued:
-        tokens, _, complete = holder_consumption(assigned)
-        wm = _rust_bridge.call('pd_adm_continuation_watermarks', {'assigned': assigned})
-        ordinal, tool_ordinal = wm['ordinal'], wm['tool_ordinal']
+        restore = plan['restore'] or {}
+        tokens, ordinal, tool_ordinal = restore['tokens'], restore['ordinal'], restore['tool_ordinal']
+        complete = bool(restore['complete'])
         if tokens or ordinal or tool_ordinal or reservations or not complete:
             budget.restore_model_account(
                 root_task_id=task['id'], consumed_tokens=tokens,

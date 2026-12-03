@@ -1,450 +1,168 @@
-"""Supervised native calls wait while their authority lives, within a live budget.
+"""The runtime-bound recovery port through the Python boundary.
 
-The runtime-bound recovery port is the client's only liveness witness
-(docs/STORAGE.md, "Client retry contract"). Between replay attempts the client
-pauses on it and resumes with the ready generation; a stopping, degraded,
-refused or fenced runtime ends the wait at once. Scope, receipt identity and
-the per-attempt wire deadline are unchanged for the whole wait; a call that
-would exceed the live-authority retry budget stops with an actionable,
-retryable timeout instead of pinning its thread forever.
+The Rust client owns the wait-while-alive loop, the live-authority retry budget
+and the scope fence; the crate's own tests pin the timing table
+(``tests/client.rs``, ``tests/policy.rs``). These tests pin the Python
+boundary: the resolver is called with the pause, its ready generation answers
+the replay, its exception reaches the caller, and a non-transient failure never
+asks it.
 """
+
+from __future__ import annotations
+
 import asyncio
-import threading
-import time as real_time
-from types import SimpleNamespace
 
 import pytest
 
-from lib.storage import v2_client
-from lib.storage.errors import StorageError, StorageStartRefused
-from lib.storage.retry import decline_storage_wait, storage_wait_owner
-from lib.storage.runtime import StorageRuntime
+from lib.storage.errors import StorageError
+from lib.storage.v2_client import StorageV2Client
 
 pytestmark = pytest.mark.unit
 
-# Longer than every retry window that preceded the 2026-11-08 liveness wait
-# (the 45 s command floor, 3 x 20 s production attempts, the 30 s restart
-# wait), and below _LIVE_AUTHORITY_RETRY_BUDGET_S so the call proves recovery
-# still wins inside the budget.
-_LONGER_THAN_ANY_OLD_WINDOW_S = 550.0
+_SECRET = b's' * 48
 
 
-def client(owner=1, *, timeout=5.0):
-    return v2_client.StorageV2Client('127.0.0.1', 1, b's' * 48, owner_id=owner,
-                                     tenant_id=1, timeout=timeout)
+class _Adapter:
+    def __init__(self, responses: list):
+        self.responses = list(responses)
+        self.seen: list[tuple[str, str | None]] = []
+
+    def request(self, operation, body, command_id, deadline_unix_ms):
+        self.seen.append((operation, command_id))
+        outcome = self.responses.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    def request_many(self, requests, deadline_unix_ms):
+        return [self.responses.pop(0) for _ in requests]
+
+    def probe_liveness(self):
+        return True
+
+    def set_timeout(self, _seconds):
+        pass
+
+    def close(self):
+        pass
 
 
-@pytest.fixture
-def clock(monkeypatch):
-    now = [100.0]
-    monkeypatch.setattr(v2_client, 'time', SimpleNamespace(
-        monotonic=lambda: now[0], time=lambda: now[0],
-        sleep=lambda delay: now.__setitem__(0, now[0] + delay)))
-    monkeypatch.setattr(v2_client.random, 'uniform', lambda *_: 0)
-    return now
+class _Client(StorageV2Client):
+    def __init__(self, adapter, **kwargs):
+        self.adapter = adapter
+        super().__init__(
+            '127.0.0.1', 0, _SECRET,
+            owner_id=kwargs.pop('owner_id', 1), tenant_id=1,
+            _transport_adapter=adapter, **kwargs)
 
 
-def _call(native, kind):
-    if kind == 'query':
-        return native.query('record.get', {'namespace': 'n', 'key': 'k'})
-    return native.command('record.put', {'namespace': 'n', 'key': 'k'}, 'one-receipt')
+def _ok(payload) -> dict:
+    return {'status': 0, 'payload': payload, 'error_code': None,
+            'error_message': None, 'retryable': False}
 
 
-@pytest.mark.parametrize('kind', ['query', 'command'])
-@pytest.mark.parametrize('failure', [
-    # The daemon sends deadline_elapsed with the wire flag cleared.
-    StorageError('database_timeout', 'deadline_elapsed', False),
-    StorageError('database_unavailable', 'authority starved', True, 100),
-    StorageError('database_busy', 'rotation in flight', True, 1),
-], ids=['timeout', 'unavailable', 'busy'])
-def test_live_authority_is_waited_out_past_every_old_window(monkeypatch, clock, kind, failure):
-    native = client(timeout=20.0)
-    identities, deadlines, pauses = [], [], []
+def _unavailable(message='restarting') -> dict:
+    return {'status': 1, 'payload': None, 'error_code': 'database_unavailable',
+            'error_message': message, 'retryable': True}
 
-    def attempt(operation, payload, **kwargs):
-        identities.append(kwargs['command_id'])
-        deadlines.append(kwargs['timeout'])
-        clock[0] += kwargs['timeout'] if failure.code == 'database_timeout' else 0.01
-        if clock[0] - 100.0 < _LONGER_THAN_ANY_OLD_WINDOW_S:
-            raise failure
-        return {'version': 7}
 
-    def alive(pause):
-        pauses.append(pause)
-        clock[0] += pause
-        return native
-
-    monkeypatch.setattr(native, '_attempt', attempt)
-    native.bind_runtime_recovery(alive)
+def test_ready_generation_answers_the_replay_on_the_same_receipt():
+    original = _Client(_Adapter([_unavailable()]))
+    replacement = _Client(_Adapter([_ok({'version': 7})]))
+    pauses = []
+    original.bind_runtime_recovery(lambda pause: pauses.append(pause) or replacement)
     try:
-        assert _call(native, kind) == {'version': 7}
+        assert original.command(
+            'record.put', {'namespace': 'n', 'key': 'k'}, 'one-receipt') == {
+                'version': 7}
+        assert pauses
+        assert original.adapter.seen == [('record.put', 'one-receipt')]
+        assert replacement.adapter.seen == [('record.put', 'one-receipt')]
     finally:
-        native.close()
-    assert clock[0] - 100.0 >= _LONGER_THAN_ANY_OLD_WINDOW_S
-    assert len(identities) > v2_client._BUSY_COMMAND_ATTEMPTS
-    assert set(identities) == ({None} if kind == 'query' else {'one-receipt'})
-    # Every replay keeps its full wire deadline; no aggregate budget shrinks it.
-    assert set(deadlines) == {20.0}
-    assert len(pauses) == len(identities) - 1
-    assert max(pauses) <= v2_client._AVAILABILITY_BACKOFF_CAP_S
-
-
-def test_retry_budget_exhaustion_is_actionable_and_stops_replaying(monkeypatch, clock):
-    """A live authority with no answer is bounded by the call's retry budget."""
-    native = client(timeout=20.0)
-    failure = StorageError('database_timeout', 'deadline_elapsed', False)
-    identities, pauses = [], []
-
-    def attempt(operation, payload, **kwargs):
-        identities.append(kwargs['command_id'])
-        clock[0] += kwargs['timeout']
-        raise failure
-
-    def alive(pause):
-        pauses.append(pause)
-        clock[0] += pause
-        return native
-
-    monkeypatch.setattr(native, '_attempt', attempt)
-    native.bind_runtime_recovery(alive)
-    try:
-        with pytest.raises(StorageError) as raised:
-            native.command('record.put', {}, 'one-receipt')
-    finally:
-        native.close()
-
-    error = raised.value
-    assert error.code == 'database_timeout'
-    assert error.retryable is True
-    assert error.wire_code == 'retry_budget_exhausted'
-    assert error.operation_id == 'record.put'
-    assert 'stopped after' in error.message
-    assert '600s retry budget' in error.message
-    assert 'record.put' in error.message and 'database_timeout' in error.message
-    # The cap stops before another replay, so the final recovery pause is not
-    # taken and the receipt identity never changes.
-    assert set(identities) == {'one-receipt'}
-    assert len(pauses) == len(identities) - 1
-    assert clock[0] - 100.0 >= v2_client._LIVE_AUTHORITY_RETRY_BUDGET_S
-    assert len(identities) <= 25
-
-
-class _Supervisor:
-    """Supervisor double whose ready generation is one native client."""
-
-    def __init__(self, native, *, replacement=None, refuse_restart=False):
-        self.callback = None
-        self.ready = False
-        self.client = native
-        self._replacement = replacement
-        self._refuse_restart = refuse_restart
-        self.starts = 0
-
-    def add_crash_callback(self, callback):
-        self.callback = callback
-
-    def start(self):
-        self.starts += 1
-        if self.starts > 1:
-            if self._refuse_restart:
-                raise StorageStartRefused('engine_identity', 'engine changed',
-                                          'restart the server')
-            if self._replacement is not None:
-                self.client = self._replacement
-        self.ready = True
-        return self.client
-
-    def stop(self, timeout=10.0):
-        self.ready = False
-
-    def status(self):
-        return {'ready': self.ready, 'state': 'ready' if self.ready else 'stopped',
-                'backend': 'tofudb', 'pid': None, 'port': None, 'last_exit_code': None}
-
-
-def _native(monkeypatch, failure=None, *, attempts=None):
-    native = client()
-    monkeypatch.setattr(native, 'health', lambda deadline=2.0: {'ready': True})
-    seen = [] if attempts is None else attempts
-
-    def attempt(operation, payload, **kwargs):
-        seen.append(kwargs['command_id'])
-        if failure is not None:
-            raise failure
-        return {'version': 1}
-
-    monkeypatch.setattr(native, '_attempt', attempt)
-    return native, seen
-
-
-def _eventually(predicate, timeout=10.0):
-    deadline = real_time.monotonic() + timeout
-    while not predicate():
-        if real_time.monotonic() >= deadline:
-            return False
-        real_time.sleep(0.01)
-    return True
-
-
-@pytest.mark.parametrize('state', ['degraded', 'refused', 'stopped', 'fenced'])
-def test_proven_down_authority_fails_promptly(monkeypatch, state):
-    failure = StorageError('database_unavailable', 'connection refused', True, 100)
-    native, attempts = _native(monkeypatch, failure)
-    runtime = StorageRuntime(_Supervisor(native, refuse_restart=state == 'refused'),
-                             auto_restart=state != 'fenced')
-    try:
-        assert runtime.start() is native
-        if state == 'degraded':
-            runtime._enter_degraded('crash storm')
-        elif state == 'refused':
-            runtime._crashed(-9)
-            assert _eventually(lambda: runtime.status()['state'] == 'refused')
-        elif state == 'stopped':
-            runtime.stop(timeout=5.0)
-        else:
-            # Exited with no restart worker: nothing will make it alive again.
-            runtime._crashed(-9)
-        started = real_time.monotonic()
-        with pytest.raises(StorageError) as raised:
-            native.command('record.put', {}, 'one-receipt')
-        assert real_time.monotonic() - started < 2.0
-        assert attempts == ['one-receipt']
-        assert raised.value.code == 'database_unavailable'
-        assert raised.value.retryable is (state == 'fenced')
-    finally:
-        runtime.stop(timeout=5.0)
-        native.close()
-
-
-def test_restart_in_flight_is_waited_out_on_the_same_receipt(monkeypatch):
-    attempts = []
-    original, _ = _native(monkeypatch, StorageError(
-        'database_unavailable', 'connection refused', True, 100), attempts=attempts)
-    replacement, _ = _native(monkeypatch, attempts=attempts)
-    runtime = StorageRuntime(_Supervisor(original, replacement=replacement))
-    try:
-        assert runtime.start() is original
-        runtime._crashed(-9)
-        assert original.command('record.put', {}, 'one-receipt') == {'version': 1}
-        assert attempts[0] == 'one-receipt' and set(attempts) == {'one-receipt'}
-        assert runtime.ready
-    finally:
-        runtime.stop(timeout=5.0)
         original.close()
         replacement.close()
 
 
-def test_runtime_stop_interrupts_a_wait_on_a_live_authority(monkeypatch):
-    # Every escalated pause outlasts the test; only the stop can end it.
-    monkeypatch.setattr(v2_client, '_AVAILABILITY_BACKOFF_BASE_S', 300.0)
-    monkeypatch.setattr(v2_client, '_AVAILABILITY_BACKOFF_CAP_S', 300.0)
-    native, attempts = _native(
-        monkeypatch, StorageError('database_timeout', 'deadline_elapsed', False))
-    runtime = StorageRuntime(_Supervisor(native))
-    outcome = {}
-
-    def wait_on_live_authority():
-        try:
-            native.command('record.put', {}, 'one-receipt')
-        except StorageError as error:
-            outcome['error'] = error
-
-    worker = threading.Thread(target=wait_on_live_authority, daemon=True)
+def test_scope_change_is_a_database_integrity_failure():
+    original = _Client(_Adapter([_unavailable()]))
+    foreign = _Client(_Adapter([]), owner_id=2)
+    original.bind_runtime_recovery(lambda _pause: foreign)
     try:
-        assert runtime.start() is native
-        worker.start()
-        assert _eventually(lambda: len(attempts) >= 2)
-        assert runtime.ready and worker.is_alive()
-        started = real_time.monotonic()
-        runtime.stop(timeout=5.0)
-        worker.join(timeout=10.0)
-        assert not worker.is_alive()
-        assert real_time.monotonic() - started < 5.0
-        assert outcome['error'].code == 'database_unavailable'
-        assert outcome['error'].retryable is False
-        assert set(attempts) == {'one-receipt'} and len(attempts) == 2
+        with pytest.raises(StorageError) as excinfo:
+            original.query('record.get', {}, deadline=1.0)
+        assert excinfo.value.code == 'database_integrity'
     finally:
-        runtime.stop(timeout=5.0)
-        worker.join(timeout=10.0)
-        native.close()
+        original.close()
+        foreign.close()
 
 
-@pytest.mark.parametrize('failure', [
-    StorageError('database_conflict', 'version moved'),
-    StorageError('database_protocol_error', 'checksum mismatch'),
-    StorageError('database_resource_exhausted', 'domain bound', False),
-    StorageError('unknown_operation', 'unsupported control operation'),
-    StorageError('database_forbidden', 'authority scope mismatch'),
-    # A proven-down authority is deterministic for this call: the runtime
-    # names its stopping/degraded state and no replay can change it.
-    StorageError('database_unavailable', 'Storage runtime is stopping', False),
-])
-def test_non_transient_failure_raises_at_once(monkeypatch, failure):
-    native = client()
-    attempts, resolutions = [], []
+def test_resolver_exception_reaches_the_caller_unchanged():
+    original = _Client(_Adapter([_unavailable()]))
 
-    def attempt(operation, payload, **kwargs):
-        attempts.append(kwargs['command_id'])
-        raise failure
-
-    monkeypatch.setattr(native, '_attempt', attempt)
-    native.bind_runtime_recovery(lambda pause: resolutions.append(pause) or native)
-    try:
-        with pytest.raises(StorageError) as raised:
-            native.command('record.put', {}, 'one-receipt')
-        assert raised.value is failure
-        assert attempts == ['one-receipt'] and resolutions == []
-    finally:
-        native.close()
-
-
-def test_observers_and_unsupervised_clients_keep_attempt_bounds_without_a_window(
-        monkeypatch, clock):
-    supervised, unsupervised = client(timeout=20.0), client(timeout=20.0)
-    resolutions = []
-    supervised.bind_runtime_recovery(lambda pause: resolutions.append(pause) or supervised)
-    attempts = []
-
-    def failing(code):
-        def attempt(operation, payload, **kwargs):
-            attempts.append(operation)
-            clock[0] += kwargs['timeout']
-            raise StorageError(code, 'starved', True, 100)
-        return attempt
-
-    try:
-        # Metrics observe the authority and must answer while it is slow.
-        monkeypatch.setattr(supervised, '_attempt', failing('database_unavailable'))
-        assert supervised.metrics()['protocol'] == 'storage.v2'
-        assert len(attempts) == supervised._read_attempts and resolutions == []
-        # Without a supervising runtime nothing proves liveness: the attempt
-        # bound remains, but elapsed time no longer cuts it short.
-        attempts.clear()
-        monkeypatch.setattr(unsupervised, '_attempt', failing('database_busy'))
-        with pytest.raises(StorageError):
-            unsupervised.command('record.put', {}, 'one-receipt')
-        assert len(attempts) == v2_client._BUSY_COMMAND_ATTEMPTS
-        attempts.clear()
-        monkeypatch.setattr(unsupervised, '_attempt', failing('database_unavailable'))
-        with pytest.raises(StorageError):
-            unsupervised.query('record.get', {})
-        assert len(attempts) == unsupervised._read_attempts
-    finally:
-        supervised.close()
-        unsupervised.close()
-
-
-def test_event_loop_thread_never_waits_on_liveness(monkeypatch, clock):
-    native = client()
-    attempts, resolutions = [], []
-
-    def attempt(operation, payload, **kwargs):
-        attempts.append(operation)
-        raise StorageError('database_unavailable', 'starved', True, 100)
-
-    monkeypatch.setattr(native, '_attempt', attempt)
-    native.bind_runtime_recovery(lambda pause: resolutions.append(pause) or native)
-
-    async def blocking_call_on_the_serving_loop():
-        return native.query('record.get', {})
-
-    try:
-        with pytest.raises(StorageError):
-            asyncio.run(blocking_call_on_the_serving_loop())
-        assert len(attempts) == native._read_attempts and resolutions == []
-    finally:
-        native.close()
-
-
-def test_long_wait_reaches_the_thread_owner_which_may_end_it(monkeypatch, clock):
-    native = client(timeout=20.0)
-    failure = StorageError('database_timeout', 'deadline_elapsed', False)
-    attempts = []
-
-    def attempt(operation, payload, **kwargs):
-        attempts.append(clock[0])
-        clock[0] += 0.5
-        raise failure
-
-    def alive(pause):
-        clock[0] += pause
-        return native
-
-    monkeypatch.setattr(native, '_attempt', attempt)
-    native.bind_runtime_recovery(alive)
-    seen, outer = [], []
-
-    class OwnerStopped(Exception):
-        pass
-
-    def owner(error):
-        seen.append((clock[0] - 100.0, error))
-        if len(seen) == 3:
-            raise OwnerStopped()
-
-    try:
-        with storage_wait_owner(outer.append), storage_wait_owner(owner):
-            with pytest.raises(OwnerStopped):
-                native.command('record.put', {}, 'one-receipt')
-        # A short blip stays invisible; only a slow call's wait is reported,
-        # to every owner on the thread, innermost first.
-        assert attempts[0] == 100.0 and len(attempts) > len(seen)
-        assert all(waited >= v2_client.SLOW_RPC_WARN_SECONDS for waited, _ in seen)
-        assert all(error is failure for _, error in seen)
-        assert outer == [failure, failure]
-        # A caller that keeps its own bounded loop declines the in-call wait.
-        attempts.clear()
-        with storage_wait_owner(decline_storage_wait):
-            with pytest.raises(StorageError) as raised:
-                native.query('record.get', {})
-        assert raised.value is failure
-        assert len(attempts) > 1
-    finally:
-        native.close()
-
-
-@pytest.mark.parametrize('replacement_kind', ['foreign_owner', 'foreign_backend', 'stopped'])
-def test_recovery_cannot_cross_scope_or_restart_a_stopped_runtime(monkeypatch, replacement_kind):
-    original, replacement = client(), client(2)
-    seen = []
-    failure = StorageError('database_unavailable', 'disconnected', True, 1)
-    def unavailable(*args, **kwargs):
-        raise failure
-
-    monkeypatch.setattr(original, '_attempt', unavailable)
-    monkeypatch.setattr(replacement, '_attempt', lambda *a, **kw: seen.append('dispatched'))
-
-    def resolve(timeout):
-        if replacement_kind == 'stopped':
-            raise StorageError('database_unavailable', 'recovery stopped', False)
-        return replacement if replacement_kind == 'foreign_owner' else object()
+    def resolve(_pause):
+        raise RuntimeError('runtime stopping')
 
     original.bind_runtime_recovery(resolve)
     try:
-        with pytest.raises(StorageError) as error:
-            original.command('record.put', {}, 'one-receipt', deadline=1)
-        assert not error.value.retryable
-        assert error.value.code == ('database_unavailable' if replacement_kind == 'stopped'
-                                   else 'database_integrity')
-        assert not seen
+        with pytest.raises(RuntimeError, match='runtime stopping'):
+            original.query('record.get', {}, deadline=1.0)
     finally:
         original.close()
-        replacement.close()
 
 
-def test_checkpoint_control_never_uses_generation_recovery(monkeypatch):
-    original = client()
+def test_non_transient_failure_never_asks_the_resolver():
+    original = _Client(_Adapter([{
+        'status': 1, 'payload': None, 'error_code': 'database_conflict',
+        'error_message': 'version moved', 'retryable': False}]))
     resolutions = []
-    original.bind_runtime_recovery(lambda timeout: resolutions.append(timeout))
-    failure = StorageError('database_unavailable', 'bound instance closed', True)
-    def unavailable(*args, **kwargs):
-        raise failure
-
-    monkeypatch.setattr(original, '_request_once', unavailable)
+    original.bind_runtime_recovery(lambda pause: resolutions.append(pause) or original)
     try:
-        with pytest.raises(StorageError) as error:
-            original._checkpoint_request('checkpoint.control', {}, 1, 2**62)
-        assert error.value is failure
-        assert not resolutions
+        with pytest.raises(StorageError) as excinfo:
+            original.command('record.put', {}, 'one-receipt')
+        assert excinfo.value.code == 'database_conflict'
+        assert resolutions == []
     finally:
         original.close()
+
+
+def test_unsupervised_client_keeps_the_read_attempt_bound():
+    adapter = _Adapter([_unavailable('starved')] * 3)
+    client = _Client(adapter)
+    try:
+        with pytest.raises(StorageError) as excinfo:
+            client.query('record.get', {}, deadline=1.0)
+        assert excinfo.value.code == 'database_unavailable'
+        assert len(adapter.seen) == 3
+    finally:
+        client.close()
+
+
+def test_metrics_observe_without_waiting_on_liveness():
+    adapter = _Adapter([_unavailable('starved')] * 3)
+    client = _Client(adapter)
+    resolutions = []
+    client.bind_runtime_recovery(lambda pause: resolutions.append(pause) or client)
+    try:
+        assert client.metrics(deadline=1.0)['protocol'] == 'storage.v2'
+        assert len(adapter.seen) == 3
+        assert resolutions == []
+    finally:
+        client.close()
+
+
+def test_event_loop_thread_keeps_the_attempt_bound():
+    adapter = _Adapter([_unavailable('starved')] * 3)
+    client = _Client(adapter)
+    resolutions = []
+    client.bind_runtime_recovery(lambda pause: resolutions.append(pause) or client)
+
+    async def call():
+        with pytest.raises(StorageError):
+            client.query('record.get', {}, deadline=1.0)
+
+    try:
+        asyncio.run(call())
+        assert len(adapter.seen) == 3
+        assert resolutions == []
+    finally:
+        client.close()

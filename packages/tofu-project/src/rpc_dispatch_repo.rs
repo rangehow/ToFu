@@ -354,7 +354,36 @@ pub fn try_handle(op: &str, payload: &Value) -> Option<ProjectResult<Value>> {
             payload.get("assignment").unwrap_or(&Value::Null),
             payload.get("attempt"),
             opt_bool(payload, "check_attempt", false),
+            opt_bool(payload, "check_account", false),
+            opt_bool(payload, "has_account", false),
+            opt_bool(payload, "account_bound", false),
         ))),
+        "pd_adm_model_admitted_gate" => Some((|| {
+            let mode = payload.get("mode").and_then(Value::as_str).unwrap_or("");
+            Ok(Value::String(
+                drc::adm_model_admitted_gate(
+                    payload.get("model").unwrap_or(&Value::Null),
+                    payload.get("request_model").unwrap_or(&Value::Null),
+                    mode,
+                )
+                .to_owned(),
+            ))
+        })()),
+        "pd_adm_turn_dispatch_matches" => Some((|| {
+            Ok(Value::Bool(drc::adm_turn_dispatch_matches(
+                payload.get("assignment").unwrap_or(&Value::Null),
+                req_str(payload, "conversation_id")?,
+                payload.get("turn_id").unwrap_or(&Value::Null),
+            )))
+        })()),
+        "pd_adm_bind_account_plan" => Some((|| {
+            drc::adm_bind_account_plan(
+                payload.get("assigned").unwrap_or(&Value::Null),
+                payload.get("binding").unwrap_or(&Value::Null),
+                payload.get("config").unwrap_or(&Value::Null),
+                req_str(payload, "follow_up_key")?,
+            )
+        })()),
         "pd_adm_check_continued_predecessor" => Some((|| {
             let live = vec_strings(payload, "live_statuses");
             drc::adm_check_continued_predecessor(

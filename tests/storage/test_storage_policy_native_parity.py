@@ -11,6 +11,12 @@ observation seams injected) and through the crate's ``tofu-storage-policy``
 driver. Any decision difference fails the test. The driver is built the same
 way as the existing Rust differential driver, so no Python binding is needed
 and no runtime traffic changes.
+
+The ``v2_retry`` section is now owned end to end by the Rust client and its
+own ``tests/policy.rs`` replay of the same fixture; there is no Python v2 loop
+left to compare against. The classic storage.v1 retry, transient schedule and
+observed-service deadline remain Python owners, so their sections still run
+both sides here.
 """
 from __future__ import annotations
 
@@ -26,9 +32,7 @@ import pytest
 from lib.storage import client as storage_client
 from lib.storage import deadline_policy
 from lib.storage import retry as retry_module
-from lib.storage import v2_client as v2_module
 from lib.storage.errors import StorageError
-from lib.storage.v2_client import StorageV2Client
 from tests.support.storage_policy_binary import ensure_storage_client_policy
 
 pytestmark = [pytest.mark.unit, pytest.mark.serial]
@@ -197,82 +201,6 @@ def test_transient_retry_schedule_matches_the_python_owner(native_decisions) -> 
     assert native_decisions['transient_retry'] == expected
 
 
-def _v2_oracle(case: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
-    """Drive the real ``StorageV2Client._call`` replay table."""
-    clock = types.SimpleNamespace(now=100.0, slept=[])
-
-    def sleep(delay):
-        clock.slept.append(delay)
-        clock.now += delay
-
-    monkeypatch.setattr(v2_module, 'time', types.SimpleNamespace(
-        monotonic=lambda: clock.now, time=lambda: clock.now, sleep=sleep))
-    monkeypatch.setattr(v2_module, 'random', types.SimpleNamespace(
-        uniform=lambda *_args: 0.0))
-    monkeypatch.setattr(v2_module, '_record_rpc', lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        v2_module, 'observe_storage_service', lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(v2_module, '_warn_slow_rpc', lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        v2_module, 'retry_log_throttle',
-        lambda: types.SimpleNamespace(allow=lambda *_args: False))
-
-    client = StorageV2Client(
-        '127.0.0.1', 1, b's' * 48, owner_id=1, tenant_id=1,
-        timeout=case.get('client_timeout', 5.0),
-        read_attempts=case['attempts'])
-    script = list(case['script'])
-    attempts = []
-
-    def attempt(_operation, _payload, **_kwargs):
-        attempts.append(len(attempts))
-        item = script.pop(0) if script else {'outcome': 'ok'}
-        if item['outcome'] == 'ok':
-            return 'ok'
-        if item.get('connection_closed'):
-            raise v2_module._ConnectionClosedError(
-                'database_unavailable', 'closed', True, 50)
-        raise StorageError(
-            item['code'], 'x', bool(item.get('retryable', True)),
-            item.get('retry_after_ms'),
-            request_not_dispatched=item.get('request_not_dispatched') is True)
-
-    client._attempt = attempt
-    kind = case['kind']
-    cancellation = (types.SimpleNamespace(cancelled=True)
-                    if case.get('cancelled') else None)
-    try:
-        client._call(
-            kind, _OPERATIONS[kind], None,
-            deadline=None,
-            command_id='fixture-command' if kind != 'query' else None,
-            cancellation=cancellation)
-        outcome = {'outcome': 'ok'}
-    except StorageError as error:
-        outcome = {
-            'outcome': 'error',
-            'code': error.code,
-            'request_not_dispatched': error.request_not_dispatched,
-        }
-    finally:
-        client.close()
-    return {
-        'name': case['name'],
-        'attempts': attempts,
-        'slept': clock.slept,
-        **outcome,
-    }
-
-
-def test_v2_retry_growth_and_replay_match_the_python_client(
-        native_decisions, monkeypatch) -> None:
-    expected = [
-        _v2_oracle(case, monkeypatch)
-        for case in _load_cases()['v2_retry']
-    ]
-    assert native_decisions['v2_retry'] == expected
-
-
 def _deadline_oracle(case: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
     """Drive the real ``StorageServiceObservations`` / write deadline."""
     observations = deadline_policy.StorageServiceObservations(
@@ -297,8 +225,10 @@ def _deadline_oracle(case: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
     return {'name': case['name'], 'queries': queries}
 
 
-def test_live_authority_budget_matches_the_python_owner(native_decisions) -> None:
-    budget = v2_module._LIVE_AUTHORITY_RETRY_BUDGET_S
+def test_live_authority_budget_matches_the_native_contract(native_decisions) -> None:
+    from lib.storage._v2_native import load_native_client
+
+    budget = load_native_client().LIVE_AUTHORITY_RETRY_BUDGET_SECONDS
     expected = []
     for case in _load_cases()['live_authority']:
         total = float(case['elapsed']) + float(case['pause'])

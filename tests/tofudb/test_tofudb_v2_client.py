@@ -433,11 +433,53 @@ def test_large_response_decoder_avoids_stdlib_only_for_exact_supported_shapes(mo
     assert len(calls) == 1
 
 
-def _histogram_client():
-    from lib.storage.v2_client import StorageV2Client
-    return StorageV2Client(
-        '127.0.0.1', 1, b's' * 32, owner_id=11, tenant_id=7,
-        timeout=0.5, read_attempts=3)
+class _V2Adapter:
+    """Scripted session connector for the Rust client boundary."""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls: list[tuple] = []
+
+    def request(self, operation, body, command_id, deadline_unix_ms):
+        self.calls.append((operation, dict(body), command_id))
+        return self.handler(operation, body, command_id)
+
+    def request_many(self, requests, deadline_unix_ms):
+        return [self.handler(operation, body, None) for operation, body in requests]
+
+    def probe_liveness(self):
+        return True
+
+    def set_timeout(self, _seconds):
+        pass
+
+    def close(self):
+        pass
+
+
+class _V2AdapterClient:
+    """A real ``StorageV2Client`` over the scripted adapter."""
+
+    def __new__(cls, handler, **kwargs):
+        from lib.storage.v2_client import StorageV2Client
+
+        client = StorageV2Client(
+            '127.0.0.1', 0, b's' * 32, owner_id=kwargs.pop('owner_id', 11),
+            tenant_id=kwargs.pop('tenant_id', 7),
+            timeout=kwargs.pop('timeout', 0.5),
+            read_attempts=kwargs.pop('read_attempts', 3),
+            _transport_adapter=_V2Adapter(handler), **kwargs)
+        return client
+
+
+def _ok(payload):
+    return {'status': 0, 'payload': payload, 'error_code': None,
+            'error_message': None, 'retryable': False}
+
+
+def _err(code, message='boom', retryable=False):
+    return {'status': 1, 'payload': None, 'error_code': code,
+            'error_message': message, 'retryable': retryable}
 
 
 def _capture_histogram(monkeypatch):
@@ -451,9 +493,8 @@ def _capture_histogram(monkeypatch):
 
 
 def test_v2_client_records_storage_rpc_histogram_success(monkeypatch):
-    client = _histogram_client()
+    client = _V2AdapterClient(lambda *args: _ok({'ok': True}))
     calls = _capture_histogram(monkeypatch)
-    monkeypatch.setattr(client, '_attempt', lambda *a, **k: {'ok': True})
     assert client.query('conversation.list', {}) == {'ok': True}
     assert len(calls) == 1
     kind, operation, seconds, outcome, code = calls[0]
@@ -461,18 +502,12 @@ def test_v2_client_records_storage_rpc_histogram_success(monkeypatch):
     assert operation == 'conversation.list'
     assert seconds >= 0.0
     assert outcome == 'success'
-    assert code == ''  # only an error series carries the code axis
-
+    assert code == ''
 
 def test_v2_client_records_storage_rpc_histogram_error(monkeypatch):
     from lib.storage.errors import StorageError
-    client = _histogram_client()
+    client = _V2AdapterClient(lambda *args: _err('database_internal', 'boom'))
     calls = _capture_histogram(monkeypatch)
-
-    def fail(*a, **k):
-        raise StorageError('database_internal', 'boom', False)
-
-    monkeypatch.setattr(client, '_attempt', fail)
     with pytest.raises(StorageError):
         client.query('conversation.list', {})
     assert len(calls) == 1
@@ -481,19 +516,16 @@ def test_v2_client_records_storage_rpc_histogram_error(monkeypatch):
 
 def test_v2_client_records_one_histogram_sample_per_logical_call(monkeypatch):
     """Retries stay inside one sample, matching the v1 client semantics."""
-    from lib.storage.errors import StorageError
-    client = _histogram_client()
-    calls = _capture_histogram(monkeypatch)
     attempts = []
 
-    def flaky(*a, **k):
+    def handler(*args):
         attempts.append(True)
         if len(attempts) == 1:
-            raise StorageError('database_busy', 'transient', True, 1)
-        return {'ok': True}
+            return _err('database_busy', 'transient', True)
+        return _ok({'ok': True})
 
-    monkeypatch.setattr(client, '_attempt', flaky)
-    monkeypatch.setattr('lib.storage.v2_client.time.sleep', lambda _: None)
+    client = _V2AdapterClient(handler)
+    calls = _capture_histogram(monkeypatch)
     assert client.query('conversation.list', {}) == {'ok': True}
     assert len(attempts) == 2
     assert len(calls) == 1
@@ -502,20 +534,17 @@ def test_v2_client_records_one_histogram_sample_per_logical_call(monkeypatch):
 
 
 def test_v2_client_histogram_recording_never_breaks_the_rpc_path(monkeypatch):
-    client = _histogram_client()
+    client = _V2AdapterClient(lambda *args: _ok({'ok': True}))
     import lib.observability as observability
 
     def explode(*a, **k):
         raise RuntimeError('metrics sink down')
 
     monkeypatch.setattr(observability, 'record_storage_rpc', explode)
-    monkeypatch.setattr(client, '_attempt', lambda *a, **k: {'ok': True})
     assert client.query('conversation.list', {}) == {'ok': True}
 
 
 def test_v2_client_health_prefers_the_daemon_control_operation(monkeypatch):
-    client = _histogram_client()
-    client.set_readiness_budget({'memoryCapacityBytes': 1})
     daemon_payload = {
         'contract': 'tofu-db.system-health.v1',
         'backend': 'tofudb',
@@ -525,16 +554,16 @@ def test_v2_client_health_prefers_the_daemon_control_operation(monkeypatch):
         'walDurability': 'strict',
         'resourceBudget': {'memoryCapacityBytes': 4096},
     }
-    calls = []
+    seen = []
 
-    def fake_call(operation, payload, *, deadline):
-        calls.append(operation)
-        assert operation == 'system.health'
-        return daemon_payload
+    def handler(operation, payload, command_id):
+        seen.append(operation)
+        return _ok(daemon_payload)
 
-    monkeypatch.setattr(client, '_health_call', fake_call)
+    client = _V2AdapterClient(handler)
+    client.set_readiness_budget({'memoryCapacityBytes': 1})
     health = client.health()
-    assert calls == ['system.health']
+    assert seen == ['system.health']
     assert health['ready'] is True
     assert health['protocol'] == 'storage.v2'
     assert health['backend'] == 'tofudb'
@@ -545,37 +574,27 @@ def test_v2_client_health_prefers_the_daemon_control_operation(monkeypatch):
 
 
 def test_v2_client_health_falls_back_to_a_semantic_probe_on_old_binaries(monkeypatch):
-    from lib.storage.errors import StorageError
-    client = _histogram_client()
-    calls = []
+    seen = []
 
-    def fake_call(operation, payload, *, deadline):
-        calls.append(operation)
+    def handler(operation, payload, command_id):
+        seen.append(operation)
         if operation == 'system.health':
-            raise StorageError('unknown_operation', 'old binary', False)
-        return {'count': 0}
+            return _err('unknown_operation', 'old binary')
+        return _ok({'count': 0})
 
-    monkeypatch.setattr(client, '_health_call', fake_call)
-    health = client.health()
-    assert calls == ['system.health', 'conversation.count']
+    health = _V2AdapterClient(handler).health()
+    assert seen == ['system.health', 'conversation.count']
     assert health['ready'] is True
     assert health['protocol'] == 'storage.v2'
 
 
 def test_v2_client_health_reports_not_ready_when_the_daemon_is_sick(monkeypatch):
-    from lib.storage.errors import StorageError
-    client = _histogram_client()
-
-    def fake_call(operation, payload, *, deadline):
-        raise StorageError('database_unavailable', 'down', True, 100)
-
-    monkeypatch.setattr(client, '_health_call', fake_call)
-    health = client.health()
-    assert health['ready'] is False
+    client = _V2AdapterClient(
+        lambda *args: _err('database_unavailable', 'down', True))
+    assert client.health()['ready'] is False
 
 
 def test_v2_client_metrics_prefers_the_daemon_control_operation(monkeypatch):
-    client = _histogram_client()
     daemon_payload = {
         'contract': 'tofu-db.system-metrics.v1',
         'backend': 'tofudb',
@@ -583,9 +602,7 @@ def test_v2_client_metrics_prefers_the_daemon_control_operation(monkeypatch):
         'listener': {'acceptedConnections': 3},
         'commitStages': [{'stage': 'wal', 'calls': 2, 'totalNanos': 1000}],
     }
-    monkeypatch.setattr(
-        client, '_call', lambda *a, **k: daemon_payload)
-    metrics = client.metrics()
+    metrics = _V2AdapterClient(lambda *args: _ok(daemon_payload)).metrics()
     assert metrics['contract'] == 'tofu-db.system-metrics.v1'
     assert metrics['protocol'] == 'storage.v2'
     assert metrics['backend'] == 'tofudb'
@@ -593,16 +610,10 @@ def test_v2_client_metrics_prefers_the_daemon_control_operation(monkeypatch):
 
 
 def test_v2_client_metrics_degrades_to_the_synthetic_envelope(monkeypatch):
-    from lib.storage.errors import StorageError
-    client = _histogram_client()
+    client = _V2AdapterClient(
+        lambda *args: _err('unknown_operation', 'old binary'))
     client.set_readiness_budget({'memoryCapacityBytes': 1})
-
-    def fake_call(kind, operation, payload, *, deadline, command_id=None):
-        raise StorageError('unknown_operation', 'old binary', False)
-
-    monkeypatch.setattr(client, '_call', fake_call)
-    metrics = client.metrics()
-    assert metrics == {
+    assert client.metrics() == {
         'backend': 'tofudb',
         'protocol': 'storage.v2',
         'resourceBudget': {'memoryCapacityBytes': 1},
@@ -612,17 +623,15 @@ def test_v2_client_metrics_degrades_to_the_synthetic_envelope(monkeypatch):
 def test_v2_client_retries_a_busy_command_with_the_same_command_id(monkeypatch):
     """Rotation backpressure is pre-mutation: same-id retry cannot double-apply."""
     from lib.storage.errors import StorageError
-    client = _histogram_client()
     attempts = []
 
-    def busy_once(operation, payload, *, timeout, command_id, deadline_unix_ms, cancellation=None):
+    def handler(operation, payload, command_id):
         attempts.append(command_id)
         if len(attempts) == 1:
-            raise StorageError('database_busy', 'rotation in flight', True, 1)
-        return {'ok': True}
+            return _err('database_busy', 'rotation in flight', True)
+        return _ok({'ok': True})
 
-    monkeypatch.setattr(client, '_attempt', busy_once)
-    monkeypatch.setattr('lib.storage.v2_client.time.sleep', lambda _: None)
+    client = _V2AdapterClient(handler)
     result = client.command('record.put', {'key': 'k', 'value': 1}, command_id=None)
     assert result == {'ok': True}
     assert len(attempts) == 2
@@ -632,15 +641,13 @@ def test_v2_client_retries_a_busy_command_with_the_same_command_id(monkeypatch):
 
 def test_v2_client_retries_ambiguous_command_failures_with_same_receipt(monkeypatch):
     from lib.storage.errors import StorageError
-    client = _histogram_client()
     attempts = []
 
-    def unavailable(operation, payload, *, timeout, command_id, deadline_unix_ms, cancellation=None):
+    def handler(operation, payload, command_id):
         attempts.append(command_id)
-        raise StorageError('database_unavailable', 'lost ack', True, 1)
+        return _err('database_unavailable', 'lost ack', True)
 
-    monkeypatch.setattr(client, '_attempt', unavailable)
-    monkeypatch.setattr('lib.storage.v2_client.time.sleep', lambda _: None)
+    client = _V2AdapterClient(handler)
     with pytest.raises(StorageError):
         client.command('record.put', {'key': 'k', 'value': 1}, command_id=None)
     assert len(attempts) == 3
@@ -648,19 +655,15 @@ def test_v2_client_retries_ambiguous_command_failures_with_same_receipt(monkeypa
 
 
 def test_v2_client_busy_command_budget_absorbs_sustained_backpressure(monkeypatch):
-    from lib.storage.errors import StorageError
-    client = _histogram_client()
     attempts = []
 
-    def busy_five_times(operation, payload, *, timeout, command_id, deadline_unix_ms,
-                        cancellation=None):
+    def handler(operation, payload, command_id):
         attempts.append(command_id)
         if len(attempts) <= 5:
-            raise StorageError('database_busy', 'rotation in flight', True, 1)
-        return {'ok': True}
+            return _err('database_busy', 'rotation in flight', True)
+        return _ok({'ok': True})
 
-    monkeypatch.setattr(client, '_attempt', busy_five_times)
-    monkeypatch.setattr('lib.storage.v2_client.time.sleep', lambda _: None)
+    client = _V2AdapterClient(handler)
     assert client.command('record.put', {'key': 'k', 'value': 1},
                           command_id=None) == {'ok': True}
     assert len(attempts) == 6
@@ -668,34 +671,36 @@ def test_v2_client_busy_command_budget_absorbs_sustained_backpressure(monkeypatc
 
 
 def test_v2_client_unsupervised_busy_command_keeps_its_attempt_bound(monkeypatch):
-    """Without a supervising runtime nothing proves the authority alive.
-
-    A standalone client therefore keeps its attempt bound, but elapsed time
-    no longer cuts it short: every replay keeps the full wire deadline and
-    the same receipt identity, however long the busy authority holds it.
-    """
-    import lib.storage.v2_client as implementation
+    """Without a supervising runtime nothing proves the authority alive."""
     from lib.storage.errors import StorageError
-    # Sixteen 20 s attempts outlast the former 45 s command window.
-    client = implementation.StorageV2Client(
-        '127.0.0.1', 1, b's' * 32, owner_id=11, tenant_id=7, timeout=20.0)
     attempts = []
-    clock = [1000.0]
 
-    def busy_forever(operation, payload, *, timeout, command_id, deadline_unix_ms, cancellation=None):
+    def handler(operation, payload, command_id):
         attempts.append(command_id)
-        assert timeout == 20.0
-        clock[0] += timeout
-        raise StorageError('database_busy', 'rotation in flight', True, 1)
+        return _err('database_busy', 'rotation in flight', True)
 
-    monkeypatch.setattr(client, '_attempt', busy_forever)
-    monkeypatch.setattr(implementation.time, 'monotonic', lambda: clock[0])
-    monkeypatch.setattr(implementation.time, 'sleep',
-                        lambda delay: clock.__setitem__(0, clock[0] + delay))
-    monkeypatch.setattr(implementation.random, 'uniform', lambda *_: 0)
+    client = _V2AdapterClient(handler, timeout=20.0)
     with pytest.raises(StorageError, match='rotation in flight'):
         client.command('record.put', {'key': 'k', 'value': 1}, command_id=None)
-    assert len(attempts) == implementation._BUSY_COMMAND_ATTEMPTS
+    assert len(attempts) == 16
+    assert len(set(attempts)) == 1
+
+
+def test_v2_client_replays_a_closed_connection_command_with_same_command_id(monkeypatch):
+    """A frame-boundary close is receipt-safe for the same identity."""
+    attempts = []
+
+    def handler(operation, payload, command_id):
+        attempts.append(command_id)
+        if len(attempts) == 1:
+            raise OSError('storage.v2 authority closed the connection')
+        return _ok({'ok': True})
+
+    client = _V2AdapterClient(handler)
+    result = client.command('record.put', {'key': 'k', 'value': 1}, command_id=None)
+    assert result == {'ok': True}
+    assert len(attempts) == 2
+    assert attempts[0] == attempts[1]
     assert len(set(attempts)) == 1
 
 
@@ -791,29 +796,6 @@ def test_probe_liveness_flags_unsolicited_bytes_as_desynchronized() -> None:
     assert session.probe_liveness() is False
     peer_socket.close()
     client_socket.close()
-
-
-def test_v2_client_replays_a_closed_connection_command_with_same_command_id(monkeypatch):
-    """A frame-boundary close shares the deadline_elapsed receipt-fence proof."""
-    from lib.storage.v2_client import _ConnectionClosedError
-    client = _histogram_client()
-    attempts = []
-
-    def closed_once(operation, payload, *, timeout, command_id, deadline_unix_ms, cancellation=None):
-        attempts.append(command_id)
-        if len(attempts) == 1:
-            raise _ConnectionClosedError(
-                'database_unavailable',
-                'storage.v2 authority closed the connection', True, 1)
-        return {'ok': True}
-
-    monkeypatch.setattr(client, '_attempt', closed_once)
-    monkeypatch.setattr('lib.storage.v2_client.time.sleep', lambda _: None)
-    result = client.command('record.put', {'key': 'k', 'value': 1}, command_id=None)
-    assert result == {'ok': True}
-    assert len(attempts) == 2
-    assert attempts[0] == attempts[1]
-    assert len(set(attempts)) == 1
 
 
 @pytest.mark.parametrize('fallback', [False, True], ids=['poll', 'select'])

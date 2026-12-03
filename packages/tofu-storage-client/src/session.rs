@@ -10,6 +10,8 @@ use std::io::{self, BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+use crate::cancel::Cancellation;
+
 use serde_json::{Map, Value};
 use tofu_db::protocol::{
     read_frame_or_eof_with_admission, write_frame, BlobChunk, Hello, Message, Request, Response,
@@ -51,15 +53,88 @@ pub struct WireResponse {
     pub error_code: Option<String>,
     pub error_message: Option<String>,
     pub retryable: bool,
+    /// A transport that already decoded its payload (the in-process adapter).
+    pub payload_value: Option<Value>,
 }
 
 impl WireResponse {
     /// The decoded JSON payload; an empty payload is `null`.
     pub fn json(&self) -> Result<Value, String> {
+        if let Some(value) = &self.payload_value {
+            return Ok(value.clone());
+        }
         if self.payload.is_empty() {
             return Ok(Value::Null);
         }
         serde_json::from_slice(&self.payload).map_err(|error| format!("JSONDecodeError: {error}"))
+    }
+}
+
+/// One exclusive session the client's pool and replay loop drive.
+///
+/// [`Session`] is the loopback framed transport. The trait exists so an
+/// in-process authority (the embedded engine adapter the Python supervisor
+/// owns) can be driven by the same pool, replay and error classification;
+/// it holds no retry policy of its own.
+pub trait SessionTransport: Send {
+    /// The per-exchange transport bound (`set_timeout`).
+    fn set_timeout(&mut self, timeout: Duration) -> TransportResult<()>;
+    /// One request/response exchange.
+    fn request(
+        &mut self,
+        operation: &str,
+        payload: &Map<String, Value>,
+        command_id: Option<&str>,
+        deadline_unix_ms: u64,
+    ) -> TransportResult<WireResponse>;
+    /// Pipelined independent reads; `None` marks a read that must run alone.
+    fn request_many(
+        &mut self,
+        requests: &[(String, Map<String, Value>)],
+        deadline_unix_ms: u64,
+    ) -> TransportResult<Vec<Option<WireResponse>>>;
+    /// A handle that wakes an in-flight exchange; `None` when the transport
+    /// cannot be interrupted (an in-process execute runs to completion).
+    fn interrupt_handle(&mut self) -> Option<TcpStream>;
+    /// Whether an idle session is still usable.
+    fn probe_liveness(&mut self) -> bool;
+    /// Retire the session. Never blocks.
+    fn close(&mut self);
+}
+
+impl SessionTransport for Session {
+    fn set_timeout(&mut self, timeout: Duration) -> TransportResult<()> {
+        Session::set_timeout(self, timeout).map_err(TransportError::from)
+    }
+
+    fn request(
+        &mut self,
+        operation: &str,
+        payload: &Map<String, Value>,
+        command_id: Option<&str>,
+        deadline_unix_ms: u64,
+    ) -> TransportResult<WireResponse> {
+        Session::request(self, operation, payload, command_id, deadline_unix_ms)
+    }
+
+    fn request_many(
+        &mut self,
+        requests: &[(String, Map<String, Value>)],
+        deadline_unix_ms: u64,
+    ) -> TransportResult<Vec<Option<WireResponse>>> {
+        Session::request_many(self, requests, deadline_unix_ms)
+    }
+
+    fn interrupt_handle(&mut self) -> Option<TcpStream> {
+        Session::interrupt_handle(self).ok()
+    }
+
+    fn probe_liveness(&mut self) -> bool {
+        Session::probe_liveness(self)
+    }
+
+    fn close(&mut self) {
+        Session::close(self);
     }
 }
 
@@ -167,6 +242,7 @@ pub struct Session {
 }
 
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     pub fn connect(
         host: &str,
         port: u16,
@@ -175,6 +251,7 @@ impl Session {
         tenant_id: Option<u64>,
         schema_ids: &[u32],
         timeout: Duration,
+        cancellation: Option<&Cancellation>,
     ) -> TransportResult<Self> {
         let token = tofu_db::daemon::derive_auth_token(secret)
             .map_err(|error| TransportError::Codec(error.to_string()))?;
@@ -185,6 +262,13 @@ impl Session {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
+        // A cold connect is cancellable too: the caller's Stop must release a
+        // peer that accepted TCP but never answered Hello.
+        let interrupt = stream.try_clone().ok();
+        let _binding = match (cancellation, interrupt) {
+            (Some(cancellation), Some(handle)) => Some(cancellation.bind(handle)),
+            _ => None,
+        };
         let reader = BufReader::new(stream.try_clone()?);
         let mut session = Self {
             stream,
@@ -550,6 +634,7 @@ impl Session {
             error_code: response.error_code,
             error_message: response.error_message,
             retryable: response.retryable,
+            payload_value: None,
         })
     }
 }

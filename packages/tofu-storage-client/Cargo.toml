@@ -9,6 +9,13 @@ publish = false
 # Standalone like packages/tofu-db and packages/tofu-core-rs: own lock and build.
 [workspace]
 
+[lib]
+name = "tofu_storage_client"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+python = ["dep:pyo3"]
+
 [dependencies]
 # Framing, message types and the Hello token derivation come from the engine
 # crate itself; the checkpoint runtime feature is not needed by a client.
@@ -23,3 +30,6 @@ sha2 = "0.10"
 base64 = "0.22"
 # Keyed fingerprints: the redaction index keeps no plaintext.
 blake3 = "1"
+# The Python boundary (lib/storage/v2_client.py) drives this client through
+# one abi3 extension module; the core crate stays usable without it.
+pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import threading
 import time
@@ -43,11 +42,6 @@ logger = get_logger(__name__)
 
 _MAX_EXECUTE_GATEWAY_RECEIPTS = 256
 _PROGRAM_BATCH_FALLBACK_AFTER = 2
-_PROGRAM_AUTHORING_ERRORS = frozenset({
-    'syntax_error', 'javascript_error', 'unawaited_tools', 'unresolved_promise',
-    'type_error', 'invalid_call', 'missing_program_result',
-    'unhandled_promise_rejection',
-})
 
 
 def _gateway_llm_round(round_entry, fallback_round_num) -> int:
@@ -352,23 +346,37 @@ def handle_search_tools(
         repeat = _note_search_query(task, fn_args, catalog)
         from lib.tools.disclosure_state import record_search_items
         record_search_items(task, result.get('items'), catalog=catalog)
-        rep_eval = _rust_bridge.call(
-            'handlers.evaluate_repeated_search_notice',
-            {'result': result, 'repeat': repeat}, sanitize=True)
+        finalized = _rust_bridge.call(
+            'handlers.finalize_search_tools_payload',
+            {
+                'result': result,
+                'repeat': repeat,
+                'fn_name': str(fn_name or ''),
+                'query': str(fn_args.get('query') or ''),
+            },
+            sanitize=True,
+        )
+        result = dict(finalized['result'])
+        rep_eval = finalized.get('rep_eval') or {}
         if rep_eval.get('apply'):
-            result['repeated_query'] = repeat
             if rep_eval.get('exact_recovery'):
                 logger.info('[ToolSearch] repeated exact-name recovery x%d task=%s query=%.80r',
                             repeat, task.get('id'), fn_args.get('query'))
             elif rep_eval.get('notice'):
-                result['notice'] = rep_eval['notice']
                 logger.warning('[ToolSearch] repeated query x%d task=%s query=%.80r — '
                                're-searching a stable catalog cannot change the outcome',
                                repeat, task.get('id'), fn_args.get('query'))
-        if result.get('missing_name'):
+        if finalized.get('has_missing_name'):
             logger.info(
                 '[ToolSearch] exact-name miss task=%s query=%.80r total=%s',
                 task.get('id'), fn_args.get('query'), result.get('total'))
+        content = str(finalized['content'])
+        search_query_override = str(finalized['query_override'])
+        search_ok = bool(finalized['ok'])
+    else:
+        content = _json(result)
+        search_query_override = str(fn_args.get('query') or fn_name)
+        search_ok = False
     audit_search_outcome(
         task, fn_args, result, source='search_tools', call_id=tc_id,
         llm_round=round_entry.get('llmRound', rn),
@@ -377,14 +385,13 @@ def handle_search_tools(
         disclosed_names=search_disclosed,
         exception=search_exception,
         duration_ms=(time.monotonic() - search_started) * 1000)
-    content = _json(result)
     search_meta = tool_search_metadata(result)
     round_entry.update(search_meta)
     _finalize(task, rn, round_entry, fn_name, content,
-              ok=result.get('status') == 'ok',
+              ok=search_ok,
               results=(tool_search_display_results(result)
-                       if result.get('status') == 'ok' else None),
-              query_override=str(fn_args.get('query') or fn_name),
+                       if search_ok else None),
+              query_override=search_query_override,
               extra_event_fields=search_meta)
     return tc_id, content, False
 
@@ -444,65 +451,65 @@ def _receipt_from_round(call: dict[str, Any], row: dict[str, Any] | None,
     return CanonicalReceipt(built, canonical=getattr(internal_delivery, 'canonical', None))
 
 
-def _delegated_child_receipt(
-    call: dict[str, Any], direct_call_id: str,
-) -> dict[str, Any]:
-    """Truthfully point at the direct sibling that owns this occurrence."""
-    return dict(
-        _rust_bridge.call(
-            'handlers.delegated_child_receipt',
-            {'call': call, 'direct_call_id': str(direct_call_id)},
-            sanitize=True,
-        )
-    )
-
-
 def _partition_delegated_gateway_children(
     task: dict[str, Any], calls: list[dict[str, Any]], llm_round: int,
 ) -> tuple[list[tuple[int, dict[str, Any]]], dict[int, dict[str, Any]]]:
-    """Pair calls[] children with surviving direct siblings, FIFO and 1:1."""
+    """Pair calls[] children with surviving direct siblings, FIFO and 1:1.
+
+    Scope checking, signature matching, registry consumption and delegated
+    receipt construction are one Rust decision; Python only supplies the
+    authoritative call signatures and the task-held registry.
+    """
     state = task.get('_execute_gateway_direct_siblings')
     if not isinstance(state, dict):
         return list(enumerate(calls)), {}
-    scope = _execute_gateway_delegation_scope(task, llm_round)
-    if state.get('scope') != scope:
-        return list(enumerate(calls)), {}
-    registry = state.get('by_signature')
-    if not isinstance(registry, dict):
-        return list(enumerate(calls)), {}
-
-    executing: list[tuple[int, dict[str, Any]]] = []
-    delegated: dict[int, dict[str, Any]] = {}
-    consumed: list[tuple[str, str, dict[str, Any]]] = []
+    signatures = [
+        _call_id_signature(
+            str((call.get('function') or {}).get('name') or ''),
+            call.get('_normalized_arguments') or {})
+        for call in calls
+    ]
     # Sibling execute_tools calls consume one shared FIFO concurrently.
     with _gateway_lock(task):
-        for index, call in enumerate(calls):
-            name = str((call.get('function') or {}).get('name') or '')
-            signature = _call_id_signature(
-                name, call.get('_normalized_arguments') or {})
-            direct_ids = registry.get(signature)
-            if not isinstance(direct_ids, list) or not direct_ids:
-                executing.append((index, call))
-                continue
-            direct_call_id = str(direct_ids.pop(0))
-            if not direct_ids:
-                registry.pop(signature, None)
-            delegated[index] = _delegated_child_receipt(call, direct_call_id)
-            consumed.append((name, direct_call_id, call))
-    for name, direct_call_id, call in consumed:
+        plan = _rust_bridge.call(
+            'handlers.partition_delegated_gateway_children',
+            {
+                'scope': _execute_gateway_delegation_scope(task, llm_round),
+                'state': state,
+                'calls': calls,
+                'signatures': signatures,
+            },
+            sanitize=True,
+        )
+        if not plan.get('matched_scope') or not isinstance(
+                plan.get('updated_registry'), dict):
+            return list(enumerate(calls)), {}
+        state['by_signature'] = plan['updated_registry']
+    executing = [
+        (int(index), call)
+        for index, call in zip(plan['executing_indices'], plan['executing_calls'])
+    ]
+    delegated = {
+        int(index): receipt
+        for index, receipt in (plan.get('delegated') or {}).items()
+    }
+    for row in plan.get('consumed') or ():
+        name = str(row.get('name') or '')
+        direct_call_id = str(row.get('direct_call_id') or '')
         audit_log(
             'execute_gateway_child_delegated',
             task_id=str(task.get('id') or ''),
             model=str(task.get('model') or ''),
             tool=name,
             direct_call_id=direct_call_id,
-            gateway_child_call_id=str(call.get('id') or ''),
+            gateway_child_call_id=str(row.get('gateway_child_call_id') or ''),
             llm_round=llm_round,
         )
         logger.info(
             '[ToolGateway] delegated calls[] child %s to direct call %s '
             '(tool=%s round=%d); duplicate execution suppressed',
-            str(call.get('id') or ''), direct_call_id, name, llm_round)
+            str(row.get('gateway_child_call_id') or ''), direct_call_id,
+            name, llm_round)
     return executing, delegated
 
 
@@ -735,16 +742,27 @@ def _execute_program(
     search_text = task.get('_executableToolSearchTextByName') or {}
     run = _program_run(task, gateway_call_id, 'execute_program')
     program_result_budget = ProgrammaticResultBudget()
-    run['code'] = source
-    run['backend'] = 'local_javascript'
-    execution_call_id = str(run['callId'])
     limits = javascript_limits()
-    run['limits'].update({
-        'maxHeapBytes': limits.heap_bytes, 'maxWasmFuel': limits.fuel,
-        'maxGuestExecutionMs': round(limits.execution_seconds * 1000),
-        'maxLinearMemoryBytes': limits.heap_bytes * 2 + 16 * 1024 * 1024,
-        'maxOutputBytes': limits.heap_bytes, 'maxWireBytes': limits.heap_bytes,
+    initialization = _rust_bridge.call(
+        'handlers.plan_program_limits_and_init',
+        {
+            'run': run,
+            'source': source,
+            'heap_bytes': limits.heap_bytes,
+            'fuel': limits.fuel,
+            'execution_seconds': limits.execution_seconds,
+            'ptc_local_latch': (
+                task.get('_ptc_local')
+                if isinstance(task.get('_ptc_local'), dict) else None),
+        },
+        sanitize=True,
+    )
+    run.update({
+        key: initialization[key]
+        for key in ('code', 'backend', 'limits', 'ptcLocal')
+        if key in initialization
     })
+    execution_call_id = str(run['callId'])
     from lib.tasks_pkg.orchestrator._programmatic import project_program_run
     project_program_run(task, run, llm_round=llm_round, terminal=False)
     child_counter = 0
@@ -772,12 +790,6 @@ def _execute_program(
                 todo_visibility_candidates[id(result)] = (result, canonical, witness)
     logger.info('[PTC] local program start task=%s model=%s source=%.200s',
                 task.get('id'), model, source)
-
-    latch = task.get('_ptc_local')
-    if isinstance(latch, dict) and latch:
-        run['ptcLocal'] = {
-            'tier': str(latch.get('tier') or ''),
-        }
 
     def search(query, namespace='', limit=8, cursor=''):
         from lib.tools.disclosure_state import disclosed_names_for_catalog
@@ -915,15 +927,22 @@ def _execute_program(
                 task, query, user_id=task_user_id(task),
                 catalog_names={_schema_name(tool) for tool in catalog}),
             aborted=lambda: bool(task.get('aborted')), limits=limits)
-        run['status'] = 'completed'
-        # Retain the same JSON-safe evidence for live and reload projection.
-        run['result'] = json.loads(_json(value))
+        outcome = _rust_bridge.call(
+            'handlers.settle_program_outcome',
+            {
+                'outcome_kind': 'completed',
+                'run': run,
+                'result_value': value,
+                'stats': stats,
+                'result_delivery_stats': program_result_budget.stats(),
+            },
+            sanitize=True,
+        )
+        run.clear()
+        run.update(outcome['run'])
+        stats = dict(outcome['stats'])
         with _gateway_lock(task):
             task['_toolScriptConsecutiveAuthoringFailures'] = 0
-        stats['result_delivery'] = program_result_budget.stats()
-        # Observed byte counts, not counterfactual token or cost savings.
-        stats['result_bytes'] = len(_json(run['result']).encode('utf-8'))
-        run['stats'] = stats
         elapsed_ms = int((time.monotonic() - program_started) * 1000)
         logger.info(
             '[PTC] local program completed task=%s model=%s children=%d '
@@ -938,55 +957,44 @@ def _execute_program(
                 'childResults': canonical_receipts}
     except ProgramExecutionError as exc:
         logger.debug('[ToolGateway] JavaScript program rejected: %s', exc)
-        run['status'] = 'error'
-        run['error'] = exc.as_dict()
-        error_code = str(run['error'].get('code') or '')
-        hint_spec = _rust_bridge.call(
-            'handlers.program_error_retry_hint',
+        native_stats = getattr(exc, 'execution_stats', None)
+        outcome = _rust_bridge.call(
+            'handlers.settle_program_outcome',
             {
-                'error_code': error_code,
-                'existing_hint': (
-                    str(run['error']['retry_hint'])
-                    if run['error'].get('retry_hint')
-                    else None
-                ),
-                'has_child_activity': bool(
-                    canonical_receipts or run['childCalls'] or retained_inputs
-                ),
+                'outcome_kind': 'program_error',
+                'run': run,
+                'error': exc.as_dict(),
+                'has_child_activity': bool(canonical_receipts or retained_inputs),
+                'native_stats': (
+                    native_stats if isinstance(native_stats, dict) else None),
+                'prev_authoring_failures': int(
+                    task.get('_toolScriptConsecutiveAuthoringFailures') or 0),
+                'result_delivery_stats': program_result_budget.stats(),
             },
             sanitize=True,
         )
-        run['error']['retry_hint'] = hint_spec['retryHint']
-        native_stats = getattr(exc, 'execution_stats', None)
-        if isinstance(native_stats, dict):
-            run['stats'] = {**native_stats,
-                'result_delivery': program_result_budget.stats(),
-                'result_bytes': len(_json(run['error']).encode('utf-8'))}
-        if not run['childCalls'] and hint_spec.get('isAuthoringError'):
-            # Sibling programs settle concurrently; each update is one step.
-            with _gateway_lock(task):
-                failure_count = min(
-                    _PROGRAM_BATCH_FALLBACK_AFTER,
-                    max(0, int(task.get(
-                        '_toolScriptConsecutiveAuthoringFailures') or 0)) + 1)
-                task['_toolScriptConsecutiveAuthoringFailures'] = failure_count
-                if failure_count >= _PROGRAM_BATCH_FALLBACK_AFTER:
-                    task['_toolScriptBatchFallback'] = True
-                    if isinstance(task.get('_ptc_local'), dict):
-                        task['_ptc_local']['tier'] = 'batch'
-            if failure_count >= _PROGRAM_BATCH_FALLBACK_AFTER:
+        run.clear()
+        run.update(outcome['run'])
+        authoring_failures = outcome.get('authoring_failures')
+        with _gateway_lock(task):
+            if outcome.get('reset_authoring_failures'):
+                task['_toolScriptConsecutiveAuthoringFailures'] = 0
+            elif isinstance(authoring_failures, int):
+                task['_toolScriptConsecutiveAuthoringFailures'] = min(
+                    _PROGRAM_BATCH_FALLBACK_AFTER, max(0, authoring_failures))
+            if outcome.get('trigger_batch_fallback'):
+                task['_toolScriptBatchFallback'] = True
+                if isinstance(task.get('_ptc_local'), dict):
+                    task['_ptc_local']['tier'] = 'batch'
                 logger.info(
                     '[PTC] local JavaScript authoring fallback task=%s '
                     'model=%s failures=%d next_tier=batch',
-                    task.get('id'), model, failure_count)
-        else:
-            with _gateway_lock(task):
-                task['_toolScriptConsecutiveAuthoringFailures'] = 0
+                    task.get('id'), model, int(authoring_failures or 0))
         logger.info(
             '[PTC] local program rejected task=%s model=%s kind=%s '
             'children=%d elapsed_ms=%d',
             task.get('id'), model,
-            str(run['error'].get('code') or run['error'].get('kind') or ''),
+            str(outcome.get('error_kind') or ''),
             len(run['childCalls']),
             int((time.monotonic() - program_started) * 1000))
         return {'status': 'error', 'error': run['error'],
@@ -994,11 +1002,18 @@ def _execute_program(
                 'inputShapes': _program_input_shapes(canonical_receipts + retained_inputs),
                 'childResults': canonical_receipts}
     except Exception as exc:
-        run['status'] = 'error'
-        run['error'] = {
-            'kind': 'program_internal_error',
-            'message': f'{type(exc).__name__}: {exc}',
-        }
+        outcome = _rust_bridge.call(
+            'handlers.settle_program_outcome',
+            {
+                'outcome_kind': 'internal_error',
+                'run': run,
+                'exc_type_name': type(exc).__name__,
+                'exc_message': str(exc),
+            },
+            sanitize=True,
+        )
+        run.clear()
+        run.update(outcome['run'])
         raise
     finally:
         run['internalResultBudget'] = program_result_budget.stats()
@@ -1009,34 +1024,24 @@ def _execute_program(
 def _annotate_disabled_gateway_error(
     task: dict[str, Any], error: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
+    """Attach the user-disabled refusal; matching and wording are Rust-owned."""
     if not isinstance(error, dict):
         return error
     disabled = task.get('_disabledTools')
     if not disabled:
         return error
-    attempted = str(error.get('attempted') or error.get('name') or '').strip()
-    if not attempted:
-        return error
-    from lib.tools.gateway import matching_disabled_rule
-    ns = str((task.get('_executableToolNamespaceByName') or {}).get(attempted) or '')
-    matched = matching_disabled_rule(attempted, ns, disabled)
-    if not matched:
-        return error
-    return {
-        **error,
-        'code': 'tool_disabled_by_user',
-        'reason': 'disabled_by_user',
-        'retryable': False,
-        'disabled_rule': matched,
-        'message': (
-            f"Tool '{attempted}' was disabled by the user for this conversation "
-            f"(rule '{matched}') and cannot be executed."
-        ),
-        'retry_hint': (
-            'Do not call this tool again in this conversation unless the user '
-            're-enables it.'
-        ),
-    }
+    return dict(
+        _rust_bridge.call(
+            'handlers.annotate_disabled_gateway_error',
+            {
+                'error': error,
+                'disabled_tools': list(disabled),
+                'namespace_by_name': (
+                    task.get('_executableToolNamespaceByName') or {}),
+            },
+            sanitize=True,
+        )
+    )
 
 
 def _nonretryable_batch_error(results):
@@ -1126,30 +1131,25 @@ def handle_execute_tools(
                 audit_gateway_rejected_call(
                     task, _norm_error, source='execute_calls')
         elif normalized['program'] is not None:
-            local_latch = task.get('_ptc_local')
-            # Retain existing task-latch keys so in-flight authoring recovery
-            # survives this runtime cutover; these names do not select a VM.
-            authoring_fallback = bool(task.get('_toolScriptBatchFallback'))
             from lib.context_experiment_flags import normalize_context_experiment_flags
             from lib.tools.programmatic import programmatic_tier
+            # Retain existing task-latch keys so in-flight authoring recovery
+            # survives this runtime cutover; these names do not select a VM.
             mode = normalize_context_experiment_flags(cfg)['tools']['programmaticCalling']
-            mode_off = mode == 'off'
-            program_disabled = (
-                mode_off or authoring_fallback
-                or programmatic_tier(requested=mode) == 'batch'
-                or (isinstance(local_latch, dict)
-                    and local_latch.get('tier') == 'batch'))
-            if program_disabled:
-                payload['program'] = dict(
-                    _rust_bridge.call(
-                        'handlers.program_disabled_payload',
-                        {
-                            'mode_off': bool(mode_off),
-                            'authoring_fallback': bool(authoring_fallback),
-                        },
-                        sanitize=True,
-                    )
-                )
+            gate = _rust_bridge.call(
+                'handlers.evaluate_program_gate',
+                {
+                    'mode': mode,
+                    'authoring_fallback': bool(task.get('_toolScriptBatchFallback')),
+                    'programmatic_tier': programmatic_tier(requested=mode),
+                    'local_latch': (
+                        task.get('_ptc_local')
+                        if isinstance(task.get('_ptc_local'), dict) else None),
+                },
+                sanitize=True,
+            )
+            if gate.get('disabled'):
+                payload['program'] = dict(gate['payload'])
             else:
                 payload['program'] = _execute_program(
                     task, normalized['program'], tc_id, cfg=cfg,
@@ -1163,47 +1163,44 @@ def handle_execute_tools(
                 project_path=project_path, project_enabled=project_enabled,
                 model=str(task.get('model') or ''), llm_round=llm_round,
                 sibling_turn=sibling_turn)
-            _delegated_count = sum(
-                result.get('status') == 'delegated'
-                for result in payload['results'])
-            if _delegated_count:
-                round_entry['_delegatedChildren'] = _delegated_count
-            if any(result.get('status') in ('error', 'rejected', 'aborted')
-                   for result in payload['results']):
-                payload['status'] = 'partial_failure'
+        # Result projection, delegated accounting and program/batch envelopes
+        # are one Rust settlement decision; Python feeds the settled payload
+        # into the existing canonical result composer.
+        settled_results = payload.get('results') or ()
+        settled_program = payload.get('program')
+        composed = _rust_bridge.call(
+            'handlers.compose_execute_gateway_settlement',
+            {'payload': payload, 'program_entry': bool(program_entry)},
+            sanitize=True,
+        )
+        payload = dict(composed['payload'])
+        _delegated_count = int(composed.get('delegated_count') or 0)
+        if _delegated_count:
+            round_entry['_delegatedChildren'] = _delegated_count
         from lib.tools.result_value import compose_result
-        program = payload.get('program')
-        model_value = payload
         canonical_options = {}
-        if program is not None:
-            if program['status'] == 'ok':
-                model_value = program['result']
-            else:
-                model_value = {'status': 'error', 'error': program['error']}
-                if program.get('inputShapes'):
-                    model_value['inputs'] = program['inputShapes']
-            canonical_options = {'program_value': json.loads(_json(model_value)),
-                                 'private_children': True}
-        content = compose_result(_json(model_value if program_entry else payload),
-                                 payload.get('results') or
-                                 (program or {}).get('childResults') or [],
-                                 **canonical_options,
-                                 execution_status='ok' if payload['status'] == 'ok' else 'error')
-        if program_entry and program is not None and program['status'] != 'ok':
+        if composed.get('is_program'):
+            canonical_options = {
+                'program_value': json.loads(_json(composed['model_value'])),
+                'private_children': True,
+            }
+        content = compose_result(
+            str(composed['serialized']),
+            settled_results or (settled_program or {}).get('childResults') or [],
+            **canonical_options,
+            execution_status=str(composed['execution_status']))
+        if composed.get('error_envelope_spec'):
             from dataclasses import replace
             from lib.tools.result_envelope import typed_tool_error
             from lib.tools.result_value import TrustedResultText
-            spec = _rust_bridge.call(
-                'handlers.build_program_error_envelope_spec',
-                {'error': program['error'], 'input_shapes': program.get('inputShapes')},
-                sanitize=True)
+            spec = dict(composed['error_envelope_spec'])
             failure = typed_tool_error(
                 spec['code'], retryable=bool(spec['retryable']),
                 message=spec['message'], next_action=spec['next_action'])
             failure = replace(failure, items=(spec['diagnostics'],)).with_visible_bytes()
             content = TrustedResultText(failure.to_envelope_text(),
                                         canonical=content.canonical, envelope=True)
-        elif program is None and payload['status'] == 'partial_failure':
+        elif composed.get('needs_batch_error_check'):
             failure = _nonretryable_batch_error(payload['results'])
             if failure is not None:
                 from dataclasses import replace

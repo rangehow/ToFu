@@ -19,26 +19,6 @@ from lib.tasks_pkg.segments import _rust_bridge
 
 logger = get_logger(__name__)
 
-_NONBLOCKING_CONTENT = (
-    'Question shown to the user without waiting (id {guidance_id}). Keep working '
-    'on whatever does not depend on the answer; if you assume a default meanwhile, '
-    'say which. Their reply will arrive later as a normal user message quoting '
-    'this question.')
-_SUPERSEDED_CONTENT = (
-    'The user replied in chat instead of answering this question; their message '
-    'follows. Treat it as their answer or new direction.')
-
-
-def _requests_nonblocking(fn_args):
-    return bool(_rust_bridge.call('handlers.requests_nonblocking',
-                                  {'fn_args': fn_args}, sanitize=True))
-
-
-def _clip_human(s: str, limit: int = 2000) -> str:
-    return str(_rust_bridge.call('handlers.clip_human_text',
-                                 {'text': s or '', 'limit': limit}, sanitize=True)) if s else s
-
-
 def _question_has_reader(task):
     """Whether a person reads this task's questions.
 
@@ -158,54 +138,20 @@ def _record_owner_answer(task, guidance_id):
     task[OWNER_ANSWERS_KEY] = (*(task.get(OWNER_ANSWERS_KEY) or ()), guidance_id)
 
 
-def _finalize_nonblocking(task, fn_name, rn, round_entry, title, extra):
-    """Settle a shown question at once; its reply arrives as a chat message."""
-    round_entry['guidanceBlocking'] = False
-    tool_content = _NONBLOCKING_CONTENT.format(guidance_id=extra['guidanceId'])
-    logger.info('[Executor] ask_human shown without waiting: guidance_id=%s, '
-                'task=%s', extra['guidanceId'], task_log_tag(task.get('id', '?')))
-    meta = _build_simple_meta(
-        fn_name, tool_content, source='HumanGuidance', title=title,
-        snippet='Asked without waiting for an answer', badge='asked',
-        extra={**extra, 'blocking': False})
-    _finalize_tool_round(task, rn, round_entry, [meta])
-    return tool_content
-
-
-def _finalize_superseded(task, fn_name, rn, round_entry, title, extra):
-    """Settle a waiting question the user answered with a chat message instead."""
-    round_entry['guidanceSuperseded'] = True
-    logger.info('[Executor] ask_human superseded by a chat message: '
-                'guidance_id=%s, task=%s', extra['guidanceId'],
-                task_log_tag(task.get('id', '?')))
-    meta = _build_simple_meta(
-        fn_name, _SUPERSEDED_CONTENT, source='HumanGuidance', title=title,
-        snippet='The user replied in chat instead', badge='superseded',
-        extra=extra)
-    _finalize_tool_round(task, rn, round_entry, [meta])
-    return _SUPERSEDED_CONTENT
-
-
-_WITHDRAWN_CONTENT = (
-    'Withdrew owner question {guidance_id}: {reason}\n'
-    '{card} It no longer counts as an open owner question. The card stays '
-    'answerable: if the owner answers it anyway, '
-    'his answer still reaches you and overrides this withdrawal and anything '
-    'you decided meanwhile.')
-
-
 def _handle_withdraw_question(task, fn_name, tc_id, withdraw, rn, round_entry):
     """The ask_human ``withdraw`` action: a lead withdraws its own open owner question.
 
     Only a bound lead's question is indexed (``_relay_to_global_router``), so
     only a bound lead can withdraw, and only a question of its own conversation
-    (``lib.router.proactive.questions.withdraw_question``).
+    (``lib.router.proactive.questions.withdraw_question``). The receipt text,
+    title, badge and round updates are Rust-owned.
     """
     from lib.router.proactive.questions import QuestionNotWithdrawable, withdraw_question
     withdraw = withdraw if isinstance(withdraw, dict) else {}
     guidance_id = str(withdraw.get('guidance_id') or '').strip()
     reason = str(withdraw.get('reason') or '').strip()
     refusal = None
+    card = ''
     if not guidance_id:
         refusal = 'withdraw.guidance_id is required (the hg_ id of your open question).'
     else:
@@ -226,24 +172,61 @@ def _handle_withdraw_question(task, fn_name, tc_id, withdraw, rn, round_entry):
                     live_rounds=task.get('toolRounds'))
             except QuestionNotWithdrawable as error:
                 refusal = f'Cannot withdraw {guidance_id}: {error}.'
-    if refusal is not None:
+    built = _rust_bridge.call(
+        'handlers.build_withdraw_question_outcome',
+        {'withdraw': withdraw, 'refusal': refusal or '', 'card': card or ''},
+        sanitize=True,
+    )
+    tool_content = str(built['tool_content'])
+    if built.get('ok'):
+        logger.info('[Executor] ask_human withdrew owner question: guidance_id=%s, card=%s, task=%s',
+                    guidance_id, card, task_log_tag(task.get('id', '?')))
+    else:
         logger.info('[Executor] ask_human withdraw refused: guidance_id=%s, task=%s',
                     guidance_id, task_log_tag(task.get('id', '?')))
-        meta = _build_simple_meta(fn_name, refusal, source='HumanGuidance', title='Question not withdrawn',
-                                  snippet=refusal[:200], badge='error')
-        _finalize_tool_round(task, rn, round_entry, [meta])
-        return tc_id, refusal, False
-    logger.info('[Executor] ask_human withdrew owner question: guidance_id=%s, card=%s, task=%s',
-                guidance_id, card, task_log_tag(task.get('id', '?')))
-    tool_content = _WITHDRAWN_CONTENT.format(
-        guidance_id=guidance_id, reason=reason,
-        card=('Its card is marked withdrawn.' if card != 'unmarked'
-              else 'Its card could not be marked (its Turn is running elsewhere or unreadable).'))
-    meta = _build_simple_meta(fn_name, tool_content, source='HumanGuidance',
-                              title=f'Withdrew question {guidance_id}', snippet=reason[:200],
-                              badge='withdrawn', extra={'withdrawnGuidanceId': guidance_id})
+    meta_spec = built.get('meta_spec') or {}
+    meta = _build_simple_meta(
+        fn_name, tool_content, source=str(meta_spec.get('source') or 'HumanGuidance'),
+        title=str(meta_spec.get('title') or ''),
+        snippet=str(meta_spec.get('snippet') or ''),
+        badge=str(meta_spec.get('badge') or ''),
+        extra=meta_spec.get('extra'))
     _finalize_tool_round(task, rn, round_entry, [meta])
     return tc_id, tool_content, False
+
+
+def _finalize_human_meta(task, fn_name, rn, round_entry, tool_content, meta_spec):
+    """Settle one Rust-described human-guidance meta spec."""
+    if not isinstance(meta_spec, dict):
+        return
+    meta = _build_simple_meta(
+        fn_name, tool_content,
+        source=str(meta_spec.get('source') or 'HumanGuidance'),
+        title=str(meta_spec.get('title') or ''),
+        snippet=str(meta_spec.get('snippet') or ''),
+        badge=str(meta_spec.get('badge') or ''),
+        extra=meta_spec.get('extra'))
+    _finalize_tool_round(task, rn, round_entry, [meta])
+
+
+def _finalize_human_outcome(task, fn_name, rn, round_entry, prepared, outcome, **extra):
+    """Apply one Rust-owned ask_human outcome (content, round updates, meta)."""
+    payload = {
+        'outcome': str(outcome or ''),
+        'mode': str(prepared.get('mode') or ''),
+        'guidance_id': str(prepared.get('guidance_id') or ''),
+        'question': str(prepared.get('question') or ''),
+        'response_type': str(prepared.get('response_type') or ''),
+        'questions': list(prepared.get('questions') or ()),
+        **extra,
+    }
+    built = _rust_bridge.call(
+        'handlers.build_ask_human_outcome', payload, sanitize=True)
+    round_entry.update(built.get('round_updates') or {})
+    tool_content = str(built.get('tool_content') or '')
+    _finalize_human_meta(
+        task, fn_name, rn, round_entry, tool_content, built.get('meta_spec'))
+    return tool_content, built
 
 
 @tool_registry.handler('ask_human', category='human_guidance',
@@ -252,60 +235,46 @@ def _handle_ask_human(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
     """Handle ask_human tool — block until the user responds unless blocking=false."""
     from lib.ids import short_id
 
-    if fn_args.get('withdraw') is not None:
-        return _handle_withdraw_question(task, fn_name, tc_id, fn_args['withdraw'], rn, round_entry)
-
-    # Batch mode: questions[] takes precedence over single-question fields.
-    questions = fn_args.get('questions')
-    if isinstance(questions, list) and len(questions) >= 2:
+    guidance_id = short_id('hg_', 12)
+    prepared = _rust_bridge.call(
+        'handlers.prepare_ask_human_request',
+        {
+            'fn_args': fn_args,
+            'guidance_id': guidance_id,
+            'rn': rn,
+            'tc_id': tc_id,
+        },
+        sanitize=True,
+    )
+    mode = str(prepared.get('mode') or '')
+    if mode == 'withdraw':
+        return _handle_withdraw_question(
+            task, fn_name, tc_id, prepared.get('withdraw'), rn, round_entry)
+    if mode == 'batch':
         return _handle_ask_human_batch(
             task, tc, fn_name, tc_id, fn_args, rn, round_entry,
-            cfg, project_path, project_enabled, questions)
-
-    question = fn_args.get('question', '')
-    response_type = fn_args.get('response_type', 'free_text')
-    options = list(
-        _rust_bridge.call(
-            'handlers.normalize_ask_human_options',
-            {'options': fn_args.get('options', [])},
-            sanitize=True,
-        )
-    )
-
-    if not question:
+            cfg, project_path, project_enabled, prepared)
+    if mode == 'missing_question':
         logger.warning('[Executor] ask_human called with empty question, task=%s',
                        task_log_tag(task.get('id', '?')))
-        tool_content = 'Error: question parameter is required.'
-        meta = _build_simple_meta(
-            fn_name, tool_content, source='HumanGuidance',
-            title='Missing question', snippet='No question provided',
-            badge='error',
-        )
-        _finalize_tool_round(task, rn, round_entry, [meta])
+        tool_content = str(prepared.get('tool_content') or '')
+        _finalize_human_meta(
+            task, fn_name, rn, round_entry, tool_content, prepared.get('meta_spec'))
         return tc_id, tool_content, False
 
-    guidance_id = short_id('hg_', 12)
+    guidance_id = str(prepared.get('guidance_id') or guidance_id)
+    question = str(prepared.get('question') or '')
+    response_type = str(prepared.get('response_type') or 'free_text')
+    options = list(prepared.get('options') or ())
+
+    round_entry.update(prepared.get('round_updates') or {})
     logger.info('[Executor] ask_human: question=%.200s, type=%s, '
                 'options=%d, guidance_id=%s, task=%s',
                 question, response_type, len(options), guidance_id,
                 task_log_tag(task.get('id', '?')))
 
-    round_entry['status'] = 'awaiting_human'
-    round_entry['guidanceId'] = guidance_id
-    round_entry['guidanceQuestion'] = question
-    round_entry['guidanceType'] = response_type
-    round_entry['guidanceOptions'] = options
-
     def publish_request():
-        append_event(task, {
-            'type': 'human_guidance_request',
-            'roundNum': rn,
-            'toolCallId': tc_id,
-            'guidanceId': guidance_id,
-            'question': question,
-            'responseType': response_type,
-            'options': options,
-        })
+        append_event(task, dict(prepared['event']))
 
     if not _question_has_reader(task):
         publish_request()
@@ -313,37 +282,14 @@ def _handle_ask_human(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
                        '(no interactive session) — returning sentinel instead '
                        'of blocking: guidance_id=%s, task=%s',
                        guidance_id, task_log_tag(task.get('id', '?')))
-        user_response = None
-        tool_content = ('Cannot ask the user in this execution mode — no '
-                        'interactive session is available to answer. Proceed '
-                        'with your best assumption or use the tools available '
-                        'to you to find the answer yourself.')
-        # Mark the round resolved (not awaiting_human) so no UI/consumer waits.
-        round_entry['status'] = 'unanswerable'
-        meta = _build_simple_meta(
-            fn_name, tool_content, source='HumanGuidance',
-            title=question[:2000],
-            snippet='No interactive session — proceeding without an answer',
-            badge='unanswerable',
-            extra={
-                'guidanceId': guidance_id,
-                'question': question,
-                'responseType': response_type,
-                'unanswerable': True,
-            },
-        )
-        _finalize_tool_round(task, rn, round_entry, [meta])
+        tool_content, _built = _finalize_human_outcome(
+            task, fn_name, rn, round_entry, prepared, 'unattended')
         return tc_id, tool_content, False
-    guidance_meta = {
-        'guidanceId': guidance_id,
-        'question': question,
-        'responseType': response_type,
-    }
-    blocking = not _requests_nonblocking(fn_args)
+    blocking = bool(prepared.get('blocking'))
     _relay_to_global_router(task, tc_id, round_entry, blocking)
     if not blocking:
-        tool_content = _finalize_nonblocking(
-            task, fn_name, rn, round_entry, question[:2000], guidance_meta)
+        tool_content, _built = _finalize_human_outcome(
+            task, fn_name, rn, round_entry, prepared, 'nonblocking')
         return tc_id, tool_content, False
     logger.info('[Executor] ask_human blocking indefinitely for user '
                 'response: guidance_id=%s, task=%s',
@@ -357,30 +303,21 @@ def _handle_ask_human(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
                        'offering the answer_guidance late-answer resume',
                        guidance_id, task_log_tag(task.get('id', '?')),
                        task.get('aborted', False))
-        return tc_id, '[Task was aborted while waiting for human guidance]', False
+        tool_content, _built = _finalize_human_outcome(
+            task, fn_name, rn, round_entry, prepared, 'aborted')
+        return tc_id, tool_content, False
     if superseded:
-        tool_content = _finalize_superseded(
-            task, fn_name, rn, round_entry, question[:2000], guidance_meta)
+        tool_content, _built = _finalize_human_outcome(
+            task, fn_name, rn, round_entry, prepared, 'superseded')
         return tc_id, tool_content, False
     _record_owner_answer(task, guidance_id)
-    tool_content = f'Human response: {user_response}'
+    tool_content, _built = _finalize_human_outcome(
+        task, fn_name, rn, round_entry, prepared, 'answered',
+        user_response=str(user_response or ''))
     logger.info('[Executor] ask_human received response: '
                 'guidance_id=%s, response_len=%d, task=%s',
-                guidance_id, len(user_response), task_log_tag(task.get('id', '?')))
-
-    meta = _build_simple_meta(
-        fn_name, tool_content, source='HumanGuidance',
-        title=_clip_human(question),
-        snippet=_clip_human(user_response or 'No response'),
-        badge='answered' if user_response else 'aborted',
-        extra={
-            'guidanceId': guidance_id,
-            'question': question,
-            'responseType': response_type,
-            'userResponse': user_response,
-        },
-    )
-    _finalize_tool_round(task, rn, round_entry, [meta])
+                guidance_id, len(user_response or ''),
+                task_log_tag(task.get('id', '?')))
     return tc_id, tool_content, False
 
 
@@ -398,86 +335,62 @@ def _normalize_batch_questions(questions):
 def _handle_ask_human_batch(task, tc, fn_name, tc_id, fn_args, rn,
                             round_entry, cfg, project_path, project_enabled,
                             raw_questions):
-    """Handle ask_human batch mode — block until the user answers all questions."""
-    from lib.ids import short_id
+    """Handle ask_human batch mode — block until the user answers all questions.
 
-    questions = _normalize_batch_questions(raw_questions)
-    if len(questions) < 2:
-        # Fall back to single-question mode with the first valid question.
-        fn_args = {key: value for key, value in fn_args.items()
-                   if key != 'questions'}
-        if questions:
-            fn_args['question'] = questions[0]['question']
-            fn_args['response_type'] = questions[0]['response_type']
-            fn_args['options'] = questions[0]['options']
-        return _handle_ask_human(
-            task, tc, fn_name, tc_id, fn_args, rn, round_entry,
-            cfg, project_path, project_enabled)
-
-    guidance_id = short_id('hg_', 12)
+    ``raw_questions`` is normally the Rust-prepared request from
+    :func:`_handle_ask_human`; a raw ``questions[]`` list is accepted for the
+    direct-call compatibility of existing tests and callers.
+    """
+    if isinstance(raw_questions, dict) and 'mode' in raw_questions:
+        prepared = raw_questions
+    else:
+        from lib.ids import short_id
+        questions = _normalize_batch_questions(raw_questions)
+        if len(questions) < 2:
+            # Fall back to single-question mode with the first valid question.
+            fn_args = {key: value for key, value in fn_args.items()
+                       if key != 'questions'}
+            if questions:
+                fn_args['question'] = questions[0]['question']
+                fn_args['response_type'] = questions[0]['response_type']
+                fn_args['options'] = questions[0]['options']
+            return _handle_ask_human(
+                task, tc, fn_name, tc_id, fn_args, rn, round_entry,
+                cfg, project_path, project_enabled)
+        prepared = _rust_bridge.call(
+            'handlers.prepare_ask_human_request',
+            {
+                'fn_args': {**fn_args, 'questions': list(raw_questions or ())},
+                'guidance_id': short_id('hg_', 12),
+                'rn': rn,
+                'tc_id': tc_id,
+            },
+            sanitize=True,
+        )
+    guidance_id = str(prepared.get('guidance_id') or '')
+    questions = list(prepared.get('questions') or ())
     logger.info('[Executor] ask_human batch: %d questions, guidance_id=%s, '
                 'task=%s', len(questions), guidance_id,
                 task_log_tag(task.get('id', '?')))
 
-    summary = str(_rust_bridge.call(
-        'handlers.build_ask_human_batch_summary', {'questions': questions}, sanitize=True))
-
-    round_entry['status'] = 'awaiting_human'
-    round_entry['guidanceId'] = guidance_id
-    round_entry['guidanceQuestion'] = summary
-    round_entry['guidanceType'] = 'batch'
-    round_entry['guidanceBatchQuestions'] = questions
-    round_entry['guidanceOptions'] = []
+    round_entry.update(prepared.get('round_updates') or {})
 
     def publish_request():
-        append_event(task, {
-            'type': 'human_guidance_request',
-            'roundNum': rn,
-            'toolCallId': tc_id,
-            'guidanceId': guidance_id,
-            'question': summary,
-            'responseType': 'batch',
-            'batchQuestions': questions,
-            'options': [],
-        })
+        append_event(task, dict(prepared['event']))
 
     if not _question_has_reader(task):
         publish_request()
         logger.warning('[Executor] ask_human batch in an unattended execution '
                        'mode — returning sentinel: guidance_id=%s, task=%s',
                        guidance_id, task_log_tag(task.get('id', '?')))
-        user_response = None
-        tool_content = ('Cannot ask the user in this execution mode — no '
-                        'interactive session is available to answer. Proceed '
-                        'with your best assumption or use the tools available '
-                        'to you to find the answer yourself.')
-        round_entry['status'] = 'unanswerable'
-        meta = _build_simple_meta(
-            fn_name, tool_content, source='HumanGuidance',
-            title=summary[:200],
-            snippet='No interactive session — proceeding without an answer',
-            badge='unanswerable',
-            extra={
-                'guidanceId': guidance_id,
-                'question': summary,
-                'responseType': 'batch',
-                'batchQuestions': questions,
-                'unanswerable': True,
-            },
-        )
-        _finalize_tool_round(task, rn, round_entry, [meta])
+        tool_content, _built = _finalize_human_outcome(
+            task, fn_name, rn, round_entry, prepared, 'unattended')
         return tc_id, tool_content, False
-    guidance_meta = {
-        'guidanceId': guidance_id,
-        'question': summary,
-        'responseType': 'batch',
-        'batchQuestions': questions,
-    }
-    blocking = not _requests_nonblocking(fn_args)
+    blocking = bool(prepared.get('blocking'))
     _relay_to_global_router(task, tc_id, round_entry, blocking)
     if not blocking:
-        tool_content = _finalize_nonblocking(
-            task, fn_name, rn, round_entry, summary[:200], guidance_meta)
+        tool_content, _built = _finalize_human_outcome(
+            task, fn_name, rn, round_entry, prepared, 'nonblocking')
         return tc_id, tool_content, False
     logger.info('[Executor] ask_human batch blocking indefinitely for '
                 'user response: guidance_id=%s, task=%s',
@@ -491,39 +404,22 @@ def _handle_ask_human_batch(task, tc, fn_name, tc_id, fn_args, rn,
                        'offering the answer_guidance late-answer resume',
                        guidance_id, task_log_tag(task.get('id', '?')),
                        task.get('aborted', False))
-        return tc_id, '[Task was aborted while waiting for human guidance]', False
+        tool_content, _built = _finalize_human_outcome(
+            task, fn_name, rn, round_entry, prepared, 'aborted')
+        return tc_id, tool_content, False
     if superseded:
-        tool_content = _finalize_superseded(
-            task, fn_name, rn, round_entry, summary[:200], guidance_meta)
+        tool_content, _built = _finalize_human_outcome(
+            task, fn_name, rn, round_entry, prepared, 'superseded')
         return tc_id, tool_content, False
 
-    formatted_batch = _rust_bridge.call(
-        'handlers.format_batch_answers',
-        {'questions': questions, 'user_response': str(user_response or '')},
-        sanitize=True,
-    )
-    answers = formatted_batch['answers']
     _record_owner_answer(task, guidance_id)
-    tool_content = formatted_batch['toolContent']
+    tool_content, built = _finalize_human_outcome(
+        task, fn_name, rn, round_entry, prepared, 'answered',
+        user_response=str(user_response or ''))
     logger.info('[Executor] ask_human batch received %d answers: '
                 'guidance_id=%s, task=%s',
-                len(answers), guidance_id, task_log_tag(task.get('id', '?')))
-
-    meta = _build_simple_meta(
-        fn_name, tool_content, source='HumanGuidance',
-        title=_clip_human(summary),
-        snippet=_clip_human(user_response or 'No response'),
-        badge='answered' if user_response else 'aborted',
-        extra={
-            'guidanceId': guidance_id,
-            'question': summary,
-            'responseType': 'batch',
-            'batchQuestions': questions,
-            'batchAnswers': answers,
-            'userResponse': user_response,
-        },
-    )
-    _finalize_tool_round(task, rn, round_entry, [meta])
+                int(built.get('answers_count') or 0), guidance_id,
+                task_log_tag(task.get('id', '?')))
     return tc_id, tool_content, False
 
 

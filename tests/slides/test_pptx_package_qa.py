@@ -133,3 +133,17 @@ def test_plain_text_table_cells_reach_the_embedded_font_subset(tmp_path):
     used = ''.join(''.join(sorted(styles.get('regular', set())))
                    for styles in _collect_font_usage(plain).values())
     assert set('违约率2.8') <= set(used)
+
+
+def test_missing_local_image_fails_as_export_error_and_keeps_output(tmp_path):
+    output = tmp_path / 'deck.pptx'
+    output.write_bytes(b'previous user deliverable')
+    missing = deck(tmp_path)
+    missing.pages[0].elements[0] = {
+        'elementId': 'photo', 'elementType': 'image',
+        'bounds': [80, 80, 400, 300], 'src': 'media/not-there.png',
+    }
+    with pytest.raises(ExportError, match='media file missing'):
+        export_pptx(missing, str(output), embed_fonts=False)
+    assert output.read_bytes() == b'previous user deliverable'
+    assert list(tmp_path.glob('.tofu-pptx-*')) == []

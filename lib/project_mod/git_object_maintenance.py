@@ -1,11 +1,4 @@
-"""Supervised Git object maintenance for one repository, and when it is due.
-
-Owner of the steps ``scripts/git_maintenance.py`` runs (that script is the
-operator CLI) and of :func:`run_when_due`, which the delivery receiver starts
-after a delivery commit (``lib/project_mod/delivery.py``). Decision record:
-docs/runbooks/GIT_WORKSPACE_GUARD.md ("Automatic Git maintenance never runs
-inside commands"). Dependencies: Git policy environment, workspace leases.
-"""
+"""Supervised Git object maintenance for one repository, and when it is due (pure-Rust Git engine)."""
 from __future__ import annotations
 
 import os
@@ -27,6 +20,10 @@ logger = get_logger(__name__)
 
 MINIMUM_EXPIRE_DAYS = 1
 LEASE_BUSY_EXIT = 3
+RECORD_NAME = 'tofu-maintenance.json'
+_GIT_DEFAULTS = {'gc.auto': 6700, 'gc.autoPackLimit': 50}
+_RUNNING: set[str] = set()
+_RUNNING_GUARD = threading.Lock()
 
 
 class MaintenanceError(RuntimeError):
@@ -44,9 +41,7 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _object_counts(repo: Path) -> dict[str, int]:
-    return _rust_bridge.call('gom_parse_object_counts', {
-        'stdout': _git(repo, 'count-objects', '-v').stdout,
-    })
+    return _rust_bridge.call('gom_parse_object_counts', {'stdout': _git(repo, 'count-objects', '-v').stdout})
 
 
 def _report_counts(label: str, counts: dict[str, int], emit=print) -> None:
@@ -61,79 +56,36 @@ def _remove_unused_commit_graph(common: Path) -> list[str]:
     return _rust_bridge.call('gom_remove_unused_commit_graph', {'common_dir': str(common)})
 
 
-def _commit_graph_status(repo: Path) -> str:
-    try:
-        _git(repo, 'commit-graph', 'verify')
-    except MaintenanceError as error:
-        return 'invalid: ' + str(error).splitlines()[0][:300]
-    return 'valid'
-
-
 def _report(repo: Path, expiry: str) -> None:
-    lines = _rust_bridge.call('gom_format_report', {
-        'counts': _object_counts(repo),
-        'worktrees_stdout': _git(repo, 'worktree', 'list', '--porcelain').stdout,
-        'prune_stdout': _git(repo, 'prune', '--dry-run', f'--expire={expiry}').stdout,
-        'expiry': expiry,
-        'graph_status': _commit_graph_status(repo),
-        'shallow': _shallow(repo),
-    })
+    try:
+        lines = _rust_bridge.call('w14e_gom_report', {
+            'git_bin': git_executable(), 'repo': str(repo),
+            'expiry': expiry, 'env': git_policy_environment(),
+        })
+    except RuntimeError as error:
+        raise MaintenanceError(str(error)) from error
     for line in lines:
         print(line)
 
 
-def _apply(repo: Path, common: Path, expiry: str, *, fsck: bool,
-           emit=print) -> dict[str, int]:
-    _report_counts('before', _object_counts(repo), emit)
-    steps = [
-        ('pack-refs', ['pack-refs', '--all', '--prune']),
-        ('repack', ['repack', '-d', '-l', '-A', f'--unpack-unreachable={expiry}']),
-        ('prune', ['prune', f'--expire={expiry}']),
-        ('commit-graph', None if _shallow(repo) else ['commit-graph', 'write', '--reachable']),
-        ('verify', ['commit-graph', 'verify']),
-    ]
-    if fsck:
-        steps.append(('fsck', ['fsck', '--connectivity-only', '--no-dangling', '--no-progress']))
-    for name, arguments in steps:
-        started = time.monotonic()
-        if arguments is None:
-            removed = _remove_unused_commit_graph(common)
-            emit(f'{name}: shallow repository, removed unused {removed or "nothing"}')
-            continue
-        _git(repo, *arguments)
-        emit(f'{name}: ok in {time.monotonic() - started:.1f}s')
-    after = _object_counts(repo)
-    _report_counts('after', after, emit)
-    return after
-
-
-# ── When a pass is due ────────────────────────────────────────────────────
-#
-# Git's own thresholds say when objects need maintenance (gc.auto loose
-# objects, gc.autoPackLimit packs; Git's defaults apply when unset and 0
-# disables a criterion, exactly as for `git gc --auto`). What they miss is the
-# residue a pass must leave: unreachable objects newer than the expiry stay
-# loose, so a count above gc.auto would make every later delivery start a pass
-# that cannot remove them (the storm in GIT_WORKSPACE_GUARD.md). The record of
-# the last pass answers that: new loose objects beyond its residue are due at
-# once, and its residue is due when its expiry has passed.
-
-RECORD_NAME = 'tofu-maintenance.json'
-_GIT_DEFAULTS = {'gc.auto': 6700, 'gc.autoPackLimit': 50}
-_RUNNING: set[str] = set()
-_RUNNING_GUARD = threading.Lock()
+def _apply(repo: Path, common: Path, expiry: str, *, fsck: bool, emit=print) -> dict[str, int]:
+    try:
+        res = _rust_bridge.call('w14e_gom_apply', {
+            'git_bin': git_executable(), 'repo': str(repo), 'common': str(common),
+            'expiry': expiry, 'fsck': bool(fsck), 'env': git_policy_environment(),
+        })
+    except RuntimeError as error:
+        raise MaintenanceError(str(error)) from error
+    for line in res['lines']:
+        emit(line)
+    return res['after']
 
 
 def _git_threshold(repo: Path, name: str) -> int:
-    # git_policy_environment() forces gc.auto=0 for every child; read the
-    # repository's and the user's own configuration instead.
-    environment = {key: value for key, value in inherited_child_environment().items()
-                   if not key.startswith('GIT_')}
-    result = subprocess.run([git_executable(), '-C', str(repo), 'config', '--int', '--get', name],
-                            env=environment, text=True, capture_output=True, check=False)
-    value = result.stdout.strip()
-    return int(value) if result.returncode == 0 and value.lstrip('-').isdigit() \
-        else _GIT_DEFAULTS[name]
+    return int(_rust_bridge.call('w14e_gom_threshold', {
+        'git_bin': git_executable(), 'repo': str(repo), 'name': name,
+        'default': _GIT_DEFAULTS[name], 'env': inherited_child_environment(),
+    }))
 
 
 def read_record(common: Path) -> dict | None:
@@ -143,16 +95,13 @@ def read_record(common: Path) -> dict | None:
 def record_pass(common: Path, after: dict[str, int], expire_days: int, *,
                 now: float | None = None) -> None:
     _rust_bridge.call('gom_record_pass', {
-        'common_dir': str(common), 'after': after,
-        'expire_days': int(expire_days),
-        'now_s': float(time.time() if now is None else now),
-        'pid': os.getpid(),
+        'common_dir': str(common), 'after': after, 'expire_days': int(expire_days),
+        'now_s': float(time.time() if now is None else now), 'pid': os.getpid(),
     })
 
 
 def due_reason(counts: dict[str, int], record: dict | None, *, loose_limit: int,
                pack_limit: int, now: float) -> str:
-    """Why a pass is due now, or '' when it would only repeat the last one (Rust)."""
     return _rust_bridge.call('gom_due_reason', {
         'counts': counts, 'record': record, 'loose_limit': int(loose_limit),
         'pack_limit': int(pack_limit), 'now_s': float(now),
@@ -161,15 +110,8 @@ def due_reason(counts: dict[str, int], record: dict | None, *, loose_limit: int,
 
 
 def run_when_due(root: Path, *, expire_days: int = MINIMUM_EXPIRE_DAYS) -> bool:
-    """Start one background pass over ROOT's repository if one is due and none runs here.
-
-    Started by events (a delivery commit), never by a timer. A busy Git
-    metadata lease or a running ``git gc`` skips the pass; the next event
-    decides again. Returns whether a pass thread started.
-    """
     try:
-        common = Path(root, _git(Path(root), 'rev-parse', '--git-common-dir').stdout.strip())
-        common = common.resolve()
+        common = Path(root, _git(Path(root), 'rev-parse', '--git-common-dir').stdout.strip()).resolve()
     except (MaintenanceError, OSError):
         return False
     key = str(common)
@@ -193,14 +135,12 @@ def run_when_due(root: Path, *, expire_days: int = MINIMUM_EXPIRE_DAYS) -> bool:
                                emit=lambda line: logger.info('[GitMaintenance] %s', line))
             record_pass(common, after, expire_days)
         except WorkspaceBusyError:
-            logger.info('[GitMaintenance] %s: metadata lease busy; the next event decides again',
-                        root)
+            logger.info('[GitMaintenance] %s: metadata lease busy; the next event decides again', root)
         except Exception as error:
             logger.warning('[GitMaintenance] pass over %s failed: %s', root, error)
         finally:
             with _RUNNING_GUARD:
                 _RUNNING.discard(key)
 
-    threading.Thread(target=run, name=f'tofu-git-maintenance-{common.parent.name}',
-                     daemon=True).start()
+    threading.Thread(target=run, name=f'tofu-git-maintenance-{common.parent.name}', daemon=True).start()
     return True

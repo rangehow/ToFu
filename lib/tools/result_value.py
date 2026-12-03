@@ -13,6 +13,7 @@ from typing import Any
 
 from lib.log import get_logger
 from lib.tool_results.tool_result_query_contract import MEDIA_TYPE as MANIFEST_MEDIA_TYPE
+from lib.tools import _rust_bridge as _bridge
 INLINE_LIMIT = 1024 * 1024
 
 # Below the 16 MiB repository row limit, with headroom for manifest/quotas.
@@ -185,35 +186,30 @@ def capture_result(content: Any, *, execution_status=None, source_coverage=None)
     from lib.mcp.result_content import MCPToolResult
     status, coverage = execution_status or 'ok', source_coverage or 'unknown'
     if isinstance(content, MCPToolResult):
-        parts = []
-        refs = {m.get('sourceOrdinal'): m for m in content.media_refs if isinstance(m, dict)}
-        blocks = content.content_blocks
-        for ordinal, block in enumerate(blocks):
-            meta = {'sourceOrdinal': block.get('sourceOrdinal', ordinal)}
-            for key in ('uri', 'omittedCount', 'status', 'reason'):
-                if key in block:
-                    meta[key] = block[key]
-            if isinstance(block.get('text'), str):
-                parts.append(ResultPart('text', block['text'], metadata=tuple(meta.items())))
-            else:
-                media = refs.pop(meta['sourceOrdinal'], {})
-                meta.update({k: media[k] for k in ('view','sha256','byteSize','caption','status','reason') if k in media})
-                ref = media.get('mediaRef') or media.get('reference') or ''
-                if not ref: meta.update(status='unavailable', reason=block.get('reason') or 'unsupported_or_unretained_part')
-                parts.append(ResultPart('media', reference=ref, mime_type=media.get('mimeType',''), metadata=tuple(meta.items())))
-        structured = content.structured_json
-        if not blocks and not content.retention_error and structured is None:
-            text = content.document_text if content.document_text is not None else str(content)
-            if text: parts.append(ResultPart('text', text))
-        if structured is not None:
-            parts.append(ResultPart('json', structured if isinstance(structured,str) else json.dumps(structured, ensure_ascii=False)))
-        for media in refs.values():
-            meta = tuple((k,media[k]) for k in ('sourceOrdinal','view','sha256','byteSize','caption','status','reason') if k in media)
-            parts.append(ResultPart('media', reference=media.get('mediaRef') or media.get('reference',''), mime_type=media.get('mimeType',''), metadata=meta))
-        if content.retention_error and not parts:
-            parts.append(ResultPart('media', metadata=(('status','unavailable'),('reason','document_retention_limit'))))
-        return CapturedToolResult(tuple(parts), execution_status=execution_status or ('error' if content.is_error else 'ok'), source_coverage=coverage,
-            retention_coverage='partial' if content.retention_error or any(dict(p.metadata).get('status')=='unavailable' for p in parts) else 'complete')
+        res = _bridge.call(
+            'result_value_capture_mcp',
+            {
+                'content_blocks': list(content.content_blocks),
+                'media_refs': list(content.media_refs),
+                'structured_json': content.structured_json,
+                'document_text': content.document_text,
+                'fallback_str': str(content),
+                'is_error': bool(content.is_error),
+                'retention_error': content.retention_error,
+                'execution_status': execution_status,
+                'source_coverage': coverage,
+            },
+            sanitize=True,
+        )
+        parts = tuple(
+            ResultPart(p['kind'], p['text'], p['reference'], p['mime_type'],
+                       tuple((p.get('metadata') or {}).items()))
+            for p in res['parts']
+        )
+        return CapturedToolResult(
+            parts, execution_status=res['execution_status'],
+            source_coverage=res['source_coverage'], retention_coverage=res['retention_coverage'],
+        )
     if isinstance(content, dict) and (content.get('__screenshot__') or content.get('__batch_images__')):
         parts = [ResultPart('text', str(content.get('_text_fallback') or content.get('_text_content') or '[Image captured]'))]
         parts += [ResultPart('media', reference=r, mime_type='image/*') for r in content.get('_modelReplaySources',()) if isinstance(r,str)]
@@ -268,28 +264,11 @@ def posthook_result(content, hook):
     return TrustedResultText(projection, canonical=value, envelope=envelope)
 
 def _text_chunks(text: str):
-    """Slice on code-point boundaries without splitting a UTF-8 byte sequence.
-
-    Each chunk is the longest code-point prefix of the remaining text whose
-    UTF-8 encoding fits the chunk size, and at least one code point. The text
-    is encoded once; a cut backs off continuation bytes (``0b10xxxxxx``) to
-    the lead byte of the straddling code point.
-    """
-    data = text.encode('utf-8')
-    start, total = 0, len(data)
-    while total - start > _ARTIFACT_TEXT_CHUNK_BYTES:
-        end = start + _ARTIFACT_TEXT_CHUNK_BYTES
-        while end > start and data[end] & 0xC0 == 0x80:
-            end -= 1
-        if end == start:
-            # One code point is wider than the chunk size: it becomes a chunk.
-            end += 1
-            while end < total and data[end] & 0xC0 == 0x80:
-                end += 1
-        yield data[start:end].decode('utf-8')
-        start = end
-    if start < total:
-        yield data[start:].decode('utf-8')
+    """Slice on code-point boundaries without splitting a UTF-8 byte sequence."""
+    yield from _bridge.call(
+        'result_value_text_chunks',
+        {'text': text, 'max_chunk_bytes': _ARTIFACT_TEXT_CHUNK_BYTES},
+    )
 
 
 def persist_result(value, *, user_id, now_ms=None):

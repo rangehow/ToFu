@@ -196,17 +196,25 @@ def test_run_command_states_its_start_directory_and_no_persistent_shell():
 
 
 def test_batches_do_not_advertise_retired_admission_caps():
-    src = _src('lib/tools/project.py')
-    assert 'max 20 entries' not in src
-    assert 'max 30 per call' not in src
-    assert 'ignored in count_only mode' in src
+    import json
+    from lib.tools import project
+    blob = json.dumps(
+        [project.PROJECT_TOOL_SEARCH_FILES, project.PROJECT_TOOL_FIND,
+         project.PROJECT_TOOL_EDIT_FILE, project.READ_FILES_TOOL],
+        ensure_ascii=False,
+    )
+    assert 'max 20 entries' not in blob
+    assert 'max 30 per call' not in blob
+    assert 'ignored in count_only mode' in blob
 
 
 def test_browser_doc_fixes():
-    src = _src('lib/tools/browser.py')
-    assert 'fullPage=false' not in src, 'must use the real param name full_page'
-    assert 'full_page=false' in src
-    assert 'time.sleep()' not in src, 'no bogus Python time.sleep reference'
+    import json
+    from lib.tools import browser
+    blob = json.dumps(browser.BROWSER_TOOLS, ensure_ascii=False)
+    assert 'fullPage=false' not in blob, 'must use the real param name full_page'
+    assert 'full_page=false' in blob
+    assert 'time.sleep()' not in blob, 'no bogus Python time.sleep reference'
 
 
 def test_project_brain_model_tools_are_retired():

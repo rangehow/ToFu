@@ -635,6 +635,9 @@ pub fn search_tool_schema(domains: &[Value]) -> ToolsResult<Value> {
 
 /// Return one of the static tool modules or helper schemas by key.
 pub fn static_module_catalog(module: &str) -> ToolsResult<Value> {
+    if module == "retained_agents" {
+        return crate::retained_agents::catalog();
+    }
     let static_mods = parse_json(STATIC_MODULES_JSON, "static_modules")?;
     static_mods
         .get(module)

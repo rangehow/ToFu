@@ -1417,7 +1417,8 @@ mod normalize {
         "channel",
         "forwardedFrom",
     ];
-    const FORWARDED_FROM_FIELDS: &[&str] = &["conversationId", "turnId", "steerId", "instructionId"];
+    const FORWARDED_FROM_FIELDS: &[&str] =
+        &["conversationId", "turnId", "steerId", "instructionId", "questionId", "question", "excerpt"];
     const COMPACTION_FIELDS: &[&str] = &[
         "blockId",
         "archiveId",

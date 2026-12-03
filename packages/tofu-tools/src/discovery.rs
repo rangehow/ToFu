@@ -136,6 +136,23 @@ pub const CAPABILITY_SEARCH_CONCEPTS: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// Return the shared capability-search vocabulary once.
+pub fn capability_search_concepts() -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    for (group, concepts) in CAPABILITY_SEARCH_CONCEPTS {
+        out.insert(
+            (*group).to_string(),
+            serde_json::Value::Array(
+                concepts
+                    .iter()
+                    .map(|concept| serde_json::Value::String((*concept).to_string()))
+                    .collect(),
+            ),
+        );
+    }
+    serde_json::Value::Object(out)
+}
+
 pub fn route_capability_aliases(group: &str) -> Vec<String> {
     let concepts: &[&str] = match group {
         "image" => &["image"],

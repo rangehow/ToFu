@@ -19,9 +19,6 @@ _SIGNAL = CONTRACT['$defs']['watchdogSignal']['properties']
 _RESOLUTION_LIMIT = _SIGNAL['resolution']['anyOf'][0]['maxLength']
 _DEAD_HOLDERS_RESOLUTION = ('Closed: every process that reported this episode has exited, so no quota watch '
                             'still observes it.')
-_ORPHAN_RESOLUTION = ('Superseded: no open quota alert holds this signal. The process that reported it exited '
-                      'before its episode closed, or it predates the per-lane alert record, so no quota watch '
-                      'still observes it; a new rejection of held rounds opens a new signal.')
 
 
 def _dead(holder: str) -> bool:
@@ -182,48 +179,41 @@ def lane_unroutable(owner: int, alert: Mapping, *, repository=None, key_enabled=
         return None
 
 
-def _superseded_resolution(alert: Mapping, reason: str) -> str:
-    return str(_rust('router.watchdog.quota.superseded_resolution', {
-        'alert': dict(alert), 'reason': reason,
-    })['resolution'])
-
-
 def settle_quota_alerts(owner: int, *, client=None, unroutable=lane_unroutable) -> list[str]:
     try:
         lanes = _QuotaLanes(owner, client)
         signals = FaultSignals(owner, client=client)
-        resolved = []
+        alerts = []
         for alert in lanes.open_page():
-            if all(_dead(holder) for holder in alert['holders']):
-                resolution = _DEAD_HOLDERS_RESOLUTION
-            else:
-                reason = unroutable(owner, alert)
-                if reason is None:
-                    continue
-                resolution = _superseded_resolution(alert, reason)
+            dead = all(_dead(holder) for holder in alert['holders'])
+            reason = None if dead else unroutable(owner, alert)
+            alerts.append({'alert': alert, 'all_dead': dead, 'unroutable_reason': reason})
+        plan = _rust('router.watchdog.quota.settlement_plan', {'alerts': alerts})
+        resolved = []
+        for item in plan['close']:
+            identity = item['identity']
 
-            def closed(current, identity=alert['identity']):
+            def closed(current, identity=identity):
                 if current is None or current['state'] != 'open' or current['identity'] != identity:
                     return None, None
                 return {**current, 'state': 'closed', 'holders': []}, identity
 
-            _alert, identity = lanes.update(alert['lane'], closed)
+            _alert, identity = lanes.update(item['lane'], closed)
             if identity is not None:
-                _resolve(owner, identity, resolution, client)
+                _resolve(owner, identity, item['resolution'], client)
                 resolved.append(signals.signal_id('quota', identity))
-
-        orphans, cursor = [], None
+        open_quota, cursor = [], None
         while True:
             page = signals.open_page(cursor)
-            orphans += [signal['signalId'] for signal in page['signals'] if signal['source'] == 'quota']
+            open_quota += [signal['signalId'] for signal in page['signals'] if signal['source'] == 'quota']
             cursor = page['next_cursor']
             if cursor is None:
                 break
         held = {signals.signal_id('quota', alert['identity']) for alert in lanes.open_page()}
-        orphans = [signal_id for signal_id in orphans if signal_id not in held]
+        orphans = [signal_id for signal_id in open_quota if signal_id not in held]
         if orphans:
             by = {'resolved_by': 'producer'} if 'resolvedBy' in _SIGNAL else {}
-            signals.resolve(orphans, _ORPHAN_RESOLUTION[:_RESOLUTION_LIMIT], **by)
+            signals.resolve(orphans, plan['orphan_resolution'][:_RESOLUTION_LIMIT], **by)
         return resolved + orphans
     except Exception:
         logger.warning('[RouterWatchdog] quota alert settlement failed owner=%s', owner, exc_info=True)

@@ -19,37 +19,40 @@ DISPLAY_TEXT_ELLIPSIS = "…"
 
 _PROVIDER_OMITTED_TOOL_FIELDS = frozenset({"decoded_result_schema"})
 
+# Declaration tables are owned by `tofu_tools::contracts` and fetched once here;
+# tests and callers keep the same Python names without a second source of truth.
+_CONTRACT_TABLES = _bridge.call('contract_tables', {})
+
+
+@dataclass(frozen=True)
+class ArgumentAlternatives:
+    """A choice between optional arguments, enforced at admission."""
+
+    names: tuple[str, ...]
+    exactly_one: bool
+    next_action: str
+
+
 RETIRED_ARGUMENTS: dict[str, frozenset[str]] = {
-    "execute": frozenset({"execution"}),
-    "search_memories": frozenset({"top_k"}),
-    "search_skills": frozenset({"limit"}),
-    "read_tool_artifact": frozenset({"limit"}),
-    "search_tool_artifact": frozenset({"limit"}),
-    "edit_file": frozenset({"atomic"}),
-    "timer_create": frozenset({"poll_interval"}),
+    name: frozenset(values)
+    for name, values in _CONTRACT_TABLES['retired_arguments'].items()
 }
-
 NEVER_CLAMP_PARAMS: dict[str, frozenset[str]] = {
-    "get_conversation": frozenset({"before"}),
-    "update_task_progress": frozenset({"expected_revision"}),
-    "dispatch_project_assignment": frozenset({"expected_revision"}),
-    "review_project_work": frozenset({"result_revision", "acceptance_results"}),
-    "delegate_project_work": frozenset({
-        "max_tokens", "max_model_requests", "max_tool_calls",
-        "dependencies", "rework_of",
-    }),
+    name: frozenset(values)
+    for name, values in _CONTRACT_TABLES['never_clamp_params'].items()
 }
-
 DISPLAY_TEXT_PARAMS: dict[str, frozenset[str]] = {
-    "create_conversation": frozenset({"title"}),
-    "delegate_project_work": frozenset({"title"}),
-    "edit_file": frozenset({"description"}),
-    "report_to_user": frozenset({"title"}),
+    name: frozenset(values)
+    for name, values in _CONTRACT_TABLES['display_text_params'].items()
 }
-
 LONG_CONTENT_PARAMS: dict[str, frozenset[str]] = {
-    "report_to_user": frozenset({"message"}),
-    "send_project_message": frozenset({"content"}),
+    name: frozenset(values)
+    for name, values in _CONTRACT_TABLES['long_content_params'].items()
+}
+ARGUMENT_ALTERNATIVES: dict[str, ArgumentAlternatives] = {
+    name: ArgumentAlternatives(
+        tuple(rule['names']), bool(rule['exactly_one']), str(rule['next_action']))
+    for name, rule in _CONTRACT_TABLES['argument_alternatives'].items()
 }
 
 
@@ -444,65 +447,6 @@ def validate_tool_arguments_from_documents(
             strict=True,
         )
     )
-
-
-@dataclass(frozen=True)
-class ArgumentAlternatives:
-    """A choice between optional arguments, enforced at admission."""
-
-    names: tuple[str, ...]
-    exactly_one: bool
-    next_action: str
-
-
-ARGUMENT_ALTERNATIVES: dict[str, ArgumentAlternatives] = {
-    "execute": ArgumentAlternatives(
-        ("input", "calls"), exactly_one=True,
-        next_action="Provide either raw input or a JSON calls batch, never both."),
-    "update_task_progress": ArgumentAlternatives(
-        ("changes", "tasks", "read"), exactly_one=True,
-        next_action=("Pass changes for a patch, tasks with summary for replacement, "
-                     "or read={} to inspect without writing.")),
-    "browser_preview_page": ArgumentAlternatives(
-        ("path", "url"), exactly_one=True,
-        next_action=(
-            "Pass path for a project .html file, or url for an HTTP(S) page.")),
-    "timer_create": ArgumentAlternatives(
-        ("check_instruction", "condition_command"), exactly_one=False,
-        next_action=(
-            "Add check_instruction (model-judged readiness), "
-            "condition_command (shell predicate), or both.")),
-    "browser_download_url_to_server": ArgumentAlternatives(
-        ("url", "text", "selector"), exactly_one=False,
-        next_action=(
-            "Pass the exact HTTP(S) file url, or text/selector naming a "
-            "download link on the open page.")),
-    "read_files": ArgumentAlternatives(
-        ("path", "reads"), exactly_one=False,
-        next_action=(
-            "Pass path for one file, or reads with one "
-            "{path, start_line?, end_line?} entry per file.")),
-    "search_files": ArgumentAlternatives(
-        ("pattern", "searches"), exactly_one=False,
-        next_action=(
-            "Pass pattern for one search, or searches with one "
-            "{pattern, path?} entry per operation.")),
-    "find_files": ArgumentAlternatives(
-        ("pattern", "searches"), exactly_one=False,
-        next_action=(
-            "Pass pattern for one find, or searches with one "
-            "{pattern, path?} entry per operation.")),
-    "channel_read": ArgumentAlternatives(
-        ("thread", "event_id"), exactly_one=True,
-        next_action=(
-            "Pass thread (for example dx:gid:123) for a page of its events, "
-            "or event_id for one event with its full text.")),
-    "search_memories": ArgumentAlternatives(
-        ("query", "memory_id"), exactly_one=True,
-        next_action=(
-            "Pass query to search (mode=owner for what Tofu knows about the "
-            "owner), or memory_id to open one item and why it is believed.")),
-}
 
 
 def check_argument_alternatives(tool_name: str, value: Any) -> None:

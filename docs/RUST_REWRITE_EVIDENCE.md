@@ -2580,6 +2580,28 @@ fallback until their cutovers delete them.
 | Durable task-event I/O (`lib/tasks_pkg/event_log.py`: `read_events` pagination/cursor/envelope filtering, `read_event_bounds` normalization, `has_terminal_event` probe, append input/fence validation, batch/fallback payloads, stale rejection handling and event-batcher pending payload/byte accounting, batch planning, response classification, prefix/barrier failure state, storage request-frame construction, committed-event envelope parsing and response protocol/correlation/error classification and one-attempt orchestration with timeout/OSError mapping, and native send/receive framing over a real loopback socket and the retry/deadline replay loop) | `packages/tofu-event-log` (PyO3) | Python keeps the session pool/transport callbacks, batcher thread/queue/spill, logger, `EventFormatError` policy and the `_python_*` oracles | native parity (132) |
 | Turn projection helpers (`lib/turn_lifecycle.py`: delta text, preview, injection lanes, provenance, progress classification, steer folding and committed authors, file-change blocks/undo, batch-progress folding, plain-dict row transforms, `_derive_history_rows` orchestration, `_task_projection` base + injection/file/API-round tail, evidence/payload/patch builders, storage-free projection state, frame-failure classification/abort stamping, projection-frame decisions, batch-entry preparation, chunk state machine, durable-row reconciliation and the retry/bisection loop) | `packages/tofu-turn-lifecycle` (PyO3) | Cost, timeline, trace, stable segments, storage calls/durable reads and the event-store oracle stay Python; native `DerivedRows` owns the row memo | `cargo test` (1); native parity (262) |
 
+Durable task-manager and event-delivery planners (2026-12-03). The
+`tofu-tasks-handlers` manager domain now owns the ordered-event envelope and
+phase transition (`prepare_ordered_event`), transport-wait beat dedupe and
+phase composition (`advance_transport_wait_beat`), the complete checkpoint
+witness/CAS conflict/transient retry table (`evaluate_checkpoint_witness`,
+`classify_checkpoint_storage_error`), terminal
+result diagnostics (`classify_terminal_result_diagnostic`), registration base
+fields and routed model resolution (`build_initial_task_fields`,
+`resolve_routed_model_id`), and partial checkpoint admission
+(`plan_partial_checkpoint`). New Wave 24 planners own re-adoption sequence
+reconciliation and retired-frame withholding (`plan_readopt`,
+`plan_withheld_event`), Turn-event append outcomes
+(`plan_terminal_event_outcome`), terminal heavy-state/tool-graph release
+(`plan_heavy_task_release`, `plan_terminal_tool_release`), delivery queue merge
+and run claims (`plan_delivery_submit`, `plan_delivery_run`), event retention
+page/tier admission (`event_log.plan_prune_page`,
+`event_log.plan_retention_next`) and recovery-row folding
+(`fold_recovery_rows`). Python keeps the task/lane containers, storage client
+calls, batcher/coordinator threads, process-local signalling and callbacks.
+`cargo test -p tofu-tasks-handlers` (80); Python manager/event/delivery suites
+including `tests/tasks_pkg/test_manager_events_native.py`.
+
 Desktop bridge cutover (2026-11-30): the last stateful owner behind
 `/api/desktop/poll` moved from Python dictionaries to `packages/tofu-desktop`.
 `DesktopEngine` owns the agent registry and liveness window, last poll,
@@ -2675,7 +2697,7 @@ it, so a generated copy would drift).
 | Keepalive/liveness sweep, idle parking, `tools/list_changed`, reconnects and the breaker, first-connect retry, shutdown disposal, discover-first negotiation | `bridge/lifecycle.rs`, `rmcp_session.rs` (`ServerMessages` client handler) | `_keepalive_loop`, `_probe_liveness`, `_park_idle_stdio_server`, `_handle_server_message`, `_reconnect_server`, `_breaker_*`, `_disconnect_one` |
 | Credential probes, renewal, follow-up notice/replay, browser credential learning | `health_probe.rs`, `browser_credentials.rs`, `bridge/credentials.rs` | `health_probe.py`, `browser_credentials.py`, `_run_cred_probe`, `_renew_expired_credential`, `_credential_followup` |
 | Launcher install and vendored launch, pre-warm markers, npx reconciliation | `launcher.rs`, `vendor.rs` | `client/_install.py`, `client/_vendor.py`, `vendored.py` |
-| Tool search, progressive disclosure, connector guidance, edition filter, catalog projections | `tool_search.rs`, `progressive.rs`, `connector_guidance.rs`, `registry.rs`, `bridge/catalog.rs`, `generated_pyunicode.rs` (CPython casefold/`\w`, `scripts/gen_pyunicode.py --check`) | `tool_search.py`, `progressive.py`, `connector_guidance.py`, `registry.is_opensource_build` |
+| Tool search, progressive disclosure, connector guidance, edition filter, catalog projections | `tool_search.rs`, `progressive.rs`, `connector_guidance.rs`, `registry.rs`, `bridge/catalog.rs`, `generated_pyunicode.rs` (CPython casefold/`\w`, `scripts/gen_pyunicode.py --check`); `tofu-mcp-and-tooling` `search_and_progressive.rs` (`mcp_select_active_tool_names`: term scoring, phrase boosts, fallback, bundle/dependency expansion) | `tool_search.py`, `progressive.py`, `connector_guidance.py`, `registry.is_opensource_build` |
 | Upstream updates | `updates.rs` | `updates.py` |
 | Streamable HTTP and registry fetches through the shared network authority | `network.rs` (`RoutedHttpClient`, rmcp's `StreamableHttpClient`) | `lib/http_transport/outbound_*.py` routing transports |
 
@@ -3509,3 +3531,42 @@ Rust (they belong to the Coordinator, scheduler and swarm owners).
 `pd_*` op has a Rust route, and a stale daemon names its rebuild);
 the 208-test admission/recovery/repository/wake joint suite and the scope /
 executor / restart suites pass against a freshly built daemon.
+
+## Phase 5 leaf: tools bridge retirement (Wave 29)
+
+**Problem:** after the registry/gateway/artifact cutover, `lib/tools` still held
+small duplicated policy owners beside their Rust equivalents: contract
+declaration tables, the retained-agent schemas, Hope queue validation/refusal,
+program-result budget arithmetic, the private compiled-JavaScript cache, the
+interruption-observation rule, and the capability-search vocabulary. Each was
+cold-path logic whose Rust owner already existed or could be added without
+moving Python object models or live subprocess ownership.
+
+**Decision:** those owners now live in `packages/tofu-tools`:
+`contracts::contract_tables`, `retained_agents`, `hope_queue`, the
+`programmatic` budget operations, `javascript_cache`, `effect_interruption`,
+`validate_custom_tool_specs`, and `discovery::capability_search_concepts`.
+Python keeps transport/OS glue only: file reads, `Popen`/threads, Wasmtime
+objects, tokenizer callbacks, task-dict identity, and the pinned-helper CLI
+argument/file walk. The Hope helper is still a frozen stdlib-shaped script, but
+its policy decisions cross the same JSON-lines bridge as the rest of the tool
+surface; the launcher bakes the repo root into the pinned launch.
+
+**Alternatives rejected:** keeping a second Python table/validator (drift and
+two admission truths), moving live subprocesses or Wasmtime handles into the
+daemon (breaks caller-owned descriptors and exception locality), and replacing
+the pinned helper with an unfrozen import of `lib` (a later checkout could
+change the guard under a running shell).
+
+**Verification:** `cargo test --locked --offline` in `packages/tofu-tools`
+(56 passed after the cache addition; see the lane commits for each increment),
+`tests/tools/test_custom_tool_isolation.py` (60 passed),
+`tests/tools/test_hope_queue_policy.py` and
+`tests/project_mod/test_hope_queue_command_guard.py` (19 passed),
+`tests/tools/test_javascript_compiled_module.py` (7 passed),
+`tests/tools/test_canonical_tool_result_pipeline.py` (25 passed),
+`tests/tools/test_tool_inventory.py` plus
+`test_tool_registry_write_partition_ssot.py` (68 passed), retained-agent and
+provider-schema suites (54 passed), and the interruption-receipt suite (18
+unit cases passed before its storage fixture required the compiled
+`tofu-sql-authority` binary, which this checkout does not provide).

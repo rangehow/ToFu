@@ -97,13 +97,12 @@ def recover_stale_tasks_on_startup(
     reason = _interruption_reason(prev_shutdown)
     recovered_tasks = 0
     conversation_ids: list[str] = []
-    seen_conversations: set[str] = set()
     recovered_rows: list[dict[str, str]] = []
     cursor = ""
 
     # Each storage command is a bounded transaction. The hard round cap is a
     # corruption guard, not a normal pagination limit.
-    for _round in range(256):
+    for round_index in range(256):
         payload = {"interrupted_reason": reason}
         if cursor:
             payload["after_key"] = cursor
@@ -113,23 +112,25 @@ def recover_stale_tasks_on_startup(
             None,
             deadline=30.0,
         )
-        rows = list((result or {}).get("recovered") or [])
-        recovered_tasks += len(rows)
-        for row in rows:
-            conversation_id = str(row.get("conversationId") or "")
-            if conversation_id and conversation_id not in seen_conversations:
-                seen_conversations.add(conversation_id)
-                conversation_ids.append(conversation_id)
-                recovered_rows.append({"taskId": str(row.get("taskId") or ""),
-                                       "conversationId": conversation_id})
-        if not (result or {}).get("remaining"):
+        folded = _rust_bridge.call(
+            "manager.fold_recovery_rows",
+            {
+                "result": result if isinstance(result, dict) else None,
+                "cursor": cursor,
+                "recovered_tasks": recovered_tasks,
+                "conversation_ids": conversation_ids,
+                "recovered_rows": recovered_rows,
+                "round_index": round_index,
+                "max_rounds": 256,
+            },
+            sanitize=True,
+        )
+        recovered_tasks = folded["recovered_tasks"]
+        conversation_ids = folded["conversation_ids"]
+        recovered_rows = folded["recovered_rows"]
+        if folded["done"]:
             break
-        next_cursor = str((result or {}).get("nextKey") or "")
-        if not next_cursor or next_cursor == cursor:
-            raise RuntimeError("Task-result recovery cursor did not advance")
-        cursor = next_cursor
-    else:
-        raise RuntimeError("Task-result recovery exceeded its bounded round cap")
+        cursor = folded["next_cursor"]
 
     if recovered_attempts or recovered_tasks:
         logger.warning(

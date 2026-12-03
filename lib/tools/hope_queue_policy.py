@@ -1,12 +1,16 @@
 """Owner off-limits Hope queues and the run_command CLI guard.
 
-This module is deliberately standard-library only: ``hope_queue_policy_launcher``
-spawns it as a pinned, isolated helper in agent shells, while the MCP host uses
-its constants and path helper. The Global Router owns the JSON file named by
-``TOFU_HOPE_QUEUE_POLICY`` (the host computes its path from owner identity).
-Every check reads it again. Missing, unparsable, or unnamed files fall back to
-exactly the v1 ``m17`` entry; they never disable that entry and never refuse
-all submissions. A refusal names both the file and the matching entry id.
+``hope_queue_policy_launcher`` spawns this file as a pinned, isolated helper in
+agent shells; the MCP host and tests import it directly. Policy validation,
+`.hope` queue extraction, project scoping and refusal rendering are owned by
+pure-Rust ``tofu_tools::hope_queue``; this module keeps only the CLI/file
+transport and the typed Python surface.
+
+The Global Router owns the JSON file named by ``TOFU_HOPE_QUEUE_POLICY`` (the
+host computes its path from owner identity). Every check reads it again.
+Missing, unparsable, or unnamed files fall back to exactly the v1 ``m17`` entry;
+they never disable that entry and never refuse all submissions. A refusal names
+both the file and the matching entry id.
 
 Contract: ``contracts/hope_queue_policy_v1.schema.json``.
 """
@@ -15,7 +19,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import stat
 import sys
 import xml.etree.ElementTree as ET
@@ -23,22 +26,31 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+
+def _root_from_argv(argv: list[str]) -> str:
+    """Locate the repo root baked into a pinned helper launch, before importing lib."""
+    for index, arg in enumerate(argv):
+        if arg == '--root' and index + 1 < len(argv):
+            return argv[index + 1]
+        if arg.startswith('--root='):
+            return arg.split('=', 1)[1]
+    return ''
+
+
+_ROOT = _root_from_argv(sys.argv) if __name__ == '__main__' else ''
+if _ROOT and _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from lib.tools import _rust_bridge as _bridge  # noqa: E402 - after helper bootstrap
+
 POLICY_ENV = 'TOFU_HOPE_QUEUE_POLICY'
 POLICY_FILENAME = 'HOPE_QUEUE_POLICY.json'
 CAPABILITY = 'tofu/queue-policy'
 PROJECT_META = 'tofu/project'
-DEFAULT_ENTRIES = ({
-    'id': 'm17',
-    'queue': 'root.hldy_training_cluster.your-user.h910c_m17_public',
-    'since': '2026-11-13T11:01+08:00',
-    'reason': 'queue admin 杨睿 asked for release; owner decision',
-},)
+DEFAULT_ENTRIES = tuple(_bridge.call('hope_queue_default_entries', {}))
 BYTE_LIMIT = 65536
-_REQUIRED = ('id', 'queue', 'since', 'reason')
-_ENTRY_KEYS = frozenset({*_REQUIRED, 'projects'})
-_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
-_QUEUE = re.compile(r'[A-Za-z0-9_.-]{1,256}')
 _QUEUE_KEYS = frozenset({'queue', 'afo.app.queue'})
+_Invalid = ValueError
 
 
 @dataclass(frozen=True)
@@ -58,11 +70,24 @@ class Policy:
         return f'built-in default (owner policy {self.path or "file"} {self.default_reason})'
 
     def applicable(self, project: Optional[str]) -> list[dict[str, Any]]:
-        return [entry for entry in self.entries if _applies(entry, project)]
-
-
-class _Invalid(ValueError):
-    pass
+        if not project:
+            return list(self.entries)
+        canonical_project = _canonical(project)
+        canonical_projects = []
+        for entry in self.entries:
+            projects = entry.get('projects')
+            canonical_projects.append(
+                [_canonical(str(path)) for path in projects] if projects else None)
+        return list(_bridge.call(
+            'hope_queue_applicable_entries',
+            {
+                'entries': list(self.entries),
+                'project': str(project),
+                'canonical_project': canonical_project,
+                'canonical_projects': canonical_projects,
+            },
+            sanitize=True,
+        ))
 
 
 def _no_duplicates(pairs):
@@ -75,36 +100,8 @@ def _no_duplicates(pairs):
 
 
 def _validated(document: Any) -> tuple[dict[str, Any], ...]:
-    if not isinstance(document, dict) or set(document) - {'$schema', 'version', 'off_limits'}:
-        raise _Invalid('top level must hold only version and off_limits')
-    if type(document.get('version')) is not int or document['version'] != 1:
-        raise _Invalid('version must be 1')
-    entries = document.get('off_limits')
-    if not isinstance(entries, list):
-        raise _Invalid('off_limits must be a list')
-    seen = set()
-    for index, entry in enumerate(entries):
-        where = f'off_limits[{index}]'
-        if not isinstance(entry, dict) or set(entry) - _ENTRY_KEYS:
-            raise _Invalid(f'{where} must hold only {sorted(_ENTRY_KEYS)}')
-        if not isinstance(entry.get('id'), str) or not _ID.fullmatch(entry['id']):
-            raise _Invalid(f'{where}.id is missing or malformed')
-        if entry['id'] in seen:
-            raise _Invalid(f'{where}.id repeats')
-        seen.add(entry['id'])
-        if not isinstance(entry.get('queue'), str) or not _QUEUE.fullmatch(entry['queue']):
-            raise _Invalid(f'{where}.queue is missing or malformed')
-        for key in ('since', 'reason'):
-            if not isinstance(entry.get(key), str) or not entry[key].strip():
-                raise _Invalid(f'{where}.{key} is required')
-        projects = entry.get('projects')
-        if projects is not None and (
-                not isinstance(projects, list) or not projects
-                or len(set(map(str, projects))) != len(projects)
-                or not all(isinstance(p, str) and p.startswith('/') and '\0' not in p
-                           for p in projects)):
-            raise _Invalid(f'{where}.projects must be a non-empty list of distinct absolute paths')
-    return tuple(entries)
+    return tuple(_bridge.call(
+        'hope_queue_validate_document', {'document': document}, sanitize=True))
 
 
 def load_policy(path: str) -> Policy:
@@ -138,46 +135,11 @@ def _read(path: str):
 
 
 def queues_in_conf(text: Any) -> list[str]:
-    found = []
-    if not isinstance(text, str):
-        return found
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped[0] in '#;[':
-            continue
-        match = re.match(r'([^=:]+?)\s*[=:]\s*(.*)$', stripped)
-        if not match or match.group(1).strip().lower() not in _QUEUE_KEYS:
-            continue
-        value = match.group(2).strip().strip("'\"").strip()
-        if value and value not in found:
-            found.append(value)
-    return found
+    return list(_bridge.call('hope_queue_queues_in_conf', {'text': text}, sanitize=True))
 
 
 def _canonical(path: str) -> str:
     return os.path.realpath(os.path.normpath(path))
-
-
-def _applies(entry: dict[str, Any], project: Optional[str]) -> bool:
-    projects = entry.get('projects')
-    if not projects or not project:
-        return True
-    caller = _canonical(project)
-    return any(_canonical(listed) == caller for listed in projects)
-
-
-def _same_queue(listed: str, queue: str) -> bool:
-    if listed == queue:
-        return True
-    if '.' not in listed or '.' not in queue:
-        return listed.rsplit('.', 1)[-1] == queue.rsplit('.', 1)[-1]
-    return False
-
-
-def _refusal(policy: Policy, code: str, error: str) -> dict[str, Any]:
-    return {'ok': False, 'error_code': code, 'stage': 'queue_policy', 'error': error,
-            'policy_path': policy.path, 'policy_source': policy.source,
-            'submitted': False, 'retryable': False, 'safe_to_retry': False}
 
 
 def refusal(queues: Iterable[Any], *, conf_unknown: bool = False,
@@ -185,28 +147,18 @@ def refusal(queues: Iterable[Any], *, conf_unknown: bool = False,
     """Return a typed refusal, or None when the request may proceed."""
     policy = policy or load_policy('')
     applicable = policy.applicable(project)
-    for queue in queues:
-        queue = str(queue or '').strip().strip("'\"").strip()
-        if not queue:
-            continue
-        for entry in applicable:
-            if _same_queue(entry['queue'], queue):
-                out = _refusal(policy, 'queue_off_limits', (
-                    f"Queue {queue} is off-limits by entry {entry['id']!r} of the "
-                    f"{policy.described}: {entry['reason'].strip()} (since {entry['since']}). "
-                    'No job was submitted; choose another queue in the .hope config.'))
-                out['queue'] = queue
-                out['policy_entry'] = {key: entry[key] for key in
-                                       ('id', 'queue', 'projects', 'since', 'reason')
-                                       if key in entry}
-                return out
-    if conf_unknown and applicable:
-        return _refusal(policy, 'queue_policy_unresolved', (
-            'This submission does not carry its .hope body, so its queue cannot be checked '
-            f"against entries {', '.join(repr(entry['id']) for entry in applicable)} of the "
-            f'{policy.described}. No job was submitted; submit with the .hope body '
-            '(submit_job, or a rerun/clone with hopeConf).'))
-    return None
+    return _bridge.call(
+        'hope_queue_refusal',
+        {
+            'applicable': applicable,
+            'queues': [str(queue or '') for queue in queues],
+            'conf_unknown': bool(conf_unknown),
+            'policy_path': policy.path,
+            'policy_source': policy.source,
+            'policy_described': policy.described,
+        },
+        sanitize=True,
+    )
 
 
 # ── CLI request parsing ──────────────────────────────────────────────────
@@ -349,6 +301,7 @@ def _exec(real: str, argv: list[str]) -> None:
 def main(argv: Optional[list[str]] = None) -> int:
     """Pinned shim entry point: check the current submission, else exec real CLI."""
     parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--root', default='')
     parser.add_argument('--policy', default='')
     parser.add_argument('--project', default='')
     parser.add_argument('--real', required=True)

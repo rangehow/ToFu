@@ -12,6 +12,7 @@ pub mod executor;
 pub mod handlers;
 pub mod llm_fallback;
 pub mod manager;
+pub mod manager_events;
 pub mod manager_ops;
 pub mod pipeline_ops;
 pub mod rpc;

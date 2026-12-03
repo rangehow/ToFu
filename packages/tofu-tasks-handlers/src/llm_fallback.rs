@@ -774,10 +774,25 @@ pub fn build_model_switch_plan(
         )
     };
     let bounded_reason = bounded_str(reason, 300);
+    let mut phase_kwargs = Map::new();
+    phase_kwargs.insert("detail".to_string(), Value::String(phase_detail.clone()));
+    if let Some(ref pk) = phase_key {
+        phase_kwargs.insert("detailKey".to_string(), Value::String(pk.clone()));
+    }
+    if let Some(ref pa) = phase_args {
+        phase_kwargs.insert("detailArgs".to_string(), pa.clone());
+    }
     json!({
         "phaseDetail": phase_detail,
         "phaseDetailKey": phase_key,
         "phaseDetailArgs": phase_args,
+        "phaseKwargs": Value::Object(phase_kwargs),
+        "eventKwargs": {
+            "fallbackModel": destination,
+            "fallbackFrom": source,
+            "fallbackKind": kind,
+            "fallbackReason": bounded_reason,
+        },
         "fallbackReason": bounded_reason,
         "stamps": {
             "_fallback_model": destination,

@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import hashlib
 import json
 import os
 import platform
@@ -53,8 +52,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_PROJECT_ROOT = _REPO_ROOT
 sys.path.insert(0, str(_PROJECT_ROOT))
+
+
+def _call_rust(op: str, payload: dict[str, Any]) -> Any:
+    if str(_REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT))
+    from tofu_db import _ops_rust_bridge
+    return _ops_rust_bridge.call(f'scripts.tofudb_bench.{op}', payload)
+
 
 from scripts.tofudb_v2_client import (  # noqa: E402
     StorageV2Error,
@@ -83,32 +91,20 @@ MIB = 1024 * 1024
 def _mount_type(path: Path) -> str:
     """Return the filesystem type for the longest /proc/mounts prefix."""
     target = os.path.realpath(str(path))
-    best_mount = ''
-    best_type = 'unknown'
     try:
         with open('/proc/mounts', encoding='utf-8') as handle:
-            for line in handle:
-                parts = line.split()
-                if len(parts) < 3:
-                    continue
-                mount_point = parts[1].replace('\\040', ' ')
-                if (target == mount_point or target.startswith(mount_point.rstrip('/') + '/')) and len(mount_point) > len(best_mount):
-                    best_mount = mount_point
-                    best_type = parts[2]
+            text = handle.read()
     except OSError:
-        pass
-    return best_type
+        return 'unknown'
+    return _call_rust('parse_proc_mounts', {'text': text, 'target': target})
 
 
 def _memory_total_bytes() -> int | None:
     try:
         with open('/proc/meminfo', encoding='utf-8') as handle:
-            for line in handle:
-                if line.startswith('MemTotal:'):
-                    return int(line.split()[1]) * 1024
+            return _call_rust('parse_proc_kb', {'text': handle.read(), 'prefix': 'MemTotal:'})
     except OSError:
-        pass
-    return None
+        return None
 
 
 def _git_commit() -> str:
@@ -126,12 +122,9 @@ def _git_commit() -> str:
 def _proc_rss_bytes(pid: int) -> int | None:
     try:
         with open(f'/proc/{pid}/status', encoding='utf-8') as handle:
-            for line in handle:
-                if line.startswith('VmRSS:'):
-                    return int(line.split()[1]) * 1024
+            return _call_rust('parse_proc_kb', {'text': handle.read(), 'prefix': 'VmRSS:'})
     except OSError:
-        pass
-    return None
+        return None
 
 
 def _proc_fd_count(pid: int) -> int | None:
@@ -162,8 +155,7 @@ def _content_block(label: str) -> str:
     with _CONTENT_CACHE_LOCK:
         block = _CONTENT_BLOCK_CACHE.get(label)
         if block is None:
-            digest = hashlib.sha256(f'tofudb-bench:{label}'.encode()).hexdigest()
-            block = (digest * 1024)[:64 * KIB]
+            block = _call_rust('content_block', {'label': label})
             _CONTENT_BLOCK_CACHE[label] = block
         return block
 
@@ -171,8 +163,7 @@ def _content_block(label: str) -> str:
 def sized_content(label: str, size_bytes: int) -> str:
     """Deterministic ASCII document of exactly ``size_bytes`` characters."""
     block = _content_block(label)
-    repeats = size_bytes // len(block) + 1
-    return (block * repeats)[:size_bytes]
+    return (block * (size_bytes // len(block) + 1))[:size_bytes]
 
 
 # ── Drivers ──────────────────────────────────────────────────────────────
@@ -450,39 +441,15 @@ class CellResult:
     notes: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
-        lat = sorted(self.latencies_ms)
-
-        def pct(q: float) -> float | None:
-            if not lat:
-                return None
-            index = min(len(lat) - 1, int(q * len(lat)))
-            return round(lat[index], 3)
-
-        return {
-            'name': self.name,
-            'workload': self.workload,
-            'authority': self.authority,
-            'mount': self.mount,
-            'params': self.params,
-            'warmup_ops': self.warmup_ops,
-            'measured_ops': self.measured_ops,
-            'wall_s': round(self.wall_s, 6),
-            'ops_per_s': (
-                round(self.measured_ops / self.wall_s, 2)
-                if self.wall_s > 0 else None
-            ),
-            'latency_ms': {
-                'p50': pct(0.50),
-                'p99': pct(0.99),
-                'max': round(lat[-1], 3) if lat else None,
-            },
-            'errors': self.errors,
-            'error_samples': self.error_samples,
-            'rss_bytes': self.rss_bytes,
-            'fd_count_max': self.fd_count_max,
-            'data_bytes_end': self.data_bytes_end,
+        return _call_rust('cell_to_json', {
+            'name': self.name, 'workload': self.workload, 'authority': self.authority,
+            'mount': self.mount, 'params': self.params, 'warmup_ops': self.warmup_ops,
+            'measured_ops': self.measured_ops, 'wall_s': self.wall_s,
+            'latencies_ms': self.latencies_ms, 'errors': self.errors,
+            'error_samples': self.error_samples, 'rss_bytes': self.rss_bytes,
+            'fd_count_max': self.fd_count_max, 'data_bytes_end': self.data_bytes_end,
             'notes': self.notes,
-        }
+        })
 
 
 def _record_error(cell: CellResult, outcome: Outcome) -> None:
@@ -546,14 +513,11 @@ def run_cell(
     with _Sampler(pid) as sampler:
         body(cell, authority.driver_factory())
     rss_end = _proc_rss_bytes(pid) if pid else None
-    if sample and sampler.rss_samples:
-        cell.rss_bytes = {
-            'start': rss_start,
-            'max': max(sampler.rss_samples),
-            'end': rss_end,
-        }
-    if sampler.fd_samples:
-        cell.fd_count_max = max(sampler.fd_samples)
+    res = _call_rust('summarize_cell_resources', {
+        'sample': sample, 'rss_start': rss_start, 'rss_end': rss_end,
+        'rss_samples': sampler.rss_samples, 'fd_samples': sampler.fd_samples,
+    })
+    cell.rss_bytes, cell.fd_count_max = res['rss_bytes'], res['fd_count_max']
     cell.data_bytes_end = _dir_bytes(authority.dirt_root)
     return cell
 
@@ -639,43 +603,19 @@ def measure_concurrent(
 def _turn_append_payload(
     conv: str, turn: str, ordinal: int, content: str,
 ) -> dict[str, Any]:
-    at = _TURN_TS + 1000 * (ordinal + 1)
-    return {
-        'conversation_id': conv,
-        'user_id': _OWNER_ID,
-        'actor': 'assistant',
-        'status': 'completed',
-        'projection': {'content': content},
-        'lane_id': 'main',
-        'command_id': f'{turn}_command',
-        'turn_id': turn,
-        'created_at': at,
-        'now': at,
-        'conversation_defaults': {
-            'allowCreate': True,
-            'title': 'Bench',
-            'createdAt': _TURN_TS,
-            'settings': {'theme': 'dark'},
-        },
-    }
+    payload = _call_rust('turn_append_payload', {
+        'conv': conv, 'turn': turn, 'ordinal': ordinal, 'content': '',
+    })
+    payload['projection']['content'] = content
+    return payload
 
 
 def _conversation_create_payload(conv: str, ordinal: int) -> dict[str, Any]:
-    return {
-        'conv_id': conv,
-        'user_id': _OWNER_ID,
-        'title': f'Bench conversation {ordinal}',
-        'created_at': _CONV_TS + ordinal,
-        'updated_at': _CONV_TS + ordinal,
-    }
+    return _call_rust('conversation_create_payload', {'conv': conv, 'ordinal': ordinal})
 
 
 def _event_append_payload(task: str, sequence: int, text: str) -> dict[str, Any]:
-    return {
-        'task_id': task,
-        'sequence': sequence,
-        'event': {'type': 'token_delta', 'text': text},
-    }
+    return _call_rust('event_append_payload', {'task': task, 'sequence': sequence, 'text': text})
 
 
 # ── Workloads ────────────────────────────────────────────────────────────
@@ -779,28 +719,16 @@ def workload_event_append_batch(
     """2b. event.append_batch(N) — burst ingest of one agent step."""
     task = f'bench-event-batch-{seed_label}-{uuid.uuid4().hex[:8]}'
     text = sized_content(f'eventbatch:{seed_label}', 64)
-    operations = []
-    sequence = 0
-    for batch in range(batches + warmup):
-        events = []
-        for _ in range(batch_size):
-            events.append({
-                'task_id': task,
-                'sequence': sequence,
-                'event': {'type': 'token_delta', 'text': text},
-            })
-            sequence += 1
-        operations.append(
-            ('event.append_batch', {'events': events},
-             f'bench-event-batch-{seed_label}-{batch}'))
-    driver = driver_factory()
-    measure_sequential(cell, driver, operations, warmup)
+    plan = _call_rust('build_event_batch_plan', {
+        'task': task, 'batches': batches, 'batch_size': batch_size,
+        'warmup': warmup, 'text': text, 'seed_label': seed_label,
+    })
+    measure_sequential(cell, driver_factory(), [tuple(op) for op in plan['operations']], warmup)
     cell.wall_s = sum(cell.latencies_ms) / 1000.0
-    cell.params['events_written'] = sequence
-    cell.params['events_per_s'] = (
-        round(cell.measured_ops * batch_size / cell.wall_s, 2)
-        if cell.wall_s > 0 else None
-    )
+    cell.params['events_written'] = plan['sequence']
+    cell.params['events_per_s'] = _call_rust('compute_events_per_s', {
+        'measured_ops': cell.measured_ops, 'batch_size': batch_size, 'wall_s': cell.wall_s,
+    })
 
 
 def workload_event_list_tail(
@@ -819,13 +747,9 @@ def workload_event_list_tail(
         if not outcome.ok:
             _record_error(cell, outcome)
             return
-    operations = []
-    for scan in range(scans + warmup):
-        after = max(-1, seed_events - limit - 1 - (scan % 7))
-        operations.append(
-            ('event.list',
-             {'task_id': task, 'after_sequence': after, 'limit': limit},
-             None))
+    operations = [tuple(op) for op in _call_rust('build_event_tail_plan', {
+        'task': task, 'seed_events': seed_events, 'scans': scans, 'limit': limit, 'warmup': warmup,
+    })]
     measure_sequential(cell, driver, operations, warmup)
     cell.wall_s = sum(cell.latencies_ms) / 1000.0
 
@@ -846,27 +770,18 @@ def workload_queue_claim(
         return
     latencies: list[float] = []
     for round_index in range(rounds + warmup):
-        queue_id = f'{conv}_q{round_index}'
+        spec = _call_rust('build_queue_round_payloads', {
+            'conv': conv, 'seed_label': seed_label, 'round_index': round_index})
         started = time.perf_counter()
-        enqueue = driver.execute('queue.enqueue', {
-            'conv_id': conv, 'user_id': _OWNER_ID, 'queue_id': queue_id,
-            'message': {'text': 'bench', '_msgId': f'msg-{queue_id}'},
-            'config': {'model': 'm'}, 'kind': 'real', 'priority': 10,
-            'created_at_ms': round_index + 1,
-        }, f'bench-queue-enq-{seed_label}-{round_index}')
+        enqueue = driver.execute('queue.enqueue', spec['enqueue_payload'], spec['enqueue_cid'])
         if not enqueue.ok:
             _record_error(cell, enqueue)
             continue
-        claim = driver.execute('queue.dequeue', {
-            'conv_id': conv, 'user_id': _OWNER_ID,
-            'now_ms': 100 + round_index, 'lease_ms': 60_000,
-        }, f'bench-queue-deq-{seed_label}-{round_index}')
+        claim = driver.execute('queue.dequeue', spec['dequeue_payload'], spec['dequeue_cid'])
         if not claim.ok:
             _record_error(cell, claim)
             continue
-        finalize = driver.execute('queue.finalize', {
-            'conv_id': conv, 'user_id': _OWNER_ID, 'queue_id': queue_id,
-        }, f'bench-queue-fin-{seed_label}-{round_index}')
+        finalize = driver.execute('queue.finalize', spec['finalize_payload'], spec['finalize_cid'])
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         if not finalize.ok:
             _record_error(cell, finalize)
@@ -888,37 +803,22 @@ def workload_worker_job_cycle(
 ) -> None:
     """3b. worker_job enqueue / claim_next / complete cycles."""
     namespace = f'benchwj{seed_label}{uuid.uuid4().hex[:6]}'
-    now0 = 1_000_000
     driver = driver_factory()
     latencies: list[float] = []
     for round_index in range(rounds + warmup):
-        task_id = f'{namespace}_j{round_index}'
+        spec = _call_rust('build_worker_job_round_payloads', {
+            'namespace': namespace, 'seed_label': seed_label, 'round_index': round_index})
         started = time.perf_counter()
-        enqueue = driver.execute('worker_job.enqueue', {
-            'task_id': task_id, 'user_id': _OWNER_ID, 'tenant_id': namespace,
-            'task_kind': f'{namespace}_kind',
-            'payload': {'round': round_index},
-            'idempotency_key': f'{namespace}_k{round_index}',
-            'priority': 100, 'now_ms': now0, 'available_at_ms': now0,
-        }, f'bench-wj-enq-{seed_label}-{round_index}')
+        enqueue = driver.execute('worker_job.enqueue', spec['enqueue_payload'], spec['enqueue_cid'])
         if not enqueue.ok:
             _record_error(cell, enqueue)
             continue
-        claim = driver.execute('worker_job.claim_next', {
-            'worker_id': f'{namespace}_w1',
-            'task_kinds': [f'{namespace}_kind'],
-            'now_ms': now0, 'lease_ms': 30_000,
-        }, f'bench-wj-claim-{seed_label}-{round_index}')
+        claim = driver.execute('worker_job.claim_next', spec['claim_payload'], spec['claim_cid'])
         if not claim.ok:
             _record_error(cell, claim)
             continue
-        job = claim.value or {}
-        fencing_token = job.get('fencingToken', 1)
-        complete = driver.execute('worker_job.complete', {
-            'task_id': task_id, 'worker_id': f'{namespace}_w1',
-            'fencing_token': fencing_token, 'now_ms': now0 + 1_000,
-            'terminal_status': 'succeeded',
-        }, f'bench-wj-done-{seed_label}-{round_index}')
+        complete_payload = dict(spec['complete_base'], fencing_token=(claim.value or {}).get('fencingToken', 1))
+        complete = driver.execute('worker_job.complete', complete_payload, spec['complete_cid'])
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         if not complete.ok:
             _record_error(cell, complete)
@@ -1014,73 +914,39 @@ def workload_read_planes(
             if not outcome.ok:
                 _record_error(cell, outcome)
                 return
-    secret_hash = hashlib.sha256(
-        f'bench-cred-{seed_label}'.encode()).hexdigest()
-    credential = driver.execute('credential.create', {
-        'owner_user_id': _OWNER_ID, 'tenant_id': 'personal',
-        'credential_id': f'{prefix}_cred',
-        'account_user_id': '', 'name': 'Bench key', 'prefix': 'tf_bench_',
-        'secret_hash': secret_hash, 'scopes': ['read'],
-        'rate_limit_rpm': 60_000, 'rate_limit_tpd': 10_000_000,
-        'created_at': 0.0, 'expires_at': 32_503_680_000, 'metadata': {},
-    }, f'bench-rp-cred-{seed_label}')
+    cred_spec = _call_rust('build_credential_payload', {'prefix': prefix, 'seed_label': seed_label})
+    credential = driver.execute('credential.create', cred_spec['payload'], cred_spec['command_id'])
     if not credential.ok:
         _record_error(cell, credential)
         cell.notes.append('credential.create seed failed; auth cell skipped')
 
     latencies: dict[str, list[float]] = {
-        'conversation.list': [], 'turn.list_delta': [],
-        'credential.authenticate': [],
+        'conversation.list': [], 'turn.list_delta': [], 'credential.authenticate': [],
     }
-
-    def phase(operation: str, payload: dict[str, Any], command_id: str | None,
-              index: int) -> None:
+    read_ops = _call_rust('build_read_plane_plan', {
+        'conv_ids': conv_ids, 'turns_per_conv': turns_per_conv, 'pages': pages, 'warmup': warmup,
+        'secret_hash': cred_spec['secret_hash'], 'seed_label': seed_label, 'include_auth': credential.ok,
+    })
+    for operation, payload, command_id, index in read_ops:
         started = time.perf_counter()
         outcome = driver.execute(operation, payload, command_id)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         if not outcome.ok:
             _record_error(cell, outcome)
-            return
+            continue
         if index < warmup:
             cell.warmup_ops += 1
-            return
+            continue
         cell.measured_ops += 1
         samples = latencies[operation]
         if len(samples) < _MAX_LATENCY_SAMPLES:
             samples.append(elapsed_ms)
 
-    for page in range(pages + warmup):
-        ids = [conv_ids[(page + offset) % len(conv_ids)]
-               for offset in range(min(10, len(conv_ids)))]
-        phase('conversation.list', {
-            'user_id': _OWNER_ID, 'ids': ids,
-            'order_by': 'updated_at_desc', 'include_messages': False,
-        }, None, page)
-    for scan in range(pages + warmup):
-        conv = conv_ids[scan % len(conv_ids)]
-        phase('turn.list_delta', {
-            'conversation_id': conv, 'user_id': _OWNER_ID,
-            'since_ms': _TURN_TS + 1000 * (scan % (turns_per_conv + 1)),
-        }, None, scan)
-    if credential.ok:
-        for auth in range(pages + warmup):
-            phase('credential.authenticate', {
-                'secret_hash': secret_hash, 'now': 1 + auth,
-            }, f'bench-rp-auth-{seed_label}-{auth}', auth)
-
-    flat: list[float] = []
-    for operation, samples in latencies.items():
-        flat.extend(samples)
-        if samples:
-            ordered = sorted(samples)
-            cell.params[f'p50_ms:{operation}'] = round(
-                ordered[len(ordered) // 2], 3)
-            cell.params[f'p99_ms:{operation}'] = round(
-                ordered[min(len(ordered) - 1, int(0.99 * len(ordered)))], 3)
-    cell.latencies_ms = flat
-    cell.wall_s = sum(flat) / 1000.0
-    cell.notes.append(
-        'mixed read-plane ops; per-operation p50/p99 recorded under params')
+    summary = _call_rust('summarize_read_planes', {'latencies': latencies})
+    cell.params.update(summary['params'])
+    cell.latencies_ms = summary['latencies_ms']
+    cell.wall_s = summary['wall_s']
+    cell.notes.append(summary['note'])
 
 
 def workload_group_commit(
@@ -1156,161 +1022,27 @@ def workload_footprint(
 
 
 # ── Suite definition ─────────────────────────────────────────────────────
-# Scale factors: (profile -> params).  Every cell is bounded; fixture data is
-# removed after each authority finishes its cells unless --keep-data.
+_WORKLOAD_DISPATCH: dict[str, Callable[..., None]] = {
+    'workload_turn_ingest': workload_turn_ingest,
+    'workload_turn_size_ceiling_probe': workload_turn_size_ceiling_probe,
+    'workload_event_append_single': workload_event_append_single,
+    'workload_event_append_batch': workload_event_append_batch,
+    'workload_event_list_tail': workload_event_list_tail,
+    'workload_queue_claim': workload_queue_claim,
+    'workload_worker_job_cycle': workload_worker_job_cycle,
+    'workload_task_results': workload_task_results,
+    'workload_read_planes': workload_read_planes,
+    'workload_group_commit': workload_group_commit,
+    'workload_footprint': workload_footprint,
+}
+
 
 def _suite(profile: str) -> list[dict[str, Any]]:
-    smoke = profile == 'smoke'
-    factor = 1 if smoke else 10
-
-    def cells() -> list[dict[str, Any]]:
-        plan: list[dict[str, Any]] = []
-        # 1. turn ingestion
-        turn_sizes = [
-            ('small', 4 * KIB, 30 * factor, 1),
-            ('256KiB-blob-spill', 256 * KIB, 6 * factor, 1),
-            ('2MiB-shared-ceiling', 1_500_000, max(2, factor // 2), 1),
-        ]
-        for label, size, ops, _ in turn_sizes:
-            plan.append({
-                'name': f'turn_ingest/{label}/sequential',
-                'workload': 'turn_ingest',
-                'fn': workload_turn_ingest,
-                'params': {
-                    'size_label': label, 'content_bytes': size,
-                    'writers': 1, 'ops_per_writer': ops,
-                    'warmup_per_writer': max(1, ops // 10),
-                },
-            })
-        # Concurrent op counts stay bounded even in the full profile: at
-        # 64-way the measured engines sustain tens of ops/s, so 100+
-        # ops/writer would push one cell past several minutes without
-        # adding evidence.
-        concurrent_factor = 1 if smoke else 3
-        for writers in (16, 64):
-            for label, size, ops in (
-                    ('small', 4 * KIB, 10 * concurrent_factor),
-                    ('256KiB-blob-spill', 256 * KIB, 3 * concurrent_factor)):
-                plan.append({
-                    'name': f'turn_ingest/{label}/concurrent-{writers}',
-                    'workload': 'turn_ingest',
-                    'fn': workload_turn_ingest,
-                    'params': {
-                        'size_label': label, 'content_bytes': size,
-                        'writers': writers, 'ops_per_writer': ops,
-                        'warmup_per_writer': 1,
-                    },
-                })
-            # Retain the historical 16-writer 1.5 MiB measurement cell for
-            # comparisons. It is a benchmark sample, not a receipt quota or
-            # runtime admission boundary.
-            if writers == 16:
-                plan.append({
-                    'name': 'turn_ingest/2MiB-shared-ceiling/concurrent-16',
-                    'workload': 'turn_ingest',
-                    'params': {
-                        'size_label': '2MiB-shared-ceiling',
-                        'content_bytes': 1_500_000,
-                        'writers': 16,
-                        'ops_per_writer': max(1, concurrent_factor // 2),
-                        'warmup_per_writer': 0,
-                    },
-                    'fn': workload_turn_ingest,
-                })
-        plan.append({
-            'name': 'turn_ingest/size_ceiling_probe',
-            'workload': 'turn_ingest',
-            'fn': workload_turn_size_ceiling_probe,
-            'params': {'probe_sizes': [1_500_000, 3_500_000, 8_000_000]},
-        })
-        # 2. event streams
-        plan.append({
-            'name': 'event_stream/append_single',
-            'workload': 'event_stream',
-            'fn': workload_event_append_single,
-            'params': {'ops': 50 * factor, 'warmup': 5},
-        })
-        plan.append({
-            'name': 'event_stream/append_batch_500',
-            'workload': 'event_stream',
-            'fn': workload_event_append_batch,
-            'params': {
-                'batches': 4 * factor, 'batch_size': 500, 'warmup': 1,
-            },
-        })
-        plan.append({
-            'name': 'event_stream/list_tail_scan',
-            'workload': 'event_stream',
-            'fn': workload_event_list_tail,
-            'params': {
-                'seed_events': 200 * factor, 'scans': 20 * factor,
-                'limit': 50, 'warmup': 3,
-            },
-        })
-        # 3. queue / claim
-        plan.append({
-            'name': 'queue_claim/enqueue_claim_finalize',
-            'workload': 'queue_claim',
-            'fn': workload_queue_claim,
-            'params': {'rounds': 20 * factor, 'warmup': 3},
-        })
-        plan.append({
-            'name': 'worker_job/enqueue_claim_complete',
-            'workload': 'queue_claim',
-            'fn': workload_worker_job_cycle,
-            'params': {'rounds': 20 * factor, 'warmup': 3},
-        })
-        # 4. task checkpoints (bounded: <= ~200 MiB per authority per cell)
-        for label, size, writes in (
-                ('1MiB', MIB, 5 * factor),
-                ('16MiB', 16 * MIB, max(2, factor // 2)),
-                ('64MiB', 66_000_000, 2 if smoke else 3)):
-            plan.append({
-                'name': f'task_results/checkpoint_replay/{label}',
-                'workload': 'task_results',
-                'fn': workload_task_results,
-                'params': {
-                    'size_label': label, 'content_bytes': size,
-                    'writes': writes, 'warmup': 1,
-                },
-            })
-        # 5. read planes
-        plan.append({
-            'name': 'read_planes/list_delta_auth',
-            'workload': 'read_planes',
-            'fn': workload_read_planes,
-            'params': {
-                'conversations': 10 if smoke else 50,
-                'turns_per_conv': 4,
-                'pages': 20 * factor, 'warmup': 3,
-            },
-        })
-        # 6. group-commit scaling
-        for writers in ((1, 8) if smoke else (1, 8, 32, 64)):
-            plan.append({
-                'name': f'group_commit/writers-{writers}',
-                'workload': 'group_commit',
-                'fn': workload_group_commit,
-                'params': {
-                    'writers': writers,
-                    'ops_per_writer': 40 * concurrent_factor
-                    // max(1, writers // 8),
-                    'warmup_per_writer': 2,
-                },
-            })
-        # 7. resource footprint
-        plan.append({
-            'name': 'footprint/sustained_mixed',
-            'workload': 'footprint',
-            'fn': workload_footprint,
-            'params': {
-                'duration_s': 3.0 if smoke else 15.0,
-                'writers': 4 if smoke else 8,
-            },
-        })
-        return plan
-
-    return cells()
+    return [
+        {'name': row['name'], 'workload': row['workload'],
+         'fn': _WORKLOAD_DISPATCH[row['fn_name']], 'params': row['params']}
+        for row in _call_rust('suite', {'profile': profile})
+    ]
 
 
 # ── Runner ───────────────────────────────────────────────────────────────
@@ -1335,16 +1067,12 @@ def _run_authority_cells(
 
         recorded = dict(params)
         recorded.pop('seed_label', None)
-        cell = run_cell(
-            spec['name'], spec['workload'], authority, mount, recorded, body)
-        results.append(cell.to_json())
-        status = 'ok' if not cell.errors else f'errors={cell.errors}'
-        print(
-            f'  [{authority.kind}/{mount}] {cell.name}: '
-            f'{cell.measured_ops} ops in {cell.wall_s:.2f}s '
-            f'({cell.to_json()["ops_per_s"]} ops/s) {status}',
-            flush=True,
-        )
+        cell = run_cell(spec['name'], spec['workload'], authority, mount, recorded, body)
+        cell_json = cell.to_json()
+        results.append(cell_json)
+        print(_call_rust('format_cell_progress', {
+            'authority_kind': authority.kind, 'mount': mount, 'cell_json': cell_json,
+        }), flush=True)
     return results
 
 
@@ -1371,21 +1099,13 @@ def main(argv: list[str] | None = None) -> int:
     only = set(args.workload) if args.workload else None
     plan = _suite(args.profile)
 
-    report: dict[str, Any] = {
-        'suite': 'tofudb-bench/v1',
-        'seed': args.seed,
-        'profile': args.profile,
+    report: dict[str, Any] = _call_rust('build_report_skeleton', {
+        'seed': args.seed, 'profile': args.profile,
         'started_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-        'git_commit': _git_commit(),
-        'environment': {
-            'python': platform.python_version(),
-            'platform': platform.platform(),
-            'cpu_count': os.cpu_count(),
-            'memory_total_bytes': _memory_total_bytes(),
-            'mounts': {},
-        },
-        'cells': [],
-    }
+        'git_commit': _git_commit(), 'python': platform.python_version(),
+        'platform': platform.platform(), 'cpu_count': os.cpu_count(),
+        'memory_total_bytes': _memory_total_bytes(),
+    })
 
     for mount in mounts:
         if mount == 'native':

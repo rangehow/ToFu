@@ -1,36 +1,21 @@
-"""My Day goal contract port over contracts/myday_goals_v1.schema.json.
-
-The JSON file is the single authority for stored goal records, HTTP request
-bodies and view shapes; this module only loads and validates it. Entry points:
-CONTRACT, NAMESPACE, CAS_ATTEMPTS, MAX_ITEMS, validate, parse, request_body.
-"""
+"""My Day goal contract port backed by pure-Rust `tofu-business-domains`."""
 from __future__ import annotations
 
-from functools import lru_cache
-import json
-from pathlib import Path
+from lib.billing import _rust_bridge
 
-CONTRACT = json.loads((Path(__file__).resolve().parents[2] / 'contracts' /
-                       'myday_goals_v1.schema.json').read_text(encoding='utf-8'))
-NAMESPACE = CONTRACT['namespaces']['goals']
-CAS_ATTEMPTS = CONTRACT['policy']['casAttempts']
-MAX_ITEMS = CONTRACT['$defs']['goal']['properties']['items']['maxItems']
-
-
-@lru_cache(maxsize=None)
-def _validator(name: str):
-    from jsonschema import Draft202012Validator
-    return Draft202012Validator({'$schema': CONTRACT['$schema'], '$defs': CONTRACT['$defs'],
-                                 '$ref': '#/$defs/' + name})
+_INFO = _rust_bridge.call('myday_contract_info')
+CONTRACT = _INFO['contract']
+NAMESPACE = _INFO['namespace']
+CAS_ATTEMPTS = _INFO['cas_attempts']
+MAX_ITEMS = _INFO['max_items']
 
 
 def validate(value, name: str):
     """Return ``value`` when it matches ``name``; raise ValueError naming the first error."""
-    error = next(_validator(name).iter_errors(value), None)
-    if error is not None:
-        location = '.'.join(str(part) for part in error.absolute_path) or name
-        raise ValueError(f'Invalid My Day {name} ({location}): {error.message}')
-    json.dumps(value, ensure_ascii=False, allow_nan=False).encode('utf-8')
+    try:
+        _rust_bridge.call('myday_validate', {'name': name, 'value': value})
+    except (TypeError, UnicodeEncodeError) as exc:
+        raise ValueError(f'Invalid My Day {name} ({name}): {exc}') from exc
     return value
 
 

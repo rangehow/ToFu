@@ -24,11 +24,18 @@
 //! The loop is synchronous and deterministic: time and randomness enter only
 //! through ports (`Ports::pause`), so a scripted session replays exactly.
 
+use std::collections::HashMap;
+
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::cancel::CancelToken;
 use super::checkpoint::{build_checkpoint, settle_plan, CheckpointInput};
+use super::context::{
+    enforce_context_before_round, maybe_offload_large_tool_result, ArtifactOffloadPort,
+    ContextBudgetConfig, ContextEnforcement, DEFAULT_MAX_INLINE_TOOL_CHARS,
+};
+use super::cost::TurnUsageTotals;
 use super::events::Emitter;
 use super::fallback::{auto_retry_turn, FailureKind, FallbackDecision, FallbackState};
 use super::intent_stall::{
@@ -36,7 +43,8 @@ use super::intent_stall::{
     ToolResultMeta, ToolRoundOutcome,
 };
 use super::ports::{
-    DurableStore, EventSink, ProviderPort, ProviderRequest, StoreError, StreamItem, ToolPort,
+    ApprovalDecision, ApprovalGatePort, DurableStore, EventSink, ProviderPort, ProviderRequest,
+    StoreError, StreamItem, ToolPort,
 };
 use super::redaction::{redact_tool_content, redact_tool_run, SettlementRedactor};
 use super::settlement::{stop_done_event, TerminalCandidate, TerminalKind, TurnSettlement};
@@ -46,7 +54,8 @@ use super::tool_effect::{
     EntryRefusal, ExecutionEffect, FailureContext, RecoveryPolicy, ToolFailure, TypedToolError,
     INTENT_NOT_ACKNOWLEDGED,
 };
-use super::types::{Message, ProviderOutcome, RaisedClass, Role, ToolCall, ToolRun};
+use super::tool_repair::parse_and_repair_tool_arguments;
+use super::types::{EffectClass, Message, ProviderOutcome, RaisedClass, Role, ToolCall, ToolRun};
 use crate::pyjson::{dumps_spaced, py_prefix};
 
 /// `turn_retry._AUTO_TURN_RETRY_MAX` is the default of the per-task
@@ -79,6 +88,27 @@ pub struct Ports<'a> {
     pub redactor: &'a dyn SettlementRedactor,
     /// Waits `seconds` (provider backoff). The host sleeps; replay records.
     pub pause: &'a (dyn Fn(f64) + Sync),
+}
+
+/// Optional production runtime capabilities enabled by `tofu-engine serve`
+/// while keeping default `run` / `run_with_content` replay parity byte-identical.
+#[derive(Default)]
+pub struct RuntimeOptions<'a> {
+    /// Automatic context budget enforcement & L2 summary compaction.
+    pub context_budget: Option<ContextBudgetConfig>,
+    /// Durable artifact offloader for oversized tool results (`tool_compacted`).
+    pub artifact_offloader: Option<&'a dyn ArtifactOffloadPort>,
+    /// Repair & schema-validate malformed tool arguments before effect entry.
+    pub enable_tool_input_repair: bool,
+    /// Optional per-tool JSON schemas used for argument coercion & validation.
+    pub tool_schemas: Option<&'a HashMap<String, Value>>,
+    /// Speculatively execute safe `EffectClass::ReadOnly` tool calls on OS
+    /// threads while the provider response is still streaming (attempt == 0).
+    pub enable_streaming_tool_exec: bool,
+    /// Emit contracted `round_usage` events after each accepted round.
+    pub emit_round_usage: bool,
+    /// Optional human-approval gate checked before mutating tool entry.
+    pub approval_gate: Option<&'a dyn ApprovalGatePort>,
 }
 
 /// One settled tool call as the loop recorded it.
@@ -123,15 +153,20 @@ pub struct SessionOutcome {
     pub billing_labels: Vec<String>,
     /// Per-round provider usage payloads captured from accepted `Completed` outcomes.
     pub usage_rounds: Vec<Value>,
+    /// Cumulative normalized token & USD cost totals across all accepted rounds.
+    pub usage_totals: TurnUsageTotals,
     pub events: Vec<Value>,
     pub messages: Vec<Message>,
 }
+
+type PreExecutedMap = HashMap<String, (String, String, ToolRun)>;
 
 enum RoundEnd {
     Answer {
         text: String,
         tool_calls: Vec<ToolCall>,
         finish_reason: String,
+        pre_executed: PreExecutedMap,
     },
     /// The stream ended without a provider finish: resend the identical
     /// request in a new round.
@@ -154,6 +189,7 @@ enum RoundEnd {
 struct Loop<'a> {
     config: &'a SessionConfig,
     ports: &'a Ports<'a>,
+    runtime: &'a RuntimeOptions<'a>,
     cancel: &'a CancelToken,
     emitter: Emitter,
     fallback: FallbackState,
@@ -186,6 +222,22 @@ pub fn run_with_content(
     ports: &Ports,
     cancel: &CancelToken,
 ) -> SessionOutcome {
+    let runtime = RuntimeOptions::default();
+    run_with_runtime(config, messages, content, ports, &runtime, cancel)
+}
+
+/// Run an accepted Turn attempt with production [`RuntimeOptions`] (automatic
+/// context compaction, artifact offloading, tool-input repair, concurrent
+/// streaming read-only tool execution, `round_usage` accounting, and human
+/// approval gates).
+pub fn run_with_runtime(
+    config: &SessionConfig,
+    messages: Vec<Message>,
+    content: String,
+    ports: &Ports,
+    runtime: &RuntimeOptions,
+    cancel: &CancelToken,
+) -> SessionOutcome {
     let fallback = FallbackState::new(
         config
             .resumed_accepted_model
@@ -197,6 +249,7 @@ pub fn run_with_content(
     let mut state = Loop {
         config,
         ports,
+        runtime,
         cancel,
         emitter: Emitter::new(&config.task_id, &config.attempt_id),
         fallback,
@@ -222,6 +275,7 @@ pub fn run_with_content(
             fallbacks: Vec::new(),
             billing_labels: Vec::new(),
             usage_rounds: Vec::new(),
+            usage_totals: TurnUsageTotals::default(),
             events: Vec::new(),
             messages,
         },
@@ -240,6 +294,36 @@ impl Loop<'_> {
             }
             if let Err(error) = self.inject_round_steers() {
                 return self.settle_storage_failure(&error);
+            }
+            if let Some(ref budget_cfg) = self.runtime.context_budget {
+                let active_model = self.fallback.model_for_request(false).to_owned();
+                match enforce_context_before_round(
+                    budget_cfg,
+                    &active_model,
+                    round,
+                    &mut self.trace.messages,
+                    self.ports.provider,
+                    self.ports.store,
+                    self.cancel,
+                ) {
+                    ContextEnforcement::Admitted { events, .. } => {
+                        for (ev_type, fields) in events {
+                            self.emit(ev_type, fields);
+                        }
+                        self.flush_events();
+                    }
+                    ContextEnforcement::Cancelled => {
+                        return self.settle_stopped("");
+                    }
+                    ContextEnforcement::Refused(refusal) => {
+                        return self.settle_failed(
+                            round,
+                            "context_limit",
+                            "context_limit",
+                            &format!("{refusal:?}"),
+                        );
+                    }
+                }
             }
             self.emit("round_start", json!({"roundNum": round}));
             match self.request_round(round) {
@@ -268,6 +352,7 @@ impl Loop<'_> {
                     text,
                     tool_calls,
                     finish_reason,
+                    pre_executed,
                 } => {
                     let confirmed = self.ledger.confirm_consumed();
                     let records: Vec<_> = confirmed
@@ -324,7 +409,7 @@ impl Loop<'_> {
                         tool_calls: tool_calls.clone(),
                         tool_call_id: None,
                     });
-                    self.run_tools(round, &tool_calls);
+                    self.run_tools(round, &tool_calls, pre_executed);
                     self.checkpoint(None);
                     self.emit(
                         "round_end",
@@ -371,34 +456,100 @@ impl Loop<'_> {
             let mut streamed = String::new();
             let mut announced: Vec<ToolCall> = Vec::new();
             let provider = self.ports.provider;
+            let tools = self.ports.tools;
             let cancel = self.cancel;
-            let outcome = provider.stream(
-                &request,
-                &mut |item| match item {
-                    _ if cancel.is_cancelled() => {}
-                    StreamItem::Text(text) => {
-                        streamed.push_str(&text);
-                        self.emit("delta", json!({"content": text}));
-                        self.flush_events();
-                    }
-                    StreamItem::Thinking(thinking) => {
-                        if !thinking.is_empty() {
-                            self.emit("delta", json!({"thinking": thinking}));
+            let enable_spec = self.runtime.enable_streaming_tool_exec && attempt == 0;
+            let enable_repair = self.runtime.enable_tool_input_repair;
+            let tool_schemas = self.runtime.tool_schemas;
+
+            let spec_cancel = CancelToken::new();
+            let spec_cancel_hook = spec_cancel.clone();
+            let _parent_cancel_guard = cancel.on_cancel(move || {
+                spec_cancel_hook.cancel("parent_cancelled");
+            });
+
+            let (outcome, pre_executed) = std::thread::scope(|scope| {
+                let mut spec_handles: Vec<
+                    std::thread::ScopedJoinHandle<'_, (String, String, String, ToolRun)>,
+                > = Vec::new();
+                let outcome = provider.stream(
+                    &request,
+                    &mut |item| match item {
+                        _ if cancel.is_cancelled() => {}
+                        StreamItem::Text(text) => {
+                            streamed.push_str(&text);
+                            self.emit("delta", json!({"content": text}));
                             self.flush_events();
                         }
-                    }
-                    StreamItem::ToolCall(call) => {
-                        // A round's first attempt announces each call as it
-                        // streams, durably, before the stream ends.
-                        if attempt == 0 {
-                            self.emit_tool_start(round, &call);
-                            self.flush_events();
+                        StreamItem::Thinking(thinking) => {
+                            if !thinking.is_empty() {
+                                self.emit("delta", json!({"thinking": thinking}));
+                                self.flush_events();
+                            }
                         }
-                        announced.push(call);
+                        StreamItem::ToolCall(call) => {
+                            // A round's first attempt announces each call as it
+                            // streams, durably, before the stream ends.
+                            if attempt == 0 {
+                                self.emit_tool_start(round, &call);
+                                self.flush_events();
+                            }
+                            if enable_spec
+                                && tools.effect_class(&call.name) == EffectClass::ReadOnly
+                                && !cancel.is_cancelled()
+                            {
+                                let maybe_repaired = if enable_repair {
+                                    let schema = tool_schemas.and_then(|m| m.get(&call.name));
+                                    parse_and_repair_tool_arguments(
+                                        &call.name,
+                                        &call.arguments,
+                                        schema,
+                                    )
+                                    .ok()
+                                    .map(|r| ToolCall {
+                                        id: call.id.clone(),
+                                        name: call.name.clone(),
+                                        arguments: serde_json::to_string(&r.args)
+                                            .unwrap_or_else(|_| call.arguments.clone()),
+                                    })
+                                } else {
+                                    Some(call.clone())
+                                };
+                                if let Some(exec_call) = maybe_repaired {
+                                    let sc = &spec_cancel;
+                                    spec_handles.push(scope.spawn(move || {
+                                        let run =
+                                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                                || tools.run(&exec_call, sc),
+                                            ))
+                                            .unwrap_or_else(|_| ToolRun::LostAfterEntry {
+                                                detail: "tool executor panicked after entry".into(),
+                                            });
+                                        (exec_call.id, exec_call.name, exec_call.arguments, run)
+                                    }));
+                                }
+                            }
+                            announced.push(call);
+                        }
+                    },
+                    cancel,
+                );
+                let keep_spec =
+                    matches!(outcome, ProviderOutcome::Completed { .. }) && !cancel.is_cancelled();
+                if !keep_spec {
+                    spec_cancel.cancel("speculative_discarded");
+                }
+                let mut pre_map: PreExecutedMap = HashMap::new();
+                for handle in spec_handles {
+                    if let Ok((id, name, args, run)) = handle.join() {
+                        if keep_spec {
+                            pre_map.insert(id, (name, args, run));
+                        }
                     }
-                },
-                cancel,
-            );
+                }
+                (outcome, pre_map)
+            });
+
             if self.cancel.is_cancelled() || matches!(outcome, ProviderOutcome::Cancelled { .. }) {
                 return RoundEnd::Stopped { partial: streamed };
             }
@@ -417,8 +568,25 @@ impl Loop<'_> {
                     else {
                         unreachable!("fallback accepts only completed outcomes")
                     };
-                    if usage.as_object().is_some_and(|m| !m.is_empty()) {
-                        self.trace.usage_rounds.push(usage);
+                    let has_usage = usage.as_object().is_some_and(|m| !m.is_empty());
+                    if has_usage {
+                        self.trace.usage_rounds.push(usage.clone());
+                    }
+                    let tag = if request.model != self.config.primary_model {
+                        "FALLBACK".to_owned()
+                    } else {
+                        format!("R{round}")
+                    };
+                    if has_usage || self.runtime.emit_round_usage {
+                        let ev_fields = self.trace.usage_totals.record_round(
+                            round,
+                            &request.model,
+                            &tag,
+                            &usage,
+                        );
+                        if self.runtime.emit_round_usage {
+                            self.emit("round_usage", ev_fields);
+                        }
                     }
                     if !tool_calls.is_empty() {
                         let streamed_live = attempt == 0 && !announced.is_empty();
@@ -428,6 +596,7 @@ impl Loop<'_> {
                         text,
                         tool_calls,
                         finish_reason,
+                        pre_executed,
                     };
                 }
                 FallbackDecision::RetrySameModel { backoff_s, .. } => {
@@ -530,20 +699,129 @@ impl Loop<'_> {
         self.emit("model_fallback", fields);
     }
 
-    /// Plan every call, commit the intents in call order, run the admitted
+    /// Plan every call, repair/validate arguments, enforce optional human
+    /// approval gates, commit durable intents in call order, run the admitted
     /// calls at once (one thread per call, no pool), then settle in order.
-    fn run_tools(&mut self, round: u32, calls: &[ToolCall]) {
+    fn run_tools(&mut self, round: u32, calls: &[ToolCall], mut pre_executed: PreExecutedMap) {
+        let mut effective_calls: Vec<ToolCall> = calls.to_vec();
         let mut admitted: Vec<(usize, ExecutionEffect)> = Vec::new();
         let mut settled: Vec<Option<(ExecutionEffect, ToolRun)>> = vec![None; calls.len()];
-        for (index, call) in calls.iter().enumerate() {
-            let policy = RecoveryPolicy::from(self.ports.tools.effect_class(&call.name));
-            let planned = plan_effect(
-                call,
-                i64::from(round),
-                policy,
-                EffectScope::Attempt,
-                operation_id(&self.config.attempt_id, round, index, &call.id),
-            );
+        let active_model = self.fallback.model_for_request(false).to_owned();
+
+        for (index, raw_call) in calls.iter().enumerate() {
+            let policy = RecoveryPolicy::from(self.ports.tools.effect_class(&raw_call.name));
+            let op_id = operation_id(&self.config.attempt_id, round, index, &raw_call.id);
+
+            // 1. Optional tool-input JSON salvage, alias normalization, and schema validation.
+            if self.runtime.enable_tool_input_repair {
+                let schema = self
+                    .runtime
+                    .tool_schemas
+                    .and_then(|map| map.get(&raw_call.name));
+                match parse_and_repair_tool_arguments(&raw_call.name, &raw_call.arguments, schema) {
+                    Ok(repaired) => {
+                        effective_calls[index].arguments = serde_json::to_string(&repaired.args)
+                            .unwrap_or_else(|_| raw_call.arguments.clone());
+                    }
+                    Err(failure) => {
+                        let planned = plan_effect(
+                            raw_call,
+                            i64::from(round),
+                            policy,
+                            EffectScope::Attempt,
+                            op_id,
+                        );
+                        self.emit(
+                            "tool_schema_rejected",
+                            json!({
+                                "toolName": raw_call.name,
+                                "stage": "tool_input_validation",
+                                "reasonCode": "invalid_tool_arguments",
+                                "detail": failure.message,
+                                "action": "refused_before_entry",
+                                "model": active_model,
+                                "parentSpanId": format!("{}:r{round}", self.config.attempt_id),
+                                "roundNum": i64::from(round),
+                            }),
+                        );
+                        self.flush_events();
+                        settled[index] = Some((
+                            planned.effect,
+                            ToolRun::RefusedBeforeEntry {
+                                reason: failure.to_model_message(&raw_call.name),
+                            },
+                        ));
+                        continue;
+                    }
+                }
+            }
+
+            let call = &effective_calls[index];
+
+            // 2. Optional human-approval gate before mutating effect entry.
+            if policy != RecoveryPolicy::ReadOnly {
+                if let Some(gate) = self.runtime.approval_gate {
+                    if gate.requires_approval(call) {
+                        let guidance_id =
+                            format!("approve:{}:{round}:{index}", self.config.attempt_id);
+                        let detail = format!(
+                            "Approve tool {}({})",
+                            call.name,
+                            py_prefix(&call.arguments, ARGUMENT_PREVIEW_CHARS)
+                        );
+                        self.emit("approval_required", json!({"detail": detail}));
+                        self.emit(
+                            "human_guidance_request",
+                            json!({
+                                "roundNum": i64::from(round),
+                                "toolCallId": call.id,
+                                "guidanceId": guidance_id,
+                                "question": detail,
+                                "responseType": "choice",
+                                "options": [
+                                    {"id": "approve", "label": "Approve"},
+                                    {"id": "deny", "label": "Deny"},
+                                ],
+                            }),
+                        );
+                        self.flush_events();
+                        match gate.await_approval(&guidance_id, call, self.cancel) {
+                            ApprovalDecision::Approved => {}
+                            ApprovalDecision::Denied(reason) => {
+                                let planned = plan_effect(
+                                    call,
+                                    i64::from(round),
+                                    policy,
+                                    EffectScope::Attempt,
+                                    op_id,
+                                );
+                                settled[index] =
+                                    Some((planned.effect, ToolRun::RefusedBeforeEntry { reason }));
+                                continue;
+                            }
+                            ApprovalDecision::Cancelled => {
+                                let planned = plan_effect(
+                                    call,
+                                    i64::from(round),
+                                    policy,
+                                    EffectScope::Attempt,
+                                    op_id,
+                                );
+                                settled[index] = Some((
+                                    planned.effect,
+                                    ToolRun::RefusedBeforeEntry {
+                                        reason: "cancelled before entry".to_owned(),
+                                    },
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Plan durable effect intent and commit before entry.
+            let planned = plan_effect(call, i64::from(round), policy, EffectScope::Attempt, op_id);
             // Events emitted before an effect enters are durable before it.
             self.flush_events();
             let ack = planned
@@ -555,7 +833,17 @@ impl Loop<'_> {
                 self.ports.sink.publish(intent);
             }
             match decide_entry(planned, ack, self.cancel.is_cancelled()) {
-                EntryDecision::Enter(effect) => admitted.push((index, effect)),
+                EntryDecision::Enter(effect) => {
+                    if policy == RecoveryPolicy::ReadOnly {
+                        if let Some((pre_name, pre_args, pre_run)) = pre_executed.remove(&call.id) {
+                            if pre_name == call.name && pre_args == call.arguments {
+                                settled[index] = Some((effect, pre_run));
+                                continue;
+                            }
+                        }
+                    }
+                    admitted.push((index, effect));
+                }
                 EntryDecision::Refused { effect, reason } => {
                     let reason = match reason {
                         EntryRefusal::IntentNotAcknowledged(_) => INTENT_NOT_ACKNOWLEDGED,
@@ -576,7 +864,7 @@ impl Loop<'_> {
             let handles: Vec<_> = admitted
                 .into_iter()
                 .map(|(index, effect)| {
-                    let call = &calls[index];
+                    let call = &effective_calls[index];
                     scope.spawn(move || {
                         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             tools.run(call, cancel)
@@ -600,7 +888,7 @@ impl Loop<'_> {
         for (index, effect, run) in runs {
             settled[index] = Some((effect, run));
         }
-        for (call, slot) in calls.iter().zip(settled) {
+        for (call, slot) in effective_calls.iter().zip(settled) {
             let (effect, run) = slot.expect("every call is planned");
             self.settle_tool(round, call, effect, run);
         }
@@ -657,7 +945,36 @@ impl Loop<'_> {
                 (projected.1, true)
             }
         };
-        let result = redact_tool_content(self.ports.redactor, owner, &result);
+        let mut result = redact_tool_content(self.ports.redactor, owner, &result);
+        if let Some(offloader) = self.runtime.artifact_offloader {
+            let max_inline = self
+                .runtime
+                .context_budget
+                .as_ref()
+                .map_or(DEFAULT_MAX_INLINE_TOOL_CHARS, |c| c.max_inline_tool_chars);
+            if let Some(notice) = maybe_offload_large_tool_result(
+                Some(offloader),
+                &call.id,
+                &call.name,
+                &result,
+                max_inline,
+            ) {
+                self.emit(
+                    "tool_compacted",
+                    json!({
+                        "toolCallId": call.id,
+                        "roundNum": i64::from(round),
+                        "toolName": call.name,
+                        "compactionLayer": "L1",
+                        "compactedFromChars": notice.original_chars as i64,
+                        "compactedToChars": notice.compacted_chars as i64,
+                        "toolTokens": notice.compacted_tokens as i64,
+                        "compactedContent": notice.preview,
+                    }),
+                );
+                result = notice.preview;
+            }
+        }
         if effect.recovery != RecoveryPolicy::ReadOnly {
             let settlement = json!({
                 "type": "tool_effect", "roundNum": round, "toolName": call.name,

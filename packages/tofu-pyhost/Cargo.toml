@@ -1,0 +1,23 @@
+[package]
+name = "tofu-pyhost"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Out-of-process, per-owner isolated JSON-RPC supervisor for C-bound Python document libraries and third-party Python plugins (zero libpython)"
+publish = false
+
+# Standalone workspace like packages/tofu-core-rs and packages/tofu-channel-stdio.
+[workspace]
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.151", features = ["preserve_order"] }
+
+[[bin]]
+name = "tofu-pyhost"
+path = "src/main.rs"
+
+[profile.release]
+lto = false
+codegen-units = 1
+debug = 1

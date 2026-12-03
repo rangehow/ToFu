@@ -71,6 +71,12 @@ pub trait DurableStore: Send + Sync {
     fn commit_tool_settlement(&self, settlement: &Value) -> Result<(), StoreError>;
     /// Commit a round checkpoint (the protocol-valid history boundary).
     fn save_checkpoint(&self, checkpoint: &Value) -> Result<(), StoreError>;
+    /// Commit a context-compaction archive (original transcript + compacted view).
+    /// Defaults to `save_checkpoint` for in-memory/test stores; `StorageV2DurableStore`
+    /// overrides this to write a `window` compaction archive directly.
+    fn save_compaction_archive(&self, archive: &Value) -> Result<(), StoreError> {
+        self.save_checkpoint(archive)
+    }
     /// Commit non-terminal events of a round.
     fn record_events(&self, events: &[Value]) -> Result<(), StoreError>;
     /// Commit the terminal event and the Turn's terminal projection together.
@@ -87,4 +93,30 @@ pub trait DurableStore: Send + Sync {
 /// Where emitted events go after their durable commit (SSE/push mirrors).
 pub trait EventSink: Send + Sync {
     fn publish(&self, event: &Value);
+}
+
+/// Outcome of checking an interactive human-approval policy gate before a tool
+/// enters its durable `tool_effect`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    /// Proceed normally (either no approval required or human approved).
+    Approved,
+    /// Human denied or gate refused before effect entry.
+    Denied(String),
+    /// Turn was cancelled while waiting on the approval gate.
+    Cancelled,
+}
+
+/// Optional human-approval gate hook checked before mutating tool entry.
+pub trait ApprovalGatePort: Send + Sync {
+    /// Returns whether `call` requires explicit human approval.
+    fn requires_approval(&self, call: &ToolCall) -> bool;
+    /// Blocks cancellably until the owner answers the approval gate (via
+    /// `command_control_v1` `guidance_answer`) or `cancel` fires.
+    fn await_approval(
+        &self,
+        guidance_id: &str,
+        call: &ToolCall,
+        cancel: &CancelToken,
+    ) -> ApprovalDecision;
 }

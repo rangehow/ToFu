@@ -66,8 +66,6 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import base64
-import random
 from contextlib import contextmanager
 
 import hashlib
@@ -88,8 +86,23 @@ import time
 import uuid
 
 from unittest.mock import patch
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_PROJECT_ROOT = _REPO_ROOT
 sys.path.insert(0, str(_PROJECT_ROOT))
+
+
+def _call_rust(op: str, payload: dict, *, sanitize: bool = False):
+    if str(_REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT))
+    from tofu_db import _ops_rust_bridge
+    try:
+        return _ops_rust_bridge.call(
+            f'scripts.tofudb_perf_compare.{op}', payload, sanitize=sanitize)
+    except _ops_rust_bridge.RustRpcError as exc:
+        if exc.error_type == 'BenchError':
+            raise BenchError(exc.message) from exc
+        raise
+
 
 from runtime_guards import pid_is_alive  # noqa: E402
 from tofu_db.wire import (  # noqa: E402
@@ -231,17 +244,7 @@ def _read_readiness(fd: int, timeout: float = 120.0) -> str:
 
 def _large_turn_content(index: int, size: int, pattern: str) -> str:
     """Deterministic fresh input, constructed outside measured RPC latency."""
-    if pattern == 'unique':
-        # Every request changes every block, defeating accidental CAS dedupe.
-        return base64.b64encode(random.Random(str(index)).randbytes((size * 3 + 3) // 4)).decode()[:size]
-    if pattern == 'escaped':
-        unit = '\"\\\n\t中🙂'.encode()
-        content = (f'tool result batch {index} '.encode() + unit * (size // len(unit) + 1))[:size]
-        value = content.decode('utf-8', errors='ignore')
-        return value + ' ' * (size - len(value.encode('utf-8')))
-    if pattern != 'repetitive':
-        raise BenchError('unknown large-turn payload pattern')
-    return (f'tool result batch {index} ' + '0123456789abcdef' * ((size + 15) // 16))[:size]
+    return _call_rust('large_turn_content', {'index': index, 'size': size, 'pattern': pattern})
 
 
 @contextmanager
@@ -290,12 +293,9 @@ def _pid_write_bytes(pid: int | None) -> int | None:
         return None
     try:
         with open(f'/proc/{pid}/io', encoding='ascii') as stream:
-            for line in stream:
-                if line.startswith('write_bytes:'):
-                    return int(line.split()[1])
-    except (OSError, ValueError, IndexError):
+            return _call_rust('parse_proc_io_write_bytes', {'text': stream.read()})
+    except OSError:
         return None
-    return None
 
 
 _FOOTPRINT_MAX_ENTRIES = 100_000
@@ -883,22 +883,9 @@ class TofuDbEngine:
         except subprocess.TimeoutExpired:
             contender.kill()
             stdout, stderr = contender.communicate()
-        first = (stdout or '').split('\n', 1)[0].strip()
-        try:
-            message = json.loads(first) if first else {}
-        except ValueError:
-            message = {}
-        message = message if isinstance(message, dict) else {}
-        diagnostic = str(message.get('diagnostic') or (stderr or '').strip()[-500:])
-        refused = (contender.returncode != 0 and message.get('type') == 'storage.error'
-                   and message.get('code') == 'database_unavailable'
-                   and message.get('retryable') is True
-                   and 'owns the data directory' in diagnostic)
-        return {
-            'mechanism': 'second tofu-db serve on the live --data-dir',
-            'outcome': 'refused' if refused else 'admitted' if 'port' in message else 'error',
-            'exit_code': contender.returncode, 'diagnostic': diagnostic[:500],
-        }
+        return _call_rust('classify_second_authority', {
+            'returncode': contender.returncode, 'stdout': stdout or '', 'stderr': stderr or '',
+        })
 
     def prepare_workload(self) -> None:
         """Renew a session after other engines may have exceeded its idle lease.
@@ -1688,9 +1675,7 @@ CREATE TABLE IF NOT EXISTS credentials(
 # (the concurrent phase supplies its own threading and timing).
 
 def _record_value(i: int) -> dict:
-    from scripts.tofudb_workloads.records import record_value
-
-    return record_value(i)
+    return _call_rust('record_value', {'i': i})
 
 
 def _workload_inputs(scale: dict[str, int], user: int, namespace: str):
@@ -1755,19 +1740,11 @@ _SCALES = {
 
 
 def _latency_summary(samples_ms: list[float], *, retain_samples: bool = True) -> dict:
-    from scripts.tofudb_workloads.latency import latency_metrics
-
-    result = {
-        'iterations': len(samples_ms),
-        'p99_sample_count_sufficient': len(samples_ms) >= _MINIMUM_TAIL_SAMPLES,
-        **latency_metrics(samples_ms),
-    }
-    if retain_samples:
-        # Keep the collector's order, outside timed calls. Concurrent collectors
-        # may concatenate per-worker series; this is not a global event timeline.
-        result['samples_ms'] = list(samples_ms)
-        result['sample_order'] = 'collector-input'
-    return result
+    return _call_rust('latency_summary', {
+        'samples_ms': list(samples_ms),
+        'minimum_tail_samples': _MINIMUM_TAIL_SAMPLES,
+        'retain_samples': retain_samples,
+    })
 
 
 def _execute_workload_operation(engine, operation: str, payload: dict, command: bool):
@@ -1890,153 +1867,52 @@ def _resolve_tofudb_binary(explicit: Path | None = None) -> Path:
 # ── Report ───────────────────────────────────────────────────────────────
 def _footprint_report(engine, directory, workload_reports: dict | None) -> tuple[dict, dict]:
     """Path ownership comes from the existing drivers, not filename heuristics."""
-    native = isinstance(engine, TofuDbEngine)
-    raw = isinstance(engine, RawSqliteEngine)
+    native, raw = isinstance(engine, TofuDbEngine), isinstance(engine, RawSqliteEngine)
     roots = ({'authority': directory, 'projection': engine._projection_dir} if native
              else {'authority_and_projection' if raw else 'local_artifacts': directory})
     started_at = int(time.time() * 1000)
     footprint = _directory_footprints(roots)
-    legacy = footprint.pop('legacy')
-    original = legacy['authority' if native else next(iter(roots))]
-    components = footprint['components']
-    if native:
-        components['authority']['scope'] = 'native --data-dir; all regular files, without reachability classification'
-        components['projection']['scope'] = 'native --search-projection-dir; reconstructible index, not proof of safe immediate deletion'
-        scope = 'declared native authority and search projection roots only'
-    else:
-        # SQL indexes can share database files, and the legacy driver does not
-        # retain its separately placed SQLite projection path. Never fabricate
-        # a table-level or remote-server decomposition from local filenames.
-        for name in ('authority', 'projection'):
-            components[name] = {
-                'path': None, 'status': 'not_separable' if raw else 'not_collected',
-                'complete': False, 'logical_bytes': None,
-                'allocated_bytes': None, 'file_count': None,
-            }
-        scope = ('raw SQLite directory including database, WAL and colocated indexes'
-                 if raw else 'legacy project directory only; external projection/server storage not collected')
-        if isinstance(engine, LegacyEngine) and engine._backend == 'postgres':
-            components['authority']['status'] = 'not_local'
-            scope = 'PostgreSQL harness-local artifacts only; NOT PostgreSQL server data size'
-        if not raw:
-            footprint['total'].update(complete=False, logical_bytes=None,
-                                      allocated_bytes=None, file_count=None)
-    readiness = dict(getattr(engine, '_search_readiness_observation', None) or {
-        'available': False, 'reason': 'search setup readiness was not observed'})
-    readiness['post_run_readiness_proven'] = False
-    maintenance_run = (workload_reports or {}).get('maintenance_reopen')
-    footprint.update({
-        'schema_version': 1,
-        'scope': scope,
-        'timing': {'phase': 'post_workloads_before_shutdown',
-                   'started_at_unix_ms': started_at,
-                   'finished_at_unix_ms': int(time.time() * 1000),
-                   'steady_state': False, 'consistent_snapshot': False},
-        'accounting': {
-            'logical_bytes': 'sum of st_size for distinct regular-file inodes, not user payload bytes',
-            'allocated_bytes': 'sum of st_blocks * 512 when supported for every counted file; not exclusive device usage',
-            'file_count': 'distinct regular-file inodes; hardlink aliases counted once',
-            'excluded': ['directory metadata', 'symlink bytes and targets', 'special files',
-                         'files outside declared roots', 'deleted-open files'],
-            'liveness': 'not_assessed; no live/reclaimable byte classification',
-        },
-        'evidence': {
-            'readiness': readiness,
-            'maintenance': {'available': False, 'reason': 'native maintenance metrics not collected',
-                            'settled': 'not_assessed'},
-            'maintenance_reopen': {
-                'status': ('not_run' if maintenance_run is None else
-                           'error' if 'error' in maintenance_run else 'completed'),
-                'rounds': maintenance_run.get('rounds') if maintenance_run else None,
-                'source': f'workloads.maintenance_reopen.{engine.name}',
-                'settled': 'not_assessed',
-            },
-        },
+    assembled = _call_rust('assemble_footprint_report', {
+        'footprint': footprint,
+        'engine_kind': 'tofudb' if native else 'rawsqlite' if raw else 'legacy',
+        'engine_backend': engine._backend if isinstance(engine, LegacyEngine) else '',
+        'engine_name': engine.name,
+        'readiness': getattr(engine, '_search_readiness_observation', None),
+        'maintenance_run': (workload_reports or {}).get('maintenance_reopen'),
+        'started_at': started_at,
+        'finished_at': int(time.time() * 1000),
     })
-    return footprint, original
-
-
-_GC_FOOTPRINT_FIELDS = (
-    'epochs_completed', 'marks_built', 'deferred_epochs', 'epoch_in_progress',
-    'last_epoch_duration_ms', 'last_epoch_reclaimed_bytes', 'total_reclaimed_bytes',
-    'total_reclaimed_blocks', 'total_temporary_files_removed',
-    'total_orphan_segments_removed', 'total_segments_rewritten', 'total_segments_retired',
-)
-_MAINTENANCE_FOOTPRINT_FIELDS = {
-    'maintenance': ('rounds', 'failedRounds', 'foregroundDeferrals', 'noWorkRounds',
-                    'historyCompactions', 'retainedHistorySegments', 'materializedRows',
-                    'materializedBytes', 'searchDirtyConversations',
-                    'searchRebuiltConversations', 'searchFailedRounds',
-                    'searchPageBudgetExhaustions'),
-    'backgroundPacker': ('packedSegments', 'packedBytes', 'failedRounds',
-                         'discardedSegments', 'discardedBytes', 'retiredWals'),
-    'onlineGarbageCollector': _GC_FOOTPRINT_FIELDS,
-    'searchGarbageCollector': _GC_FOOTPRINT_FIELDS,
-}
+    return assembled['footprint'], assembled['original']
 
 
 def _native_resource_budget_observation(engine, *, maintenance: dict | None = None) -> dict:
     """Observe effective policy after timing; environment values are requests."""
-    observation = {
-        'available': False,
-        'scope': 'after all workloads, before shutdown; latest runtime only',
-        'requested_cache_environment': getattr(engine, '_cache_environment_requested', None),
-    }
+    metrics, error_str = None, None
     try:
         engine.prepare_workload()  # Renew an idle direct-wire session outside timing.
         metrics = engine.execute('system.metrics', {}, False)
-
-        if maintenance is not None:
-            selected = {}
-            for group, fields in _MAINTENANCE_FOOTPRINT_FIELDS.items():
-                values = metrics.get(group) if isinstance(metrics, dict) else None
-                if isinstance(values, dict):
-                    selected[group] = {key: values[key] for key in fields
-                        if type(values.get(key)) in (int, bool) and values[key] >= 0}
-                    if not selected[group]:
-                        del selected[group]
-            maintenance.update({
-                'available': bool(selected), 'source': 'system.metrics',
-                'scope': 'latest runtime only, after footprint scan; cumulative counters are not reclaimable bytes',
-                'observed_at_unix_ms': int(time.time() * 1000),
-                'metrics': selected,
-                'reason': None if selected else 'no supported maintenance counters returned',
-            })
-        budget = metrics.get('resourceBudget') if isinstance(metrics, dict) else None
-        if not isinstance(budget, dict) or any(
-                type(budget.get(name)) is not int or budget[name] < 0
-                for name in ('blockCacheBytes', 'entityPageCacheBytes')):
-            raise BenchError('native metrics lack valid effective cache budgets')
-        observation.update(available=True, effective=budget)
     except Exception as exc:  # Missing telemetry must not erase measured workloads.
-        observation['error'] = f'{type(exc).__name__}: {exc}'
-
-        if maintenance is not None and not maintenance['available']:
-            maintenance['error'] = observation['error']
-    return observation
+        error_str = f'{type(exc).__name__}: {exc}'
+    result = _call_rust('evaluate_native_resource_budget', {
+        'metrics': metrics,
+        'requested_cache_environment': getattr(engine, '_cache_environment_requested', None),
+        'collect_maintenance': maintenance is not None,
+        'observed_at_unix_ms': int(time.time() * 1000),
+        'error': error_str,
+    }, sanitize=True)
+    if maintenance is not None and result['maintenance_update'] is not None:
+        maintenance.update(result['maintenance_update'])
+    return result['observation']
 
 
 def _engine_resource_report(engine, workload_reports: dict | None = None) -> dict:
-    """Post-run local file accounting and OS-level process write volume.
-
-    ``data_size_bytes`` retains the legacy apparent path-byte sum under the
-    original driver root only (native authority WITHOUT its external search
-    projection; legacy project directory, NOT PostgreSQL server storage).
-    It is not allocated bytes, user payload bytes or a steady-state claim.
-    ``engine_write_bytes`` accumulates the existing process serving windows.
-    The additive footprint records scope, gaps, allocation support and evidence.
-    """
+    """Post-run local file accounting and OS-level process write volume."""
     if isinstance(engine, TofuDbEngine):
-        directory = engine._data_dir
-        if getattr(engine, '_client_mode', '') == 'embedded':
-            # In-process authority: the harness process's own io delta (an
-            # upper bound like the rawsqlite engine's).
-            pid = os.getpid()
-        else:
-            pid = engine._process.pid if engine._process is not None else None
+        engine_kind, directory = 'tofudb', engine._data_dir
+        pid = os.getpid() if getattr(engine, '_client_mode', '') == 'embedded' else (
+            engine._process.pid if engine._process is not None else None)
     elif isinstance(engine, LegacyEngine):
-        directory = engine._project_root
-        pid = None
+        engine_kind, directory, pid = 'legacy', engine._project_root, None
         if engine._runtime is not None:
             try:
                 status = engine._runtime.status()
@@ -2044,195 +1920,117 @@ def _engine_resource_report(engine, workload_reports: dict | None = None) -> dic
             except Exception:  # noqa: BLE001 - best-effort telemetry
                 pid = None
     elif isinstance(engine, RawSqliteEngine):
-        directory = engine._dir
-        # In-process engine: the only writable process is the harness
-        # itself, so the delta is an upper bound (see the class docstring).
-        pid = os.getpid()
+        engine_kind, directory, pid = 'rawsqlite', engine._dir, os.getpid()
     else:
         return {'error': 'unsupported engine type'}
     footprint, original_size = _footprint_report(engine, directory, workload_reports)
-    report: dict = {
-        'footprint': footprint,
-        'data_size_bytes_complete': original_size['complete'],
-        'data_size_bytes_scope': 'legacy apparent path bytes under original driver root only; excludes external native projection',
-    }
-    if original_size['complete']:
-        report['data_size_bytes'] = original_size['bytes']
-        report['authority_directory'] = str(Path(directory).absolute())
-    else:
-        report['data_size_bytes_observed'] = original_size['bytes']
     from scripts.tofudb_bench import _mount_type
-    for component in footprint['components'].values():
-        if component['complete'] and component['path'] is not None:
-            component['filesystem'] = _mount_type(Path(component['path']))
-
-    if original_size['complete']:
-        report['filesystem'] = _mount_type(Path(directory))
-
-        report['volume_device'] = Path(directory).stat().st_dev
-    # Fold completed serving windows once; add only the current live window.
-    # Native report scope names in-process attribution and excluded daemon tails.
-    accumulated = getattr(engine, '_write_bytes_accumulated', 0)
-    current = _pid_write_bytes(pid)
-    baseline = getattr(engine, '_write_bytes_baseline', None)
-    live = max(0, current - baseline) if current is not None and baseline is not None else 0
-    live_observed = current is not None and baseline is not None and current >= baseline
-    if accumulated or live or live_observed or getattr(engine, '_write_bytes_observed', False):
-        report['engine_write_bytes'] = accumulated + live
-    if isinstance(engine, TofuDbEngine):
-        report['engine_write_bytes_complete'] = (
-            not engine._write_bytes_incomplete and (baseline is None or live_observed))
-        report['engine_write_bytes_scope'] = (
-            'harness-process upper bound; serving windows include embedded open, close, abandon and reopen; authority-init subprocess excluded'
-            if engine._client_mode == 'embedded' else
-            'daemon-process serving windows; init/startup and shutdown tail excluded')
-        # Take this last: the observation must not enter latency/write-volume
-        # windows or turn an ignored/clamped override into an effective value.
-        report['native_resource_budget'] = _native_resource_budget_observation(
-            engine, maintenance=footprint['evidence']['maintenance'])
-    return report
+    comp_fs = {
+        name: _mount_type(Path(comp['path']))
+        for name, comp in footprint['components'].items()
+        if comp['complete'] and comp['path'] is not None
+    }
+    budget = (
+        _native_resource_budget_observation(engine, maintenance=footprint['evidence']['maintenance'])
+        if engine_kind == 'tofudb' else None
+    )
+    return _call_rust('assemble_engine_resource_report', {
+        'engine_kind': engine_kind,
+        'client_mode': getattr(engine, '_client_mode', 'application'),
+        'authority_directory': str(Path(directory).absolute()) if original_size['complete'] else None,
+        'footprint': footprint,
+        'original_size': original_size,
+        'component_filesystems': comp_fs,
+        'root_filesystem': _mount_type(Path(directory)) if original_size['complete'] else None,
+        'volume_device': Path(directory).stat().st_dev if original_size['complete'] else None,
+        'write_bytes_accumulated': getattr(engine, '_write_bytes_accumulated', 0),
+        'write_bytes_current': _pid_write_bytes(pid),
+        'write_bytes_baseline': getattr(engine, '_write_bytes_baseline', None),
+        'write_bytes_observed': getattr(engine, '_write_bytes_observed', False),
+        'write_bytes_incomplete': getattr(engine, '_write_bytes_incomplete', False),
+        'native_resource_budget': budget,
+    })
 
 
 def _operation_runtime_evidence(name, engine):
     """Observe launch/runtime policy outside every timed workload; never read a live store."""
     if name == 'tofudb':
         engine.prepare_workload()
-        metrics = engine.execute('system.metrics', {}, False)
-        profile = metrics.get('requestProfile', {})
-        return {'wal_durability': metrics.get('walDurability'),
-                'profiling': profile.get('enabled'),
-                'profile_sample_every': profile.get('sampleEvery', 0)}
-    if name == 'rawsqlite':
-        synchronous, journal_mode = engine._conn.execute(
-            'SELECT s.synchronous, j.journal_mode'
-            ' FROM pragma_synchronous AS s, pragma_journal_mode AS j').fetchone()
-        return {'synchronous': synchronous, 'journal_mode': journal_mode}
-    if name == 'sqlite':
-        metrics = engine._client.metrics()
-        writer = metrics.get('writer_configuration_at_open')
-        configuration = writer if isinstance(writer, dict) else {}
-        return {'writer_configuration_at_open': writer,
-                'synchronous': configuration.get('synchronous'),
-                'journal_mode': configuration.get('journal_mode'),
-                'fastpath_active': metrics.get('fastpath', {}).get('active')}
-    return {}
+        raw = engine.execute('system.metrics', {}, False)
+    elif name == 'rawsqlite':
+        raw = list(engine._conn.execute(
+            'SELECT s.synchronous, j.journal_mode FROM pragma_synchronous AS s, pragma_journal_mode AS j').fetchone())
+    elif name == 'sqlite':
+        raw = engine._client.metrics()
+    else:
+        return {}
+    return _call_rust('extract_runtime_evidence', {'name': name, 'raw': raw}, sanitize=True)
 
 
 def _finish_operation_evidence(report, engines, before_sources, declared, before_artifacts, runtime_before):
     from benchmarks.conversation_provenance import FORMAT, capture_sources, capture_artifact
 
     after_sources = capture_sources()
-    meta = report['measurement']
-    meta['provenance'], meta['authority'], meta['runtime_policy'] = {}, {}, {}
+    engines_info, after_artifacts, runtime_after = [], {}, {}
     for name, engine in engines.items():
         embedded = getattr(engine, '_embedded_build_identity', None)
-        artifact = capture_artifact(engine._binary, embedded_build_identity=embedded) if name == 'tofudb' else None
-        meta['provenance'][name] = {
-            'format': FORMAT, 'sources_before': before_sources, 'sources_after': after_sources,
-            'declared_artifact': declared.get(name), 'artifact_before': before_artifacts.get(name),
-            'artifact_after': artifact,
-        }
+        after_artifacts[name] = (
+            capture_artifact(engine._binary, embedded_build_identity=embedded) if name == 'tofudb' else None)
+        runtime_after[name] = _operation_runtime_evidence(name, engine)
+        info = {'name': name}
         if name == 'tofudb':
-            build = engine._build_identity
-            meta['native_binary_sha256'] = before_artifacts[name]['binary_sha256']
-
-            meta['native_client'] = engine._client_mode
-            meta['authority'][name] = {
-                'backend': name, 'build_identity': build,
-                'checkout_source_sha256': before_sources['native_source_sha256'],
-                'source_matches_checkout': build.get('source_sha256') == before_sources['native_source_sha256'],
-                'client_mode': engine._client_mode,
-            }
-            if embedded is not None:
-                meta['authority'][name].update(embedded_build_identity=embedded,
-                    shared_library_sha256=before_artifacts[name]['shared_library_sha256'])
-        after_runtime = _operation_runtime_evidence(name, engine)
-        meta['runtime_policy'][name] = {'before': runtime_before[name], 'after': after_runtime}
-    native = meta['runtime_policy'].get('tofudb', {})
-    sqlite = meta['runtime_policy'].get('sqlite', {})
-    raw = meta['runtime_policy'].get('rawsqlite', {})
-    unprofiled = bool(native) and all(row.get('profiling') is False and row.get('profile_sample_every') == 0
-                                    for row in native.values())
-    meta['profiling_requested'] = False if unprofiled else None
-    observed = (
-        bool(native and sqlite and raw) and
-        all(row.get('wal_durability') is not None for row in native.values()) and
-        all(row.get('synchronous') is not None and row.get('journal_mode') is not None
-            and row.get('fastpath_active') is not None for row in sqlite.values()) and
-        all(row.get('synchronous') is not None and row.get('journal_mode') is not None
-            for row in raw.values()))
-    meta['equivalent_durability'] = (
-        all(row.get('wal_durability') == 'strict' for row in native.values()) and
-        all(type(row.get('synchronous')) is int and row.get('synchronous') == 2
-            and str(row.get('journal_mode')).lower() == 'wal'
-            and row.get('fastpath_active') is False for row in sqlite.values()) and
-        all(row.get('synchronous') == 2 and str(row.get('journal_mode')).lower() == 'wal'
-            for row in raw.values())) if observed else None
-    report['env'] = {'native': {'profile': not unprofiled},
-                     'sqlite_synchronous': sqlite.get('before', {}).get('synchronous'),
-                     'sqlite_runtime': {'version': sqlite3.sqlite_version, 'python': sys.version.split()[0],
-                                        'policy': sqlite}}
+            info.update(build_identity=engine._build_identity, client_mode=engine._client_mode,
+                        embedded_build_identity=embedded)
+        engines_info.append(info)
+    assembled = _call_rust('assemble_operation_evidence', {
+        'format': FORMAT, 'engines_info': engines_info,
+        'before_sources': before_sources, 'after_sources': after_sources,
+        'declared': declared, 'before_artifacts': before_artifacts, 'after_artifacts': after_artifacts,
+        'runtime_before': runtime_before, 'runtime_after': runtime_after,
+        'sqlite_version': sqlite3.sqlite_version, 'python_version': sys.version.split()[0],
+    })
+    report['measurement'].update(assembled['measurement_updates'])
+    report['env'] = assembled['env']
 
 
 def _measurement_metadata(engines: dict, args=None) -> dict:
-    metadata = {
-        'scope': 'storage-operations-not-active-conversations',
-        'performance_verdict': 'not_assessed',
-        'uncovered': ['active-conversation-streaming', '1000-running-attempts',
-                      'scheduled-arrival-latency', 'browser-send-feedback'],
+    engine = engines.get('tofudb')
+    binary = getattr(engine, '_binary', None)
+    tofudb_info = None
+    if isinstance(binary, Path):
+        shared_lib = None
+        if getattr(engine, '_client_mode', None) == 'embedded':
+            library = binary.parent / 'libtofu_db.so'
+            shared_lib = {
+                'sha256': _sha256(library), 'bytes': library.stat().st_size,
+                'build_identity': getattr(engine, '_embedded_build_identity', None),
+            }
+        from tofu_db import wire as wire_client
+        tofudb_info = {
+            'binary': {'path': str(binary.resolve()), 'sha256': _sha256(binary), 'bytes': binary.stat().st_size},
+            'binary_source': str(engine._binary_source) if getattr(engine, '_binary_source', None) is not None else None,
+            'build_identity': getattr(engine, '_build_identity', {}),
+            'checkout_source_sha256': getattr(engine, '_checkout_source_sha256', None),
+            'client_mode': getattr(engine, '_client_mode', 'application'),
+            'shared_library': shared_lib,
+            'durability': getattr(engine, '_durability', 'strict'),
+            'wal_flush_ms': getattr(engine, '_wal_flush_ms', 10),
+            'wire_client': {
+                'source_sha256': hashlib.sha256(Path(wire_client.__file__).read_bytes()).hexdigest(),
+                'crc32c': 'compiled' if wire_client._NATIVE_CRC32C is not None else 'python',
+                'large_text_json': 'orjson-exact-digit-scan' if wire_client._fast_json is not None else 'stdlib',
+                'json_accelerator_version': getattr(wire_client._fast_json, '__version__', None),
+            },
+        }
+    return _call_rust('assemble_measurement_metadata', {
         'benchmark_source_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'engine_order': list(engines),
         'python_version': sys.version.split()[0],
         'platform': sys.platform,
         'temporary_directory': tempfile.gettempdir(),
-        'authority_dir_parent': (
-            str(args.authority_dir_parent)
-            if args is not None and args.authority_dir_parent else None),
-        'latency_clock': 'perf_counter_ns',
-        'throughput_basis': 'summed-request-latency',
-    }
-    engine = engines.get('tofudb')
-    binary = getattr(engine, '_binary', None)
-    if isinstance(binary, Path):
-        with binary.open('rb') as stream:
-            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-        metadata['tofudb_binary'] = {
-            'path': str(binary.resolve()), 'sha256': digest,
-            'bytes': binary.stat().st_size,
-        }
-        if getattr(engine, '_binary_source', None) is not None:
-            metadata['tofudb_binary_source'] = str(engine._binary_source)
-        identity = getattr(engine, '_build_identity', {})
-        checkout_source = getattr(engine, '_checkout_source_sha256', None)
-        metadata['tofudb_build_identity'] = identity
-        metadata['checkout_source_sha256'] = checkout_source
-        metadata['source_matches_checkout'] = bool(
-            checkout_source and identity.get('source_sha256') == checkout_source)
-        metadata['tofudb_client_mode'] = getattr(engine, '_client_mode', 'application')
-        if getattr(engine, '_client_mode', None) == 'embedded':
-            library = binary.parent / 'libtofu_db.so'
-            with library.open('rb') as stream:
-                library_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-            embedded_identity = getattr(engine, '_embedded_build_identity', None)
-            metadata['tofudb_shared_library'] = {
-                'sha256': library_digest, 'bytes': library.stat().st_size,
-                'build_identity': embedded_identity,
-            }
-            metadata['embedded_source_matches_checkout'] = bool(embedded_identity and
-                embedded_identity.get('source_sha256') == checkout_source)
-        metadata['benchmark_added_retries'] = 0
-        metadata['equivalent_durability'] = getattr(engine, '_durability', 'strict') == 'strict'
-        metadata['tofudb_durability'] = getattr(engine, '_durability', 'strict')
-        metadata['tofudb_wal_flush_ms'] = getattr(engine, '_wal_flush_ms', 10)
-        from tofu_db import wire as wire_client
-        metadata['tofudb_wire_client'] = {
-            'source_sha256': hashlib.sha256(Path(wire_client.__file__).read_bytes()).hexdigest(),
-            'crc32c': 'compiled' if wire_client._NATIVE_CRC32C is not None else 'python',
-            'large_text_json': 'orjson-exact-digit-scan' if wire_client._fast_json is not None else 'stdlib',
-            'json_accelerator_version': getattr(wire_client._fast_json, '__version__', None),
-        }
-
-    return metadata
+        'authority_dir_parent': str(args.authority_dir_parent) if args is not None and args.authority_dir_parent else None,
+        'tofudb': tofudb_info,
+    })
 
 
 def _witness_authority(engine) -> dict:
@@ -2264,8 +2062,7 @@ def _witness_process_ids(engine) -> list[int]:
 
 
 def _witness_failed(witness) -> bool:
-    return isinstance(witness, dict) and ('error' in witness or any(
-        'error' in entry for entry in witness.get('engines', {}).values()))
+    return bool(_call_rust('witness_failed', {'witness': witness}, sanitize=True))
 
 
 def _charter_witnesses(names: list[str], engines: dict, args, scale: dict) -> dict:
@@ -2308,160 +2105,36 @@ def _charter_witnesses(names: list[str], engines: dict, args, scale: dict) -> di
 
 
 def _format_latency(milliseconds: float) -> str:
-    return f'{milliseconds * 1000:.3f}us' if milliseconds < 1 else f'{milliseconds:.3f}ms'
+    return _call_rust('format_latency', {'milliseconds': float(milliseconds)})
 
 
 def _print_report(report: dict) -> None:
+    from scripts.tofudb_workloads.result_evidence import compare_results
+
     engines = report['engines']
     workloads = report['workloads']
-    header = ['workload'] + engines
-    rows = []
-    for name, per_engine in workloads.items():
-        row = [name]
-        for engine in engines:
-            stats = per_engine.get(engine)
-            if stats is None:
-                row.append('skipped')
-            elif 'error' in stats:
-                row.append(f"ERROR: {stats['error'][:40]}")
-            else:
-                row.append(
-                    f"p50 {_format_latency(stats['p50_ms'])} "
-                    f"p95 {_format_latency(stats['p95_ms'])} "
-                    f"p99 {_format_latency(stats['p99_ms'])} "
-                    f"{stats['ops_per_sec']:.0f} op/s")
-        rows.append(row)
-    widths = [max(len(r[i]) for r in [header] + rows)
-              for i in range(len(header))]
-    print('')
-    print('  '.join(h.ljust(w) for h, w in zip(header, widths)))
-    print('  '.join('-' * w for w in widths))
-    for row in rows:
-        print('  '.join(cell.ljust(w) for cell, w in zip(row, widths)))
-    print('')
-    # Concurrent-phase writer evidence: reader latency alone cannot prove the
-    # "reads must not block writer" gate.
-    for name, per_engine in workloads.items():
-        for engine_name in engines:
-            stats = per_engine.get(engine_name) or {}
-            if stats.get('certifies_process_crash') is False:
-                print(f'  {name} [{engine_name}] {stats["recovery_method"]} control only; '
-                      'process crash recovery is unmeasured')
-            if 'writer_ops_per_sec' in stats:
-                line = (
-                    f'  {name} [{engine_name}] writer '
-                    f"{stats['writer_ops_per_sec']:.0f} op/s "
-                    f"p50 {stats['writer_p50_ms']:.2f}ms "
-                    f"p99 {stats['writer_p99_ms']:.2f}ms with "
-                    f"{stats['concurrent_readers']} concurrent readers")
-                if 'aggregate_writer_ops_per_sec' in stats:
-                    line += (
-                        f" | {stats['swarm_writers']} writers aggregate "
-                        f"{stats['aggregate_writer_ops_per_sec']:.0f} op/s"
-                        f", reader p50 {stats['reader_p50_ms']:.2f}ms"
-                        f" p99 {stats['reader_p99_ms']:.2f}ms")
-                print(line)
-            if 'stabilization_seconds' in stats:
-                print(f'  {name} [{engine_name}] search projection '
-                      f"stabilized in {stats['stabilization_seconds']}s")
-            if 'client_retries' in stats:
-                print(f"  {name} [{engine_name}] classified-retryable "
-                      f"backpressure absorbed: {stats['client_retries']} retries")
-    # Maintenance-cycle evidence: the reopen headline alone hides the clean
-    # shutdown catch-up and the first post-recovery query.
-    for name, per_engine in workloads.items():
-        for engine_name in engines:
-            stats = per_engine.get(engine_name) or {}
-            shutdown = stats.get('shutdown')
-            first_read = stats.get('first_read')
-            if shutdown and first_read:
-                print(
-                    f'  {name} [{engine_name}] '
-                    f"shutdown p50 {shutdown['p50_ms']:.2f}ms "
-                    f"max {shutdown['max_ms']:.2f}ms, "
-                    f"first read p50 {first_read['p50_ms']:.2f}ms "
-                    f"max {first_read['max_ms']:.2f}ms over "
-                    f"{stats['rounds']} rounds")
-            # Cold-vs-warm collapse per family: the storm's signature is a
-            # cold family read orders of magnitude above its warm read.
-            cold_read = stats.get('cold_read') or {}
-            warm_read = stats.get('warm_read') or {}
-            if cold_read:
-                coldest = max(
-                    cold_read.items(), key=lambda item: item[1]['p50_ms'])
-                warm_stats = warm_read.get(coldest[0], {})
-                warm_p50 = warm_stats.get('p50_ms')
-                ratio = (
-                    f" ({coldest[1]['p50_ms'] / warm_p50:.0f}x)"
-                    if warm_p50 else '')
-                print(
-                    f'  {name} [{engine_name}] coldest family {coldest[0]}: '
-                    f"cold p50 {coldest[1]['p50_ms']:.2f}ms vs "
-                    f"warm p50 {warm_p50:.2f}ms{ratio}")
-            unsupported = stats.get('cold_read_unsupported') or {}
-            for family, reason in unsupported.items():
-                print(f'  {name} [{engine_name}] cold-read family {family} '
-                      f'unsupported: {reason}')
-    # Witness acceptance belongs to scripts/tofudb_charter_assess.py; print presence only.
-    for name, witness in (report.get('charter_witnesses') or {}).items():
-        if not isinstance(witness, dict):
-            continue
-        if 'error' in witness:
-            print(f"  charter witness {name}: ERROR: {witness['error'][:80]}")
-        for engine_name, entry in witness.get('engines', {}).items():
-            state = f"ERROR: {entry['error'][:80]}" if 'error' in entry else 'recorded'
-            print(f'  charter witness {name} [{engine_name}]: {state}')
-    # Post-run local footprint, not durable live bytes or a steady-state claim.
-    resources = report.get('resources') or {}
-    for engine_name in engines:
-        entry = resources.get(engine_name) or {}
-        if not entry:
-            continue
-        if 'error' in entry:
-            print(f'  resources [{engine_name}] error: {entry["error"][:60]}')
-            continue
-        parts = []
-        if 'data_size_bytes' in entry:
-            parts.append(
-                f"legacy apparent size {entry['data_size_bytes'] / 2**20:.1f} MiB")
-        for name, component in (entry.get('footprint') or {}).get('components', {}).items():
-            if component['complete']:
-                allocated = component['allocated_bytes']
-                allocation = (f'{allocated / 2**20:.1f} MiB allocated'
-                              if allocated is not None else 'allocation unavailable')
-                parts.append(f"{name} {component['logical_bytes'] / 2**20:.1f} MiB logical, "
-                             f"{allocation}, {component['file_count']} files")
-            else:
-                parts.append(f"{name} {component['status']}")
-        if 'engine_write_bytes' in entry:
-            parts.append(
-                f"process writes {entry['engine_write_bytes'] / 2**20:.1f} MiB")
-        if parts:
-            print(f'  resources [{engine_name}] ' + ', '.join(parts)
-                  + ' (post-run, includes every workload phase)')
-    # Speedup summary vs each legacy engine that ran.
+    pair_fidelity: dict[str, dict[str, dict]] = {}
     for baseline in engines:
-        if baseline == 'tofudb' or baseline not in engines:
+        if baseline == 'tofudb':
             continue
-        print(f'tofudb speedup vs {baseline} (mean latency ratio):')
-        for name, per_engine in workloads.items():
-            mine = per_engine.get('tofudb')
-            theirs = per_engine.get(baseline)
-            from scripts.tofudb_workloads.result_evidence import compare_results
-
-            if mine and theirs and mine.get('scope') != theirs.get('scope'):
-                print(f'  {name:28s} incomparable measurement scopes')
-                continue
-            fidelity = compare_results({'tofudb': mine, baseline: theirs}, workload=name)
-            if not fidelity['qualified']:
-                print(f'  {name:28s} unqualified: ' + '; '.join(fidelity['reasons']))
-                continue
-            if not mine.get('mean_ms') or not theirs.get('mean_ms'):
-                continue
-            ratio = theirs['mean_ms'] / mine['mean_ms']
-            marker = 'FASTER' if ratio > 1.0 else 'slower'
-            print(f'  {name:28s} {ratio:6.2f}x  {marker}')
-        print('')
+        pair_fidelity[baseline] = {
+            name: compare_results({'tofudb': per.get('tofudb'), baseline: per.get(baseline)}, workload=name)
+            for name, per in workloads.items()
+        }
+    slim_workloads = {
+        name: {
+            eng: ({k: v for k, v in stats.items() if k not in ('result_evidence', 'samples_ms', 'windows')}
+                  if isinstance(stats, dict) else stats)
+            for eng, stats in per.items()
+        }
+        for name, per in workloads.items()
+    }
+    slim_report = {
+        'engines': engines, 'workloads': slim_workloads,
+        'charter_witnesses': report.get('charter_witnesses'),
+        'resources': report.get('resources'),
+    }
+    print(_call_rust('render_report', {'report': slim_report, 'pair_fidelity': pair_fidelity}, sanitize=True))
 
 
 def _reset_postgres_database(dsn: str) -> None:
@@ -2560,33 +2233,23 @@ def main() -> int:
     if args.output and os.path.lexists(args.output):
         parser.error('--output path already exists; choose a new report path')
 
-    selected = [name.strip() for name in args.engines.split(',') if name.strip()]
-    if not selected or len(selected) != len(set(selected)):
-        parser.error('--engines requires nonempty, unique engine names')
-    if not 1 <= args.large_turn_bytes <= 1024 * 1024:
-        parser.error('--large-turn-bytes must be within 1..1048576')
-    if not 0 <= args.large_turn_history <= 2000:
-        parser.error('--large-turn-history must be within 0..2000')
-    if args.large_turn_writes is not None and not 1 <= args.large_turn_writes <= 10000:
-        parser.error('--large-turn-writes must be within 1..10000')
-    scale = dict(_SCALES[args.scale], large_turn_bytes=args.large_turn_bytes,
-                 large_turn_pattern=args.large_turn_pattern, large_turn_history=args.large_turn_history)
-    if args.large_turn_writes is not None:
-        scale['large_turn_writes'] = args.large_turn_writes
+    cli = _call_rust('validate_cli_plan', {
+        'engines_csv': args.engines, 'large_turn_bytes': args.large_turn_bytes,
+        'large_turn_history': args.large_turn_history, 'large_turn_writes': args.large_turn_writes,
+        'large_turn_pattern': args.large_turn_pattern, 'base_scale': _SCALES[args.scale],
+        'charter_witnesses': args.charter_witnesses, 'available_witnesses': list(_CHARTER_WITNESS_SPECS),
+    })
+    if 'error' in cli:
+        parser.error(cli['error'])
+    selected, scale, witness_names = cli['selected'], cli['scale'], cli['witness_names']
     workloads = _workloads(scale, _OWNER_ID)
     if args.workloads:
-        selected_workloads = {
-            name.strip() for name in args.workloads.split(',') if name.strip()}
-        unknown = selected_workloads - {name for name, *_ in workloads}
-        if unknown:
-            parser.error(f'unknown workloads: {sorted(unknown)}')
-        workloads = [entry for entry in workloads
-                     if entry[0] in selected_workloads]
-    witness_names = (list(_CHARTER_WITNESS_SPECS) if args.charter_witnesses.strip() == 'all' else
-                     [name.strip() for name in args.charter_witnesses.split(',') if name.strip()])
-    unknown_witnesses = set(witness_names) - set(_CHARTER_WITNESS_SPECS)
-    if unknown_witnesses or len(witness_names) != len(set(witness_names)):
-        parser.error(f'unknown or repeated charter witnesses: {sorted(unknown_witnesses) or witness_names}')
+        wf = _call_rust('filter_selected_workloads', {
+            'available': [name for name, *_ in workloads], 'requested_csv': args.workloads})
+        if 'error' in wf:
+            parser.error(wf['error'])
+        keep = set(wf['selected'])
+        workloads = [entry for entry in workloads if entry[0] in keep]
 
     if args.retry_backpressure:
         os.environ['TOFUDB_PERF_RETRY_BACKPRESSURE'] = '1'
@@ -2639,24 +2302,16 @@ def main() -> int:
                 # Preserve the workload error/report/teardown path; missing
                 # provenance cannot later qualify as current performance.
                 skipped[name + ':provenance'] = f'{type(exc).__name__}: {exc}'
-    report = {
-        'scale': args.scale,
-
-        'schema': 'tofu.perf_compare.v2', 'env': {},
-        'large_turn_profile': {key: value for key, value in scale.items() if key.startswith('large_turn_')},
-        'cpu_affinity': sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None,
-        'engines': list(engines),
-        'skipped': skipped,
-        'workloads': {},
-    }
+    cpu_affinity = sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None
     try:
-        report['measurement'] = _measurement_metadata(engines, args)
-
         import platform
-        report['measurement'].update(
-            collection_id=_cid(), work_spec=scale, workload_order=[row[0] for row in workloads],
-            host_identity={'id': hashlib.sha256(platform.node().encode()).hexdigest(),
-                           'platform': platform.platform(), 'affinity': report['cpu_affinity']})
+        report = _call_rust('build_report_header', {
+            'scale_name': args.scale, 'scale': scale, 'cpu_affinity': cpu_affinity,
+            'engines': list(engines), 'skipped': skipped,
+            'measurement': _measurement_metadata(engines, args), 'collection_id': _cid(),
+            'workload_order': [row[0] for row in workloads],
+            'node_name': platform.node(), 'platform': platform.platform(),
+        })
         for entry in workloads:
             name, setup, operation, iterations = entry[:4]
             runner = entry[4] if len(entry) > 4 else measure_workload
@@ -2715,11 +2370,10 @@ def main() -> int:
     if args.output:
         _publish_report(Path(args.output), report)
         print(f'report written to {args.output}')
-    return int(bool(skipped) or any(
-        'error' in stats
-        for per_engine in report['workloads'].values()
-        for stats in per_engine.values()
-    ) or any(_witness_failed(witness) for witness in report.get('charter_witnesses', {}).values()))
+    return int(_call_rust('compute_exit_code', {
+        'skipped': skipped, 'workloads': report['workloads'],
+        'charter_witnesses': report.get('charter_witnesses', {}),
+    }, sanitize=True))
 
 
 if __name__ == '__main__':

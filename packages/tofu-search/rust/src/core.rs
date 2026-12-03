@@ -561,6 +561,8 @@ pub fn dispatch_op(op: &str, payload: &JsonValue) -> Result<JsonValue, String> {
         "travel" => dispatch_travel(payload),
         "readers" => dispatch_readers(payload),
         "engine-ops" | "engine_ops" => dispatch_engine_ops(payload),
+        "fetch-ops" | "fetch_ops" => crate::fetch_ops::dispatch_fetch_ops(payload),
+        "search-ops" | "search_ops" => crate::search_ops::dispatch_search_ops(payload),
         "host-search" | "host_search" => dispatch_host_search(payload),
         other => Err(format!("unknown operation: {other}")),
     }
@@ -1771,21 +1773,16 @@ fn dispatch_authority(payload: &JsonValue) -> Result<JsonValue, String> {
         }
         "host_brand_labels" => {
             let url = payload.get_str("url").unwrap_or("");
-            match authority::host_brand_labels(url) {
-                Some(set) => {
-                    let labels: Vec<String> = set.into_iter().collect();
-                    Ok(j_str_vec(&labels))
-                }
-                None => Ok(JsonValue::Null),
-            }
+            Ok(j_str_vec(&crate::search_ops::host_brand_labels_with_idna(
+                url,
+            )))
         }
         "classify_authority" => {
             let url = payload.get_str("url").unwrap_or("");
             let query = payload.get_str("query").unwrap_or("");
-            match authority::classify_authority(url, query) {
-                Some(hint) => Ok(j_str(hint)),
-                None => Ok(JsonValue::Null),
-            }
+            Ok(j_str(crate::search_ops::classify_authority_with_idna(
+                url, query,
+            )))
         }
         "authority_label" => {
             let url = payload.get_str("url").unwrap_or("");
@@ -1903,16 +1900,12 @@ fn dispatch_rerank(payload: &JsonValue) -> Result<JsonValue, String> {
                 .collect();
             let urls = json_str_list(payload.get("urls"));
             let top_k = payload.get_i64("top_k").unwrap_or(6);
-            match rerank::diversify_by_entity(query, &scores, &urls, top_k) {
-                rerank::EntityOutcome::Deferred => Ok(JsonValue::Object(vec![
-                    ("status".into(), j_str("deferred")),
-                    ("indices".into(), JsonValue::Null),
-                ])),
-                rerank::EntityOutcome::NoDiversify => Ok(JsonValue::Object(vec![
+            match crate::search_ops::diversify_by_entity_with_idna(query, &scores, &urls, top_k) {
+                None => Ok(JsonValue::Object(vec![
                     ("status".into(), j_str("no_diversify")),
                     ("indices".into(), JsonValue::Null),
                 ])),
-                rerank::EntityOutcome::Ranks(ranks) => Ok(JsonValue::Object(vec![
+                Some(ranks) => Ok(JsonValue::Object(vec![
                     ("status".into(), j_str("ranks")),
                     (
                         "indices".into(),

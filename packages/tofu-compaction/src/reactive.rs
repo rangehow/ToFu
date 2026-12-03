@@ -8,7 +8,7 @@ use crate::anchor::objective_anchor_index;
 use crate::common::{
     adjacent_tool_call_result_pairs, char_len, char_prefix, char_suffix, estimate_msg_tokens,
     estimate_total_tokens, format_commas, is_request_message, json_dumps_spaced, obj_truthy,
-    py_is_truthy, COMPACT_TOOL_NAME,
+    py_is_truthy, py_round, COMPACT_TOOL_NAME,
 };
 use crate::handoff::{
     apiform_tool_rounds, is_compaction_handoff, latest_continuation_message_indices,
@@ -467,4 +467,144 @@ pub fn plan_head_truncate_once(
         "tokensAfter": cur_tokens,
         "targetMeasure": target_measure,
     })
+}
+
+/// Compute indices carrying the latest required context-composer blocks (`_required_composer_indices`).
+pub fn required_composer_indices_from_ids(
+    messages: &[Value],
+    required_block_ids: &HashSet<String>,
+) -> Vec<usize> {
+    let mut required_indices: Vec<usize> = Vec::new();
+    let mut seen_blocks: HashSet<String> = HashSet::new();
+    for idx in (0..messages.len()).rev() {
+        let Some(mobj) = messages[idx].as_object() else {
+            continue;
+        };
+        if !obj_truthy(mobj, "_contextComposer") || !obj_truthy(mobj, "_isMeta") {
+            continue;
+        }
+        let mut is_req = false;
+        if let Some(blocks) = mobj.get("_contextBlocks").and_then(Value::as_array) {
+            for block in blocks {
+                let Some(block_id) = block
+                    .as_object()
+                    .and_then(|b| b.get("id"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                if seen_blocks.contains(block_id) {
+                    continue;
+                }
+                seen_blocks.insert(block_id.to_owned());
+                if required_block_ids.contains(block_id) {
+                    is_req = true;
+                }
+            }
+        }
+        if is_req {
+            required_indices.push(idx);
+        }
+    }
+    required_indices
+}
+
+/// Extended head-truncation planner accepting optional `required_block_ids` + `conv_id`
+/// and attaching pre-formatted `{orphanLogMessage, logMessage, auditFields}`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_head_truncate_once_full(
+    messages: &[Value],
+    required_composer_indices: &[usize],
+    required_block_ids: Option<&HashSet<String>>,
+    byte_target: Option<i64>,
+    reported_token_count: Option<i64>,
+    token_target: Option<i64>,
+    context_limit: i64,
+    conv_id: &str,
+) -> Value {
+    let computed_req;
+    let effective_req: &[usize] = match required_block_ids {
+        Some(ids) => {
+            computed_req = required_composer_indices_from_ids(messages, ids);
+            &computed_req
+        }
+        None => required_composer_indices,
+    };
+    let mut plan = plan_head_truncate_once(
+        messages,
+        effective_req,
+        byte_target,
+        reported_token_count,
+        token_target,
+        context_limit,
+    );
+    if let Some(pobj) = plan.as_object_mut() {
+        let dropped = pobj.get("dropped").and_then(Value::as_u64).unwrap_or(0);
+        let orphan_removed = pobj
+            .get("orphanRemoved")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let orphan_log = if dropped > 0 && orphan_removed > 0 {
+            Some(format!(
+                "[HeadTruncate] Pruned {orphan_removed} orphan tool result(s) left at \
+                 the head after truncation (no parent tool_call)"
+            ))
+        } else {
+            None
+        };
+        let (log_message, audit_fields) = if dropped > 0 {
+            let mode = pobj.get("mode").and_then(Value::as_str).unwrap_or("");
+            if mode == "byte_target" {
+                let wire_now = pobj.get("wireNow").and_then(Value::as_i64).unwrap_or(0);
+                let bt = byte_target.unwrap_or(0);
+                let msg = format!(
+                    "[HeadTruncate] Dropped {dropped} oldest messages by byte target \
+                     (wire now {:.1}MB, target {:.1}MB)",
+                    (wire_now as f64) / 1_048_576.0,
+                    (bt as f64) / 1_048_576.0,
+                );
+                let audit = json!({
+                    "conv": conv_id,
+                    "dropped_msgs": dropped,
+                    "mode": "byte_target",
+                    "wire_mb": py_round((wire_now as f64) / 1_048_576.0, 2),
+                });
+                (Some(msg), Some(audit))
+            } else {
+                let tokens_after = pobj.get("tokensAfter").and_then(Value::as_i64).unwrap_or(0);
+                let target_measure = pobj
+                    .get("targetMeasure")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let sup = match reported_token_count.filter(|&r| r != 0) {
+                    Some(r) => format_commas(r),
+                    None => "n/a".to_owned(),
+                };
+                let msg = format!(
+                    "[HeadTruncate] Dropped {dropped} oldest messages to fit context \
+                     (tokens now ~{tokens_after}, target ~{target_measure}, supplied_count={sup})"
+                );
+                let audit = json!({
+                    "conv": conv_id,
+                    "dropped_msgs": dropped,
+                    "mode": "token_target",
+                    "tokens_after": tokens_after,
+                    "target": target_measure,
+                });
+                (Some(msg), Some(audit))
+            }
+        } else {
+            (None, None)
+        };
+        pobj.insert(
+            "orphanLogMessage".into(),
+            orphan_log.map(Value::String).unwrap_or(Value::Null),
+        );
+        pobj.insert(
+            "logMessage".into(),
+            log_message.map(Value::String).unwrap_or(Value::Null),
+        );
+        pobj.insert("auditFields".into(), audit_fields.unwrap_or(Value::Null));
+    }
+    plan
 }

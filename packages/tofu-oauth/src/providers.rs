@@ -943,6 +943,154 @@ pub fn evaluate_token_expiry(stored: Option<&Map<String, Value>>, now: f64, buff
     })
 }
 
+fn utc_iso_z(now: f64) -> String {
+    let secs = if now.is_finite() && now >= 0.0 {
+        now as i64
+    } else {
+        0
+    };
+    chrono::DateTime::<Utc>::from_timestamp(secs, 0)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned())
+}
+
+/// Mark a rejected refresh token invalidated if it has not already been replaced.
+pub fn invalidate_refresh_token_record(
+    stored: Option<&Map<String, Value>>,
+    refresh_tok: &str,
+    reason: &str,
+    now: f64,
+) -> Value {
+    let Some(obj) = stored else {
+        return json!({"changed": false, "stored": Value::Null});
+    };
+    if obj.get("refresh_token").and_then(Value::as_str) != Some(refresh_tok) {
+        return json!({"changed": false, "stored": Value::Null});
+    }
+    let mut updated = obj.clone();
+    updated.insert("refresh_token".to_owned(), json!(""));
+    updated.insert("refresh_invalidated_at".to_owned(), json!(now));
+    updated.insert(
+        "refresh_invalidated_reason".to_owned(),
+        Value::String(truncate_chars(reason, 64)),
+    );
+    json!({"changed": true, "stored": Value::Object(updated)})
+}
+
+/// Build updated Codex token record after a successful HTTP 200 refresh response.
+pub fn codex_apply_refresh_success(
+    data: &Map<String, Value>,
+    stored: Option<&Map<String, Value>>,
+    refresh_tok: &str,
+    email: &str,
+    account_id: &str,
+    plan_type: &str,
+    now: f64,
+) -> Value {
+    let access_token = py_str_or_empty(data.get("access_token"));
+    if access_token.is_empty() {
+        return json!({"ok": false});
+    }
+    let new_refresh = data
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or(refresh_tok)
+        .to_owned();
+    let id_token = py_str_or_empty(data.get("id_token"));
+    let expires_in_val = data.get("expires_in").cloned().unwrap_or_else(|| json!(3600));
+    let expires_in_f = safe_expiry_f64(Some(&expires_in_val));
+
+    let mut out = stored.cloned().unwrap_or_default();
+    let old_plan = py_str_or_empty(out.get("plan_type"));
+    let final_acct = if account_id.is_empty() {
+        py_str_or_empty(out.get("account_id"))
+    } else {
+        account_id.to_owned()
+    };
+    let final_email = if email.is_empty() {
+        py_str_or_empty(out.get("email"))
+    } else {
+        email.to_owned()
+    };
+    let final_plan = if plan_type.is_empty() {
+        old_plan.clone()
+    } else {
+        plan_type.to_owned()
+    };
+    out.insert("access_token".to_owned(), Value::String(access_token));
+    out.insert("refresh_token".to_owned(), Value::String(new_refresh));
+    out.insert("id_token".to_owned(), Value::String(id_token));
+    out.insert("account_id".to_owned(), Value::String(final_acct));
+    out.insert("email".to_owned(), Value::String(final_email));
+    out.insert("plan_type".to_owned(), Value::String(final_plan));
+    out.insert("expire".to_owned(), json!(now + expires_in_f));
+    out.insert("expires_in".to_owned(), expires_in_val);
+    out.insert("last_refresh".to_owned(), Value::String(utc_iso_z(now)));
+    out.remove("refresh_invalidated_at");
+    out.remove("refresh_invalidated_reason");
+    json!({
+        "ok": true,
+        "stored": Value::Object(out),
+        "plan_changed": !plan_type.is_empty() && plan_type != old_plan,
+        "old_plan": old_plan,
+        "new_plan": plan_type,
+        "expires_in": expires_in_f as i64,
+    })
+}
+
+/// Build updated Claude token record after a successful HTTP 200 refresh response.
+pub fn claude_apply_refresh_success(
+    data: &Map<String, Value>,
+    stored: Option<&Map<String, Value>>,
+    refresh_tok: &str,
+    now: f64,
+) -> Value {
+    let access_token = py_str_or_empty(data.get("access_token"));
+    if access_token.is_empty() {
+        return json!({"ok": false});
+    }
+    let new_refresh = data
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or(refresh_tok)
+        .to_owned();
+    let expires_in_val = data
+        .get("expires_in")
+        .cloned()
+        .unwrap_or_else(|| json!(28800));
+    let expires_in_f = safe_expiry_f64(Some(&expires_in_val));
+    let mut out = stored.cloned().unwrap_or_default();
+    out.insert("access_token".to_owned(), Value::String(access_token));
+    out.insert("refresh_token".to_owned(), Value::String(new_refresh));
+    out.insert("expire".to_owned(), json!(now + expires_in_f));
+    out.insert("expires_in".to_owned(), expires_in_val);
+    out.insert("last_refresh".to_owned(), Value::String(utc_iso_z(now)));
+    json!({"ok": true, "stored": Value::Object(out), "expires_in": expires_in_f as i64})
+}
+
+/// Merge Kimi classified refresh updates into current stored token record.
+pub fn kimi_apply_refresh_updates(
+    current: Option<&Map<String, Value>>,
+    classified: &Map<String, Value>,
+) -> Value {
+    let mut out = current.cloned().unwrap_or_default();
+    if let Some(updates) = classified.get("updates").and_then(Value::as_object) {
+        for (k, v) in updates {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(scope) = classified
+        .get("scope")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("scope".to_owned(), Value::String(scope.to_owned()));
+    }
+    out.remove("refresh_invalidated_at");
+    out.remove("refresh_invalidated_reason");
+    Value::Object(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

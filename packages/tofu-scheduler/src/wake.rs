@@ -245,6 +245,53 @@ pub fn digest_select_silent(projects: &[Value]) -> Vec<String> {
     silent
 }
 
+/// Classify a worker assignment lookup failure or revoked grant for `run_project_wake`.
+pub fn evaluate_worker_grant(error_text: Option<&str>, transient: bool, revoked: bool) -> Value {
+    if let Some(err) = error_text {
+        if transient {
+            return json!({
+                "action": "error",
+                "text": format!("The creating Worker\u{2019}s grant could not be read ({err}); nothing delivered."),
+            });
+        }
+        return json!({
+            "action": "retire",
+            "reason": format!("the creating Worker\u{2019}s assignment is gone ({err})."),
+        });
+    }
+    if revoked {
+        return json!({
+            "action": "retire",
+            "reason": "the creating Worker\u{2019}s grant was revoked.",
+        });
+    }
+    json!({"action": "ok"})
+}
+
+/// Combine command ID and wake notice rendering for `run_project_wake` in one RPC.
+pub fn prepare_delivery(
+    owner: i64,
+    task: &Value,
+    grant: &Value,
+    occurrence: &str,
+) -> Result<Value, String> {
+    let task_id = task
+        .get("id")
+        .map(value_text)
+        .ok_or_else(|| "missing task.id".to_owned())?;
+    let coordinator_id = grant
+        .get("coordinatorId")
+        .map(value_text)
+        .ok_or_else(|| "missing grant.coordinatorId".to_owned())?;
+    let command_id = project_wake_command_id(owner, &task_id, occurrence);
+    let notice = render_wake_notice(task, grant)?;
+    Ok(json!({
+        "coordinator_id": coordinator_id,
+        "command_id": command_id,
+        "notice": notice,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

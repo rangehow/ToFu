@@ -597,6 +597,54 @@ pub fn build_turn_diff_markdown(
     })
 }
 
+/// Extract remote/Overleaf external file entries carrying a truthy `changeId`.
+pub fn extract_external_file_entries(live_files: &[Value]) -> Vec<Value> {
+    live_files
+        .iter()
+        .filter_map(|row| {
+            let ro = row.as_object()?;
+            if !is_truthy(ro.get("changeId")) {
+                return None;
+            }
+            let is_remote = ro
+                .get("rootPath")
+                .and_then(Value::as_str)
+                .is_some_and(|rp| rp.starts_with("remote:"));
+            let is_overleaf = ro.get("source").and_then(Value::as_str) == Some("overleaf");
+            if is_remote || is_overleaf {
+                Some(Value::Object(ro.clone()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Classify a missed live file-change stamp probe for diagnostic logging.
+pub fn classify_live_stamp_miss(probe: Option<&Value>, terminal_statuses: &[String]) -> Value {
+    let registered = probe.is_some_and(Value::is_object);
+    let raw_status = probe
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("status"))
+        .and_then(Value::as_str);
+    let aborted = probe
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("aborted"))
+        .is_some_and(|v| is_truthy(Some(v)));
+    let in_terminal = raw_status.is_some_and(|st| terminal_statuses.iter().any(|t| t == st));
+    let expected_late = aborted || in_terminal;
+    let status = match raw_status {
+        Some(st) if st == "pending" || st == "running" || in_terminal => st,
+        _ => "unknown",
+    };
+    json!({
+        "registered": registered,
+        "status": status,
+        "aborted": aborted,
+        "expected_late": expected_late,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1029,6 +1029,53 @@ pub fn project_cost_compute(
     }))
 }
 
+/// Project route cost directly from verified `_verified_rates` output (folds `_project_route_cost` rate-card assembly).
+#[allow(clippy::too_many_arguments)]
+pub fn project_cost_from_verified_rates(
+    provider_id: &str,
+    rates: &Value,
+    pricing_tier_id: Option<&Value>,
+    input_tokens: i64,
+    output_tokens: i64,
+    usd_to_cny: Option<&Value>,
+    exchange_rate_source: Option<&str>,
+) -> Option<Value> {
+    let robj = rates.as_object()?;
+    let currency = robj.get("currency")?.as_str()?;
+    let resolved_input = strict_nonneg_finite(robj.get("input"))?;
+    let resolved_output = strict_nonneg_finite(robj.get("output"))?;
+    let mut raw = Map::new();
+    raw.insert("unit".into(), Value::String("per_million_tokens".into()));
+    raw.insert("currency".into(), Value::String(currency.to_owned()));
+    for key in ["input", "output", "cacheReadMul", "cacheWriteMul"] {
+        if let Some(v) = robj.get(key) {
+            raw.insert(key.into(), v.clone());
+        }
+    }
+    let mut res = project_cost_compute(
+        provider_id,
+        &Value::Object(raw),
+        resolved_input,
+        resolved_output,
+        currency,
+        None,
+        input_tokens,
+        output_tokens,
+        usd_to_cny,
+        exchange_rate_source,
+    )?;
+    if let Some(basis) = res.get_mut("basis").and_then(Value::as_object_mut) {
+        if let Some(src) = robj.get("source") {
+            basis.insert("source".into(), src.clone());
+        }
+        basis.insert(
+            "tierId".into(),
+            pricing_tier_id.cloned().unwrap_or(Value::Null),
+        );
+    }
+    Some(res)
+}
+
 /// Stateful per-conversation compaction usage accumulator (`_compaction_usage.py`).
 #[derive(Default)]
 pub struct CompactionUsageStore {

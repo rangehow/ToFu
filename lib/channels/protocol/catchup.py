@@ -1,25 +1,4 @@
-"""Core-owned catch-up of one adapter session (docs/CHANNEL_PROTOCOL.md P3, docs/CHANNELS.md C1).
-
-Responsibility: replay what the live stream may have missed, through the
-adapter's ``threads`` (conversations active since the account frontier, or the
-core's known threads when the adapter lists none) and ``history`` (each
-non-ignored thread's messages after its watermark, or after ``max(frontier,
-thread.sinceMs)`` for a thread without one), ingested through the host's own
-event path, so echo detection and authority are those of live events. A
-catch-up is owed from every ``connected`` the adapter reports and runs on its
-own worker, never on the reporting thread (a binding's dispatcher must not wait
-on the adapter), and again at each supervisor tick while owed. A failed read
-or ingest keeps the session and live delivery: health becomes ``degraded``
-(``history_failed`` or ``ingest_failed``, its detail a code only, never
-content), the catch-up stays owed, and live events ingested meanwhile do not
-move watermarks. A completed catch-up moves the frontier to its own start and
-restores ``connected``. No timer, retry count or backoff: the tick is the
-cadence.
-
-Entry point: ``CatchUp`` (owned by ``AdapterHost``: ``owe``, ``start``,
-``tick``, ``stop``, ``join``, ``owed``, ``busy``). Dependencies: ``codec``
-(thread keys), ``lib.channels.policy`` (thread modes), the host's store.
-"""
+"""Core-owned catch-up of one adapter session (P3, C1)."""
 from __future__ import annotations
 
 import threading
@@ -41,21 +20,15 @@ class _Failed(Exception):
 
 
 def _cause(error: BaseException) -> str:
-    """A failure's code for health and logs; never its message, which may quote content."""
     code = getattr(error, 'code', None)
     return f'{type(error).__name__} {code}' if code is not None else type(error).__name__
 
 
 class CatchUp:
-    """The owed catch-up of one ``AdapterHost`` and its single worker."""
-
     def __init__(self, host):
         self.host = host
         self._lock = threading.Lock()
-        self._owed = False
-        self._pending = False
-        self._running = False
-        self._stopped = False
+        self._owed = self._pending = self._running = self._stopped = False
         self._generation = 0
         self._worker: threading.Thread | None = None
 
@@ -66,19 +39,16 @@ class CatchUp:
 
     @property
     def busy(self) -> bool:
-        """A catch-up is requested or running."""
         with self._lock:
             return self._pending or self._running
 
     def owe(self) -> None:
-        """A connection began: a catch-up is owed and requested (``busy`` from now on)."""
         with self._lock:
             self._owed = True
             self._generation += 1
             self._pending = not self._stopped
 
     def tick(self) -> None:
-        """The supervisor's scheduler tick: run an owed catch-up again."""
         with self._lock:
             if not self._owed or self._stopped:
                 return
@@ -90,8 +60,7 @@ class CatchUp:
             if self._stopped or self._running or not self._pending:
                 return
             self._running = True
-            self._worker = threading.Thread(target=self._work, name=f'channel-{self.host.channel}-catch-up',
-                                            daemon=True)
+            self._worker = threading.Thread(target=self._work, name=f'channel-{self.host.channel}-catch-up', daemon=True)
             worker = self._worker
         worker.start()
 
@@ -122,22 +91,19 @@ class CatchUp:
                 raise
 
     def _run(self, generation: int) -> None:
-        host = self.host
-        started = host._now_ms()
+        host, started = self.host, self.host._now_ms()
         try:
             threads, replayed = self._replay(started)
         except _Failed as failure:
             with self._lock:
                 if self._stopped:
                     return
-            logger.warning('[Channels] %s catch-up failed owner=%s: %s; retried at the next tick',
-                           host.channel, host.owner, failure.detail)
-            host.record_health({'state': 'degraded', 'code': failure.code, 'detail': failure.detail,
-                                'atMs': host._now_ms()})
+            logger.warning('[Channels] %s catch-up failed owner=%s: %s', host.channel, host.owner, failure.detail)
+            host.record_health({'state': 'degraded', 'code': failure.code, 'detail': failure.detail, 'atMs': host._now_ms()})
             return
         with self._lock:
             if self._generation == generation:
-                self._owed = False  # a connection that began meanwhile still owes its own
+                self._owed = False
         last = host.last_health or {}
         if last.get('state') == 'degraded' and last.get('code') in ('history_failed', 'ingest_failed'):
             host.record_health({'state': 'connected', 'code': 'ok', 'atMs': host._now_ms()})
@@ -149,11 +115,9 @@ class CatchUp:
         account = host.store.account(host.channel) or {}
         frontier = account.get('frontierAtMs')
         if frontier is None or not host.supports('history'):
-            # Never caught up (enabling starts the frontier now, C1), or no history to replay.
             self._advance_frontier(started)
             return 0, 0
-        threads = self._threads(int(frontier), started)
-        replayed = 0
+        threads, replayed = self._threads(int(frontier), started), 0
         for thread, ref in threads:
             record = host.store.thread(thread) or {}
             if effective_mode(thread, record, account) == 'ignore':
@@ -174,18 +138,15 @@ class CatchUp:
     def _threads(self, since_ms: int, until_ms: int) -> list[tuple[ThreadKey, dict[str, Any]]]:
         host = self.host
         if host.supports('threads'):
-            refs = [entry['thread'] for entry in
-                    self._read('threads', {'sinceMs': since_ms, 'untilMs': until_ms})['threads']]
+            refs = [e['thread'] for e in self._read('threads', {'sinceMs': since_ms, 'untilMs': until_ms})['threads']]
         else:
-            refs = [thread_ref(ThreadKey.parse(record['key'])) for record in host.store.threads(host.channel)
-                    if record.get('key')]
+            refs = [thread_ref(ThreadKey.parse(r['key'])) for r in host.store.threads(host.channel) if r.get('key')]
         threads = []
         for ref in refs:
             try:
                 threads.append((thread_key(host.channel, ref), ref))
             except ChannelError:
-                logger.warning('[Channels] %s catch-up skipped a thread the adapter named with an unusable ID '
-                               'owner=%s', host.channel, host.owner)
+                logger.warning('[Channels] %s catch-up skipped unusable thread ID owner=%s', host.channel, host.owner)
         return threads
 
     def _read(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -195,8 +156,8 @@ class CatchUp:
             raise _Failed('history_failed', f'{method} failed: {_cause(error)}') from error
 
     def _advance_frontier(self, started: int) -> None:
-        self.host.store.update_account(self.host.channel, lambda account: {
-            **account, 'frontierAtMs': max(int(account.get('frontierAtMs') or 0), started)})
+        self.host.store.update_account(self.host.channel, lambda a: {
+            **a, 'frontierAtMs': max(int(a.get('frontierAtMs') or 0), started)})
 
 
 __all__ = ['CatchUp']

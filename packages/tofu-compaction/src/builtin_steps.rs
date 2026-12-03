@@ -76,12 +76,38 @@ pub fn image_recovery_note(msg: &Value, limit: usize) -> String {
     )
 }
 
+fn log_id(conv_id: &str) -> &str {
+    if conv_id.is_empty() {
+        "?"
+    } else {
+        conv_id
+    }
+}
+
 /// Exact port of `_builtin_steps/_thinking.strip_thinking` planning.
 pub fn plan_strip_thinking(
     messages: &[Value],
     thinking_hot_tail: usize,
     cache_prefix_count: usize,
     ignore_cache_prefix: bool,
+) -> Value {
+    plan_strip_thinking_with_log(
+        messages,
+        thinking_hot_tail,
+        cache_prefix_count,
+        ignore_cache_prefix,
+        "",
+        false,
+    )
+}
+
+pub fn plan_strip_thinking_with_log(
+    messages: &[Value],
+    thinking_hot_tail: usize,
+    cache_prefix_count: usize,
+    ignore_cache_prefix: bool,
+    conv_id: &str,
+    dry_run: bool,
 ) -> Value {
     let assistant_indices: Vec<usize> = messages
         .iter()
@@ -117,9 +143,22 @@ pub fn plan_strip_thinking(
             }
         }
     }
+    let log_message = if stripped_indices.is_empty() {
+        Value::Null
+    } else {
+        Value::String(format!(
+            "[L1-think] conv={}  stripped reasoning_content from {} cold assistant messages (~{} tokens saved)",
+            log_id(conv_id),
+            stripped_indices.len(),
+            tokens_saved,
+        ))
+    };
+    let log_level = if dry_run { "debug" } else { "info" };
     json!({
         "indices": stripped_indices,
         "tokensSaved": tokens_saved,
+        "logMessage": log_message,
+        "logLevel": log_level,
     })
 }
 
@@ -433,6 +472,26 @@ fn build_canonical_ref_index(task: Option<&Value>) -> HashMap<(String, String), 
     index
 }
 
+/// Exact port of `_builtin_steps/_toolresults._canonical_recovery_note`.
+pub fn canonical_recovery_note(
+    task: Option<&Value>,
+    msg: &Value,
+    artifact_reader_callable: bool,
+) -> Option<String> {
+    if !artifact_reader_callable {
+        return None;
+    }
+    let mobj = msg.as_object()?;
+    let content = mobj.get("content")?.as_str()?;
+    let cid = val_to_py_str_or_empty(mobj.get("tool_call_id"));
+    let refs = build_canonical_ref_index(task);
+    let r = refs.get(&(cid, content.to_owned()))?;
+    Some(format!(
+        "[Tool result compacted — canonical evidence retained]\n\
+read_tool_artifact / search_tool_artifact artifact_ref=\"{r}\"; start cursor=\"0\". Availability and scope are checked on access."
+    ))
+}
+
 /// Complete pure-Rust plan for `compact_tool_results`.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_compact_tool_results(
@@ -449,6 +508,41 @@ pub fn plan_compact_tool_results(
     artifact_reader_callable: bool,
     evidence_ledger_enabled: bool,
     dry_run: bool,
+) -> Value {
+    plan_compact_tool_results_with_log(
+        messages,
+        task,
+        owner_key,
+        micro_hot_tail,
+        micro_hot_tail_tokens,
+        micro_compact_threshold,
+        image_tokens_default,
+        cache_prefix_count,
+        ignore_cache_prefix,
+        keep_refetched_results,
+        artifact_reader_callable,
+        evidence_ledger_enabled,
+        dry_run,
+        "",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_compact_tool_results_with_log(
+    messages: &[Value],
+    task: Option<&Value>,
+    owner_key: &str,
+    micro_hot_tail: usize,
+    micro_hot_tail_tokens: usize,
+    micro_compact_threshold: usize,
+    image_tokens_default: usize,
+    cache_prefix_count: usize,
+    ignore_cache_prefix: bool,
+    keep_refetched_results: bool,
+    artifact_reader_callable: bool,
+    evidence_ledger_enabled: bool,
+    dry_run: bool,
+    conv_id: &str,
 ) -> Value {
     let tool_indices: Vec<usize> = messages
         .iter()
@@ -761,6 +855,30 @@ Call load_skill with this exact id if the full workflow is needed again.",
 
     let mut paired_sorted: Vec<usize> = paired_assistant_indices.into_iter().collect();
     paired_sorted.sort_unstable();
+    let cold_log_message = if cold_indices.is_empty() {
+        Value::String(format!(
+            "[L1] {} tool results fit count={}/token={} hot tail; skipping Phase B (Phase C image strip may still run)",
+            tool_indices.len(),
+            micro_hot_tail,
+            micro_hot_tail_tokens,
+        ))
+    } else {
+        Value::Null
+    };
+    let log_message = format!(
+        "[L1] conv={}  cold={}  compacted={}  skipped_short={}  skipped_already={}  ~{} tokens saved",
+        log_id(conv_id),
+        cold_indices.len(),
+        compacted_count,
+        skipped_short,
+        skipped_already,
+        tool_tokens_saved,
+    );
+    let log_level = if compacted_count > 0 && !dry_run {
+        "info"
+    } else {
+        "debug"
+    };
     json!({
         "mutations": mutations,
         "pairedAssistantIndices": paired_sorted,
@@ -770,6 +888,9 @@ Call load_skill with this exact id if the full workflow is needed again.",
         "skippedShort": skipped_short,
         "skippedAlready": skipped_already,
         "toolTokensSaved": tool_tokens_saved,
+        "coldLogMessage": cold_log_message,
+        "logMessage": log_message,
+        "logLevel": log_level,
     })
 }
 
@@ -780,6 +901,26 @@ pub fn plan_strip_cold_images(
     is_claude_model: bool,
     cache_prefix_count: usize,
     ignore_cache_prefix: bool,
+) -> Value {
+    plan_strip_cold_images_with_log(
+        messages,
+        image_tokens_default,
+        is_claude_model,
+        cache_prefix_count,
+        ignore_cache_prefix,
+        "",
+        false,
+    )
+}
+
+pub fn plan_strip_cold_images_with_log(
+    messages: &[Value],
+    image_tokens_default: usize,
+    is_claude_model: bool,
+    cache_prefix_count: usize,
+    ignore_cache_prefix: bool,
+    conv_id: &str,
+    dry_run: bool,
 ) -> Value {
     const IMAGE_HOT_TAIL: usize = 2;
     let image_tool_indices: Vec<usize> = messages
@@ -875,16 +1016,39 @@ pub fn plan_strip_cold_images(
         }
     }
 
+    let log_message = if mutations.is_empty() {
+        Value::Null
+    } else {
+        Value::String(format!(
+            "[L1-img] conv={}  stripped {} cold image tool results (~{} vision tokens, {} base64 data freed)",
+            log_id(conv_id),
+            mutations.len(),
+            image_tokens_saved,
+            human_size(total_image_chars as i64),
+        ))
+    };
+    let log_level = if dry_run { "debug" } else { "info" };
     json!({
         "mutations": mutations,
         "imagesStripped": mutations.len(),
         "imageTokensSaved": image_tokens_saved,
         "totalImageChars": total_image_chars,
+        "tokensSaved": image_tokens_saved,
+        "logMessage": log_message,
+        "logLevel": log_level,
     })
 }
 
 /// Exact port of `_builtin_steps/_assistant.compact_cold_assistant` planning.
 pub fn plan_compact_cold_assistant(messages: &[Value]) -> Value {
+    plan_compact_cold_assistant_with_log(messages, "", false)
+}
+
+pub fn plan_compact_cold_assistant_with_log(
+    messages: &[Value],
+    conv_id: &str,
+    dry_run: bool,
+) -> Value {
     const ASSISTANT_HOT_TAIL: usize = 6;
     const ASSISTANT_COMPACT_THRESHOLD: usize = 800;
 
@@ -970,15 +1134,37 @@ pub fn plan_compact_cold_assistant(messages: &[Value]) -> Value {
         }
     }
 
+    let log_message = if mutations.is_empty() {
+        Value::Null
+    } else {
+        Value::String(format!(
+            "[L1-asst] conv={}  compacted {} cold assistant messages (~{} tokens saved)",
+            log_id(conv_id),
+            mutations.len(),
+            tokens_saved,
+        ))
+    };
+    let log_level = if dry_run { "debug" } else { "info" };
     json!({
         "mutations": mutations,
         "compacted": mutations.len(),
         "tokensSaved": tokens_saved,
+        "logMessage": log_message,
+        "logLevel": log_level,
     })
 }
 
 /// Exact port of `_builtin_steps/_interstitial.fold_paired_interstitial` planning.
 pub fn plan_fold_paired_interstitial(messages: &[Value], paired_indices: &[usize]) -> Value {
+    plan_fold_paired_interstitial_with_log(messages, paired_indices, "", false)
+}
+
+pub fn plan_fold_paired_interstitial_with_log(
+    messages: &[Value],
+    paired_indices: &[usize],
+    conv_id: &str,
+    dry_run: bool,
+) -> Value {
     const PAIRED_COMMENTARY_THRESHOLD: usize = 200;
     const PAIRED_PREVIEW_LEN: usize = 100;
 
@@ -1072,9 +1258,22 @@ pub fn plan_fold_paired_interstitial(messages: &[Value], paired_indices: &[usize
         }
     }
 
+    let log_message = if mutations.is_empty() {
+        Value::Null
+    } else {
+        Value::String(format!(
+            "[L1-pair] conv={}  co-compacted {} paired assistant interstitials (~{} tokens saved; A/B-verified -1.4% cache writes vs B-only)",
+            log_id(conv_id),
+            mutations.len(),
+            tokens_saved,
+        ))
+    };
+    let log_level = if dry_run { "debug" } else { "info" };
     json!({
         "mutations": mutations,
         "compacted": mutations.len(),
         "tokensSaved": tokens_saved,
+        "logMessage": log_message,
+        "logLevel": log_level,
     })
 }

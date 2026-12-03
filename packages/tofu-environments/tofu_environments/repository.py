@@ -2,7 +2,7 @@
 from __future__ import annotations
 import json
 from threading import RLock
-from .contracts import Actor, EnvironmentError, canonical
+from .contracts import Actor, EnvironmentError, canonical, _rpc
 
 MANIFEST = {"namespace": "tofu.environments", "version": 1,
  "tables": [{"name": "operations", "columns": [
@@ -11,10 +11,12 @@ MANIFEST = {"namespace": "tofu.environments", "version": 1,
  "operations": [{"name": "get", "kind": "query", "action": "get", "table": "operations"},
                 {"name": "put", "kind": "command", "action": "put", "table": "operations"}]}
 
+
 def key(actor: Actor, operation_id: str) -> str:
-    if not operation_id or len(operation_id) > 128:
+    if not isinstance(operation_id, str):
         raise EnvironmentError("invalid_operation", "Invalid operation identifier")
-    return actor.scope + ":" + operation_id
+    return _rpc("environments.repo_key", {"scope": actor.scope, "operation_id": operation_id})
+
 
 class MemoryRepository:
     """Bounded transient repository for embedding/tests; never promises recovery."""
@@ -37,6 +39,7 @@ class MemoryRepository:
             result = {"version": expected_version + 1, "value": json.loads(canonical(value))}
             self._rows[identity] = result
             return json.loads(canonical(result))
+
 
 class HostRepository:
     """Selected Tofu storage only; all keys carry owner and tenant identity."""

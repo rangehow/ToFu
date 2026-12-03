@@ -473,12 +473,18 @@ def make_paper_exec_shim(*, task_id, conv_id='', abort=None, cfg=None,
     # Keep the shared handler aligned with the exact result contract entering
     # model history. Safe shipped Paper behavior is V2; an explicit registered
     # control arm may request the bounded legacy baseline.
-    tools_cfg['resultEnvelope'] = (
-        tool_epoch.result_envelope if tool_epoch is not None
-        else _rust_call(
+    if tool_epoch is not None:
+        tools_cfg['resultEnvelope'] = tool_epoch.result_envelope
+    else:
+        resolved = _rust_call(
             'resolve_paper_tool_config',
             {'cfg': sanitize_json(cfg_payload)},
-        )['result_envelope'])
+        )
+        if resolved.get('result_envelope_invalid'):
+            logger.warning(
+                '[Paper:ToolResult] invalid resultEnvelope=%r; using safe v2',
+                resolved.get('raw_result_envelope'))
+        tools_cfg['resultEnvelope'] = resolved['result_envelope']
     cfg_payload['tools'] = tools_cfg
     shim = {
         'id': task_id,

@@ -930,6 +930,54 @@ fn plan_patrol_signals(name: &str, publication: &Value, now: i64) -> Value {
     })
 }
 
+const QUOTA_DEAD_HOLDERS_RESOLUTION: &str =
+    "Closed: every process that reported this episode has exited, so no quota watch still observes it.";
+const QUOTA_ORPHAN_RESOLUTION: &str =
+    "Superseded: no open quota alert holds this signal. The process that reported it exited before its episode closed, or it predates the per-lane alert record, so no quota watch still observes it; a new rejection of held rounds opens a new signal.";
+
+fn quota_settlement_plan(payload: &Value) -> Value {
+    let mut close: Vec<Value> = Vec::new();
+    for item in payload
+        .get("alerts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
+        let alert = item.get("alert").unwrap_or(&Value::Null);
+        let all_dead = item
+            .get("all_dead")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let resolution = if all_dead {
+            QUOTA_DEAD_HOLDERS_RESOLUTION.to_string()
+        } else {
+            let reason = item
+                .get("unroutable_reason")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if reason.is_empty() {
+                continue;
+            }
+            let text = format!(
+                "Superseded by policy: {reason}, so no conversation round can be rejected on AppId …{} ({}, model {}) any more. Tofu sent no probe to close this alert; routing it again and seeing held rounds rejected opens a new one.",
+                alert.get("keyTail").and_then(Value::as_str).unwrap_or(""),
+                alert.get("providerId").and_then(Value::as_str).unwrap_or(""),
+                alert.get("model").and_then(Value::as_str).unwrap_or(""),
+            );
+            truncate_chars(&text, resolution_limit())
+        };
+        close.push(json!({
+            "lane": alert.get("lane").cloned().unwrap_or(Value::Null),
+            "identity": alert.get("identity").cloned().unwrap_or(Value::Null),
+            "resolution": resolution,
+        }));
+    }
+    json!({
+        "close": close,
+        "orphan_resolution": QUOTA_ORPHAN_RESOLUTION,
+    })
+}
+
 pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
     match sub_op {
         // signals
@@ -1295,6 +1343,7 @@ pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
                 },
             }))
         }
+        "quota.settlement_plan" => Ok(quota_settlement_plan(payload)),
         "quota.superseded_resolution" => {
             let alert = payload.get("alert").unwrap_or(&Value::Null);
             let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("");
@@ -1515,5 +1564,53 @@ pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
             }))
         }
         _ => Err(RpcError::unknown_op(format!("router.watchdog.{sub_op}"))),
+    }
+}
+
+#[cfg(test)]
+mod settlement_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn quota_settlement_plan_closes_dead_and_unroutable_alerts_and_oracles_orphans() {
+        let plan = quota_settlement_plan(&json!({
+            "alerts": [
+                {"alert": {"lane": "l1", "identity": ["p", "l1", 1],
+                           "keyTail": "1234", "providerId": "p", "model": "m"},
+                 "all_dead": true},
+                {"alert": {"lane": "l2", "identity": ["p", "l2", 2],
+                           "keyTail": "5678", "providerId": "p", "model": "m"},
+                 "all_dead": false, "unroutable_reason": "no route"},
+                {"alert": {"lane": "l3", "identity": ["p", "l3", 3],
+                           "keyTail": "9012", "providerId": "p", "model": "m"},
+                 "all_dead": false, "unroutable_reason": null},
+            ],
+        }));
+        let close = plan["close"].as_array().expect("close list");
+        assert_eq!(close.len(), 2);
+        assert_eq!(close[0]["lane"], json!("l1"));
+        assert!(close[0]["resolution"]
+            .as_str()
+            .expect("resolution")
+            .starts_with("Closed: every process"));
+        assert_eq!(close[1]["lane"], json!("l2"));
+        assert!(close[1]["resolution"]
+            .as_str()
+            .expect("resolution")
+            .contains("Superseded by policy: no route"));
+        assert!(plan["orphan_resolution"]
+            .as_str()
+            .expect("orphan resolution")
+            .starts_with("Superseded: no open quota alert"));
+    }
+
+    #[test]
+    fn quota_settlement_plan_keeps_a_live_routable_alert_open() {
+        let plan = quota_settlement_plan(&json!({
+            "alerts": [{"alert": {"lane": "l1", "identity": ["p", "l1", 1]},
+                        "all_dead": false, "unroutable_reason": null}],
+        }));
+        assert_eq!(plan["close"], json!([]));
     }
 }

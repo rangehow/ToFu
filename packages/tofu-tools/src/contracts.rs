@@ -359,6 +359,78 @@ pub fn argument_alternatives_rule(tool_name: &str) -> Option<ArgumentAlternative
     }
 }
 
+/// Return the declaration tables the Python transport mirrors as module constants.
+///
+/// The tables live once here; `lib/tools/contracts.py` fetches them at import
+/// instead of maintaining a second copy that can drift.
+pub fn contract_tables() -> Value {
+    let mut retired = Map::new();
+    for tool in [
+        "execute",
+        "search_memories",
+        "search_skills",
+        "read_tool_artifact",
+        "search_tool_artifact",
+        "edit_file",
+        "timer_create",
+    ] {
+        retired.insert(tool.into(), json!(retired_arguments(tool)));
+    }
+    let mut never_clamp = Map::new();
+    for tool in [
+        "get_conversation",
+        "update_task_progress",
+        "dispatch_project_assignment",
+        "review_project_work",
+        "delegate_project_work",
+    ] {
+        never_clamp.insert(tool.into(), json!(never_clamp_params(tool)));
+    }
+    let mut display = Map::new();
+    for tool in [
+        "create_conversation",
+        "delegate_project_work",
+        "edit_file",
+        "report_to_user",
+    ] {
+        display.insert(tool.into(), json!(display_text_params(tool)));
+    }
+    let mut long_content = Map::new();
+    for tool in ["report_to_user", "send_project_message"] {
+        long_content.insert(tool.into(), json!(long_content_params(tool)));
+    }
+    let mut alternatives = Map::new();
+    for tool in [
+        "execute",
+        "update_task_progress",
+        "browser_preview_page",
+        "timer_create",
+        "browser_download_url_to_server",
+        "read_files",
+        "search_files",
+        "find_files",
+        "channel_read",
+        "search_memories",
+    ] {
+        let rule = argument_alternatives_rule(tool).expect("declared alternatives");
+        alternatives.insert(
+            tool.into(),
+            json!({
+                "names": rule.names,
+                "exactly_one": rule.exactly_one,
+                "next_action": rule.next_action,
+            }),
+        );
+    }
+    json!({
+        "retired_arguments": retired,
+        "never_clamp_params": never_clamp,
+        "display_text_params": display,
+        "long_content_params": long_content,
+        "argument_alternatives": alternatives,
+    })
+}
+
 pub fn check_argument_alternatives(tool_name: &str, value: &Value) -> ToolsResult<()> {
     let Some(rule) = argument_alternatives_rule(tool_name) else {
         return Ok(());
@@ -1551,6 +1623,42 @@ mod tests {
         let validated =
             validate_contract_arguments("demo", schema.as_object().unwrap(), &clamped).unwrap();
         assert_eq!(validated["limit"], 10);
+    }
+
+    #[test]
+    fn contract_tables_match_the_enforcement_functions() {
+        let tables = contract_tables();
+        assert_eq!(
+            tables["retired_arguments"]["execute"],
+            json!(["execution"])
+        );
+        assert_eq!(
+            tables["never_clamp_params"]["delegate_project_work"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        assert_eq!(
+            tables["display_text_params"]["edit_file"],
+            json!(["description"])
+        );
+        assert_eq!(
+            tables["long_content_params"]["send_project_message"],
+            json!(["content"])
+        );
+        assert_eq!(
+            tables["argument_alternatives"]["read_files"]["names"],
+            json!(["path", "reads"])
+        );
+        assert_eq!(
+            tables["argument_alternatives"]["update_task_progress"]["exactly_one"],
+            true
+        );
+        assert_eq!(
+            tables["argument_alternatives"]["read_files"]["next_action"],
+            argument_alternatives_rule("read_files").unwrap().next_action
+        );
     }
 
     #[test]

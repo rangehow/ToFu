@@ -1409,8 +1409,14 @@ pub fn rpc_should_emit_power_of_two_throttle(payload: &Value) -> RpcResult<Value
 // ── 6. manager/_sync.py ─────────────────────────────────────────────────────
 
 pub fn rpc_plan_partial_checkpoint(payload: &Value) -> RpcResult<Value> {
-    let content = s(payload.get("content"));
-    let thinking = s(payload.get("thinking"));
+    let has_content = match payload.get("has_content") {
+        Some(v) => truthy(Some(v)),
+        None => !s(payload.get("content")).is_empty(),
+    };
+    let has_thinking = match payload.get("has_thinking") {
+        Some(v) => truthy(Some(v)),
+        None => !s(payload.get("thinking")).is_empty(),
+    };
     let force = truthy(payload.get("force"));
     let has_inflight = match payload.get("has_inflight_round").and_then(Value::as_bool) {
         Some(b) => b,
@@ -1427,7 +1433,7 @@ pub fn rpc_plan_partial_checkpoint(payload: &Value) -> RpcResult<Value> {
             }),
     };
 
-    if content.is_empty() && thinking.is_empty() && !force && !has_inflight {
+    if !has_content && !has_thinking && !force && !has_inflight {
         return Ok(json!({"action": "skip_empty"}));
     }
 
@@ -2330,6 +2336,33 @@ mod tests {
         assert_eq!(sync_plan["action"], "checkpoint");
         assert_eq!(sync_plan["delivery_mode"], "queued_lane");
         assert_eq!(sync_plan["log_verb"], "Queued");
+    }
+
+    #[test]
+    fn partial_checkpoint_bounded_flags_avoid_shipping_content() {
+        let empty = rpc_plan_partial_checkpoint(&json!({
+            "has_content": false,
+            "has_thinking": false,
+            "force": false,
+        }))
+        .unwrap();
+        assert_eq!(empty["action"], "skip_empty");
+
+        let prose = rpc_plan_partial_checkpoint(&json!({
+            "has_content": true,
+            "has_thinking": false,
+            "force": false,
+        }))
+        .unwrap();
+        assert_eq!(prose["action"], "checkpoint");
+
+        let thinking_only = rpc_plan_partial_checkpoint(&json!({
+            "has_content": false,
+            "has_thinking": true,
+            "force": false,
+        }))
+        .unwrap();
+        assert_eq!(thinking_only["action"], "checkpoint");
     }
 
     #[test]

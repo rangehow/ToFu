@@ -122,15 +122,14 @@ def _current_steer_source(task: dict, scope: dict, steer_id: str) -> dict:
 
 def _target_project(scope: dict, raw_path: str) -> str:
     project = normalize_project_path(raw_path.strip())
-    if not os.path.isabs(project) or not os.path.isdir(project):
-        raise ValueError('project_path must be an existing absolute local project directory')
-    if project == scope['project_path']:
-        raise ValueError('The router home is not a project; delegate home work with '
-                         'delegate_project_work')
     from lib.router.watchdog.binding import is_watchdog_location
-    if is_watchdog_location(scope['user_id'], project):
-        raise ValueError('The Watchdog is not a project and receives no forwarded requests')
-    return project
+    return str(_rust('router.forwarding.target_project', {
+        'project': project,
+        'is_abs': os.path.isabs(project),
+        'is_dir': os.path.isdir(project),
+        'is_router_home': project == scope['project_path'],
+        'is_watchdog': is_watchdog_location(scope['user_id'], project),
+    })['project'])
 
 
 def _ensure_project_router(owner: int, project: str, config: Mapping, *,
@@ -209,29 +208,22 @@ def forwarded_source_media(owner: int, router_id: str,
         raise ValueError('Forwarded media does not come from this Global Router')
     source = _router_turn(owner, router_id, forwarded['turnId'])
     projection = source.get('projection') or {}
+    steer_id = None
     if 'steerId' in forwarded:
-        from lib.turn_initiation import STEER_BLOCK_PREFIX, steered_input_turn
+        from lib.turn_initiation import steered_input_turn
         steer_id = forwarded['steerId']
         if not isinstance(steer_id, str) or not steer_id:
             raise ValueError('Malformed forwarded steer identity')
         steered_input_turn(source, steer_id)
-        previews = [preview for record in projection.get('_userSteerInjects') or ()
-                    if isinstance(record, Mapping) and record.get('commandId') == steer_id
-                    and record.get('blockId') == STEER_BLOCK_PREFIX + steer_id
-                    for preview in record.get('previews') or () if isinstance(preview, Mapping)]
-        raw_images = [image for preview in previews for image in preview.get('images') or ()]
-        raw_attachments = [item for preview in previews for item in preview.get('attachments') or ()]
     else:
         from lib.turn_initiation import require_human_turn
         require_human_turn(source, user_id=owner)
-        raw_images = projection.get('images') or ()
-        raw_attachments = projection.get('attachments') or ()
-    images = [img for item in raw_images
-              if isinstance(item, Mapping) and (img := _forwarded_image(item)) is not None]
-    attachments = [dict(item) for item in raw_attachments
-                   if isinstance(item, Mapping) and isinstance(item.get('attachmentId'), str)
-                   and item['attachmentId'].strip()]
-    return images, attachments
+    from lib.turn_initiation import STEER_BLOCK_PREFIX
+    records = _rust('router.forwarding.source_media', {
+        'projection': projection, 'steer_id': steer_id, 'steer_block_prefix': STEER_BLOCK_PREFIX,
+    })
+    images = [img for item in records['images'] if (img := _forwarded_image(item)) is not None]
+    return images, records['attachments']
 
 
 def forwarded_message(text: str, forwarded: dict, *, note: str | None, trigger: dict, router_id: str,
@@ -371,16 +363,17 @@ def verify_forwarded_turn(turn: Mapping, *, user_id: int) -> None:
     from lib.router.binding import global_router
     from lib.turn_initiation import require_human_turn, steered_input_turn
     router = global_router(user_id, create=False)
-    if router['availability'] != 'available' or router['conversationId'] != forwarded['conversationId']:
-        raise ValueError('Forwarded authorization does not come from the owner\u2019s Global Router')
-    if turn.get('conversationId') == forwarded['conversationId']:
-        raise ValueError('A Global Router Turn cannot be forwarded into itself')
+    authorization = {'forwarded': forwarded,
+                     'router': {'availability': router.get('availability'),
+                                'conversationId': router.get('conversationId')},
+                     'turn_conversation_id': turn.get('conversationId')}
+    _rust('router.forwarding.verify_forwarded_authorization', authorization)
     source = _router_turn(user_id, forwarded['conversationId'], forwarded['turnId'])
     if 'steerId' in forwarded:
         source = steered_input_turn(source, forwarded['steerId'])
     source_origin = (source.get('projection') or {}).get('origin')
-    if isinstance(source_origin, Mapping) and 'forwardedFrom' in source_origin:
-        raise ValueError('A forwarded request cannot be forwarded again')
+    _rust('router.forwarding.verify_forwarded_authorization',
+          {**authorization, 'source_origin': dict(source_origin) if isinstance(source_origin, Mapping) else None})
     require_human_turn(source)
     text = authored_text(turn)
     source_text = authored_text(source)

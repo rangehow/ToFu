@@ -1715,6 +1715,1641 @@ pub fn extract_survey_ids(gap_map: &Value) -> Vec<String> {
     out
 }
 
+// ── Deep Pass 2: Ideate, Survey, and Video Abstract Pipeline Ops ──────────
+
+pub const PAPER_FANIN_MAX_PAPERS: usize = 40;
+pub const PAPER_SURVEY_MAX_GROUND_PROBES: usize = 20;
+pub const MAX_SELF_REPORTED_PRIOR_ART: usize = 20;
+pub const OPEN_GAPS_SCHEMA_VERSION: i64 = 1;
+
+fn py_repr_str(s: &str) -> String {
+    let has_single = s.contains('\'');
+    let has_double = s.contains('"');
+    let quote = if has_single && !has_double { '"' } else { '\'' };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+fn py_float_str(val: f64) -> String {
+    if val.fract() == 0.0 && val.is_finite() {
+        format!("{val:.1}")
+    } else {
+        format!("{val}")
+    }
+}
+
+fn dedup_norm_ids(values: &[Value]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for v in values {
+        let nid = normalize_arxiv_id(v);
+        if !nid.is_empty() && seen.insert(nid.clone()) {
+            out.push(nid);
+        }
+    }
+    out
+}
+
+/// Op: `plan_novelty_retrieval_ladder`
+pub fn plan_novelty_retrieval_ladder(payload: &Value) -> PaperResult<Value> {
+    let idea = payload.get("idea").unwrap_or(&Value::Null);
+    let k = payload
+        .get("k")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(IDEATE_NOVELTY_RETRIEVAL_K);
+    let max_results = k.max(IDEATE_NOVELTY_RETRIEVAL_K);
+
+    let (terms, query_source) = build_retrieval_query(idea);
+    let flat_terms: Vec<String> = sanitize_retrieval_query(Some(&terms), MAX_RETRIEVAL_QUERY_CHARS)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let flat_rung = json!({
+        "identity_terms": flat_terms,
+        "domain_terms": Value::Null,
+        "field": "ti",
+        "mode": "all",
+    });
+
+    let batch_terms: Vec<String> = payload
+        .get("batch_terms")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut attempts: Vec<Value> = vec![flat_rung.clone()];
+    if !terms.is_empty() && !batch_terms.is_empty() {
+        let mut combined = batch_terms;
+        combined.push(terms.clone());
+        let split = split_identity_domain(&combined);
+        if let Some(legs) = split.last() {
+            let ident = legs
+                .get("identity")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let dom = legs
+                .get("domain")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut ladder: Vec<Value> = Vec::new();
+            if !ident.is_empty() && !dom.is_empty() {
+                ladder.push(json!({
+                    "identity_terms": ident,
+                    "domain_terms": dom,
+                    "field": "ti",
+                    "mode": "fielded_t1",
+                }));
+                ladder.push(json!({
+                    "identity_terms": legs.get("identity").cloned().unwrap_or_else(|| json!([])),
+                    "domain_terms": legs.get("domain").cloned().unwrap_or_else(|| json!([])),
+                    "field": "abs",
+                    "mode": "fielded_t2",
+                }));
+            }
+            if !dom.is_empty() {
+                ladder.push(json!({
+                    "identity_terms": [],
+                    "domain_terms": dom,
+                    "field": "ti",
+                    "mode": "domain",
+                }));
+            }
+            if !ladder.is_empty() {
+                ladder.push(flat_rung);
+                attempts = ladder;
+            }
+        }
+    }
+
+    let runnable_attempts: Vec<Value> = attempts
+        .into_iter()
+        .filter(|rung| {
+            let has_ident = rung
+                .get("identity_terms")
+                .and_then(Value::as_array)
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            let has_dom = rung
+                .get("domain_terms")
+                .and_then(Value::as_array)
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            has_ident || has_dom
+        })
+        .collect();
+
+    let excluded_ids = payload
+        .get("excluded_ids")
+        .and_then(Value::as_array)
+        .map(|arr| dedup_norm_ids(arr))
+        .unwrap_or_default();
+
+    let self_reported_ids = idea
+        .get("prior_art")
+        .and_then(Value::as_array)
+        .map(|arr| dedup_norm_ids(arr))
+        .unwrap_or_default();
+
+    Ok(json!({
+        "terms": terms,
+        "query_source": query_source,
+        "attempts": runnable_attempts,
+        "excluded_ids": excluded_ids,
+        "self_reported_ids": self_reported_ids,
+        "max_results": max_results,
+    }))
+}
+
+/// Op: `finalize_novelty_prior_set`
+pub fn finalize_novelty_prior_set(payload: &Value) -> PaperResult<Value> {
+    let idea = payload.get("idea").unwrap_or(&Value::Null);
+    let query_source = payload
+        .get("query_source")
+        .and_then(Value::as_str)
+        .unwrap_or("fallback");
+    let k = payload
+        .get("k")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(IDEATE_NOVELTY_RETRIEVAL_K);
+
+    let excluded_set: HashSet<String> = payload
+        .get("excluded_ids")
+        .and_then(Value::as_array)
+        .map(|arr| dedup_norm_ids(arr).into_iter().collect())
+        .unwrap_or_default();
+
+    let rung_results = payload
+        .get("rung_results")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    // Preserve insertion order for cross-domain inspiration like Python dict.
+    let mut inspiration_order: Vec<String> = Vec::new();
+    let mut inspiration_map: HashMap<String, Value> = HashMap::new();
+    let mut query = String::new();
+    let mut query_mode = "all".to_string();
+    let mut retrieved: Vec<Value> = Vec::new();
+
+    for rung in rung_results {
+        let mode = rung.get("mode").and_then(Value::as_str).unwrap_or("all");
+        let wire_query = rung
+            .get("wire_query")
+            .or_else(|| rung.get("query"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let papers = rung
+            .get("papers")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let mut normalized_rows: Vec<Value> = Vec::new();
+        for h in papers.iter().take(k) {
+            let aid = normalize_arxiv_id(h.get("arxiv_id").unwrap_or(&Value::Null));
+            if aid.is_empty() {
+                continue;
+            }
+            let title = h.get("title").and_then(Value::as_str).unwrap_or("");
+            let summary = h.get("summary").and_then(Value::as_str).unwrap_or("");
+            normalized_rows.push(json!({
+                "arxiv_id": aid,
+                "title": title,
+                "summary": slice_chars(summary, 0, 400),
+            }));
+        }
+
+        let mut kept: Vec<Value> = Vec::new();
+        for row in normalized_rows {
+            let aid = row
+                .get("arxiv_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if excluded_set.contains(&aid) {
+                if !inspiration_map.contains_key(&aid) {
+                    inspiration_order.push(aid.clone());
+                }
+                inspiration_map.insert(aid, row);
+            } else {
+                kept.push(row);
+            }
+        }
+        query = wire_query.to_string();
+        query_mode = mode.to_string();
+        retrieved = kept;
+        if !retrieved.is_empty() {
+            break;
+        }
+    }
+
+    let mut seen_ret: HashSet<String> = HashSet::new();
+    let mut retrieved_ids: Vec<String> = Vec::new();
+    for r in &retrieved {
+        if let Some(aid) = r.get("arxiv_id").and_then(Value::as_str) {
+            if seen_ret.insert(aid.to_string()) {
+                retrieved_ids.push(aid.to_string());
+            }
+        }
+    }
+
+    let self_reported_ids = idea
+        .get("prior_art")
+        .and_then(Value::as_array)
+        .map(|arr| dedup_norm_ids(arr))
+        .unwrap_or_default();
+
+    let cross_domain_inspiration: Vec<Value> = inspiration_order
+        .into_iter()
+        .filter_map(|aid| inspiration_map.remove(&aid))
+        .collect();
+
+    let basis = if retrieved_ids.is_empty() {
+        "none"
+    } else {
+        "retrieved"
+    };
+
+    Ok(json!({
+        "retrieved": retrieved,
+        "retrieved_ids": retrieved_ids,
+        "cross_domain_inspiration": cross_domain_inspiration,
+        "self_reported_ids": self_reported_ids,
+        "retrieval_query": query,
+        "query_source": query_source,
+        "query_mode": query_mode,
+        "novelty_basis": basis,
+    }))
+}
+
+/// Op: `build_ideate_generation_messages`
+pub fn build_ideate_generation_messages(payload: &Value) -> PaperResult<Value> {
+    let direction = payload
+        .get("direction")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let open_gaps = payload.get("open_gaps").unwrap_or(&Value::Null);
+    let reader_context = payload
+        .get("reader_context")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lang = payload.get("lang").and_then(Value::as_str).unwrap_or("en");
+    let n_ideas = payload.get("n_ideas").and_then(Value::as_i64).unwrap_or(6);
+    let date_anchor = payload
+        .get("date_anchor")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::prompts_and_report::date_anchor_clause(lang, None));
+
+    let system = format!("{date_anchor}{}", ideate_system_prompt(lang, n_ideas));
+    let gaps_json = compact_gaps(open_gaps);
+
+    let mut parts: Vec<String> = vec![format!("## RESEARCH DIRECTION\n{direction}")];
+    if let Some(rev) = payload.get("revision_context").filter(|v| !v.is_null()) {
+        let mut rev_json = String::new();
+        write_py_json_unsorted(rev, &mut rev_json);
+        parts.push(format!(
+            "## REVISION CONTEXT (feedback, not a replacement direction)\n\
+             Address supported criticisms; do not invent evidence or assume prior \
+             scores establish novelty. Preserve the research direction above. \
+             Return exactly one candidate for EVERY previous accepted/rejected idea; \
+             copy its idea_id unchanged. Do not invent, drop or merge lineage IDs. \
+             An unchanged or refuted candidate must still be returned for the gate. \
+             Do not copy scores, original_candidate, repair_records or nested history; \
+             return only scientific fields plus idea_id.\n\
+             {rev_json}"
+        ));
+    }
+    if !reader_context.is_empty() {
+        parts.push(reader_context.to_string());
+    }
+    parts.push(format!(
+        "## OPEN GAPS (from the survey — every idea MUST link to one of these ids)\n{gaps_json}"
+    ));
+
+    let mut hasher = Sha256::new();
+    hasher.update(direction.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    let task_id = format!("paper-ideate-{}", &digest[..16]);
+
+    Ok(json!({
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": parts.join("\n\n---\n\n")},
+        ],
+        "task_id": task_id,
+        "user_question": slice_chars(direction, 0, 300),
+    }))
+}
+
+/// Op: `extract_raw_ideas_list`
+pub fn extract_raw_ideas_list(payload: &Value) -> PaperResult<Value> {
+    let parsed = payload.get("parsed").unwrap_or(&Value::Null);
+    if let Some(obj) = parsed.as_object() {
+        if let Some(ideas) = obj.get("ideas").and_then(Value::as_array) {
+            return Ok(json!({"ideas": ideas, "found": true}));
+        }
+    }
+    if let Some(arr) = parsed.as_array() {
+        return Ok(json!({"ideas": arr, "found": true}));
+    }
+    Ok(json!({"ideas": [], "found": false}))
+}
+
+/// Op: `prepare_prior_art_candidates`
+pub fn prepare_prior_art_candidates(payload: &Value) -> PaperResult<Value> {
+    let idea = payload.get("idea").unwrap_or(&Value::Null);
+    let max_self = payload
+        .get("max_self_reported")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(MAX_SELF_REPORTED_PRIOR_ART);
+
+    let raw_field = idea.get("prior_art");
+    let mut invalid_shape = false;
+    let raw_values: Vec<Value> = match raw_field {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(other) => {
+            if is_truthy_json(Some(other)) {
+                invalid_shape = true;
+            }
+            Vec::new()
+        }
+    };
+
+    let input_count = raw_values.len();
+    let overflow = input_count.saturating_sub(max_self);
+    let candidate_ids: Vec<String> = dedup_norm_ids(
+        &raw_values
+            .iter()
+            .take(max_self)
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+
+    let mut patch = Map::new();
+    if invalid_shape {
+        patch.insert("prior_art_invalid_shape".to_string(), Value::Bool(true));
+    }
+    patch.insert("prior_art_input_count".to_string(), json!(input_count));
+    if overflow > 0 {
+        patch.insert("prior_art_truncated".to_string(), json!(overflow));
+    }
+
+    if let Some(title_map) = payload.get("title_map").and_then(Value::as_object) {
+        let mut grounded: Vec<String> = Vec::new();
+        let mut dropped: usize = 0;
+        for aid in &candidate_ids {
+            let has_title = title_map
+                .get(aid)
+                .map(|v| is_truthy_json(Some(v)))
+                .unwrap_or(false);
+            if has_title {
+                grounded.push(aid.clone());
+            } else {
+                dropped += 1;
+            }
+        }
+        patch.insert("prior_art".to_string(), json!(grounded));
+        return Ok(json!({
+            "candidate_ids": candidate_ids,
+            "grounded": grounded,
+            "dropped": dropped,
+            "input_count": input_count,
+            "invalid_shape": invalid_shape,
+            "overflow": overflow,
+            "idea_patch": Value::Object(patch),
+        }));
+    }
+
+    Ok(json!({
+        "candidate_ids": candidate_ids,
+        "input_count": input_count,
+        "invalid_shape": invalid_shape,
+        "overflow": overflow,
+        "idea_patch": Value::Object(patch),
+    }))
+}
+
+/// Op: `prepare_ideate_candidates_batch`
+pub fn prepare_ideate_candidates_batch(payload: &Value) -> PaperResult<Value> {
+    let raw_result = payload
+        .get("raw_result")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let open_gaps = payload.get("open_gaps").unwrap_or(&Value::Null);
+    let n_ideas = payload
+        .get("n_ideas")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(6);
+    let offered_ideas = payload
+        .get("offered_ideas")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(raw_result.len());
+
+    let raw: &[Value] = &raw_result[..raw_result.len().min(n_ideas)];
+    let overflow_slice: &[Value] = if raw_result.len() > n_ideas {
+        &raw_result[n_ideas..raw_result.len().min(n_ideas + 12)]
+    } else {
+        &[]
+    };
+
+    let mut overflow_audit: Vec<Value> = Vec::with_capacity(overflow_slice.len());
+    for row in overflow_slice {
+        let mut repaired = repair_candidate(row, open_gaps);
+        if let Some(obj) = repaired.as_object_mut() {
+            obj.insert(
+                "reject_stage".to_string(),
+                Value::String("budget".to_string()),
+            );
+            obj.insert(
+                "reject_reason".to_string(),
+                Value::String("candidate exceeds requested judging budget".to_string()),
+            );
+        }
+        overflow_audit.push(repaired);
+    }
+
+    let truncated_ideas = offered_ideas.saturating_sub(raw.len());
+
+    let mut batch_terms: Vec<String> = Vec::new();
+    for item in raw {
+        if item.is_object() {
+            let (t, _) = build_retrieval_query(item);
+            if !t.is_empty() {
+                batch_terms.push(t);
+            }
+        }
+    }
+
+    let valid_gaps = valid_gap_ids(open_gaps);
+    let excluded_vec = excluded_corpus_ids(open_gaps);
+    let excluded_set: HashSet<String> = excluded_vec.iter().cloned().collect();
+
+    let mut rejected_indexed: Vec<Value> = Vec::new();
+    let mut survivors: Vec<Value> = Vec::new();
+
+    for (raw_index, raw_idea) in raw.iter().enumerate() {
+        let mut idea = repair_candidate(raw_idea, open_gaps);
+        if let Some(reason) = structural_gate(&idea, &valid_gaps) {
+            if let Some(obj) = idea.as_object_mut() {
+                obj.insert(
+                    "reject_stage".to_string(),
+                    Value::String("structural".to_string()),
+                );
+                obj.insert("reject_reason".to_string(), Value::String(reason));
+            }
+            rejected_indexed.push(json!({"raw_index": raw_index, "record": idea}));
+            continue;
+        }
+
+        let linked_gid = idea
+            .get("linked_gap_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let gap = gap_by_id(open_gaps, &linked_gid).cloned();
+        let evidence_ids: HashSet<String> = gap
+            .as_ref()
+            .and_then(|g| g.get("evidence"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(normalize_arxiv_id)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let anchor_id = normalize_arxiv_id(idea.get("corpus_anchor_id").unwrap_or(&Value::Null));
+
+        if (!evidence_ids.is_empty() && !evidence_ids.contains(&anchor_id))
+            || excluded_set.contains(&anchor_id)
+        {
+            let reason = format!(
+                "corpus_anchor_id {} is not evidence for linked gap {}",
+                py_repr_str(&anchor_id),
+                py_repr_str(&linked_gid),
+            );
+            if let Some(obj) = idea.as_object_mut() {
+                obj.insert(
+                    "reject_stage".to_string(),
+                    Value::String("structural".to_string()),
+                );
+                obj.insert("reject_reason".to_string(), Value::String(reason));
+            }
+            rejected_indexed.push(json!({"raw_index": raw_index, "record": idea}));
+            continue;
+        }
+
+        if let Some(obj) = idea.as_object_mut() {
+            obj.insert("corpus_anchor_id".to_string(), Value::String(anchor_id));
+        }
+        survivors.push(json!({
+            "raw_index": raw_index,
+            "idea": idea,
+            "gap": gap.unwrap_or(Value::Null),
+        }));
+    }
+
+    Ok(json!({
+        "raw_count": raw.len(),
+        "offered_ideas": offered_ideas,
+        "truncated_ideas": truncated_ideas,
+        "batch_terms": batch_terms,
+        "excluded_ids": excluded_vec,
+        "overflow_audit": overflow_audit,
+        "rejected_indexed": rejected_indexed,
+        "survivors": survivors,
+    }))
+}
+
+/// Op: `settle_ideate_verdicts`
+pub fn settle_ideate_verdicts(payload: &Value) -> PaperResult<Value> {
+    let direction = payload
+        .get("direction")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lang = payload.get("lang").and_then(Value::as_str).unwrap_or("en");
+    let thr = payload
+        .get("threshold")
+        .and_then(Value::as_f64)
+        .unwrap_or(IDEATE_GATE_THRESHOLD);
+    let raw_count = payload
+        .get("raw_count")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(0);
+    let truncated_ideas = payload
+        .get("truncated_ideas")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(0);
+    let overflow_audit = payload
+        .get("overflow_audit")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let usage = payload.get("usage").cloned().unwrap_or_else(|| json!({}));
+
+    let mut accepted_indexed: Vec<(usize, Value)> = Vec::new();
+    let mut rejected_indexed: Vec<(usize, Value)> = Vec::new();
+
+    if let Some(prior_rej) = payload.get("rejected_indexed").and_then(Value::as_array) {
+        for entry in prior_rej {
+            let idx = entry
+                .get("raw_index")
+                .and_then(Value::as_u64)
+                .map(|u| u as usize)
+                .unwrap_or(0);
+            let rec = entry.get("record").cloned().unwrap_or_else(|| json!({}));
+            rejected_indexed.push((idx, rec));
+        }
+    }
+
+    let prepared_verdicts = payload
+        .get("prepared_verdicts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    for item in prepared_verdicts {
+        let raw_index = item
+            .get("raw_index")
+            .and_then(Value::as_u64)
+            .map(|u| u as usize)
+            .unwrap_or(0);
+        let idea_map = item
+            .get("idea")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let prior_set = item.get("prior_set").unwrap_or(&Value::Null);
+        let gap = item.get("gap").filter(|v| !v.is_null());
+        let dropped = item
+            .get("prior_art_dropped")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let verdict_opt = item.get("verdict").filter(|v| v.is_object());
+
+        let retrieved_ids = prior_set
+            .get("retrieved_ids")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let self_reported_ids = prior_set
+            .get("self_reported_ids")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let novelty_basis = prior_set
+            .get("novelty_basis")
+            .and_then(Value::as_str)
+            .unwrap_or("none");
+        let retrieval_query = prior_set
+            .get("retrieval_query")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let query_source = prior_set
+            .get("query_source")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let query_mode = prior_set
+            .get("query_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("all");
+
+        let Some(verdict_val) = verdict_opt else {
+            let mut rec = idea_map;
+            rec.insert(
+                "reject_stage".to_string(),
+                Value::String("rubric".to_string()),
+            );
+            rec.insert(
+                "reject_reason".to_string(),
+                Value::String("judge failed/unparseable".to_string()),
+            );
+            rec.insert("retrieved_ids".to_string(), retrieved_ids);
+            rec.insert("self_reported_ids".to_string(), self_reported_ids);
+            rec.insert(
+                "novelty_basis".to_string(),
+                Value::String(novelty_basis.to_string()),
+            );
+            rec.insert(
+                "query_mode".to_string(),
+                Value::String(query_mode.to_string()),
+            );
+            rejected_indexed.push((raw_index, Value::Object(rec)));
+            continue;
+        };
+
+        let mut verdict_map = verdict_val.as_object().cloned().unwrap_or_default();
+
+        if novelty_basis == "none" {
+            let mut rec = idea_map;
+            for (k, v) in verdict_map {
+                rec.insert(k, v);
+            }
+            rec.insert(
+                "reject_stage".to_string(),
+                Value::String("novelty_basis".to_string()),
+            );
+            rec.insert(
+                "reject_reason".to_string(),
+                Value::String(format!(
+                    "retrieval produced no neighbours (query={}, source={query_source}) — novelty could not be judged against any prior art",
+                    py_repr_str(retrieval_query)
+                )),
+            );
+            rec.insert("retrieved_ids".to_string(), json!([]));
+            rec.insert("self_reported_ids".to_string(), self_reported_ids);
+            rec.insert(
+                "novelty_basis".to_string(),
+                Value::String("none".to_string()),
+            );
+            rec.insert(
+                "retrieval_query".to_string(),
+                Value::String(retrieval_query.to_string()),
+            );
+            rejected_indexed.push((raw_index, Value::Object(rec)));
+            continue;
+        }
+
+        let closest_norm =
+            normalize_arxiv_id(verdict_map.get("closest_neighbor").unwrap_or(&Value::Null));
+        let in_retrieved = retrieved_ids
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .any(|x| x.as_str().map(|s| s == closest_norm).unwrap_or(false))
+            })
+            .unwrap_or(false);
+
+        if !in_retrieved {
+            let mut rec = idea_map;
+            for (k, v) in verdict_map {
+                rec.insert(k, v);
+            }
+            rec.insert(
+                "reject_stage".to_string(),
+                Value::String("novelty_basis".to_string()),
+            );
+            rec.insert(
+                "reject_reason".to_string(),
+                Value::String("closest_neighbor is not in the direct retrieved basis".to_string()),
+            );
+            rec.insert("retrieved_ids".to_string(), retrieved_ids);
+            rec.insert("self_reported_ids".to_string(), self_reported_ids);
+            rec.insert(
+                "retrieval_query".to_string(),
+                Value::String(retrieval_query.to_string()),
+            );
+            rec.insert(
+                "query_source".to_string(),
+                Value::String(query_source.to_string()),
+            );
+            rec.insert(
+                "query_mode".to_string(),
+                Value::String(query_mode.to_string()),
+            );
+            rec.insert(
+                "novelty_basis".to_string(),
+                Value::String(novelty_basis.to_string()),
+            );
+            rejected_indexed.push((raw_index, Value::Object(rec)));
+            continue;
+        }
+
+        let linked_low_conf = gap
+            .and_then(|g| g.get("low_confidence"))
+            .map(|v| is_truthy_json(Some(v)))
+            .unwrap_or(false);
+
+        if linked_low_conf {
+            if let Some(scores_obj) = verdict_map.get_mut("scores").and_then(Value::as_object_mut) {
+                let cur_val = scores_obj.get("value").and_then(Value::as_i64).unwrap_or(0);
+                if cur_val > 1 {
+                    scores_obj.insert("value".to_string(), json!(cur_val - 1));
+                    let sum: f64 = scores_obj.values().filter_map(Value::as_f64).sum();
+                    let cnt = scores_obj.len().max(1) as f64;
+                    let new_overall = py_round_digits(sum / cnt, 2);
+                    verdict_map.insert("overall".to_string(), json!(new_overall));
+                }
+            }
+        }
+
+        let overall = verdict_map
+            .get("overall")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+
+        let mut record = idea_map;
+        for (k, v) in verdict_map {
+            record.insert(k, v);
+        }
+        record.insert("retrieved_ids".to_string(), retrieved_ids);
+        record.insert("self_reported_ids".to_string(), self_reported_ids);
+        record.insert(
+            "novelty_basis".to_string(),
+            Value::String(novelty_basis.to_string()),
+        );
+        record.insert(
+            "retrieval_query".to_string(),
+            Value::String(retrieval_query.to_string()),
+        );
+        record.insert(
+            "query_source".to_string(),
+            Value::String(query_source.to_string()),
+        );
+        record.insert(
+            "query_mode".to_string(),
+            Value::String(query_mode.to_string()),
+        );
+        record.insert("prior_art_dropped".to_string(), json!(dropped));
+        record.insert(
+            "linked_gap_low_confidence".to_string(),
+            Value::Bool(linked_low_conf),
+        );
+
+        if overall >= thr {
+            accepted_indexed.push((raw_index, Value::Object(record)));
+        } else {
+            record.insert(
+                "reject_stage".to_string(),
+                Value::String("rubric".to_string()),
+            );
+            record.insert(
+                "reject_reason".to_string(),
+                Value::String(format!(
+                    "overall {overall:.2} < threshold {}",
+                    py_float_str(thr)
+                )),
+            );
+            rejected_indexed.push((raw_index, Value::Object(record)));
+        }
+    }
+
+    accepted_indexed.sort_by_key(|(idx, _)| *idx);
+    rejected_indexed.sort_by_key(|(idx, _)| *idx);
+
+    let mut all_indexed: Vec<(usize, Value)> =
+        Vec::with_capacity(accepted_indexed.len() + rejected_indexed.len());
+    all_indexed.extend(accepted_indexed.iter().cloned());
+    all_indexed.extend(rejected_indexed.iter().cloned());
+    all_indexed.sort_by_key(|(idx, _)| *idx);
+
+    let accepted: Vec<Value> = accepted_indexed.into_iter().map(|(_, r)| r).collect();
+    let rejected: Vec<Value> = rejected_indexed.into_iter().map(|(_, r)| r).collect();
+    let mut candidate_audit: Vec<Value> = all_indexed.into_iter().map(|(_, r)| r).collect();
+    candidate_audit.extend(overflow_audit);
+
+    let structural: Vec<&Value> = rejected
+        .iter()
+        .filter(|r| r.get("reject_stage").and_then(Value::as_str) == Some("structural"))
+        .collect();
+
+    let gate_reached = if !accepted.is_empty() {
+        "accepted"
+    } else if raw_count > 0 && structural.len() == raw_count {
+        "structural"
+    } else if !rejected.is_empty() {
+        "rubric"
+    } else {
+        "none"
+    };
+
+    let mut out = Map::new();
+    out.insert("ok".to_string(), Value::Bool(true));
+    out.insert(
+        "direction".to_string(),
+        Value::String(direction.to_string()),
+    );
+    out.insert("lang".to_string(), Value::String(lang.to_string()));
+    out.insert("accepted".to_string(), Value::Array(accepted.clone()));
+    out.insert("rejected".to_string(), Value::Array(rejected.clone()));
+    out.insert("threshold".to_string(), json!(thr));
+    out.insert("usage".to_string(), usage);
+    out.insert("error".to_string(), Value::String(String::new()));
+    out.insert("candidate_audit".to_string(), Value::Array(candidate_audit));
+    if truncated_ideas > 0 {
+        out.insert("generated_truncated".to_string(), json!(truncated_ideas));
+    }
+    out.insert(
+        "gate_reached".to_string(),
+        Value::String(gate_reached.to_string()),
+    );
+
+    if raw_count > 0 && accepted.is_empty() && structural.len() == raw_count {
+        let mut order: Vec<String> = Vec::new();
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for r in &structural {
+            let reason = r
+                .get("reject_reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .split('(')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !counts.contains_key(&reason) {
+                order.push(reason.clone());
+            }
+            *counts.entry(reason).or_insert(0) += 1;
+        }
+        let mut best_reason = String::new();
+        let mut best_count = 0usize;
+        for key in order {
+            let c = counts[&key];
+            if c > best_count {
+                best_count = c;
+                best_reason = key;
+            }
+        }
+        out.insert("degraded".to_string(), Value::Bool(true));
+        out.insert(
+            "degraded_reason".to_string(),
+            Value::String(format!(
+                "structural gate rejected ALL {raw_count} generated idea(s) — the novelty \
+                 retrieval and rubric never ran; dominant reason ({best_count}/{}): {best_reason}",
+                structural.len()
+            )),
+        );
+    }
+
+    Ok(Value::Object(out))
+}
+
+// ── Deep Pass 2: Survey Pipeline Ops ──────────────────────────────────────
+
+/// Op: `normalize_survey_id_batch`
+pub fn normalize_survey_id_batch(payload: &Value) -> PaperResult<Value> {
+    let raw_max_papers = payload
+        .get("max_papers")
+        .and_then(Value::as_i64)
+        .unwrap_or(PAPER_SURVEY_MAX_PAPERS as i64);
+    let raw_per_paper = payload
+        .get("per_paper_chars")
+        .and_then(Value::as_i64)
+        .unwrap_or(PAPER_FANIN_MAX_TEXT_CHARS as i64);
+    let chunk_size = payload
+        .get("chunk_size")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(PAPER_FANIN_MAX_PAPERS)
+        .max(1);
+
+    let paper_limit = raw_max_papers.clamp(1, PAPER_SURVEY_MAX_PAPERS as i64) as usize;
+    let content_limit = raw_per_paper.clamp(1, PAPER_FANIN_MAX_TEXT_CHARS as i64) as usize;
+
+    let arxiv_ids = payload
+        .get("arxiv_ids")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut requested_ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (index, raw) in arxiv_ids.iter().enumerate() {
+        if index >= paper_limit {
+            break;
+        }
+        let normalized = normalize_arxiv_id(raw);
+        if normalized.is_empty() || !seen.insert(normalized.clone()) {
+            continue;
+        }
+        requested_ids.push(normalized);
+        if requested_ids.len() >= paper_limit {
+            break;
+        }
+    }
+
+    let chunks: Vec<Vec<String>> = requested_ids
+        .chunks(chunk_size)
+        .map(|c| c.to_vec())
+        .collect();
+
+    Ok(json!({
+        "paper_limit": paper_limit,
+        "content_limit": content_limit,
+        "requested_ids": requested_ids,
+        "chunks": chunks,
+    }))
+}
+
+/// Op: `shape_survey_paper_inputs`
+pub fn shape_survey_paper_inputs(payload: &Value) -> PaperResult<Value> {
+    let requested_ids = payload
+        .get("requested_ids")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let entries = payload
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let paper_limit = payload
+        .get("paper_limit")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(PAPER_SURVEY_MAX_PAPERS);
+    let content_limit = payload
+        .get("content_limit")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(PAPER_FANIN_MAX_TEXT_CHARS);
+
+    let mut by_id: HashMap<String, &Value> = HashMap::new();
+    for entry in entries {
+        let aid = normalize_arxiv_id(entry.get("arxiv_id").unwrap_or(&Value::Null));
+        let text = entry
+            .get("parsed_text")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !aid.is_empty() && !text.is_empty() {
+            by_id.entry(aid).or_insert(entry);
+        }
+    }
+
+    let mut output: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in requested_ids {
+        let normalized = normalize_arxiv_id(raw);
+        if normalized.is_empty() || !seen.insert(normalized.clone()) {
+            continue;
+        }
+        if output.len() >= paper_limit {
+            break;
+        }
+        let Some(entry) = by_id.get(&normalized) else {
+            continue;
+        };
+        let content = entry
+            .get("parsed_text")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if content.trim().is_empty() {
+            continue;
+        }
+        let raw_title = entry.get("title").and_then(Value::as_str).unwrap_or("");
+        let title = if raw_title.is_empty() {
+            format!("arXiv:{normalized}")
+        } else {
+            raw_title.to_string()
+        };
+        output.push(json!({
+            "arxiv_id": normalized,
+            "paper_hash": entry.get("paper_hash").and_then(Value::as_str).unwrap_or(""),
+            "source_version": entry.get("arxiv_id").and_then(Value::as_str).unwrap_or(""),
+            "parser_version": entry.get("parser_version").and_then(Value::as_str).unwrap_or(""),
+            "source_total_chars": entry.get("parsed_text_length").and_then(Value::as_i64).unwrap_or(0),
+            "title": title,
+            "source": "parsed_text",
+            "content": slice_chars(content, 0, content_limit),
+        }));
+    }
+
+    let parsed_text_count = output.len();
+    Ok(json!({
+        "inputs": output,
+        "report_count": 0,
+        "parsed_text_count": parsed_text_count,
+    }))
+}
+
+/// Op: `plan_survey_ground_probes`
+pub fn plan_survey_ground_probes(payload: &Value) -> PaperResult<Value> {
+    let gap_map = payload.get("gap_map").unwrap_or(&Value::Null);
+    let max_probes = payload
+        .get("max_probes")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(PAPER_SURVEY_MAX_GROUND_PROBES);
+    let lib_set: HashSet<String> = payload
+        .get("lib_ids")
+        .and_then(Value::as_array)
+        .map(|arr| dedup_norm_ids(arr).into_iter().collect())
+        .unwrap_or_default();
+
+    let all_ids = extract_survey_ids(gap_map);
+    let candidates: Vec<String> = all_ids
+        .iter()
+        .filter(|id| !lib_set.contains(id.as_str()))
+        .take(max_probes)
+        .cloned()
+        .collect();
+
+    Ok(json!({
+        "candidates": candidates,
+        "all_survey_ids": all_ids,
+    }))
+}
+
+struct SurveyGroundState {
+    probes: usize,
+    probes_suppressed: usize,
+    references_truncated: usize,
+    max_ground_probes: usize,
+    max_ids_per_entry: usize,
+}
+
+fn tier_survey_ids(
+    id_list: Option<&Value>,
+    lib_ids: &HashSet<String>,
+    stripped: &mut Vec<String>,
+    tiers: &mut HashMap<String, &'static str>,
+    ground_results: &HashMap<String, bool>,
+    ground_cache: &mut HashMap<String, bool>,
+    state: &mut SurveyGroundState,
+) -> Vec<String> {
+    let Some(arr) = id_list.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    if arr.len() > state.max_ids_per_entry {
+        state.references_truncated += arr.len() - state.max_ids_per_entry;
+    }
+    let mut kept: Vec<String> = Vec::new();
+    for raw in arr.iter().take(state.max_ids_per_entry) {
+        let nid = normalize_arxiv_id(raw);
+        if nid.is_empty() {
+            if raw.is_object() {
+                let mut repr = String::new();
+                write_py_json_unsorted(raw, &mut repr);
+                stripped.push(slice_chars(&repr, 0, 80));
+            }
+            continue;
+        }
+        if lib_ids.contains(&nid) {
+            kept.push(nid.clone());
+            tiers.insert(nid, "library");
+            continue;
+        }
+        if !ground_cache.contains_key(&nid) {
+            if state.probes >= state.max_ground_probes {
+                state.probes_suppressed += 1;
+                ground_cache.insert(nid.clone(), false);
+            } else {
+                state.probes += 1;
+                let ok = ground_results.get(&nid).copied().unwrap_or(false);
+                ground_cache.insert(nid.clone(), ok);
+            }
+        }
+        if ground_cache.get(&nid).copied().unwrap_or(false) {
+            kept.push(nid.clone());
+            tiers.insert(nid, "grounded");
+        } else {
+            stripped.push(nid);
+        }
+    }
+    kept
+}
+
+/// Op: `verify_gap_map_against_library`
+pub fn verify_gap_map_against_library(payload: &Value) -> PaperResult<Value> {
+    let gap_map = payload.get("gap_map").unwrap_or(&Value::Null);
+    if !gap_map.is_object() {
+        return Ok(json!({
+            "gap_map": {
+                "schema_version": OPEN_GAPS_SCHEMA_VERSION,
+                "clusters": [],
+                "method_matrix": [],
+                "open_gaps": [],
+                "stripped_ids": [],
+                "missing_ids": [],
+            },
+            "dropped_gaps": 0,
+        }));
+    }
+
+    let max_clusters = payload
+        .get("max_clusters")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(PAPER_SURVEY_MAX_CLUSTERS);
+    let max_matrix_rows = payload
+        .get("max_matrix_rows")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(PAPER_SURVEY_MAX_MATRIX_ROWS);
+    let max_gaps = payload
+        .get("max_gaps")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(PAPER_SURVEY_MAX_GAPS);
+    let max_ids_per_entry = payload
+        .get("max_ids_per_entry")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(PAPER_SURVEY_MAX_IDS_PER_ENTRY);
+    let max_ground_probes = payload
+        .get("max_ground_probes")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(PAPER_SURVEY_MAX_GROUND_PROBES);
+
+    let lib_ids: HashSet<String> = payload
+        .get("lib_ids")
+        .and_then(Value::as_array)
+        .map(|arr| dedup_norm_ids(arr).into_iter().collect())
+        .unwrap_or_default();
+
+    let mut ground_results: HashMap<String, bool> = HashMap::new();
+    if let Some(gr) = payload.get("ground_results").and_then(Value::as_object) {
+        for (k, v) in gr {
+            let nk = normalize_arxiv_id(&Value::String(k.clone()));
+            let key = if nk.is_empty() { k.clone() } else { nk };
+            ground_results.insert(key, is_truthy_json(Some(v)));
+        }
+    }
+
+    let batch_mode = payload
+        .get("batch_mode")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ground_batches = payload
+        .get("ground_batches")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(0);
+    let initial_probes = payload
+        .get("initial_probes")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(0);
+
+    let mut ground_cache: HashMap<String, bool> = if batch_mode {
+        ground_results.clone()
+    } else {
+        HashMap::new()
+    };
+
+    let mut state = SurveyGroundState {
+        probes: initial_probes,
+        probes_suppressed: 0,
+        references_truncated: 0,
+        max_ground_probes,
+        max_ids_per_entry,
+    };
+
+    let mut out = gap_map.as_object().cloned().unwrap_or_default();
+    out.insert(
+        "schema_version".to_string(),
+        json!(OPEN_GAPS_SCHEMA_VERSION),
+    );
+
+    let mut stripped: Vec<String> = Vec::new();
+    let mut all_tiers: HashMap<String, &'static str> = HashMap::new();
+
+    // clusters
+    let cluster_rows = gap_map
+        .get("clusters")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut clusters: Vec<Value> = Vec::new();
+    for c in cluster_rows.iter().take(max_clusters) {
+        let Some(c_obj) = c.as_object() else {
+            continue;
+        };
+        let mut c2 = c_obj.clone();
+        let kept = tier_survey_ids(
+            c_obj.get("papers"),
+            &lib_ids,
+            &mut stripped,
+            &mut all_tiers,
+            &ground_results,
+            &mut ground_cache,
+            &mut state,
+        );
+        c2.insert("papers".to_string(), json!(kept));
+        clusters.push(Value::Object(c2));
+    }
+    out.insert("clusters".to_string(), Value::Array(clusters));
+
+    // method_matrix
+    let matrix_rows = gap_map
+        .get("method_matrix")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut matrix: Vec<Value> = Vec::new();
+    for m in matrix_rows.iter().take(max_matrix_rows) {
+        let Some(m_obj) = m.as_object() else {
+            continue;
+        };
+        let one = Value::Array(vec![m_obj.get("paper").cloned().unwrap_or(Value::Null)]);
+        let kept = tier_survey_ids(
+            Some(&one),
+            &lib_ids,
+            &mut stripped,
+            &mut all_tiers,
+            &ground_results,
+            &mut ground_cache,
+            &mut state,
+        );
+        if let Some(first) = kept.first() {
+            let mut m2 = m_obj.clone();
+            m2.insert("paper".to_string(), Value::String(first.clone()));
+            matrix.push(Value::Object(m2));
+        }
+    }
+    out.insert("method_matrix".to_string(), Value::Array(matrix));
+
+    // open_gaps
+    let gap_rows = gap_map
+        .get("open_gaps")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut gaps: Vec<Value> = Vec::new();
+    let mut dropped_gaps: usize = 0;
+    for g in gap_rows.iter().take(max_gaps) {
+        if !g.is_object() {
+            continue;
+        }
+        let mut g2 = normalize_gap(g);
+        let mut gap_tiers: HashMap<String, &'static str> = HashMap::new();
+        let kept = tier_survey_ids(
+            g.get("evidence"),
+            &lib_ids,
+            &mut stripped,
+            &mut gap_tiers,
+            &ground_results,
+            &mut ground_cache,
+            &mut state,
+        );
+        if kept.is_empty() {
+            dropped_gaps += 1;
+            continue;
+        }
+        let lib_n = gap_tiers.values().filter(|&&t| t == "library").count();
+        let gnd_n = gap_tiers.values().filter(|&&t| t == "grounded").count();
+        let mut evidence_tiers = Map::new();
+        let mut unique_ev: Vec<String> = kept.clone();
+        unique_ev.sort();
+        unique_ev.dedup();
+        for ev_id in unique_ev {
+            if let Some(&tier) = gap_tiers.get(&ev_id) {
+                evidence_tiers.insert(ev_id, Value::String(tier.to_string()));
+            }
+        }
+        if let Some(g2_obj) = g2.as_object_mut() {
+            g2_obj.insert("evidence".to_string(), json!(kept));
+            g2_obj.insert("evidence_tiers".to_string(), Value::Object(evidence_tiers));
+            g2_obj.insert("library_evidence_count".to_string(), json!(lib_n));
+            g2_obj.insert("grounded_evidence_count".to_string(), json!(gnd_n));
+            g2_obj.insert(
+                "reference_verification".to_string(),
+                json!({
+                    "support": "identity_only",
+                    "closest_work": "unverified",
+                    "counterevidence": "unverified",
+                    "note": "Preserved model claims; source existence does not establish entailment.",
+                }),
+            );
+            g2_obj.insert("low_confidence".to_string(), Value::Bool(true));
+        }
+        for (k, v) in gap_tiers {
+            all_tiers.insert(k, v);
+        }
+        gaps.push(g2);
+    }
+    out.insert("open_gaps".to_string(), Value::Array(gaps));
+
+    let mut out_val = ensure_open_gap_ids(&Value::Object(out));
+
+    let mut missing: Vec<String> = all_tiers
+        .iter()
+        .filter_map(|(nid, &t)| {
+            if t == "grounded" {
+                Some(nid.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    missing.sort();
+    missing.dedup();
+
+    stripped.sort();
+    stripped.dedup();
+
+    if let Some(obj) = out_val.as_object_mut() {
+        obj.insert("stripped_ids".to_string(), json!(stripped));
+        obj.insert("missing_ids".to_string(), json!(missing));
+        obj.insert(
+            "verification_budget".to_string(),
+            json!({
+                "max_clusters": max_clusters,
+                "max_method_matrix_rows": max_matrix_rows,
+                "max_open_gaps": max_gaps,
+                "max_ids_per_entry": max_ids_per_entry,
+                "max_ground_probes": max_ground_probes,
+                "clusters_truncated": cluster_rows.len().saturating_sub(max_clusters),
+                "method_matrix_rows_truncated": matrix_rows.len().saturating_sub(max_matrix_rows),
+                "open_gaps_truncated": gap_rows.len().saturating_sub(max_gaps),
+                "references_truncated": state.references_truncated,
+                "ground_probes": state.probes,
+                "ground_batches": ground_batches,
+                "ground_probes_suppressed": state.probes_suppressed,
+            }),
+        );
+    }
+
+    Ok(json!({
+        "gap_map": out_val,
+        "dropped_gaps": dropped_gaps,
+    }))
+}
+
+/// Op: `finalize_survey_gap_map`
+pub fn finalize_survey_gap_map(payload: &Value) -> PaperResult<Value> {
+    let mut gap_map = payload
+        .get("gap_map")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let direction = payload
+        .get("direction")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lang = payload.get("lang").and_then(Value::as_str).unwrap_or("en");
+    let folder_id = payload
+        .get("folder_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let inputs = payload
+        .get("inputs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let corpus_inputs = payload
+        .get("corpus_inputs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(inputs);
+    let batch_failures = payload
+        .get("batch_failures")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let cache_hits = payload
+        .get("cache_hits")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let after_assess = payload
+        .get("after_assess")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut surveyed_set: HashSet<String> = HashSet::new();
+    for p in inputs {
+        if let Some(obj) = p.as_object() {
+            let nid = normalize_arxiv_id(obj.get("arxiv_id").unwrap_or(&Value::Null));
+            if !nid.is_empty() {
+                surveyed_set.insert(nid);
+            }
+        }
+    }
+    let mut surveyed_sorted: Vec<String> = surveyed_set.iter().cloned().collect();
+    surveyed_sorted.sort();
+
+    let mut corpus_set: HashSet<String> = HashSet::new();
+    for p in corpus_inputs {
+        if let Some(obj) = p.as_object() {
+            let nid = normalize_arxiv_id(obj.get("arxiv_id").unwrap_or(&Value::Null));
+            if !nid.is_empty() {
+                corpus_set.insert(nid);
+            }
+        }
+    }
+    let mut unread_sorted: Vec<String> = corpus_set.difference(&surveyed_set).cloned().collect();
+    unread_sorted.sort();
+
+    if !after_assess {
+        gap_map
+            .entry("schema_version".to_string())
+            .or_insert_with(|| json!(OPEN_GAPS_SCHEMA_VERSION));
+        gap_map.insert(
+            "direction".to_string(),
+            Value::String(direction.to_string()),
+        );
+        gap_map.insert("lang".to_string(), Value::String(lang.to_string()));
+        gap_map.insert(
+            "library_folder_id".to_string(),
+            Value::String(folder_id.to_string()),
+        );
+        gap_map.insert("surveyed_count".to_string(), json!(inputs.len()));
+        gap_map.insert("surveyed_arxiv_ids".to_string(), json!(surveyed_sorted));
+        gap_map.insert(
+            "coverage".to_string(),
+            json!({
+                "mode": "hierarchical_all_admitted_excerpts",
+                "corpus_count": corpus_inputs.len(),
+                "complete": inputs.len() == corpus_inputs.len(),
+                "batch_failures": batch_failures,
+                "cache_hits": cache_hits,
+                "selected_count": inputs.len(),
+                "selected_arxiv_ids": surveyed_sorted,
+                "unread_arxiv_ids": unread_sorted,
+                "full_papers_read": 0,
+                "source_prefix_chars": PAPER_FANIN_MAX_TEXT_CHARS,
+                "max_corpus_papers": PAPER_SURVEY_MAX_PAPERS,
+                "max_working_set_papers": PAPER_SURVEY_WORKING_SET_PAPERS,
+                "max_context_chars": PAPER_SURVEY_CONTEXT_CHARS,
+            }),
+        );
+        if let Some(cards) = payload.get("evidence_cards") {
+            gap_map.insert("evidence_cards".to_string(), cards.clone());
+        }
+    }
+
+    if after_assess
+        || payload
+            .get("compute_matrix_coverage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        if !batch_failures.is_empty() {
+            if let Some(gaps) = gap_map.get_mut("open_gaps").and_then(Value::as_array_mut) {
+                for gap in gaps {
+                    if let Some(gobj) = gap.as_object_mut() {
+                        gobj.insert("assessment_incomplete".to_string(), Value::Bool(true));
+                        gobj.insert("low_confidence".to_string(), Value::Bool(true));
+                        if gobj.get("status").and_then(Value::as_str) != Some("closed") {
+                            gobj.insert(
+                                "status".to_string(),
+                                Value::String("uncertain".to_string()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut matrix_ids: HashSet<String> = HashSet::new();
+        if let Some(matrix) = gap_map.get("method_matrix").and_then(Value::as_array) {
+            for row in matrix {
+                if let Some(robj) = row.as_object() {
+                    let nid = normalize_arxiv_id(robj.get("paper").unwrap_or(&Value::Null));
+                    if !nid.is_empty() {
+                        matrix_ids.insert(nid);
+                    }
+                }
+            }
+        }
+        let covered_count = surveyed_set.intersection(&matrix_ids).count();
+        let total = surveyed_set.len();
+        let ratio = if total > 0 {
+            py_round_digits(covered_count as f64 / total as f64, 3)
+        } else {
+            0.0
+        };
+        let mut missing_arxiv_ids: Vec<String> =
+            surveyed_set.difference(&matrix_ids).cloned().collect();
+        missing_arxiv_ids.sort();
+        gap_map.insert(
+            "method_matrix_coverage".to_string(),
+            json!({
+                "covered": covered_count,
+                "total": total,
+                "ratio": ratio,
+                "missing_arxiv_ids": missing_arxiv_ids,
+            }),
+        );
+    }
+
+    Ok(Value::Object(gap_map))
+}
+
+// ── Deep Pass 2: Video Abstract Dedup Key ─────────────────────────────────
+
+/// Op: `build_video_abstract_dedup_key`
+pub fn build_video_abstract_dedup_key(payload: &Value) -> PaperResult<Value> {
+    let paper_hash = payload
+        .get("paper_hash")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lang = payload.get("lang").and_then(Value::as_str).unwrap_or("zh");
+    let voice = payload.get("voice").and_then(Value::as_str).unwrap_or("");
+    let narration = payload
+        .get("narration")
+        .map(|v| is_truthy_json(Some(v)))
+        .unwrap_or(true);
+    let burn_in = payload
+        .get("burn_in")
+        .map(|v| is_truthy_json(Some(v)))
+        .unwrap_or(false);
+    let quality = payload
+        .get("quality")
+        .and_then(Value::as_str)
+        .unwrap_or("standard");
+    let scene_author = match payload.get("scene_author") {
+        None | Some(Value::Null) => Value::Null,
+        Some(v) => Value::Bool(is_truthy_json(Some(v))),
+    };
+    let model = payload.get("model").and_then(Value::as_str).unwrap_or("");
+
+    let dedup_key = json!([
+        "paper",
+        paper_hash,
+        lang,
+        voice,
+        narration,
+        burn_in,
+        quality,
+        scene_author,
+        model,
+    ]);
+
+    let user_dedup_key = if let Some(uid) = payload.get("user_id").and_then(Value::as_i64) {
+        json!([
+            uid,
+            "paper",
+            paper_hash,
+            lang,
+            voice,
+            narration,
+            burn_in,
+            quality,
+            scene_author,
+            model,
+        ])
+    } else {
+        Value::Null
+    };
+
+    Ok(json!({
+        "dedup_key": dedup_key,
+        "user_dedup_key": user_dedup_key,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1745,5 +3380,84 @@ mod tests {
         assert!(!beats.is_empty());
         let scenes = video_timeline(&beats, CHARS_PER_SECOND, MIN_SCENE_S, MAX_SCENE_S).unwrap();
         assert_eq!(scenes.len(), beats.len());
+    }
+
+    #[test]
+    fn verify_gap_map_three_tier_classification() {
+        let gap_map = json!({
+            "clusters": [{"name": "C1", "papers": ["2501.00001v2", "2501.00002", "9999.99999"]}],
+            "method_matrix": [
+                {"paper": "2501.00001", "method": "A"},
+                {"paper": "9999.99999", "method": "Hallucinated"},
+            ],
+            "open_gaps": [
+                {"id": "gap_1", "gap": "Valid", "evidence": ["2501.00001", "2501.00002"]},
+                {"id": "gap_2", "gap": "Halluc", "evidence": ["9999.99999"]},
+            ],
+        });
+        let res = verify_gap_map_against_library(&json!({
+            "gap_map": gap_map,
+            "lib_ids": ["2501.00001"],
+            "ground_results": {"2501.00002": true, "9999.99999": false},
+        }))
+        .unwrap();
+        let gm = &res["gap_map"];
+        assert_eq!(res["dropped_gaps"], 1);
+        assert_eq!(gm["open_gaps"].as_array().unwrap().len(), 1);
+        assert_eq!(gm["missing_ids"], json!(["2501.00002"]));
+        assert_eq!(gm["stripped_ids"], json!(["9999.99999"]));
+        assert_eq!(gm["open_gaps"][0]["library_evidence_count"], 1);
+        assert_eq!(gm["open_gaps"][0]["grounded_evidence_count"], 1);
+        assert_eq!(gm["method_matrix"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ideate_ladder_and_verdict_settlement() {
+        let ladder = plan_novelty_retrieval_ladder(&json!({
+            "idea": {"title": "Predictive Delta KV Cache", "prior_art": ["2501.00001v2"]},
+            "batch_terms": [
+                "sparse routing kv cache",
+                "quantized attention kv cache",
+                "sliding window kv cache"
+            ],
+            "excluded_ids": ["2501.00009"],
+        }))
+        .unwrap();
+        assert_eq!(ladder["attempts"][0]["mode"], "fielded_t1");
+        assert_eq!(ladder["self_reported_ids"], json!(["2501.00001"]));
+
+        let settled = settle_ideate_verdicts(&json!({
+            "direction": "KV cache",
+            "lang": "en",
+            "threshold": 4.0,
+            "raw_count": 1,
+            "truncated_ideas": 0,
+            "overflow_audit": [],
+            "rejected_indexed": [],
+            "prepared_verdicts": [{
+                "raw_index": 0,
+                "idea": {"title": "Idea 1", "linked_gap_id": "gap_1"},
+                "prior_set": {
+                    "retrieved_ids": ["2501.00001"],
+                    "self_reported_ids": [],
+                    "novelty_basis": "retrieved",
+                    "retrieval_query": "kv cache",
+                    "query_source": "fallback",
+                    "query_mode": "fielded_t1",
+                },
+                "gap": {"id": "gap_1", "low_confidence": true},
+                "prior_art_dropped": 0,
+                "verdict": {
+                    "scores": {"novelty": 5, "falsifiability": 5, "mechanism_depth": 5, "value": 5},
+                    "overall": 5.0,
+                    "closest_neighbor": "2501.00001v1",
+                },
+            }],
+            "usage": {},
+        }))
+        .unwrap();
+        assert_eq!(settled["gate_reached"], "accepted");
+        assert_eq!(settled["accepted"][0]["scores"]["value"], 4);
+        assert_eq!(settled["accepted"][0]["overall"], 4.75);
     }
 }

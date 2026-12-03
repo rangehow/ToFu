@@ -1,0 +1,396 @@
+//! Black-box integration tests for the Rust-only composition binary.
+//!
+//! The test starts `tofu-server serve` on an ephemeral loopback port with no
+//! storage authority and no Python origin, then proves:
+//! - a native route (`/api/health`) answers;
+//! - an unknown path is a local `404` with no proxy hop;
+//! - a resident-execution start is a typed `503 execution_host_unavailable`;
+//! - the process has no child process (no Python fallback);
+//! - `tofu-server check` reports the same truthful gaps;
+//! - a named `TOFU_FRONT_UPSTREAM` / `TOFU_PUSH_SECRET` cannot start.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+struct RunningServer {
+    child: Child,
+    address: SocketAddr,
+    stderr: Arc<Mutex<String>>,
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_tofu-server")
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("tofu-server-test-{}-{name}", std::process::id()));
+    let data = path.join("data");
+    std::fs::create_dir_all(&data).expect("create scratch data dir");
+    std::fs::write(path.join("index.html"), "<!doctype html><title>t</title>")
+        .expect("write scratch index");
+    path
+}
+
+fn base_command() -> Command {
+    let mut command = Command::new(binary());
+    command
+        .env_remove("TOFU_FRONT_UPSTREAM")
+        .env_remove("TOFU_PUSH_SECRET")
+        .env_remove("TOFU_PUSH_BRIDGE")
+        .env_remove("TOFU_FRONT_PROXY_SECRET")
+        .env_remove("TOFU_STORAGE_CONNECTION_FILE")
+        .env_remove("TOFUDB_OWNER_ID")
+        .env_remove("TOFU_AUTH_MODE");
+    command
+}
+
+fn start_server(name: &str) -> RunningServer {
+    let root = scratch(name);
+    let mut child = base_command()
+        .arg("serve")
+        .env("TOFU_FRONT_LISTEN", "127.0.0.1:0")
+        .env("TOFU_FRONT_STATIC", root.join("static"))
+        .env("TOFU_FRONT_INDEX", root.join("index.html"))
+        .env("TOFU_DATA_DIR", root.join("data"))
+        .env("HOME", &root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tofu-server");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_text = Arc::new(Mutex::new(String::new()));
+    {
+        let stderr_text = Arc::clone(&stderr_text);
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(mut sink) = stderr_text.lock() {
+                    sink.push_str(&line);
+                }
+                line.clear();
+            }
+        });
+    }
+
+    let (sender, receiver) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let address = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(remaining) {
+            Ok(line) => {
+                if let Some(raw) = line.strip_prefix("tofu-server listening on http://") {
+                    break raw.parse::<SocketAddr>().expect("listener address");
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let diagnostics = stderr_text
+                    .lock()
+                    .map(|text| text.clone())
+                    .unwrap_or_default();
+                panic!("server did not report a listener; stderr:\n{diagnostics}");
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let diagnostics = stderr_text
+                    .lock()
+                    .map(|text| text.clone())
+                    .unwrap_or_default();
+                panic!("server exited before listening; stderr:\n{diagnostics}");
+            }
+        }
+    };
+
+    RunningServer {
+        child,
+        address,
+        stderr: stderr_text,
+    }
+}
+
+fn request(address: SocketAddr, raw: &str) -> String {
+    let mut stream =
+        TcpStream::connect_timeout(&address, Duration::from_secs(5)).expect("connect server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(raw.as_bytes()).expect("write request");
+    stream.flush().unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).expect("read response");
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+fn get(address: SocketAddr, path: &str) -> String {
+    request(
+        address,
+        &format!("GET {path} HTTP/1.1\r\nHost: tofu-server-test\r\nConnection: close\r\n\r\n"),
+    )
+}
+
+fn process_children(pid: u32) -> Vec<(u32, String)> {
+    let mut children = Vec::new();
+    let task_dir = format!("/proc/{pid}/task");
+    let Ok(entries) = std::fs::read_dir(&task_dir) else {
+        return children;
+    };
+    for entry in entries.flatten() {
+        let children_path = entry.path().join("children");
+        let Ok(text) = std::fs::read_to_string(children_path) else {
+            continue;
+        };
+        for raw in text.split_whitespace() {
+            let Ok(child_pid) = raw.parse::<u32>() else {
+                continue;
+            };
+            let cmdline = std::fs::read_to_string(format!("/proc/{child_pid}/cmdline"))
+                .unwrap_or_default()
+                .replace('\0', " ");
+            children.push((child_pid, cmdline.trim().to_owned()));
+        }
+    }
+    children.sort();
+    children.dedup();
+    children
+}
+
+#[test]
+fn serves_native_routes_and_never_proxies_or_spawns_python() {
+    let server = start_server("serve");
+    let address = server.address;
+
+    let health = get(address, "/api/health");
+    assert!(
+        health.starts_with("HTTP/1.1 200"),
+        "native health route failed:\n{health}"
+    );
+    assert!(
+        health.contains("\"ok\":true"),
+        "native health body missing ok:\n{health}"
+    );
+    assert!(
+        health.contains("\"service\":\"tofu-front-host\""),
+        "health is served by the native front:\n{health}"
+    );
+
+    let unknown = get(address, "/definitely-not-a-route");
+    assert!(
+        unknown.starts_with("HTTP/1.1 404"),
+        "unknown path must be local 404:\n{unknown}"
+    );
+    assert!(
+        !unknown.to_ascii_lowercase().contains("x-upstream"),
+        "no proxy response header may appear:\n{unknown}"
+    );
+
+    let unknown_v4 = get(address, "/api/v4/not-a-route");
+    assert!(
+        unknown_v4.starts_with("HTTP/1.1 404"),
+        "unknown v4 path must be local 404:\n{unknown_v4}"
+    );
+    assert!(
+        unknown_v4.contains("application/problem+json"),
+        "unknown v4 path keeps the RFC 7807 envelope:\n{unknown_v4}"
+    );
+    assert!(
+        unknown_v4.contains("\"code\":\"not_found\""),
+        "unknown v4 path carries the native code:\n{unknown_v4}"
+    );
+
+    let refused = request(
+        address,
+        "POST /api/v4/tasks/start HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    );
+    assert!(
+        refused.starts_with("HTTP/1.1 503"),
+        "resident execution must fail closed:\n{refused}"
+    );
+    assert!(
+        refused.contains("execution_host_unavailable"),
+        "typed execution code is rendered:\n{refused}"
+    );
+    assert!(
+        refused.contains("no Python child was spawned"),
+        "refusal names the boundary:\n{refused}"
+    );
+
+    std::thread::sleep(Duration::from_millis(200));
+    let children = process_children(server.child.id());
+    assert!(
+        children.is_empty(),
+        "tofu-server spawned child processes (possible Python fallback): {children:?}"
+    );
+    let maps = std::fs::read_to_string(format!("/proc/{}/maps", server.child.id()))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(
+        !maps.contains("libpython"),
+        "tofu-server must not embed a Python runtime"
+    );
+
+    let stderr = server
+        .stderr
+        .lock()
+        .map(|text| text.clone())
+        .unwrap_or_default();
+    assert!(
+        stderr.contains("event=server.listening"),
+        "startup is logged:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("resident-python-execution-host"),
+        "boot report names the execution owner gap:\n{stderr}"
+    );
+}
+
+#[test]
+fn check_reports_the_truthful_composition_without_binding() {
+    let root = scratch("check");
+    let output = base_command()
+        .arg("check")
+        .env("TOFU_FRONT_STATIC", root.join("static"))
+        .env("TOFU_FRONT_INDEX", root.join("index.html"))
+        .env("TOFU_DATA_DIR", root.join("data"))
+        .env("HOME", &root)
+        .output()
+        .expect("run tofu-server check");
+    assert!(
+        output.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("check prints JSON");
+    assert_eq!(report["mode"], "rust-only");
+    assert_eq!(report["pythonProxy"], "disabled");
+    assert_eq!(report["nativeRoutes"]["mounted"], true);
+    assert_eq!(report["storage"]["mode"], "unconfigured");
+    assert_eq!(report["conversationSse"]["mounted"], false);
+    assert_eq!(report["push"]["socketDoor"], false);
+    assert_eq!(report["execution"]["available"], false);
+    assert_eq!(
+        report["execution"]["owner"],
+        "resident-python-execution-host"
+    );
+    assert_eq!(report["engine"]["available"], false);
+    assert_eq!(report["engine"]["owner"], "tofu-core-rs");
+    assert_eq!(report["manager"]["kind"], "external-supervisor");
+    assert_eq!(report["manager"]["restartSupported"], false);
+}
+
+#[test]
+fn storage_connection_file_composes_client_auth_sse_and_routes() {
+    let root = scratch("storage");
+    let connection = root.join("storage-connection.json");
+    std::fs::write(
+        &connection,
+        r#"{"host":"127.0.0.1","port":1,"token":"0123456789abcdef0123456789abcdef","tenantId":1}"#,
+    )
+    .expect("write storage connection document");
+    let output = base_command()
+        .arg("check")
+        .env("TOFU_FRONT_STATIC", root.join("static"))
+        .env("TOFU_FRONT_INDEX", root.join("index.html"))
+        .env("TOFU_DATA_DIR", root.join("data"))
+        .env("TOFU_STORAGE_CONNECTION_FILE", &connection)
+        .env("TOFUDB_OWNER_ID", "7")
+        .env("HOME", &root)
+        .output()
+        .expect("run tofu-server check");
+    assert!(
+        output.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("check prints JSON");
+    assert_eq!(report["storage"]["mode"], "native-client");
+    assert_eq!(report["storage"]["ownerId"], 7);
+    assert_eq!(report["conversationSse"]["mounted"], true);
+    assert_eq!(report["nativeRoutes"]["mounted"], true);
+}
+
+#[test]
+fn named_python_upstream_is_refused() {
+    let output = base_command()
+        .arg("check")
+        .env("TOFU_FRONT_UPSTREAM", "http://127.0.0.1:15000")
+        .output()
+        .expect("run tofu-server check");
+    assert_eq!(output.status.code(), Some(2), "config refusal exit code");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("never proxies"),
+        "refusal explains the no-proxy contract:\n{stderr}"
+    );
+}
+
+#[test]
+fn push_socket_secret_is_refused_instead_of_silently_ignored() {
+    let output = base_command()
+        .arg("check")
+        .env("TOFU_PUSH_SECRET", "secret")
+        .output()
+        .expect("run tofu-server check");
+    assert_eq!(output.status.code(), Some(2), "config refusal exit code");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("requires the Python publish bridge"),
+        "refusal names the missing push owner:\n{stderr}"
+    );
+}
+
+#[test]
+fn source_tree_has_no_process_spawning_path() {
+    fn visit(directory: &Path, offenders: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, offenders);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                if text.contains("Command::new") || text.contains("process::Command") {
+                    offenders.push(path.display().to_string());
+                }
+            }
+        }
+    }
+    let mut offenders = Vec::new();
+    visit(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src").as_path(),
+        &mut offenders,
+    );
+    assert!(
+        offenders.is_empty(),
+        "tofu-server sources must not spawn processes: {offenders:?}"
+    );
+}

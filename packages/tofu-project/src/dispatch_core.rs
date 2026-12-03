@@ -985,6 +985,150 @@ pub fn scope_paths(name: &str, args: &Value) -> ProjectResult<Vec<Value>> {
     Ok(targets)
 }
 
+/// Compose a dispatch profile's exact admitted tool set.
+///
+/// Python supplies the catalogs owned by other modules (the Coordinator role
+/// ceiling, the scheduler family and swarm artifact names); this planner owns
+/// the dispatch rules that add them, including the legacy execution-lane alias
+/// and the checkpoint→submit pairing.
+pub fn scope_granted_tools(
+    profile: &Value,
+    coordinator_catalog: &[String],
+    scheduler_tools: &[String],
+    artifact_tools: &[String],
+    checkpoint_tool: &str,
+    submit_tool: &str,
+) -> Value {
+    let mut tools: BTreeSet<String> = profile
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mode = profile.get("mode").and_then(Value::as_str).unwrap_or("");
+    let mcp_servers: Vec<String> = if mode == "project" {
+        let mut servers: Vec<String> = profile
+            .get("mcpServers")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        servers.sort();
+        servers.dedup();
+        servers
+    } else {
+        Vec::new()
+    };
+    if mode == "coordinator" {
+        tools.extend(coordinator_catalog.iter().cloned());
+    } else if mode == "project" {
+        if tools.contains("execute_tools") || tools.contains("execute_program") {
+            tools.insert("execute".to_owned());
+        }
+        tools.extend(scheduler_tools.iter().cloned());
+        if tools.contains(checkpoint_tool) {
+            tools.insert(submit_tool.to_owned());
+        }
+    }
+    if tools.contains("spawn_agents") {
+        tools.extend(artifact_tools.iter().cloned());
+    }
+    json!({
+        "tools": tools.into_iter().collect::<Vec<_>>(),
+        "mcp_servers": mcp_servers,
+    })
+}
+
+/// Decide a file-grant call's targets and prefix authority before any I/O.
+///
+/// `kind` tells the Python bridge which typed refusal to raise: `shape` is the
+/// tool argument contract (`ToolContractError`), `value` a path value error,
+/// and `grant` a `ToolAdmissionRefused`. The OS descriptor work stays in
+/// Python; every path decision is made here.
+pub fn scope_file_plan(profile: &Value, name: &str, args: &Value, remote_worktree: bool) -> Value {
+    if remote_worktree {
+        return json!({
+            "ok": false,
+            "kind": "grant",
+            "error": "File dispatch cannot use a remote transport",
+        });
+    }
+    let requested = match scope_paths(name, args) {
+        Ok(paths) => paths,
+        Err(error) => {
+            return json!({"ok": false, "kind": "shape", "error": error.to_string()});
+        }
+    };
+    let mut paths = Vec::with_capacity(requested.len());
+    for raw in requested {
+        match scope_relative(&raw, false) {
+            Ok(clean) => paths.push(Value::String(clean)),
+            Err(error) => {
+                return json!({"ok": false, "kind": "value", "error": error.to_string()});
+            }
+        }
+    }
+    let read_prefixes: Vec<Value> = profile
+        .get("readPaths")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let write_prefixes: Vec<Value> = profile
+        .get("writePaths")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for path in &paths {
+        if !scope_relative_allowed(path, &read_prefixes, false)
+            || (name != "read_files" && !scope_relative_allowed(path, &write_prefixes, false))
+        {
+            return json!({
+                "ok": false,
+                "kind": "grant",
+                "error": "File target is outside its accepted read/write prefixes",
+            });
+        }
+    }
+    json!({"ok": true, "paths": paths})
+}
+
+/// Recheck one target against a `FileScope`'s exact paths and prefixes.
+pub fn scope_file_target_check(
+    path: &Value,
+    paths: &[Value],
+    read_prefixes: &[Value],
+    write_prefixes: &[Value],
+    tool: &str,
+    write: bool,
+) -> Value {
+    let clean = match scope_relative(path, false) {
+        Ok(clean) => clean,
+        Err(error) => {
+            return json!({"ok": false, "error": error.to_string()});
+        }
+    };
+    let exact = paths.iter().any(|p| p.as_str() == Some(clean.as_str()));
+    let read_ok = scope_relative_allowed(&Value::String(clean.clone()), read_prefixes, false);
+    let write_ok = !write
+        || (tool != "read_files"
+            && scope_relative_allowed(&Value::String(clean.clone()), write_prefixes, false));
+    if !exact || !read_ok || !write_ok {
+        return json!({
+            "ok": false,
+            "error": "Target is outside the exact admitted tool/path prefixes",
+        });
+    }
+    json!({"ok": true, "path": clean})
+}
+
 // ═══════════════════════════════════════════════════════════════════
 //  Dependencies (`dependencies.py`)
 // ═══════════════════════════════════════════════════════════════════
@@ -1333,5 +1477,108 @@ mod tests {
             canonical_py_default_json(&v),
             r#"[3, {"a": "caf\u00e9", "b": 1}]"#
         );
+    }
+
+    #[test]
+    fn test_scope_granted_tools_composition() {
+        let project = json!({
+            "mode": "project",
+            "tools": ["execute_tools", "integration_checkpoint", "spawn_agents"],
+            "mcpServers": ["docs", "docs"],
+        });
+        let out = scope_granted_tools(
+            &project,
+            &[],
+            &["schedule_create".to_owned()],
+            &["artifact_put".to_owned()],
+            "integration_checkpoint",
+            "integration_submit",
+        );
+        let tools: HashSet<&str> = out["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(tools.contains("execute"));
+        assert!(tools.contains("schedule_create"));
+        assert!(tools.contains("integration_submit"));
+        assert!(tools.contains("artifact_put"));
+        assert_eq!(out["mcp_servers"], json!(["docs"]));
+
+        let coordinator = json!({"mode": "coordinator", "tools": ["ask_human"]});
+        let out = scope_granted_tools(
+            &coordinator,
+            &["poll".to_owned(), "delegate_project_work".to_owned()],
+            &[],
+            &[],
+            "integration_checkpoint",
+            "integration_submit",
+        );
+        let tools: HashSet<&str> = out["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(tools.contains("poll"));
+        assert!(tools.contains("delegate_project_work"));
+        assert!(!tools.contains("integration_submit"));
+    }
+
+    #[test]
+    fn test_scope_file_plan_and_target() {
+        let profile = json!({
+            "mode": "files",
+            "tools": ["read_files", "write_file"],
+            "readPaths": ["lib"],
+            "writePaths": ["lib/out"],
+        });
+        let plan = scope_file_plan(&profile, "read_files", &json!({"path": "lib/a.py"}), false);
+        assert_eq!(plan["ok"], true);
+        assert_eq!(plan["paths"], json!(["lib/a.py"]));
+
+        let disallowed = scope_file_plan(
+            &profile,
+            "read_files",
+            &json!({"path": "tests/a.py"}),
+            false,
+        );
+        assert_eq!(disallowed["ok"], false);
+        assert_eq!(disallowed["kind"], "grant");
+
+        let shape = scope_file_plan(
+            &profile,
+            "read_files",
+            &json!({"path": "lib/a.py", "reads": "lib/b.py"}),
+            false,
+        );
+        assert_eq!(shape["kind"], "shape");
+
+        let remote = scope_file_plan(&profile, "read_files", &json!({"path": "lib/a.py"}), true);
+        assert_eq!(remote["kind"], "grant");
+        assert!(remote["error"]
+            .as_str()
+            .unwrap()
+            .contains("remote transport"));
+
+        let allowed = scope_file_target_check(
+            &json!("lib/out/x.py"),
+            &[json!("lib/out/x.py")],
+            &[json!("lib")],
+            &[json!("lib/out")],
+            "write_file",
+            true,
+        );
+        assert_eq!(allowed["ok"], true);
+        let read_tool_writes = scope_file_target_check(
+            &json!("lib/out/x.py"),
+            &[json!("lib/out/x.py")],
+            &[json!("lib")],
+            &[json!("lib/out")],
+            "read_files",
+            true,
+        );
+        assert_eq!(read_tool_writes["ok"], false);
     }
 }

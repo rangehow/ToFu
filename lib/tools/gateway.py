@@ -632,7 +632,7 @@ def search_executable_catalog(
     contract_documents_by_name: dict[str, Any] | None = None,
     visible_names: set[str] | frozenset[str] | None = None,
     disclosed_names: set[str] | frozenset[str] | None = None,
-    execution_gateway: str = EXECUTE_NAME,
+    execution_gateway: str = EXECUTE_TOOLS_NAME,
 ) -> dict[str, Any]:
     """Rank hidden members of the immutable catalog via pure-Rust BM25 + concept search."""
     query_text = str(query or '').strip()

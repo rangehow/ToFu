@@ -340,6 +340,318 @@ fn build_busy_facts(payload: &Value) -> Value {
     json!({ "facts": Value::Object(facts), "ended": ended })
 }
 
+fn plan_leads(payload: &Value) -> Value {
+    let leads = payload
+        .get("leads")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let committed: HashSet<String> = payload
+        .get("committed")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let projects: HashSet<String> = payload
+        .get("projects")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let everything = payload
+        .get("everything")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let group_names: Vec<String> = match payload.get("groups").and_then(Value::as_array) {
+        Some(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToString::to_string)
+            .collect(),
+        None => payload
+            .get("groups_index")
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default(),
+    };
+
+    let mut lead_ids: HashSet<String> = HashSet::new();
+    let mut touched: Vec<String> = Vec::new();
+    let mut watchdog_id: Option<String> = None;
+    for lead in leads {
+        let cid = lead
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if cid.is_empty() {
+            continue;
+        }
+        lead_ids.insert(cid.to_string());
+        if watchdog_id.is_none() && lead.get("watchdog").and_then(Value::as_bool) == Some(true) {
+            watchdog_id = Some(cid.to_string());
+        }
+        let project = lead
+            .get("projectPath")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if everything || committed.contains(cid) || projects.contains(project) {
+            touched.push(cid.to_string());
+        }
+    }
+    let mut clear: Vec<String> = Vec::new();
+    for group in &group_names {
+        let (kind, lead_id) = match group.split_once(':') {
+            Some(parts) => parts,
+            None => (group.as_str(), ""),
+        };
+        if matches!(kind, "report" | "message" | "question" | "board")
+            && !lead_ids.contains(lead_id)
+        {
+            clear.push(group.clone());
+        }
+    }
+    let read_alarms = everything
+        || watchdog_id
+            .as_deref()
+            .is_some_and(|cid| committed.contains(cid));
+    json!({
+        "touched": touched,
+        "lead_ids": lead_ids.into_iter().collect::<Vec<_>>(),
+        "clear": clear,
+        "read_alarms": read_alarms,
+        "watchdog": watchdog_id,
+    })
+}
+
+fn build_lead_groups(payload: &Value) -> Value {
+    let touched = payload
+        .get("touched")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let leads = payload
+        .get("leads")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let reports = payload.get("reports").and_then(Value::as_object);
+    let messages = payload.get("messages").and_then(Value::as_object);
+    let questions = payload.get("questions").and_then(Value::as_object);
+    let boards = payload.get("boards").and_then(Value::as_object);
+    let mut groups = Map::new();
+    for lead in touched {
+        let cid = lead
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(pointer) = reports.and_then(|r| r.get(cid)) {
+            let mut report_group = Map::new();
+            let present =
+                !pointer.is_null() && !pointer.as_object().is_some_and(|obj| obj.is_empty());
+            if present {
+                let fact = report_fact(lead, pointer);
+                if let Some(key) = fact.get("key").and_then(Value::as_str) {
+                    report_group.insert(key.to_string(), fact);
+                }
+            }
+            groups.insert(format!("report:{cid}"), Value::Object(report_group));
+        }
+
+        if let Some(found) = questions.and_then(|q| q.get(cid)) {
+            let mut question_group = Map::new();
+            for question in found.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                let fact = question_fact(lead, question);
+                if let Some(key) = fact.get("key").and_then(Value::as_str) {
+                    question_group.insert(key.to_string(), fact);
+                }
+            }
+            groups.insert(format!("question:{cid}"), Value::Object(question_group));
+        }
+
+        if let Some(revision) = boards.and_then(|b| b.get(cid)) {
+            let mut board_group = Map::new();
+            if !revision.is_null() {
+                let fact = board_fact(lead, revision);
+                if let Some(key) = fact.get("key").and_then(Value::as_str) {
+                    board_group.insert(key.to_string(), fact);
+                }
+            }
+            groups.insert(format!("board:{cid}"), Value::Object(board_group));
+        }
+    }
+    for lead in leads {
+        let cid = lead
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(found) = messages.and_then(|m| m.get(cid)).and_then(Value::as_array) else {
+            continue;
+        };
+        let mut message_group = Map::new();
+        for message in found {
+            let fact = message_fact(lead, message);
+            if let Some(key) = fact.get("key").and_then(Value::as_str) {
+                message_group.insert(key.to_string(), fact);
+            }
+        }
+        groups.insert(format!("message:{cid}"), Value::Object(message_group));
+    }
+    json!({ "groups": Value::Object(groups) })
+}
+
+fn merge_results(payload: &Value) -> Value {
+    let baseline = payload
+        .get("baseline")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let catch_up = payload
+        .get("catch_up")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut results: Map<String, Value> = payload
+        .get("results")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut documents: Map<String, Value> = payload
+        .get("documents")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if baseline || catch_up {
+        for entry in payload
+            .get("newest")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            let conv = entry
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if baseline {
+                results.retain(|_, fact| {
+                    fact.get("coordinatorId").and_then(Value::as_str) != Some(conv)
+                });
+            }
+            for result in entry
+                .get("unreviewed")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let fact = result_fact(result);
+                if let Some(key) = fact.get("key").and_then(Value::as_str) {
+                    results.insert(key.to_string(), fact);
+                }
+            }
+            for result in entry
+                .get("accepted")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let fact = document_fact(result);
+                if let Some(key) = fact.get("key").and_then(Value::as_str) {
+                    documents.insert(key.to_string(), fact);
+                }
+            }
+        }
+    }
+    for found in payload
+        .get("ended_found")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
+        let has_assignment = found
+            .get("assignmentId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let has_coordinator = found
+            .get("coordinatorId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if !has_assignment || !has_coordinator {
+            continue;
+        }
+        let fact = result_fact(found);
+        if let Some(key) = fact.get("key").and_then(Value::as_str) {
+            results.insert(key.to_string(), fact);
+        }
+    }
+    let touched: HashSet<String> = payload
+        .get("touched")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let review_facts: Vec<Value> = if baseline {
+        Vec::new()
+    } else {
+        results
+            .values()
+            .filter(|fact| {
+                fact.get("coordinatorId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|cid| touched.contains(cid))
+            })
+            .cloned()
+            .collect()
+    };
+    json!({
+        "results": Value::Object(results),
+        "documents": Value::Object(documents),
+        "review_facts": review_facts,
+    })
+}
+
+fn apply_reviews(payload: &Value) -> Value {
+    let mut results: Map<String, Value> = payload
+        .get("results")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut documents: Map<String, Value> = payload
+        .get("documents")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(reviews) = payload.get("reviews").and_then(Value::as_object) {
+        for (key, review) in reviews {
+            let Some(fact) = results.get(key).cloned() else {
+                continue;
+            };
+            results.remove(key);
+            if review.get("decision").and_then(Value::as_str) == Some("accept") {
+                let mut accepted = fact;
+                if let Some(obj) = accepted.as_object_mut() {
+                    if let Some(revision) = review.get("resultRevision") {
+                        obj.insert("revision".to_string(), revision.clone());
+                    }
+                }
+                let document = document_fact(&accepted);
+                if let Some(doc_key) = document.get("key").and_then(Value::as_str) {
+                    documents.insert(doc_key.to_string(), document);
+                }
+            }
+        }
+    }
+    json!({ "results": Value::Object(results), "documents": Value::Object(documents) })
+}
+
 fn commit_diff(payload: &Value) -> Value {
     let mut state_facts = payload
         .get("facts")
@@ -481,9 +793,199 @@ pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
             }
             Ok(json!({ "facts": Value::Object(out) }))
         }
+        "plan_leads" => Ok(plan_leads(payload)),
+        "build_lead_groups" => Ok(build_lead_groups(payload)),
+        "merge_results" => Ok(merge_results(payload)),
+        "apply_reviews" => Ok(apply_reviews(payload)),
         "commit_diff" => Ok(commit_diff(payload)),
         _ => Err(RpcError::unknown_op(format!(
             "router.office_facts.{sub_op}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn plan_leads_touches_committed_and_project_scopes_and_clears_stale_groups() {
+        let plan = plan_leads(&json!({
+            "leads": [
+                {"conversationId": "a", "projectPath": "/p"},
+                {"conversationId": "b", "projectPath": "/q", "watchdog": true},
+            ],
+            "committed": ["b"],
+            "projects": ["/p"],
+            "everything": false,
+            "groups": ["report:a", "report:gone", "board:a", "alarms", "question:b"],
+        }));
+        assert_eq!(plan["touched"], json!(["a", "b"]));
+        assert_eq!(plan["clear"], json!(["report:gone"]));
+        assert_eq!(plan["read_alarms"], json!(true));
+        assert_eq!(plan["watchdog"], json!("b"));
+    }
+
+    #[test]
+    fn plan_leads_reads_alarms_on_everything_and_skips_unwatched_clears() {
+        let plan = plan_leads(&json!({
+            "leads": [{"conversationId": "a", "projectPath": "/p"}],
+            "committed": [],
+            "projects": [],
+            "everything": true,
+            "groups": ["report:a", "message:a", "question:a", "board:a"],
+        }));
+        assert_eq!(plan["touched"], json!(["a"]));
+        assert_eq!(plan["clear"], json!([]));
+        assert_eq!(plan["read_alarms"], json!(true));
+    }
+
+    #[test]
+    fn build_lead_groups_names_report_question_board_and_message_facts() {
+        let built = build_lead_groups(&json!({
+            "leads": [
+                {"conversationId": "a", "projectPath": "/p"},
+                {"conversationId": "b", "projectPath": "/q"},
+            ],
+            "touched": [{"conversationId": "a", "projectPath": "/p"}],
+            "reports": {"a": {"turnId": "t1", "ordinal": 3, "kind": "progress", "unread": true}},
+            "messages": {"b": [{"id": "m1", "sender": "lead-b"}]},
+            "questions": {"a": [{"turnId": "t1", "guidanceId": "hg_1", "question": "Which?"}]},
+            "boards": {"a": 7},
+        }));
+        let groups = built["groups"].as_object().expect("groups object");
+        assert_eq!(groups["report:a"]["report:a:t1"]["fact"], json!("report"));
+        assert_eq!(
+            groups["report:a"]["report:a:t1"]["source"],
+            json!("coordinator_report")
+        );
+        assert_eq!(
+            groups["question:a"]["question:a:hg_1"]["fact"],
+            json!("decision")
+        );
+        assert_eq!(groups["board:a"]["board:/p"]["revision"], json!(7));
+        assert_eq!(groups["message:b"]["message:m1"]["fact"], json!("report"));
+        assert_eq!(
+            groups["message:b"]["message:m1"]["source"],
+            json!("project_message")
+        );
+        assert!(!groups.contains_key("report:b"));
+        assert!(!groups.contains_key("message:a"));
+    }
+
+    #[test]
+    fn build_lead_groups_keeps_empty_touched_groups_to_clear_them() {
+        let built = build_lead_groups(&json!({
+            "leads": [{"conversationId": "a", "projectPath": "/p"}],
+            "touched": [{"conversationId": "a", "projectPath": "/p"}],
+            "reports": {"a": null},
+            "questions": {"a": []},
+            "boards": {"a": null},
+        }));
+        let groups = built["groups"].as_object().expect("groups object");
+        assert_eq!(groups["report:a"], json!({}));
+        assert_eq!(groups["question:a"], json!({}));
+        assert_eq!(groups["board:a"], json!({}));
+    }
+
+    #[test]
+    fn build_lead_groups_leaves_an_unread_source_group_untouched() {
+        let built = build_lead_groups(&json!({
+            "leads": [{"conversationId": "a", "projectPath": "/p"}],
+            "touched": [{"conversationId": "a", "projectPath": "/p"}],
+            "reports": {},
+            "questions": {},
+            "boards": {},
+        }));
+        assert_eq!(built["groups"], json!({}));
+    }
+
+    #[test]
+    fn merge_results_applies_baseline_newest_and_ended_results() {
+        let merged = merge_results(&json!({
+            "results": {
+                "result:as1:1": {"fact": "report", "key": "result:as1:1",
+                                 "coordinatorId": "a", "assignmentId": "as1", "revision": 1},
+            },
+            "documents": {},
+            "baseline": true,
+            "catch_up": false,
+            "newest": [{
+                "conversationId": "a",
+                "unreviewed": [{"assignmentId": "as2", "coordinatorId": "a", "revision": 2,
+                                "conversationId": "w"}],
+                "accepted": [{"assignmentId": "as3", "coordinatorId": "a", "revision": 3}],
+            }],
+            "ended_found": [{"assignmentId": "as4", "coordinatorId": "a", "revision": 4}],
+            "touched": ["a"],
+        }));
+        let results = merged["results"].as_object().expect("results object");
+        assert!(!results.contains_key("result:as1:1"));
+        assert!(results.contains_key("result:as2:2"));
+        assert!(results.contains_key("result:as4:4"));
+        assert_eq!(merged["review_facts"], json!([]));
+        let documents = merged["documents"].as_object().expect("documents object");
+        assert_eq!(documents["document:as3:3"]["revision"], json!(3));
+    }
+
+    #[test]
+    fn merge_results_names_reviews_for_touched_coordinators_only() {
+        let merged = merge_results(&json!({
+            "results": {
+                "result:as1:1": {"fact": "report", "key": "result:as1:1",
+                                 "coordinatorId": "a", "assignmentId": "as1", "revision": 1},
+                "result:as2:1": {"fact": "report", "key": "result:as2:1",
+                                 "coordinatorId": "other", "assignmentId": "as2", "revision": 1},
+            },
+            "documents": {},
+            "baseline": false,
+            "catch_up": false,
+            "newest": [],
+            "ended_found": [],
+            "touched": ["a"],
+        }));
+        assert_eq!(
+            merged["review_facts"],
+            json!([{
+                "fact": "report", "key": "result:as1:1",
+                "coordinatorId": "a", "assignmentId": "as1", "revision": 1,
+            }])
+        );
+    }
+
+    #[test]
+    fn apply_reviews_moves_an_accepted_result_to_its_document() {
+        let applied = apply_reviews(&json!({
+            "results": {
+                "result:as1:1": {"fact": "report", "key": "result:as1:1", "source": "assignment_result",
+                                 "coordinatorId": "a", "assignmentId": "as1", "revision": 1,
+                                 "conversationId": "w", "projectPath": "/p", "turnId": "t"},
+            },
+            "documents": {},
+            "reviews": {
+                "result:as1:1": {"decision": "accept", "resultRevision": 5},
+            },
+        }));
+        assert_eq!(applied["results"], json!({}));
+        let documents = applied["documents"].as_object().expect("documents object");
+        let document = &documents["document:as1:5"];
+        assert_eq!(document["fact"], json!("document"));
+        assert_eq!(document["source"], json!("accepted_result"));
+        assert_eq!(document["revision"], json!(5));
+    }
+
+    #[test]
+    fn apply_reviews_deletes_a_rejected_result_without_a_document() {
+        let applied = apply_reviews(&json!({
+            "results": {
+                "result:as1:1": {"fact": "report", "key": "result:as1:1",
+                                 "coordinatorId": "a", "assignmentId": "as1", "revision": 1},
+            },
+            "documents": {},
+            "reviews": {"result:as1:1": {"decision": "reject", "resultRevision": 2}},
+        }));
+        assert_eq!(applied["results"], json!({}));
+        assert_eq!(applied["documents"], json!({}));
     }
 }

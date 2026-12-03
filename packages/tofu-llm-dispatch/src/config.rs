@@ -1717,12 +1717,49 @@ pub fn reevaluate_pricing_tags(
         changed += 1;
     }
 
+    let log_summary = format_pricing_log_summary(&added, &removed, changed, models.len(), "");
     json!({
         "added": added,
         "removed": removed,
         "changed": changed,
         "total": models.len(),
+        "log_summary": log_summary,
     })
+}
+
+pub fn format_pricing_log_summary(
+    added: &BTreeMap<String, i64>,
+    removed: &BTreeMap<String, i64>,
+    changed: i64,
+    total: usize,
+    log_prefix: &str,
+) -> Option<String> {
+    if changed <= 0 {
+        return None;
+    }
+    let mut tags: Vec<&str> = MANAGED_TIER_TAGS.to_vec();
+    tags.sort_unstable();
+    let mut parts = Vec::new();
+    for tag in tags {
+        let a = added.get(tag).copied().unwrap_or(0);
+        let r = removed.get(tag).copied().unwrap_or(0);
+        if a != 0 || r != 0 {
+            parts.push(format!("{tag} +{a}/-{r}"));
+        }
+    }
+    let prefix = if log_prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{log_prefix} ")
+    };
+    let detail = if parts.is_empty() {
+        "no net change".to_owned()
+    } else {
+        parts.join(", ")
+    };
+    Some(format!(
+        "[PricingTags] {prefix}re-evaluated {changed}/{total} models: {detail}"
+    ))
 }
 
 pub fn default_non_chat_caps() -> BTreeSet<String> {

@@ -38,8 +38,7 @@ def _cred_slot_info(slot) -> dict:
 
 def _shares_credential_source(slot, failed) -> bool:
     return bool(_bridge.call('outage_credential_shares_source', {
-        'slot': _cred_slot_info(slot),
-        'failed': _cred_slot_info(failed),
+        'slot': _cred_slot_info(slot), 'failed': _cred_slot_info(failed),
     }))
 
 
@@ -51,18 +50,10 @@ def _requesting_owner(owner_user_id):
         return None
 
 
-def _learned_credential(slot, owner):
-    if (owner is None or slot.routing_owner_user_id != owner
-            or not slot.route_credential_id):
-        return None
-    return owner, slot.routing_tenant_id, slot.route_credential_id
-
-
-def _learned_account(slot, owner):
-    account_id = _bound_account_id(slot)
-    if owner is None or slot.routing_owner_user_id != owner or not account_id:
-        return None
-    return owner, slot.routing_tenant_id, account_id, slot.oauth
+def _health_target(HealthTarget, item: dict):
+    if item['target_kind'] == 'subscription_account':
+        return HealthTarget('subscription_account', item['target_id'], item['provider'])
+    return HealthTarget('credential', item['target_id'])
 
 
 class CredentialOutageRouting:
@@ -86,24 +77,15 @@ class CredentialOutageRouting:
             HealthTarget, existing_owner_health_registry, owner_health_learned)
         if self._owner is None or not owner_health_learned():
             return set()
+        targets = _bridge.call('outage_credential_health_targets', {
+            'slots': [_cred_slot_info(s) for s in self._slots()],
+            'owner': self._owner,
+        })
         cooled = set()
-        for slot in self._slots():
-            account = _learned_account(slot, self._owner)
-            if account is not None:
-                owner, tenant, account_id, provider = account
-                registry = existing_owner_health_registry(owner, tenant)
-                if registry is not None and registry.target_unavailable(
-                        HealthTarget('subscription_account', account_id, provider)):
-                    cooled.add(slot.key_name)
-                continue
-            learned = _learned_credential(slot, self._owner)
-            if learned is None:
-                continue
-            owner, tenant, credential_id = learned
-            registry = existing_owner_health_registry(owner, tenant)
-            if registry is not None and registry.target_unavailable(
-                    HealthTarget('credential', credential_id)):
-                cooled.add(slot.key_name)
+        for item in targets:
+            reg = existing_owner_health_registry(item['owner'], item['tenant'])
+            if reg is not None and reg.target_unavailable(_health_target(HealthTarget, item)):
+                cooled.add(item['key_name'])
         return cooled
 
     def retry_cooled(self) -> bool:
@@ -124,7 +106,6 @@ class CredentialOutageRouting:
             reason, source = 'sign_in_required', slot.oauth or 'subscription'
         else:
             reason, source = cause.reason, cause.credential_source
-
         impact = _bridge.call('outage_credential_impact', {
             'failed': _cred_slot_info(slot),
             'pool': [_cred_slot_info(c) for c in self._slots()],
@@ -142,10 +123,9 @@ class CredentialOutageRouting:
             owner_health_registry(owner, tenant).record_failure(
                 HealthTarget(scope, credential_id),
                 reason=f'{CREDENTIAL_SOURCE_UNAVAILABLE}:{reason}')
-        logger.warning(
-            '%s credential source unavailable (%s, source=%s) — excluding %d '
-            'slot(s) sharing it and trying other eligible slots',
-            log_prefix, reason, source, len(keys))
+        logger.warning('%s credential source unavailable (%s, source=%s) — excluding %d '
+                       'slot(s) sharing it and trying other eligible slots',
+                       log_prefix, reason, source, len(keys))
         return True
 
     def note_success(self, slot) -> None:
@@ -153,18 +133,10 @@ class CredentialOutageRouting:
             HealthTarget, existing_owner_health_registry, owner_health_learned)
         if not owner_health_learned():
             return
-        account = _learned_account(slot, self._owner)
-        if account is not None:
-            owner, tenant, account_id, provider = account
-            registry = existing_owner_health_registry(owner, tenant)
-            if registry is not None:
-                registry.clear_target(
-                    HealthTarget('subscription_account', account_id, provider))
-            return
-        learned = _learned_credential(slot, self._owner)
-        if learned is None:
-            return
-        owner, tenant, credential_id = learned
-        registry = existing_owner_health_registry(owner, tenant)
-        if registry is not None:
-            registry.clear_target(HealthTarget('credential', credential_id))
+        targets = _bridge.call('outage_credential_health_targets', {
+            'slots': [_cred_slot_info(slot)], 'owner': self._owner,
+        })
+        for item in targets:
+            reg = existing_owner_health_registry(item['owner'], item['tenant'])
+            if reg is not None:
+                reg.clear_target(_health_target(HealthTarget, item))

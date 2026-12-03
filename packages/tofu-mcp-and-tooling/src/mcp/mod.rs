@@ -56,6 +56,7 @@ pub const OPS: &[&str] = &[
     "mcp_build_catalog_index_data",
     "mcp_apply_query_phrase_boosts",
     "mcp_expand_bundles_and_deps",
+    "mcp_select_active_tool_names",
     "mcp_compact_schema",
     "mcp_progressive_search",
     "mcp_progressive_validate_call",
@@ -160,6 +161,9 @@ pub fn dispatch(state: &mut McpState, op: &str, payload: &Value) -> RpcResult<Va
         }
         "mcp_expand_bundles_and_deps" => {
             search_and_progressive::op_expand_bundles_and_deps(payload)
+        }
+        "mcp_select_active_tool_names" => {
+            search_and_progressive::op_select_active_tool_names(payload)
         }
         "mcp_compact_schema" => search_and_progressive::op_compact_schema(payload),
         "mcp_progressive_search" => search_and_progressive::op_progressive_search(payload),

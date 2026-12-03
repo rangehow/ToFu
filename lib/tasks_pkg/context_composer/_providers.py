@@ -1283,11 +1283,6 @@ def collect_context_blocks(
     return blocks
 
 
-_DEFERRED_CAPABILITIES_GATEWAY_NAMES = frozenset({
-    'search_tools', 'execute_tools', 'execute', 'search', 'program',
-})
-
-
 def _deferred_capabilities_block(
     request: ComposeRequest,
 ) -> tuple[str, str, dict]:
@@ -1314,32 +1309,6 @@ def _deferred_capabilities_block(
     namespace_by_name = task.get('_executableToolNamespaceByName')
     if not isinstance(namespace_by_name, dict):
         namespace_by_name = {}
-    deferred_names: list[str] = []
-    seen_names: set[str] = set()
-    for tool in catalog:
-        if not isinstance(tool, dict):
-            continue
-        fn = tool.get('function') if isinstance(tool.get('function'), dict) else tool
-        name = str(fn.get('name') or '').strip()
-        if not name or name in seen_names or name in visible:
-            continue
-        if name in _DEFERRED_CAPABILITIES_GATEWAY_NAMES:
-            continue
-        # Strictly exclude every MCP-namespaced or MCP-tagged tool.
-        ns = str(namespace_by_name.get(name) or '').strip().lower()
-        if name.startswith('mcp__') or 'mcp' in name.lower() or 'mcp' in ns:
-            continue
-        seen_names.add(name)
-        deferred_names.append(name)
-    if not deferred_names:
-        return '', 'no_deferred_capabilities', {}
-
-    cache_key = tuple(sorted(deferred_names))
-    cached = task.get('_deferredCapabilitiesSnapshot')
-    if (isinstance(cached, tuple) and len(cached) == 3
-            and cached[0] == (cache_key, gateway)):
-        return cached[1], '', dict(cached[2])
-
     spec_group_by_tool: dict[str, tuple[int, str]] = {}
     try:
         from lib.tools.registry import all_specs
@@ -1353,20 +1322,36 @@ def _deferred_capabilities_block(
     except Exception as exc:
         logger.debug('[ContextComposer] tool spec lookup unavailable: %s', exc)
 
-    rendered = _rust_call('context.format_deferred_capabilities', {
-        'gateway': gateway,
-        'deferred_names': deferred_names,
-        'spec_group_by_tool': {k: list(v) for k, v in spec_group_by_tool.items()},
+    # The Rust owner selects the deferred-name set (gateway/MCP exclusions),
+    # derives its cache key and renders the compact index.
+    _deferred = _rust_call('context.collect_deferred_capabilities', {
+        'disabled_blocks': sorted(request.disabled_blocks or ()),
+        'has_real_tools': bool(request.has_real_tools),
+        'tool_names': sorted(visible),
+        'executable_tool_catalog': catalog,
         'namespace_by_name': namespace_by_name,
+        'discovery_ok': True,
+        'spec_group_by_tool': {
+            k: list(v) for k, v in spec_group_by_tool.items()},
     })
-    content, reason, provenance = (
-        rendered['content'], rendered['reason'], rendered['provenance'],
-    )
+    if _deferred.get('reason'):
+        return '', str(_deferred['reason']), {}
+    _deferred_names = [str(name) for name in _deferred['deferred_names']]
+    cache_key = tuple(sorted(_deferred_names))
+    cached = task.get('_deferredCapabilitiesSnapshot')
+    if (isinstance(cached, tuple) and len(cached) == 3
+            and cached[0] == (cache_key, str(_deferred['gateway']))):
+        return cached[1], '', dict(cached[2])
+
+    rendered = _deferred.get('rendered') or {}
+    content = str(rendered.get('content') or '')
+    reason = str(rendered.get('reason') or '')
+    provenance = dict(rendered.get('provenance') or {})
     if not content:
         return '', reason, provenance
     if isinstance(request.task, dict):
         request.task['_deferredCapabilitiesSnapshot'] = (
-            (cache_key, gateway), content, provenance,
+            (cache_key, str(_deferred['gateway'])), content, provenance,
         )
     return content, '', provenance
 

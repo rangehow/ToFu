@@ -4,20 +4,19 @@ Entry point: load_compiled_module. Compiling the pinned reactor takes over a
 second on one core, while deserializing the same engine artifact takes
 milliseconds. The file is derived data under ``data_root()``: a missing,
 unreadable, foreign, corrupted or incompatible artifact is only a cache miss,
-and compilation produces the identical module. Wasmtime itself rejects an
-artifact built for another Wasmtime version, target or engine configuration;
-the stored payload digest rejects other corruption before native code loads.
+and compilation produces the identical module. Pure-Rust
+``tofu_tools::javascript_cache`` owns the private-file trust check and atomic
+publish; Wasmtime itself rejects an artifact built for another version, target
+or engine configuration.
 Dependencies: Wasmtime (passed by the caller) and lib.runtime.runtime_paths.
 """
 from __future__ import annotations
 
-import contextlib
-import hashlib
+import base64
 import os
-import stat
-import tempfile
 
 from lib.log import get_logger
+from lib.tools import _rust_bridge as _bridge
 
 logger = get_logger(__name__)
 
@@ -32,44 +31,27 @@ def compiled_module_path(wasm_sha256: str) -> str:
 
 
 def _read_owned_payload(path: str) -> bytes | None:
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-    except FileNotFoundError:
+    loaded = _bridge.call(
+        'javascript_cache_load',
+        {
+            'path': path,
+            'owner_uid': os.getuid() if hasattr(os, 'getuid') else None,
+        },
+    )
+    if not isinstance(loaded, dict) or not loaded.get('payload_b64'):
         return None
-    with os.fdopen(fd, 'rb') as handle:
-        status = os.fstat(handle.fileno())
-        # Deserializing loads native code, so only this user's private file counts.
-        if not stat.S_ISREG(status.st_mode) or (
-                hasattr(os, 'getuid') and (status.st_uid != os.getuid()
-                                           or status.st_mode & 0o022)):
-            return None
-        blob = handle.read()
-    digest = hashlib.sha256()
-    digest_size = digest.digest_size
-    digest.update(memoryview(blob)[digest_size:])
-    if len(blob) <= digest_size or digest.digest() != blob[:digest_size]:
-        return None
-    return blob[digest_size:]
+    return base64.b64decode(loaded['payload_b64'])
 
 
 def _write_payload(path: str, payload: bytes) -> None:
-    directory = os.path.dirname(path)
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix='.' + _PREFIX, suffix='.tmp', dir=directory)
-    try:
-        with os.fdopen(fd, 'wb') as handle:
-            handle.write(hashlib.sha256(payload).digest())
-            handle.write(payload)
-        os.replace(temporary, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(temporary)
-        raise
-    current = os.path.basename(path)
-    for name in os.listdir(directory):
-        if name != current and name.startswith(_PREFIX) and name.endswith(_SUFFIX):
-            with contextlib.suppress(OSError):
-                os.unlink(os.path.join(directory, name))
+    _bridge.call(
+        'javascript_cache_store',
+        {
+            'path': path,
+            'payload_b64': base64.b64encode(payload).decode('ascii'),
+        },
+        strict=True,
+    )
 
 
 def load_compiled_module(wasmtime, engine, wasm: bytes, wasm_sha256: str):

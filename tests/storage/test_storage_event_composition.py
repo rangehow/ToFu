@@ -77,16 +77,30 @@ def test_invalid_capability_retains_legacy_grouping(field, value):
 
 
 def test_native_accessor_uses_cached_cap_without_query_or_health():
-    client = StorageV2Client.__new__(StorageV2Client)
-    client._readiness_lock = threading.Lock()
-    client._pool = type('Closed', (), {'close': lambda self: None, 'resize': lambda self, _capacity: None})()
+    class _NoDispatch:
+        def request(self, *_args, **_kwargs):
+            pytest.fail('capability must not query')
+
+        def request_many(self, *_args, **_kwargs):
+            pytest.fail('capability must not query')
+
+        def probe_liveness(self):
+            return False
+
+        def set_timeout(self, _seconds):
+            pass
+
+        def close(self):
+            pass
+
+    client = StorageV2Client(
+        '127.0.0.1', 0, b'x' * 32, owner_id=1, tenant_id=None,
+        _transport_adapter=_NoDispatch())
     client.set_readiness_budget({'eventBatchComposition': declaration()})
-    client._call = lambda *_args, **_kwargs: pytest.fail('capability must not query')
-    client._health_call = lambda *_args, **_kwargs: pytest.fail('capability must not probe')
     assert client.event_batch_composition_budget().maximum_carried_payload_bytes == 4096
     client.set_readiness_budget({})
     assert client.event_batch_composition_budget() is None
-    # Suppress production finalizer on this intentionally pool-less adapter.
+    client.close()
 
 
 def test_native_groups_keep_mixed_task_fences_order_and_barrier_after_prior_ack():

@@ -1,26 +1,23 @@
 """Application-facing storage.v2 client over the embedded Tofu-DB transport.
 
-This is :class:`lib.storage.v2_client.StorageV2Client` with its transport
-session replaced by in-process calls into ``tofu_db.embedded.EmbeddedRuntime``
-(the cffi handle over ``libtofu_db.so``; ``packages/tofu-db/src/embed.rs``).
-The engine executes the SAME ``server::dispatch_one_request`` pipeline as the
-framed daemon — identical admission, receipts, rotation parking, and
-strict-mode WAL-barrier durability — so every classified-retry, deadline,
-and committed-event rule in ``StorageV2Client._call``/``command`` applies
-unchanged; this module only adapts the session/response boundary:
+This is :class:`lib.storage.v2_client.StorageV2Client` with its session
+connector replaced by an in-process adapter over
+``tofu_db.embedded.EmbeddedRuntime`` (the cffi handle over ``libtofu_db.so``;
+``packages/tofu-db/src/embed.rs``). The Rust client still owns the pool,
+replay classification, deadline and committed-event rules; the adapter is the
+only Python transport, because the runtime handle's lifetime belongs to the
+supervisor.
 
-* one adapter session is a cheap facade over the shared runtime handle
-  (Send+Sync, GIL released around calls), so the inherited bounded pool is a
-  concurrency bound, not a connection amortizer;
-* the daemon-shaped envelope ``{status, error_code, error_message,
-  retryable, payload}`` maps onto the same ``StorageV2Response`` attributes
-  the socket codec produces, including the embedded transport's own
-  ``status == -1``/``embedded_transport_error`` leg, which classifies as
-  retryable ``database_unavailable`` (the availability-failure posture a
-  mid-shutdown caller sees on the socket path);
-* there is NO socket: the loopback-only invariant is strengthened, and the
-  runtime lifecycle (open/graceful ``close()``) belongs to the supervisor —
-  ``close()`` here retires only the pool facade.
+Two embedded capabilities are transport ports rather than semantic operations,
+so they stay on the runtime handle here:
+
+* ``commit_watch`` is an engine wait primitive (``embed_commit_watch.rs``),
+  not a ``server::dispatch_one_request`` operation;
+* ``checkpoint_control`` negotiates against the embedded engine's native
+  checkpoint store.
+
+Neither adds a retry loop or a second client; both are one transport call plus
+the stable :class:`~lib.storage.errors.StorageError` mapping.
 """
 
 from __future__ import annotations
@@ -31,25 +28,44 @@ from lib.storage.errors import StorageError
 from lib.storage.v2_client import StorageV2Client
 from tofu_db.embedded import EmbeddedRuntime, EmbeddedTransportError
 
+_PAYLOAD_TOO_LARGE = 'exceeds the storage.v2 payload'
 
-class _EmbeddedResponse:
-    """``StorageV2Response``-shaped view of one daemon-shaped JSON envelope."""
 
-    __slots__ = ('status', 'error_code', 'error_message', 'retryable', '_payload')
+def _transport_failure(message: str, *, payload_too_large: bool = False) -> dict[str, Any]:
+    """The daemon-shaped envelope for one refused embedded transport call."""
+    if payload_too_large:
+        # The engine's request-size admission rejected the same bytes the
+        # framed daemon's per-operation bound rejects. A deterministic,
+        # caller-correctable boundary failure, never retryable availability.
+        return {
+            'status': 1, 'payload': None,
+            'error_code': 'storage_payload_too_large',
+            'error_message': message,
+            'retryable': False,
+        }
+    return {
+        'status': 1, 'payload': None,
+        'error_code': 'database_unavailable',
+        'error_message': message,
+        'retryable': True,
+    }
 
-    def __init__(self, envelope: dict[str, Any]):
-        self.status = int(envelope.get('status') or 0)
-        self.error_code = envelope.get('error_code')
-        self.error_message = envelope.get('error_message')
-        self.retryable = bool(envelope.get('retryable'))
-        self._payload = envelope.get('payload')
 
-    def json(self) -> Any:
-        return self._payload
+def _normalize_envelope(envelope: dict[str, Any]) -> dict[str, Any]:
+    """Map the FFI's ``status == -1`` transport leg onto the stable taxonomy."""
+    if int(envelope.get('status') or 0) != -1:
+        return envelope
+    message = str(envelope.get('error_message') or envelope.get('error_code') or '')
+    if _PAYLOAD_TOO_LARGE in message:
+        return _transport_failure(
+            f'embedded storage request rejected before dispatch: {message}',
+            payload_too_large=True)
+    return _transport_failure(
+        f'embedded storage authority is unavailable: {message}')
 
 
 class _EmbeddedSessionAdapter:
-    """``StorageV2Session``-shaped facade over the shared runtime handle.
+    """One cheap session facade over the shared runtime handle.
 
     The wire deadline travels inside the request (the engine answers
     ``deadline_elapsed`` exactly like the daemon), so ``set_timeout`` has no
@@ -68,17 +84,13 @@ class _EmbeddedSessionAdapter:
     def probe_liveness(self) -> bool:
         return not self._runtime.closed
 
-    def interrupt(self) -> None:
-        """An in-process execute cannot be woken; its owner stops retrying."""
-
     def request(
         self,
         operation: str,
         body: dict[str, Any],
-        *,
         command_id: str | None,
         deadline_unix_ms: int,
-    ) -> _EmbeddedResponse:
+    ) -> dict[str, Any]:
         try:
             envelope = self._runtime.execute_json(
                 operation,
@@ -87,53 +99,54 @@ class _EmbeddedSessionAdapter:
                 deadline_unix_ms=deadline_unix_ms,
             )
         except EmbeddedTransportError as exc:
-            # Handle closed or response-framing failure: an availability
-            # failure, not an engine verdict. Replay-safety stays with the
-            # inherited _call discipline (commands fail fast without a
-            # pre-dispatch proof; reads retry).
-            raise StorageError(
-                'database_unavailable',
-                f'embedded storage authority is unavailable: {exc}',
-                True,
-                50,
-            ) from exc
-        response = _EmbeddedResponse(envelope)
-        if response.status == -1:
-            message = str(response.error_message or response.error_code)
-            if 'exceeds the storage.v2 payload' in message:
-                # The engine's request-size admission (embed.rs's
-                # CappedPayloadWriter, embed_ffi.rs's envelope pre-check)
-                # rejected the exact same bytes the framed daemon's
-                # per-operation payload bound rejects. That is a
-                # deterministic, caller-correctable boundary failure —
-                # classifying it as retryable availability would re-issue
-                # an undeliverable request until the deadline. Use the v1
-                # sidecar's payload-cap code so every downstream
-                # deterministic-overflow fence engages uniformly.
-                raise StorageError(
-                    'storage_payload_too_large',
-                    f'embedded storage request rejected before dispatch: {message}',
-                )
-            # The FFI's own error leg (invalid request/handle failures the
-            # engine could not dispatch). Classify like a transport failure:
-            # retryable availability error, never an engine verdict.
-            raise StorageError(
-                'database_unavailable',
-                'embedded storage transport failed: ' + message,
-                True,
-                50,
-            )
-        return response
+            # Handle closed or response-framing failure: availability, not an
+            # engine verdict. Replay safety stays with the Rust client.
+            return _transport_failure(
+                f'embedded storage authority is unavailable: {exc}')
+        except (ValueError, TypeError) as exc:
+            # The engine decoded a response the local codec cannot carry:
+            # the former in-process client contained it as a protocol error.
+            return {
+                'status': 1, 'payload': None,
+                'error_code': 'database_protocol_error',
+                'error_message': (
+                    f'embedded storage codec failure: '
+                    f'{type(exc).__name__}: {exc}'),
+                'retryable': False,
+            }
+        return _normalize_envelope(dict(envelope))
 
-    def request_many(self, requests, *, deadline_unix_ms: int) -> list[_EmbeddedResponse]:
-        """In-process calls have no round trip to share: each request runs in turn."""
-        return [self.request(operation, body, command_id=None, deadline_unix_ms=deadline_unix_ms)
-                for operation, body in requests]
+    def request_many(
+        self,
+        requests: list[tuple[str, dict[str, Any]]],
+        deadline_unix_ms: int,
+    ) -> list[dict[str, Any]]:
+        """In-process calls have no round trip to share: run each in turn."""
+        return [
+            self.request(operation, body, None, deadline_unix_ms)
+            for operation, body in requests
+        ]
 
     def close(self) -> None:
         # The supervisor owns the runtime lifecycle; the pool facade holds
         # no per-session resource.
         pass
+
+
+class _Response:
+    """``StorageV2Response``-shaped view of one daemon-shaped JSON envelope."""
+
+    __slots__ = ('status', 'error_code', 'error_message', 'retryable', '_payload')
+
+    def __init__(self, envelope: dict[str, Any]):
+        self.status = int(envelope.get('status') or 0)
+        self.error_code = envelope.get('error_code')
+        self.error_message = envelope.get('error_message')
+        self.retryable = bool(envelope.get('retryable'))
+        self._payload = envelope.get('payload')
+
+    def json(self) -> Any:
+        return self._payload
 
 
 class EmbeddedStorageV2Client(StorageV2Client):
@@ -142,7 +155,7 @@ class EmbeddedStorageV2Client(StorageV2Client):
     The ``(host, port)`` identity is inert — nothing is ever dialed; it only
     satisfies the inherited loopback-only constructor contract. The embedded
     runtime must outlive this client (the supervisor closes it after
-    ``close()`` here drains the pool facade).
+    ``close()`` here drains the native pool).
     """
 
     def __init__(
@@ -157,6 +170,7 @@ class EmbeddedStorageV2Client(StorageV2Client):
         session_pool_size: int | None = None,
     ):
         self._embedded_runtime = runtime
+        self._adapter = _EmbeddedSessionAdapter(runtime)
         super().__init__(
             '127.0.0.1',
             0,
@@ -166,49 +180,80 @@ class EmbeddedStorageV2Client(StorageV2Client):
             timeout=timeout,
             read_attempts=read_attempts,
             session_pool_size=session_pool_size,
+            _transport_adapter=self._adapter,
         )
-
-    def _commit_watch(self, operation, cursor, deadline_unix_ms, cancellation):
-        with self._pool._condition:
-            if self._pool._closed:
-                raise StorageError('database_unavailable', 'native commit watch client closed')
-        try:
-            envelope = self._embedded_runtime.commit_watch(operation, cursor,
-                deadline_unix_ms=deadline_unix_ms, cancellation=cancellation)
-        except EmbeddedTransportError as error:
-            raise StorageError('database_unavailable', 'embedded commit watch failed', True) from error
-        response = _EmbeddedResponse(envelope)
-        if response.status != 0:
-            raise self._to_storage_error(response, operation)
-        return response.json()
-
-    def native_checkpoint_available(self, *, user_id: int) -> bool:
-        """Read-only capability check on the selected authority; no fallback/open."""
-        if type(user_id) is not int or user_id != self._owner_id:
-            raise StorageError('authority_scope_mismatch', 'native checkpoint owner differs')
-        with self._pool._condition:
-            if self._pool._closed:
-                raise StorageError('database_unavailable', 'native checkpoint client closed')
-        return not self._embedded_runtime.closed and self._embedded_runtime.checkpoint_supported
-
-    def native_checkpoint_control(self, operation: str, payload: dict[str, Any], *,
-                                  user_id: int, deadline_unix_ms: int,
-                                  response_bytes: int) -> dict[str, Any]:
-        if not self.native_checkpoint_available(user_id=user_id):
-            raise StorageError('database_unsupported', 'selected authority lacks native checkpoint control')
-        try:
-            return self._embedded_runtime.checkpoint_control(
-                operation, payload, deadline_unix_ms=deadline_unix_ms,
-                response_bytes=response_bytes)
-        except EmbeddedTransportError as error:
-            raise StorageError('database_unavailable', 'native checkpoint transport failed', True) from error
 
     @property
     def endpoint(self) -> tuple[str, int]:
         return ('embedded', 0)
 
-    def _open_session(self, timeout: float | None = None) -> _EmbeddedSessionAdapter:
-        return _EmbeddedSessionAdapter(self._embedded_runtime)
+    def _embedded_watch(self, operation, cursor, deadline_unix_ms, cancellation):
+        if self._closed:
+            raise StorageError(
+                'database_unavailable', 'native commit watch client closed')
+        try:
+            envelope = self._embedded_runtime.commit_watch(
+                operation, cursor,
+                deadline_unix_ms=int(deadline_unix_ms),
+                cancellation=cancellation,
+            )
+        except EmbeddedTransportError as error:
+            raise StorageError(
+                'database_unavailable', 'embedded commit watch failed',
+                True) from error
+        response = _Response(_normalize_envelope(dict(envelope)))
+        if response.status != 0:
+            raise self._storage_error(response, operation)
+        return response.json()
+
+    @staticmethod
+    def _storage_error(response: _Response, operation: str) -> StorageError:
+        return StorageError(
+            str(response.error_code or 'database_internal'),
+            str(response.error_message or 'embedded storage request failed'),
+            bool(response.retryable),
+            None,
+            operation_id=operation,
+        )
+
+    def worker_watch(self, *, cursor, deadline_unix_ms, cancellation=None):
+        from lib.storage.generated_worker_control import WATCH_OPERATION
+        return self._embedded_watch(
+            WATCH_OPERATION, cursor, deadline_unix_ms, cancellation)
+
+    def conversation_watch(self, *, cursor, deadline_unix_ms, cancellation=None):
+        from lib.storage.generated_worker_control import CONVERSATION_WATCH_OPERATION
+        return self._embedded_watch(
+            CONVERSATION_WATCH_OPERATION, cursor, deadline_unix_ms, cancellation)
+
+    def native_checkpoint_available(self, *, user_id: int) -> bool:
+        """Read-only capability check on the selected authority; no fallback/open."""
+        if type(user_id) is not int or user_id != self._owner_id:
+            raise StorageError(
+                'authority_scope_mismatch', 'native checkpoint owner differs')
+        if self._closed:
+            raise StorageError(
+                'database_unavailable', 'native checkpoint client closed')
+        return (not self._embedded_runtime.closed
+                and self._embedded_runtime.checkpoint_supported)
+
+    def native_checkpoint_control(
+        self, operation: str, payload: dict[str, Any], *,
+        user_id: int, deadline_unix_ms: int, response_bytes: int,
+    ) -> dict[str, Any]:
+        if not self.native_checkpoint_available(user_id=user_id):
+            raise StorageError(
+                'database_unsupported',
+                'selected authority lacks native checkpoint control')
+        try:
+            return self._embedded_runtime.checkpoint_control(
+                operation, payload,
+                deadline_unix_ms=int(deadline_unix_ms),
+                response_bytes=int(response_bytes))
+        except EmbeddedTransportError as error:
+            raise StorageError(
+                'database_unavailable', 'native checkpoint transport failed',
+                True) from error
 
 
 __all__ = ['EmbeddedStorageV2Client']

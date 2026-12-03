@@ -54,13 +54,14 @@ die on paper #7. This mirrors the reading-mode ingest's own fail-open posture.
 from __future__ import annotations
 
 import os
-import re
 import tempfile
 import time
 import uuid
+from itertools import islice
 from typing import Callable, Iterable, Optional
 
 from lib.log import get_logger
+from lib.paper._rust_bridge import call as _rust_call, sanitize_json
 from lib.paper.contracts import (
     PAPER_FANIN_MAX_PAPERS,
     PAPER_TITLE_BATCH_MAX_IDS,
@@ -72,12 +73,9 @@ logger = get_logger(__name__)
 __all__ = ['harvest_arxiv_id', 'harvest_arxiv_batch', 'HarvestResult']
 
 
-# The harvest bookshelf id namespace. Reading-mode uses client-minted ids like
-# ``paper_<ts>``; harvest mints deterministic ids from the arXiv id so a
-# re-harvest of the same paper coalesces onto the same row (and so the id is
-# reproducible for tests / crash-resume). Kept within the ``[\w.\-]{1,128}``
-# shape _persist_ingested_library_row validates.
-_HARVEST_ID_PREFIX = 'harvest_'
+# The harvest bookshelf id namespace lives in the Rust planner; reading-mode
+# uses client-minted ids like ``paper_<ts>``, while harvest mints deterministic
+# ids from the arXiv id so a re-harvest coalesces onto the same row.
 
 
 # A transient download/parse failure (arXiv timeout / rate-limit / flaky read)
@@ -96,8 +94,8 @@ def _harvest_paper_id(arxiv_id: str) -> str:
     ``harvest_<arxiv_id with / → _>`` — reproducible (same paper → same id →
     same row on re-harvest) and within the ingest id validator's charset.
     """
-    safe = re.sub(r'[^\w.\-]', '_', (arxiv_id or '').strip())
-    return f'{_HARVEST_ID_PREFIX}{safe}'
+    return _rust_call(
+        'harvest_paper_id', {'arxiv_id': arxiv_id or ''})
 
 
 class HarvestResult:
@@ -216,23 +214,28 @@ def _existing_rows_for_arxiv_ids(arxiv_ids, user_id: int) -> Optional[dict]:
             '[Paper:Harvest] batch cache probe failed: %s', error)
         return None
     parser_version = expected_parser_version()
-    hits = {}
-    for entry in entries:
-        if not entry.arxiv_id or entry.arxiv_id in hits:
-            continue
-        if (
-            entry.parsed_text_length <= 0
-            or entry.parser_version != parser_version
-        ):
-            continue
-        hits[entry.arxiv_id] = {
-            'id': entry.paper_id,
-            'paper_hash': entry.paper_hash,
-            'title': entry.title,
-            'text_length': entry.parsed_text_length,
-            'page_count': entry.page_count,
-        }
-    return hits
+    selected = _rust_call(
+        'select_existing_harvest_hits',
+        {
+            'expected_parser_version': parser_version,
+            'entries': [
+                {
+                    'arxiv_id': entry.arxiv_id,
+                    'paper_id': entry.paper_id,
+                    'paper_hash': entry.paper_hash,
+                    'title': entry.title,
+                    'parsed_text': (
+                        entry.parsed_text
+                        if entry.parsed_text_length <= 0 else ''),
+                    'parsed_text_length': entry.parsed_text_length,
+                    'page_count': entry.page_count,
+                    'parser_version': entry.parser_version,
+                }
+                for entry in entries
+            ],
+        },
+    )
+    return selected['hits']
 
 
 def _existing_row_for_arxiv(arxiv_id: str, user_id: int) -> Optional[dict]:
@@ -284,27 +287,34 @@ def _persist_row(
     try:
         repository = PaperLibraryRepository(user_id)
         existing = repository.get(paper_id)
-        filename = (
-            f'arxiv_{re.sub(r"/", "_", arxiv_id)}.pdf' if arxiv_id else '')
-        entry = PaperLibraryEntry(
-            paper_id=paper_id,
-            title=(title or '')[:_LIB_TITLE_CAP],
-            pdf_url=f'/api/paper/pdf/{filename}' if filename else '',
-            pdf_filename=filename[:500],
-            arxiv_id=(arxiv_id or '')[:64],
-            paper_hash=(phash or '')[:64],
-            parsed_text=(parsed_text or '')[:_LIB_PARSED_TEXT_CAP],
-            parser_version=(parser_version or '')[:128],
-            qa_history=list(existing.qa_history) if existing else [],
-            images=(
-                images[:_LIB_IMAGES_CAP] if isinstance(images, list) else []),
-            babel_cache=dict(existing.babel_cache) if existing else {},
-            page_count=int(page_count or 0),
-            folder_id=(folder_id or '')[:128],
-            created_at=existing.created_at if existing else now_ms,
-            updated_at=now_ms,
-            has_report=existing.has_report if existing else False,
+        row = _rust_call(
+            'build_harvest_library_entry',
+            sanitize_json({
+                'paper_id': paper_id,
+                'title': title or '',
+                'arxiv_id': arxiv_id or '',
+                'phash': phash or '',
+                'parsed_text': parsed_text or '',
+                'page_count': int(page_count or 0),
+                'folder_id': folder_id or '',
+                'parser_version': parser_version or '',
+                'now_ms': now_ms,
+                'title_cap': _LIB_TITLE_CAP,
+                'parsed_text_cap': _LIB_PARSED_TEXT_CAP,
+                'images_cap': _LIB_IMAGES_CAP,
+                'images': images if isinstance(images, list) else [],
+                'existing': (
+                    {
+                        'qa_history': list(existing.qa_history),
+                        'babel_cache': dict(existing.babel_cache),
+                        'created_at': existing.created_at,
+                        'has_report': existing.has_report,
+                    }
+                    if existing else None
+                ),
+            }),
         )
+        entry = PaperLibraryEntry(**row)
         saved = repository.put(
             entry,
             command_id=(
@@ -412,14 +422,6 @@ def harvest_arxiv_id(arxiv_id: str, *, folder_id: str = '', user_id: int,
 
     parsed_text = result.get('text') or ''
     page_count = int(result.get('totalPages') or 0)
-    if not parsed_text.strip():
-        logger.warning('[Paper:Harvest] empty parsed text for %s (scanned?)', arxiv_id)
-        return HarvestResult(arxiv_id, status='error', page_count=page_count,
-                             error='parser produced empty text')
-
-    # THE identity: byte-identical to reading-mode ingest (same parse_pdf text
-    # → same _paper_hash). No normalization here on purpose.
-    phash = _self._paper_hash(parsed_text)
 
     # Title: prefer arXiv's canonical title (cheap, cached by the API layer).
     title = title_hint
@@ -430,8 +432,67 @@ def harvest_arxiv_id(arxiv_id: str, *, folder_id: str = '', user_id: int,
         except Exception as e:
             logger.debug(
                 '[Paper:Harvest] title lookup failed for %s: %s', arxiv_id, e)
-    if not title:
-        title = f'arXiv:{arxiv_id}'
+
+    # THE identity: byte-identical to reading-mode ingest (same parse_pdf text
+    # → same _paper_hash). No normalization here on purpose.
+    phash = _self._paper_hash(parsed_text) if parsed_text.strip() else ''
+
+    # ── Stamp the parse-once version + loudly flag a degraded parse ──
+    # The version key reflects the extractor that ACTUALLY won this document
+    # (reported by parse_pdf). A degraded write — the environment expected
+    # the markdown pipeline but the document fell back to raw — is tagged
+    # with the RAW version, so it never satisfies the markdown probe (the
+    # row self-heals on next harvest). The classification (empty text, title
+    # fallback, deterministic paper id, degraded flag) is owned by Rust.
+    from lib.pdf_parser._common import (HAS_PYMUPDF4LLM,
+                                        current_parser_version,
+                                        expected_parser_version)
+    extractor = (result.get('extractor') or '').strip() or (
+        'pymupdf4llm' if HAS_PYMUPDF4LLM else 'pymupdf-raw')
+    parser_version = current_parser_version(extractor)
+    expected_version = expected_parser_version()
+    classified = _rust_call(
+        'classify_harvest_parse_result',
+        {
+            'arxiv_id': arxiv_id,
+            'parse_result': result,
+            'parsed_text': parsed_text,
+            'page_count': page_count,
+            'extractor': extractor,
+            'parser_version': parser_version,
+            'expected_parser_version': expected_version,
+            'has_pymupdf4llm': bool(HAS_PYMUPDF4LLM),
+            'title_hint': title_hint,
+            'resolved_title': title if title != title_hint else '',
+            'phash': phash,
+        },
+    )
+    if not classified.get('ok'):
+        logger.warning('[Paper:Harvest] empty parsed text for %s (scanned?)', arxiv_id)
+        return HarvestResult(
+            arxiv_id, status='error',
+            page_count=int(classified.get('page_count') or 0),
+            error=str(classified.get('error') or 'parser produced empty text'))
+
+    paper_id = classified['paper_id']
+    title = classified['title']
+    page_count = int(classified['page_count'])
+    parser_version = classified['parser_version']
+    extractor = classified['extractor']
+    degraded = bool(classified['degraded'])
+    filename = classified['filename']
+    if degraded:
+        logger.error('[Paper:Harvest] DEGRADED parse for %s — extractor=%s '
+                     '(expected %s); row tagged with the raw parser_version '
+                     'and will NOT count as a markdown-corpus cache hit',
+                     arxiv_id, parser_version, expected_version)
+        try:
+            from lib.log import audit_log
+            audit_log('paper_parse_degraded', arxiv_id=arxiv_id,
+                      extractor=extractor, parser_version=parser_version,
+                      expected=expected_version)
+        except Exception as e:
+            logger.debug('[Paper:Harvest] audit_log failed (ignored): %s', e)
 
     # Optional figure extraction (phash-keyed, same dir layout as ingest).
     images = []
@@ -441,7 +502,6 @@ def harvest_arxiv_id(arxiv_id: str, *, folder_id: str = '', user_id: int,
             from lib.paper.images.figures import extract_paper_figures
             # Persist the PDF so the figure extractor (which reads a filepath)
             # and the reading-mode PDF viewer can both find it.
-            filename = f'arxiv_{re.sub(r"/", "_", arxiv_id)}.pdf'
             filepath = os.path.join(PAPER_DIR, filename)
             os.makedirs(PAPER_DIR, exist_ok=True)
             if not (os.path.exists(filepath) and os.path.getsize(filepath) > 1000):
@@ -452,44 +512,14 @@ def harvest_arxiv_id(arxiv_id: str, *, folder_id: str = '', user_id: int,
             logger.warning('[Paper:Harvest] figure extraction failed for %s: %s',
                            arxiv_id, e)
 
-    paper_id = _harvest_paper_id(arxiv_id)
-
-    # ── Stamp the parse-once version + loudly flag a degraded parse ──
-    # The version key reflects the extractor that ACTUALLY won this document
-    # (reported by parse_pdf). A degraded write — the environment expected
-    # the markdown pipeline but the document fell back to raw — is tagged
-    # with the RAW version, so it never satisfies the markdown probe (the
-    # row self-heals on next harvest). But a raw-tagged row that only shows
-    # up as a log line is exactly the silent-quality-regression shape the
-    # owner banned: flag it at ERROR level, in the audit trail, and on the
-    # returned result so the batch summary and the research stage see it.
-    from lib.pdf_parser._common import (HAS_PYMUPDF4LLM,
-                                        current_parser_version,
-                                        expected_parser_version)
-    extractor = (result.get('extractor') or '').strip() or (
-        'pymupdf4llm' if HAS_PYMUPDF4LLM else 'pymupdf-raw')
-    parser_version = current_parser_version(extractor)
-    degraded = bool(parser_version) and parser_version != expected_parser_version()
-    if degraded:
-        logger.error('[Paper:Harvest] DEGRADED parse for %s — extractor=%s '
-                     '(expected %s); row tagged with the raw parser_version '
-                     'and will NOT count as a markdown-corpus cache hit',
-                     arxiv_id, parser_version, expected_parser_version())
-        try:
-            from lib.log import audit_log
-            audit_log('paper_parse_degraded', arxiv_id=arxiv_id,
-                      extractor=extractor, parser_version=parser_version,
-                      expected=expected_parser_version())
-        except Exception as e:
-            logger.debug('[Paper:Harvest] audit_log failed (ignored): %s', e)
-
     _persist_row(paper_id, title=title, arxiv_id=arxiv_id, phash=phash,
                  parsed_text=parsed_text, page_count=page_count, images=images,
                  folder_id=folder_id, user_id=user_id,
                  parser_version=parser_version)
 
     return HarvestResult(arxiv_id, status='parsed', phash=phash, title=title,
-                         page_count=page_count, text_length=len(parsed_text),
+                         page_count=page_count,
+                         text_length=int(classified['text_length']),
                          paper_id=paper_id, degraded=degraded)
 
 
@@ -534,55 +564,52 @@ def harvest_arxiv_batch(arxiv_ids: Iterable[str], *, folder_id: str = '',
     from lib.identity import require_user_id
 
     user_id = require_user_id(user_id, context='paper harvest batch')
-    # Dedup while preserving order.
-    seen: set = set()
-    ids = []
-    for index, raw in enumerate(arxiv_ids or []):
-        if index >= _HARVEST_MAX_PAPERS:
-            raise ValueError(
-                'paper harvest accepts at most '
-                f'{_HARVEST_MAX_PAPERS} arxiv ids')
-        if not isinstance(raw, str):
-            raise ValueError('paper harvest arxiv ids must be strings')
-        aid = raw.strip()
-        if aid and aid not in seen:
-            seen.add(aid)
-            ids.append(aid)
-
+    # Dedup, bound and validate through the planner; consumes at most one item
+    # past the contract limit so an oversized iterator is rejected cheaply.
+    raw_ids = list(islice(arxiv_ids or (), _HARVEST_MAX_PAPERS + 1))
+    first_plan = _rust_call(
+        'plan_harvest_batch',
+        {
+            'arxiv_ids': raw_ids,
+            'max_papers': _HARVEST_MAX_PAPERS,
+            'title_hint_max_chars': PAPER_TITLE_HINT_MAX_CHARS,
+            'title_batch_max_ids': PAPER_TITLE_BATCH_MAX_IDS,
+        },
+    )
+    ids = list(first_plan['ids'])
     total = len(ids)
-    out = {'total': total, 'parsed': 0, 'cache_hits': 0, 'errors': 0,
-           'reparse_count': 0, 'degraded': 0, 'results': [], 'aborted': False}
     logger.info('[Paper:Harvest] batch start — %d distinct id(s), folder=%s',
                 total, folder_id or '(default)')
-    if abort_check is not None and abort_check():
-        out['aborted'] = True
-        return out
 
     # One bounded projection replaces N full-bookshelf scans. If the storage
     # probe itself fails, preserve the old per-paper fallback/retry behavior.
     prefetched_hits = _existing_rows_for_arxiv_ids(ids, user_id)
 
-    title_hints = {}
+    title_source = {}
     if hasattr(titles_by_arxiv_id, 'get'):
         for aid in ids:
             candidate = titles_by_arxiv_id.get(aid)
             if isinstance(candidate, str) and candidate.strip():
-                title_hints[aid] = (
-                    candidate.strip()[:PAPER_TITLE_HINT_MAX_CHARS])
-    unresolved_titles = [
-        aid for aid in ids
-        if aid not in title_hints
-        and not (prefetched_hits is not None and aid in prefetched_hits)
-    ]
-    if unresolved_titles:
+                title_source[aid] = candidate
+    plan = _rust_call(
+        'plan_harvest_batch',
+        {
+            'arxiv_ids': raw_ids,
+            'max_papers': _HARVEST_MAX_PAPERS,
+            'title_hint_max_chars': PAPER_TITLE_HINT_MAX_CHARS,
+            'title_batch_max_ids': PAPER_TITLE_BATCH_MAX_IDS,
+            'titles_by_arxiv_id': title_source,
+            'prefetched_hits': prefetched_hits or {},
+        },
+    )
+    title_hints = dict(plan.get('title_hints') or {})
+    if plan.get('title_batches'):
         from lib.paper.arxiv import fetch_arxiv_titles_batch
-        for offset in range(
-                0, len(unresolved_titles), PAPER_TITLE_BATCH_MAX_IDS):
+        for title_batch in plan['title_batches']:
             if abort_check is not None and abort_check():
-                out['aborted'] = True
-                return out
-            title_batch = unresolved_titles[
-                offset:offset + PAPER_TITLE_BATCH_MAX_IDS]
+                return _rust_call(
+                    'summarize_harvest_batch',
+                    {'results': [], 'total': total, 'aborted': True})
             try:
                 resolved = fetch_arxiv_titles_batch(title_batch)
             except Exception as error:
@@ -597,10 +624,16 @@ def harvest_arxiv_batch(arxiv_ids: Iterable[str], *, folder_id: str = '',
                         title_hints[aid] = (
                             candidate.strip()[:PAPER_TITLE_HINT_MAX_CHARS])
 
+    results = []
+    aborted = bool(abort_check is not None and abort_check())
+    if aborted:
+        return _rust_call(
+            'summarize_harvest_batch',
+            {'results': [], 'total': total, 'aborted': True})
     for index, aid in enumerate(ids, 1):
         if abort_check is not None and abort_check():
             logger.info('[Paper:Harvest] batch aborted after %d/%d', index - 1, total)
-            out['aborted'] = True
+            aborted = True
             break
         if prefetched_hits is not None and aid in prefetched_hits:
             res = _cache_hit_result(aid, prefetched_hits[aid])
@@ -611,16 +644,7 @@ def harvest_arxiv_batch(arxiv_ids: Iterable[str], *, folder_id: str = '',
                 force_reparse=(prefetched_hits is not None),
                 title_hint=title_hints.get(aid, ''),
                 allow_title_lookup=False)
-        out['results'].append(res.to_dict())
-        if res.status == 'parsed':
-            out['parsed'] += 1
-            out['reparse_count'] += 1
-            if res.degraded:
-                out['degraded'] += 1
-        elif res.status == 'cache_hit':
-            out['cache_hits'] += 1
-        else:
-            out['errors'] += 1
+        results.append(res.to_dict())
         if on_progress is not None and not (abort_check and abort_check()):
             try:
                 on_progress({'type': 'paper_done', 'index': index,
@@ -628,6 +652,9 @@ def harvest_arxiv_batch(arxiv_ids: Iterable[str], *, folder_id: str = '',
             except Exception as e:
                 logger.debug('[Paper:Harvest] on_progress raised (ignored): %s', e)
 
+    out = _rust_call(
+        'summarize_harvest_batch',
+        {'results': results, 'total': total, 'aborted': aborted})
     logger.info('[Paper:Harvest] batch done — %d parsed / %d cache-hit / %d error '
                 '(of %d)', out['parsed'], out['cache_hits'], out['errors'], total)
     if out['degraded']:

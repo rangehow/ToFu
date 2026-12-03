@@ -26,13 +26,13 @@ loops and terminal settlement adapters.
 """
 
 import copy
-import hashlib
 import json
 import threading
 from dataclasses import dataclass
 from typing import Any
 
 from lib.log import audit_log, get_logger
+from lib.paper._rust_bridge import call as _rust_call, sanitize_json
 from lib.tasks_pkg.handlers._adapter import BatchItemOutcome, run_batch_concurrent
 # Reuse chat's canonical seams — DON'T reimplement them here:
 #   • parse_and_repair_tool_args → JSON-decode + schema repair (the
@@ -190,62 +190,22 @@ class PaperToolEpochV2:
 
     def telemetry(self):
         """Return the bounded benchmark/runtime projection for this epoch."""
-        telemetry = {
-            'contractVersion': 'tofu.paper-tool-epoch/v2',
-            'epochHash': self.epoch_hash,
-            'wireSchemaTokens': self.schema_tokens,
-            'gatewaySchemaTokens': self.gateway_schema_tokens,
-            'configuredSchemaBudgetTokens': self.schema_budget_tokens,
-            'resultEnvelope': self.result_envelope,
-            'wireToolCount': len(self.wire_schemas),
-            'executableToolCount': len(self.executable_schemas),
-            'searchableToolCount': sum(
-                value == 'searchable'
-                for value in self.discovery_policy_by_name.values()),
-        }
-        if self.degraded_reason:
-            telemetry['degradedReason'] = self.degraded_reason
-        return telemetry
-
-
-def _resolve_paper_schema_budget(model, cfg, explicit_budget):
-    if explicit_budget is not None:
-        return max(0, int(explicit_budget))
-    config = cfg if isinstance(cfg, dict) else {}
-    tools_cfg = config.get('tools')
-    if isinstance(tools_cfg, dict) and 'schemaBudgetTokens' in tools_cfg:
-        return max(0, int(tools_cfg.get('schemaBudgetTokens') or 0))
-    if 'tools.schemaBudgetTokens' in config:
-        return max(0, int(config.get('tools.schemaBudgetTokens') or 0))
-    return 0
-
-
-def _paper_schema_budget_is_explicit(cfg, explicit_budget):
-    if explicit_budget is not None:
-        return True
-    config = cfg if isinstance(cfg, dict) else {}
-    tools_cfg = config.get('tools')
-    return (
-        isinstance(tools_cfg, dict) and 'schemaBudgetTokens' in tools_cfg
-    ) or 'tools.schemaBudgetTokens' in config
-
-
-def _resolve_paper_result_envelope(cfg):
-    """Use safe V2 by default, while honoring an explicit experiment arm."""
-    config = cfg if isinstance(cfg, dict) else {}
-    tools_cfg = config.get('tools')
-    value = (tools_cfg.get('resultEnvelope')
-             if isinstance(tools_cfg, dict) and 'resultEnvelope' in tools_cfg
-             else config.get('tools.resultEnvelope'))
-    if value is None:
-        return 'v2'
-    normalized = str(value or '').strip().lower()
-    if normalized not in {'legacy', 'v2'}:
-        logger.warning(
-            '[Paper:ToolResult] invalid resultEnvelope=%r; using safe v2',
-            value)
-        return 'v2'
-    return normalized
+        return _rust_call(
+            'paper_tool_epoch_telemetry',
+            {
+                'epoch_hash': self.epoch_hash,
+                'schema_tokens': self.schema_tokens,
+                'gateway_schema_tokens': self.gateway_schema_tokens,
+                'schema_budget_tokens': self.schema_budget_tokens,
+                'result_envelope': self.result_envelope,
+                'wire_tool_count': len(self.wire_schemas),
+                'executable_tool_count': len(self.executable_schemas),
+                'searchable_tool_count': sum(
+                    value == 'searchable'
+                    for value in self.discovery_policy_by_name.values()),
+                'degraded_reason': self.degraded_reason,
+            },
+        )
 
 
 def _build_paper_full_tool_epoch(*, owner_user_id=None, model='', cfg=None,
@@ -257,10 +217,11 @@ def _build_paper_full_tool_epoch(*, owner_user_id=None, model='', cfg=None,
     the full uncapped catalog for every model. An explicit, model-neutral budget
     may defer optional tools behind ``search_tools``/``execute_tools``. Budget
     drift degrades schema detail but never makes a report request unavailable.
+    Python owns registry assembly, wire tokenization and contract compilation;
+    the Rust epoch planner owns config resolution, filtering, policy, gateway
+    validation and the canonical epoch hash.
     """
     from lib.tools.gateway import (
-        EXECUTE_NAME,
-        SEARCH_TOOLS_NAME,
         execute_program_schema, execute_tools_schema, local_wire_tools,
         tool_schema_tokens,
     )
@@ -268,172 +229,108 @@ def _build_paper_full_tool_epoch(*, owner_user_id=None, model='', cfg=None,
     owner_id = int(owner_user_id or 0)
     if owner_id < 0:
         raise ValueError('paper tool epoch owner must be non-negative')
-    budget = _resolve_paper_schema_budget(
-        model, cfg or {}, schema_budget_tokens)
-    budget_explicit = _paper_schema_budget_is_explicit(
-        cfg or {}, schema_budget_tokens)
-    result_envelope = _resolve_paper_result_envelope(cfg or {})
-    registry_cfg = copy.deepcopy(dict(cfg or {}))
-    tools_cfg = dict(registry_cfg.get('tools') or {})
-    tools_cfg['resultEnvelope'] = result_envelope
-    registry_cfg['tools'] = tools_cfg
-    if owner_id > 0:
-        registry_cfg['userId'] = owner_id
+    base_payload = {
+        'cfg': sanitize_json(cfg if isinstance(cfg, dict) else {}),
+        'owner_user_id': owner_id,
+        'schema_budget_tokens': schema_budget_tokens,
+    }
+    prep = _rust_call('plan_paper_full_tool_epoch', base_payload)
+    if prep.get('result_envelope_invalid'):
+        logger.warning(
+            '[Paper:ToolResult] invalid resultEnvelope=%r; using safe v2',
+            prep.get('raw_result_envelope'))
     registry_wire, ctx = build_paper_full_tool_context(
-        cfg=registry_cfg, owner_user_id=owner_id)
-    unattended_excluded_names = _paper_unattended_excluded_names()
-
-    executable = []
-    # The uncapped product default retains the complete task-authorized catalog.
-    # Explicit zero remains the registered long-agent control arm's historical
-    # eager-only surface; it is an experiment choice, not a model-name default.
-    source_catalog = (
-        ctx.executable_tool_catalog
-        if budget or not budget_explicit
-        else registry_wire
-    )
-    for schema in source_catalog:
-        name = tool_schema_name(schema)
-        if not name or name in unattended_excluded_names:
-            continue
-        if owner_id <= 0 and name in {
-                'read_tool_artifact', 'search_tool_artifact'}:
-            continue
-        executable.append(copy.deepcopy(schema))
-    # The legacy full-paper surface predated Tool Search but already had the two
-    # owner continuation tools. Preserve that exact rollback shape when an arm
-    # explicitly selects schemaBudgetTokens=0.
-    if not budget and owner_id > 0:
-        known = {tool_schema_name(schema) for schema in executable}
-        for schema in ctx.executable_tool_catalog:
-            name = tool_schema_name(schema)
-            if name in {'read_tool_artifact', 'search_tool_artifact'} \
-                    and name not in known:
-                executable.append(copy.deepcopy(schema))
-                known.add(name)
-
-    executable_names = [tool_schema_name(schema) for schema in executable]
-    if len(executable_names) != len(set(executable_names)):
-        raise ValueError('duplicate executable tool contract in paper full epoch')
-    executable_name_set = set(executable_names)
-    policy = ({name: ('eager' if name in _PAPER_FULL_DIRECT_NAMES
-                      else 'searchable')
-               for name in executable_names}
-              if budget else {name: 'eager' for name in executable_names})
-    searchable_count = sum(value == 'searchable' for value in policy.values())
-    wire = (local_wire_tools(
-        executable,
-        discovery_policy_by_name=policy,
-        discovery_catalog_size=len(executable),
-        searchable_count=searchable_count,
-        include_search=True,
-        schema_budget_tokens=budget,
-        model=model,
-        priority_names=_PAPER_FULL_DIRECT_NAMES,
-        required_names=_PAPER_FULL_DIRECT_NAMES,
-    ) if budget else copy.deepcopy(executable))
-    wire_names = {tool_schema_name(schema) for schema in wire}
-    hidden_names = executable_name_set - wire_names
-    gateway_names = {SEARCH_TOOLS_NAME, EXECUTE_NAME}
-    if hidden_names and not gateway_names.issubset(wire_names):
-        raise ValueError(
-            'paper schema budget hid executable tools without Tool Search')
-
-    required_direct = {'web_search', 'fetch_url', 'read_files'}
-    missing_direct = required_direct - wire_names
-    if missing_direct:
-        raise ValueError(
-            'paper schema budget cannot retain required direct tools: '
-            + ', '.join(sorted(missing_direct)))
-
-    # Gateway schemas are visibility capabilities rather than members of the
-    # executable catalog, but their outer calls still need exact validation.
+        cfg=prep['registry_cfg'], owner_user_id=owner_id)
+    plan_payload = {
+        **base_payload,
+        'executable_tool_catalog': sanitize_json(
+            list(ctx.executable_tool_catalog)),
+        'registry_wire': sanitize_json(list(registry_wire)),
+        'unattended_excluded_names': sorted(
+            _paper_unattended_excluded_names()),
+        'tool_namespace_by_name': sanitize_json(
+            dict(ctx.tool_namespace_by_name)),
+        'search_text_by_name': sanitize_json(
+            dict(ctx.search_text_by_name)),
+        'script_safe_by_name': sanitize_json(
+            dict(ctx.script_safe_by_name)),
+    }
+    plan = _rust_call('plan_paper_full_tool_epoch', plan_payload)
+    executable = list(plan['executable_schemas'])
+    budget = int(plan['schema_budget_tokens'])
+    if plan.get('phase') == 'needs_local_wire_tools':
+        direct_names = list(plan.get('direct_names') or ())
+        wire = local_wire_tools(
+            executable,
+            discovery_policy_by_name=plan['discovery_policy_by_name'],
+            discovery_catalog_size=len(executable),
+            searchable_count=int(plan['searchable_count']),
+            include_search=True,
+            schema_budget_tokens=budget,
+            model=model,
+            priority_names=direct_names,
+            required_names=direct_names,
+        )
+    else:
+        wire = list(plan['wire_schemas'])
+    wire_tokens = tool_schema_tokens(wire, model=model)
+    gateway_names = {'search_tools', 'execute'}
     gateway_schemas = [
         schema for schema in wire
         if tool_schema_name(schema) in gateway_names
     ]
+    gateway_tokens = (tool_schema_tokens(gateway_schemas, model=model)
+                      if gateway_schemas else 0)
+    plan_payload['wire'] = sanitize_json(wire)
+    plan_payload['wire_tokens'] = wire_tokens
+    plan_payload['gateway_tokens'] = gateway_tokens
+    complete = _rust_call('plan_paper_full_tool_epoch', plan_payload)
+    if complete.get('phase') != 'complete':
+        raise ValueError('paper tool epoch planner did not converge')
+    executable = list(complete['executable_schemas'])
+    wire = list(complete['wire_schemas'])
+    gateway_schemas = list(complete['gateway_schemas'])
     compatibility_schemas = ([execute_tools_schema(), execute_program_schema()]
                              if gateway_schemas else [])
-    contract_schemas = [*executable, *gateway_schemas, *compatibility_schemas]
     documents = compile_execution_contract_documents(
-        contract_schemas,
+        [*executable, *gateway_schemas, *compatibility_schemas],
         authoritative_documents_by_name=ctx.tool_contract_documents_by_name,
         namespace='paper',
     )
-    wire_tokens = tool_schema_tokens(wire, model=model)
-    gateway_tokens = (tool_schema_tokens(gateway_schemas, model=model)
-                      if gateway_schemas else 0)
+    budget = int(complete['schema_budget_tokens'])
     if budget and wire_tokens > budget:
         logger.warning(
             '[Paper:ToolEpoch] functional wire schema exceeds cost target: '
             'tokens=%d target=%d; request continues', wire_tokens, budget)
-    epoch_payload = json.dumps({
-        'wire': wire,
-        'executable': executable,
-        'policy': policy,
-        'resultEnvelope': result_envelope,
-        'namespaces': {
-            name: str(ctx.tool_namespace_by_name.get(name) or 'paper')
-            for name in executable_names
-        },
-    }, ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str)
-    epoch_hash = hashlib.sha256(epoch_payload.encode('utf-8')).hexdigest()
 
     return PaperToolEpochV2(
-        wire_schemas=tuple(copy.deepcopy(wire)),
-        executable_schemas=tuple(copy.deepcopy(executable)),
+        wire_schemas=tuple(wire),
+        executable_schemas=tuple(executable),
         contract_documents_by_name=dict(documents),
-        discovery_policy_by_name=policy,
-        namespace_by_name={
-            name: str(ctx.tool_namespace_by_name.get(name) or 'paper')
-            for name in executable_names
-        },
-        search_text_by_name={
-            name: str(ctx.search_text_by_name.get(name) or '')
-            for name in executable_names
-        },
-        script_safe_by_name={
-            name: bool(ctx.script_safe_by_name.get(name))
-            for name in executable_names
-        },
-        schema_tokens=wire_tokens,
-        gateway_schema_tokens=gateway_tokens,
+        discovery_policy_by_name=dict(complete['discovery_policy_by_name']),
+        namespace_by_name=dict(complete['namespace_by_name']),
+        search_text_by_name=dict(complete['search_text_by_name']),
+        script_safe_by_name=dict(complete['script_safe_by_name']),
+        schema_tokens=int(complete['schema_tokens']),
+        gateway_schema_tokens=int(complete['gateway_schema_tokens']),
         schema_budget_tokens=budget,
-        result_envelope=result_envelope,
-        epoch_hash=epoch_hash,
+        result_envelope=complete['result_envelope'],
+        epoch_hash=complete['epoch_hash'],
+        degraded_reason=str(complete.get('degraded_reason') or ''),
     )
 
 
 def _text_only_paper_tool_epoch(*, model='', cfg=None,
                                 schema_budget_tokens=None, error):
     """Return a fail-closed epoch while preserving the paper text request."""
-    try:
-        budget = _resolve_paper_schema_budget(
-            model, cfg or {}, schema_budget_tokens)
-    except Exception as budget_error:
-        logger.debug(
-            'Paper text-only fallback could not resolve schema budget: %s',
-            type(budget_error).__name__,
-        )
-        budget = 0
-    try:
-        result_envelope = _resolve_paper_result_envelope(cfg or {})
-    except Exception as envelope_error:
-        logger.debug(
-            'Paper text-only fallback could not resolve result envelope: %s',
-            type(envelope_error).__name__,
-        )
-        result_envelope = 'v2'
-    epoch_payload = json.dumps({
-        'wire': [],
-        'executable': [],
-        'policy': {},
-        'resultEnvelope': result_envelope,
-        'namespaces': {},
-    }, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-    # Keep user-visible/task telemetry useful without copying arbitrary plugin
-    # exception text, which may contain provider configuration or credentials.
-    reason = f'tool_epoch_assembly_failed:{type(error).__name__}'
+    plan = _rust_call(
+        'build_text_only_paper_tool_epoch',
+        {
+            'cfg': sanitize_json(cfg if isinstance(cfg, dict) else {}),
+            'schema_budget_tokens': schema_budget_tokens,
+            'error_type': type(error).__name__,
+        },
+    )
     return PaperToolEpochV2(
         wire_schemas=(),
         executable_schemas=(),
@@ -444,10 +341,10 @@ def _text_only_paper_tool_epoch(*, model='', cfg=None,
         script_safe_by_name={},
         schema_tokens=0,
         gateway_schema_tokens=0,
-        schema_budget_tokens=budget,
-        result_envelope=result_envelope,
-        epoch_hash=hashlib.sha256(epoch_payload.encode('utf-8')).hexdigest(),
-        degraded_reason=reason,
+        schema_budget_tokens=int(plan['schema_budget_tokens']),
+        result_envelope=plan['result_envelope'],
+        epoch_hash=plan['epoch_hash'],
+        degraded_reason=plan['degraded_reason'],
     )
 
 
@@ -485,20 +382,13 @@ def build_paper_full_tool_epoch(*, owner_user_id=None, model='', cfg=None,
 def apply_paper_tool_epoch_guidance(messages, epoch, *, lang='en', task=None):
     """Append gateway guidance when this arm exposes the gateway."""
     wire_names = {tool_schema_name(schema) for schema in epoch.wire_schemas}
-    gateway = 'execute' if 'execute' in wire_names else 'execute_tools'
-    if 'search_tools' not in wire_names or gateway not in wire_names:
+    plan = _rust_call(
+        'paper_tool_epoch_guidance',
+        {'lang': lang or 'en', 'wire_names': sorted(wire_names)},
+    )
+    if not plan.get('applicable'):
         return False
-    if str(lang or '').lower().startswith('zh'):
-        guidance = (
-            '为控制上下文，部分已授权工具未直接显示。需要这些能力时先调用 '
-            'search_tools，再严格使用返回的精确工具名和 arguments_schema 调用 '
-            f'{gateway}；不要猜隐藏工具名。')
-    else:
-        guidance = (
-            'To bound context, some authorized tools are not shown directly. '
-            f'For such a capability, call search_tools first, then {gateway} '
-            'with the exact returned name and arguments_schema; never guess a '
-            'hidden tool name.')
+    guidance = plan['guidance']
     if any(guidance in str(message.get('content', ''))
            for message in messages or () if isinstance(message, dict)):
         return True
@@ -595,7 +485,10 @@ def make_paper_exec_shim(*, task_id, conv_id='', abort=None, cfg=None,
     # control arm may request the bounded legacy baseline.
     tools_cfg['resultEnvelope'] = (
         tool_epoch.result_envelope if tool_epoch is not None
-        else _resolve_paper_result_envelope(cfg_payload))
+        else _rust_call(
+            'resolve_paper_tool_config',
+            {'cfg': sanitize_json(cfg_payload)},
+        )['result_envelope'])
     cfg_payload['tools'] = tools_cfg
     shim = {
         'id': task_id,
@@ -743,14 +636,14 @@ class PaperToolResultBudgetV2:
         self._records_by_round = {}
 
     def telemetry(self):
-        return {
-            'contractVersion': 'tofu.paper-tool-result-policy/v1',
-            'resultEnvelope': self.result_envelope,
-            'singleResultTokenBudget': (
-                8_000 if self.result_envelope == 'v2' else None),
-            'roundResultTokenBudget': (
-                24_000 if self.result_envelope == 'v2' else None),
-        }
+        plan = _rust_call(
+            'paper_result_budget_telemetry',
+            {
+                'owner_user_id': self.owner_user_id,
+                'result_envelope': self.result_envelope,
+            },
+        )
+        return plan['telemetry']
 
     def _annotate_round_entry(self, record, visible, evidence=None, *,
                               aggregate=False):
@@ -758,27 +651,21 @@ class PaperToolResultBudgetV2:
         if not isinstance(round_entry, dict):
             return
         from lib.tasks_pkg.compaction._budget import _result_tokens
-        raw = record['raw_content']
-        value = evidence if isinstance(evidence, dict) else {}
-        round_entry.update({
-            'resultContract': (
-                'tofu.tool-result/v2'
-                if self.result_envelope == 'v2' else 'legacy'),
-            'rawToolBytes': len(raw.encode('utf-8', errors='replace')),
-            'visibleToolBytes': len(visible.encode('utf-8', errors='replace')),
-            'rawToolTokens': _result_tokens(raw, self.model),
-            'visibleToolTokens': _result_tokens(visible, self.model),
-            'toolResultArtifactRef': str(value.get('artifactRef') or ''),
-            'toolResultTruncated': (
-                bool(value.get('truncated'))
-                if self.result_envelope == 'v2'
-                else visible != raw),
-            'toolContent': visible[:4000],
-        })
-        if value:
-            round_entry['toolResultEvidence'] = dict(value)
-        if aggregate:
-            round_entry['aggregateResultBudgetApplied'] = True
+        raw = str(record['raw_content'])
+        patch = _rust_call(
+            'paper_result_budget_annotate',
+            {
+                'result_envelope': self.result_envelope,
+                'raw': raw,
+                'visible': str(visible),
+                'raw_tokens': int(_result_tokens(raw, self.model)),
+                'visible_tokens': int(_result_tokens(visible, self.model)),
+                'evidence': sanitize_json(
+                    evidence if isinstance(evidence, dict) else None),
+                'aggregate': bool(aggregate),
+            },
+        )
+        round_entry.update(patch or {})
 
     def append(self, messages, *, round_index, tool_name, tool_call_id,
                content, round_entry=None, world_version='',

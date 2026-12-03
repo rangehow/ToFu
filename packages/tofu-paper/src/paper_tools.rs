@@ -2599,6 +2599,110 @@ mod tests {
     }
 
     #[test]
+    fn epoch_plan_filters_ownerless_artifacts_and_completes() {
+        let catalog = json!([
+            {"type": "function", "function": {"name": "web_search", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "fetch_url", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "read_files", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "ask_human", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "run_command", "parameters": {"type": "object"}}}
+        ]);
+        let prepare = plan_paper_full_tool_epoch(&json!({
+            "owner_user_id": 7,
+            "cfg": {"tools": {"schemaBudgetTokens": 4000}}
+        }))
+        .unwrap();
+        assert_eq!(prepare["phase"], "prepare_config");
+        assert_eq!(prepare["schema_budget_tokens"], 4000);
+        assert_eq!(prepare["registry_cfg"]["tools"]["resultEnvelope"], "v2");
+        assert_eq!(prepare["registry_cfg"]["userId"], 7);
+
+        let planned = plan_paper_full_tool_epoch(&json!({
+            "owner_user_id": 7,
+            "cfg": {"tools": {"schemaBudgetTokens": 4000}},
+            "executable_tool_catalog": catalog,
+            "registry_wire": catalog,
+            "unattended_excluded_names": ["ask_human"]
+        }))
+        .unwrap();
+        assert_eq!(planned["phase"], "needs_local_wire_tools");
+        assert_eq!(planned["discovery_policy_by_name"]["web_search"], "eager");
+        assert_eq!(
+            planned["discovery_policy_by_name"]["run_command"],
+            "searchable"
+        );
+        assert_eq!(
+            planned["executable_schemas"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(tool_schema_name)
+                .collect::<Vec<_>>(),
+            vec![
+                "web_search".to_string(),
+                "fetch_url".to_string(),
+                "read_files".to_string(),
+                "run_command".to_string(),
+            ]
+        );
+
+        let wire = json!([
+            {"type": "function", "function": {"name": "web_search", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "fetch_url", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "read_files", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "run_command", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "search_tools", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "execute", "parameters": {"type": "object"}}}
+        ]);
+        let complete = plan_paper_full_tool_epoch(&json!({
+            "owner_user_id": 7,
+            "cfg": {"tools": {"schemaBudgetTokens": 4000}},
+            "executable_tool_catalog": catalog,
+            "registry_wire": catalog,
+            "unattended_excluded_names": ["ask_human"],
+            "wire": wire,
+            "wire_tokens": 400,
+            "gateway_tokens": 40
+        }))
+        .unwrap();
+        assert_eq!(complete["phase"], "complete");
+        assert_eq!(complete["schema_tokens"], 400);
+        assert_eq!(complete["gateway_schema_tokens"], 40);
+        assert_eq!(complete["epoch_hash"].as_str().unwrap().len(), 64);
+        assert_eq!(complete["result_envelope_invalid"], false);
+    }
+
+    #[test]
+    fn result_budget_annotation_is_projection_only() {
+        let patch = paper_result_budget_annotate(&json!({
+            "result_envelope": "v2",
+            "raw": "abcdef",
+            "visible": "abc",
+            "raw_tokens": 6,
+            "visible_tokens": 3,
+            "evidence": {"artifactRef": "art-1", "truncated": true},
+            "aggregate": true
+        }))
+        .unwrap();
+        assert_eq!(patch["resultContract"], "tofu.tool-result/v2");
+        assert_eq!(patch["rawToolBytes"], 6);
+        assert_eq!(patch["visibleToolBytes"], 3);
+        assert_eq!(patch["toolResultArtifactRef"], "art-1");
+        assert_eq!(patch["toolResultTruncated"], true);
+        assert_eq!(patch["aggregateResultBudgetApplied"], true);
+
+        let legacy = paper_result_budget_annotate(&json!({
+            "result_envelope": "legacy",
+            "raw": "abcdef",
+            "visible": "abc"
+        }))
+        .unwrap();
+        assert_eq!(legacy["resultContract"], "legacy");
+        assert_eq!(legacy["toolResultTruncated"], true);
+        assert!(legacy.get("aggregateResultBudgetApplied").is_none());
+    }
+
+    #[test]
     fn web_search_and_fetch_batch_plan_assemble() {
         let plan = plan_paper_web_search_batch(&json!({
             "args": {"queries": ["  attention ", {"query": ""}, {"query": "mamba", "vertical": "code"}]},

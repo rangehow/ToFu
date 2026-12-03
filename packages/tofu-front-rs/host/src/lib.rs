@@ -11,8 +11,9 @@
 //! This crate is a foundation, not a selected production front door. Auth,
 //! identity, conversation SSE ownership and the WS `/api/push` multiplex stay
 //! with their current Python owners until their parity gates pass. Entry
-//! points: [`Config`], [`FrontHost`], [`serve`]. No tokio worker count is
-//! sized here; the runtime is created by the caller.
+//! points: [`Config`], [`FrontHost`], [`serve`], and the optional composition
+//! seam [`RequestGate`]. No tokio worker count is sized here; the runtime is
+//! created by the caller.
 
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
@@ -71,6 +72,46 @@ const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
 pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
+
+/// Composition-level refusal evaluated after authentication and before the
+/// native domain router. A host that composes a capability owner (for example
+/// the Rust-only `tofu-server` execution port) uses it to fail closed with a
+/// typed error instead of letting a route fall through to the proxy or return
+/// an ambiguous `404`. No gate is installed by default, so the host keeps its
+/// Phase 1 proxy behavior.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RequestRefusal {
+    /// HTTP status the refusal is rendered with.
+    pub status: StatusCode,
+    /// Stable machine code (`snake_case`), rendered in the problem document.
+    pub code: String,
+    /// Human title, rendered as the problem `title`.
+    pub title: String,
+    /// Human detail explaining which owner is missing.
+    pub detail: String,
+}
+
+impl RequestRefusal {
+    pub fn new(
+        status: StatusCode,
+        code: impl Into<String>,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            title: title.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// One composition gate. Returning `Some` refuses the request before any
+/// native route, SSE stream or proxy target runs.
+pub trait RequestGate: Send + Sync {
+    fn refuse(&self, method: &Method, path: &str) -> Option<RequestRefusal>;
+}
 
 /// One front host's configuration. Every value is explicit; defaults are
 /// documented here rather than read from unrelated process state.
@@ -153,6 +194,7 @@ pub struct FrontHost {
     auth: Option<Arc<AuthGate>>,
     conversation_sse: Option<Arc<ConversationSse>>,
     native_routes: Option<Arc<NativeRoutes>>,
+    request_gate: Option<Arc<dyn RequestGate>>,
     standalone: bool,
 }
 
@@ -183,6 +225,7 @@ impl FrontHost {
             auth: None,
             conversation_sse: None,
             native_routes: None,
+            request_gate: None,
             standalone: false,
         }))
     }
@@ -223,6 +266,17 @@ impl FrontHost {
         Arc::get_mut(&mut self)
             .expect("native routes attach before the host is shared")
             .native_routes = Some(routes);
+        self
+    }
+
+    /// Attach the composition-level capability gate. It runs after
+    /// authentication and before conversation SSE and native routes; a refusal
+    /// is rendered with the host's existing v4 problem / plain JSON / static
+    /// error conventions.
+    pub fn with_request_gate(mut self: Arc<Self>, gate: Arc<dyn RequestGate>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("request gate attaches before the host is shared")
+            .request_gate = Some(gate);
         self
     }
 
@@ -338,6 +392,19 @@ impl FrontHost {
                         ));
                     }
                 }
+            }
+        }
+        if let Some(gate) = &self.request_gate {
+            if let Some(refusal) = gate.refuse(request.method(), request.uri().path()) {
+                return Ok(with_request_id(
+                    self.refusal_response(
+                        request.method(),
+                        request.uri().path(),
+                        refusal,
+                        &request_id,
+                    ),
+                    &request_id,
+                ));
             }
         }
         if let Some(sse) = &self.conversation_sse {
@@ -694,6 +761,34 @@ impl FrontHost {
         {
             routes.note_execution_activity();
         }
+    }
+
+    fn refusal_response(
+        &self,
+        method: &Method,
+        path: &str,
+        refusal: RequestRefusal,
+        request_id: &str,
+    ) -> Response<BoxBody> {
+        if path == "/api/v4" || path.starts_with("/api/v4/") {
+            return v4_problem_response(
+                refusal.status,
+                &refusal.code,
+                &refusal.title,
+                &refusal.detail,
+                path,
+                request_id,
+            );
+        }
+        if path.starts_with("/api/") || path.starts_with("/v1/") {
+            let payload = serde_json::json!({
+                "error": refusal.title,
+                "code": refusal.code,
+                "detail": refusal.detail,
+            });
+            return routes::raw_json_response(method, refusal.status, &payload);
+        }
+        static_error_response(method, refusal.status, &refusal.title)
     }
 
     fn health(&self, method: &Method) -> Response<BoxBody> {

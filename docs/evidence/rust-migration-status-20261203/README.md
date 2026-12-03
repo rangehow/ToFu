@@ -25,6 +25,9 @@ their verification, not a production-readiness claim.
 | `rust-cutover/w24-tasks-manager-events-native` | `0a35422e` | task manager readoption/withheld/terminal/delivery and event-log retention planners | 80 Rust tests; 82 targeted Python tests passed |
 | `rust-cutover/w21-router-native` | `71ce537b` | router office facts, forwarding authority and watchdog quota plans | 29 channels-router + 133 sql-authority Rust tests; 112 targeted router tests passed |
 | `rust-cutover/w29-tools-deep-retire-part3` | `5ade9566` | tools contracts, retained agents, Hope queue, JS cache and program budgets | 57 Rust tests; 240 targeted Python tests passed |
+| `rust-cutover/w22-project-dispatch-native` | `b88fa599` | project dispatch scope/admission/continuation/delegation planners | 78 Rust tests; 210 + 276 + 263 targeted Python tests passed; stale-daemon contract guard added |
+| `rust-cutover/w30-storage-v2-client-native` | `3e94c3f1` | PyO3 storage.v2 client, cancellation/session/pool seams and thin Python facade | 58 + 20 + 5 Rust tests; 164 client tests passed; 1,327-line Python client loop removed |
+| `rust-cutover/w25-tasks-handlers-native` | `566c10b3` | task handler gateway/project/code-exec/human/agent planners | 83 Rust tests; 99 targeted Python tests passed |
 
 ## Measured size after those merges
 
@@ -34,7 +37,7 @@ From the repository root, tracked files only:
 git ls-files 'lib/**/*.py' 'routes/**/*.py' 'serverctl_pkg/**/*.py' \
   'bootstrap_pkg/**/*.py' 'tofu_agent/**/*.py' 'tofu_db/**/*.py' \
   'tofu_workers/**/*.py' 'export_pkg/**/*.py' | xargs wc -l | tail -1
-# 487913 total
+# 487177 total
 
 git ls-files 'packages/**/*.rs' | xargs wc -l | tail -1
 # 2272811 total
@@ -56,15 +59,8 @@ caller moves, which is the next phase.
   registry/gateway and project Git landing. Rust crates are green; wire
   diagnostic and artifact contract gaps are being closed. Baseline main
   `tests/tools`: 207 failed, 162 errors; the lane is already below that.
-- `rust-cutover/w22-project-dispatch-native` — moves project dispatch
-  admission/scope/delegation/continuation into Rust (3 lane-only recovery
-  failures being fixed).
-- `rust-cutover/w25-tasks-handlers-native` — moves task tool handlers
-  (gateway, project, code execution, misc) into Rust.
 - `rust-cutover/w26-tasks-background-workspace-native` — moves background
   command and workspace delivery planners into Rust.
-- `rust-cutover/w30-storage-v2-client-native` — wires the Rust storage.v2
-  client into Python and removes the duplicate Python client loop.
 - `rust-cutover/w31-paper-native-part2` — moves remaining paper tool,
   ideation, survey, harvest, report, citation and layout planners into Rust.
 - `rust-cutover/w32-llm-native-part2` — moves remaining LLM SSE, stream,

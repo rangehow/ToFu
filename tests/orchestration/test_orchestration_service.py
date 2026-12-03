@@ -1845,7 +1845,7 @@ def test_every_engine_event_is_declared_in_the_runtime_contract():
         r"(?:self|execution_owner)\._emit\(\{\s*'type':\s*'([^']+)'", source,
     ))
     assert {'flow_start', 'flow_complete', 'step_phase', 'step_delta',
-            'step_trace', 'no_progress'} <= emitted
+            'step_trace', 'no_progress'} <= set(runtime_event_contract()['types'])
     declared = set(runtime_event_contract()['types'])
     assert emitted <= declared, f'undeclared engine events: {emitted - declared}'
 

@@ -2,7 +2,7 @@
 //! Rust lifecycle manager: Phase 2 of `docs/RUST_REWRITE_EVIDENCE.md`.
 //!
 //! Responsibility: own one project's desired/observed server state exactly
-//! like `server_manager.LifecycleManager` behind the `supervisor.py` HTTP
+//! like `server_manager.LifecycleManager` behind the supervisor HTTP
 //! protocol, so `serverctl.py`, the application's restart door and the
 //! Android shell talk to it unchanged.
 //!

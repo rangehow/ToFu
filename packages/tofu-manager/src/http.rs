@@ -106,9 +106,10 @@ pub fn is_allowed(project: &str, allowlist: &BTreeSet<String>) -> bool {
         return false;
     }
     let canonical = realpath(project);
+    let root = Path::new(&canonical);
     allowlist.contains(&canonical)
-        && Path::new(&canonical).join("server.py").is_file()
-        && Path::new(&canonical).join("stop.sh").is_file()
+        && root.join(crate::ownership::SENTINEL_RELATIVE).is_file()
+        && root.join("stop.sh").is_file()
 }
 
 /// `lifecycle_control_source_error`.
@@ -723,7 +724,10 @@ impl Server {
         );
         let fd = listener.as_raw_fd();
         let mut ownership = crate::ownership::SupervisorOwnership::new(
-            &self.config.source_root.join("supervisor.py"),
+            &self
+                .config
+                .source_root
+                .join(crate::ownership::SENTINEL_RELATIVE),
             self.config.owner_pid,
         );
         let mut last_ownership_check = std::time::Instant::now();
@@ -797,6 +801,22 @@ mod tests {
             deferred_quiesce_max_wait_s("http-deferred"),
             DEFER_QUIESCE_DEFAULT_MAX_WAIT_S
         );
+    }
+
+    #[test]
+    fn a_rust_checkout_is_allowed_and_a_bare_directory_is_not() {
+        let root = std::env::temp_dir().join(format!("tofu-http-checkout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("packages/tofu-manager")).unwrap();
+        std::fs::write(root.join("stop.sh"), "").unwrap();
+        std::fs::write(root.join("packages/tofu-manager/Cargo.toml"), "").unwrap();
+        let mut allowlist = BTreeSet::new();
+        allowlist.insert(realpath(&root.to_string_lossy()));
+        let listed = root.to_string_lossy();
+        assert!(is_allowed(&listed, &allowlist));
+        std::fs::remove_file(root.join("packages/tofu-manager/Cargo.toml")).unwrap();
+        assert!(!is_allowed(&listed, &allowlist));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

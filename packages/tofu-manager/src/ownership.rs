@@ -1,7 +1,7 @@
 //! `server_manager.SupervisorOwnership`: when the checkout or declared owner is gone.
 //!
-//! The checkout owns the manager while its source file (`supervisor.py` in
-//! the source root, Python's `__file__`) exists. `git merge`/`checkout`
+//! The checkout owns the manager while its source manifest
+//! (`packages/tofu-manager/Cargo.toml` in the source root) exists. `git merge`/`checkout`
 //! replace a changed file by unlinking and recreating it, so one missing
 //! observation is not loss: the file must stay missing for
 //! `SOURCE_MISSING_GRACE_SECONDS`, or `CHECKOUT_MISSING_GRACE_SECONDS` once
@@ -17,6 +17,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+/// Checkout-owned sentinel: the manager crate manifest in the source root.
+pub const SENTINEL_RELATIVE: &str = "packages/tofu-manager/Cargo.toml";
 /// `server_manager.SUPERVISOR_SOURCE_MISSING_GRACE_SECONDS`.
 pub const SOURCE_MISSING_GRACE_SECONDS: f64 = 10.0;
 /// `server_manager.SUPERVISOR_CHECKOUT_MISSING_GRACE_SECONDS`.
@@ -144,17 +146,17 @@ mod tests {
             std::env::temp_dir().join(format!("tofu-ownership-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("supervisor.py"), "").unwrap();
+        std::fs::write(root.join("manager-sentinel"), "").unwrap();
         root
     }
 
     #[test]
     fn a_transiently_replaced_source_is_not_loss() {
         let root = checkout("transient");
-        let mut ownership = SupervisorOwnership::new(&root.join("supervisor.py"), None);
-        std::fs::remove_file(root.join("supervisor.py")).unwrap();
+        let mut ownership = SupervisorOwnership::new(&root.join("manager-sentinel"), None);
+        std::fs::remove_file(root.join("manager-sentinel")).unwrap();
         assert_eq!(ownership.lost(), "");
-        std::fs::write(root.join("supervisor.py"), "next").unwrap();
+        std::fs::write(root.join("manager-sentinel"), "next").unwrap();
         assert_eq!(ownership.lost(), "");
         assert!(ownership.missing_since.is_none());
         let _ = std::fs::remove_dir_all(&root);
@@ -163,7 +165,7 @@ mod tests {
     #[test]
     fn a_moved_checkout_is_lost_after_the_short_grace_even_when_recreated() {
         let root = checkout("moved");
-        let mut ownership = SupervisorOwnership::new(&root.join("supervisor.py"), None);
+        let mut ownership = SupervisorOwnership::new(&root.join("manager-sentinel"), None);
         let moved = root.with_extension("moved");
         let _ = std::fs::remove_dir_all(&moved);
         std::fs::rename(&root, &moved).unwrap();
@@ -182,7 +184,7 @@ mod tests {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = child.id() as i64;
         let root = checkout("owner");
-        let mut ownership = SupervisorOwnership::new(&root.join("supervisor.py"), Some(pid));
+        let mut ownership = SupervisorOwnership::new(&root.join("manager-sentinel"), Some(pid));
         child.wait().unwrap();
         assert!(ownership
             .lost()

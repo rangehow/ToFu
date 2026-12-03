@@ -1870,10 +1870,21 @@ fn ctl_prepare_frontend_help_invalid_parts_and_fresh_artifact() {
     assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid choice"));
 
     let dir = TempDir::new("prepare-fresh");
-    fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    fs::create_dir_all(dir.path().join("frontend/src")).unwrap();
+    fs::create_dir_all(dir.path().join("static/vite/assets")).unwrap();
     fs::write(
-        dir.path().join("scripts/verify_frontend_dist.py"),
-        "raise SystemExit(0)\n",
+        dir.path().join("frontend/authoring-inputs.json"),
+        r#"{"configPaths":[],"sourceSuffixes":[],"entries":{"main":"frontend/src/main.ts"}}"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("frontend/src/main.ts"), "export {};\n").unwrap();
+    fs::write(dir.path().join("static/vite/assets/main.js"), "console.log(1);\n").unwrap();
+    let digest = tofu_cli::frontend_artifact::authoring_digest(dir.path()).unwrap();
+    fs::write(
+        dir.path().join("static/vite/manifest.json"),
+        format!(
+            r#"{{"frontend/src/main.ts":{{"isEntry":true,"file":"assets/main.js","tofuAuthoringSha256":"{digest}"}}}}"#
+        ),
     )
     .unwrap();
     let fresh = Command::new(tofu_bin())

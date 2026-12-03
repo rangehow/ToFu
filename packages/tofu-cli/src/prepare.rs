@@ -1,19 +1,13 @@
 //! Native `tofu ctl prepare-frontend` artifact preflight.
 //!
-//! This is the missing CLI surface that lets the lifecycle manager stop
-//! executing `serverctl.py` as Python code: the retired `serverctl.py` is an
-//! exec shim that forwards its historical `prepare-frontend` spelling here.
+//! This is the surface the retired `serverctl.py` shim forwarded to; the
+//! manager now execs `tofu ctl prepare-frontend` directly.
 //!
-//! The command owns the orchestration, deadlines, build lock, canary browser
-//! admission and engine decision relay natively in Rust. Two external build
-//! boundaries remain, and both are declared tools rather than lifecycle
-//! owners:
-//!
-//! - `scripts/verify_frontend_dist.py` / `scripts/build_frontend.mjs` /
-//!   `chromium_env.py` produce and validate the Vite artifact.
-//! - `python -m serverctl_pkg.native_engine` compiles and deploys the native
-//!   storage engine and emits the `TOFU_ENGINE_DECISION` line the manager
-//!   consumes.
+//! The command owns orchestration, deadlines, the frontend build lock and the
+//! Vite validation/rebuild loop natively in Rust. The Vite artifact is
+//! validated by `frontend_artifact.rs` and rebuilt by the declared Node
+//! builder. The managed storage engine is verified in place; rebuilding it is
+//! an explicit Cargo step, never a Python child.
 //!
 //! No manager HTTP request, approval gate or lifecycle state lives here.
 
@@ -22,6 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -36,7 +31,6 @@ pub const FRONTEND_LOCK_WAIT_SECONDS: f64 = 60.0;
 pub const FRONTEND_BUILD_SECONDS: f64 = 600.0;
 pub const FRONTEND_REPAIR_TIMEOUT_SECONDS: f64 = FRONTEND_BUILD_SECONDS;
 pub const NATIVE_CHILD_SECONDS: f64 = 1290.0;
-const VERIFY_TIMEOUT_SECONDS: f64 = 30.0;
 const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
 const RELAY_LINE_CHARACTERS: usize = 16 * 1024;
 const FRONTEND_BUDGET_POLICY_ENV: &str = "TOFU_FRONTEND_BUDGET_POLICY";
@@ -308,27 +302,6 @@ fn relay_output(path: &Path, offset: &mut u64, partial: &mut String) {
     let _ = std::io::stderr().write_all(chunk.as_bytes());
 }
 
-fn resolve_python(project: &Path, environment: &Env) -> String {
-    for key in ["TOFU_PYTHON", "PYTHON"] {
-        if let Some(value) = environment
-            .get(key)
-            .map(|v| v.trim())
-            .filter(|v| !v.is_empty())
-        {
-            return value.to_owned();
-        }
-    }
-    for candidate in [
-        project.join(".venv/bin/python3"),
-        project.join(".venv/bin/python"),
-    ] {
-        if crate::dispatch::is_executable_file(&candidate) {
-            return candidate.to_string_lossy().into_owned();
-        }
-    }
-    "python3".to_owned()
-}
-
 fn merged_environment(project: &Path) -> Env {
     let mut environment = envpolicy::read_dotenv(&project.join(".env")).unwrap_or_default();
     for (key, value) in envpolicy::process_environment() {
@@ -377,59 +350,7 @@ fn frontend_script(project: &Path, name: &str) -> PathBuf {
     project.join("scripts").join(name)
 }
 
-fn validate_frontend_artifact(
-    project: &Path,
-    environment: &Env,
-    python: &str,
-) -> Result<(), String> {
-    let verifier = frontend_script(project, "verify_frontend_dist.py");
-    if !verifier.is_file() {
-        return Err(format!(
-            "frontend validator is missing: {}",
-            verifier.display()
-        ));
-    }
-    let output = run_bounded(
-        &[
-            python.to_owned(),
-            verifier.to_string_lossy().into_owned(),
-            "--authoring-freshness".to_owned(),
-        ],
-        project,
-        environment,
-        VERIFY_TIMEOUT_SECONDS,
-        2.0,
-        false,
-        "frontend artifact validation",
-    )?;
-    if output.code != 0 {
-        return Err(stderr_tail(&output, 2000));
-    }
-    Ok(())
-}
-
-fn frontend_source_fingerprint(project: &Path, environment: &Env, python: &str) -> String {
-    let verifier = frontend_script(project, "verify_frontend_dist.py");
-    match run_bounded(
-        &[
-            python.to_owned(),
-            verifier.to_string_lossy().into_owned(),
-            "--source-fingerprint".to_owned(),
-        ],
-        project,
-        environment,
-        VERIFY_TIMEOUT_SECONDS,
-        2.0,
-        false,
-        "frontend source fingerprint",
-    ) {
-        Ok(output) if output.code == 0 => output.stdout.trim().to_owned(),
-        Ok(output) => format!("unavailable: {}", stderr_tail(&output, 2000)),
-        Err(error) => format!("unavailable: {error}"),
-    }
-}
-
-fn node_candidates(project: &Path, environment: &Env, python: &str) -> Result<Vec<String>, String> {
+fn node_candidates(project: &Path, environment: &Env) -> Result<Vec<String>, String> {
     let override_path = environment
         .get("TOFU_NODE")
         .map(|value| value.trim())
@@ -438,9 +359,6 @@ fn node_candidates(project: &Path, environment: &Env, python: &str) -> Result<Ve
     if let Some(node) = override_path {
         candidates.push(node.to_owned());
     } else {
-        if let Some(parent) = Path::new(python).parent() {
-            candidates.push(parent.join("node").to_string_lossy().into_owned());
-        }
         for directory in std::env::split_paths(
             environment
                 .get("PATH")
@@ -494,64 +412,17 @@ fn node_candidates(project: &Path, environment: &Env, python: &str) -> Result<Ve
 fn source_frontend_build_command(
     project: &Path,
     environment: &Env,
-    python: &str,
 ) -> Result<Option<Vec<String>>, String> {
     let build_script = frontend_script(project, "build_frontend.mjs");
     let vite_package = project.join("node_modules/vite/package.json");
     if !build_script.is_file() || !vite_package.is_file() {
         return Ok(None);
     }
-    let nodes = node_candidates(project, environment, python)?;
+    let nodes = node_candidates(project, environment)?;
     Ok(nodes
         .into_iter()
         .next()
         .map(|node| vec![node, build_script.to_string_lossy().into_owned()]))
-}
-
-fn ensure_canary_browser(project: &Path, environment: &Env, python: &str) -> Result<(), String> {
-    let mut build_environment = environment.clone();
-    build_environment
-        .entry("TOFU_PYTHON".into())
-        .or_insert_with(|| python.to_owned());
-    let script = project.join("chromium_env.py");
-    match run_bounded(
-        &[
-            python.to_owned(),
-            script.to_string_lossy().into_owned(),
-            "--ensure-headless-shell".to_owned(),
-        ],
-        project,
-        &build_environment,
-        FRONTEND_REPAIR_TIMEOUT_SECONDS,
-        5.0,
-        true,
-        "Headless Chromium preparation",
-    ) {
-        Ok(output) if output.code == 0 => Ok(()),
-        Ok(output) => {
-            let detail = stderr_tail(&output, 4000);
-            let line = detail.lines().last().unwrap_or("").trim();
-            Err(format!(
-                "the frontend bundle canary needs a headless Chromium: {}",
-                if line.is_empty() {
-                    "preparation failed"
-                } else {
-                    line
-                }
-            ))
-        }
-        Err(error) => {
-            let line = error.lines().last().unwrap_or("").trim();
-            Err(format!(
-                "the frontend bundle canary needs a headless Chromium: {}",
-                if line.is_empty() {
-                    "preparation failed"
-                } else {
-                    line
-                }
-            ))
-        }
-    }
 }
 
 fn acquire_frontend_lock(project: &Path) -> Result<File, String> {
@@ -595,31 +466,33 @@ pub fn prepare_source_frontend_artifact(
     if !lifecycle_owns_frontend(project, environment) {
         return Ok(());
     }
-    let python = resolve_python(project, environment);
-    if validate_frontend_artifact(project, environment, &python).is_ok() {
+    if crate::frontend_artifact::validate(project, true).is_ok() {
         return Ok(());
     }
-    let initial_error = validate_frontend_artifact(project, environment, &python)
+    let initial_error = crate::frontend_artifact::validate(project, true)
         .err()
         .unwrap_or_else(|| "frontend artifact validation failed".into());
-    let Some(command) = source_frontend_build_command(project, environment, &python)? else {
+    if !capture_output {
+        eprintln!("Frontend artifact needs preparation: {initial_error}");
+    }
+    let Some(command) = source_frontend_build_command(project, environment)? else {
         return Err(format!(
             "frontend artifact validation failed and no local Vite builder is available: {initial_error}"
         ));
     };
     let _lock = acquire_frontend_lock(project)?;
-    if validate_frontend_artifact(project, environment, &python).is_ok() {
+    if crate::frontend_artifact::validate(project, true).is_ok() {
         return Ok(());
     }
 
     let mut build_environment = environment.clone();
     build_environment.insert(FRONTEND_BUDGET_POLICY_ENV.into(), "report".into());
-    build_environment
-        .entry("TOFU_PYTHON".into())
-        .or_insert_with(|| python.clone());
-    ensure_canary_browser(project, &build_environment, &python)?;
 
-    let mut attempt_sources = frontend_source_fingerprint(project, environment, &python);
+    let digest = |project: &Path| {
+        crate::frontend_artifact::authoring_digest(project)
+            .unwrap_or_else(|error| format!("unavailable: {error}"))
+    };
+    let mut attempt_sources = digest(project);
     if !operation.trim().is_empty() {
         eprintln!("Preparing frontend resources ({operation}).");
     }
@@ -636,12 +509,12 @@ pub fn prepare_source_frontend_artifact(
         );
         match build {
             Ok(output) if output.code == 0 => {
-                match validate_frontend_artifact(project, environment, &python) {
+                match crate::frontend_artifact::validate(project, true) {
                     Ok(()) => return Ok(()),
                     Err(error) => {
                         last_failure = format!(
-                        "frontend artifact remained invalid after rebuild: {error}; initial error: {initial_error}"
-                    );
+                            "frontend artifact remained invalid after rebuild: {error}; initial error: {initial_error}"
+                        );
                     }
                 }
             }
@@ -661,7 +534,7 @@ pub fn prepare_source_frontend_artifact(
                 });
             }
         }
-        let settled_sources = frontend_source_fingerprint(project, environment, &python);
+        let settled_sources = digest(project);
         if settled_sources == attempt_sources {
             return Err(last_failure);
         }
@@ -669,11 +542,15 @@ pub fn prepare_source_frontend_artifact(
     }
 }
 
-/// `prepare_native_engine_artifact`: build/deploy the native storage engine.
+/// `prepare_native_engine_artifact`: verify the managed native storage engine.
+///
+/// Engine rebuilds are an explicit `cargo build` + deploy step; preparation
+/// must never shell out to the retired Python module. A missing managed engine
+/// fails closed before the serving process is stopped.
 pub fn prepare_native_engine_artifact(
     project: &Path,
     environment: &Env,
-    uncertified_override: Option<&Value>,
+    _uncertified_override: Option<&Value>,
 ) -> Result<(), String> {
     let root = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
     let backend = tofu_manager::resource_policy::deployment_storage_backend(&root, environment)
@@ -681,40 +558,20 @@ pub fn prepare_native_engine_artifact(
     if backend != "tofudb" {
         return Ok(());
     }
-    let python = resolve_python(&root, environment);
-    let mut argv = vec![
-        python,
-        "-m".to_owned(),
-        "serverctl_pkg.native_engine".to_owned(),
-        "--project".to_owned(),
-        root.to_string_lossy().into_owned(),
-    ];
-    if let Some(over_value) = uncertified_override {
-        argv.push("--uncertified-engine-override".into());
-        argv.push(serde_json::to_string(over_value).unwrap_or_else(|_| "null".into()));
+    let destination = tofu_manager::native_engine::managed_engine_destination(&root, environment);
+    let executable = destination
+        .metadata()
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false);
+    if executable {
+        return Ok(());
     }
-    match run_bounded(
-        &argv,
-        &root,
-        environment,
-        NATIVE_CHILD_SECONDS,
-        15.0,
-        true,
-        "Storage engine preparation",
-    ) {
-        Ok(output) if output.code == 0 => Ok(()),
-        Ok(output) => Err(format!(
-            "{}\nStorage engine preparation failed; the running service has not been stopped.",
-            stderr_tail(&output, 8000)
-        )),
-        Err(error) if CANCELLED.load(Ordering::SeqCst) || error.contains("cancelled") => Err(
-            "Storage engine preparation cancelled; the running service has not been stopped."
-                .into(),
-        ),
-        Err(error) => Err(format!(
-            "{error}\nStorage engine preparation failed; the running service has not been stopped."
-        )),
-    }
+    Err(format!(
+        "managed storage engine is missing or not executable: {}\n\
+         Build and publish it from this checkout, then retry:\n  \
+         cargo build --release --manifest-path packages/tofu-db/Cargo.toml",
+        destination.display()
+    ))
 }
 
 fn print_prepare_usage() {

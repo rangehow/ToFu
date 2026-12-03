@@ -351,7 +351,7 @@ __pycache__/
 !/scripts/check_lazy_runtime_bindings.mjs
 !/scripts/check_runtime_reachability.mjs
 !/scripts/check_frontend_tdz.mjs
-!/scripts/frontend_bundle_canary.py
+!/scripts/frontend_bundle_canary.mjs
 !/scripts/compose_frontend_runtime.mjs
 !/scripts/runtime_action_analysis.mjs
 !/scripts/compose_frontend_styles.mjs
@@ -360,7 +360,6 @@ __pycache__/
 !/scripts/check_style_tokens.mjs
 !/scripts/style_token_policy.mjs
 !/scripts/gen_ui_nav_targets.mjs
-!/scripts/frontend_budget.py
 !/scripts/release_open.sh
 !/scripts/release_open_gates.sh
 # scripts/check_helm_render.py is the CI semantic gate for the rendered chart.
@@ -368,11 +367,10 @@ __pycache__/
 !/scripts/check_developer_runtime_artifacts.py
 !/scripts/gen_i18n_contract.mjs
 !/scripts/translate_i18n_locales.py
+!/scripts/note_presentation_registry.mjs
 !/scripts/gen_system_note_presentation.mjs
 !/scripts/check_note_presentation_parity.mjs
 !/scripts/update_runtime_actions.mjs
-!/scripts/verify_frontend_dist.py
-!/scripts/install_frontend_dist.py
 !/scripts/gen_orchestration_authoring_metadata.py
 !/scripts/gen_orchestration_compatibility_defaults.py
 !/scripts/gen_orchestration_http_contract.py
@@ -793,7 +791,6 @@ designs/ui-gallery/ui-kit.bundle.js
 .tofu_env.pending.json
 .tofu-env.pending
 
-!/scripts/install_frontend_dist.py
 
 # Controlled task delivery measurement is a retained source.
 !/benchmarks/task_event_delivery.py
@@ -1065,8 +1062,7 @@ designs/ui-gallery/ui-kit.bundle.js
 !/scripts/forward_proxy_auth_reuse.cjs
 !/scripts/forward_proxy_response_close_guard.cjs
 !/scripts/frontend_api_inventory.mjs
-!/scripts/frontend_budget.py
-!/scripts/frontend_bundle_canary.py
+!/scripts/frontend_bundle_canary.mjs
 !/scripts/frontend_vendor_assets.mjs
 !/scripts/gen_agent_machine_tokens.py
 !/scripts/gen_api_endpoint_index.py
@@ -1115,6 +1111,7 @@ designs/ui-gallery/ui-kit.bundle.js
 !/scripts/gen_rust_responses_request_oracle.py
 !/scripts/gen_storage_operation_catalog.py
 !/scripts/gen_storage_v2_contract.py
+!/scripts/note_presentation_registry.mjs
 !/scripts/gen_system_note_presentation.mjs
 !/scripts/gen_task_event_delivery_contract.py
 !/scripts/gen_test_classification.py
@@ -1144,7 +1141,6 @@ designs/ui-gallery/ui-kit.bundle.js
 !/scripts/harness_metrics.py
 !/scripts/inspect_native_crash.py
 !/scripts/install_document_tex_packages.py
-!/scripts/install_frontend_dist.py
 !/scripts/install_on_server.sh
 !/scripts/install_tofudb_prebuilt.py
 !/scripts/load_resilience_harness.py
@@ -1216,7 +1212,6 @@ designs/ui-gallery/ui-kit.bundle.js
 !/scripts/vendor_mcp.sh
 !/scripts/verify.py
 !/scripts/verify_checkout_view.py
-!/scripts/verify_frontend_dist.py
 !/scripts/verify_macos_dmg.sh
 !/scripts/verify_pdf_stack.py
 !/scripts/vite_asset_manifest.mjs

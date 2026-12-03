@@ -75,23 +75,20 @@ pub struct Preflight {
 /// it when it still carried the old project value.
 pub fn run_frontend_preflight(
     project: &Path,
-    python: &str,
+    source_root: &Path,
     environment: &mut Env,
     operation: &str,
     parts: Parts,
     engine_override: Option<&Value>,
 ) -> Preflight {
-    let command_path = project.join("serverctl.py");
-    if !command_path.is_file() {
+    let Some(tofu) = crate::server_binary::discover_tofu(project, source_root, environment) else {
         return Preflight {
             ready: false,
-            error: format!(
-                "frontend preflight command is missing: {}",
-                command_path.display()
-            ),
+            error: "tofu CLI is missing; build it with `cargo build --release -p tofu-cli`"
+                .into(),
             engine_decision: Object::new(),
         };
-    }
+    };
     let mut child_environment = environment.clone();
     child_environment.insert(
         "TOFU_PROJECT_PATH".into(),
@@ -100,7 +97,6 @@ pub fn run_frontend_preflight(
             .to_string_lossy()
             .into_owned(),
     );
-    child_environment.insert("TOFU_PYTHON".into(), python.to_owned());
     let project_before = read_dotenv(&project.join(".env")).unwrap_or_default();
     let label = if parts == Parts::StorageEngine {
         "storage engine preflight"
@@ -115,8 +111,8 @@ pub fn run_frontend_preflight(
         operation.chars().take(120).collect()
     };
     let mut argv = vec![
-        python.to_owned(),
-        command_path.to_string_lossy().into_owned(),
+        tofu.to_string_lossy().into_owned(),
+        "ctl".into(),
         "prepare-frontend".into(),
         "--operation".into(),
         operation_text,

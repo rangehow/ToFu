@@ -1990,7 +1990,7 @@ impl LifecycleManager {
             };
             let preflight = preparation::run_frontend_preflight(
                 &self.project,
-                &self.python,
+                &self.source_root,
                 &mut env,
                 &format!("manager {source}"),
                 parts,
@@ -2855,7 +2855,7 @@ impl LifecycleManager {
         let mut retention_reason = String::new();
         let engine = preparation::run_frontend_preflight(
             &self.project,
-            &self.python,
+            &self.source_root,
             &mut preparation_environment,
             &operation,
             Parts::StorageEngine,
@@ -2906,7 +2906,7 @@ impl LifecycleManager {
         }
         let frontend = preparation::run_frontend_preflight(
             &self.project,
-            &self.python,
+            &self.source_root,
             &mut preparation_environment,
             &operation,
             Parts::Frontend,

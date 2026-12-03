@@ -67,6 +67,51 @@ pub fn discover(project: &Path, source_root: &Path, env: &Env) -> Option<PathBuf
     None
 }
 
+/// Resolve the operator CLI (`tofu`) that owns artifact preparation.
+///
+/// An explicit `TOFU_CLI_BINARY` wins, then the checkout's release/debug
+/// outputs, then a sibling next to the manager, then `PATH`.
+pub fn discover_tofu(project: &Path, source_root: &Path, env: &Env) -> Option<PathBuf> {
+    if let Some(raw) = env
+        .get("TOFU_CLI_BINARY")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        let candidate = PathBuf::from(raw);
+        return is_executable_file(&candidate).then_some(candidate);
+    }
+    let mut candidates = vec![
+        project.join("target/release/tofu"),
+        project.join("target/debug/tofu"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("tofu"));
+        }
+    }
+    candidates.extend([
+        source_root.join("target/release/tofu"),
+        source_root.join("target/debug/tofu"),
+    ]);
+    for candidate in candidates {
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    let path_var = env
+        .get("PATH")
+        .cloned()
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    for entry in std::env::split_paths(&path_var) {
+        let candidate = entry.join("tofu");
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Resolve the listener from the launch environment and retained `serverArgs`.
 /// A legacy `--host`/`--port` still wins, exactly as it did for `server.py`;
 /// otherwise the manager's resolved port and `BIND_HOST` apply. The default

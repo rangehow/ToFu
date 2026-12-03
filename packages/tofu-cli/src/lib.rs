@@ -28,6 +28,7 @@ pub mod bounded_exec;
 pub mod ctl;
 pub mod dispatch;
 pub mod doctor;
+pub mod frontend_artifact;
 pub mod healthcheck;
 pub mod http_client;
 pub mod install_tx;

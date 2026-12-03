@@ -269,6 +269,76 @@ pub fn closed_tool_occurrences(messages: &[Value]) -> bool {
     pending.is_empty()
 }
 
+/// Classify `StorageError` from `turn.context.read` during cold resume planning.
+pub fn classify_context_read_error(code: &str, message: &str) -> &'static str {
+    if code == "turn_projection_stale" {
+        "stale_context"
+    } else if code == "database_conflict" {
+        "continue_ineligible"
+    } else if matches!(code, "unknown_operation" | "operation_not_implemented")
+        || (code == "database_protocol_error" && message == "Unknown storage operation")
+    {
+        "history_unavailable"
+    } else {
+        "reraise"
+    }
+}
+
+/// Validate pure structural eligibility of candidate rows for `_build_text_candidate`.
+pub fn validate_text_candidate_rows(rows: &[Value], pause_causes: &[String]) -> bool {
+    let Some(last) = rows.last().and_then(Value::as_object) else {
+        return false;
+    };
+    if last.get("actor").and_then(Value::as_str) != Some("assistant") {
+        return false;
+    }
+    if !rows.iter().all(is_plain_row) {
+        return false;
+    }
+    for row in rows {
+        let proj = row
+            .as_object()
+            .and_then(|r| r.get("projection"))
+            .and_then(Value::as_object);
+        let Some(p) = proj else {
+            return false;
+        };
+        if let Some(rounds) = p.get("toolRounds") {
+            if !rounds.is_array() {
+                return false;
+            }
+        }
+    }
+    if rows[..rows.len() - 1]
+        .iter()
+        .any(|r| r.get("status").and_then(Value::as_str) != Some("completed"))
+    {
+        return false;
+    }
+    let cause = last
+        .get("settlement")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("cause"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    !pause_causes.iter().any(|c| c == cause)
+}
+
+/// Check tool closure & non-empty messages, returning compact UTF-8 JSON strings.
+pub fn finalize_cold_candidate_json(messages: &[Value], anchor: &Value) -> Value {
+    if !closed_tool_occurrences(messages) {
+        return json!({"status": "refuse", "reason": "unsupported_history"});
+    }
+    if messages.is_empty() {
+        return json!({"status": "refuse", "reason": "history_unavailable"});
+    }
+    json!({
+        "status": "ok",
+        "messagesJson": serde_json::to_string(messages).unwrap_or_default(),
+        "anchorJson": serde_json::to_string(anchor).unwrap_or_default(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,5 +366,31 @@ mod tests {
         let b = json!({"a": "中文", "b": 1});
         assert_eq!(selection_digest(&a), selection_digest(&b));
         assert_eq!(selection_digest(&a).len(), 64);
+        assert_eq!(
+            classify_context_read_error("turn_projection_stale", ""),
+            "stale_context"
+        );
+        assert_eq!(
+            classify_context_read_error("database_conflict", ""),
+            "continue_ineligible"
+        );
+        assert_eq!(
+            classify_context_read_error("database_protocol_error", "Unknown storage operation"),
+            "history_unavailable"
+        );
+        assert_eq!(classify_context_read_error("other", ""), "reraise");
+        let rows = vec![
+            json!({"turnId": "t1", "laneId": "main", "actor": "human", "status": "completed", "projection": {"content": "hi"}}),
+            json!({"turnId": "t2", "laneId": "main", "actor": "assistant", "status": "interrupted", "projection": {"content": "ok", "toolRounds": []}}),
+        ];
+        assert!(validate_text_candidate_rows(
+            &rows,
+            &["restart_recovery".into()]
+        ));
+        let fin = finalize_cold_candidate_json(
+            &[json!({"role": "user", "content": "hi"})],
+            &json!({"a": 1}),
+        );
+        assert_eq!(fin["status"], "ok");
     }
 }

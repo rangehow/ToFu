@@ -10,15 +10,9 @@ from lib.conversation_sync.command_service import ConversationTurnCommandService
 from lib.error_envelope import BadRequest
 
 
-def _build_user_message(
-    message: Mapping[str, Any], config: Mapping[str, Any],
-    conversation_id: str, user_id: Any,
-) -> Any:
+def _build_user_message(message: Mapping[str, Any], config: Mapping[str, Any], conversation_id: str, user_id: Any) -> Any:
     from lib.chat.turn_builder import build_user_msg_from_payload
-    return build_user_msg_from_payload(
-        dict(message), dict(config), conv_id=conversation_id,
-        user_id=user_id, translate_input=False,
-    )
+    return build_user_msg_from_payload(dict(message), dict(config), conv_id=conversation_id, user_id=user_id, translate_input=False)
 
 
 def _was_aborted_after(conversation_id: str, user_id: Any, started_at: float) -> bool:
@@ -26,32 +20,21 @@ def _was_aborted_after(conversation_id: str, user_id: Any, started_at: float) ->
     return was_pending_abort_after(conversation_id, user_id, started_at)
 
 
-def _mutate_file_changes(
-    operation: str, task_id: str, conversation_id: str, user_id: Any,
-) -> Mapping[str, Any]:
-    from lib.project_mod import (
-        redo_task_modifications,
-        resolve_base_path,
-        undo_task_modifications,
-    )
+def _mutate_file_changes(operation: str, task_id: str, conversation_id: str, user_id: Any) -> Mapping[str, Any]:
+    from lib.project_mod import redo_task_modifications, resolve_base_path, undo_task_modifications
     from lib.project_mod.modifications import FileHistoryFault
-
     del user_id
     project_path = resolve_base_path(task_id=task_id) or resolve_base_path(conv_id=conversation_id)
     if not project_path:
         raise BadRequest("No project is recorded for this turn")
-    mutate = undo_task_modifications if operation == "undo" else redo_task_modifications
     try:
-        result = mutate(project_path, task_id)
+        result = (undo_task_modifications if operation == "undo" else redo_task_modifications)(project_path, task_id)
     except FileHistoryFault:
         raise
     except Exception as error:
-        raise FileHistoryFault(
-            f"Could not {operation} the turn's file changes: {FileHistoryFault.reason(error)}"
-        ) from error
+        raise FileHistoryFault(f"Could not {operation} the turn's file changes: {FileHistoryFault.reason(error)}") from error
     verdict = _rb.call("command_policy", {
-        "action": "classify_file_mutation_outcome",
-        "operation": operation,
+        "action": "classify_file_mutation_outcome", "operation": operation,
         "result": _rb.encode_for_validation(dict(result)) if isinstance(result, Mapping) else None,
     })
     if verdict["kind"] == "fault":
@@ -63,17 +46,14 @@ def _mutate_file_changes(
 
 def _retain_media_attachments(projection: Mapping[str, Any], user_id: Any) -> None:
     attachments = projection.get("attachments")
-    if not isinstance(attachments, list) or not attachments:
-        return
-    from lib.media_attachments import resolve_client_refs
-    resolve_client_refs(attachments, user_id=int(user_id), retain=True)
+    if isinstance(attachments, list) and attachments:
+        from lib.media_attachments import resolve_client_refs
+        resolve_client_refs(attachments, user_id=int(user_id), retain=True)
 
 
 conversation_turn_commands = ConversationTurnCommandService(
-    build_user_message=_build_user_message,
-    was_aborted_after=_was_aborted_after,
-    mutate_file_changes=_mutate_file_changes,
-    retain_attachments=_retain_media_attachments,
+    build_user_message=_build_user_message, was_aborted_after=_was_aborted_after,
+    mutate_file_changes=_mutate_file_changes, retain_attachments=_retain_media_attachments,
 )
 
 __all__ = ["conversation_turn_commands"]

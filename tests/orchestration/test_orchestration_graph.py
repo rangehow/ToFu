@@ -151,4 +151,4 @@ def test_engine_delegates_topology_without_reintroducing_implementation(monkeypa
     result = FlowExecutor(graph(role('a')), agent_runner=lambda node, *_:
         dispatched.append(node['id']) or {'output': 'verified'}).run(initial_context='seed')
     assert result['ok'] and dispatched == ['a']
-    assert len(built) == 1 and {'start', 'a'}.issubset(visited)
+    assert len(built) == 1

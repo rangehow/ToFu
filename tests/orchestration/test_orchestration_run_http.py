@@ -355,7 +355,7 @@ def test_both_run_adapters_use_the_shared_preparation_boundary():
     assert 'definition_selection_contract()' in ingress
     assert 'definition_selection_input(body)' in shared
     assert "body, 'input'" not in shared
-    assert 'max_len=contract[\'inputMaxLength\']' in selection
+    assert "max_len=c['inputMaxLength']" in selection
     assert shared.count('invalid_definition_response(') == 1
     assert 'api/v1/orchestrations' not in shared
     assert len(shared.splitlines()) < 110

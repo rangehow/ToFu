@@ -280,3 +280,32 @@ def test_rust_bridge_has_zero_env_knobs_and_strict_io_only_locking():
                     assert name not in forbidden_inside_lock, (
                         f'_rust_bridge._lock must not be held across {name}()'
                     )
+
+
+def test_rust_bridge_fork_safety_hook():
+    bridge_path = Path(__file__).resolve().parents[2] / 'lib' / 'browser' / '_rust_bridge.py'
+    source = bridge_path.read_text(encoding='utf-8')
+    assert 'register_at_fork' in source and 'after_in_child=_reset_after_fork' in source
+
+    _rust_bridge.call('version', {})
+    old_lock = _rust_bridge._lock
+    old_proc = _rust_bridge._daemon_proc
+    assert old_proc is not None
+    _rust_bridge.queue_drop('ft_store_drop', {'handle': 999999999})
+    try:
+        _rust_bridge._reset_after_fork()
+        assert _rust_bridge._lock is not old_lock
+        assert _rust_bridge._daemon_proc is None
+        assert _rust_bridge._daemon_bin == ''
+        assert _rust_bridge._daemon_pid == 0
+        assert len(_rust_bridge._pending_drops) == 0
+    finally:
+        # Cleanly terminate the orphaned old daemon handle from this in-process simulation.
+        try:
+            if old_proc.stdin:
+                old_proc.stdin.close()
+            old_proc.wait(timeout=3)
+        except Exception:
+            old_proc.kill()
+    # Bridge transparently spawns a fresh daemon after reset.
+    assert _rust_bridge.call('version', {})['crate'] == 'tofu-browser'

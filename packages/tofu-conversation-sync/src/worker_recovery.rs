@@ -711,6 +711,295 @@ pub fn build_recovery_carrier_patch(
     })
 }
 
+/// Validate a guarded `task_results.checkpoint` acknowledgement.
+pub fn validate_exit_checkpoint_ack(
+    result: &Value,
+    expected_guard_contract: &str,
+) -> Result<(), String> {
+    let Some(obj) = result.as_object() else {
+        return Err(
+            "Conversation exit receipt acknowledgement is not a guarded checkpoint".to_owned(),
+        );
+    };
+    if obj.get("guard_contract").and_then(Value::as_str) != Some(expected_guard_contract) {
+        return Err(
+            "Conversation exit receipt acknowledgement is not a guarded checkpoint".to_owned(),
+        );
+    }
+    if obj.get("owned") != Some(&Value::Bool(true)) {
+        return Err("Conversation exit receipt was disowned by its task result record".to_owned());
+    }
+    Ok(())
+}
+
+/// Validate preparation carrier ownership and build task updates for `retain_preparation_exit`.
+pub fn plan_preparation_exit(
+    witness: &Value,
+    exit_format: &str,
+    attempt: &Map<String, Value>,
+    task_user_id: Option<&Value>,
+    expected_user_id: &Value,
+    task_context_ok: bool,
+) -> Result<Value, String> {
+    if task_user_id != Some(expected_user_id) || !task_context_ok {
+        return Err("Preparation carrier belongs to another execution".to_owned());
+    }
+    Ok(json!({
+        "convId": attempt.get("conversationId").cloned().unwrap_or(Value::Null),
+        "_attemptId": attempt.get("attemptId").cloned().unwrap_or(Value::Null),
+        "_turnId": attempt.get("turnId").cloned().unwrap_or(Value::Null),
+        "_conversationPreparationExit": build_exit_receipt(witness, exit_format, "joined", true),
+        "_terminalPersistencePending": true,
+        "status": "error",
+    }))
+}
+
+/// Evaluate joined/preparation/claim-replaced status and full recovery state in one pass.
+pub fn evaluate_recovery_entry_and_state(req: &Map<String, Value>) -> Result<Value, String> {
+    let witness = req.get("witness").unwrap_or(&Value::Null);
+    let exit_format = req.get("exit_format").and_then(Value::as_str).unwrap_or("");
+    let task_present = req
+        .get("task_present")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let expected_prep_receipt = build_exit_receipt(witness, exit_format, "joined", true);
+    let preparation_exited =
+        task_present && req.get("task_prep_exit") == Some(&expected_prep_receipt);
+    let active_zero = req.get("task_active_worker_count").and_then(Value::as_i64) == Some(0);
+    let witness_claim = witness.get("claim").unwrap_or(&Value::Null);
+    let task_claim = json!({
+        "worker_id": req.get("task_claim_worker_id").cloned().unwrap_or(Value::Null),
+        "fencing_token": req.get("task_claim_fencing_token").cloned().unwrap_or(Value::Null),
+    });
+    let witness_proc = witness.get("process").unwrap_or(&Value::Null);
+    let current_proc = req.get("current_process_owner").unwrap_or(&Value::Null);
+    let proc_matches = witness_proc.is_null() || witness_proc == current_proc;
+    let joined = task_present
+        && (active_zero || preparation_exited)
+        && req.get("task_id") == req.get("ctx_task_id")
+        && req.get("task_user_id") == req.get("ctx_owner_user_id")
+        && witness_claim == &task_claim
+        && proc_matches;
+    let ctx_claim = json!({
+        "worker_id": req.get("ctx_worker_id").cloned().unwrap_or(Value::Null),
+        "fencing_token": req.get("ctx_fencing_token").cloned().unwrap_or(Value::Null),
+    });
+    let claim_replaced = joined && witness_claim != &ctx_claim;
+    let entry_token = witness_claim
+        .get("fencing_token")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let current_token = req
+        .get("ctx_fencing_token")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let st = decide_recovery_state(
+        joined,
+        preparation_exited,
+        claim_replaced,
+        req.get("terminal_persistence_pending")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        req.get("entry_state").and_then(Value::as_str).unwrap_or(""),
+        entry_token,
+        current_token,
+        req.get("attempt_status")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        req.get("attempt_id").and_then(Value::as_str).unwrap_or(""),
+        req.get("turn_id").and_then(Value::as_str).unwrap_or(""),
+        req.get("turn_current_attempt_id").and_then(Value::as_str),
+        req.get("result_status").and_then(Value::as_str),
+        req.get("meta_attempt_id").and_then(Value::as_str),
+        req.get("meta_turn_id").and_then(Value::as_str),
+        req.get("task_shutdown_set")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        req.get("task_authority_lost")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        req.get("cancellation_requested")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        req.get("context_shutdown_set")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    )?;
+    let proof = st.get("proof").and_then(Value::as_str).unwrap_or("joined");
+    let unknown = st.get("unknown").and_then(Value::as_bool).unwrap_or(false);
+    let joined_receipt = if joined {
+        build_exit_receipt(witness, exit_format, proof, unknown)
+    } else {
+        Value::Null
+    };
+    Ok(json!({
+        "preparationExited": preparation_exited,
+        "joined": joined,
+        "claimReplaced": claim_replaced,
+        "state": st,
+        "joinedReceipt": joined_receipt,
+    }))
+}
+
+/// Plan `worker_dispatch.dispatch_accepted_attempt`.
+pub fn plan_worker_dispatch(attempt: Option<&Value>, attempt_id: &str) -> Result<Value, String> {
+    let Some(att) = attempt.and_then(Value::as_object) else {
+        return Ok(json!({"action": "noop"}));
+    };
+    if att.get("status").and_then(Value::as_str) != Some("pending") {
+        return Ok(json!({"action": "noop"}));
+    }
+    let expected_task = format!("conversation-attempt:{attempt_id}");
+    if att.get("taskId").and_then(Value::as_str) == Some(expected_task.as_str()) {
+        return Ok(json!({"action": "noop"}));
+    }
+    if !att.get("config").is_some_and(Value::is_object) {
+        return Err("Accepted attempt config must be an object".to_owned());
+    }
+    Ok(json!({
+        "action": "dispatch",
+        "turnId": att.get("turnId").cloned().unwrap_or(Value::Null),
+        "conversationId": att.get("conversationId").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+/// Compute `abort_after_ts` for `_run_claimed_attempt`.
+pub fn compute_claimed_abort_after_ts(
+    attempt_dispatch_started_ms: Option<f64>,
+    attempt_created_at: f64,
+    goal_source_run_present: bool,
+    goal_abort_after_ts: Option<f64>,
+) -> f64 {
+    let accepted_at = attempt_dispatch_started_ms.unwrap_or(attempt_created_at);
+    let mut abort_after_ts = accepted_at / 1000.0;
+    if goal_source_run_present {
+        if let Some(ts) = goal_abort_after_ts.filter(|v| *v != 0.0) {
+            abort_after_ts = abort_after_ts.min(ts);
+        }
+    }
+    abort_after_ts
+}
+
+/// Build the projection + abort fields for `cancel_claimed_attempt` when unentered.
+pub fn build_unentered_cancel_carrier_patch(
+    projection: &Map<String, Value>,
+    cancellation_reason: &str,
+    cancellation_detail: &str,
+) -> Value {
+    let mut out = Map::new();
+    for key in [
+        "content",
+        "thinking",
+        "toolRounds",
+        "segments",
+        "model",
+        "usage",
+        "usageComplete",
+    ] {
+        if let Some(v) = projection.get(key) {
+            out.insert(key.to_owned(), v.clone());
+        }
+    }
+    out.insert("status".to_owned(), Value::String("aborted".to_owned()));
+    out.insert("aborted".to_owned(), Value::Bool(true));
+    out.insert(
+        "finishReason".to_owned(),
+        Value::String("aborted".to_owned()),
+    );
+    if !cancellation_reason.is_empty() {
+        out.insert(
+            "_abort_reason".to_owned(),
+            Value::String(cancellation_reason.to_owned()),
+        );
+        out.insert(
+            "_abortReasonDetail".to_owned(),
+            Value::String(cancellation_detail.to_owned()),
+        );
+    }
+    Value::Object(out)
+}
+
+pub fn validate_unentered_cancel_receipt(
+    attempt_status: &str,
+    has_started_at: bool,
+) -> Result<(), String> {
+    if !matches!(attempt_status, "interrupted" | "failed") || has_started_at {
+        return Err("Unentered cancellation has no terminal receipt".to_owned());
+    }
+    Ok(())
+}
+
+pub fn validate_settled_preconditions(
+    attempt_status: &str,
+    terminal_persistence_pending: bool,
+) -> Result<(), String> {
+    if !matches!(
+        attempt_status,
+        "completed" | "truncated" | "failed" | "interrupted"
+    ) {
+        return Err("Conversation invocation has no terminal Turn receipt".to_owned());
+    }
+    if terminal_persistence_pending {
+        return Err("Conversation terminal persistence is still pending".to_owned());
+    }
+    Ok(())
+}
+
+/// Consolidated recovery settlement planner combining `build_recovery_error_spec`
+/// and `build_recovery_carrier_patch` in a single RPC call.
+pub fn plan_recovery_settlement(p: &Map<String, Value>) -> Result<Value, String> {
+    let state = p
+        .get("state")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "missing state".to_owned())?;
+    let error_spec = build_recovery_error_spec(
+        p.get("preparation_error").and_then(Value::as_object),
+        p.get("task_status").and_then(Value::as_str),
+        p.get("task_finish_reason").and_then(Value::as_str),
+        p.get("preparation_exited")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        state
+            .get("endedUnjoined")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        state
+            .get("leaseLost")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        state
+            .get("fencedDebt")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        p.get("classified_calls")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+        p.get("classification_complete")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    );
+    let patch = build_recovery_carrier_patch(
+        state,
+        p.get("cancellation_reason")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        p.get("cancellation_detail")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        p.get("restart_recovery_reason")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
+    Ok(json!({
+        "errorSpec": error_spec,
+        "carrierUpdates": patch["carrierUpdates"],
+        "eventType": patch["eventType"],
+        "needsPausedResumeError": patch["needsPausedResumeError"],
+        "requeueOrphanedSteers": patch["requeueOrphanedSteers"],
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -781,5 +1070,76 @@ mod tests {
         assert_eq!(res["complete"], true);
         assert_eq!(res["candidates"].as_array().unwrap().len(), 1);
         assert_eq!(res["candidates"][0]["operationId"], "op1");
+    }
+
+    #[test]
+    fn exit_ack_dispatch_and_cancel_planners_enforce_invariants() {
+        assert!(validate_exit_checkpoint_ack(
+            &json!({"guard_contract": "g1", "owned": true}),
+            "g1"
+        )
+        .is_ok());
+        assert!(validate_exit_checkpoint_ack(
+            &json!({"guard_contract": "g1", "owned": false}),
+            "g1"
+        )
+        .is_err());
+
+        let disp = plan_worker_dispatch(
+            Some(&json!({"status": "pending", "taskId": "", "turnId": "t1", "conversationId": "c1", "config": {}})),
+            "a1",
+        )
+        .unwrap();
+        assert_eq!(disp["action"], "dispatch");
+        let noop = plan_worker_dispatch(
+            Some(&json!({"status": "pending", "taskId": "conversation-attempt:a1", "config": {}})),
+            "a1",
+        )
+        .unwrap();
+        assert_eq!(noop["action"], "noop");
+
+        assert_eq!(
+            compute_claimed_abort_after_ts(Some(100_000.0), 50_000.0, true, Some(40.0)),
+            40.0
+        );
+        let cancel = build_unentered_cancel_carrier_patch(
+            json!({"content": "hi", "extra": 1}).as_object().unwrap(),
+            "user_stop",
+            "clicked",
+        );
+        assert_eq!(cancel["content"], "hi");
+        assert!(cancel.get("extra").is_none());
+        assert_eq!(cancel["_abort_reason"], "user_stop");
+        assert!(validate_unentered_cancel_receipt("interrupted", false).is_ok());
+        assert!(validate_unentered_cancel_receipt("running", false).is_err());
+        assert!(validate_settled_preconditions("completed", false).is_ok());
+        assert!(validate_settled_preconditions("completed", true).is_err());
+
+        let settled = plan_recovery_settlement(
+            json!({
+                "state": {
+                    "endedUnjoined": true,
+                    "leaseLost": false,
+                    "fencedDebt": false,
+                    "restarted": true,
+                    "stoppedAfterExit": false,
+                    "stopping": false
+                },
+                "preparation_exited": false,
+                "classified_calls": [],
+                "classification_complete": true,
+                "restart_recovery_reason": "restart_recovery"
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settled["eventType"], "aborted");
+        assert_eq!(settled["needsPausedResumeError"], true);
+        assert_eq!(settled["requeueOrphanedSteers"], false);
+        assert_eq!(
+            settled["carrierUpdates"]["_abort_reason"],
+            "restart_recovery"
+        );
     }
 }

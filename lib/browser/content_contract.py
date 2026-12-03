@@ -21,26 +21,16 @@ class ReadTarget:
 
     @classmethod
     def from_value(cls, value=None) -> 'ReadTarget':
-        if isinstance(value, cls):
-            value = value.as_dict()
-        parsed = _rust_bridge.call(
-            'content_contract_parse_read_target', {'value': value}, sanitize=True,
-        )
-        return cls(
-            kind=parsed['kind'],
-            query=parsed['query'],
-            fields=tuple(parsed['fields']),
-        )
+        raw = value.as_dict() if isinstance(value, cls) else value
+        p = _rust_bridge.call('content_contract_parse_read_target', {'value': raw}, sanitize=True)
+        return cls(kind=p['kind'], query=p['query'], fields=tuple(p['fields']))
 
     def as_dict(self) -> dict:
         return {'kind': self.kind, 'query': self.query, 'fields': list(self.fields)}
 
 
 def content_budget(value, default=30000) -> int:
-    """One non-growing output ceiling; invalid direct callers fail explicitly."""
-    return int(_rust_bridge.call(
-        'content_contract_budget', {'value': value, 'default': default}, sanitize=True,
-    ))
+    return int(_rust_bridge.call('content_contract_budget', {'value': value, 'default': default}, sanitize=True))
 
 
 def _http_origin(url) -> tuple[str, str, int]:
@@ -60,16 +50,9 @@ class JsonReadSource:
 
     @classmethod
     def from_value(cls, value, *, expected_document_url: str) -> 'JsonReadSource':
-        parsed = _rust_bridge.call(
-            'content_contract_parse_json_read_source',
-            {'value': value, 'expected_document_url': expected_document_url},
-            sanitize=True,
-        )
-        return cls(
-            document_url=parsed['document_url'],
-            request_url=parsed['request_url'],
-            response_url=parsed['response_url'],
-        )
+        p = _rust_bridge.call('content_contract_parse_json_read_source',
+                              {'value': value, 'expected_document_url': expected_document_url}, sanitize=True)
+        return cls(document_url=p['document_url'], request_url=p['request_url'], response_url=p['response_url'])
 
     @property
     def urls(self) -> tuple[str, str, str]:

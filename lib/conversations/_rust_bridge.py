@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import atexit
 import hashlib
+import itertools
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX platforms
@@ -46,7 +47,19 @@ _daemon_bin: str = ''
 _daemon_pid: int = 0
 _daemon_gen: int = 0
 _daemon_proc: subprocess.Popen | None = None
-_next_req_id = 0
+_req_id_counter = itertools.count(1)
+
+
+def _reset_after_fork() -> None:
+    global _lock, _daemon_proc, _daemon_bin, _daemon_pid
+    _lock = threading.Lock()
+    _daemon_proc = None
+    _daemon_bin = ''
+    _daemon_pid = 0
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def daemon_generation() -> int:
@@ -268,6 +281,9 @@ def _raise_rpc_error(op: str, resp: dict[str, Any]) -> None:
     if kind == 'attachment_secret':
         from lib.conversations.attachment_secrets import AttachmentSecretRefused
         raise AttachmentSecretRefused(msg)
+    if kind == 'attachment_refused':
+        from lib.conversations.lead_attachments import AttachmentRefused
+        raise AttachmentRefused(msg)
     if kind == 'project_message_error':
         from lib.conversations.project_messages import ProjectMessageError
         raise ProjectMessageError(msg)
@@ -280,6 +296,15 @@ def _raise_rpc_error(op: str, resp: dict[str, Any]) -> None:
     if kind == 'storage_protocol':
         from lib.storage.errors import StorageError
         raise StorageError('database_protocol_error', msg)
+    if kind == 'storage_conflict':
+        from lib.storage.errors import StorageError
+        raise StorageError(resp.get('field') or 'database_conflict', msg)
+    if kind == 'lifecycle_conflict':
+        from lib.turn_lifecycle import LifecycleConflict
+        raise LifecycleConflict(resp.get('field') or 'database_conflict', msg)
+    if kind == 'lifecycle_not_found':
+        from lib.turn_lifecycle import LifecycleNotFound
+        raise LifecycleNotFound(msg)
     if kind == 'json_store_read_error':
         from lib.json_store import JsonStoreReadError
         raise JsonStoreReadError(msg)
@@ -288,22 +313,22 @@ def _raise_rpc_error(op: str, resp: dict[str, Any]) -> None:
 
 def call(op: str, payload: dict[str, Any], *, retry: bool = True) -> Any:
     """Execute one Rust `tofu-turn-lifecycle-cli jsonl` operation and return its result."""
-    global _next_req_id
-    with _lock:
-        _next_req_id += 1
-        req_id = _next_req_id
-        frame = {'id': req_id, 'op': op, 'payload': payload}
-        line = json.dumps(frame, ensure_ascii=False, allow_nan=False)
-        try:
-            line.encode('utf-8')
-        except UnicodeEncodeError:
-            line = json.dumps(_sanitize_utf8(frame), ensure_ascii=False, allow_nan=False)
-        attempts = 2 if retry else 1
-        for attempt in range(attempts):
+    req_id = next(_req_id_counter)
+    frame = {'id': req_id, 'op': op, 'payload': payload}
+    line = json.dumps(frame, ensure_ascii=False, allow_nan=False)
+    try:
+        line.encode('utf-8')
+    except UnicodeEncodeError:
+        line = json.dumps(_sanitize_utf8(frame), ensure_ascii=False, allow_nan=False)
+    wire = line + '\n'
+    attempts = 2 if retry else 1
+    raw = ''
+    for attempt in range(attempts):
+        with _lock:
             proc = _ensure_daemon_locked()
             assert proc.stdin is not None and proc.stdout is not None
             try:
-                proc.stdin.write(line + '\n')
+                proc.stdin.write(wire)
                 proc.stdin.flush()
                 raw = proc.stdout.readline()
             except (BrokenPipeError, OSError):
@@ -318,14 +343,16 @@ def call(op: str, payload: dict[str, Any], *, retry: bool = True) -> Any:
                 raise RuntimeError(
                     f'tofu-turn-lifecycle-cli exited while executing op={op}'
                 )
-            resp = json.loads(raw)
-            if not resp.get('ok'):
-                _raise_rpc_error(op, resp)
-            return resp.get('result')
-    raise RuntimeError(f'tofu-turn-lifecycle-cli failed for op={op}')
+        break
+    if not raw:
+        raise RuntimeError(f'tofu-turn-lifecycle-cli failed for op={op}')
+    resp = json.loads(raw)
+    if not resp.get('ok'):
+        _raise_rpc_error(op, resp)
+    return resp.get('result')
 
 
-def invoke(op: str, action: str, **params: Any) -> Any:
+def invoke(op: str, action: str, /, **params: Any) -> Any:
     """Shorthand for `call(op, {'action': action, **params})`."""
     params['action'] = action
     return call(op, params)

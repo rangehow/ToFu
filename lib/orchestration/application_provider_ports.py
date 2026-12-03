@@ -6,14 +6,9 @@ from collections.abc import Callable
 
 from lib.orchestration.application_result_ports import ResolvedDefinitionPort
 from lib.orchestration.application_service_ports import (
-    AuthoringServicePort,
-    DefinitionServicePort,
-    HumanGateServicePort,
-    RunServicePort,
-    RuntimeMutationServicePort,
-    RuntimeStartServicePort,
+    AuthoringServicePort, DefinitionServicePort, HumanGateServicePort,
+    RunServicePort, RuntimeMutationServicePort, RuntimeStartServicePort,
 )
-
 
 AuthoringServiceProvider = Callable[[], AuthoringServicePort]
 DefinitionResolver = Callable[[dict], ResolvedDefinitionPort]
@@ -23,13 +18,8 @@ RuntimeStartServiceProvider = Callable[[], RuntimeStartServicePort]
 RuntimeMutationServiceProvider = Callable[[int], RuntimeMutationServicePort]
 HumanGateServiceProvider = Callable[[], HumanGateServicePort]
 
-
 __all__ = [
-    'AuthoringServiceProvider',
-    'DefinitionResolver',
-    'DefinitionServiceProvider',
-    'RunServiceProvider',
-    'RuntimeStartServiceProvider',
-    'RuntimeMutationServiceProvider',
-    'HumanGateServiceProvider',
+    'AuthoringServiceProvider', 'DefinitionResolver', 'DefinitionServiceProvider',
+    'RunServiceProvider', 'RuntimeStartServiceProvider',
+    'RuntimeMutationServiceProvider', 'HumanGateServiceProvider',
 ]

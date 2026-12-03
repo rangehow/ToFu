@@ -3337,3 +3337,44 @@ In order:
 
 The Python oracle bodies are deleted only once a module's whole surface is
 native and the pure wheel is retired, which is an owner decision.
+
+## Phase 5 leaf: project_mod command core (Wave 18)
+
+**Problem:** `lib/project_mod/run_command.py` still owned the bounded command
+capture state machine (head/tail split, truncation marker, redaction before
+the cut), credential-pair ordering/base64 preparation, typed process-group
+warning extraction and the network-probe wrapper replacement in Python, beside
+the Rust planners already in `packages/tofu-project/src/run_cmd_core.rs`. An
+audit of `read_tools.py`, `write_tools/_ops.py` and `workspace_lease.py` found
+their remaining Python is transport, OS control or durable-state glue
+(descriptor-anchored snapshot reads, Popen/PGID signalling, flock plus the
+in-process registry, and journal publication), not a second planner.
+
+**Decision:** those pure planners are Rust-owned, and the capture state lives
+in the persistent `tofu-project-cli` daemon (`rc_capture_new`/`append`/
+`render`/`free`, bounded to 4096 retained handles). `rc_credential_pairs` (and
+the `rc_credential_markers` projection) orders and base64-encodes the
+exact-value pairs in Rust; `runcmd_split_group_warnings`,
+`rc_format_retirement_incomplete`, `rc_network_probe_execution_source` and the
+write-salvage recovery sentence (`wt_salvage_failed_content.note`) are
+rendered by Rust. Python keeps one thin call per stream operation and still
+owns every live subprocess, process group and descriptor: the bridge daemon is
+a separate process and cannot inherit the caller's workspace-lease FDs, so
+moving Popen, pipes or signal delivery into it would move that boundary too.
+
+**Alternatives rejected:** keeping the capture state machine in Python (two
+implementations of the truncation/redaction order), a per-chunk pure state
+function (serializes head/tail bytes on every chunk), moving Popen into the
+daemon (breaks lease-FD inheritance and caller-owned pipe lifetimes), and
+moving the descriptor-anchored snapshot walk to `std::fs` (no safe `openat`
+surface without new unsafe/FFI dependencies, weakening path-substitution
+defenses).
+
+**Verification:** `cargo test --locked --offline` in `packages/tofu-project`
+(71 passed), `test_project_mod_core_native.py`,
+`test_run_command_credential_redaction.py`, `test_run_command_interrupt.py`,
+`test_run_command_descendant_retirement.py`, `test_process_group_thread_quiescence.py`,
+`test_write_tools_salvage.py`, `test_network_probe_lease.py`,
+`test_read_files_batch_ranges.py`, `test_workspace_lease*.py` and
+`test_rust_vertical_cutover*.py`; remaining Python in the four modules is
+transport/OS/durable-state glue named above.

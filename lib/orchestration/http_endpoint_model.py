@@ -7,8 +7,6 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True, slots=True)
 class OrchestrationHttpEndpoint:
-    """Stable public identity of one orchestration HTTP operation."""
-
     route: str
     method: str
     response_contract: str
@@ -22,40 +20,26 @@ class OrchestrationHttpEndpoint:
     write_contract_arg: int | None = None
 
     @property
-    def query_fields(self) -> tuple[str, ...]:
-        return tuple(field for field, _index in self.query_args)
+    def query_fields(self) -> tuple[str, ...]: return tuple(f for f, _ in self.query_args)
 
     @property
-    def path_fields(self) -> tuple[str, ...]:
-        return tuple(field for field, _index in self.path_args)
+    def path_fields(self) -> tuple[str, ...]: return tuple(f for f, _ in self.path_args)
 
     def as_dict(self) -> dict[str, object]:
         result: dict[str, object] = {
-            'route': self.route,
-            'method': self.method,
-            'responseContract': self.response_contract,
+            'route': self.route, 'method': self.method, 'responseContract': self.response_contract,
         }
-        optional_mappings = (
-            ('pathArgs', self.path_args),
-            ('queryArgs', self.query_args),
-            ('bodyArgs', self.body_args),
-        )
-        for field, value in optional_mappings:
-            if value:
-                result[field] = dict(value)
-        optional_scalars = (
-            ('bodyArg', self.body_arg),
-            ('requestOptionsArg', self.request_options_arg),
-        )
-        for field, value in optional_scalars:
-            if value is not None:
-                result[field] = value
+        for key, val in (('pathArgs', self.path_args), ('queryArgs', self.query_args), ('bodyArgs', self.body_args)):
+            if val:
+                result[key] = dict(val)
+        for key, val in (
+            ('bodyArg', self.body_arg), ('requestOptionsArg', self.request_options_arg),
+            ('writeVersionArg', self.write_version_arg), ('writeContractArg', self.write_contract_arg),
+        ):
+            if val is not None:
+                result[key] = val
         if self.write_operation:
             result['writeOperation'] = self.write_operation
-        if self.write_version_arg is not None:
-            result['writeVersionArg'] = self.write_version_arg
-        if self.write_contract_arg is not None:
-            result['writeContractArg'] = self.write_contract_arg
         return result
 
 

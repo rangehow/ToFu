@@ -1073,12 +1073,16 @@ pub fn validate_create_attempt_request(
             "humanResponse is only valid for answer_guidance".to_owned(),
         ));
     }
+    let setup = plan_create_attempt_setup(&operation, false);
     Ok(json!({
         "mode": "standard",
         "commandId": command_id,
         "operation": operation,
         "discardLaterTurnIds": discard_later_turn_ids,
         "humanResponse": human_response.cloned().unwrap_or(Value::Null),
+        "dropConfigKeys": setup["dropConfigKeys"],
+        "needsModelSwitch": setup["needsModelSwitch"],
+        "needsAnswerGuidance": setup["needsAnswerGuidance"],
     }))
 }
 
@@ -1121,6 +1125,19 @@ pub fn validate_answer_guidance_turn(
     }))
 }
 
+/// Extract authoritative plan fields (`proposedPlan`, `planExecution`) from a projection.
+pub fn extract_preserved_plan_fields(current_projection: Option<&Value>) -> Map<String, Value> {
+    let mut preserved = Map::new();
+    if let Some(cp) = current_projection.and_then(Value::as_object) {
+        for field in ["proposedPlan", "planExecution"] {
+            if let Some(v) = cp.get(field).filter(|v| v.is_object()) {
+                preserved.insert(field.to_owned(), v.clone());
+            }
+        }
+    }
+    preserved
+}
+
 /// Validate `update_turn` request parameters and collect authoritative plan fields to preserve.
 pub fn validate_update_turn_request(
     body: &Map<String, Value>,
@@ -1139,15 +1156,9 @@ pub fn validate_update_turn_request(
             "projection object required".to_owned(),
         ));
     }
-    let mut preserved = Map::new();
-    if let Some(cp) = current_projection.and_then(Value::as_object) {
-        for field in ["proposedPlan", "planExecution"] {
-            if let Some(v) = cp.get(field).filter(|v| v.is_object()) {
-                preserved.insert(field.to_owned(), v.clone());
-            }
-        }
-    }
-    Ok(json!({"preservedPlanFields": Value::Object(preserved)}))
+    Ok(
+        json!({"preservedPlanFields": Value::Object(extract_preserved_plan_fields(current_projection))}),
+    )
 }
 
 /// Prepare steer/queue delivery metadata for `_deliver_while_running`.
@@ -1426,6 +1437,716 @@ pub fn validate_create_turn_guards(
     }))
 }
 
+/// Host-local file-change check matching `lib.project_mod.receipts.is_host_file_change`.
+pub fn is_host_file_change(entry: &Value) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    let src_ok = match obj.get("source") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s == "local",
+        _ => false,
+    };
+    let root = match obj.get("rootPath") {
+        Some(Value::String(s)) => s.as_str(),
+        _ => "",
+    };
+    src_ok && !root.starts_with("remote:")
+}
+
+/// Local undo availability matching `lib.conversation_sync.file_change_policy.local_undo_available`.
+pub fn local_undo_available(files: &Value, truncated: bool) -> bool {
+    if truncated {
+        return false;
+    }
+    let Some(arr) = files.as_array() else {
+        return false;
+    };
+    if arr.is_empty() {
+        return false;
+    }
+    arr.iter().all(|row| {
+        is_host_file_change(row)
+            && row
+                .as_object()
+                .is_some_and(|o| o.get("undoAvailable") != Some(&Value::Bool(false)))
+    })
+}
+
+/// Pure text check for `_owes_input_translation`.
+pub fn owes_input_translation_text(projection: &Value) -> bool {
+    let Some(obj) = projection.as_object() else {
+        return false;
+    };
+    if is_truthy(obj.get("_translateDone")) {
+        return false;
+    }
+    obj.get("content")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Build `make_envelope` arguments for `attempt_start_error_envelope`.
+pub fn build_attempt_start_error_spec(
+    cause_detail: Option<&str>,
+    cause_hint: Option<&str>,
+    raw_error: Option<&str>,
+) -> Value {
+    match cause_detail {
+        None => json!({
+            "errorType": "task_start_failed",
+            "kwargs": {
+                "detail": "The durable attempt was created, but no executor task started.",
+                "context": "turn-start",
+                "source": "conversation-turn-command",
+            }
+        }),
+        Some(detail) => json!({
+            "errorType": "task_start_failed",
+            "kwargs": {
+                "detail": format!("The durable attempt was created, but no executor task started: {detail}"),
+                "context": "turn-start",
+                "source": "conversation-turn-command",
+                "raw": raw_error.unwrap_or(""),
+                "hint": cause_hint.map(Value::from).unwrap_or(Value::Null),
+            }
+        }),
+    }
+}
+
+/// Plan `restore_accepted_attempt_config` stamping, binding verification, and resume flags.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_restore_accepted_attempt(
+    accepted_config: &Map<String, Value>,
+    turn: &Map<String, Value>,
+    attempt: &Map<String, Value>,
+    user_id: &Value,
+    binding: Option<&[Value]>,
+    pause_causes: &[String],
+    has_checkpoint_modified_file_list: bool,
+) -> Result<Value, String> {
+    let op = attempt
+        .get("operation")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if let Some(b) = binding {
+        let expected = [
+            attempt
+                .get("conversationId")
+                .cloned()
+                .unwrap_or(Value::Null),
+            attempt.get("turnId").cloned().unwrap_or(Value::Null),
+            attempt.get("attemptId").cloned().unwrap_or(Value::Null),
+        ];
+        if b.len() != 3 || b != expected {
+            return Err("Detect command references a different accepted attempt".to_owned());
+        }
+    }
+    let stamped = assemble_restored_attempt_config(accepted_config, turn, attempt, user_id);
+    let is_resume_op = matches!(op, "continue" | "checkpoint_resume" | "answer_guidance");
+    let cause = turn
+        .get("settlement")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("cause"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let needs_repeatable_cut =
+        matches!(op, "continue" | "checkpoint_resume") && pause_causes.iter().any(|c| c == cause);
+    Ok(json!({
+        "stamped": Value::Object(stamped),
+        "needsRepeatableCut": needs_repeatable_cut,
+        "needsResumeDigest": is_resume_op,
+        "needsJournalFileCarry": is_resume_op && !has_checkpoint_modified_file_list,
+    }))
+}
+
+/// Assemble `create_turn_pair` kwargs for `create_turn` or `_deliver_while_running`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_create_turn_pair_args(
+    data: &Map<String, Value>,
+    command_id: &str,
+    output_actor: &str,
+    output_kind: &str,
+    strict_lane: bool,
+    request_started_at: f64,
+    trusted_usage_recovery_revision: Option<i64>,
+    expected_conversation_revision: Option<i64>,
+    conversation_defaults: Option<&Value>,
+    queue_binding: Option<&Value>,
+) -> Value {
+    let lane_id = data
+        .get("laneId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main");
+    let run_id = data.get("runId").and_then(Value::as_str).unwrap_or("");
+    let input_actor = data
+        .get("inputActor")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("human");
+    let input_kind = data
+        .get("inputKind")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("input");
+    let mut kwargs = Map::new();
+    kwargs.insert(
+        "command_id".to_owned(),
+        Value::String(command_id.to_owned()),
+    );
+    kwargs.insert("lane_id".to_owned(), Value::String(lane_id.to_owned()));
+    kwargs.insert(
+        "parent_turn_id".to_owned(),
+        data.get("parentTurnId").cloned().unwrap_or(Value::Null),
+    );
+    kwargs.insert("kind".to_owned(), Value::String(output_kind.to_owned()));
+    kwargs.insert(
+        "output_actor".to_owned(),
+        Value::String(output_actor.to_owned()),
+    );
+    kwargs.insert("run_id".to_owned(), Value::String(run_id.to_owned()));
+    kwargs.insert(
+        "input_actor".to_owned(),
+        Value::String(input_actor.to_owned()),
+    );
+    kwargs.insert(
+        "input_kind".to_owned(),
+        Value::String(input_kind.to_owned()),
+    );
+    kwargs.insert(
+        "conversation_defaults".to_owned(),
+        conversation_defaults.cloned().unwrap_or(Value::Null),
+    );
+    kwargs.insert(
+        "dispatch_mode".to_owned(),
+        Value::String(crate::dispatch_contract::CONVERSATION_EXECUTOR_DISPATCH_MODE.to_owned()),
+    );
+    kwargs.insert(
+        "input_presentation_id".to_owned(),
+        Value::String(format!("{command_id}:input")),
+    );
+    kwargs.insert(
+        "output_presentation_id".to_owned(),
+        Value::String(format!("{command_id}:output")),
+    );
+    if let Some(qb) = queue_binding {
+        kwargs.insert("queue_binding".to_owned(), qb.clone());
+    } else {
+        kwargs.insert(
+            "require_parent_is_lane_tail".to_owned(),
+            Value::Bool(is_truthy(data.get("requireParentIsLaneTail"))),
+        );
+        kwargs.insert(
+            "expected_parent_projection_revision".to_owned(),
+            trusted_usage_recovery_revision
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+        );
+        kwargs.insert(
+            "expected_conversation_revision".to_owned(),
+            expected_conversation_revision
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+        );
+        kwargs.insert(
+            "require_parent_not_stopped".to_owned(),
+            Value::Bool(is_truthy(data.get("requireParentNotStopped"))),
+        );
+        kwargs.insert("require_lane_idle".to_owned(), Value::Bool(strict_lane));
+        kwargs.insert(
+            "reject_if_human_queued".to_owned(),
+            Value::Bool(strict_lane),
+        );
+    }
+    let dispatch_patch = durable_dispatch_config(&Map::new(), request_started_at);
+    json!({
+        "kwargs": Value::Object(kwargs),
+        "dispatchPatch": Value::Object(dispatch_patch),
+    })
+}
+
+/// Plan `create_attempt` config cleanup, operation flags, and live-guidance shaping.
+pub fn plan_create_attempt_setup(operation: &str, auto_translate: bool) -> Value {
+    let is_resume_op = matches!(
+        operation,
+        "continue" | "checkpoint_resume" | "answer_guidance"
+    );
+    json!({
+        "dropConfigKeys": [
+            "_goalRecoverySourceRunId",
+            "_goalRecoveryAbortAfterTs",
+            ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
+            "_deferredInputTranslation",
+        ],
+        "needsModelSwitch": is_resume_op,
+        "needsAnswerGuidance": operation == "answer_guidance",
+        "setDeferredTranslation": auto_translate,
+    })
+}
+
+/// Validate `mutate_turn_file_changes` inputs and plan the transition in one pass.
+pub fn plan_file_changes_command(
+    operation: &str,
+    body: &Map<String, Value>,
+    turn: &Map<String, Value>,
+    local_undo_override: Option<bool>,
+) -> Value {
+    if operation != "undo" && operation != "redo" {
+        return json!({"ok": false, "kind": "value_error", "message": "invalid file changes operation"});
+    }
+    let command_id = body.get("commandId").and_then(Value::as_str).unwrap_or("");
+    if command_id.is_empty() {
+        return json!({"ok": false, "kind": "bad_request", "field": "commandId", "message": "commandId required"});
+    }
+    if body
+        .get("expectedProjectionRevision")
+        .is_none_or(Value::is_null)
+    {
+        return json!({"ok": false, "kind": "bad_request", "field": "expectedProjectionRevision", "message": "expectedProjectionRevision required"});
+    }
+    let local_undo_ok = local_undo_override.unwrap_or_else(|| {
+        turn.get("projection")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("fileChanges"))
+            .and_then(Value::as_object)
+            .is_some_and(|fc| {
+                let truncated = is_truthy(fc.get("truncated"));
+                fc.get("files")
+                    .is_some_and(|files| local_undo_available(files, truncated))
+            })
+    });
+    match plan_file_changes_transition(operation, command_id, turn, local_undo_ok) {
+        Ok(plan) => json!({
+            "ok": true,
+            "commandId": command_id,
+            "plan": plan,
+            "currentAttemptId": turn.get("currentAttemptId").and_then(Value::as_str).unwrap_or(""),
+        }),
+        Err((kind, msg)) => json!({"ok": false, "kind": kind, "message": msg}),
+    }
+}
+
+/// Validate and normalize `create_lane` request body.
+pub fn validate_create_lane_request(body: &Map<String, Value>) -> Result<Value, (String, String)> {
+    let expected = body.get("expectedProjectionRevision");
+    if expected.is_none() || expected.is_some_and(Value::is_null) {
+        return Err((
+            "expectedProjectionRevision".to_owned(),
+            "expectedProjectionRevision required".to_owned(),
+        ));
+    }
+    let str_or = |k: &str, default: &str| -> String {
+        body.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default)
+            .to_owned()
+    };
+    Ok(json!({
+        "title": str_or("title", "Branch"),
+        "anchor_text": str_or("anchorText", ""),
+        "parent_selection": str_or("parentSelection", ""),
+        "kind": str_or("kind", "branch"),
+        "expected_projection_revision": expected.and_then(Value::as_i64).unwrap_or(0),
+    }))
+}
+
+/// Plan `_start_accepted_attempt`: verify `_needsStart` / `attemptId` and clamp goal-recovery abort floor.
+pub fn plan_attempt_start(
+    result: &Map<String, Value>,
+    request_config: &Map<String, Value>,
+    abort_after_ts: Option<f64>,
+    now_ts: f64,
+) -> Result<Value, String> {
+    if !is_truthy(result.get("_needsStart")) {
+        return Ok(json!({"active": false}));
+    }
+    let attempt_id = result
+        .get("attempt")
+        .and_then(Value::as_object)
+        .and_then(|a| a.get("attemptId"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if attempt_id.is_empty() {
+        return Err("Accepted attempt is missing its identity".to_owned());
+    }
+    let mut abort_ts = abort_after_ts;
+    if is_truthy(request_config.get("_goalRecoverySourceRunId")) {
+        if let Some(goal_ts) = request_config
+            .get("_goalRecoveryAbortAfterTs")
+            .and_then(Value::as_f64)
+            .filter(|v| *v != 0.0)
+        {
+            abort_ts = Some(abort_ts.unwrap_or(now_ts).min(goal_ts));
+        }
+    }
+    let conv_id = result
+        .get("turn")
+        .and_then(Value::as_object)
+        .and_then(|t| t.get("conversationId"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Ok(json!({
+        "active": true,
+        "attemptId": attempt_id,
+        "conversationId": conv_id,
+        "abortAfterTs": abort_ts,
+    }))
+}
+
+/// Shape committed or idempotent-replay steer response payload.
+pub fn build_steer_response(
+    committed: Option<&Map<String, Value>>,
+    command_id: &str,
+    block_id: &str,
+    conversation_id: &str,
+    already_committed: bool,
+    fallback_revision: Option<i64>,
+) -> Value {
+    let mut out = Map::new();
+    out.insert("steered".to_owned(), Value::Bool(true));
+    if let Some(c) = committed {
+        if already_committed {
+            out.insert("idempotentReplay".to_owned(), Value::Bool(true));
+        }
+        let inj = c
+            .get("injectionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(command_id);
+        out.insert("injectionId".to_owned(), Value::String(inj.to_owned()));
+        out.insert(
+            "blockId".to_owned(),
+            c.get("blockId").cloned().unwrap_or(Value::Null),
+        );
+        out.insert(
+            "conversationId".to_owned(),
+            Value::String(conversation_id.to_owned()),
+        );
+        out.insert(
+            "conversationRevision".to_owned(),
+            c.get("conversationRevision")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        if let Some(turn) = c.get("turn").filter(|v| !v.is_null()) {
+            out.insert("latestTurn".to_owned(), turn.clone());
+        }
+    } else {
+        out.insert("idempotentReplay".to_owned(), Value::Bool(true));
+        out.insert(
+            "injectionId".to_owned(),
+            Value::String(command_id.to_owned()),
+        );
+        out.insert("blockId".to_owned(), Value::String(block_id.to_owned()));
+        out.insert(
+            "conversationId".to_owned(),
+            Value::String(conversation_id.to_owned()),
+        );
+        out.insert(
+            "conversationRevision".to_owned(),
+            fallback_revision.map(Value::from).unwrap_or(Value::Null),
+        );
+    }
+    Value::Object(out)
+}
+
+/// Plan task-start preparation policy, abort markers, autopilot drop, external runtime refusal,
+/// and model-switch fallback event/task fields.
+pub fn plan_task_start_preparation(
+    config: &Map<String, Value>,
+    aborted: bool,
+    external_runtime: bool,
+    has_flow_entry: bool,
+    now_ts: f64,
+    flow_selected_override: Option<bool>,
+) -> Value {
+    let pol = resolve_task_start_policy(config);
+    let flow_selected = pol
+        .get("flowSelected")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let effective_flow_selected = flow_selected_override.unwrap_or(flow_selected);
+    let drop_autopilot = pol
+        .get("dropAutopilot")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let announce_switch = pol
+        .get("announceSwitch")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let abort_updates = if aborted {
+        json!({
+            "aborted": true,
+            "_abort_timestamp": now_ts,
+            "_abort_reason": "send_abort_race",
+        })
+    } else {
+        json!({})
+    };
+    let ext_err = if external_runtime && has_flow_entry {
+        json!({
+            "code": "external_runtime_interactive_only",
+            "message": "Antigravity (本机 CLI) 仅支持交互式普通对话，不支持工作流或 Goal Mode。",
+            "hint": "请切换为标准对话模式，或改选模型路由中的 API 模型。\nAntigravity local CLI supports interactive standard chat turns only.",
+        })
+    } else {
+        Value::Null
+    };
+    let (fallback_task_updates, fallback_event_kwargs) = if announce_switch {
+        let from = pol.get("switchFrom").and_then(Value::as_str).unwrap_or("");
+        let to = pol.get("switchTo").and_then(Value::as_str).unwrap_or("");
+        (
+            json!({
+                "_fallback_from": from,
+                "_fallback_model": to,
+                "_fallback_kind": "user_switch",
+                "_fallback_reason": "",
+            }),
+            json!({
+                "fallbackModel": to,
+                "fallbackFrom": from,
+                "fallbackKind": "user_switch",
+                "fallbackReason": "",
+            }),
+        )
+    } else {
+        (Value::Null, Value::Null)
+    };
+    let flow_task_updates = if has_flow_entry {
+        let mut m = Map::new();
+        m.insert("flow_mode".to_owned(), Value::Bool(true));
+        m.insert("_flow_managed".to_owned(), Value::Bool(true));
+        m.insert(
+            "_flow_phase".to_owned(),
+            Value::String("working".to_owned()),
+        );
+        m.insert("_flow_iteration".to_owned(), Value::from(0));
+        if effective_flow_selected {
+            m.insert(
+                "_flow_projection".to_owned(),
+                Value::String("flow".to_owned()),
+            );
+        }
+        Value::Object(m)
+    } else {
+        json!({})
+    };
+    json!({
+        "flowSelected": flow_selected,
+        "dropAutopilot": drop_autopilot,
+        "abortTaskUpdates": abort_updates,
+        "externalRuntimeError": ext_err,
+        "fallbackTaskUpdates": fallback_task_updates,
+        "fallbackEventKwargs": fallback_event_kwargs,
+        "flowTaskUpdates": flow_task_updates,
+    })
+}
+
+/// Assemble `execute_plan` `create_turn_pair` kwargs and dispatch config.
+pub fn plan_execute_plan_turn_args(
+    source: &Map<String, Value>,
+    command_id: &str,
+    turn_id: &str,
+    handoff: &Value,
+    request_started_at: f64,
+) -> Value {
+    let lane_id = source
+        .get("laneId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main");
+    let dispatch_patch = durable_dispatch_config(&Map::new(), request_started_at);
+    json!({
+        "dispatchPatch": Value::Object(dispatch_patch),
+        "kwargs": {
+            "command_id": command_id,
+            "input_projection": {"content": "", "planExecution": handoff},
+            "lane_id": lane_id,
+            "parent_turn_id": turn_id,
+            "kind": "plan_execution_result",
+            "output_actor": "assistant",
+            "input_actor": "human",
+            "input_kind": "plan_execution",
+            "require_parent_is_lane_tail": true,
+            "conversation_defaults": {
+                "settings": {
+                    "planMode": false,
+                    "autopilotEnabled": false,
+                    "activeFlow": "",
+                    "imageGenMode": false,
+                }
+            },
+            "dispatch_mode": crate::dispatch_contract::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+        }
+    })
+}
+
+/// Consolidated Phase-2 planner for `create_turn`: validates guards, prepares
+/// conversation defaults, resolves output identity, and builds `create_turn_pair` kwargs.
+pub fn plan_create_turn_phase2(p: &Map<String, Value>) -> Result<Value, String> {
+    let data = p
+        .get("data")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "missing data".to_owned())?;
+    let config_probe = p
+        .get("config")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "missing config".to_owned())?;
+    let command_id = p.get("command_id").and_then(Value::as_str).unwrap_or("");
+    let request_started_at = p
+        .get("request_started_at")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let guards = validate_create_turn_guards(
+        config_probe.get("autopilot") == Some(&Value::Bool(true)),
+        p.get("input_has_goal_continuation")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        request_started_at,
+        p.get("trusted_goal_objective").and_then(Value::as_str),
+        p.get("trusted_goal_recovery_source")
+            .and_then(Value::as_str),
+        p.get("trusted_goal_recovery_abort_after")
+            .and_then(Value::as_f64),
+        p.get("trusted_review_source_present")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        p.get("trusted_dispatch_grant_created_at")
+            .and_then(Value::as_f64),
+        p.get("trusted_usage_recovery_revision")
+            .is_some_and(|v| !v.is_null()),
+    )?;
+    let private_keys: BTreeSet<String> = p
+        .get("private_setting_keys")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let plan_mode = p.get("plan_mode").and_then(Value::as_bool).unwrap_or(false);
+    let defaults = prepare_create_turn_defaults(
+        p.get("raw_defaults").filter(|v| !v.is_null()),
+        config_probe,
+        p.get("raw_message").filter(|v| !v.is_null()),
+        plan_mode,
+        &private_keys,
+    );
+    let output_actor = p
+        .get("output_actor_override")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            data.get("actor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("assistant");
+    let output_kind = p
+        .get("output_kind_override")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            data.get("kind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("reply");
+    let strict_lane = guards
+        .get("strictLane")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let pair = plan_create_turn_pair_args(
+        data,
+        command_id,
+        output_actor,
+        output_kind,
+        strict_lane,
+        request_started_at,
+        p.get("trusted_usage_recovery_revision")
+            .and_then(Value::as_i64),
+        p.get("expected_conversation_revision")
+            .and_then(Value::as_i64),
+        None,
+        None,
+    );
+    Ok(json!({
+        "guards": guards,
+        "conversationDefaults": defaults.map(Value::Object).unwrap_or(Value::Null),
+        "outputActor": output_actor,
+        "outputKind": output_kind,
+        "pairKwargs": pair["kwargs"],
+        "dispatchPatch": pair["dispatchPatch"],
+    }))
+}
+
+/// Consolidated queued-delivery planner combining `build_queue_binding_payload`
+/// and `plan_create_turn_pair_args` for `_deliver_while_running`.
+pub fn plan_queued_delivery(p: &Map<String, Value>) -> Result<Value, String> {
+    let data = p
+        .get("data")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "missing data".to_owned())?;
+    let qb = build_queue_binding_payload(
+        p.get("raw_message").unwrap_or(&Value::Null),
+        p.get("input_projection").unwrap_or(&Value::Null),
+        p.get("steer_fallback_reason")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        p.get("trusted_goal_objective")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        p.get("kind_goal").and_then(Value::as_str).unwrap_or(""),
+        p.get("kind_real").and_then(Value::as_str).unwrap_or(""),
+        p.get("queue_id").and_then(Value::as_str).unwrap_or(""),
+        p.get("now_ms").and_then(Value::as_i64).unwrap_or(0),
+    );
+    Ok(plan_create_turn_pair_args(
+        data,
+        p.get("command_id").and_then(Value::as_str).unwrap_or(""),
+        p.get("output_actor")
+            .and_then(Value::as_str)
+            .unwrap_or("assistant"),
+        p.get("output_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("reply"),
+        false,
+        p.get("request_started_at")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+        None,
+        None,
+        p.get("conversation_defaults").filter(|v| !v.is_null()),
+        Some(&qb),
+    ))
+}
+
+/// Build `timing_identity` and `read_task` shell for `start_conversation_attempt_executor`.
+pub fn plan_task_start_context(
+    conv_id: &str,
+    turn_id: Option<&Value>,
+    attempt_id: Option<&Value>,
+    owner_user_id: i64,
+) -> Value {
+    let att_str = attempt_id.and_then(Value::as_str).unwrap_or("");
+    json!({
+        "timingIdentity": {
+            "conversation_id": conv_id,
+            "turn_id": turn_id.cloned().unwrap_or(Value::Null),
+            "attempt_id": attempt_id.cloned().unwrap_or(Value::Null),
+            "user_id": owner_user_id,
+        },
+        "readTask": {
+            "id": format!("conversation-context:{att_str}"),
+            "convId": conv_id,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1501,5 +2222,175 @@ mod tests {
         assert_eq!(prep["active"], true);
         assert_eq!(prep["steerText"], "> q1\n\ndo it");
         assert_eq!(prep["blockId"], "injection:user-steer:cmd-9");
+    }
+
+    #[test]
+    fn local_undo_and_task_start_planners_match_contract() {
+        assert!(local_undo_available(
+            &json!([{"path": "a", "undoAvailable": 0}]),
+            false
+        ));
+        assert!(!local_undo_available(
+            &json!([{"path": "a", "undoAvailable": false}]),
+            false
+        ));
+        assert!(!local_undo_available(
+            &json!([{"path": "a", "source": "remote"}]),
+            false
+        ));
+        assert!(!local_undo_available(
+            &json!([{"path": "a", "rootPath": "remote:x"}]),
+            false
+        ));
+        assert!(!local_undo_available(&json!([{"path": "a"}]), true));
+        assert!(!local_undo_available(&json!([]), false));
+
+        assert!(owes_input_translation_text(&json!({"content": "hi"})));
+        assert!(!owes_input_translation_text(
+            &json!({"content": "hi", "_translateDone": true})
+        ));
+        assert!(!owes_input_translation_text(&json!({"content": "   "})));
+
+        let err_spec = build_attempt_start_error_spec(Some("timeout"), Some("retry"), Some("raw"));
+        assert_eq!(err_spec["errorType"], "task_start_failed");
+        assert_eq!(err_spec["kwargs"]["hint"], "retry");
+        let err_no_hint = build_attempt_start_error_spec(Some("boom"), None, Some("raw"));
+        assert!(err_no_hint["kwargs"]["hint"].is_null());
+
+        let start = plan_attempt_start(
+            json!({"_needsStart": true, "turn": {"conversationId": "c1"}, "attempt": {"attemptId": "a1"}}).as_object().unwrap(),
+            json!({"_goalRecoverySourceRunId": "r1", "_goalRecoveryAbortAfterTs": 50.0}).as_object().unwrap(),
+            Some(100.0),
+            120.0,
+        ).unwrap();
+        assert_eq!(start["active"], true);
+        assert_eq!(start["abortAfterTs"], 50.0);
+
+        let prep = plan_task_start_preparation(
+            json!({"flowId": "f1", "autopilot": true, "_resumeModelSwitchFrom": "old", "model": "new"}).as_object().unwrap(),
+            true,
+            true,
+            true,
+            10.5,
+            None,
+        );
+        assert_eq!(prep["flowSelected"], true);
+        assert_eq!(prep["dropAutopilot"], true);
+        assert_eq!(prep["abortTaskUpdates"]["_abort_reason"], "send_abort_race");
+        assert_eq!(
+            prep["externalRuntimeError"]["code"],
+            "external_runtime_interactive_only"
+        );
+        assert_eq!(prep["fallbackEventKwargs"]["fallbackFrom"], "old");
+        assert_eq!(prep["flowTaskUpdates"]["_flow_projection"], "flow");
+        let prep_override = plan_task_start_preparation(
+            json!({"flowId": "f1"}).as_object().unwrap(),
+            false,
+            false,
+            true,
+            1.0,
+            Some(false),
+        );
+        assert!(prep_override["flowTaskUpdates"]
+            .get("_flow_projection")
+            .is_none());
+
+        let lane = validate_create_lane_request(
+            json!({"expectedProjectionRevision": 4, "title": ""})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lane["title"], "Branch");
+        assert_eq!(lane["expected_projection_revision"], 4);
+
+        let restore = plan_restore_accepted_attempt(
+            json!({}).as_object().unwrap(),
+            json!({"turnId": "t1", "actor": "assistant", "kind": "reply", "settlement": {"cause": "restart_recovery"}}).as_object().unwrap(),
+            json!({"conversationId": "c1", "turnId": "t1", "attemptId": "a1", "operation": "continue"}).as_object().unwrap(),
+            &json!(7),
+            Some(&[json!("c1"), json!("t1"), json!("a1")]),
+            &["restart_recovery".to_owned()],
+            false,
+        ).unwrap();
+        assert_eq!(restore["needsRepeatableCut"], true);
+        assert_eq!(restore["needsResumeDigest"], true);
+        assert_eq!(restore["needsJournalFileCarry"], true);
+
+        let steer = build_steer_response(None, "cmd1", "blk1", "c1", true, Some(9));
+        assert_eq!(steer["steered"], true);
+        assert_eq!(steer["idempotentReplay"], true);
+        assert_eq!(steer["conversationRevision"], 9);
+    }
+
+    #[test]
+    fn phase2_planners_and_preserved_plan_fields() {
+        let p2 = plan_create_turn_phase2(
+            json!({
+                "data": {"laneId": "main", "actor": "assistant", "kind": "reply"},
+                "config": {"autopilot": true},
+                "command_id": "cmd-2",
+                "request_started_at": 100.0,
+                "input_has_goal_continuation": true,
+                "trusted_goal_objective": "ship it",
+                "trusted_goal_recovery_source": "run-1",
+                "trusted_goal_recovery_abort_after": 80.0,
+                "raw_defaults": {"settings": {"theme": "dark", "_secret": 1}},
+                "private_setting_keys": ["_secret"],
+                "output_actor_override": "planner",
+                "output_kind_override": "plan",
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p2["guards"]["cancellationStartedAt"], 80.0);
+        assert_eq!(p2["guards"]["strictLane"], true);
+        assert_eq!(p2["outputActor"], "planner");
+        assert_eq!(p2["outputKind"], "plan");
+        assert_eq!(p2["pairKwargs"]["command_id"], "cmd-2");
+        assert_eq!(p2["pairKwargs"]["require_lane_idle"], true);
+        assert!(p2["conversationDefaults"]["settings"]
+            .get("_secret")
+            .is_none());
+
+        let qd = plan_queued_delivery(
+            json!({
+                "data": {"laneId": "branch-1"},
+                "raw_message": {"text": "next"},
+                "input_projection": {"content": "next", "_goalContinuation": true},
+                "steer_fallback_reason": "inbox_tombstoned",
+                "trusted_goal_objective": true,
+                "kind_goal": "goal_continuation",
+                "kind_real": "real",
+                "queue_id": "q-1",
+                "now_ms": 1234,
+                "command_id": "cmd-q",
+                "output_actor": "assistant",
+                "output_kind": "reply",
+                "request_started_at": 10.0,
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(qd["kwargs"]["queue_binding"]["kind"], "goal_continuation");
+        assert_eq!(
+            qd["kwargs"]["queue_binding"]["message"]["_steerFallback"],
+            true
+        );
+
+        let ctx = plan_task_start_context("c1", Some(&json!("t1")), Some(&json!("a1")), 7);
+        assert_eq!(ctx["timingIdentity"]["user_id"], 7);
+        assert_eq!(ctx["readTask"]["id"], "conversation-context:a1");
+
+        let preserved = extract_preserved_plan_fields(Some(&json!({
+            "proposedPlan": {"id": "p1"},
+            "planExecution": {"status": "ok"},
+            "other": 1
+        })));
+        assert_eq!(preserved.len(), 2);
+        assert!(preserved.contains_key("proposedPlan"));
+        assert!(preserved.contains_key("planExecution"));
     }
 }

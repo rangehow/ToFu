@@ -557,6 +557,24 @@ pub fn browser_tool_domain_from_tabs(tabs: &Value, tab_id: Option<&Value>) -> St
         .unwrap_or_default()
 }
 
+pub fn devtools_source_url(fn_name: &str, fn_args: Option<&Value>) -> Option<String> {
+    if fn_name != "browser_devtools" {
+        return None;
+    }
+    let m = fn_args.and_then(Value::as_object)?;
+    let raw = val_to_str(m.get("source_url").or_else(|| m.get("sourceUrl")));
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = crate::url_util::PyUrlSplit::parse(trimmed).ok()?;
+    if matches!(parsed.scheme.as_str(), "http" | "https") {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
 /// SiteScope check (`lib/browser/site_scope.py`).
 pub fn check_site_scope(
     url: &str,
@@ -591,6 +609,48 @@ pub fn check_site_scope(
         false,
         Some(json!({ "domain": host })),
     ))
+}
+
+pub fn plan_tool_access_precheck(
+    fn_name: &str,
+    fn_args: Option<&Value>,
+    owner_user_id: &str,
+    resolved_client: &str,
+    client_owner: &str,
+) -> Result<Value, BrowserError> {
+    let owner = owner_user_id.trim();
+    if !crate::dispatch::validate_dispatch_owner(owner) {
+        return Err(BrowserError::access_denied(
+            "Browser tool requires an authenticated owner",
+        ));
+    }
+    if !resolved_client.is_empty() && client_owner != owner {
+        return Err(BrowserError::access_denied(
+            "Browser client is not connected for this user",
+        ));
+    }
+    if matches!(
+        fn_name,
+        "browser_list_tabs" | "browser_close_tab" | "browser_site"
+    ) {
+        return Ok(json!({"action": "skip"}));
+    }
+    let requires_write = browser_tool_requires_write(fn_name, fn_args);
+    if resolved_client.is_empty() {
+        if requires_write {
+            return Err(BrowserError::write_auth_required(
+                "unknown-domain",
+                "",
+                "",
+            ));
+        }
+        return Ok(json!({"action": "skip"}));
+    }
+    Ok(json!({
+        "action": "check",
+        "requires_write": requires_write,
+        "source_url": devtools_source_url(fn_name, fn_args),
+    }))
 }
 
 #[cfg(test)]
@@ -638,5 +698,21 @@ mod tests {
         ));
         assert!(browser_tool_requires_write("browser_click", None));
         assert!(!browser_tool_requires_write("browser_read_page", None));
+        assert_eq!(
+            plan_tool_access_precheck("browser_list_tabs", None, "41", "c1", "41").unwrap()
+                ["action"],
+            "skip"
+        );
+        assert!(plan_tool_access_precheck("browser_click", None, "41", "c1", "99").is_err());
+        let chk = plan_tool_access_precheck(
+            "browser_devtools",
+            Some(&json!({"action": "evaluate", "sourceUrl": "https://a.test/app.js"})),
+            "41",
+            "c1",
+            "41",
+        )
+        .unwrap();
+        assert_eq!(chk["requires_write"], true);
+        assert_eq!(chk["source_url"], "https://a.test/app.js");
     }
 }

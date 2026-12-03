@@ -1,6 +1,7 @@
 """Daily matrix maintenance: shared probe lane, fresh evidence, one owner CAS.
 
-Automated recommendation application delegates to pure Rust via ``_rust_bridge``.
+Automated recommendation application and bundle filtering delegate to pure Rust
+via ``_rust_bridge``.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from lib.provider import provider_probe as probe
 
 from .domain import ModelRoutingError
 from .probe_identity import reconcile_probe_identities
-from .probe_plan import matrix_probe_plan, provider_bundle
+from .probe_plan import matrix_probe_plan
 from .repository import ModelRoutingRepository, OwnerBoundary
 
 DAILY_PROBE_MAX_RUNTIME = 1800
@@ -24,12 +25,14 @@ DAILY_PROBE_MAX_RUNTIME = 1800
 
 def apply_recommendations(document, bundle, snapshot):
     """Apply only positive, complete observations to automated authorization."""
-    res = _rust_call(
-        "apply_recommendations",
-        {"document": document, "bundle": bundle, "snapshot": snapshot},
-    )
+    res = _rust_call("apply_recommendations", {"document": document, "bundle": bundle, "snapshot": snapshot})
     _sync_doc(document, res["document"])
     return int(res["count"])
+
+
+def _check_deadline(deadline: float, cancel_event) -> None:
+    if time.monotonic() >= deadline or (cancel_event and cancel_event.is_set()):
+        raise TimeoutError("daily probe cancelled or timed out")
 
 
 def run_daily_probe(
@@ -51,19 +54,8 @@ def run_daily_probe(
     authority = repository.get(boundary)
     document = copy.deepcopy(authority.document)
     changed = completed = total_cells = identities = 0
-    for provider in document["providers"]:
-        if time.monotonic() >= deadline or (cancel_event and cancel_event.is_set()):
-            raise TimeoutError("daily probe cancelled or timed out")
-        bundle = provider_bundle(document, provider["provider_id"])
-        if not bundle["provider_access"] or not bundle["provider_access"].get(
-            "enabled", True
-        ):
-            continue
-        if (
-            not any(row.get("enabled", True) for row in bundle["credentials"])
-            or not bundle["offerings"]
-        ):
-            continue
+    for bundle in _rust_call("daily_probe_bundles", {"document": document}):
+        _check_deadline(deadline, cancel_event)
         try:
             plan = matrix_probe_plan(repository, boundary, bundle)
         except ModelRoutingError as exc:
@@ -71,44 +63,28 @@ def run_daily_probe(
                 continue
             raise
         work = probe.build_probe_work(
-            plan["provider"],
-            plan["models"],
-            plan["api_keys"],
+            plan["provider"], plan["models"], plan["api_keys"],
             request_contexts=plan.get("request_contexts"),
             credential_contexts=plan.get("credential_contexts"),
         )
         total_cells += len(work)
         if not work:
             continue
-        key = f"u{boundary.owner_user_id}_{provider['provider_id']}"
-        task = dict(
-            provider_id=key,
-            credential_ids=[
-                str(row["credential_id"]) for row in bundle["credentials"]
-            ],
-            status="running",
-            started_at=time.time(),
-            finished_at=None,
-            total=len(work),
-            done_count=0,
-            cells={},
-            summary={"ok": 0, "disable": 0},
-            error=None,
-            attempts=3,
-            _abort=False,
-            _base_url=plan["provider"]["base_url"],
-            _protocol=plan["provider"]["protocol"],
-            _extra_headers=plan["extra_headers"],
-            _oauth=plan["oauth"],
-            _adapter=plan["adapter"],
-            _owner_user_id=boundary.owner_user_id,
-        )
+        key = f"u{boundary.owner_user_id}_{bundle['provider']['provider_id']}"
+        task = {
+            "provider_id": key,
+            "credential_ids": [str(row["credential_id"]) for row in bundle["credentials"]],
+            "status": "running", "started_at": time.time(), "finished_at": None,
+            "total": len(work), "done_count": 0, "cells": {}, "summary": {"ok": 0, "disable": 0},
+            "error": None, "attempts": 3, "_abort": False,
+            "_base_url": plan["provider"]["base_url"], "_protocol": plan["provider"]["protocol"],
+            "_extra_headers": plan["extra_headers"], "_oauth": plan["oauth"],
+            "_adapter": plan["adapter"], "_owner_user_id": boundary.owner_user_id,
+        }
         if cancel_event is not None:
             if cancel_event.is_set():
                 raise TimeoutError("daily probe cancelled before submission")
-            task["_dispatch_cancelled"] = getattr(
-                cancel_event, "dispatch_cancelled", cancel_event.is_set
-            )
+            task["_dispatch_cancelled"] = getattr(cancel_event, "dispatch_cancelled", cancel_event.is_set)
         with probe.CELL_PROBE_LOCK:
             if probe.probe_dispatch_cancelled(task):
                 raise TimeoutError("daily probe cancelled before submission")
@@ -141,23 +117,11 @@ def run_daily_probe(
             except Exception:
                 pass
             raise
-        changed += apply_recommendations(
-            document, bundle, probe.public_probe_snapshot(task)
-        )
-        identities += reconcile_probe_identities(
-            document, bundle, task["cells"].values()
-        )
+        changed += apply_recommendations(document, bundle, probe.public_probe_snapshot(task))
+        identities += reconcile_probe_identities(document, bundle, task["cells"].values())
         completed += 1
-    if time.monotonic() >= deadline or (cancel_event and cancel_event.is_set()):
-        raise TimeoutError("daily probe cancelled or timed out")
+    _check_deadline(deadline, cancel_event)
     if changed or identities:
         options = {"cancel_event": cancel_event} if cancel_event is not None else {}
-        repository.compare_and_swap(
-            boundary, document, expected_revision=authority.revision, **options
-        )
-    return {
-        "ok": True,
-        "providers": completed,
-        "cells": total_cells,
-        "grant_changes": changed,
-    }
+        repository.compare_and_swap(boundary, document, expected_revision=authority.revision, **options)
+    return {"ok": True, "providers": completed, "cells": total_cells, "grant_changes": changed}

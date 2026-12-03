@@ -2,7 +2,7 @@
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 use crate::error::BrowserError;
@@ -238,6 +238,92 @@ pub fn validate_dispatch_owner(owner_user_id: &str) -> bool {
     crate::url_util::is_valid_positive_owner(owner_user_id)
 }
 
+const WORKING_TAB_TOOLS: &[&str] = &[
+    "browser_read_page",
+    "browser_execute_js",
+    "browser_devtools",
+    "browser_click",
+    "browser_type",
+    "browser_press_key",
+    "browser_menu_click",
+    "browser_fill_form",
+    "browser_check",
+    "browser_select_option",
+    "browser_scroll",
+    "browser_screenshot",
+];
+
+pub fn is_working_tab_tool(fn_name: &str) -> bool {
+    WORKING_TAB_TOOLS.contains(&fn_name)
+}
+
+#[derive(Default)]
+pub struct StickyClientCache {
+    entries: Vec<(String, String)>,
+}
+
+impl StickyClientCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pick(&mut self, owner_user_id: &str, owned: &[Value], capacity: usize) -> String {
+        let owned_ids: HashSet<String> = owned
+            .iter()
+            .filter_map(|row| row.get("client_id").and_then(Value::as_str))
+            .map(ToOwned::to_owned)
+            .collect();
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == owner_user_id) {
+            let (k, cid) = self.entries.remove(pos);
+            if !cid.is_empty() && owned_ids.contains(&cid) {
+                self.entries.push((k, cid.clone()));
+                return cid;
+            }
+        }
+        let chosen = pick_most_recent_client(owned);
+        if !chosen.is_empty() {
+            self.entries
+                .push((owner_user_id.to_owned(), chosen.clone()));
+            let cap = capacity.max(1);
+            while self.entries.len() > cap {
+                self.entries.remove(0);
+            }
+        }
+        chosen
+    }
+
+    pub fn clear(&mut self) -> usize {
+        let n = self.entries.len();
+        self.entries.clear();
+        n
+    }
+}
+
+pub fn dispatch_error_spec(kind: &str) -> Value {
+    match kind {
+        "owner_required" => json!({
+            "code": "browser_owner_required", "retryable": false,
+            "message": "Browser tool requires an authenticated owner.",
+            "next_action": "Restore the authenticated task owner before using browser tools.",
+        }),
+        "explicit_tab_required" => json!({
+            "code": "browser_explicit_tab_required", "retryable": true,
+            "message": "browser_execute_js contains an origin-relative fetch, but tab_id was omitted. The server will not guess which page origin to use.",
+            "next_action": "Call browser_list_tabs, choose the intended site, and retry with explicit tab_id. For read-only extraction, use browser_research_page with the full URL.",
+        }),
+        "client_disconnected" => json!({
+            "code": "browser_client_disconnected", "retryable": true,
+            "message": "The selected browser client is not connected for this user at execution time.",
+            "next_action": "Report this connection blocker. Reconnect the selected device to this Tofu server with the same owner, then retry. An earlier connected snapshot is not current connection evidence; do not repeat calls until the connection changes or switch devices implicitly.",
+        }),
+        _ => json!({
+            "code": "browser_extension_disconnected", "retryable": true,
+            "message": "No browser extension is connected for this user at execution time.",
+            "next_action": "Report this connection blocker. Check the extension server URL and authentication, reconnect, then retry. An earlier connected snapshot is not current connection evidence; do not repeat calls until the connection changes.",
+        }),
+    }
+}
+
 #[allow(dead_code)]
 fn _keep_map_import(_: &Map<String, Value>) {}
 
@@ -267,5 +353,18 @@ mod tests {
             "browser_execute_js",
             &json!({"tabId": 1, "code": "fetch('/api/items')"})
         ));
+    }
+
+    #[test]
+    fn test_sticky_client_cache() {
+        let mut cache = StickyClientCache::new();
+        let owned = vec![
+            json!({"client_id": "c1", "last_poll_ago_s": 5.0}),
+            json!({"client_id": "c2", "last_poll_ago_s": 1.0}),
+        ];
+        assert_eq!(cache.pick("u1", &owned, 2), "c2");
+        assert_eq!(cache.pick("u1", &owned, 2), "c2");
+        assert_eq!(cache.pick("u1", &owned[..1], 2), "c1");
+        assert_eq!(cache.clear(), 1);
     }
 }

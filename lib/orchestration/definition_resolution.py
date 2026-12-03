@@ -10,32 +10,16 @@ from lib.orchestration.definition_results import ResolvedDefinition
 
 
 def resolve_definition(
-    *,
-    inline: dict | None = None,
-    builtin: str = '',
-    stored_id: str = '',
+    *, inline: dict | None = None, builtin: str = '', stored_id: str = '',
     load_stored: Callable[[str], dict | None] | None = None,
     require_inline_nodes: bool = False,
 ) -> ResolvedDefinition:
-    """Resolve one definition using the common inline→builtin→stored order."""
-    if isinstance(inline, dict) and (
-            not require_inline_nodes or bool(inline.get('nodes'))):
+    if isinstance(inline, dict) and (not require_inline_nodes or bool(inline.get('nodes'))):
         return ResolvedDefinition(copy.deepcopy(inline), 'inline')
-
-    if builtin:
-        definition = build_builtin_definition(builtin)
-        if definition is not None:
-            return ResolvedDefinition(definition, f'builtin:{builtin}')
-
-    if stored_id and load_stored is not None:
-        definition = load_stored(stored_id)
-        if isinstance(definition, dict):
-            return ResolvedDefinition(
-                copy.deepcopy(definition),
-                f'stored:{stored_id}',
-                stored_id,
-            )
-
+    if builtin and (definition := build_builtin_definition(builtin)) is not None:
+        return ResolvedDefinition(definition, f'builtin:{builtin}')
+    if stored_id and load_stored is not None and isinstance(definition := load_stored(stored_id), dict):
+        return ResolvedDefinition(copy.deepcopy(definition), f'stored:{stored_id}', stored_id)
     return ResolvedDefinition(None)
 
 

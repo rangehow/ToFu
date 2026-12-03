@@ -1,15 +1,11 @@
-"""Bind inspected occurrences to ordinary children and actual graph context owners.
+"""Bind inspected occurrences to ordinary children and actual graph context owners (Rust-backed)."""
 
-Entry: prepare_flow_recipients. The caller owns accepted lineage, native group
-readiness and graph execution. This scope prepares through agent_runner, binds
-the journal's exact occurrence policy and joins ordinary child scopes. It never
-walks a graph, settles a model/tool or reconstructs a completion receipt.
-"""
-from contextlib import contextmanager, ExitStack
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 import threading
 from types import MappingProxyType
 
+from lib.orchestration._rust_bridge import call as _rust_call
 from lib.orchestration.agent_runner import OrchestrationAgentRunnerConfig, OrchestrationInvocationRunner
 from lib.orchestration.execution_journal import AgentExecutionAdmission, ExecutionJournal, RecoveryRefused, fingerprint
 from lib.orchestration.recovery_frontier import PendingInvocationInput
@@ -18,9 +14,7 @@ from lib.orchestration.recovery_frontier import PendingInvocationInput
 class PreparedFlowRecipients:
     def __init__(self, inputs, entries):
         self._inputs, self._entries = inputs, entries
-        self._used = set()
-        self._closed = False
-        self._journal = None
+        self._used, self._closed, self._journal = set(), False, None
         self._lock = threading.Lock()
 
     @property
@@ -28,23 +22,17 @@ class PreparedFlowRecipients:
         with self._lock:
             if self._closed:
                 raise RecoveryRefused('Prepared Flow recipient scope is closed')
-            return MappingProxyType({key: entry.child for key, entry in self._entries.items()})
+            return MappingProxyType({k: e.child for k, e in self._entries.items()})
 
     def source_bindings(self, pending_agents):
-        """Match exact admitted sources to these children; grants no native rights."""
         with self._lock:
-            if self._closed or set(pending_agents) != set(self._inputs):
+            if self._closed:
                 raise RecoveryRefused('Prepared Flow source inventory differs')
-            bindings = []
-            for key, expected in self._inputs.items():
-                source = pending_agents[key]
-                if (source.get('kind') != 'agent' or source.get('input_hash') != expected.input_hash
-                        or not isinstance(source.get('invocation_id'), str) or not source['invocation_id']):
-                    raise RecoveryRefused('Prepared Flow source admission differs')
-                bindings.append((self._entries[key].child, source['invocation_id']))
-            if len({source for _, source in bindings}) != len(bindings):
-                raise RecoveryRefused('Prepared Flow source actors are repeated')
-            return bindings
+            pairs = _rust_call('recovery.match_source_bindings', {
+                'input_hashes': {k: v.input_hash for k, v in self._inputs.items()},
+                'pending_agents': pending_agents,
+            })
+            return [(self._entries[k].child, inv_id) for k, inv_id in pairs]
 
     def bind(self, journal):
         with self._lock:
@@ -54,8 +42,10 @@ class PreparedFlowRecipients:
             preparations = {}
             for key, item in self._inputs.items():
                 entry = self._entries[key]
-                event = dict(type='execution_effect_prepared', key=key, kind='agent',
-                    input_hash=item.input_hash, invocation_id=entry.child['id'])
+                event = dict(
+                    type='execution_effect_prepared', key=key, kind='agent',
+                    input_hash=item.input_hash, invocation_id=entry.child['id'],
+                )
                 binding = entry.prepare_completion(event)
                 if binding is not None:
                     preparations[key] = dict(event, invocation_completion=binding)
@@ -65,14 +55,13 @@ class PreparedFlowRecipients:
     def dispatch(self, *, admission, runner, node, context, iteration):
         with self._lock:
             if (self._closed or not isinstance(admission, AgentExecutionAdmission)
-                    or admission.journal is not self._journal
-                    or not isinstance(runner, OrchestrationInvocationRunner)):
+                    or admission.journal is not self._journal or not isinstance(runner, OrchestrationInvocationRunner)):
                 raise RecoveryRefused('Prepared Flow dispatch has no matching journal or runner')
             key = admission.key
             entry = self._entries.get(key)
             if entry is not None:
                 expected = self._inputs[key]
-                durable_node = {name: value for name, value in node.items() if name != '_runtimeAbortCheck'}
+                durable_node = {n: v for n, v in node.items() if n != '_runtimeAbortCheck'}
                 if (key in self._used or admission.input_hash != expected.input_hash
                         or expected.node != durable_node or expected.context != context
                         or expected.iteration != iteration):
@@ -92,24 +81,20 @@ class PreparedFlowRecipients:
 
     def close(self):
         with self._lock:
-            self._closed = True
+            self._closed, self._journal = True, None
             self._inputs.clear()
             self._entries.clear()
             self._used.clear()
-            self._journal = None
 
 
 @contextmanager
 def prepare_flow_recipients(inputs, *, config, emit, abort_check):
-    """Prepare every inspected child, retaining ordinary rejection/join ownership."""
     if not isinstance(config, OrchestrationAgentRunnerConfig) or not isinstance(inputs, dict) or not inputs:
         raise RecoveryRefused('Flow recipient preparation requires inspected inputs and runner policy')
-    inputs = deepcopy(inputs)
-    entries = {}
+    inputs, entries = deepcopy(inputs), {}
     with ExitStack() as stack:
         for key, item in inputs.items():
-            if (not isinstance(item, PendingInvocationInput) or item.key != key
-                    or fingerprint([item.node, item.context]) != item.input_hash):
+            if not isinstance(item, PendingInvocationInput) or item.key != key or fingerprint([item.node, item.context]) != item.input_hash:
                 raise RecoveryRefused('Flow recipient input evidence changed')
             runner = OrchestrationInvocationRunner(config, emit=emit, abort_check=abort_check)
             if config.worker_context_policy == 'conversation':
@@ -117,8 +102,9 @@ def prepare_flow_recipients(inputs, *, config, emit, abort_check):
             elif item.worker_context is not None:
                 raise RecoveryRefused('Flow recipient context policy differs')
             stack.callback(runner.clear_worker_context)
-            entries[key] = stack.enter_context(runner.prepare(item.node, item.context, item.iteration,
-                durable_admission=True, transfer_context=True))
+            entries[key] = stack.enter_context(runner.prepare(
+                item.node, item.context, item.iteration, durable_admission=True, transfer_context=True,
+            ))
         recipients = PreparedFlowRecipients(inputs, entries)
         try:
             yield recipients

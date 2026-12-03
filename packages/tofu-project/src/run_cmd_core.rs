@@ -2,9 +2,10 @@
 //! filtering/diffing, credential redaction, output formatting, and grep
 //! hardening (`lib/project_mod/run_command.py`).
 
+use base64::Engine as _;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -657,6 +658,190 @@ pub fn redact_cut_bytes(
     (h_emitted, t_emitted[cut..].to_vec())
 }
 
+/// Credential redaction pairs derived from the exact injected values.
+///
+/// Returns `(text_pairs, b64_pairs)`:
+/// - `text_pairs` is `(value, marker)` ordered longest value first (stable
+///   length ordering, then value ordering) so overlapping values redact
+///   deterministically.
+/// - `b64_pairs` is the same pair encoded as standard base64 of the raw
+///   UTF-8 bytes, the transport form the byte-stream redactor consumes.
+///
+/// `(text_pairs, b64_pairs)` from [`credential_pairs`].
+pub type CredentialPairs = (Vec<(String, String)>, Vec<(String, String)>);
+
+pub fn credential_pairs(markers: &HashMap<String, String>) -> CredentialPairs {
+    let mut pairs: Vec<(String, String)> = markers
+        .iter()
+        .map(|(value, marker)| (value.clone(), marker.clone()))
+        .collect();
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    let b64_pairs = pairs
+        .iter()
+        .map(|(value, marker)| {
+            (
+                base64::engine::general_purpose::STANDARD.encode(value.as_bytes()),
+                base64::engine::general_purpose::STANDARD.encode(marker.as_bytes()),
+            )
+        })
+        .collect();
+    (pairs, b64_pairs)
+}
+
+/// Bounded command-output capture with exact-value redaction before the cut.
+///
+/// The head keeps the first 3/4 of the limit and the tail the last 1/4; once
+/// the redacted stream exceeds the limit, `render` inserts one truncation
+/// marker carrying the total byte count. Redaction runs before the head/tail
+/// cut, so the cut can never split a credential value. A held-back redaction
+/// fragment is part of `render`'s output even when the capture is truncated,
+/// because it is the end of the observed stream so far.
+pub struct BoundedCapture {
+    limit: usize,
+    head_limit: usize,
+    tail_limit: usize,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    total: usize,
+    pending: Vec<u8>,
+    pairs: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl BoundedCapture {
+    pub fn new(limit: usize, pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Self {
+        let limit = limit.max(1);
+        let head_limit = limit * 3 / 4;
+        let tail_limit = (limit - head_limit).max(1);
+        Self {
+            limit,
+            head_limit,
+            tail_limit,
+            head: Vec::new(),
+            tail: Vec::new(),
+            total: 0,
+            pending: Vec::new(),
+            pairs,
+        }
+    }
+
+    pub fn append(&mut self, chunk: &[u8]) {
+        let (mut data, pending) = redact_stream_feed_bytes(&self.pending, chunk, &self.pairs);
+        self.pending = pending;
+        if data.is_empty() {
+            return;
+        }
+        self.total += data.len();
+        let room = self.head_limit.saturating_sub(self.head.len());
+        if room > 0 {
+            let take = room.min(data.len());
+            self.head.extend_from_slice(&data[..take]);
+            data.drain(..take);
+        }
+        if !data.is_empty() {
+            self.tail.extend_from_slice(&data);
+            if self.tail.len() > self.tail_limit {
+                let excess = self.tail.len() - self.tail_limit;
+                self.tail.drain(..excess);
+            }
+        }
+    }
+
+    pub fn render(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.total <= self.limit {
+            out.extend_from_slice(&self.head);
+            out.extend_from_slice(&self.tail);
+        } else {
+            out.extend_from_slice(&self.head);
+            out.extend_from_slice(
+                format!(
+                    "\n\n… [stream capture truncated: {} bytes total] …\n\n",
+                    format_with_commas(self.total)
+                )
+                .as_bytes(),
+            );
+            out.extend_from_slice(&self.tail);
+        }
+        out.extend_from_slice(&self.pending);
+        out
+    }
+}
+
+fn group_warning_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\n\[(warning process-group-[a-z-]+: [^\n]*)\]\z").expect("group warning")
+    })
+}
+
+fn terminal_trailer_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?:\n\[Command (?:timed out|aborted by user|interrupted by [^\n]+)\])?\n\[exit code: -?[0-9]{1,10}\]\s*\z",
+        )
+        .expect("terminal trailer")
+    })
+}
+
+/// Detach the process-group warnings that precede a result's terminal trailer.
+///
+/// Warnings stay ordered as emitted; the trailer (status plus exit code) is
+/// preserved verbatim and stays end-anchored, so every result parser keeps
+/// working after the warnings are removed.
+pub fn split_group_warnings(result: &str) -> (String, Vec<String>) {
+    let Some(trailer) = terminal_trailer_re().find(result) else {
+        return (result.to_owned(), Vec::new());
+    };
+    let trailer_text = &result[trailer.start()..];
+    let mut body = result[..trailer.start()].to_owned();
+    let mut warnings = Vec::new();
+    while let Some(found) = group_warning_re().captures(&body) {
+        let whole = found.get(0).expect("whole warning");
+        let warning = found.get(1).expect("warning text");
+        warnings.insert(0, warning.as_str().to_owned());
+        body.truncate(whole.start());
+    }
+    (format!("{body}{trailer_text}"), warnings)
+}
+
+/// The typed warning a process group's unfinished retirement leaves on a result.
+pub fn format_retirement_incomplete(pgid: i64) -> String {
+    format!(
+        "warning process-group-retirement-incomplete: processes of this command's \
+process group {pgid} were still running after SIGTERM and SIGKILL, for example \
+blocked in uninterruptible I/O on a network filesystem. The result above is \
+unchanged. They exit when that wait ends and stay recorded for retirement; list \
+them with `pgrep -a -g {pgid}` before relying on files they hold."
+    )
+}
+
+/// Replace one verbatim original body with the prepared network-probe plan.
+///
+/// A trusted adapter wrapper is only rewritten when its original body occurs
+/// exactly once; drift or ambiguous embedding keeps the command unchanged
+/// (`None`). Without an original body the planned source is authoritative.
+pub fn network_probe_execution_source(
+    command: &str,
+    original: Option<&str>,
+    planned: &str,
+) -> Option<String> {
+    let Some(original) = original else {
+        return Some(planned.to_owned());
+    };
+    if original.is_empty() {
+        return if command.is_empty() {
+            Some(planned.to_owned())
+        } else {
+            None
+        };
+    }
+    if command.matches(original).count() != 1 {
+        return None;
+    }
+    Some(command.replacen(original, planned, 1))
+}
+
 fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return haystack.to_vec();
@@ -954,5 +1139,125 @@ mod tests {
         let (e2, p2) = redact_stream_feed_text(&p1, "ET123!", &pairs);
         assert_eq!(e2, "[redacted credential: API]!");
         assert_eq!(p2, "");
+    }
+
+    #[test]
+    fn bounded_capture_bounds_and_marks_truncation() {
+        let mut capture = BoundedCapture::new(10, Vec::new());
+        capture.append(b"0123456789");
+        assert_eq!(capture.render(), b"0123456789");
+
+        capture.append(b"abc");
+        let out = String::from_utf8(capture.render()).unwrap();
+        assert_eq!(
+            out,
+            "0123456\n\n… [stream capture truncated: 13 bytes total] …\n\nabc"
+        );
+    }
+
+    #[test]
+    fn bounded_capture_redacts_before_the_cut() {
+        let pairs = vec![(
+            b"SECRET123".to_vec(),
+            b"[redacted credential: API]".to_vec(),
+        )];
+        let mut capture = BoundedCapture::new(100, pairs.clone());
+        capture.append(b"tok=SECR");
+        capture.append(b"ET123!");
+        assert_eq!(capture.render(), b"tok=[redacted credential: API]!");
+
+        // The value straddles the head/tail cut: no fragment may survive.
+        let mut capture = BoundedCapture::new(40, pairs);
+        capture.append(b"x".repeat(28).as_slice());
+        capture.append(b"SECRET123");
+        capture.append(b"y".repeat(80).as_slice());
+        let rendered = String::from_utf8(capture.render()).unwrap();
+        let total = 28 + "[redacted credential: API]".len() + 80;
+        assert!(rendered.contains(&format!("[stream capture truncated: {total} bytes total]")));
+        for start in 0..=3 {
+            let fragment = &"SECRET123"[start..start + 5];
+            assert!(
+                !rendered.contains(fragment),
+                "secret fragment {fragment} survived"
+            );
+        }
+    }
+
+    #[test]
+    fn group_warnings_split_from_the_terminal_trailer() {
+        let result = "out\n[warning process-group-retirement-incomplete: x]\n\
+[warning process-group-lingering-stopped: y]\n[exit code: 1]";
+        let (body, warnings) = split_group_warnings(result);
+        assert_eq!(body, "out\n[exit code: 1]");
+        assert_eq!(
+            warnings,
+            vec![
+                "warning process-group-retirement-incomplete: x",
+                "warning process-group-lingering-stopped: y"
+            ]
+        );
+
+        let timed_out = "out\n[warning process-group-lingering-stopped: y]\n\
+[Command timed out]\n[exit code: -1]\n";
+        let (body, warnings) = split_group_warnings(timed_out);
+        assert_eq!(body, "out\n[Command timed out]\n[exit code: -1]\n");
+        assert_eq!(warnings, vec!["warning process-group-lingering-stopped: y"]);
+
+        assert_eq!(
+            split_group_warnings("plain output"),
+            ("plain output".to_owned(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn retirement_incomplete_warning_names_the_group() {
+        let text = format_retirement_incomplete(4242);
+        assert!(text.starts_with("warning process-group-retirement-incomplete: "));
+        assert!(text.contains("process group 4242"));
+        assert!(text.contains("`pgrep -a -g 4242`"));
+        assert!(text.ends_with("before relying on files they hold."));
+    }
+
+    #[test]
+    fn credential_pairs_order_longest_first_and_encode_bytes() {
+        let mut markers = HashMap::new();
+        markers.insert("SHORT".to_owned(), "[redacted credential: A]".to_owned());
+        markers.insert(
+            "LONGSECRET".to_owned(),
+            "[redacted credential: B]".to_owned(),
+        );
+        let (text_pairs, b64_pairs) = credential_pairs(&markers);
+        assert_eq!(text_pairs[0].0, "LONGSECRET");
+        assert_eq!(text_pairs[1].0, "SHORT");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&b64_pairs[0].0)
+            .unwrap();
+        assert_eq!(decoded, b"LONGSECRET");
+        let decoded_marker = base64::engine::general_purpose::STANDARD
+            .decode(&b64_pairs[0].1)
+            .unwrap();
+        assert_eq!(decoded_marker, b"[redacted credential: B]");
+    }
+
+    #[test]
+    fn network_probe_source_only_replaces_one_verbatim_body() {
+        assert_eq!(
+            network_probe_execution_source("echo X", None, "curl -q X"),
+            Some("curl -q X".to_owned())
+        );
+        assert_eq!(
+            network_probe_execution_source("echo X", Some("X"), "Y"),
+            Some("echo Y".to_owned())
+        );
+        assert_eq!(network_probe_execution_source("X X", Some("X"), "Y"), None);
+        assert_eq!(
+            network_probe_execution_source("echo X", Some("Y"), "Z"),
+            None
+        );
+        assert_eq!(
+            network_probe_execution_source("", Some(""), "Y"),
+            Some("Y".to_owned())
+        );
+        assert_eq!(network_probe_execution_source("echo", Some(""), "Y"), None);
     }
 }

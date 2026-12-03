@@ -1,4 +1,4 @@
-"""Owner-scoped durable channel state over the portable record store (Rust transitions & key hashing)."""
+"""Owner-scoped durable channel state over the portable record store (single-path Rust helpers)."""
 from __future__ import annotations
 
 import copy
@@ -50,15 +50,27 @@ class ChannelStore:
 
     def _put(self, key: str, value: dict[str, Any], expected_version: int) -> int:
         receipt = self._client(write=True).command(
-            'record.put', {'namespace': NAMESPACE, 'key': key, 'value': value,
-                           'expected_version': expected_version},
+            'record.put', {'namespace': NAMESPACE, 'key': key, 'value': value, 'expected_version': expected_version},
             'channels:' + uuid.uuid4().hex)
         return int((receipt or {}).get('version') or expected_version + 1)
 
-    def _delete(self, key: str, expected_version: int) -> None:
-        self._client(write=True).command(
-            'record.delete', {'namespace': NAMESPACE, 'key': key, 'expected_version': expected_version},
-            'channels:' + uuid.uuid4().hex)
+    def _put_once(self, key: str, value: dict[str, Any]) -> None:
+        current, version = self._get(key)
+        if current is None:
+            try:
+                self._put(key, value, version)
+            except StorageError as error:
+                if not is_conflict(error):
+                    raise
+
+    def _delete_quietly(self, key: str, version: int) -> None:
+        try:
+            self._client(write=True).command(
+                'record.delete', {'namespace': NAMESPACE, 'key': key, 'expected_version': version},
+                'channels:' + uuid.uuid4().hex)
+        except StorageError as error:
+            if not is_conflict(error):
+                raise
 
     def _list(self, prefix: str, *, after: str = '', before: str = '',
               limit: int = _RECORD_LIST_MAX, include_value: bool = True) -> list[dict[str, Any]]:
@@ -68,8 +80,7 @@ class ChannelStore:
             payload['after_key'] = after
         if before:
             payload['before_key'] = before
-        rows = self._client().query('record.list', payload)
-        return [row for row in rows or [] if isinstance(row, dict)]
+        return [row for row in (self._client().query('record.list', payload) or []) if isinstance(row, dict)]
 
     def _scan(self, prefix: str) -> Iterator[dict[str, Any]]:
         after = ''
@@ -94,23 +105,8 @@ class ChannelStore:
                 if not is_conflict(error):
                     raise
 
-    def _account_key(self, channel: str) -> str:
-        return f'{self._root}account/{channel}'
-
-    def _thread_key(self, thread: ThreadKey | str) -> str:
-        return f'{self._root}thread/{thread}'
-
-    def _event_prefix(self, thread: ThreadKey | str) -> str:
-        return f'{self._root}event/{thread}/'
-
     def _event_key(self, thread: ThreadKey | str, external_id: str) -> str:
-        return self._event_prefix(thread) + order_key(external_id)
-
-    def _subscription_prefix(self, conversation_id: str) -> str:
-        return f'{self._root}subscription/{_digest(conversation_id)}/'
-
-    def _outbox_key(self, item_id: str) -> str:
-        return f'{self._root}outbox/{item_id}'
+        return f'{self._root}event/{thread}/{order_key(external_id)}'
 
     def _active_prefix(self, thread: ThreadKey | str | None = None, channel: str | None = None) -> str:
         if thread is not None:
@@ -120,32 +116,17 @@ class ChannelStore:
     def _echo_key(self, channel: str, kind: str, value: str) -> str:
         return f'{self._root}echo/{channel}/{kind}/{_digest(value.lower())}'
 
-    def _audit_prefix(self, channel: str) -> str:
-        return f'{self._root}audit/{channel}/'
-
-    def _audit_key(self, item: OutboxItem) -> str:
-        return self._audit_prefix(ThreadKey.parse(item.thread).channel) + f'{item.created_at_ms:020d}-{item.id}'
-
-    def _batch_key(self, command_id: str) -> str:
-        return f'{self._root}batch/{_digest(command_id)}'
-
     def account(self, channel: str) -> dict[str, Any] | None:
-        return self._get(self._account_key(channel))[0]
+        return self._get(f'{self._root}account/{channel}')[0]
 
     def accounts(self) -> list[dict[str, Any]]:
         return [row['value'] for row in self._list(f'{self._root}account/') if isinstance(row.get('value'), dict)]
 
     def update_account(self, channel: str, change: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
-        def apply(current):
-            base = current or {'channel': channel, 'enabled': False, 'identity': None,
-                               'commandChat': None, 'frontierAtMs': None,
-                               'status': {'state': 'disabled', 'detail': '',
-                                          'updatedAtMs': now_ms(), 'connectedAtMs': None}}
-            return change(base)
-        return self._update(self._account_key(channel), apply)
+        return self._update(f'{self._root}account/{channel}', lambda cur: change(
+            cur or _rust('channels.store.default_account', {'channel': channel, 'now_ms': now_ms()})['account']))
 
-    def set_status(self, channel: str, state: str, detail: str = '', *,
-                   connected_at_ms: int | None = None,
+    def set_status(self, channel: str, state: str, detail: str = '', *, connected_at_ms: int | None = None,
                    when: Callable[[dict[str, Any]], bool] | None = None) -> dict[str, Any]:
         def change(account):
             if when is not None and not when(account):
@@ -158,15 +139,11 @@ class ChannelStore:
         return self.update_account(channel, change)
 
     def thread(self, thread: ThreadKey) -> dict[str, Any] | None:
-        return self._get(self._thread_key(thread))[0]
+        return self._get(f'{self._root}thread/{thread}')[0]
 
     def update_thread(self, thread: ThreadKey, change: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
-        def apply(current):
-            base = current or {'key': str(thread), 'kind': thread.kind, 'title': '',
-                               'mode': None, 'replyPolicy': None, 'subscribers': [],
-                               'watermark': None, 'sinceMs': None, 'lastEventAtMs': None}
-            return change(base)
-        return self._update(self._thread_key(thread), apply)
+        return self._update(f'{self._root}thread/{thread}', lambda cur: change(
+            cur or _rust('channels.store.default_thread', {'key': str(thread), 'kind': thread.kind})['thread']))
 
     def thread_page(self, *, after: str = '', channel: str | None = None) -> tuple[list[dict[str, Any]], str | None]:
         prefix = f'{self._root}thread/'
@@ -203,28 +180,17 @@ class ChannelStore:
         return existing, False
 
     def record_event_media(self, event: ChannelEvent, media: list[dict[str, Any]]) -> None:
-        def change(current):
-            if current is None:
-                raise ChannelError('event_missing', 'Recorded channel event disappeared')
-            current['media'] = media
-            return current
-        self._update(self._event_key(event.thread, event.external_id), change)
+        self._update(self._event_key(event.thread, event.external_id), lambda cur: _rust(
+            'channels.store.mutate_event', {'current': cur, 'kind': 'media', 'media': media})['record'])
 
     def record_delivery(self, event: ChannelEvent, delivery: dict[str, Any]) -> list[dict[str, Any]]:
-        def change(current):
-            if current is None:
-                raise ChannelError('event_missing', 'Recorded channel event disappeared')
-            current['deliveries'] = [*(current.get('deliveries') or []), delivery]
-            return current
-        return list(self._update(self._event_key(event.thread, event.external_id), change)['deliveries'])
+        return list(self._update(self._event_key(event.thread, event.external_id), lambda cur: _rust(
+            'channels.store.mutate_event', {'current': cur, 'kind': 'delivery', 'delivery': delivery}
+        )['record'])['deliveries'])
 
     def mark_routed(self, event: ChannelEvent) -> None:
-        def change(current):
-            if current is None:
-                raise ChannelError('event_missing', 'Recorded channel event disappeared')
-            current['state'] = 'routed'
-            return current
-        self._update(self._event_key(event.thread, event.external_id), change)
+        self._update(self._event_key(event.thread, event.external_id), lambda cur: _rust(
+            'channels.store.mutate_event', {'current': cur, 'kind': 'routed'})['record'])
 
     def record_change(self, change: ChannelChange) -> str:
         if not change.target:
@@ -233,8 +199,8 @@ class ChannelStore:
         wire = {'kind': change.kind, 'change_id': change.change_id, 'sender_id': change.sender_id,
                 'text': change.text, 'sent_at_ms': change.sent_at_ms}
 
-        def apply(current):
-            res = _rust('channels.store.record_change', {'current': current, 'change': wire, 'now_ms': now_ms()})
+        def apply(cur):
+            res = _rust('channels.store.record_change', {'current': cur, 'change': wire, 'now_ms': now_ms()})
             outcome.append(res['outcome'])
             return res['record']
         self._update(self._event_key(change.thread, change.target), apply)
@@ -261,41 +227,30 @@ class ChannelStore:
         return str(current['externalId'])
 
     def event_page(self, thread: ThreadKey, *, before: str = '') -> tuple[list[dict[str, Any]], str | None]:
-        prefix = self._event_prefix(thread)
-        limit = LIMITS['readPageEvents']
-        rows = self._list(prefix, before=prefix + (before if before else _KEY_END), limit=limit)
-        items = [row['value'] for row in rows if isinstance(row.get('value'), dict)]
-        return items, (rows[-1]['key'][len(prefix):] if len(rows) == limit else None)
+        prefix, limit = f'{self._root}event/{thread}/', LIMITS['readPageEvents']
+        rows = self._list(prefix, before=prefix + (before or _KEY_END), limit=limit)
+        return ([r['value'] for r in rows if isinstance(r.get('value'), dict)],
+                rows[-1]['key'][len(prefix):] if len(rows) == limit else None)
 
     def subscribe(self, thread: ThreadKey, conversation_id: str) -> dict[str, Any]:
-        record = self.update_thread(thread, lambda value: value if conversation_id in value['subscribers']
-                                    else {**value, 'subscribers': sorted({*value['subscribers'], conversation_id})})
-        key = self._subscription_prefix(conversation_id) + str(thread)
-        current, version = self._get(key)
-        if current is None:
-            try:
-                self._put(key, {'conversationId': conversation_id, 'thread': str(thread), 'since': now_ms()}, version)
-            except StorageError as error:
-                if not is_conflict(error):
-                    raise
+        record = self.update_thread(thread, lambda v: v if conversation_id in v['subscribers']
+                                    else {**v, 'subscribers': sorted({*v['subscribers'], conversation_id})})
+        self._put_once(f'{self._root}subscription/{_digest(conversation_id)}/{thread}',
+                       {'conversationId': conversation_id, 'thread': str(thread), 'since': now_ms()})
         return record
 
     def unsubscribe(self, thread: ThreadKey, conversation_id: str) -> dict[str, Any]:
-        record = self.update_thread(thread, lambda value: {
-            **value, 'subscribers': [c for c in value['subscribers'] if c != conversation_id]})
-        key = self._subscription_prefix(conversation_id) + str(thread)
+        record = self.update_thread(thread, lambda v: {
+            **v, 'subscribers': [c for c in v['subscribers'] if c != conversation_id]})
+        key = f'{self._root}subscription/{_digest(conversation_id)}/{thread}'
         current, version = self._get(key)
         if current is not None:
-            try:
-                self._delete(key, version)
-            except StorageError as error:
-                if not is_conflict(error):
-                    raise
+            self._delete_quietly(key, version)
         return record
 
     def subscribed_threads(self, conversation_id: str) -> list[str]:
         threads = []
-        for row in self._scan(self._subscription_prefix(conversation_id)):
+        for row in self._scan(f'{self._root}subscription/{_digest(conversation_id)}/'):
             value = row.get('value') or {}
             if value.get('conversationId') != conversation_id:
                 continue
@@ -314,107 +269,66 @@ class ChannelStore:
         })['item_id']
 
     def outbox_item(self, item_id: str) -> tuple[OutboxItem | None, int]:
-        value, version = self._get(self._outbox_key(item_id))
+        value, version = self._get(f'{self._root}outbox/{item_id}')
         return (OutboxItem.from_record(value) if value else None), version
 
     def create_outbox_item(self, item: OutboxItem, *, audit: bool = False) -> tuple[OutboxItem, bool]:
         try:
-            self._put(self._outbox_key(item.id), item.to_record(), 0)
+            self._put(f'{self._root}outbox/{item.id}', item.to_record(), 0)
+            created, target = True, item
         except StorageError as error:
             if not is_conflict(error):
                 raise
-            existing, _ = self.outbox_item(item.id)
-            if existing is None:
+            target, _ = self.outbox_item(item.id)
+            if target is None:
                 raise
-            if existing.state not in ('sent', 'discarded'):
-                self._index_active(existing)
-            if audit:
-                self._index_audit(existing)
-            return existing, False
-        self._index_active(item)
+            created = False
+        if created or target.state not in ('sent', 'discarded'):
+            self._index_active(target)
         if audit:
-            self._index_audit(item)
-        return item, True
-
-    def _index_audit(self, item: OutboxItem) -> None:
-        key = self._audit_key(item)
-        current, version = self._get(key)
-        if current is None:
-            try:
-                self._put(key, {'itemId': item.id}, version)
-            except StorageError as error:
-                if not is_conflict(error):
-                    raise
+            ch = ThreadKey.parse(target.thread).channel
+            self._put_once(f'{self._root}audit/{ch}/{target.created_at_ms:020d}-{target.id}', {'itemId': target.id})
+        return target, created
 
     def audit_page(self, channel: str, *, before: str = '') -> tuple[list[OutboxItem], str | None]:
-        prefix = self._audit_prefix(channel)
-        limit = LIMITS['readPageEvents']
-        rows = self._list(prefix, before=prefix + (before if before else _KEY_END), limit=limit)
-        items = []
-        for row in rows:
-            item, _ = self.outbox_item(str((row.get('value') or {}).get('itemId') or ''))
-            if item is not None:
-                items.append(item)
+        prefix, limit = f'{self._root}audit/{channel}/', LIMITS['readPageEvents']
+        rows = self._list(prefix, before=prefix + (before or _KEY_END), limit=limit)
+        items = [it for r in rows if (it := self.outbox_item(str((r.get('value') or {}).get('itemId') or ''))[0])]
         return items, (rows[-1]['key'][len(prefix):] if len(rows) == limit else None)
 
     def record_batch(self, command_id: str, conversation_id: str, event_ids: list[str]) -> None:
-        key = self._batch_key(command_id)
-        current, version = self._get(key)
-        if current is None:
-            try:
-                self._put(key, {'commandId': command_id, 'conversationId': conversation_id,
-                                'eventIds': list(event_ids)}, version)
-            except StorageError as error:
-                if not is_conflict(error):
-                    raise
+        self._put_once(f'{self._root}batch/{_digest(command_id)}',
+                       {'commandId': command_id, 'conversationId': conversation_id, 'eventIds': list(event_ids)})
 
     def batch(self, command_id: str) -> dict[str, Any] | None:
-        record = self._get(self._batch_key(command_id))[0]
+        record = self._get(f'{self._root}batch/{_digest(command_id)}')[0]
         return record if record and record.get('commandId') == command_id else None
 
     def save_outbox_item(self, item: OutboxItem, expected_version: int) -> int:
         item.updated_at_ms = now_ms()
-        version = self._put(self._outbox_key(item.id), item.to_record(), expected_version)
-        if item.state in ('sent', 'discarded'):
-            self._unindex_active(item)
-        else:
-            self._index_active(item)
+        version = self._put(f'{self._root}outbox/{item.id}', item.to_record(), expected_version)
+        (self._unindex_active if item.state in ('sent', 'discarded') else self._index_active)(item)
         return version
 
     def next_queue_seq(self, thread: ThreadKey) -> int:
-        record = self.update_thread(thread, lambda value: {**value, 'outboxSeq': int(value.get('outboxSeq') or 0) + 1})
-        return int(record['outboxSeq'])
+        return int(self.update_thread(thread, lambda v: {**v, 'outboxSeq': int(v.get('outboxSeq') or 0) + 1})['outboxSeq'])
 
     def _active_key(self, item: OutboxItem) -> str:
         return self._active_prefix(item.thread) + f'{item.queue_seq:020d}-{item.id}'
 
     def _index_active(self, item: OutboxItem) -> None:
-        for row in self._scan(self._active_prefix(item.thread)):
-            if (row.get('value') or {}).get('itemId') == item.id and row['key'] != self._active_key(item):
-                self._delete_quietly(row['key'], int(row.get('version') or 0))
         key = self._active_key(item)
-        current, version = self._get(key)
-        if current is None:
-            try:
-                self._put(key, {'itemId': item.id}, version)
-            except StorageError as error:
-                if not is_conflict(error):
-                    raise
+        for row in self._scan(self._active_prefix(item.thread)):
+            if (row.get('value') or {}).get('itemId') == item.id and row['key'] != key:
+                self._delete_quietly(row['key'], int(row.get('version') or 0))
+        self._put_once(key, {'itemId': item.id})
 
     def _unindex_active(self, item: OutboxItem) -> None:
         for row in self._scan(self._active_prefix(item.thread)):
             if (row.get('value') or {}).get('itemId') == item.id:
                 self._delete_quietly(row['key'], int(row.get('version') or 0))
 
-    def _delete_quietly(self, key: str, version: int) -> None:
-        try:
-            self._delete(key, version)
-        except StorageError as error:
-            if not is_conflict(error):
-                raise
-
-    def active_outbox(self, thread: ThreadKey | str | None = None, *,
-                      channel: str | None = None) -> list[OutboxItem]:
+    def active_outbox(self, thread: ThreadKey | str | None = None, *, channel: str | None = None) -> list[OutboxItem]:
         items, seen = [], set()
         for row in self._scan(self._active_prefix(thread, channel)):
             item_id = (row.get('value') or {}).get('itemId')
@@ -426,27 +340,17 @@ class ChannelStore:
                 items.append(item)
         return items
 
-    def remember_echo(self, channel: str, item_id: str, *, external_id: str | None,
-                      client_id: str | None) -> None:
+    def remember_echo(self, channel: str, item_id: str, *, external_id: str | None, client_id: str | None) -> None:
         for kind, value in (('mid', external_id), ('uuid', client_id)):
-            if not value:
-                continue
-            key = self._echo_key(channel, kind, value)
-            current, version = self._get(key)
-            if current is None:
-                try:
-                    self._put(key, {'itemId': item_id, 'value': value}, version)
-                except StorageError as error:
-                    if not is_conflict(error):
-                        raise
+            if value:
+                self._put_once(self._echo_key(channel, kind, value), {'itemId': item_id, 'value': value})
 
     def echo_item(self, channel: str, *, external_id: str = '', client_id: str = '') -> str | None:
         for kind, value in (('mid', external_id), ('uuid', client_id)):
-            if not value:
-                continue
-            record, _ = self._get(self._echo_key(channel, kind, value))
-            if record and record.get('value', '').lower() == value.lower():
-                return str(record.get('itemId') or '')
+            if value:
+                record, _ = self._get(self._echo_key(channel, kind, value))
+                if record and record.get('value', '').lower() == value.lower():
+                    return str(record.get('itemId') or '')
         return None
 
 

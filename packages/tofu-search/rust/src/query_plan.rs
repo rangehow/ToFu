@@ -1366,6 +1366,23 @@ fn detect_stock(q: &str) -> Option<VerticalIntent> {
     None
 }
 
+/// Detect a single named vertical type on `query` without calling other detectors.
+pub fn detect_vertical_by_type(kind: &str, query: &str) -> Option<VerticalIntent> {
+    match kind {
+        "cve" => detect_cve(query),
+        "doi" => detect_doi(query),
+        "arxiv" => detect_arxiv(query),
+        "pypi" => detect_pypi(query),
+        "npm" => detect_npm(query),
+        "github" => detect_github(query),
+        "ip" => detect_ip(query),
+        "hf_papers" => detect_hf_papers(query),
+        "semantic_scholar" => detect_semantic_scholar(query),
+        "stock" => detect_stock(query),
+        _ => None,
+    }
+}
+
 /// Ordered vertical intent detection chain (`vertical/registry.py::detect_vertical_intent`),
 /// excluding clock-dependent travel date slot resolution (reported separately via
 /// `looks_like_flight` / `looks_like_hotel`).

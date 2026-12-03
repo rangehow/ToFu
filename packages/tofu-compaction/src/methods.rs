@@ -855,3 +855,287 @@ pub fn plan_prune_opencode(
         "reclaim": reclaim,
     })
 }
+
+fn log_id(conv_id: &str) -> &str {
+    if conv_id.is_empty() {
+        "?"
+    } else {
+        char_prefix(conv_id, 12)
+    }
+}
+
+/// Attach `{logMessage, logLevel}` to `plan_drop_turns` output.
+pub fn plan_drop_turns_with_log(
+    messages: &[Value],
+    requested_turns: &[(usize, usize)],
+    cache_prefix_count: usize,
+    ignore_cache_prefix: bool,
+    conv_id: &str,
+) -> Value {
+    let mut plan = plan_drop_turns(
+        messages,
+        requested_turns,
+        cache_prefix_count,
+        ignore_cache_prefix,
+    );
+    if let Some(obj) = plan.as_object_mut() {
+        let dropped = obj.get("droppedTurns").and_then(Value::as_u64).unwrap_or(0);
+        let removed = obj
+            .get("removedMessages")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let saved = obj.get("tokensSaved").and_then(Value::as_i64).unwrap_or(0);
+        if removed > 0 {
+            let cid = if conv_id.is_empty() { "?" } else { conv_id };
+            obj.insert(
+                "logMessage".into(),
+                Value::String(format!(
+                    "[Editor] conv={cid}  dropped {dropped} turn(s) / {removed} message(s) (~{saved} tokens saved)"
+                )),
+            );
+            obj.insert("logLevel".into(), Value::String("info".into()));
+        } else {
+            obj.insert("logMessage".into(), Value::Null);
+            obj.insert("logLevel".into(), Value::Null);
+        }
+    }
+    plan
+}
+
+/// Attach `{logMessage, logLevel}` to `plan_prune_with_hysteresis` output.
+pub fn plan_prune_with_hysteresis_with_log(
+    messages: &[Value],
+    protect_tokens: usize,
+    minimum_tokens: usize,
+    micro_compact_threshold: usize,
+    cache_prefix_count: usize,
+    ignore_cache_prefix: bool,
+    conv_id: &str,
+) -> Value {
+    let mut plan = plan_prune_with_hysteresis(
+        messages,
+        protect_tokens,
+        minimum_tokens,
+        micro_compact_threshold,
+        cache_prefix_count,
+        ignore_cache_prefix,
+    );
+    let lid = log_id(conv_id);
+    if let Some(obj) = plan.as_object_mut() {
+        let n = obj
+            .get("mutations")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let reclaimable = obj.get("reclaimable").and_then(Value::as_u64).unwrap_or(0);
+        let saved = obj.get("tokensSaved").and_then(Value::as_i64).unwrap_or(0);
+        if n == 0 {
+            obj.insert(
+                "logMessage".into(),
+                Value::String(format!(
+                    "[OC-prune] conv={lid}  reclaimable={reclaimable} < minimum={minimum_tokens} — skipping (avoids churn)"
+                )),
+            );
+            obj.insert("logLevel".into(), Value::String("debug".into()));
+        } else {
+            obj.insert(
+                "logMessage".into(),
+                Value::String(format!(
+                    "[OC-prune] conv={lid}  pruned {n} cold tool results past the \
+                     {protect_tokens}-token protected tail (~{saved} tokens saved; minimum={minimum_tokens} met)"
+                )),
+            );
+            obj.insert("logLevel".into(), Value::String("info".into()));
+        }
+    }
+    plan
+}
+
+/// Attach `{logMessage, logLevel}` to `plan_latest_state_dedup` output.
+pub fn plan_latest_state_dedup_with_log(
+    messages: &[Value],
+    micro_hot_tail: usize,
+    cache_prefix_count: usize,
+    ignore_cache_prefix: bool,
+    conv_id: &str,
+) -> Value {
+    let mut plan = plan_latest_state_dedup(
+        messages,
+        micro_hot_tail,
+        cache_prefix_count,
+        ignore_cache_prefix,
+    );
+    let lid = log_id(conv_id);
+    if let Some(obj) = plan.as_object_mut() {
+        let n = obj
+            .get("mutations")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let saved = obj.get("tokensSaved").and_then(Value::as_i64).unwrap_or(0);
+        if n > 0 {
+            obj.insert(
+                "logMessage".into(),
+                Value::String(format!(
+                    "[M1-dedup] conv={lid}  superseded {n} stale file reads \
+                     (~{saved} tokens saved; latest read kept verbatim)"
+                )),
+            );
+            obj.insert("logLevel".into(), Value::String("info".into()));
+        } else {
+            obj.insert("logMessage".into(), Value::Null);
+            obj.insert("logLevel".into(), Value::Null);
+        }
+    }
+    plan
+}
+
+/// Attach `{logMessage, logLevel}` to `plan_fold_observations` output.
+pub fn plan_fold_observations_with_log(
+    messages: &[Value],
+    micro_hot_tail: usize,
+    micro_compact_threshold: usize,
+    cache_prefix_count: usize,
+    ignore_cache_prefix: bool,
+    conv_id: &str,
+) -> Value {
+    let mut plan = plan_fold_observations(
+        messages,
+        micro_hot_tail,
+        micro_compact_threshold,
+        cache_prefix_count,
+        ignore_cache_prefix,
+    );
+    let lid = log_id(conv_id);
+    if let Some(obj) = plan.as_object_mut() {
+        let n = obj
+            .get("mutations")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let saved = obj.get("tokensSaved").and_then(Value::as_i64).unwrap_or(0);
+        if n > 0 {
+            obj.insert(
+                "logMessage".into(),
+                Value::String(format!(
+                    "[M2-fold] conv={lid}  folded {n} cold observation results \
+                     (~{saved} tokens saved; structured fact preserved)"
+                )),
+            );
+            obj.insert("logLevel".into(), Value::String("info".into()));
+        } else {
+            obj.insert("logMessage".into(), Value::Null);
+            obj.insert("logLevel".into(), Value::Null);
+        }
+    }
+    plan
+}
+
+/// Attach `{logMessage, logLevel}` to `plan_adaptive_hot_tail` output.
+pub fn plan_adaptive_hot_tail_with_log(
+    messages: &[Value],
+    budget: usize,
+    micro_compact_threshold: usize,
+    cache_prefix_count: usize,
+    ignore_cache_prefix: bool,
+    conv_id: &str,
+) -> Value {
+    let mut plan = plan_adaptive_hot_tail(
+        messages,
+        budget,
+        micro_compact_threshold,
+        cache_prefix_count,
+        ignore_cache_prefix,
+    );
+    let lid = log_id(conv_id);
+    if let Some(obj) = plan.as_object_mut() {
+        let n = obj
+            .get("mutations")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let saved = obj.get("tokensSaved").and_then(Value::as_i64).unwrap_or(0);
+        if n > 0 {
+            obj.insert(
+                "logMessage".into(),
+                Value::String(format!(
+                    "[OC-adaptive] conv={lid}  compacted {n} cold tool results \
+                     outside {budget}-token hot tail (~{saved} tokens saved)"
+                )),
+            );
+            obj.insert("logLevel".into(), Value::String("info".into()));
+        } else {
+            obj.insert("logMessage".into(), Value::Null);
+            obj.insert("logLevel".into(), Value::Null);
+        }
+    }
+    plan
+}
+
+/// Attach `{logMessage, logLevel}` to `plan_prune_hermes` output.
+pub fn plan_prune_hermes_with_log(
+    messages: &[Value],
+    protect_tokens: usize,
+    cache_prefix_count: usize,
+    ignore_cache_prefix: bool,
+    conv_id: &str,
+) -> Value {
+    let mut plan = plan_prune_hermes(
+        messages,
+        protect_tokens,
+        cache_prefix_count,
+        ignore_cache_prefix,
+    );
+    let lid = log_id(conv_id);
+    if let Some(obj) = plan.as_object_mut() {
+        let n = obj
+            .get("mutations")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if n > 0 {
+            obj.insert(
+                "logMessage".into(),
+                Value::String(format!(
+                    "[Hermes-prune] conv={lid} stubbed {n} old tool outputs"
+                )),
+            );
+            obj.insert("logLevel".into(), Value::String("info".into()));
+        } else {
+            obj.insert("logMessage".into(), Value::Null);
+            obj.insert("logLevel".into(), Value::Null);
+        }
+    }
+    plan
+}
+
+/// Attach `{logMessage, logLevel}` to `plan_prune_opencode` output.
+pub fn plan_prune_opencode_with_log(
+    messages: &[Value],
+    cache_prefix_count: usize,
+    ignore_cache_prefix: bool,
+    conv_id: &str,
+) -> Value {
+    let mut plan = plan_prune_opencode(messages, cache_prefix_count, ignore_cache_prefix);
+    let lid = log_id(conv_id);
+    if let Some(obj) = plan.as_object_mut() {
+        let n = obj
+            .get("mutations")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let reclaim = obj.get("reclaim").and_then(Value::as_u64).unwrap_or(0);
+        if n == 0 {
+            obj.insert(
+                "logMessage".into(),
+                Value::String(format!(
+                    "[OCprune] conv={lid} reclaim={reclaim} < 20000 — skip"
+                )),
+            );
+            obj.insert("logLevel".into(), Value::String("debug".into()));
+        } else {
+            obj.insert(
+                "logMessage".into(),
+                Value::String(format!(
+                    "[OCprune] conv={lid} pruned {n} tool outputs (reclaim≈{reclaim} ≥ 20000)"
+                )),
+            );
+            obj.insert("logLevel".into(), Value::String("info".into()));
+        }
+    }
+    plan
+}

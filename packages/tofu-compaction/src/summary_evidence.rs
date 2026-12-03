@@ -102,6 +102,51 @@ pub fn evidence_head_tail(text: &str, limit: usize) -> String {
     format!("{head_str}{MARKER}{tail_str}")
 }
 
+/// Bound string, array, and identity fields before preview/rendering (`_guard_value`).
+pub fn guard_value(v: &Value, is_identity: bool) -> Value {
+    match v {
+        Value::String(s) => {
+            if is_identity {
+                if char_len(s) > IDENTITY_CHARS {
+                    Value::String("x".repeat(IDENTITY_CHARS + 1))
+                } else {
+                    Value::String(s.clone())
+                }
+            } else if char_len(s) > EVIDENCE_PARSE_CHARS {
+                let half = TOOL_EVIDENCE_PREVIEW_BYTES / 2;
+                Value::String(format!(
+                    "{}{MARKER}{}",
+                    char_prefix(s, half),
+                    char_suffix(s, half)
+                ))
+            } else {
+                Value::String(s.clone())
+            }
+        }
+        Value::Object(obj) => {
+            let mut out = Map::with_capacity(obj.len());
+            for (k, val) in obj {
+                out.insert(k.clone(), guard_value(val, false));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => {
+            let iter = if is_identity {
+                arr.as_slice()
+            } else {
+                &arr[..arr.len().min(EVIDENCE_MAX_BLOCKS + 1)]
+            };
+            Value::Array(iter.iter().map(|x| guard_value(x, false)).collect())
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => v.clone(),
+    }
+}
+
+pub fn preview_guarded(value: &Value, limit: usize, depth: usize) -> String {
+    let guarded = guard_value(value, false);
+    preview(&guarded, limit, depth)
+}
+
 pub fn preview(value: &Value, limit: usize, depth: usize) -> String {
     if depth > 2 {
         return "[nested content omitted]".to_owned();
@@ -307,7 +352,13 @@ pub fn summary_evidence_parts(messages: &[Value]) -> BTreeMap<usize, Vec<String>
                 .chain(FIELDS.iter())
             {
                 if let Some(v) = mobj.get(*key) {
-                    clone.insert((*key).to_owned(), v.clone());
+                    if *key == "tool_calls" {
+                        clone.insert((*key).to_owned(), v.clone());
+                    } else if *key == "tool_call_id" || *key == "name" || FIELDS.contains(key) {
+                        clone.insert((*key).to_owned(), guard_value(v, true));
+                    } else {
+                        clone.insert((*key).to_owned(), guard_value(v, false));
+                    }
                 }
             }
         }
@@ -320,9 +371,21 @@ pub fn summary_evidence_parts(messages: &[Value]) -> BTreeMap<usize, Vec<String>
                     .filter_map(|c| {
                         let cobj = c.as_object()?;
                         let mut nc = Map::new();
-                        for k in ["id", "function"] {
-                            if let Some(v) = cobj.get(k) {
-                                nc.insert(k.to_owned(), v.clone());
+                        if let Some(v) = cobj.get("id") {
+                            nc.insert("id".to_owned(), guard_value(v, true));
+                        }
+                        if let Some(fn_val) = cobj.get("function") {
+                            if let Some(fn_obj) = fn_val.as_object() {
+                                let mut fn_out = Map::new();
+                                if let Some(n) = fn_obj.get("name") {
+                                    fn_out.insert("name".to_owned(), guard_value(n, true));
+                                }
+                                if let Some(a) = fn_obj.get("arguments") {
+                                    fn_out.insert("arguments".to_owned(), guard_value(a, false));
+                                }
+                                nc.insert("function".to_owned(), Value::Object(fn_out));
+                            } else {
+                                nc.insert("function".to_owned(), guard_value(fn_val, false));
                             }
                         }
                         Some(Value::Object(nc))

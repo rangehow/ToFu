@@ -317,6 +317,49 @@ pub fn plan_cached_presentation(payload: &Value) -> Value {
 
 pub fn speculative_admission_policy_ok(payload: &Value) -> bool {
     if payload
+        .get("aborted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if payload
+        .get("check_approval_safe")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let name = payload
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let in_list = |key: &str| -> bool {
+            payload
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name)))
+        };
+        if in_list("env_writes") {
+            return false;
+        }
+        let needs_confirm = in_list("task_confirmation_tools") || in_list("env_confirmations");
+        if needs_confirm {
+            if payload
+                .get("is_child")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return false;
+            }
+            if !payload
+                .get("has_approval_receipt")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return false;
+            }
+        }
+    }
+    if payload
         .get("has_prepared_effects")
         .and_then(Value::as_bool)
         .unwrap_or(false)

@@ -105,6 +105,36 @@ impl ResearchError {
         }
     }
 
+    pub fn lifecycle_not_found(msg: impl Into<String>) -> Self {
+        Self {
+            error_type: "LifecycleNotFound",
+            message: msg.into(),
+            field: None,
+            code: None,
+            extra: None,
+        }
+    }
+
+    pub fn lifecycle_conflict(code: impl Into<String>, msg: impl Into<String>) -> Self {
+        Self {
+            error_type: "LifecycleConflict",
+            message: msg.into(),
+            field: None,
+            code: Some(code.into()),
+            extra: None,
+        }
+    }
+
+    pub fn record_contract_error(msg: impl Into<String>) -> Self {
+        Self {
+            error_type: "ResearchRecordContractError",
+            message: msg.into(),
+            field: None,
+            code: None,
+            extra: None,
+        }
+    }
+
     pub fn to_response_map(&self) -> Map<String, Value> {
         let mut obj = Map::new();
         obj.insert("ok".into(), Value::Bool(false));

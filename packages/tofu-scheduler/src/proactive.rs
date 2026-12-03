@@ -772,6 +772,257 @@ pub fn execution_update_fields(execution_task_id: &str, now_text: &str, current:
     })
 }
 
+/// Parse `TOFU_PREDICATE_{PROMOTION,FALLBACK}_STREAK` env string with floor 1.
+pub fn parse_streak_threshold(raw: Option<&str>, default_val: i64) -> (i64, Option<String>) {
+    let Some(text) = raw else {
+        return (default_val, None);
+    };
+    match text.trim().parse::<i64>() {
+        Ok(v) => (v.max(1), None),
+        Err(err) => (default_val, Some(err.to_string())),
+    }
+}
+
+/// Unified poll reconciliation: computes ambiguity streak, runs `reconcile`,
+/// derives DB update fields + command ID + audit dict in one RPC.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_poll(
+    id_key: &str,
+    id_val: &str,
+    user_id: i64,
+    kind: &str,
+    current_streak: i64,
+    poll_log_rows: &[Value],
+    predicate: Option<&Predicate>,
+    llm_ready: Option<bool>,
+    llm_available: bool,
+    promotion_threshold: i64,
+    fallback_threshold: i64,
+    allow_promotion: bool,
+    allow_demotion: bool,
+    now_iso: &str,
+    expected_status: Option<&str>,
+    cmd_prefix: &str,
+    cmd_suffix: &str,
+) -> Value {
+    let fallback_streak = if kind == "code" {
+        count_trailing_ambiguous_code_polls(poll_log_rows)
+    } else {
+        0
+    };
+    let outcome = reconcile(
+        kind,
+        predicate,
+        llm_ready,
+        llm_available,
+        current_streak,
+        fallback_streak,
+        promotion_threshold,
+        fallback_threshold,
+        allow_promotion,
+        allow_demotion,
+    );
+    let update_fields = reconcile_update_fields(
+        id_key,
+        id_val,
+        user_id,
+        now_iso,
+        kind,
+        current_streak,
+        &outcome,
+        expected_status,
+    );
+    let command_id = format!("{cmd_prefix}:{id_val}:{cmd_suffix}");
+    json!({
+        "outcome": outcome.to_json(),
+        "update_fields": update_fields,
+        "command_id": command_id,
+        "audit_entry": {
+            "tier": outcome.tier,
+            "predicate_matched": outcome.predicate_matched,
+            "llm_agreed": outcome.llm_agreed,
+        },
+        "demote_reason_200": truncate_chars(&outcome.note, 200),
+    })
+}
+
+/// Extract tokens and parse JSON decision from an LLM poll response.
+pub fn finalize_poll_llm_response(content: Option<&str>, usage: &Value, key: &str) -> Value {
+    let tokens_used = usage
+        .as_object()
+        .and_then(|u| u.get("total_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    match parse_json_decision(content, key) {
+        Ok((flag, reason)) => json!({
+            "ok": true,
+            "flag": flag,
+            "reason": reason,
+            "tokens_used": tokens_used,
+        }),
+        Err(err) => {
+            let preview = truncate_chars(content.unwrap_or(""), 100);
+            json!({
+                "ok": false,
+                "flag": false,
+                "reason": format!("Parse error: {preview}"),
+                "error": err.message,
+                "tokens_used": tokens_used,
+            })
+        }
+    }
+}
+
+/// Derive final proactive poll decision, task update fields, and optional skip
+/// poll-log command in one RPC.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_proactive_poll(
+    task_id: &str,
+    user_id: i64,
+    kind: &str,
+    reconcile_outcome: Option<&Value>,
+    llm_should_act: bool,
+    llm_reason: &str,
+    tokens_used: i64,
+    status_snapshot: &str,
+    now_iso: &str,
+    current_poll_count: i64,
+) -> Value {
+    let (should_act, reason, tier, predicate_matched, llm_agreed) = if kind == "code" {
+        let out = reconcile_outcome.unwrap_or(&Value::Null);
+        (
+            out.get("authoritative_ready").is_some_and(json_truthy),
+            str_field(out, "note"),
+            str_field(out, "tier"),
+            out.get("predicate_matched")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1),
+            out.get("llm_agreed").and_then(Value::as_i64).unwrap_or(-1),
+        )
+    } else if kind == "hybrid" {
+        let out = reconcile_outcome.unwrap_or(&Value::Null);
+        let note = str_field(out, "note");
+        (
+            out.get("authoritative_ready").is_some_and(json_truthy),
+            format!("{llm_reason} [{note}]"),
+            str_field(out, "tier"),
+            out.get("predicate_matched")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1),
+            out.get("llm_agreed").and_then(Value::as_i64).unwrap_or(-1),
+        )
+    } else {
+        (
+            llm_should_act,
+            llm_reason.to_owned(),
+            "llm".to_owned(),
+            -1,
+            -1,
+        )
+    };
+    let decision = if should_act { "act" } else { "skip" };
+    let poll_fields = poll_update_fields(
+        decision,
+        &reason,
+        now_iso,
+        &json!({"poll_count": current_poll_count}),
+    );
+    let skip_record = if !should_act {
+        let (op, payload, cmd_id) = poll_append_request(
+            task_id,
+            "skip",
+            &reason,
+            "cheap",
+            tokens_used,
+            status_snapshot,
+            "",
+            &tier,
+            predicate_matched,
+            llm_agreed,
+            user_id,
+            now_iso,
+        );
+        json!([op, payload, cmd_id])
+    } else {
+        Value::Null
+    };
+    json!({
+        "should_act": should_act,
+        "decision": decision,
+        "reason": reason,
+        "reason_100": truncate_chars(&reason, 100),
+        "tier": tier,
+        "predicate_matched": predicate_matched,
+        "llm_agreed": llm_agreed,
+        "poll_fields": poll_fields,
+        "skip_record": skip_record,
+    })
+}
+
+/// Derive execution-start update fields + poll-log command for proactive poll.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_proactive_execution(
+    task_id: &str,
+    user_id: i64,
+    exec_task_id: Option<&str>,
+    reason: &str,
+    tokens_used: i64,
+    status_snapshot: &str,
+    tier: &str,
+    predicate_matched: i64,
+    llm_agreed: i64,
+    now_iso: &str,
+    current_exec_count: i64,
+) -> Value {
+    if let Some(eid) = exec_task_id.filter(|s| !s.is_empty()) {
+        let exec_fields = execution_update_fields(
+            eid,
+            now_iso,
+            &json!({"execution_count": current_exec_count}),
+        );
+        let (op, payload, cmd_id) = poll_append_request(
+            task_id,
+            "act",
+            reason,
+            "cheap",
+            tokens_used,
+            status_snapshot,
+            eid,
+            tier,
+            predicate_matched,
+            llm_agreed,
+            user_id,
+            now_iso,
+        );
+        json!({
+            "started": true,
+            "exec_fields": exec_fields,
+            "record": [op, payload, cmd_id],
+        })
+    } else {
+        let (op, payload, cmd_id) = poll_append_request(
+            task_id,
+            "act_failed",
+            reason,
+            "cheap",
+            tokens_used,
+            status_snapshot,
+            "",
+            tier,
+            predicate_matched,
+            llm_agreed,
+            user_id,
+            now_iso,
+        );
+        json!({
+            "started": false,
+            "exec_fields": Value::Null,
+            "record": [op, payload, cmd_id],
+            "audit_reason": truncate_chars(reason, 200),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

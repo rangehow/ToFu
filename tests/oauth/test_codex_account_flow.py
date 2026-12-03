@@ -173,8 +173,11 @@ def test_bound_dispatch_401_never_calls_legacy_refresh(setup, monkeypatch):
     scoped = service.bind(boundary, 'codex', account), service.repository
     slot = SimpleNamespace(subscription_account=scoped, release=lambda: released.append(True))
     error = PermissionError_('fixture rejected', status_code=401)
+    policy = _api_failures.DispatchFailurePolicy(
+        None, None, capability='chat', strict_model=False,
+        max_429_attempts=None, owner_user_id=None, log_prefix='fixture')
     with pytest.raises(ModelAdmissionRefused, match='needs reauthorization'):
-        _api_failures.DispatchFailurePolicy.handle(None, error, slot, tag='fixture')
+        policy.handle(error, slot, tag='fixture')
     assert service.inventory(boundary, 'codex')['accounts'][0]['status'] == 'needs_reauth'
     assert released == [True]
 

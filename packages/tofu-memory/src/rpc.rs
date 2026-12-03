@@ -17,6 +17,7 @@ use crate::owner_memory;
 use crate::prefetch;
 use crate::profile::{self, ProfileError};
 use crate::redact;
+use crate::resident::{self, ResidentEntry, ResidentListingStore};
 use crate::schemas;
 use crate::score::{self, ScoreAccumulator, TokenCorpusIndex};
 use crate::search::{self, MemoryFields};
@@ -69,6 +70,46 @@ impl RpcError {
     pub fn context_conflict(message: impl Into<String>) -> Self {
         Self {
             kind: "context_conflict",
+            message: message.into(),
+            field: None,
+        }
+    }
+
+    pub fn permission(message: impl Into<String>) -> Self {
+        Self {
+            kind: "permission_error",
+            message: message.into(),
+            field: None,
+        }
+    }
+
+    pub fn fact_conflict(message: impl Into<String>) -> Self {
+        Self {
+            kind: "fact_conflict",
+            message: message.into(),
+            field: None,
+        }
+    }
+
+    pub fn fact_not_found(message: impl Into<String>) -> Self {
+        Self {
+            kind: "fact_not_found",
+            message: message.into(),
+            field: None,
+        }
+    }
+
+    pub fn fact_unavailable(message: impl Into<String>) -> Self {
+        Self {
+            kind: "fact_unavailable",
+            message: message.into(),
+            field: None,
+        }
+    }
+
+    pub fn fact_input(message: impl Into<String>) -> Self {
+        Self {
+            kind: "fact_input",
             message: message.into(),
             field: None,
         }
@@ -136,6 +177,7 @@ pub struct RpcEngine {
     corpora: HashMap<u64, TokenCorpusIndex>,
     streams: HashMap<u64, ScoreAccumulator>,
     caches: HashMap<u64, MemoryMetadataCache>,
+    residents: HashMap<u64, ResidentListingStore>,
 }
 
 impl RpcEngine {
@@ -164,6 +206,7 @@ impl RpcEngine {
             "triggers" => self.op_triggers(action, args),
             "schemas" => self.op_schemas(action),
             "storage" => self.op_storage(action, args),
+            "resident" => self.op_resident(action, args),
             "cache" => self.op_cache(action, args),
             "prefetch" => self.op_prefetch(action, args),
             "owner" => self.op_owner(action, args),
@@ -750,9 +793,27 @@ impl RpcEngine {
                     .get("memory_id_override")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty());
-                let catalog_id = args.get("catalog_id").and_then(Value::as_str).unwrap_or("");
-                let origin = args.get("origin").and_then(Value::as_object);
-                let sidecar = args.get("sidecar_allow_implicit").and_then(Value::as_bool);
+                let (catalog_id_owned, origin_owned, sidecar) =
+                    if opt_bool(args, "read_sidecars", false) {
+                        if let Some(pkg) = package_dir {
+                            let need_impl = !meta
+                                .get("allow_implicit_invocation")
+                                .map(Value::is_boolean)
+                                .unwrap_or(false);
+                            storage::read_package_sidecars_native(Path::new(pkg), need_impl)
+                        } else {
+                            (String::new(), None, None)
+                        }
+                    } else {
+                        (
+                            args.get("catalog_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            args.get("origin").and_then(Value::as_object).cloned(),
+                            args.get("sidecar_allow_implicit").and_then(Value::as_bool),
+                        )
+                    };
                 let path_env = args.get("path_env").and_then(Value::as_str).unwrap_or("");
                 let env_present: HashSet<String> = args
                     .get("env_present")
@@ -779,8 +840,8 @@ impl RpcEngine {
                     scope,
                     package_dir,
                     override_id,
-                    catalog_id,
-                    origin,
+                    &catalog_id_owned,
+                    origin_owned.as_ref(),
                     sidecar,
                 );
                 let (eligible, reasons) =
@@ -790,10 +851,16 @@ impl RpcEngine {
                     "ineligible_reasons".into(),
                     Value::Array(reasons.into_iter().map(Value::String).collect()),
                 );
-                Ok(Value::Object(storage::project_memory_record(
-                    &mem,
-                    record_view,
-                )))
+                let requirement_free = storage::record_is_requirement_free(&mem);
+                let projected = storage::project_memory_record(&mem, record_view);
+                if opt_bool(args, "with_requirement_free", false) {
+                    Ok(json!({
+                        "record": Value::Object(projected),
+                        "requirement_free": requirement_free,
+                    }))
+                } else {
+                    Ok(Value::Object(projected))
+                }
             }
             "check_eligible" => {
                 let mem = req_obj(args, "memory")?;
@@ -1039,8 +1106,413 @@ impl RpcEngine {
                 );
                 Ok(Value::Array(rows.into_iter().map(Value::Object).collect()))
             }
+            "required_env_keys" => {
+                let cached_meta = args
+                    .get("cache_handle")
+                    .and_then(Value::as_u64)
+                    .and_then(|h| self.caches.get(&h))
+                    .and_then(|c| {
+                        args.get("cache_identity")
+                            .and_then(Value::as_str)
+                            .and_then(|id| c.peek_metadata(id))
+                    });
+                let meta = match cached_meta {
+                    Some(m) => m,
+                    None => req_obj(args, "meta")?,
+                };
+                Ok(json!(storage::required_env_keys(meta)))
+            }
+            "guard_not_package" => {
+                let target = args.get("target").and_then(Value::as_object);
+                let memory_id = req_str(args, "memory_id")?;
+                let op = req_str(args, "op")?;
+                storage::guard_not_package(target, memory_id, op)?;
+                Ok(Value::Null)
+            }
+            "mutation_lock_path" => {
+                let filepath = req_str(args, "filepath")?;
+                let package_dir = args
+                    .get("package_dir")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                Ok(Value::String(storage::mutation_lock_path(
+                    filepath,
+                    package_dir,
+                )))
+            }
+            "mutation_lock_paths" => {
+                let raw = args
+                    .get("record_paths")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| RpcError::type_err("record_paths must be a list"))?;
+                let mut pairs = Vec::with_capacity(raw.len());
+                for item in raw {
+                    let pair = item
+                        .as_array()
+                        .filter(|a| a.len() == 2)
+                        .ok_or_else(|| RpcError::type_err("record path item must be [fp, pkg]"))?;
+                    let fp = pair[0].as_str().unwrap_or("").to_string();
+                    let pkg = pair[1].as_str().unwrap_or("").to_string();
+                    pairs.push((fp, pkg));
+                }
+                Ok(json!(storage::mutation_lock_paths(&pairs)))
+            }
+            "prepare_update" => {
+                let (id, updates, edit) = storage::prepare_update_inputs(
+                    args.get("memory_id").unwrap_or(&Value::Null),
+                    args.get("updates").unwrap_or(&Value::Null),
+                    args.get("provenance"),
+                )?;
+                Ok(json!({
+                    "memory_id": id,
+                    "updates": Value::Object(updates),
+                    "edit": Value::Object(edit),
+                }))
+            }
+            "prepare_load_eligible" => {
+                let (ids, limit) = storage::prepare_load_eligible_inputs(
+                    args.get("memory_ids").unwrap_or(&Value::Null),
+                    args.get("body_char_limit").unwrap_or(&Value::Null),
+                )?;
+                Ok(json!({"ids": ids, "body_char_limit": limit}))
+            }
+            "prepare_iter_eligible" => {
+                let limit = storage::prepare_iter_eligible_inputs(
+                    args.get("body_char_limit").unwrap_or(&Value::Null),
+                    args.get("scope").unwrap_or(&Value::Null),
+                )?;
+                Ok(json!(limit))
+            }
+            "prepare_toggle" => {
+                let (id, flag) = storage::prepare_toggle_inputs(
+                    args.get("memory_id").unwrap_or(&Value::Null),
+                    args.get("enabled").unwrap_or(&Value::Null),
+                )?;
+                Ok(json!({"memory_id": id, "enabled": flag}))
+            }
+            "prepare_verify" => {
+                let (id, stamp) = storage::prepare_verify_inputs(
+                    args.get("memory_id").unwrap_or(&Value::Null),
+                    args.get("verification").unwrap_or(&Value::Null),
+                )?;
+                Ok(json!({"memory_id": id, "stamp": Value::Object(stamp)}))
+            }
+            "apply_verify" => {
+                let target = req_obj(args, "target")?;
+                let stamp = req_obj(args, "stamp")?;
+                Ok(match storage::apply_verify_mutation(target, stamp) {
+                    Some(obj) => Value::Object(obj),
+                    None => Value::Null,
+                })
+            }
+            "apply_toggle" => {
+                let target = req_obj(args, "target")?;
+                let enabled = args.get("enabled").and_then(Value::as_bool);
+                Ok(Value::Object(storage::apply_toggle_mutation(
+                    target, enabled,
+                )))
+            }
+            "apply_supersede_old" => {
+                let old = req_obj(args, "old")?;
+                let successor_id = req_str(args, "successor_id")?;
+                let edit = req_obj(args, "edit")?;
+                Ok(Value::Object(storage::apply_supersede_old(
+                    old,
+                    successor_id,
+                    edit,
+                )))
+            }
+            "filter_records" => {
+                let memories = extract_obj_vec(args.get("memories"))?;
+                let mode = req_str(args, "mode")?;
+                let scope = args.get("scope").and_then(Value::as_str);
+                let include_packages = opt_bool(args, "include_packages", false);
+                Ok(storage::filter_memory_records(
+                    &memories,
+                    mode,
+                    scope,
+                    include_packages,
+                ))
+            }
+            "resolve_storage_dir" => {
+                let scope = req_str(args, "scope")?;
+                let kind = args
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("memory");
+                let server_dir = req_str(args, "server_dir")?;
+                let project_path = args.get("project_path").and_then(Value::as_str);
+                let resolved =
+                    storage::resolve_storage_dir(scope, kind, server_dir, project_path)
+                        .map_err(RpcError::value)?;
+                Ok(Value::String(resolved))
+            }
+            "migrate_project_flat_memories" => {
+                let root = req_str(args, "root")?;
+                let logs = storage::migrate_project_flat_memories(Path::new(root));
+                Ok(Value::Array(logs.into_iter().map(Value::Object).collect()))
+            }
+            "migrate_server_store_packages" => {
+                let mem_dir = req_str(args, "mem_dir")?;
+                let skills_dir = req_str(args, "skills_dir")?;
+                let logs = storage::migrate_server_store_packages(
+                    Path::new(mem_dir),
+                    Path::new(skills_dir),
+                );
+                Ok(Value::Array(logs.into_iter().map(Value::Object).collect()))
+            }
+            "load_persisted_snapshot_file" => {
+                let data_dir = req_str(args, "data_dir")?;
+                let directory = req_str(args, "directory")?;
+                let scope = req_str(args, "scope")?;
+                Ok(
+                    match storage::load_persisted_snapshot_file(data_dir, directory, scope) {
+                        None => Value::Null,
+                        Some((entries, walked_at)) => {
+                            let rows: Vec<Value> = entries
+                                .into_iter()
+                                .map(|(name, rec)| json!([name, Value::Object(rec)]))
+                                .collect();
+                            json!({"entries": rows, "walked_at": walked_at})
+                        }
+                    },
+                )
+            }
+            "persist_snapshot_file" => {
+                let data_dir = req_str(args, "data_dir")?;
+                let directory = req_str(args, "directory")?;
+                let scope = req_str(args, "scope")?;
+                let walked_at = args.get("walked_at").and_then(Value::as_f64).unwrap_or(0.0);
+                let raw_entries = args
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| RpcError::type_err("entries must be a list"))?;
+                let mut entries = Vec::with_capacity(raw_entries.len());
+                for row in raw_entries {
+                    let pair = row
+                        .as_array()
+                        .filter(|a| a.len() == 2)
+                        .ok_or_else(|| RpcError::type_err("entry must be [name, record]"))?;
+                    let name = pair[0]
+                        .as_str()
+                        .ok_or_else(|| RpcError::type_err("entry name must be str"))?;
+                    let rec = pair[1]
+                        .as_object()
+                        .ok_or_else(|| RpcError::type_err("entry record must be object"))?;
+                    entries.push((name.to_string(), rec.clone()));
+                }
+                storage::persist_snapshot_file(data_dir, directory, scope, &entries, walked_at)
+                    .map_err(RpcError::runtime)?;
+                Ok(Value::Bool(true))
+            }
             other => Err(RpcError::runtime(format!(
                 "unknown storage action: {other}"
+            ))),
+        }
+    }
+
+    fn op_resident(&mut self, action: &str, args: &Map<String, Value>) -> Result<Value, RpcError> {
+        let parse_entries = |val: Option<&Value>| -> Result<Vec<ResidentEntry>, RpcError> {
+            let arr = val
+                .and_then(Value::as_array)
+                .ok_or_else(|| RpcError::type_err("entries must be a list"))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(ResidentEntry::from_json(item).map_err(RpcError::type_err)?);
+            }
+            Ok(out)
+        };
+
+        match action {
+            "create" => {
+                let handle = self.alloc_handle();
+                self.residents.insert(handle, ResidentListingStore::new());
+                Ok(json!({"handle": handle}))
+            }
+            "drop" => {
+                let handle = req_u64(args, "handle")?;
+                self.residents.remove(&handle);
+                Ok(Value::Bool(true))
+            }
+            "begin_snapshot" => {
+                let handle = req_u64(args, "handle")?;
+                let path = req_str(args, "path")?.to_string();
+                let scope = req_str(args, "scope")?.to_string();
+                let store = self
+                    .residents
+                    .get_mut(&handle)
+                    .ok_or_else(|| RpcError::runtime("unknown resident handle"))?;
+                Ok(store.begin_snapshot(path, scope))
+            }
+            "finish_load" => {
+                let handle = req_u64(args, "handle")?;
+                let path = req_str(args, "path")?.to_string();
+                let scope = req_str(args, "scope")?.to_string();
+                let source = req_str(args, "source")?;
+                let persisted = match args.get("persisted_records") {
+                    Some(Value::Array(_)) => Some(extract_obj_vec(args.get("persisted_records"))?),
+                    _ => None,
+                };
+                let store = self
+                    .residents
+                    .get_mut(&handle)
+                    .ok_or_else(|| RpcError::runtime("unknown resident handle"))?;
+                Ok(store.finish_load(path, scope, source, persisted))
+            }
+            "abort_load" => {
+                let handle = req_u64(args, "handle")?;
+                let path = req_str(args, "path")?.to_string();
+                let scope = req_str(args, "scope")?.to_string();
+                let store = self
+                    .residents
+                    .get_mut(&handle)
+                    .ok_or_else(|| RpcError::runtime("unknown resident handle"))?;
+                store.abort_load(path, scope);
+                Ok(Value::Null)
+            }
+            "eligible_merge" => {
+                let handle = req_u64(args, "handle")?;
+                let raw_keys = args
+                    .get("keys")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| RpcError::type_err("keys must be a list"))?;
+                let mut keys = Vec::with_capacity(raw_keys.len());
+                for k in raw_keys {
+                    let pair = k
+                        .as_array()
+                        .filter(|a| a.len() == 2)
+                        .ok_or_else(|| RpcError::type_err("key must be [path, scope]"))?;
+                    keys.push((
+                        pair[0].as_str().unwrap_or("").to_string(),
+                        pair[1].as_str().unwrap_or("").to_string(),
+                    ));
+                }
+                let generations: Vec<u64> = args
+                    .get("generations")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                    .unwrap_or_default();
+                let walked_ats: Vec<f64> = args
+                    .get("walked_ats")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_f64).collect())
+                    .unwrap_or_default();
+                let sources = extract_str_vec(args.get("sources").unwrap_or(&json!([])))?;
+                let now_secs = args.get("now_secs").and_then(Value::as_f64).unwrap_or(0.0);
+                let want_details = opt_bool(args, "want_details", false);
+                let store = self
+                    .residents
+                    .get_mut(&handle)
+                    .ok_or_else(|| RpcError::runtime("unknown resident handle"))?;
+                Ok(store.eligible_merge(
+                    keys,
+                    generations,
+                    walked_ats,
+                    sources,
+                    now_secs,
+                    want_details,
+                ))
+            }
+            "begin_note_write" => {
+                let handle = req_u64(args, "handle")?;
+                let path = req_str(args, "path")?.to_string();
+                let scope = req_str(args, "scope")?.to_string();
+                let name = req_str(args, "name")?.to_string();
+                let store = self
+                    .residents
+                    .get_mut(&handle)
+                    .ok_or_else(|| RpcError::runtime("unknown resident handle"))?;
+                Ok(Value::Bool(store.begin_note_write(path, scope, name)))
+            }
+            "apply_note_write" => {
+                let handle = req_u64(args, "handle")?;
+                let path = req_str(args, "path")?.to_string();
+                let scope = req_str(args, "scope")?.to_string();
+                let name = req_str(args, "name")?;
+                let read_failed = opt_bool(args, "read_failed", false);
+                let entry = match args.get("entry") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(ResidentEntry::from_json(v).map_err(RpcError::type_err)?),
+                };
+                let store = self
+                    .residents
+                    .get_mut(&handle)
+                    .ok_or_else(|| RpcError::runtime("unknown resident handle"))?;
+                Ok(Value::Bool(
+                    store.apply_note_write(path, scope, name, entry, read_failed),
+                ))
+            }
+            "get_entries" => {
+                let handle = req_u64(args, "handle")?;
+                let path = req_str(args, "path")?;
+                let scope = req_str(args, "scope")?;
+                let store = self
+                    .residents
+                    .get(&handle)
+                    .ok_or_else(|| RpcError::runtime("unknown resident handle"))?;
+                Ok(store.get_entries(path, scope))
+            }
+            "publish_step" => {
+                let handle = req_u64(args, "handle")?;
+                let path = req_str(args, "path")?.to_string();
+                let scope = req_str(args, "scope")?.to_string();
+                let entries = parse_entries(args.get("entries"))?;
+                let walked_at = args.get("walked_at").and_then(Value::as_f64).unwrap_or(0.0);
+                let store = self
+                    .residents
+                    .get_mut(&handle)
+                    .ok_or_else(|| RpcError::runtime("unknown resident handle"))?;
+                Ok(store.publish_step(path, scope, entries, walked_at))
+            }
+            "requeue_written" => {
+                let handle = req_u64(args, "handle")?;
+                let path = req_str(args, "path")?.to_string();
+                let scope = req_str(args, "scope")?.to_string();
+                let names = extract_str_vec(args.get("names").unwrap_or(&json!([])))?;
+                let store = self
+                    .residents
+                    .get_mut(&handle)
+                    .ok_or_else(|| RpcError::runtime("unknown resident handle"))?;
+                store.requeue_written(path, scope, names);
+                Ok(Value::Null)
+            }
+            "merge_written_entries" => {
+                let entries = parse_entries(args.get("entries"))?;
+                let replaced: HashSet<String> =
+                    extract_str_vec(args.get("replaced_names").unwrap_or(&json!([])))?
+                        .into_iter()
+                        .collect();
+                let replacements = parse_entries(args.get("replacements"))?;
+                let merged = resident::merge_written_entries(entries, &replaced, replacements);
+                Ok(Value::Array(
+                    merged.into_iter().map(|e| e.to_json()).collect(),
+                ))
+            }
+            "continue_refresh" => {
+                let handle = req_u64(args, "handle")?;
+                let path = req_str(args, "path")?.to_string();
+                let scope = req_str(args, "scope")?.to_string();
+                let force_stop = opt_bool(args, "force_stop", false);
+                let store = self
+                    .residents
+                    .get_mut(&handle)
+                    .ok_or_else(|| RpcError::runtime("unknown resident handle"))?;
+                Ok(Value::Bool(store.continue_refresh(path, scope, force_stop)))
+            }
+            "store_if_changed" => {
+                let handle = req_u64(args, "handle")?;
+                let path = req_str(args, "path")?.to_string();
+                let scope = req_str(args, "scope")?.to_string();
+                let data_dir = req_str(args, "data_dir")?;
+                let walked_at = args.get("walked_at").and_then(Value::as_f64).unwrap_or(0.0);
+                let store = self
+                    .residents
+                    .get_mut(&handle)
+                    .ok_or_else(|| RpcError::runtime("unknown resident handle"))?;
+                Ok(store.store_if_changed(path, scope, data_dir, walked_at))
+            }
+            other => Err(RpcError::runtime(format!(
+                "unknown resident action: {other}"
             ))),
         }
     }

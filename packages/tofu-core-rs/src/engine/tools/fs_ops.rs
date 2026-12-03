@@ -855,3 +855,311 @@ pub fn tool_edit_file(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> 
         false,
     )
 }
+
+/// Execute `multi_edit`: delegates directly to `tool_edit_file` (which already
+/// supports multi-hunk & multi-file atomic `edits` arrays under sorted per-path mutexes).
+pub fn tool_multi_edit(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> (String, bool) {
+    tool_edit_file(workspace, mutex, args)
+}
+
+/// Execute `delete_file` strictly within `workspace` under the per-path mutex.
+pub fn tool_delete_file(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> (String, bool) {
+    let Some(rel) = args
+        .get("path")
+        .or_else(|| args.get("Path"))
+        .and_then(Value::as_str)
+    else {
+        return ("Error: delete_file requires path".into(), true);
+    };
+    let target = match resolve_confined_path(workspace, rel) {
+        Ok(p) => p,
+        Err(err) => return (format!("Error deleting {rel}: {err}"), true),
+    };
+    let _guard = mutex.lock_paths(std::slice::from_ref(&target));
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(err) => return (format!("Error deleting {rel}: {err}"), true),
+    };
+    if meta.is_dir() {
+        return (
+            format!("Error deleting {rel}: refusing to delete directory with delete_file"),
+            true,
+        );
+    }
+    match fs::remove_file(&target) {
+        Ok(()) => (format!("deleted {rel}"), false),
+        Err(err) => (format!("Error deleting {rel}: {err}"), true),
+    }
+}
+
+/// Execute `move_file` strictly within `workspace` under sorted per-path mutexes.
+pub fn tool_move_file(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> (String, bool) {
+    let Some(src_rel) = args
+        .get("source")
+        .or_else(|| args.get("from"))
+        .or_else(|| args.get("src"))
+        .and_then(Value::as_str)
+    else {
+        return ("Error: move_file requires source".into(), true);
+    };
+    let Some(dst_rel) = args
+        .get("destination")
+        .or_else(|| args.get("to"))
+        .or_else(|| args.get("dst"))
+        .and_then(Value::as_str)
+    else {
+        return ("Error: move_file requires destination".into(), true);
+    };
+    let overwrite = args
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let src = match resolve_confined_path(workspace, src_rel) {
+        Ok(p) => p,
+        Err(err) => return (format!("Error moving {src_rel}: {err}"), true),
+    };
+    let dst = match resolve_confined_path(workspace, dst_rel) {
+        Ok(p) => p,
+        Err(err) => return (format!("Error moving to {dst_rel}: {err}"), true),
+    };
+    let _guard = mutex.lock_paths(&[src.clone(), dst.clone()]);
+    if !src.exists() {
+        return (
+            format!("Error moving {src_rel}: source does not exist"),
+            true,
+        );
+    }
+    if dst.exists() && !overwrite {
+        return (
+            format!("Error moving to {dst_rel}: destination already exists and overwrite is false"),
+            true,
+        );
+    }
+    if let Some(parent) = dst.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            return (
+                format!("Error creating parent directory for {dst_rel}: {err}"),
+                true,
+            );
+        }
+    }
+    match fs::rename(&src, &dst) {
+        Ok(()) => (format!("moved {src_rel} -> {dst_rel}"), false),
+        Err(err) => (format!("Error moving {src_rel} -> {dst_rel}: {err}"), true),
+    }
+}
+
+/// Execute `apply_patch`: applies a unified diff (single or multi-file `--- a/...` /
+/// `+++ b/...` with `@@ -l,c +l,c @@` hunks) strictly inside `workspace` with
+/// all-or-nothing hunk validation and atomic per-file writes under `FileEditMutex`.
+pub fn tool_apply_patch(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> (String, bool) {
+    let Some(patch_text) = args
+        .get("patch")
+        .or_else(|| args.get("diff"))
+        .and_then(Value::as_str)
+    else {
+        return ("Error: apply_patch requires patch".into(), true);
+    };
+    if patch_text.trim().is_empty() {
+        return ("Error: apply_patch patch must not be empty".into(), true);
+    }
+
+    struct Hunk {
+        old_lines: Vec<String>,
+        new_lines: Vec<String>,
+    }
+    struct FilePatch {
+        rel_path: String,
+        is_create: bool,
+        is_delete: bool,
+        hunks: Vec<Hunk>,
+    }
+
+    let mut file_patches: Vec<FilePatch> = Vec::new();
+    let lines: Vec<&str> = patch_text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.starts_with("--- ") {
+            let old_header = line
+                .trim_start_matches("--- ")
+                .split('\t')
+                .next()
+                .unwrap_or("")
+                .trim();
+            i += 1;
+            if i >= lines.len() || !lines[i].starts_with("+++ ") {
+                return (
+                    "Error: malformed unified diff: expected +++ header after ---".into(),
+                    true,
+                );
+            }
+            let new_header = lines[i]
+                .trim_start_matches("+++ ")
+                .split('\t')
+                .next()
+                .unwrap_or("")
+                .trim();
+            i += 1;
+            let is_create = old_header == "/dev/null";
+            let is_delete = new_header == "/dev/null";
+            let raw_rel = if is_delete { old_header } else { new_header };
+            let rel_path = raw_rel
+                .strip_prefix("a/")
+                .or_else(|| raw_rel.strip_prefix("b/"))
+                .unwrap_or(raw_rel)
+                .to_owned();
+            if rel_path.is_empty() || rel_path == "/dev/null" {
+                return (
+                    "Error: malformed unified diff: empty target file path".into(),
+                    true,
+                );
+            }
+            let mut hunks = Vec::new();
+            while i < lines.len() && !lines[i].starts_with("--- ") && !lines[i].starts_with("diff ")
+            {
+                if lines[i].starts_with("@@ ") {
+                    i += 1;
+                    let mut old_lines = Vec::new();
+                    let mut new_lines = Vec::new();
+                    while i < lines.len()
+                        && !lines[i].starts_with("@@ ")
+                        && !lines[i].starts_with("--- ")
+                        && !lines[i].starts_with("diff ")
+                    {
+                        let l = lines[i];
+                        if let Some(rest) = l.strip_prefix(' ') {
+                            old_lines.push(rest.to_owned());
+                            new_lines.push(rest.to_owned());
+                        } else if let Some(rest) = l.strip_prefix('-') {
+                            old_lines.push(rest.to_owned());
+                        } else if let Some(rest) = l.strip_prefix('+') {
+                            new_lines.push(rest.to_owned());
+                        } else if l.starts_with("\\ No newline") {
+                            // Standard unified diff trailer; skip.
+                        } else {
+                            // Treat unprefixed blank context line safely as context.
+                            old_lines.push(l.to_owned());
+                            new_lines.push(l.to_owned());
+                        }
+                        i += 1;
+                    }
+                    hunks.push(Hunk {
+                        old_lines,
+                        new_lines,
+                    });
+                } else {
+                    i += 1;
+                }
+            }
+            file_patches.push(FilePatch {
+                rel_path,
+                is_create,
+                is_delete,
+                hunks,
+            });
+        } else {
+            i += 1;
+        }
+    }
+
+    if file_patches.is_empty() {
+        return (
+            "Error: apply_patch found no file headers (`--- ` / `+++ `)".into(),
+            true,
+        );
+    }
+
+    let mut resolved_paths = Vec::with_capacity(file_patches.len());
+    for fp in &file_patches {
+        match resolve_confined_path(workspace, &fp.rel_path) {
+            Ok(p) => resolved_paths.push(p),
+            Err(err) => {
+                return (
+                    format!("Error applying patch to {}: {err}", fp.rel_path),
+                    true,
+                )
+            }
+        }
+    }
+
+    let _guard = mutex.lock_paths(&resolved_paths);
+    let mut writes: Vec<(PathBuf, Option<String>)> = Vec::with_capacity(file_patches.len());
+    for (fp, target) in file_patches.iter().zip(resolved_paths.iter()) {
+        if fp.is_delete {
+            writes.push((target.clone(), None));
+            continue;
+        }
+        let mut current = if fp.is_create && !target.exists() {
+            String::new()
+        } else {
+            match fs::read_to_string(target) {
+                Ok(s) => s,
+                Err(err) => {
+                    return (
+                        format!("Error reading {} for apply_patch: {err}", fp.rel_path),
+                        true,
+                    )
+                }
+            }
+        };
+        let trailing_newline = current.ends_with('\n') || fp.is_create;
+        for (h_idx, hunk) in fp.hunks.iter().enumerate() {
+            let old_block = hunk.old_lines.join("\n");
+            let new_block = hunk.new_lines.join("\n");
+            if old_block.is_empty() {
+                if !current.is_empty() && !current.ends_with('\n') {
+                    current.push('\n');
+                }
+                current.push_str(&new_block);
+                if trailing_newline && !current.ends_with('\n') {
+                    current.push('\n');
+                }
+            } else if current.contains(&old_block) {
+                current = current.replacen(&old_block, &new_block, 1);
+            } else {
+                return (
+                    format!(
+                        "Error applying patch to {}: hunk {} did not match file contents",
+                        fp.rel_path,
+                        h_idx + 1
+                    ),
+                    true,
+                );
+            }
+        }
+        writes.push((target.clone(), Some(current)));
+    }
+
+    let mut applied_files = Vec::with_capacity(writes.len());
+    for (target, maybe_content) in writes {
+        let rel = workspace_relative_display(workspace, &target);
+        match maybe_content {
+            Some(content) => {
+                if let Err(err) = atomic_write_file(&target, content.as_bytes()) {
+                    return (format!("Error writing patched {rel}: {err}"), true);
+                }
+            }
+            None => {
+                if target.exists() {
+                    if let Err(err) = fs::remove_file(&target) {
+                        return (
+                            format!("Error deleting {rel} during apply_patch: {err}"),
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+        applied_files.push(rel);
+    }
+
+    (
+        format!(
+            "applied patch to {} file(s): {}",
+            applied_files.len(),
+            applied_files.join(", ")
+        ),
+        false,
+    )
+}

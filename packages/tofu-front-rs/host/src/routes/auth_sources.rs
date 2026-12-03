@@ -426,6 +426,9 @@ pub fn claims_mutation(method: &Method, path: &str) -> bool {
             if let Some(dom) = rest.strip_suffix("/toggle") {
                 return !dom.is_empty() && !dom.contains('/');
             }
+            if let Some(dom) = rest.strip_suffix("/login") {
+                return !dom.is_empty() && !dom.contains('/');
+            }
         }
     }
     false
@@ -491,9 +494,6 @@ pub async fn handle(
                     let _ = percent_decode_segment(raw_dom)?;
                     if require_owner_id(principal).is_none() {
                         return Some(v4_unauthorized(method, path, request_id));
-                    }
-                    if routes.has_recent_browser_poll() {
-                        return None;
                     }
                     return Some(v4_conditional_read_response(
                         method,
@@ -1073,6 +1073,77 @@ pub async fn handle(
                             request_id,
                         ));
                     }
+                }
+            }
+        }
+    }
+
+    // POST /api/v4/auth-sources/{domain}/login
+    if *method == Method::POST {
+        if let Some(rest) = path.strip_prefix("/api/v4/auth-sources/") {
+            if let Some(raw_dom) = rest.strip_suffix("/login") {
+                if !raw_dom.is_empty() && !raw_dom.contains('/') {
+                    if require_owner_id(principal).is_none() {
+                        return Some(v4_unauthorized(method, path, request_id));
+                    }
+                    let decoded = percent_decode_segment(raw_dom).unwrap_or_default();
+                    let domain = normalize_domain(&decoded);
+                    if domain.is_empty() {
+                        return Some(v4_bad_request(
+                            method,
+                            "domain is required",
+                            path,
+                            request_id,
+                        ));
+                    }
+                    let obj = if body.is_empty() {
+                        Map::new()
+                    } else {
+                        match parse_json_body(body, headers, true, false, None) {
+                            Ok(m) => m,
+                            Err(msg) => {
+                                return Some(v4_bad_request(method, &msg, path, request_id))
+                            }
+                        }
+                    };
+                    if let Some(t) = obj.get("timeout") {
+                        let valid_timeout = t
+                            .as_i64()
+                            .is_some_and(|v| (5..=1800).contains(&v))
+                            || t.as_f64()
+                                .is_some_and(|v| v.is_finite() && (5.0..=1800.0).contains(&v));
+                        if !valid_timeout {
+                            return Some(v4_bad_request(
+                                method,
+                                "timeout must be between 5 and 1800 seconds",
+                                path,
+                                request_id,
+                            ));
+                        }
+                    }
+                    let has_display = std::env::var("DISPLAY")
+                        .ok()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || std::env::var("WAYLAND_DISPLAY")
+                            .ok()
+                            .is_some_and(|s| !s.trim().is_empty());
+                    let detail = if has_display {
+                        format!(
+                            "Interactive browser login for {domain} requires the ToFu Browser Extension live session"
+                        )
+                    } else {
+                        format!(
+                            "Headless server cannot open interactive browser login for {domain}; use the ToFu Browser Extension or paste cookies"
+                        )
+                    };
+                    return Some(crate::routes::v4_problem_with_code(
+                        method,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "unavailable",
+                        &detail,
+                        path,
+                        request_id,
+                    ));
                 }
             }
         }

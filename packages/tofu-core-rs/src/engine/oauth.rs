@@ -1,0 +1,657 @@
+//! Pure-Rust OAuth token resolution, automatic refresh, and Fernet-sealed
+//! storage persistence for `tofu-engine serve` (matching `packages/tofu-oauth`).
+//!
+//! Supports `claude`, `codex`, `kimi`, and `gemini` OAuth provider credentials
+//! stored under owner-scoped `model_routing.secret.*` (`oauth_*` references).
+//! Never logs or includes access/refresh tokens in `Debug` output.
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use tofu_storage_client::StorageV2Client;
+
+use super::cancel::CancelToken;
+use super::provider_routing::{
+    open_secret, seal_secret, RouteResolveError, RouteResolveErrorKind, SecretKeySource,
+};
+use super::tools::web::{http_fetch, WebToolConfig};
+
+/// Refresh tokens proactively when within 5 minutes of expiry
+/// (`packages/tofu-oauth/src/providers.rs::TOKEN_REFRESH_BUFFER_SECS`).
+pub const TOKEN_REFRESH_BUFFER_SECS: f64 = 300.0;
+
+pub const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+pub const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+
+pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+
+pub const KIMI_TOKEN_URL: &str = "https://auth.kimi.com/api/oauth/token";
+pub const KIMI_CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
+
+pub const GEMINI_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
+const TERMINAL_REFRESH_ERRORS: [&str; 6] = [
+    "invalid_grant",
+    "invalid_refresh_token",
+    "refresh_token_invalidated",
+    "refresh_token_reused",
+    "unauthorized_client",
+    "access_denied",
+];
+
+/// Supported OAuth subscription providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OAuthProviderKind {
+    Claude,
+    Codex,
+    Kimi,
+    Gemini,
+}
+
+impl OAuthProviderKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude" | "anthropic" => Some(Self::Claude),
+            "codex" | "openai" | "chatgpt" => Some(Self::Codex),
+            "kimi" | "moonshot" => Some(Self::Kimi),
+            "gemini" | "google" => Some(Self::Gemini),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Kimi => "kimi",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    pub fn default_token_url(self) -> &'static str {
+        match self {
+            Self::Claude => CLAUDE_TOKEN_URL,
+            Self::Codex => CODEX_TOKEN_URL,
+            Self::Kimi => KIMI_TOKEN_URL,
+            Self::Gemini => GEMINI_TOKEN_URL,
+        }
+    }
+
+    pub fn default_client_id(self) -> &'static str {
+        match self {
+            Self::Claude => CLAUDE_CLIENT_ID,
+            Self::Codex => CODEX_CLIENT_ID,
+            Self::Kimi => KIMI_CLIENT_ID,
+            Self::Gemini => "",
+        }
+    }
+
+    pub fn uses_json_refresh(self) -> bool {
+        matches!(self, Self::Claude)
+    }
+}
+
+/// Decrypted OAuth token envelope (secret fields redacted in `Debug`).
+#[derive(Clone, PartialEq)]
+pub struct OAuthTokenRecord {
+    pub provider: OAuthProviderKind,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub token_type: String,
+    pub expire_unix_secs: f64,
+    pub client_id: String,
+    pub client_secret: String,
+    pub token_url: String,
+    pub account_id: String,
+    pub device_id: String,
+    pub extra_headers: Vec<(String, String)>,
+}
+
+impl fmt::Debug for OAuthTokenRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthTokenRecord")
+            .field("provider", &self.provider)
+            .field("access_token", &"[redacted]")
+            .field("refresh_token", &"[redacted]")
+            .field("token_type", &self.token_type)
+            .field("expire_unix_secs", &self.expire_unix_secs)
+            .field("account_id", &self.account_id)
+            .finish()
+    }
+}
+
+impl OAuthTokenRecord {
+    pub fn needs_refresh(&self, now_unix_secs: f64) -> bool {
+        if self.access_token.trim().is_empty() {
+            return true;
+        }
+        self.expire_unix_secs > 0.0
+            && now_unix_secs >= (self.expire_unix_secs - TOKEN_REFRESH_BUFFER_SECS)
+    }
+
+    pub fn from_json(
+        value: &Value,
+        fallback_provider: OAuthProviderKind,
+    ) -> Result<Self, RouteResolveError> {
+        let obj = value.as_object().ok_or_else(|| {
+            RouteResolveError::new(
+                RouteResolveErrorKind::CredentialSecretInvalid,
+                "OAuth token record must be a JSON object",
+            )
+        })?;
+        let provider = obj
+            .get("provider")
+            .or_else(|| obj.get("type"))
+            .or_else(|| obj.get("oauth"))
+            .and_then(Value::as_str)
+            .and_then(OAuthProviderKind::parse)
+            .unwrap_or(fallback_provider);
+        let access_token = obj
+            .get("access_token")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let refresh_token = obj
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let token_type = obj
+            .get("token_type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Bearer")
+            .to_owned();
+        let expire_unix_secs = obj
+            .get("expire")
+            .or_else(|| obj.get("expires_at"))
+            .and_then(|v| match v {
+                Value::Number(n) => n.as_f64(),
+                Value::String(s) => s.trim().parse::<f64>().ok(),
+                _ => None,
+            })
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .unwrap_or(0.0);
+        let client_id = obj
+            .get("client_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| provider.default_client_id())
+            .to_owned();
+        let client_secret = obj
+            .get("client_secret")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let token_url = obj
+            .get("token_url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| provider.default_token_url())
+            .to_owned();
+        let account_id = obj
+            .get("account_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let device_id = obj
+            .get("device_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let mut extra_headers = Vec::new();
+        if let Some(hdrs) = obj.get("extra_headers").and_then(Value::as_object) {
+            for (k, v) in hdrs {
+                if let Some(vs) = v.as_str() {
+                    extra_headers.push((k.clone(), vs.to_owned()));
+                }
+            }
+        }
+        Ok(Self {
+            provider,
+            access_token,
+            refresh_token,
+            token_type,
+            expire_unix_secs,
+            client_id,
+            client_secret,
+            token_url,
+            account_id,
+            device_id,
+            extra_headers,
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut extra = serde_json::Map::new();
+        for (k, v) in &self.extra_headers {
+            extra.insert(k.clone(), json!(v));
+        }
+        json!({
+            "format": "tofu.credential-secret/v1",
+            "oauth": self.provider.as_str(),
+            "type": self.provider.as_str(),
+            "access_token": self.access_token,
+            "refresh_token": self.refresh_token,
+            "token_type": self.token_type,
+            "expire": self.expire_unix_secs,
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+            "token_url": self.token_url,
+            "account_id": self.account_id,
+            "device_id": self.device_id,
+            "extra_headers": Value::Object(extra),
+        })
+    }
+}
+
+/// HTTP response from an upstream OAuth token endpoint.
+#[derive(Debug, Clone)]
+pub struct OAuthHttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+/// Pluggable HTTP transport for OAuth refresh exchanges (production uses `rustls`,
+/// unit tests inject deterministic mock responses).
+pub trait OAuthRefreshTransport: Send + Sync {
+    fn post_refresh(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<OAuthHttpResponse, String>;
+}
+
+/// Production pure-Rust HTTPS/HTTP OAuth refresh transport backed by `rustls`.
+#[derive(Clone, Default)]
+pub struct RustlsOAuthRefreshTransport {
+    pub web_config: WebToolConfig,
+}
+
+impl OAuthRefreshTransport for RustlsOAuthRefreshTransport {
+    fn post_refresh(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<OAuthHttpResponse, String> {
+        let headers = vec![
+            ("Content-Type".to_owned(), content_type.to_owned()),
+            ("Accept".to_owned(), "application/json".to_owned()),
+        ];
+        let resp = http_fetch(
+            &self.web_config,
+            "POST",
+            url,
+            &headers,
+            Some(body),
+            false,
+            &CancelToken::new(),
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(OAuthHttpResponse {
+            status: resp.status,
+            body: String::from_utf8_lossy(&resp.body).into_owned(),
+        })
+    }
+}
+
+/// Storage persistence port for reading/updating Fernet-sealed OAuth secrets.
+pub trait OAuthSecretStore: Send + Sync {
+    fn read_ciphertext(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+    ) -> Result<Option<String>, RouteResolveError>;
+
+    fn write_ciphertext(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+        ciphertext: &str,
+    ) -> Result<(), RouteResolveError>;
+}
+
+impl OAuthSecretStore for Arc<StorageV2Client> {
+    fn read_ciphertext(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+    ) -> Result<Option<String>, RouteResolveError> {
+        if owner_user_id == 0 || owner_user_id != self.owner_id() {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::OwnerScopeMismatch,
+                "OAuth secret belongs to another owner's client",
+            ));
+        }
+        let payload = json!({
+            "owner_user_id": owner_user_id,
+            "tenant_id": tenant_id,
+            "secret_reference": secret_reference,
+        });
+        let row = self
+            .query("model_routing.secret.get", payload.as_object(), None, None)
+            .map_err(|err| {
+                RouteResolveError::new(
+                    RouteResolveErrorKind::StorageUnavailable,
+                    format!("model_routing.secret.get failed: {}", err.message),
+                )
+            })?;
+        if row.is_null() {
+            return Ok(None);
+        }
+        Ok(row
+            .get("ciphertext")
+            .and_then(Value::as_str)
+            .map(str::to_owned))
+    }
+
+    fn write_ciphertext(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+        ciphertext: &str,
+    ) -> Result<(), RouteResolveError> {
+        if owner_user_id == 0 || owner_user_id != self.owner_id() {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::OwnerScopeMismatch,
+                "OAuth secret write belongs to another owner's client",
+            ));
+        }
+        let now_secs = now_unix_secs();
+        let payload = json!({
+            "owner_user_id": owner_user_id,
+            "tenant_id": tenant_id,
+            "secret_reference": secret_reference,
+            "ciphertext": ciphertext,
+            "key_hint": "oauth",
+            "updated_at": now_secs,
+        });
+        let cmd_id = format!("oauth-refresh:{secret_reference}:{}", now_secs as u64);
+        self.command(
+            "model_routing.secret.put",
+            payload.as_object(),
+            Some(&cmd_id),
+            None,
+        )
+        .map_err(|err| {
+            RouteResolveError::new(
+                RouteResolveErrorKind::StorageUnavailable,
+                format!("model_routing.secret.put failed: {}", err.message),
+            )
+        })?;
+        Ok(())
+    }
+}
+
+/// Pure-Rust OAuth token manager resolving and auto-refreshing per-owner tokens.
+pub struct OAuthTokenManager {
+    store: Arc<dyn OAuthSecretStore>,
+    transport: Arc<dyn OAuthRefreshTransport>,
+    key_source: SecretKeySource,
+    now_fn: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
+}
+
+impl OAuthTokenManager {
+    pub fn new(
+        store: Arc<dyn OAuthSecretStore>,
+        transport: Arc<dyn OAuthRefreshTransport>,
+        key_source: SecretKeySource,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            transport,
+            key_source,
+            now_fn: None,
+        })
+    }
+
+    pub fn with_clock(
+        store: Arc<dyn OAuthSecretStore>,
+        transport: Arc<dyn OAuthRefreshTransport>,
+        key_source: SecretKeySource,
+        now_fn: Arc<dyn Fn() -> f64 + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            transport,
+            key_source,
+            now_fn: Some(now_fn),
+        })
+    }
+
+    fn now_secs(&self) -> f64 {
+        match &self.now_fn {
+            Some(f) => f(),
+            None => now_unix_secs(),
+        }
+    }
+
+    /// Resolve a fresh OAuth access token for `(owner_user_id, tenant_id, secret_reference)`,
+    /// automatically performing an RFC 6749 refresh-token exchange and persisting
+    /// the newly Fernet-sealed record when nearing expiry.
+    pub fn resolve_access_token(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+        fallback_provider: OAuthProviderKind,
+        existing_plaintext: Option<&str>,
+    ) -> Result<OAuthTokenRecord, RouteResolveError> {
+        let key_bytes = self.key_source.resolve_key_bytes()?;
+        let plaintext = match existing_plaintext {
+            Some(pt) => pt.to_owned(),
+            None => {
+                let ciphertext = self
+                    .store
+                    .read_ciphertext(owner_user_id, tenant_id, secret_reference)?
+                    .ok_or_else(|| {
+                        RouteResolveError::new(
+                            RouteResolveErrorKind::CredentialSecretMissing,
+                            format!("OAuth secret {secret_reference:?} is missing"),
+                        )
+                    })?;
+                open_secret(&ciphertext, owner_user_id, secret_reference, &key_bytes)?
+            }
+        };
+
+        let parsed: Value = serde_json::from_str(&plaintext).map_err(|_| {
+            RouteResolveError::new(
+                RouteResolveErrorKind::CredentialSecretInvalid,
+                "OAuth secret plaintext is not valid JSON",
+            )
+        })?;
+        let mut record = OAuthTokenRecord::from_json(&parsed, fallback_provider)?;
+        let now = self.now_secs();
+
+        if !record.needs_refresh(now) {
+            return Ok(record);
+        }
+        if record.refresh_token.is_empty() {
+            if !record.access_token.is_empty() && record.expire_unix_secs <= 0.0 {
+                return Ok(record);
+            }
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::CredentialRevoked,
+                format!(
+                    "OAuth token for {} expired and has no refresh_token",
+                    record.provider.as_str()
+                ),
+            ));
+        }
+
+        // Perform OAuth refresh exchange.
+        let (content_type, body) = build_refresh_body(&record);
+        let response = self
+            .transport
+            .post_refresh(&record.token_url, content_type, &body)
+            .map_err(|err| {
+                RouteResolveError::new(
+                    RouteResolveErrorKind::StorageUnavailable,
+                    format!("OAuth refresh request failed: {err}"),
+                )
+            })?;
+
+        let resp_json: Value = serde_json::from_str(&response.body).unwrap_or(Value::Null);
+        if !(200..300).contains(&response.status) {
+            let err_code = extract_oauth_error_code(&resp_json);
+            let is_terminal = response.status == 401
+                || response.status == 403
+                || TERMINAL_REFRESH_ERRORS.contains(&err_code.as_str());
+            let kind = if is_terminal {
+                RouteResolveErrorKind::CredentialRevoked
+            } else {
+                RouteResolveErrorKind::StorageUnavailable
+            };
+            return Err(RouteResolveError::new(
+                kind,
+                format!(
+                    "OAuth refresh failed (HTTP {}, error={err_code:?})",
+                    response.status
+                ),
+            ));
+        }
+
+        let new_access = resp_json
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                RouteResolveError::new(
+                    RouteResolveErrorKind::CredentialSecretInvalid,
+                    "OAuth refresh response missing access_token",
+                )
+            })?;
+        record.access_token = new_access.to_owned();
+        if let Some(new_rt) = resp_json
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            record.refresh_token = new_rt.to_owned();
+        }
+        if let Some(expires_in) = resp_json
+            .get("expires_in")
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
+            .filter(|&f| f.is_finite() && f > 0.0)
+        {
+            record.expire_unix_secs = now + expires_in;
+        }
+
+        // Re-seal refreshed token with strict ownership binding and write back to storage.
+        let iv = random_iv(now as u64, owner_user_id);
+        let new_plaintext = record.to_json().to_string();
+        let new_ciphertext = seal_secret(
+            &new_plaintext,
+            owner_user_id,
+            secret_reference,
+            &key_bytes,
+            iv,
+            now.max(1.0) as u64,
+        )?;
+        self.store
+            .write_ciphertext(owner_user_id, tenant_id, secret_reference, &new_ciphertext)?;
+
+        Ok(record)
+    }
+}
+
+fn build_refresh_body(record: &OAuthTokenRecord) -> (&'static str, Vec<u8>) {
+    if record.provider.uses_json_refresh() {
+        let mut obj = json!({
+            "grant_type": "refresh_token",
+            "refresh_token": record.refresh_token,
+            "client_id": record.client_id,
+        });
+        if !record.client_secret.is_empty() {
+            obj["client_secret"] = json!(record.client_secret);
+        }
+        (
+            "application/json",
+            serde_json::to_vec(&obj).unwrap_or_default(),
+        )
+    } else {
+        let mut parts = vec![
+            "grant_type=refresh_token".to_string(),
+            format!("refresh_token={}", form_encode(&record.refresh_token)),
+        ];
+        if !record.client_id.is_empty() {
+            parts.push(format!("client_id={}", form_encode(&record.client_id)));
+        }
+        if !record.client_secret.is_empty() {
+            parts.push(format!(
+                "client_secret={}",
+                form_encode(&record.client_secret)
+            ));
+        }
+        (
+            "application/x-www-form-urlencoded",
+            parts.join("&").into_bytes(),
+        )
+    }
+}
+
+fn form_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn extract_oauth_error_code(val: &Value) -> String {
+    match val.get("error") {
+        Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+        Some(Value::Object(obj)) => obj
+            .get("code")
+            .or_else(|| obj.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+fn now_unix_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(1_700_000_000.0)
+}
+
+fn random_iv(ts: u64, owner: u64) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut iv = [0u8; 16];
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut iv).is_ok() {
+                return iv;
+            }
+        }
+    }
+    let digest = Sha256::digest(format!("tofu-oauth-iv:{ts}:{owner}:{}", std::process::id()));
+    iv.copy_from_slice(&digest[..16]);
+    iv
+}

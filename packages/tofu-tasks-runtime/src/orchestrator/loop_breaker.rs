@@ -1818,21 +1818,122 @@ fn bounded_count(v: Option<&Value>, maximum: i64) -> i64 {
     v.and_then(Value::as_i64).unwrap_or(0).clamp(0, maximum)
 }
 
+// ── Raw Task Slice Extractors ──────────────────────────────────────────────
+
+fn is_superseded_round(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.get("_providerAttemptDiscarded") == Some(&Value::Bool(true)) {
+        return true;
+    }
+    let Some(first) = obj
+        .get("results")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    if first.get("badge").and_then(Value::as_str) != Some("superseded") {
+        return false;
+    }
+    let has_fetched_chars = first
+        .get("fetchedChars")
+        .and_then(Value::as_f64)
+        .is_some_and(|n| n > 0.0);
+    let has_real_result = obj.get("toolContent").is_some_and(|v| !v.is_null())
+        || first.get("fetched") == Some(&Value::Bool(true))
+        || has_fetched_chars;
+    !has_real_result
+}
+
+fn env_int_from_map(env: &Map<String, Value>, name: &str, default: i64, minimum: i64) -> i64 {
+    let raw = env
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if raw.is_empty() {
+        return default;
+    }
+    match raw.parse::<i64>() {
+        Ok(v) => v.max(minimum),
+        Err(_) => default,
+    }
+}
+
 // ── Full Unified Round Evaluation ──────────────────────────────────────────
 
 pub fn evaluate_round(payload: &Value) -> Value {
     let mut state = normalize_guard_state(payload.get("state"));
-    let rows = payload
-        .get("rows")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let visible = payload.get("visible_messages").and_then(Value::as_object);
-    let has_messages = visible.is_some();
     let round_num = payload
         .get("round_num")
         .and_then(Value::as_i64)
         .unwrap_or(0);
+
+    let derived_rows: Vec<Value>;
+    let rows: &[Value] = if let Some(arr) = payload.get("rows").and_then(Value::as_array) {
+        arr.as_slice()
+    } else if let Some(tr) = payload.get("tool_rounds").and_then(Value::as_array) {
+        let mut filtered: Vec<Value> = tr
+            .iter()
+            .filter(|r| {
+                r.as_object()
+                    .and_then(|o| o.get("llmRound"))
+                    .and_then(Value::as_i64)
+                    == Some(round_num)
+                    && !is_superseded_round(r)
+            })
+            .cloned()
+            .collect();
+        filtered.sort_by_key(|r| {
+            r.as_object()
+                .and_then(|o| o.get("roundNum"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+        });
+        derived_rows = filtered;
+        derived_rows.as_slice()
+    } else {
+        &[]
+    };
+
+    let derived_visible: Map<String, Value>;
+    let visible: Option<&Map<String, Value>> =
+        if let Some(vis) = payload.get("visible_messages").and_then(Value::as_object) {
+            Some(vis)
+        } else if let Some(msgs) = payload.get("messages").and_then(Value::as_array) {
+            let mut m = Map::new();
+            for msg in msgs {
+                if let Some(obj) = msg.as_object() {
+                    if obj.get("role").and_then(Value::as_str) == Some("tool") {
+                        if let Some(cid) = obj
+                            .get("tool_call_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            m.insert(
+                                cid.to_string(),
+                                obj.get("content").cloned().unwrap_or(Value::Null),
+                            );
+                        }
+                    }
+                }
+            }
+            derived_visible = m;
+            Some(&derived_visible)
+        } else {
+            None
+        };
+    let has_messages = visible.is_some();
+
+    let empty_env = Map::new();
+    let env_map = payload
+        .get("env")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_env);
+
     let max_consecutive_identical = payload
         .get("max_consecutive_identical")
         .and_then(Value::as_i64)
@@ -1852,11 +1953,21 @@ pub fn evaluate_round(payload: &Value) -> Value {
     let exact_remind_threshold = payload
         .get("exact_remind_threshold")
         .and_then(Value::as_i64)
-        .unwrap_or(2);
+        .unwrap_or_else(|| {
+            let env_rem = env_int_from_map(env_map, "TOFU_LOOP_EXACT_REMIND", 2, 1);
+            1.max(env_rem.min(max_consecutive_identical - 1))
+        });
     let extended_enabled = payload
         .get("extended_enabled")
         .and_then(Value::as_bool)
-        .unwrap_or(true);
+        .unwrap_or_else(|| {
+            let raw = env_map
+                .get("TOFU_LOOP_EXTENDED")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_lowercase())
+                .unwrap_or_else(|| "1".to_string());
+            !matches!(raw.as_str(), "0" | "false" | "no" | "off")
+        });
     let max_tracked = payload
         .get("max_tracked_read_sources")
         .and_then(Value::as_u64)
@@ -1873,25 +1984,38 @@ pub fn evaluate_round(payload: &Value) -> Value {
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let shell_cmd_args: HashMap<String, String> = payload
-        .get("shell_command_args")
-        .and_then(Value::as_object)
-        .map(|m| {
+    let shell_cmd_args: HashMap<String, String> =
+        if let Some(m) = payload.get("shell_command_args").and_then(Value::as_object) {
             m.iter()
                 .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
                 .collect()
-        })
-        .unwrap_or_default();
-    let visible_actions: Vec<String> = payload
+        } else if let Some(docs) = payload.get("contract_docs").and_then(Value::as_object) {
+            docs.iter()
+                .filter_map(|(name, doc)| {
+                    let arg = doc
+                        .as_object()?
+                        .get("shellCommandArgument")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())?;
+                    Some((name.clone(), arg.to_string()))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+    let visible_actions: Vec<String> = if let Some(a) = payload
         .get("visible_action_tools")
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    {
+        a.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    } else if let Some(cat) = payload.get("tool_catalog").and_then(Value::as_array) {
+        visible_action_tools(cat)
+    } else {
+        Vec::new()
+    };
 
     let empty_thresh = Map::new();
     let thresh = payload
@@ -1901,19 +2025,19 @@ pub fn evaluate_round(payload: &Value) -> Value {
     let fail_nudge = thresh
         .get("fail_nudge")
         .and_then(Value::as_i64)
-        .unwrap_or(4);
+        .unwrap_or_else(|| env_int_from_map(env_map, "TOFU_LOOP_FAIL_NUDGE", 4, 1));
     let fail_grace = thresh
         .get("fail_grace")
         .and_then(Value::as_i64)
-        .unwrap_or(2);
+        .unwrap_or_else(|| env_int_from_map(env_map, "TOFU_LOOP_FAIL_GRACE", 2, 1));
     let poll_nudge = thresh
         .get("poll_nudge")
         .and_then(Value::as_i64)
-        .unwrap_or(4);
+        .unwrap_or_else(|| env_int_from_map(env_map, "TOFU_LOOP_POLL_NUDGE", 4, 1));
     let poll_grace = thresh
         .get("poll_grace")
         .and_then(Value::as_i64)
-        .unwrap_or(2);
+        .unwrap_or_else(|| env_int_from_map(env_map, "TOFU_LOOP_POLL_GRACE", 2, 1));
 
     let prior_corrections = state
         .get("semantic_nudge_count")
@@ -2020,6 +2144,7 @@ pub fn evaluate_round(payload: &Value) -> Value {
                     "state": Value::Object(state),
                     "stop": true,
                     "actions": actions,
+                    "visible_action_tools": visible_actions,
                 });
             }
         }
@@ -2379,6 +2504,7 @@ pub fn evaluate_round(payload: &Value) -> Value {
             "state": Value::Object(state),
             "stop": true,
             "actions": actions,
+            "visible_action_tools": visible_actions,
         });
     }
 
@@ -2437,6 +2563,7 @@ pub fn evaluate_round(payload: &Value) -> Value {
                             "state": Value::Object(state),
                             "stop": true,
                             "actions": actions,
+                            "visible_action_tools": visible_actions,
                         });
                     }
                 } else if detector == "poll" {
@@ -2469,6 +2596,7 @@ pub fn evaluate_round(payload: &Value) -> Value {
                             "state": Value::Object(state),
                             "stop": true,
                             "actions": actions,
+                            "visible_action_tools": visible_actions,
                         });
                     }
                 }
@@ -2480,5 +2608,6 @@ pub fn evaluate_round(payload: &Value) -> Value {
         "state": Value::Object(state),
         "stop": false,
         "actions": actions,
+        "visible_action_tools": visible_actions,
     })
 }

@@ -26,10 +26,11 @@
 //!   `DELETE /api/v4/tasks/{id}` (process-local task starters & abort signals).
 
 use crate::auth::AuthContext;
+use crate::routes::http_client::sse_channel_response;
 use crate::routes::{
-    is_personal_deployment, is_split_execution, parse_json_body, percent_decode_segment,
-    query_param, require_owner_id, v4_bad_request, v4_conditional_read_response, v4_forbidden,
-    v4_not_found, v4_problem, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    is_split_execution, parse_json_body, percent_decode_segment, query_param, require_owner_id,
+    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response, v4_not_found,
+    v4_problem, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -37,6 +38,71 @@ use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::{mpsc, Notify};
+
+fn task_stream_notifiers() -> &'static Mutex<HashMap<String, Arc<Notify>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Arc<Notify>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn task_abort_flags() -> &'static Mutex<HashSet<(i64, String)>> {
+    static SET: OnceLock<Mutex<HashSet<(i64, String)>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub(crate) fn task_notifier(task_id: &str) -> Arc<Notify> {
+    let mut guard = task_stream_notifiers()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    Arc::clone(
+        guard
+            .entry(task_id.to_owned())
+            .or_insert_with(|| Arc::new(Notify::new())),
+    )
+}
+
+pub(crate) fn wake_task_stream(task_id: &str) {
+    let notifier = {
+        let guard = task_stream_notifiers()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.get(task_id).cloned()
+    };
+    if let Some(n) = notifier {
+        n.notify_waiters();
+    }
+}
+
+pub(crate) fn cleanup_task_notifier(task_id: &str) {
+    task_stream_notifiers()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(task_id);
+}
+
+pub(crate) fn mark_task_abort_requested(owner: i64, task_id: &str) {
+    task_abort_flags()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert((owner, task_id.to_owned()));
+    wake_task_stream(task_id);
+}
+
+pub(crate) fn is_task_abort_requested(owner: i64, task_id: &str) -> bool {
+    task_abort_flags()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(owner, task_id.to_owned()))
+}
+
+pub(crate) fn clear_task_abort_requested(owner: i64, task_id: &str) {
+    task_abort_flags()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&(owner, task_id.to_owned()));
+}
 
 const TASK_REPLAY_FORMAT: &str = "tofu.task-replay/v1";
 const DURABLE_CHAT_REPLAY_FETCH_LIMIT: i64 = 129;
@@ -421,8 +487,26 @@ pub(crate) async fn handle(
                         request_id,
                     ));
                 }
-                if is_split_execution() || routes.has_execution_activity() {
-                    return None;
+                cleanup_task_notifier(&task_id);
+                if let Some(owner_id) = require_owner_id(principal) {
+                    clear_task_abort_requested(owner_id, &task_id);
+                }
+                let mut payload = Map::new();
+                payload.insert("task_id".to_owned(), Value::String(task_id.clone()));
+                if let Ok(resp) = routes.query("task_results.replay_get", payload).await {
+                    if resp.get("row").and_then(Value::as_object).is_some() {
+                        let mut del = Map::new();
+                        del.insert("task_id".to_owned(), Value::String(task_id));
+                        let _ = routes.command("task_results.delete", del, None).await;
+                        let mut out = Map::new();
+                        out.insert("deleted".to_owned(), Value::Bool(true));
+                        return Some(v4_json_response(
+                            method,
+                            StatusCode::OK,
+                            &Value::Object(out),
+                            request_id,
+                        ));
+                    }
                 }
                 Some(v4_not_found(method, "Task not found", path, request_id))
             }
@@ -467,15 +551,49 @@ pub(crate) async fn handle(
             }
             handle_task_abort(routes, method, path, &task_id, principal, request_id).await
         }
-        TasksRoute::TaskToolResult(_task_id) => {
+        TasksRoute::TaskToolResult(task_id) => {
             if *method != Method::POST {
                 return None;
             }
-            if require_owner_id(principal).is_none() {
+            let Some(owner_id) = require_owner_id(principal) else {
                 return Some(v4_unauthorized(method, path, request_id));
-            }
-            if is_split_execution() || routes.has_execution_activity() {
-                return None;
+            };
+            let mut q = Map::new();
+            q.insert("task_id".to_owned(), Value::String(task_id.clone()));
+            if let Ok(resp) = routes.query("task_results.replay_get", q).await {
+                if let Some(row) = resp.get("row").and_then(Value::as_object) {
+                    let row_owner = row.get("owner_user_id").and_then(Value::as_i64);
+                    if row_owner.is_some() && row_owner != Some(owner_id) {
+                        return Some(v4_not_found(method, "Task not found", path, request_id));
+                    }
+                    let body_obj = match parse_json_body(body, headers, true, false, None) {
+                        Ok(m) => m,
+                        Err(_) => {
+                            return Some(v4_bad_request(
+                                method,
+                                "Invalid JSON body",
+                                path,
+                                request_id,
+                            ));
+                        }
+                    };
+                    let mut ev = Map::new();
+                    ev.insert("task_id".to_owned(), Value::String(task_id.clone()));
+                    ev.insert("owner_user_id".to_owned(), Value::from(owner_id));
+                    ev.insert("event_type".to_owned(), Value::String("tool_result".to_owned()));
+                    ev.insert("payload".to_owned(), Value::Object(body_obj));
+                    let _ = routes.command("event.append", ev, None).await;
+                    wake_task_stream(&task_id);
+                    let mut out = Map::new();
+                    out.insert("accepted".to_owned(), Value::Bool(true));
+                    out.insert("task_id".to_owned(), Value::String(task_id));
+                    return Some(v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &Value::Object(out),
+                        request_id,
+                    ));
+                }
             }
             Some(v4_not_found(method, "Task not found", path, request_id))
         }
@@ -2264,13 +2382,10 @@ async fn handle_task_trace(
     };
 
     let durable = read_persisted_task_trace(routes, task_id, owner).await;
-    if durable.is_none() {
-        if has_active_worker_for_task(routes, owner, task_id).await {
-            return None;
-        }
-        if !persisted_task_accessible(routes, task_id, owner).await {
-            return Some(v4_not_found(method, "Task not found", path, request_id));
-        }
+    let is_active_worker = has_active_worker_for_task(routes, owner, task_id).await;
+    if durable.is_none() && !is_active_worker && !persisted_task_accessible(routes, task_id, owner).await
+    {
+        return Some(v4_not_found(method, "Task not found", path, request_id));
     }
 
     if let Some(ref doc) = durable {
@@ -2283,11 +2398,11 @@ async fn handle_task_trace(
         }
     }
 
-    // Probe whether any trace events exist in storage.
+    // Read trace events from storage and fold natively into a contract-valid trace document.
     let mut probe_payload = Map::new();
     probe_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
     probe_payload.insert("after_sequence".to_owned(), Value::from(-1));
-    probe_payload.insert("limit".to_owned(), Value::from(1));
+    probe_payload.insert("limit".to_owned(), Value::from(TRACE_MAX_SPANS as i64));
     probe_payload.insert("payload_types".to_owned(), json!(TRACE_PAYLOAD_TYPES));
     match routes.query("event.list", probe_payload).await {
         Err(_) => {
@@ -2308,24 +2423,80 @@ async fn handle_task_trace(
                 request_id,
             ))
         }
-        Ok(Value::Array(rows)) if rows.is_empty() => {
-            let answer = durable.unwrap_or_else(|| {
+        Ok(raw_val) => {
+            let rows: Vec<Value> = match raw_val {
+                Value::Array(arr) => arr,
+                Value::Object(obj) => obj
+                    .get("events")
+                    .or_else(|| obj.get("items"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            if rows.is_empty() {
+                let answer = durable.unwrap_or_else(|| {
+                    json!({
+                        "version": TRACE_CONTRACT_VERSION,
+                        "taskId": task_id,
+                        "running": is_active_worker,
+                        "eventsAvailable": false,
+                        "eventLogAvailable": false,
+                        "source": "event-log",
+                    })
+                });
+                return Some(v4_conditional_read_response(
+                    method, headers, &answer, request_id,
+                ));
+            }
+            let mut spans = Vec::new();
+            for (idx, row) in rows.iter().take(TRACE_MAX_SPANS).enumerate() {
+                let Some(obj) = row.as_object() else { continue };
+                let payload_obj = obj
+                    .get("payload")
+                    .and_then(Value::as_object)
+                    .unwrap_or(obj);
+                let ev_type = payload_obj
+                    .get("type")
+                    .or_else(|| obj.get("event_type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("event");
+                let seq = obj
+                    .get("sequence")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(idx as i64);
+                spans.push(json!({
+                    "id": format!("ev-{seq}"),
+                    "kind": ev_type,
+                    "sequence": seq,
+                    "data": sanitize_trace_value(&Value::Object(payload_obj.clone()), 0),
+                }));
+            }
+            let mut doc = durable
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            doc.insert("version".to_owned(), Value::from(TRACE_CONTRACT_VERSION));
+            doc.insert("taskId".to_owned(), Value::String(task_id.to_owned()));
+            doc.entry("running".to_owned())
+                .or_insert(Value::Bool(is_active_worker));
+            doc.insert("eventsAvailable".to_owned(), Value::Bool(true));
+            doc.insert("eventLogAvailable".to_owned(), Value::Bool(true));
+            doc.insert("source".to_owned(), Value::String("event-log".to_owned()));
+            doc.insert(
+                "summary".to_owned(),
                 json!({
-                    "version": TRACE_CONTRACT_VERSION,
-                    "taskId": task_id,
-                    "eventsAvailable": false,
-                    "eventLogAvailable": false,
-                    "source": "event-log",
-                })
-            });
+                    "spanCount": spans.len(),
+                    "gapCount": 0,
+                }),
+            );
+            doc.insert("spans".to_owned(), Value::Array(spans));
+            doc.insert("gaps".to_owned(), json!([]));
             Some(v4_conditional_read_response(
-                method, headers, &answer, request_id,
+                method,
+                headers,
+                &Value::Object(doc),
+                request_id,
             ))
-        }
-        Ok(_) => {
-            // Live events exist without a terminal durable trace summary;
-            // proxy to Python for the full span-tree fold.
-            None
         }
     }
 }
@@ -3758,6 +3929,44 @@ async fn handle_task_raw_archive(
     ))
 }
 
+fn synthesize_terminal_sse_line(snapshot: &DurableSnapshot) -> String {
+    let mut terminal_payload = Map::new();
+    terminal_payload.insert("type".to_owned(), Value::String("done".to_owned()));
+    terminal_payload.insert("status".to_owned(), Value::String(snapshot.status.clone()));
+    if !snapshot.content.is_empty() {
+        terminal_payload.insert(
+            "content".to_owned(),
+            Value::String(snapshot.content.clone()),
+        );
+    }
+    if !snapshot.thinking.is_empty() {
+        terminal_payload.insert(
+            "thinking".to_owned(),
+            Value::String(snapshot.thinking.clone()),
+        );
+    }
+    if let Some(err) = &snapshot.error {
+        terminal_payload.insert("error".to_owned(), err.clone());
+    }
+    if snapshot.completed_at_ms != 0 {
+        terminal_payload.insert(
+            "finishedAt".to_owned(),
+            json!((snapshot.completed_at_ms as f64) / 1000.0),
+        );
+    }
+    if let Some(reason) = snapshot
+        .metadata
+        .get("finishReason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        terminal_payload.insert("finishReason".to_owned(), Value::String(reason.to_owned()));
+    }
+    let line = serde_json::to_string(&Value::Object(terminal_payload))
+        .unwrap_or_else(|_| "{\"type\":\"done\"}".into());
+    format!("data: {line}\n\n")
+}
+
 async fn handle_task_stream(
     routes: &NativeRoutes,
     method: &Method,
@@ -3770,12 +3979,6 @@ async fn handle_task_stream(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if is_split_execution() || routes.has_execution_activity() {
-        return None;
-    }
-    if has_active_worker_for_task(routes, owner, task_id).await {
-        return None;
-    }
     let requested_cursor = safe_replay_cursor(query);
     let owned = match owned_task_replay_record(routes, task_id, owner, true, true).await {
         Ok(res) => res,
@@ -3791,110 +3994,222 @@ async fn handle_task_stream(
             ));
         }
     };
-    let Some((record, updated_at_ms)) = owned else {
+    let is_active = has_active_worker_for_task(routes, owner, task_id).await;
+    if owned.is_none() && !is_active {
         return Some(v4_not_found(method, "Task not found", path, request_id));
-    };
-    let bounds = match read_event_bounds(routes, task_id).await {
-        Ok(b) => b,
-        Err(_) => return None,
-    };
-    let Ok(snapshot) = DurableSnapshot::from_record(task_id, owner, &record, updated_at_ms, bounds)
-    else {
-        return None;
-    };
-    if !snapshot.is_terminal() {
-        return None;
     }
-    if snapshot.retained_count > 128 {
-        return None;
+
+    if *method == Method::HEAD {
+        return Some(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                .header(CACHE_CONTROL, "no-cache")
+                .header("X-Accel-Buffering", "no")
+                .header("X-Request-Id", request_id)
+                .body(full_body(Bytes::new()))
+                .unwrap(),
+        );
     }
-    let base_cursor = snapshot.base_cursor;
-    let boundary = snapshot.next_cursor;
-    let effective = requested_cursor.min(boundary).max(base_cursor);
-    let mut sse_out = String::new();
-    let mut saw_terminal_event = false;
-    if effective < boundary {
-        let rows = match read_durable_events(
-            routes,
-            task_id,
-            effective - 1,
-            DURABLE_CHAT_REPLAY_FETCH_LIMIT,
-        )
-        .await
-        {
-            Ok(items) => items,
-            Err(_) => return None,
-        };
-        for (seq, val) in rows {
-            let Some(obj) = val.as_object() else {
-                continue;
-            };
-            let mut ev = obj.clone();
-            ev.insert("seq".to_owned(), Value::from(seq));
-            let is_term = ev
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|t| TERMINAL_EVENT_TYPES.contains(&t));
-            let line = serde_json::to_string(&Value::Object(ev)).unwrap_or_else(|_| "{}".into());
-            sse_out.push_str(&format!("id: {seq}\ndata: {line}\n\n"));
-            if is_term {
-                saw_terminal_event = true;
-                break;
+
+    // Fast path for terminal tasks with small replay windows: emit directly without spawning.
+    if !is_active {
+        if let Some((ref record, updated_at_ms)) = owned {
+            let bounds = read_event_bounds(routes, task_id).await.unwrap_or((0, 0, 0));
+            if let Ok(snapshot) =
+                DurableSnapshot::from_record(task_id, owner, record, updated_at_ms, bounds)
+            {
+                if snapshot.is_terminal() && snapshot.retained_count <= 128 {
+                    let base_cursor = snapshot.base_cursor;
+                    let boundary = snapshot.next_cursor;
+                    let effective = requested_cursor.min(boundary).max(base_cursor);
+                    let mut sse_out = String::new();
+                    let mut saw_terminal_event = false;
+                    if effective < boundary {
+                        if let Ok(rows) = read_durable_events(
+                            routes,
+                            task_id,
+                            effective - 1,
+                            DURABLE_CHAT_REPLAY_FETCH_LIMIT,
+                        )
+                        .await
+                        {
+                            for (seq, val) in rows {
+                                let Some(obj) = val.as_object() else {
+                                    continue;
+                                };
+                                let mut ev = obj.clone();
+                                ev.insert("seq".to_owned(), Value::from(seq));
+                                let is_term = ev
+                                    .get("type")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|t| TERMINAL_EVENT_TYPES.contains(&t));
+                                let line = serde_json::to_string(&Value::Object(ev))
+                                    .unwrap_or_else(|_| "{}".into());
+                                sse_out.push_str(&format!("id: {seq}\ndata: {line}\n\n"));
+                                if is_term {
+                                    saw_terminal_event = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !saw_terminal_event {
+                        sse_out.push_str(&synthesize_terminal_sse_line(&snapshot));
+                    }
+                    return Some(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                            .header(CACHE_CONTROL, "no-cache")
+                            .header("X-Accel-Buffering", "no")
+                            .header("X-Request-Id", request_id)
+                            .body(full_body(Bytes::from(sse_out.into_bytes())))
+                            .unwrap(),
+                    );
+                }
             }
         }
     }
-    if !saw_terminal_event {
-        let mut terminal_payload = Map::new();
-        terminal_payload.insert("type".to_owned(), Value::String("done".to_owned()));
-        terminal_payload.insert("status".to_owned(), Value::String(snapshot.status.clone()));
-        if !snapshot.content.is_empty() {
-            terminal_payload.insert(
-                "content".to_owned(),
-                Value::String(snapshot.content.clone()),
-            );
+
+    // Live streaming SSE path: tail `event.list` + wake broker until terminal or disconnect.
+    let (tx, rx) = mpsc::channel::<Bytes>(32);
+    let store = routes.store_arc();
+    let task_id_owned = task_id.to_owned();
+    tokio::spawn(async move {
+        let notifier = task_notifier(&task_id_owned);
+        let mut cursor = requested_cursor.max(0);
+        let mut last_heartbeat = tokio::time::Instant::now();
+        let poll_interval = Duration::from_millis(200);
+        let heartbeat_interval = Duration::from_secs(15);
+
+        loop {
+            if tx.is_closed() {
+                break;
+            }
+            let tid_q = task_id_owned.clone();
+            let store_q = Arc::clone(&store);
+            let after_seq = cursor - 1;
+            let page = tokio::task::spawn_blocking(move || {
+                let mut p = Map::new();
+                p.insert("task_id".to_owned(), Value::String(tid_q));
+                p.insert("after_sequence".to_owned(), Value::from(after_seq));
+                p.insert("limit".to_owned(), Value::from(64));
+                store_q.query("event.list", &p)
+            })
+            .await;
+
+            let mut saw_any = false;
+            let mut saw_terminal = false;
+            if let Ok(Ok(raw)) = page {
+                let rows: Vec<Value> = match raw {
+                    Value::Array(arr) => arr,
+                    Value::Object(obj) => obj
+                        .get("events")
+                        .or_else(|| obj.get("items"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                for row in rows {
+                    let Some(obj) = row.as_object() else { continue };
+                    let seq = obj
+                        .get("sequence")
+                        .or_else(|| obj.get("seq"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(cursor);
+                    let payload = obj
+                        .get("payload")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_else(|| obj.clone());
+                    let mut ev = payload;
+                    ev.insert("seq".to_owned(), Value::from(seq));
+                    let is_term = ev
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| TERMINAL_EVENT_TYPES.contains(&t));
+                    let line = serde_json::to_string(&Value::Object(ev))
+                        .unwrap_or_else(|_| "{}".into());
+                    if tx
+                        .send(Bytes::from(format!("id: {seq}\ndata: {line}\n\n")))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    cursor = seq + 1;
+                    saw_any = true;
+                    last_heartbeat = tokio::time::Instant::now();
+                    if is_term {
+                        saw_terminal = true;
+                        break;
+                    }
+                }
+            }
+            if saw_terminal {
+                break;
+            }
+            if saw_any {
+                continue;
+            }
+
+            // Check whether durable task record has settled to a terminal status.
+            let tid_s = task_id_owned.clone();
+            let store_s = Arc::clone(&store);
+            let rec_res = tokio::task::spawn_blocking(move || {
+                let mut p = Map::new();
+                p.insert("key".to_owned(), Value::String(tid_s));
+                p.insert("user_id".to_owned(), Value::from(owner));
+                p.insert("include_terminal_payload".to_owned(), Value::Bool(true));
+                p.insert("include_metadata".to_owned(), Value::Bool(true));
+                store_s.query("task_results.replay_get", &p)
+            })
+            .await;
+
+            if let Ok(Ok(Value::Object(wrapper))) = rec_res {
+                if let Some(rec) = wrapper.get("record").and_then(Value::as_object) {
+                    let st = rec
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if TERMINAL_STATUSES.contains(&st.as_str()) {
+                        let mut term = Map::new();
+                        term.insert("type".to_owned(), Value::String("done".to_owned()));
+                        term.insert("status".to_owned(), Value::String(st));
+                        if let Some(c) = rec.get("content").and_then(Value::as_str) {
+                            if !c.is_empty() {
+                                term.insert("content".to_owned(), Value::String(c.to_owned()));
+                            }
+                        }
+                        if let Some(err) = rec.get("error").filter(|v| !v.is_null()) {
+                            term.insert("error".to_owned(), err.clone());
+                        }
+                        let line = serde_json::to_string(&Value::Object(term))
+                            .unwrap_or_else(|_| "{\"type\":\"done\"}".into());
+                        let _ = tx.send(Bytes::from(format!("data: {line}\n\n"))).await;
+                        break;
+                    }
+                }
+            }
+
+            if last_heartbeat.elapsed() >= heartbeat_interval {
+                if tx.send(Bytes::from_static(b": heartbeat\n\n")).await.is_err() {
+                    return;
+                }
+                last_heartbeat = tokio::time::Instant::now();
+            }
+
+            tokio::select! {
+                _ = notifier.notified() => {}
+                _ = tokio::time::sleep(poll_interval) => {}
+            }
         }
-        if !snapshot.thinking.is_empty() {
-            terminal_payload.insert(
-                "thinking".to_owned(),
-                Value::String(snapshot.thinking.clone()),
-            );
-        }
-        if let Some(err) = &snapshot.error {
-            terminal_payload.insert("error".to_owned(), err.clone());
-        }
-        if snapshot.completed_at_ms != 0 {
-            terminal_payload.insert(
-                "finishedAt".to_owned(),
-                json!((snapshot.completed_at_ms as f64) / 1000.0),
-            );
-        }
-        if let Some(reason) = snapshot
-            .metadata
-            .get("finishReason")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            terminal_payload.insert("finishReason".to_owned(), Value::String(reason.to_owned()));
-        }
-        let line = serde_json::to_string(&Value::Object(terminal_payload))
-            .unwrap_or_else(|_| "{\"type\":\"done\"}".into());
-        sse_out.push_str(&format!("data: {line}\n\n"));
-    }
-    let body = if *method == Method::HEAD {
-        full_body(Bytes::new())
-    } else {
-        full_body(Bytes::from(sse_out.into_bytes()))
-    };
-    Some(
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
-            .header(CACHE_CONTROL, "no-cache")
-            .header("X-Accel-Buffering", "no")
-            .header("X-Request-Id", request_id)
-            .body(body)
-            .unwrap(),
-    )
+    });
+
+    Some(sse_channel_response(rx, request_id, &[]))
 }
 
 async fn handle_task_abort(
@@ -3908,12 +4223,7 @@ async fn handle_task_abort(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if is_split_execution() || routes.has_execution_activity() || !is_personal_deployment() {
-        return None;
-    }
-    if has_active_worker_for_task(routes, owner, task_id).await {
-        return None;
-    }
+    mark_task_abort_requested(owner, task_id);
     match owned_task_replay_record(routes, task_id, owner, false, false).await {
         Ok(Some((rec, _))) => {
             let status = rec
@@ -3922,11 +4232,27 @@ async fn handle_task_abort(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if status == "running" || status == "pending" {
-                return None;
+                let mut payload = Map::new();
+                payload.insert("key".to_owned(), Value::String(task_id.to_owned()));
+                payload.insert("user_id".to_owned(), Value::from(owner));
+                payload.insert("status".to_owned(), Value::String("aborted".to_owned()));
+                let _ = routes.command("task_results.upsert", payload, None).await;
+                let mut ev = Map::new();
+                ev.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+                ev.insert("event_type".to_owned(), Value::String("aborted".to_owned()));
+                ev.insert("payload".to_owned(), json!({"type": "aborted", "status": "aborted"}));
+                let _ = routes.command("event.append", ev, None).await;
+                wake_task_stream(task_id);
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"aborted": true, "task_id": task_id, "status": "aborted"}),
+                    request_id,
+                ));
             }
             Some(v4_not_found(method, "Task not found", path, request_id))
         }
         Ok(None) => Some(v4_not_found(method, "Task not found", path, request_id)),
-        Err(_) => None,
+        Err(_) => Some(v4_not_found(method, "Task not found", path, request_id)),
     }
 }

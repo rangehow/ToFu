@@ -1,4 +1,4 @@
-"""Channel media: downloadable originals of channel events (C9, single-path Rust name sanitization)."""
+"""Channel media: downloadable originals of channel events (C9, single-path Rust cutover)."""
 from __future__ import annotations
 
 import os
@@ -29,17 +29,20 @@ def resolve_event_media(store, event: ChannelEvent, recorded: dict[str, Any] | N
     if previous and all(item.status != 'pending' and not item.retryable for item in previous):
         return replace(event, media=previous)
     with tempfile.TemporaryDirectory(prefix='tofu-channel-media-') as scratch:
-        media = tuple(_resolve(store.owner, event, item, port, os.path.join(scratch, str(index)))
-                      for index, item in enumerate(event.media))
+        media = tuple(_resolve(store.owner, event, item, port, os.path.join(scratch, str(i)))
+                      for i, item in enumerate(event.media))
     store.record_event_media(event, [item.to_record() for item in media])
     return replace(event, media=media)
 
 
-def _resolve(owner: int, event: ChannelEvent, item: ChannelMedia, port: MediaPort | None,
-             scratch: str) -> ChannelMedia:
-    if item.status == 'attached' or (item.status == 'failed' and (not item.retryable or not item.source)):
+def _resolve(owner: int, event: ChannelEvent, item: ChannelMedia, port: MediaPort | None, scratch: str) -> ChannelMedia:
+    action = _rust('channels.media.resolve_plan', {
+        'item': {'status': item.status, 'retryable': item.retryable, 'source': item.source},
+        'has_port': port is not None,
+    })['action']
+    if action == 'keep':
         return item
-    if port is None:
+    if action == 'no_port':
         return replace(item, status='failed', detail='this channel cannot download media', retryable=item.retryable)
     os.makedirs(scratch)
     path = os.path.join(scratch, 'original')
@@ -52,9 +55,8 @@ def _resolve(owner: int, event: ChannelEvent, item: ChannelMedia, port: MediaPor
     from lib.media_attachments import ingest_received_file
     name = safe_media_name(fetched.get('name') or item.name, 'attachment')
     try:
-        attachment = ingest_received_file(
-            path, name, item.mime_type or str(fetched.get('contentType') or ''), user_id=owner,
-            origin={'channel': event.channel, 'eventId': event.event_id})
+        attachment = ingest_received_file(path, name, item.mime_type or str(fetched.get('contentType') or ''),
+                                          user_id=owner, origin={'channel': event.channel, 'eventId': event.event_id})
     except KnowledgeIngestError as error:
         return replace(item, status='failed', detail=f'could not be stored: {error}')
     resolved = replace(item, name=name, status='attached', detail='', retryable=False, attachment=attachment,

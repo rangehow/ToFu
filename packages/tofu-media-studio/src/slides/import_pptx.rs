@@ -1,0 +1,1070 @@
+//! Pure-Rust PPTX → PPTD importer & geometry inspector (`lib/slides/import_pptx.py`).
+//!
+//! Reads OOXML packages directly via `super::ooxml` (bounded ZIP + strict XML,
+//! zero `python-pptx` / `lxml`), extracts theme palette/fonts, text boxes with
+//! HTML-escaped runs and safe http(s)/mailto links, pictures (written to
+//! `out_dir/media/`), native tables, autoshapes, and category charts.
+
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::OnceLock;
+
+use super::ooxml::{
+    atomic_write_bytes, clark, html_escape_no_quote, html_escape_quote, local_name,
+    parse_xml_strict, parse_zip_directory, posix_split, read_zip_entry, rels_part_for,
+    resolve_rel_target, XmlNode, NS_A, NS_C, NS_P, NS_R, NS_REL,
+};
+use crate::common::{RpcError, RpcResult};
+
+const EMU_PER_PT: f64 = 12700.0;
+const MAX_IMPORT_PART_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_IMPORT_XML_BYTES: u64 = 16 * 1024 * 1024;
+
+fn safe_link_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)^(?:https?://|mailto:)[^\s<>"]+$"#).expect("valid regex"))
+}
+
+pub fn emu_to_pt(emu: f64) -> f64 {
+    ((emu / EMU_PER_PT) * 100.0).round() / 100.0
+}
+
+fn format_py_float(v: f64) -> String {
+    if (v - v.trunc()).abs() < 1e-9 {
+        format!("{v:.1}")
+    } else {
+        // Trim trailing zeros while keeping at least one decimal place
+        let s = format!("{v:.2}");
+        let trimmed = s.trim_end_matches('0');
+        if trimmed.ends_with('.') {
+            format!("{trimmed}0")
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}
+
+struct PptxPackage {
+    archive_bytes: Vec<u8>,
+    entries_by_name: HashMap<String, super::ooxml::ZipEntry>,
+    ordered_names: Vec<String>,
+}
+
+impl PptxPackage {
+    fn open(path: &str) -> Result<Self, String> {
+        let archive_bytes =
+            std::fs::read(path).map_err(|e| format!("cannot read PPTX {path}: {e}"))?;
+        let entries = parse_zip_directory(&archive_bytes)?;
+        let mut entries_by_name = HashMap::with_capacity(entries.len());
+        let mut ordered_names = Vec::with_capacity(entries.len());
+        for entry in entries {
+            ordered_names.push(entry.name.clone());
+            entries_by_name.insert(entry.name.clone(), entry);
+        }
+        Ok(Self {
+            archive_bytes,
+            entries_by_name,
+            ordered_names,
+        })
+    }
+
+    fn read_bytes(&self, part: &str, cap: u64) -> Result<Vec<u8>, String> {
+        let entry = self
+            .entries_by_name
+            .get(part)
+            .ok_or_else(|| format!("missing part: {part}"))?;
+        read_zip_entry(&self.archive_bytes, entry, cap)
+    }
+
+    fn read_xml(&self, part: &str) -> Result<XmlNode, String> {
+        let raw = self.read_bytes(part, MAX_IMPORT_XML_BYTES)?;
+        parse_xml_strict(&raw)
+    }
+
+    fn read_rels(&self, part: &str) -> HashMap<String, (String, bool)> {
+        let rels_name = rels_part_for(part);
+        let Ok(doc) = self.read_xml(&rels_name) else {
+            return HashMap::new();
+        };
+        let (base_dir, _) = posix_split(part);
+        let rel_tag = clark(NS_REL, "Relationship");
+        let mut out = HashMap::new();
+        for rel in doc.findall_direct(&rel_tag) {
+            let Some(id) = rel.get_attr("Id") else {
+                continue;
+            };
+            let Some(target) = rel.get_attr("Target") else {
+                continue;
+            };
+            let external = rel.get_attr("TargetMode") == Some("External");
+            let resolved = if external {
+                target.to_string()
+            } else {
+                resolve_rel_target(base_dir, target)
+            };
+            out.insert(id.to_string(), (resolved, external));
+        }
+        out
+    }
+
+    fn slide_parts_and_size(&self) -> Result<(Vec<String>, [f64; 2]), String> {
+        let pres = self.read_xml("ppt/presentation.xml")?;
+        let pres_rels = self.read_rels("ppt/presentation.xml");
+        let sld_sz_tag = clark(NS_P, "sldSz");
+        let (cx, cy) = if let Some(sz) = pres.find_direct(&sld_sz_tag) {
+            let w = sz
+                .get_attr("cx")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(9144000.0);
+            let h = sz
+                .get_attr("cy")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(6858000.0);
+            (w, h)
+        } else {
+            (9144000.0, 6858000.0)
+        };
+        let sld_id_lst_tag = clark(NS_P, "sldIdLst");
+        let sld_id_tag = clark(NS_P, "sldId");
+        let r_id_attr = clark(NS_R, "id");
+        let mut slides = Vec::new();
+        for node in pres.findall_path(&[&sld_id_lst_tag, &sld_id_tag]) {
+            if let Some(rid) = node.get_attr(&r_id_attr) {
+                if let Some((target, external)) = pres_rels.get(rid) {
+                    if !*external {
+                        slides.push(target.clone());
+                    }
+                }
+            }
+        }
+        Ok((slides, [emu_to_pt(cx), emu_to_pt(cy)]))
+    }
+
+    fn extract_theme(&self, size: [f64; 2]) -> Value {
+        let mut colors = Map::new();
+        let mut fonts = Map::new();
+        if let Some(theme_part) = self
+            .ordered_names
+            .iter()
+            .find(|name| name.ends_with("theme1.xml"))
+        {
+            if let Ok(root) = self.read_xml(theme_part) {
+                let clr_scheme_tag = clark(NS_A, "clrScheme");
+                let srgb_tag = clark(NS_A, "srgbClr");
+                let sys_tag = clark(NS_A, "sysClr");
+                if let Some(scheme) = root.find_descendant(&clr_scheme_tag) {
+                    for child in &scheme.children {
+                        let key = local_name(&child.tag);
+                        if let Some(srgb) = child.find_direct(&srgb_tag) {
+                            if let Some(v) = srgb.get_attr("val") {
+                                colors.insert(key.to_string(), json!(format!("#{v}")));
+                            }
+                        } else if let Some(sysc) = child.find_direct(&sys_tag) {
+                            if let Some(v) = sysc.get_attr("lastClr") {
+                                colors.insert(key.to_string(), json!(format!("#{v}")));
+                            }
+                        }
+                    }
+                }
+                let font_scheme_tag = clark(NS_A, "fontScheme");
+                let latin_tag = clark(NS_A, "latin");
+                let ea_tag = clark(NS_A, "ea");
+                if let Some(fscheme) = root.find_descendant(&font_scheme_tag) {
+                    for which in ["majorFont", "minorFont"] {
+                        let wtag = clark(NS_A, which);
+                        if let Some(node) = fscheme.find_direct(&wtag) {
+                            let latin = node
+                                .find_direct(&latin_tag)
+                                .and_then(|n| n.get_attr("typeface"))
+                                .unwrap_or("");
+                            let ea = node
+                                .find_direct(&ea_tag)
+                                .and_then(|n| n.get_attr("typeface"))
+                                .unwrap_or("");
+                            fonts.insert(
+                                which.to_string(),
+                                json!({"latin": latin, "ea": ea}),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        json!({
+            "size": [size[0], size[1]],
+            "colors": Value::Object(colors),
+            "fonts": Value::Object(fonts),
+        })
+    }
+}
+
+pub fn pptx_geometry(pptx_path: &str) -> RpcResult<Value> {
+    let pkg = PptxPackage::open(pptx_path).map_err(RpcError::value_error)?;
+    let (slides, size) = pkg.slide_parts_and_size().map_err(RpcError::value_error)?;
+    Ok(json!({
+        "pageCount": slides.len(),
+        "width": size[0],
+        "height": size[1],
+    }))
+}
+
+fn read_xfrm_bounds(xfrm: Option<&XmlNode>) -> [f64; 4] {
+    let Some(xfrm) = xfrm else {
+        return [0.0, 0.0, 0.0, 0.0];
+    };
+    let off_tag = clark(NS_A, "off");
+    let ext_tag = clark(NS_A, "ext");
+    let (x, y) = xfrm
+        .find_direct(&off_tag)
+        .map(|n| {
+            (
+                n.get_attr("x").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0),
+                n.get_attr("y").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0),
+            )
+        })
+        .unwrap_or((0.0, 0.0));
+    let (cx, cy) = xfrm
+        .find_direct(&ext_tag)
+        .map(|n| {
+            (
+                n.get_attr("cx").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0),
+                n.get_attr("cy").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0),
+            )
+        })
+        .unwrap_or((0.0, 0.0));
+    [emu_to_pt(x), emu_to_pt(y), emu_to_pt(cx), emu_to_pt(cy)]
+}
+
+fn solid_srgb_hex(parent: &XmlNode) -> String {
+    let solid_tag = clark(NS_A, "solidFill");
+    let srgb_tag = clark(NS_A, "srgbClr");
+    if let Some(solid) = parent.find_direct(&solid_tag) {
+        if let Some(srgb) = solid.find_direct(&srgb_tag) {
+            if let Some(v) = srgb.get_attr("val") {
+                return format!("#{v}");
+            }
+        }
+    }
+    String::new()
+}
+
+fn parse_align(algn: Option<&str>) -> &'static str {
+    match algn {
+        Some("l") => "left",
+        Some("ctr") => "center",
+        Some("r") => "right",
+        Some("just") | Some("justLow") | Some("dist") => "justify",
+        _ => "",
+    }
+}
+
+fn parse_v_anchor(anchor: Option<&str>) -> &'static str {
+    match anchor {
+        Some("t") => "top",
+        Some("ctr") => "middle",
+        Some("b") => "bottom",
+        _ => "middle",
+    }
+}
+
+struct ParsedRun {
+    text: String,
+    size_pt: Option<f64>,
+    color_hex: String,
+    bold: bool,
+    italic: bool,
+    link: String,
+    font_family: String,
+}
+
+struct ParsedParagraph {
+    align: &'static str,
+    runs: Vec<ParsedRun>,
+}
+
+fn parse_paragraphs(tx_body: &XmlNode, rels: &HashMap<String, (String, bool)>) -> Vec<ParsedParagraph> {
+    let p_tag = clark(NS_A, "p");
+    let ppr_tag = clark(NS_A, "pPr");
+    let r_tag = clark(NS_A, "r");
+    let br_tag = clark(NS_A, "br");
+    let fld_tag = clark(NS_A, "fld");
+    let rpr_tag = clark(NS_A, "rPr");
+    let t_tag = clark(NS_A, "t");
+    let hlink_tag = clark(NS_A, "hlinkClick");
+    let latin_tag = clark(NS_A, "latin");
+    let ea_tag = clark(NS_A, "ea");
+    let r_id_attr = clark(NS_R, "id");
+
+    let mut out = Vec::new();
+    for p in tx_body.findall_direct(&p_tag) {
+        let align = p
+            .find_direct(&ppr_tag)
+            .and_then(|pr| pr.get_attr("algn"))
+            .map(|a| parse_align(Some(a)))
+            .unwrap_or("");
+        let mut runs = Vec::new();
+        for child in &p.children {
+            if child.tag == r_tag || child.tag == fld_tag {
+                let text = child
+                    .find_direct(&t_tag)
+                    .map(|t| t.text.clone())
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    continue;
+                }
+                let rpr = child.find_direct(&rpr_tag);
+                let size_pt = rpr
+                    .and_then(|pr| pr.get_attr("sz"))
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .map(|hundredths| ((hundredths / 100.0) * 100.0).round() / 100.0);
+                let bold = rpr
+                    .and_then(|pr| pr.get_attr("b"))
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                let italic = rpr
+                    .and_then(|pr| pr.get_attr("i"))
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                let color_hex = rpr.map(solid_srgb_hex).unwrap_or_default();
+                let font_family = rpr
+                    .and_then(|pr| {
+                        pr.find_direct(&latin_tag)
+                            .and_then(|n| n.get_attr("typeface"))
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                pr.find_direct(&ea_tag)
+                                    .and_then(|n| n.get_attr("typeface"))
+                                    .filter(|s| !s.is_empty())
+                            })
+                    })
+                    .unwrap_or("")
+                    .to_string();
+                let link = rpr
+                    .and_then(|pr| pr.find_direct(&hlink_tag))
+                    .and_then(|hl| hl.get_attr(&r_id_attr))
+                    .and_then(|rid| rels.get(rid))
+                    .map(|(target, _)| target.trim())
+                    .filter(|addr| safe_link_re().is_match(addr))
+                    .unwrap_or("")
+                    .to_string();
+                runs.push(ParsedRun {
+                    text,
+                    size_pt,
+                    color_hex,
+                    bold,
+                    italic,
+                    link,
+                    font_family,
+                });
+            } else if child.tag == br_tag {
+                runs.push(ParsedRun {
+                    text: "\n".to_string(),
+                    size_pt: None,
+                    color_hex: String::new(),
+                    bold: false,
+                    italic: false,
+                    link: String::new(),
+                    font_family: String::new(),
+                });
+            }
+        }
+        out.push(ParsedParagraph { align, runs });
+    }
+    out
+}
+
+fn paragraphs_html(paragraphs: &[ParsedParagraph]) -> Vec<String> {
+    let mut paras = Vec::new();
+    for p in paragraphs {
+        let mut runs_html = Vec::new();
+        for r in &p.runs {
+            if r.text.is_empty() {
+                continue;
+            }
+            let mut style_bits = Vec::new();
+            if let Some(sz) = r.size_pt {
+                if sz > 0.0 {
+                    style_bits.push(format!("font-size:{}px", format_py_float(sz)));
+                }
+            }
+            if !r.color_hex.is_empty() && !r.color_hex.starts_with("$theme_") {
+                style_bits.push(format!("color:{}", r.color_hex));
+            }
+            let mut text = html_escape_no_quote(&r.text);
+            if !style_bits.is_empty() {
+                text = format!(r#"<span style="{}">{}</span>"#, style_bits.join(";"), text);
+            }
+            if r.bold {
+                text = format!("<strong>{text}</strong>");
+            }
+            if r.italic {
+                text = format!("<em>{text}</em>");
+            }
+            if !r.link.is_empty() {
+                text = format!(r#"<a href="{}">{}</a>"#, html_escape_quote(&r.link), text);
+            }
+            runs_html.push(text);
+        }
+        if !runs_html.is_empty() {
+            let style = if !p.align.is_empty() {
+                format!(r#" style="text-align:{}""#, p.align)
+            } else {
+                String::new()
+            };
+            paras.push(format!("<p{}>{}</p>", style, runs_html.join("")));
+        }
+    }
+    paras
+}
+
+fn plain_text_from_paragraphs(paragraphs: &[ParsedParagraph]) -> String {
+    let mut parts = Vec::with_capacity(paragraphs.len());
+    for p in paragraphs {
+        let mut line = String::new();
+        for r in &p.runs {
+            line.push_str(&r.text);
+        }
+        parts.push(line);
+    }
+    parts.join("\n")
+}
+
+fn max_run_size(paragraphs: &[ParsedParagraph]) -> f64 {
+    let mut best = 0.0f64;
+    for p in paragraphs {
+        for r in &p.runs {
+            if let Some(sz) = r.size_pt {
+                if sz > best {
+                    best = sz;
+                }
+            }
+        }
+    }
+    best
+}
+
+fn text_element_from_sp(
+    sp: &XmlNode,
+    name: &str,
+    bounds: [f64; 4],
+    rels: &HashMap<String, (String, bool)>,
+) -> Option<Value> {
+    let tx_body = sp.find_direct(&clark(NS_P, "txBody"))?;
+    let paragraphs = parse_paragraphs(tx_body, rels);
+    let paras = paragraphs_html(&paragraphs);
+    if paras.is_empty() {
+        return None;
+    }
+    let fs = max_run_size(&paragraphs);
+    let mut fam = String::new();
+    'outer: for p in &paragraphs {
+        for r in &p.runs {
+            if !r.font_family.is_empty() {
+                fam = r.font_family.clone();
+                break 'outer;
+            }
+        }
+    }
+    let mut content = Map::new();
+    content.insert("text".to_string(), json!(paras.join("\n")));
+    if fs > 0.0 {
+        content.insert("fontSize".to_string(), json!(fs));
+    }
+    if !fam.is_empty() {
+        content.insert("fontFamily".to_string(), json!(fam));
+    }
+    Some(json!({
+        "elementId": if name.is_empty() { "text" } else { name },
+        "elementType": "text",
+        "bounds": bounds,
+        "content": Value::Object(content),
+    }))
+}
+
+fn remap_prst_shape(prst: &str) -> &'static str {
+    match prst {
+        "rect" => "rect",
+        "roundRect" => "roundRect",
+        "ellipse" => "ellipse",
+        "triangle" => "triangle",
+        "diamond" => "diamond",
+        "chevron" => "chevron",
+        "homePlate" => "homePlate",
+        "donut" => "donut",
+        "star5" => "star5",
+        "rightArrow" => "rightArrow",
+        "leftArrow" => "leftArrow",
+        "upArrow" => "upArrow",
+        "downArrow" => "downArrow",
+        "heart" => "heart",
+        "cloud" => "cloud",
+        "lightningBolt" => "lightningBolt",
+        _ => "rect",
+    }
+}
+
+fn shape_element_from_sp(sp: &XmlNode, name: &str, bounds: [f64; 4]) -> Value {
+    let sp_pr = sp.find_direct(&clark(NS_P, "spPr"));
+    let shape_name = sp_pr
+        .and_then(|pr| pr.find_direct(&clark(NS_A, "prstGeom")))
+        .and_then(|g| g.get_attr("prst"))
+        .map(remap_prst_shape)
+        .unwrap_or("rect");
+    let mut el = Map::new();
+    el.insert(
+        "elementId".to_string(),
+        json!(if name.is_empty() { "shape" } else { name }),
+    );
+    el.insert("elementType".to_string(), json!("shape"));
+    el.insert("bounds".to_string(), json!(bounds));
+    el.insert("shapeName".to_string(), json!(shape_name));
+    if let Some(pr) = sp_pr {
+        let fill_color = solid_srgb_hex(pr);
+        if !fill_color.is_empty() {
+            el.insert("fill".to_string(), json!({"type": "solid", "color": fill_color}));
+        }
+        if let Some(ln) = pr.find_direct(&clark(NS_A, "ln")) {
+            let line_color = solid_srgb_hex(ln);
+            if !line_color.is_empty() {
+                let w_emu = ln
+                    .get_attr("w")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(EMU_PER_PT);
+                el.insert(
+                    "border".to_string(),
+                    json!({
+                        "style": "solid",
+                        "width": emu_to_pt(w_emu),
+                        "color": line_color,
+                    }),
+                );
+            }
+        }
+    }
+    Value::Object(el)
+}
+
+fn table_element_from_tbl(
+    tbl: &XmlNode,
+    name: &str,
+    bounds: [f64; 4],
+    rels: &HashMap<String, (String, bool)>,
+) -> Value {
+    let grid_tag = clark(NS_A, "tblGrid");
+    let col_tag = clark(NS_A, "gridCol");
+    let tr_tag = clark(NS_A, "tr");
+    let tc_tag = clark(NS_A, "tc");
+    let tx_body_tag = clark(NS_A, "txBody");
+    let tc_pr_tag = clark(NS_A, "tcPr");
+
+    let widths: Vec<f64> = tbl
+        .find_direct(&grid_tag)
+        .map(|g| {
+            g.findall_direct(&col_tag)
+                .into_iter()
+                .map(|c| c.get_attr("w").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0))
+                .collect()
+        })
+        .unwrap_or_default();
+    let tr_nodes = tbl.findall_direct(&tr_tag);
+    let heights: Vec<f64> = tr_nodes
+        .iter()
+        .map(|r| r.get_attr("h").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0))
+        .collect();
+    let total_w: f64 = widths.iter().sum();
+    let total_h: f64 = heights.iter().sum();
+
+    let mut rows = Vec::with_capacity(tr_nodes.len());
+    for tr in tr_nodes {
+        let mut cells = Vec::new();
+        for tc in tr.findall_direct(&tc_tag) {
+            let paragraphs = tc
+                .find_direct(&tx_body_tag)
+                .map(|tb| parse_paragraphs(tb, rels))
+                .unwrap_or_default();
+            let plain = plain_text_from_paragraphs(&paragraphs);
+            let all_runs: Vec<&ParsedRun> = paragraphs
+                .iter()
+                .flat_map(|p| p.runs.iter())
+                .filter(|r| !r.text.is_empty())
+                .collect();
+            let has_link = all_runs.iter().any(|r| !r.link.is_empty());
+            let mut cell = Map::new();
+            if has_link || plain.contains('<') {
+                cell.insert("text".to_string(), json!(paragraphs_html(&paragraphs).join("\n")));
+            } else {
+                cell.insert("text".to_string(), json!(plain));
+                if let Some(first) = all_runs.first() {
+                    if !first.color_hex.is_empty() && !first.color_hex.starts_with("$theme_") {
+                        cell.insert("color".to_string(), json!(first.color_hex));
+                    }
+                    if first.bold {
+                        cell.insert("bold".to_string(), json!(true));
+                    }
+                }
+            }
+            let sz = max_run_size(&paragraphs);
+            if sz > 0.0 {
+                cell.insert("fontSize".to_string(), json!(sz));
+            }
+            let halign = paragraphs
+                .first()
+                .map(|p| p.align)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("left");
+            let tc_pr = tc.find_direct(&tc_pr_tag);
+            let valign = parse_v_anchor(tc_pr.and_then(|pr| pr.get_attr("anchor")));
+            cell.insert("align".to_string(), json!([halign, valign]));
+            if let Some(pr) = tc_pr {
+                let fill_color = solid_srgb_hex(pr);
+                if !fill_color.is_empty() {
+                    cell.insert(
+                        "fill".to_string(),
+                        json!({"type": "solid", "color": fill_color}),
+                    );
+                }
+            }
+            cells.push(Value::Object(cell));
+        }
+        rows.push(Value::Array(cells));
+    }
+
+    let n_cols = widths.len().max(1);
+    let n_rows = heights.len().max(1);
+    let col_widths: Vec<f64> = if total_w > 0.0 {
+        widths.iter().map(|w| round4(w / total_w)).collect()
+    } else {
+        vec![round4(1.0 / (n_cols as f64)); n_cols]
+    };
+    let row_heights: Vec<f64> = if total_h > 0.0 {
+        heights.iter().map(|h| round4(h / total_h)).collect()
+    } else {
+        vec![round4(1.0 / (n_rows as f64)); n_rows]
+    };
+
+    json!({
+        "elementId": if name.is_empty() { "table" } else { name },
+        "elementType": "table",
+        "bounds": bounds,
+        "columnWidths": col_widths,
+        "rowHeights": row_heights,
+        "rows": rows,
+    })
+}
+
+fn extract_chart_points(container: &XmlNode) -> Vec<String> {
+    let pt_tag = clark(NS_C, "pt");
+    let v_tag = clark(NS_C, "v");
+    let mut pts = Vec::new();
+    container.iter_tag(&pt_tag, &mut pts);
+    let mut indexed: Vec<(usize, String)> = Vec::new();
+    for (pos, pt) in pts.iter().enumerate() {
+        let idx = pt
+            .get_attr("idx")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(pos);
+        let val = pt
+            .find_direct(&v_tag)
+            .map(|v| v.text.clone())
+            .unwrap_or_default();
+        indexed.push((idx, val));
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, v)| v).collect()
+}
+
+fn chart_element_from_xml(doc: &XmlNode, name: &str, bounds: [f64; 4]) -> Option<Value> {
+    let chart_node = doc.find_direct(&clark(NS_C, "chart"))?;
+    let plot_area = chart_node.find_direct(&clark(NS_C, "plotArea"))?;
+    let mut chart_type = "";
+    let mut plot_node: Option<&XmlNode> = None;
+    for child in &plot_area.children {
+        let lname = local_name(&child.tag);
+        let mapped = match lname {
+            "barChart" | "bar3DChart" => {
+                let dir = child
+                    .find_direct(&clark(NS_C, "barDir"))
+                    .and_then(|d| d.get_attr("val"))
+                    .unwrap_or("col");
+                if dir == "bar" {
+                    "bar"
+                } else {
+                    "column"
+                }
+            }
+            "lineChart" | "line3DChart" => "line",
+            "pieChart" | "pie3DChart" => "pie",
+            "areaChart" | "area3DChart" => "area",
+            "doughnutChart" => "doughnut",
+            "radarChart" => "radar",
+            _ => "",
+        };
+        if !mapped.is_empty() {
+            chart_type = mapped;
+            plot_node = Some(child);
+            break;
+        }
+    }
+    let plot = plot_node?;
+    let ser_tag = clark(NS_C, "ser");
+    let cat_tag = clark(NS_C, "cat");
+    let val_tag = clark(NS_C, "val");
+    let tx_tag = clark(NS_C, "tx");
+    let v_tag = clark(NS_C, "v");
+
+    let ser_nodes = plot.findall_direct(&ser_tag);
+    if ser_nodes.is_empty() {
+        return None;
+    }
+    let categories = ser_nodes
+        .iter()
+        .find_map(|ser| ser.find_direct(&cat_tag).map(extract_chart_points))
+        .unwrap_or_default();
+    if categories.is_empty() {
+        return None;
+    }
+
+    let mut series = Vec::new();
+    for ser in ser_nodes {
+        let sname = ser
+            .find_direct(&tx_tag)
+            .map(|tx| {
+                if let Some(v) = tx.find_direct(&v_tag) {
+                    v.text.clone()
+                } else {
+                    let mut vs = Vec::new();
+                    tx.iter_tag(&v_tag, &mut vs);
+                    vs.first().map(|v| v.text.clone()).unwrap_or_default()
+                }
+            })
+            .unwrap_or_default();
+        let val_node = ser.find_direct(&val_tag)?;
+        let raw_vals = extract_chart_points(val_node);
+        if raw_vals.len() != categories.len() {
+            return None;
+        }
+        let mut nums = Vec::with_capacity(raw_vals.len());
+        for rv in raw_vals {
+            let f = rv.trim().parse::<f64>().unwrap_or(0.0);
+            nums.push(json!(f));
+        }
+        series.push(json!({"name": sname, "values": nums}));
+    }
+    if series.is_empty() {
+        return None;
+    }
+    let has_legend = chart_node.find_direct(&clark(NS_C, "legend")).is_some();
+    Some(json!({
+        "elementId": if name.is_empty() { "chart" } else { name },
+        "elementType": "chart",
+        "bounds": bounds,
+        "chartType": chart_type,
+        "data": {"categories": categories, "series": series},
+        "options": {"legend": has_legend},
+    }))
+}
+
+pub fn import_pptx(
+    pptx_path: &str,
+    out_dir: &str,
+    title: &str,
+    slide_numbers: Option<&[usize]>,
+) -> RpcResult<Value> {
+    let pkg = PptxPackage::open(pptx_path).map_err(RpcError::value_error)?;
+    let (slide_parts, size) = pkg.slide_parts_and_size().map_err(RpcError::value_error)?;
+    let theme = pkg.extract_theme(size);
+
+    let out_root = Path::new(out_dir);
+    let pages_dir = out_root.join("pages");
+    let media_dir = out_root.join("media");
+    std::fs::create_dir_all(&pages_dir).map_err(|e| RpcError::value_error(e.to_string()))?;
+    std::fs::create_dir_all(&media_dir).map_err(|e| RpcError::value_error(e.to_string()))?;
+
+    let wanted: Option<HashSet<usize>> = slide_numbers.map(|nums| nums.iter().copied().collect());
+
+    let c_sld_tag = clark(NS_P, "cSld");
+    let sp_tree_tag = clark(NS_P, "spTree");
+    let pic_tag = clark(NS_P, "pic");
+    let gf_tag = clark(NS_P, "graphicFrame");
+    let grp_tag = clark(NS_P, "grpSp");
+    let sp_tag = clark(NS_P, "sp");
+    let nv_pic_pr = clark(NS_P, "nvPicPr");
+    let nv_gf_pr = clark(NS_P, "nvGraphicFramePr");
+    let nv_grp_pr = clark(NS_P, "nvGrpSpPr");
+    let nv_sp_pr = clark(NS_P, "nvSpPr");
+    let c_nv_pr = clark(NS_P, "cNvPr");
+    let c_nv_sp_pr = clark(NS_P, "cNvSpPr");
+    let nv_pr = clark(NS_P, "nvPr");
+    let p_sp_pr = clark(NS_P, "spPr");
+    let p_xfrm = clark(NS_P, "xfrm");
+    let a_xfrm = clark(NS_A, "xfrm");
+    let blip_fill = clark(NS_P, "blipFill");
+    let a_blip = clark(NS_A, "blip");
+    let r_embed = clark(NS_R, "embed");
+    let r_id = clark(NS_R, "id");
+    let a_tbl = clark(NS_A, "tbl");
+    let c_chart = clark(NS_C, "chart");
+    let a_audio = clark(NS_A, "audioFile");
+    let a_video = clark(NS_A, "videoFile");
+
+    let mut skipped: Vec<Value> = Vec::new();
+    let mut pages_out: Vec<Value> = Vec::new();
+    let mut page_files: Vec<String> = Vec::new();
+
+    for (idx0, slide_part) in slide_parts.iter().enumerate() {
+        let si = idx0 + 1;
+        if let Some(ref set) = wanted {
+            if !set.contains(&si) {
+                continue;
+            }
+        }
+        let slide_doc = pkg.read_xml(slide_part).map_err(RpcError::value_error)?;
+        let slide_rels = pkg.read_rels(slide_part);
+        let mut elements: Vec<Value> = Vec::new();
+        let mut dropped: Vec<String> = Vec::new();
+
+        if let Some(sp_tree) = slide_doc
+            .find_direct(&c_sld_tag)
+            .and_then(|cs| cs.find_direct(&sp_tree_tag))
+        {
+            for child in &sp_tree.children {
+                if child.tag == pic_tag {
+                    let name = child
+                        .find_direct(&nv_pic_pr)
+                        .and_then(|nv| nv.find_direct(&c_nv_pr))
+                        .and_then(|c| c.get_attr("name"))
+                        .unwrap_or("image");
+                    let is_media = child
+                        .find_direct(&nv_pic_pr)
+                        .and_then(|nv| nv.find_direct(&nv_pr))
+                        .is_some_and(|n| {
+                            n.find_direct(&a_audio).is_some() || n.find_direct(&a_video).is_some()
+                        });
+                    if is_media {
+                        dropped.push(format!("{name}(MEDIA)"));
+                        continue;
+                    }
+                    let bounds = read_xfrm_bounds(
+                        child
+                            .find_direct(&p_sp_pr)
+                            .and_then(|pr| pr.find_direct(&a_xfrm)),
+                    );
+                    let embed_rid = child
+                        .find_direct(&blip_fill)
+                        .and_then(|bf| bf.find_direct(&a_blip))
+                        .and_then(|b| b.get_attr(&r_embed));
+                    if let Some(rid) = embed_rid {
+                        if let Some((target, external)) = slide_rels.get(rid) {
+                            if !*external {
+                                if let Ok(blob) = pkg.read_bytes(target, MAX_IMPORT_PART_BYTES) {
+                                    let ext = Path::new(target)
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| format!(".{e}"))
+                                        .unwrap_or_else(|| ".png".to_string());
+                                    let media_name =
+                                        format!("slide{si:02}_{:02}{ext}", elements.len());
+                                    let dest = media_dir.join(&media_name);
+                                    if atomic_write_bytes(&dest, &blob).is_ok() {
+                                        elements.push(json!({
+                                            "elementId": if name.is_empty() { "image" } else { name },
+                                            "elementType": "image",
+                                            "bounds": bounds,
+                                            "src": format!("media/{media_name}"),
+                                            "fit": {"mode": "cover"},
+                                        }));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    dropped.push(name.to_string());
+                } else if child.tag == gf_tag {
+                    let name = child
+                        .find_direct(&nv_gf_pr)
+                        .and_then(|nv| nv.find_direct(&c_nv_pr))
+                        .and_then(|c| c.get_attr("name"))
+                        .unwrap_or("");
+                    let bounds = read_xfrm_bounds(child.find_direct(&p_xfrm));
+                    if let Some(tbl) = child.find_descendant(&a_tbl) {
+                        elements.push(table_element_from_tbl(tbl, name, bounds, &slide_rels));
+                    } else if let Some(ch_ref) = child.find_descendant(&c_chart) {
+                        let chart_el = ch_ref
+                            .get_attr(&r_id)
+                            .and_then(|rid| slide_rels.get(rid))
+                            .filter(|(_, ext)| !*ext)
+                            .and_then(|(target, _)| pkg.read_xml(target).ok())
+                            .and_then(|doc| chart_element_from_xml(&doc, name, bounds));
+                        if let Some(el) = chart_el {
+                            elements.push(el);
+                        } else {
+                            dropped.push(format!("{name}(unsupported chart)"));
+                        }
+                    }
+                } else if child.tag == grp_tag {
+                    let name = child
+                        .find_direct(&nv_grp_pr)
+                        .and_then(|nv| nv.find_direct(&c_nv_pr))
+                        .and_then(|c| c.get_attr("name"))
+                        .unwrap_or("group");
+                    dropped.push(format!("{name}(GROUP)"));
+                } else if child.tag == sp_tag {
+                    let nv = child.find_direct(&nv_sp_pr);
+                    let name = nv
+                        .and_then(|n| n.find_direct(&c_nv_pr))
+                        .and_then(|c| c.get_attr("name"))
+                        .unwrap_or("");
+                    let is_txbox = nv
+                        .and_then(|n| n.find_direct(&c_nv_sp_pr))
+                        .and_then(|c| c.get_attr("txBox"))
+                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                    let is_placeholder = nv
+                        .and_then(|n| n.find_direct(&nv_pr))
+                        .and_then(|n| n.find_direct(&clark(NS_P, "ph")))
+                        .is_some();
+                    let bounds = read_xfrm_bounds(
+                        child
+                            .find_direct(&p_sp_pr)
+                            .and_then(|pr| pr.find_direct(&a_xfrm)),
+                    );
+                    if is_txbox || is_placeholder {
+                        if let Some(el) = text_element_from_sp(child, name, bounds, &slide_rels) {
+                            elements.push(el);
+                        }
+                    } else {
+                        let text_el = text_element_from_sp(child, name, bounds, &slide_rels);
+                        let has_visible = text_el
+                            .as_ref()
+                            .and_then(|el| el.get("content"))
+                            .and_then(|c| c.get("text"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| {
+                                !t.trim_matches(|ch| matches!(ch, '<' | 'p' | '>' | '/')).is_empty()
+                            });
+                        if has_visible {
+                            if let Some(el) = text_el {
+                                elements.push(el);
+                            }
+                        } else {
+                            elements.push(shape_element_from_sp(child, name, bounds));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !dropped.is_empty() {
+            skipped.push(json!({"slide": si, "shapes": dropped}));
+        }
+        let mut page = Map::new();
+        page.insert("pageType".to_string(), json!("content"));
+        page.insert(
+            "background".to_string(),
+            json!({"type": "solid", "color": "#FFFFFF"}),
+        );
+        page.insert("elements".to_string(), Value::Array(elements));
+        if !dropped.is_empty() {
+            page.insert(
+                "notes".to_string(),
+                json!(format!("未导入元素: {}", dropped.join(", "))),
+            );
+        }
+        let page_name = format!("pages/{si:02}.page");
+        page_files.push(page_name.clone());
+        pages_out.push(json!({"name": page_name, "data": Value::Object(page)}));
+    }
+
+    let colors = theme.get("colors").and_then(Value::as_object);
+    let color_or = |key: &str, def: &str| -> String {
+        colors
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(def)
+            .to_string()
+    };
+    let dk1 = color_or("dk1", "#1A1A1A");
+    let lt1 = color_or("lt1", "#FFFFFF");
+    let accent1 = color_or("accent1", "#16283C");
+    let accent2 = color_or("accent2", "#C0652B");
+
+    let fonts = theme.get("fonts").and_then(Value::as_object);
+    let font_pick = |which: &str| -> Option<String> {
+        let obj = fonts?.get(which)?.as_object()?;
+        obj.get("ea")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                obj.get("latin")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(ToString::to_string)
+    };
+    let body_fam = font_pick("minorFont").unwrap_or_else(|| "MiSans".to_string());
+    let display_fam = font_pick("majorFont").unwrap_or_else(|| body_fam.clone());
+
+    let resolved_title = if !title.is_empty() {
+        title.to_string()
+    } else {
+        Path::new(pptx_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("deck")
+            .to_string()
+    };
+
+    let manifest_theme = json!({
+        "colors": {
+            "bg": lt1,
+            "ink": dk1,
+            "primary": accent1,
+            "accent": accent2,
+            "muted": "#8A93A3",
+            "hairline": "#D8D5CE",
+        },
+        "textStyles": {
+            "title": {
+                "fontSize": 36,
+                "color": "$primary",
+                "bold": true,
+                "fontFamily": display_fam,
+            },
+            "body": {
+                "fontSize": 18,
+                "color": "$ink",
+                "fontFamily": body_fam,
+                "lineHeight": 1.5,
+            },
+            "caption": {
+                "fontSize": 12,
+                "color": "$muted",
+            },
+            "bignum": {
+                "fontSize": 80,
+                "color": "$accent",
+                "bold": true,
+            },
+        },
+    });
+    let manifest = json!({
+        "version": "v2",
+        "title": resolved_title,
+        "size": [size[0] as i64, size[1] as i64],
+        "theme": manifest_theme,
+        "pages": page_files,
+    });
+
+    Ok(json!({
+        "deck_dir": out_dir,
+        "manifest": manifest,
+        "pages": pages_out,
+        "theme": manifest["theme"],
+        "skipped": skipped,
+    }))
+}

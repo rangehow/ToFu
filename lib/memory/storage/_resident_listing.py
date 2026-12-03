@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import itertools
 import os
 import threading
 import time
 from collections import deque
+import weakref
 
-from lib.json_store import write_text_atomic
 from lib.log import get_logger
 from lib.memory import _rust_bridge as _rb
 
@@ -16,46 +15,23 @@ from . import _dirs
 from ._files import ListedMemoryEntry, _list_entries_in_dir, _read_named_listed_entry
 
 logger = get_logger(__name__)
-
-_SNAPSHOT_SCHEMA = 1
 _SNAPSHOT_SUBDIR = os.path.join('cache', 'memory-listing')
-_generations = itertools.count(1)
 
 
-class _Directory:
-    __slots__ = ('path', 'scope', 'entries', 'walked_at', 'generation',
-                 'refreshing', 'refresh_queued', 'written', 'walk_required', 'persisted')
-
-    def __init__(self, path: str, scope: str) -> None:
-        self.path = path
-        self.scope = scope
-        self.entries: tuple[ListedMemoryEntry, ...] | None = None
-        self.walked_at = 0.0
-        self.generation = 0
-        self.refreshing = False
-        self.refresh_queued = False
-        self.written: set[str] = set()
-        self.walk_required = False
-        self.persisted: tuple[dict, ...] | None = None
+def _to_json_entry(e: ListedMemoryEntry) -> dict:
+    return {'name': e.name, 'record': e.record,
+            'fingerprint': list(e.fingerprint) if e.fingerprint is not None else None,
+            'reusable': e.reusable}
 
 
-def _walk_order(entry: ListedMemoryEntry) -> tuple[bool, str]:
-    return bool(entry.record['is_package']), entry.name
-
-
-def _with_entries(entries, directory: str, scope: str, names):
-    names = set(names)
-    kept = [entry for entry in entries if entry.name not in names]
-    for name in names:
-        entry = _read_named_listed_entry(directory, scope, name)
-        if entry is not None:
-            kept.append(entry)
-    return tuple(sorted(kept, key=_walk_order))
+def _from_json_entry(raw: dict) -> ListedMemoryEntry:
+    fp = raw.get('fingerprint')
+    return ListedMemoryEntry(raw['name'], raw['record'], tuple(fp) if fp is not None else None, bool(raw.get('reusable')))
 
 
 def _walk(directory: str, scope: str, previous=(), *, background=False):
     return tuple(_list_entries_in_dir(
-        directory, scope, {entry.name: entry for entry in previous or ()}, overlap=not background))
+        directory, scope, {e.name: e for e in previous or ()}, overlap=not background))
 
 
 def _snapshot_path(directory: str, scope: str) -> str:
@@ -64,33 +40,13 @@ def _snapshot_path(directory: str, scope: str) -> str:
 
 
 def _load_persisted(directory: str, scope: str):
-    try:
-        with open(_snapshot_path(directory, scope), encoding='utf-8') as handle:
-            raw = handle.read()
-    except FileNotFoundError:
-        return None
-    except OSError:
-        logger.debug('[MemoryListing] persisted snapshot of %s is unusable', directory, exc_info=True)
-        return None
     parsed = _rb.call('storage', {
-        'action': 'parse_persisted_snapshot', 'raw_json': raw, 'directory': directory, 'scope': scope,
+        'action': 'load_persisted_snapshot_file',
+        'data_dir': _dirs._server_data_dir(), 'directory': directory, 'scope': scope,
     })
     if parsed is None:
         return None
-    entries = tuple(ListedMemoryEntry(name, rec, None, False) for name, rec in parsed['entries'])
-    return entries, float(parsed['walked_at'])
-
-
-def _persist(directory: str, scope: str, entries, walked_at: float) -> None:
-    path = _snapshot_path(directory, scope)
-    payload = _rb.call('storage', {
-        'action': 'serialize_persisted_snapshot',
-        'directory': directory, 'scope': scope,
-        'entries': [[e.name, e.record] for e in entries],
-        'walked_at': float(walked_at),
-    })
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    write_text_atomic(path, payload, fsync=False, mode=0o600)
+    return tuple(ListedMemoryEntry(n, rec, None, False) for n, rec in parsed['entries']), float(parsed['walked_at'])
 
 
 class _RefreshWorker:
@@ -137,104 +93,97 @@ def _key(directory: str, scope: str) -> tuple[str, str]:
     return os.path.normpath(os.path.abspath(directory)), scope
 
 
+def _queue_resident_drop(handle_box: list[tuple[int, int] | None]) -> None:
+    entry = handle_box[0]
+    if entry is not None:
+        _rb.queue_drop('resident', {'action': 'drop', 'handle': entry[0]}, entry[1])
+
+
 class ResidentMemoryListing:
-    """Per-directory snapshots of the prefetch corpus, kept fresh off the path."""
+    """Per-directory snapshots of the prefetch corpus backed by Rust ResidentListingStore."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._published = threading.Condition(self._lock)
-        self._directories: dict[tuple[str, str], _Directory] = {}
-        self._merged: tuple[tuple, tuple, list[dict]] | None = None
+        self._handle_box: list[tuple[int, int] | None] = [None]
+        self._finalizer = weakref.finalize(self, _queue_resident_drop, self._handle_box)
 
-    def _directory_locked(self, key) -> _Directory:
-        state = self._directories.get(key)
-        if state is None:
-            state = self._directories[key] = _Directory(*key)
-        return state
+    def _ensure_handle_locked(self) -> int:
+        entry = self._handle_box[0]
+        gen = _rb.daemon_generation()
+        if entry is not None and entry[1] == gen and gen > 0:
+            return entry[0]
+        handle = int(_rb.call('resident', {'action': 'create'})['handle'])
+        self._handle_box[0] = (handle, _rb.daemon_generation())
+        return handle
+
+    def _call_locked(self, action: str, **kw):
+        return _rb.call('resident', {'action': action, 'handle': self._ensure_handle_locked(), **kw}, retry=False)
 
     def eligible(self, store_dirs, details=None) -> list[dict]:
-        keys, snapshots, sources = [], [], set()
+        keys, gens, walked_ats, sources = [], [], [], []
         for directory, scope in store_dirs:
             key = _key(directory, scope)
-            entries, generation, walked_at, source = self._snapshot(key)
-            keys.append(key)
-            snapshots.append((entries, generation, walked_at))
-            sources.add(source)
-        keys_t = tuple(keys)
-        generations = tuple(s[1] for s in snapshots)
-        merged = self._merged
-        if merged is not None and merged[0] == keys_t and merged[1] == generations:
-            rows = merged[2]
-        else:
-            rows = self._merge(s[0] for s in snapshots)
-            self._merged = (keys_t, generations, rows)
-        if details is not None:
-            oldest = min((s[2] for s in snapshots), default=None)
-            details.update(
-                listing=('walked' if 'walked' in sources else
-                         'persisted' if 'persisted' in sources else 'resident'),
-                snapshotAgeMs=(0.0 if oldest is None else max(0.0, time.time() - oldest) * 1000))
-        return list(rows)
-
-    @staticmethod
-    def _merge(directories) -> list[dict]:
-        return _rb.call('storage', {
-            'action': 'merge_listing_snapshots',
-            'directories': [[e.record for e in entries] for entries in directories],
-        })
-
-    def _snapshot(self, key):
+            gen, walked_at, source = self._snapshot(key)
+            keys.append(list(key))
+            gens.append(gen)
+            walked_ats.append(walked_at)
+            sources.append(source)
         with self._lock:
-            state = self._directory_locked(key)
-            while state.entries is None and state.refreshing:
-                self._published.wait()
-            if state.entries is None:
-                state.refreshing = True
-                walk_required = state.walk_required
-                captured = None
-            else:
-                captured = (state.entries, state.generation, state.walked_at)
-                start = self._request_refresh_locked(state)
+            res = self._call_locked(
+                'eligible_merge', keys=keys, generations=gens, walked_ats=walked_ats,
+                sources=sources, now_secs=time.time(), want_details=details is not None,
+            )
+        if details is not None and res.get('details') is not None:
+            details.update(res['details'])
+        return res['rows']
+
+    def _snapshot(self, key: tuple[str, str]):
+        path, scope = key
+        with self._lock:
+            while True:
+                res = self._call_locked('begin_snapshot', path=path, scope=scope)
+                if res['action'] == 'wait':
+                    self._published.wait()
+                    continue
+                if res['action'] == 'load':
+                    walk_required = bool(res['walk_required'])
+                    captured = None
+                    break
+                captured = (res['generation'], res['walked_at'])
+                start = bool(res['start_refresh'])
+                break
         if captured is None:
-            return self._load(state, walk_required)
+            return self._load(key, walk_required)
         if start:
-            self._start_refresh(state)
+            self._start_refresh(key)
         return (*captured, 'resident')
 
-    def _load(self, state: _Directory, walk_required: bool):
-        source = 'walked'
+    def _load(self, key: tuple[str, str], walk_required: bool):
+        path, scope, source = key[0], key[1], 'walked'
         try:
-            loaded = None if walk_required else _load_persisted(state.path, state.scope)
+            loaded = None if walk_required else _load_persisted(path, scope)
             if loaded is not None:
-                entries, walked_at = loaded
-                source = 'persisted'
+                entries, walked_at, source = loaded[0], loaded[1], 'persisted'
             else:
-                walked_at = time.time()
-                entries = _walk(state.path, state.scope)
-            self._publish(state, entries, walked_at)
+                walked_at, entries = time.time(), _walk(path, scope)
+            self._publish(key, entries, walked_at)
         except BaseException:
             with self._lock:
-                state.refreshing = False
+                self._call_locked('abort_load', path=path, scope=scope)
                 self._published.notify_all()
             raise
         with self._lock:
-            if source == 'persisted':
-                state.persisted = tuple(entry.record for entry in entries)
-            captured = (state.entries, state.generation, state.walked_at)
-            state.refreshing = False
-            state.refresh_queued = False
-            start = self._request_refresh_locked(state)
-        if start:
-            self._start_refresh(state)
-        return (*captured, source)
+            persisted = [e.record for e in entries] if source == 'persisted' else None
+            fin = self._call_locked('finish_load', path=path, scope=scope, source=source, persisted_records=persisted)
+        if fin['start_refresh']:
+            self._start_refresh(key)
+        return fin['generation'], fin['walked_at'], source
 
     def note_write(self, directory: str, scope: str, name: str) -> None:
         path, scope = key = _key(directory, scope)
         with self._lock:
-            state = self._directory_locked(key)
-            if state.refreshing or state.entries is None:
-                state.written.add(name)
-            if state.entries is None:
+            if not self._call_locked('begin_note_write', path=path, scope=scope, name=name):
                 return
         try:
             written = _read_named_listed_entry(path, scope, name)
@@ -242,111 +191,77 @@ class ResidentMemoryListing:
             logger.warning('[MemoryListing] could not read written entry %s in %s; the next read walks the directory',
                            name, path, exc_info=True)
             with self._lock:
-                state.entries = None
-                state.walk_required = True
+                self._call_locked('apply_note_write', path=path, scope=scope, name=name, read_failed=True)
             return
         with self._lock:
-            if state.entries is None:
-                return
-            kept = [entry for entry in state.entries if entry.name != name]
-            if written is not None:
-                kept.append(written)
-                kept.sort(key=_walk_order)
-            state.entries = tuple(kept)
-            state.generation = next(_generations)
-            start = self._request_refresh_locked(state)
+            start = self._call_locked(
+                'apply_note_write', path=path, scope=scope, name=name,
+                entry=_to_json_entry(written) if written is not None else None, read_failed=False,
+            )
         if start:
-            self._start_refresh(state)
+            self._start_refresh(key)
 
-    @staticmethod
-    def _request_refresh_locked(state: _Directory) -> bool:
-        if state.refreshing:
-            state.refresh_queued = True
-            return False
-        state.refreshing = True
-        return True
-
-    def _continue_locked(self, state: _Directory) -> bool:
-        if state.refresh_queued:
-            state.refresh_queued = False
-            return True
-        state.refreshing = False
-        self._published.notify_all()
-        return False
-
-    def _start_refresh(self, state: _Directory) -> None:
+    def _start_refresh(self, key: tuple[str, str]) -> None:
         try:
-            _submit_refresh(self._refresh, state)
+            _submit_refresh(self._refresh, key)
         except Exception:
             with self._lock:
-                state.refresh_queued = False
-                self._continue_locked(state)
+                self._call_locked('continue_refresh', path=key[0], scope=key[1], force_stop=True)
+                self._published.notify_all()
             logger.warning('[MemoryListing] refresh of %s not started; its snapshot stays until the next request',
-                           state.path, exc_info=True)
+                           key[0], exc_info=True)
 
-    def _refresh(self, state: _Directory) -> None:
-        again = True
+    def _refresh(self, key: tuple[str, str]) -> None:
+        path, scope, again = key[0], key[1], True
         try:
             while again:
                 walked_at = time.time()
                 try:
                     with self._lock:
-                        previous = state.entries
-                    self._publish(state, _walk(state.path, state.scope, previous, background=True), walked_at)
-                    self._store(state, walked_at)
+                        prev_raw = self._call_locked('get_entries', path=path, scope=scope)
+                    previous = tuple(_from_json_entry(e) for e in prev_raw) if prev_raw is not None else None
+                    self._publish(key, _walk(path, scope, previous, background=True), walked_at)
+                    with self._lock:
+                        res = self._call_locked('store_if_changed', path=path, scope=scope,
+                                                data_dir=_dirs._server_data_dir(), walked_at=walked_at)
+                    if res.get('error'):
+                        logger.warning('[MemoryListing] snapshot of %s not persisted; a restarted process walks it once: %s',
+                                       path, res['error'])
                 except Exception:
                     logger.warning('[MemoryListing] refresh of %s failed; the previous snapshot stays',
-                                   state.path, exc_info=True)
+                                   path, exc_info=True)
                 with self._lock:
-                    again = self._continue_locked(state)
+                    again = bool(self._call_locked('continue_refresh', path=path, scope=scope, force_stop=False))
+                    if not again:
+                        self._published.notify_all()
         except BaseException:
             with self._lock:
-                state.refresh_queued = False
-                self._continue_locked(state)
+                self._call_locked('continue_refresh', path=path, scope=scope, force_stop=True)
+                self._published.notify_all()
             raise
 
-    def _publish(self, state: _Directory, entries, walked_at: float) -> None:
-        entries = tuple(entries)
+    def _publish(self, key: tuple[str, str], entries, walked_at: float) -> None:
+        path, scope = key
+        entries_json = [_to_json_entry(e) for e in entries]
         while True:
             with self._lock:
-                written, state.written = state.written, set()
-                current = state.entries
-            if written:
-                try:
-                    entries = _with_entries(entries, state.path, state.scope, written)
-                except BaseException:
-                    with self._lock:
-                        state.written |= written
-                    raise
-                continue
-            unchanged = entries == current
-            with self._lock:
-                if state.written:
-                    continue
-                if not unchanged:
-                    state.entries = entries
-                    state.generation = next(_generations)
-                state.walked_at = walked_at
-                state.walk_required = False
-                self._published.notify_all()
-                return
-
-    def _store(self, state: _Directory, walked_at: float) -> None:
-        with self._lock:
-            entries = state.entries
-        if entries is None:
-            return
-        records = tuple(entry.record for entry in entries)
-        if records == state.persisted:
-            state.persisted = records
-            return
-        try:
-            _persist(state.path, state.scope, entries, walked_at)
-        except (OSError, TypeError, ValueError):
-            logger.warning('[MemoryListing] snapshot of %s not persisted; a restarted process walks it once',
-                           state.path, exc_info=True)
-            return
-        state.persisted = records
+                step = self._call_locked('publish_step', path=path, scope=scope,
+                                         entries=entries_json, walked_at=float(walked_at))
+                if step['done']:
+                    self._published.notify_all()
+                    return
+                written = step['written']
+            try:
+                replacements = [_to_json_entry(e) for name in written
+                                if (e := _read_named_listed_entry(path, scope, name)) is not None]
+            except BaseException:
+                with self._lock:
+                    self._call_locked('requeue_written', path=path, scope=scope, names=written)
+                raise
+            entries_json = _rb.call('resident', {
+                'action': 'merge_written_entries', 'entries': entries_json,
+                'replaced_names': written, 'replacements': replacements,
+            })
 
 
 resident_listing = ResidentMemoryListing()

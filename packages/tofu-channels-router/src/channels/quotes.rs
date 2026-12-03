@@ -355,6 +355,94 @@ pub fn failure_code(
 
 pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
     match op {
+        "channels.quotes.constants" => Ok(json!({
+            "QUOTE_PREFIX": QUOTE_PREFIX,
+            "UNREADABLE_PREFIX": UNREADABLE_PREFIX,
+            "RECALLED_TEXT": RECALLED_TEXT,
+            "EDITED_LABEL": EDITED_LABEL,
+            "AUTHOR_LABELS": {
+                "tofu": author_label("tofu")?,
+                "owner": author_label("owner")?,
+                "other": author_label("other")?,
+                "unknown": author_label("unknown")?,
+            },
+            "UNREADABLE_TEXT": {
+                "not_recorded": unreadable_text("not_recorded")?,
+                "not_found": unreadable_text("not_found")?,
+                "lookup_failed": unreadable_text("lookup_failed")?,
+                "lookup_unavailable": unreadable_text("lookup_unavailable")?,
+            },
+        })),
+        "channels.quotes.resolve_outbox_or_record" => {
+            let found = payload
+                .get("found")
+                .ok_or_else(|| RpcError::value("found required"))?;
+            let owner_uid = payload
+                .get("owner_uid")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let copy = payload.get("copy").filter(|v| !v.is_null());
+            let marker = payload.get("marker").and_then(Value::as_str).unwrap_or("");
+            let sent = payload.get("sent").filter(|v| !v.is_null());
+            let record = payload.get("record").filter(|v| !v.is_null());
+            let host_sent = copy
+                .map(|c| {
+                    c.get("host_sent").and_then(Value::as_bool).unwrap_or(false)
+                        && !owner_uid.is_empty()
+                        && c.get("sender_id").and_then(Value::as_str) == Some(owner_uid)
+                })
+                .unwrap_or(false);
+            let tofu = host_sent || (!marker.is_empty() && (marker == "-" || sent.is_some()));
+            let mut quote: Option<Value> = None;
+            if let Some(s) = sent {
+                let mut q = found.clone();
+                if let Some(obj) = q.as_object_mut() {
+                    obj.insert("state".into(), json!("resolved"));
+                    obj.insert("author".into(), json!("tofu"));
+                    obj.insert("source".into(), json!("outbox"));
+                    obj.insert(
+                        "text".into(),
+                        s.get("text").cloned().unwrap_or_else(|| json!("")),
+                    );
+                    obj.insert(
+                        "attachments".into(),
+                        s.get("attachments").cloned().unwrap_or_else(|| json!([])),
+                    );
+                    let copy_ts = copy.and_then(|c| c.get("sent_at_ms")).filter(|v| !v.is_null());
+                    let sent_ts = s.get("sent_at_ms").filter(|v| !v.is_null());
+                    obj.insert(
+                        "sent_at_ms".into(),
+                        copy_ts.or(sent_ts).cloned().unwrap_or(Value::Null),
+                    );
+                }
+                quote = Some(q);
+            } else if let Some(rec) = record {
+                quote = Some(quote_from_record(found, rec, owner_uid, tofu));
+            }
+            if let Some(mut q) = quote {
+                let copy_recalled = copy
+                    .and_then(|c| c.get("recalled"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if copy_recalled && q.get("state").and_then(Value::as_str) != Some("recalled") {
+                    if let Some(obj) = q.as_object_mut() {
+                        obj.insert("state".into(), json!("recalled"));
+                        obj.insert("text".into(), json!(""));
+                        obj.insert("attachments".into(), json!([]));
+                        obj.insert("edited".into(), json!(false));
+                    }
+                }
+                return Ok(json!({ "done": true, "quote": q, "tofu": tofu }));
+            }
+            if let Some(c) = copy {
+                return Ok(json!({
+                    "done": true,
+                    "quote": quote_from_copy(found, c, owner_uid, tofu, "platform"),
+                    "tofu": tofu,
+                }));
+            }
+            Ok(json!({ "done": false, "quote": Value::Null, "tofu": tofu }))
+        }
         "channels.quotes.from_record" => {
             let found = payload
                 .get("found")

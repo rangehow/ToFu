@@ -156,9 +156,6 @@ pub(crate) async fn handle(
     }
 
     if matches!(method, &Method::GET | &Method::HEAD) {
-        if routes.has_recent_desktop_poll() {
-            return None;
-        }
         let Some(owner_id) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
         };
@@ -228,9 +225,6 @@ pub(crate) async fn handle(
     };
 
     if !agent_id.is_empty() {
-        if routes.has_recent_desktop_poll() {
-            return None;
-        }
         return Some(v4_bad_request(
             method,
             "agent_id is not an online egress-capable device for this owner",

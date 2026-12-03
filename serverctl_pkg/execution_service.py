@@ -6,7 +6,11 @@ import tempfile
 
 from serverctl_pkg._rust_bridge import call as _rust_call
 from serverctl_pkg.execution_plan import SOURCE_CHANGED_BEFORE_BOOT, source_only_change  # noqa: F401
-from serverctl_pkg.resident_service import ResidentService, ServiceOwnerDraining
+from serverctl_pkg.resident_service import (
+    ResidentService,
+    ServiceOwnerDraining,
+    host_matches as _host_matches,
+)
 from serverctl_pkg.restart_budget import NATIVE_SERVICE_PREPARATION_SECONDS, NATIVE_SERVICE_STOP_SECONDS
 
 HOST_MODULE, RECORD_FORMAT = 'serverctl_pkg.execution_host', 'tofu.execution-service/v1'
@@ -14,6 +18,20 @@ HOST_MODULE, RECORD_FORMAT = 'serverctl_pkg.execution_host', 'tofu.execution-ser
 
 class ExecutionService(ResidentService):
     service_name, state_name, record_format, host_module = 'execution', 'execution-service', RECORD_FORMAT, HOST_MODULE
+
+    def host_matches(self, record: dict) -> bool:
+        """Prove the recorded process is this service's host.
+
+        The Rust cutover's host is ``<plan.binary> serve``; the shared
+        ``ResidentService`` check names the Python host module and would call a
+        live engine unavailable, failing the boot's execution-service phase
+        (2026-12-02). Python-composed hosts keep the shared check.
+        """
+        if record.get('implementation') == 'rust':
+            binary = (record.get('plan') or {}).get('binary')
+            return (isinstance(binary, str) and bool(binary)
+                    and _host_matches(record, host_module=binary))
+        return super().host_matches(record)
 
     stop = lambda self, timeout=NATIVE_SERVICE_STOP_SECONDS, *, retire_failed_close=False: super(ExecutionService, self).stop(timeout, retire_failed_close=retire_failed_close)
     enabled = lambda self, env: bool(_rust_call('serverctl_es_enabled', {'project': str(self.project), 'environment': dict(env), 'platform': sys.platform}))

@@ -33,6 +33,8 @@ use tofu_storage_client::{CredentialRedactor, KnownCredentialRedactor, StorageV2
 
 use crate::wire::Protocol;
 
+use super::oauth::{OAuthProviderKind, OAuthTokenManager};
+use super::provider_adapters::ProviderVendor;
 use super::provider_wire::ParsedHttpUrl;
 use super::resident::constant_time_eq;
 
@@ -58,14 +60,21 @@ pub enum ProviderDialect {
     Chat,
     Responses,
     Anthropic,
+    Gemini,
 }
 
 impl ProviderDialect {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "openai" | "openai_chat" | "chat" => Some(Self::Chat),
-            "openai_responses" | "responses" => Some(Self::Responses),
-            "anthropic" | "anthropic_messages" => Some(Self::Anthropic),
+            "openai" | "openai_chat" | "chat" | "openai_compat" | "openai-compatible"
+            | "deepseek" | "openrouter" | "kimi" | "moonshot" | "minimax" | "qwen"
+            | "dashscope" | "local" | "local_serve" | "ollama" | "vllm" | "lmstudio" | "groq"
+            | "mistral" | "xai" | "doubao" | "glm" | "zhipu" => Some(Self::Chat),
+            "openai_responses" | "responses" | "codex" => Some(Self::Responses),
+            "anthropic" | "anthropic_messages" | "claude" => Some(Self::Anthropic),
+            "gemini" | "google" | "google_gemini" | "gemini_native" | "vertex_gemini" => {
+                Some(Self::Gemini)
+            }
             _ => None,
         }
     }
@@ -75,6 +84,7 @@ impl ProviderDialect {
             Self::Chat => Protocol::OpenAi,
             Self::Responses => Protocol::Responses,
             Self::Anthropic => Protocol::Anthropic,
+            Self::Gemini => Protocol::Gemini,
         }
     }
 
@@ -83,6 +93,7 @@ impl ProviderDialect {
             Self::Chat => "openai",
             Self::Responses => "openai_responses",
             Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
         }
     }
 }
@@ -201,6 +212,9 @@ pub struct ResolvedProviderRoute {
     pub wire_model_id: String,
     pub base_url: String,
     pub dialect: ProviderDialect,
+    pub vendor: ProviderVendor,
+    pub keyless_local: bool,
+    pub oauth_bearer: bool,
     pub api_key: String,
     pub extra_headers: Vec<(String, String)>,
     pub inference_profile: Option<Value>,
@@ -365,6 +379,10 @@ pub enum SecretKeySource {
 }
 
 impl SecretKeySource {
+    pub fn resolve_key_bytes(&self) -> Result<Vec<u8>, RouteResolveError> {
+        self.resolve_key()
+    }
+
     fn resolve_key(&self) -> Result<Vec<u8>, RouteResolveError> {
         match self {
             Self::Explicit(bytes) => {
@@ -411,6 +429,7 @@ impl SecretKeySource {
 pub struct StorageProviderResolver<S: ModelRoutingStore = Arc<StorageV2Client>> {
     store: S,
     key_source: SecretKeySource,
+    oauth_manager: Option<Arc<OAuthTokenManager>>,
 }
 
 impl StorageProviderResolver<Arc<StorageV2Client>> {
@@ -420,6 +439,7 @@ impl StorageProviderResolver<Arc<StorageV2Client>> {
         Self {
             store: client,
             key_source: SecretKeySource::ConfigDir(config_dir),
+            oauth_manager: None,
         }
     }
 
@@ -436,7 +456,18 @@ impl StorageProviderResolver<Arc<StorageV2Client>> {
 
 impl<S: ModelRoutingStore> StorageProviderResolver<S> {
     pub fn new(store: S, key_source: SecretKeySource) -> Self {
-        Self { store, key_source }
+        Self {
+            store,
+            key_source,
+            oauth_manager: None,
+        }
+    }
+
+    /// Attach a pure-Rust [`OAuthTokenManager`] so `oauth` credentials resolve
+    /// and automatically refresh expired tokens.
+    pub fn with_oauth_manager(mut self, manager: Arc<OAuthTokenManager>) -> Self {
+        self.oauth_manager = Some(manager);
+        self
     }
 
     /// Resolve a Turn's model selection against the owner's `model_routing`
@@ -770,7 +801,9 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                         continue;
                     }
                     let kind = credential.get("kind").and_then(Value::as_str).unwrap_or("");
-                    if !matches!(kind, "api_key" | "local_identity") {
+                    let kind_allowed = matches!(kind, "api_key" | "local_identity")
+                        || (kind == "oauth" && self.oauth_manager.is_some());
+                    if !kind_allowed {
                         saw_unsupported_credential_kind = true;
                         continue;
                     }
@@ -883,14 +916,19 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         let mut resolved: Vec<ResolvedProviderRoute> = Vec::new();
 
         for candidate in candidates {
-            let base_url = candidate
+            let raw_base_url = candidate
                 .connection
                 .get("base_url")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("")
-                .trim_end_matches('/')
-                .to_owned();
+                .trim_end_matches('/');
+            let vendor = ProviderVendor::detect(
+                &candidate.provider_id,
+                raw_base_url,
+                &candidate.wire_model_id,
+            );
+            let base_url = vendor.normalize_base_url(raw_base_url);
             if ParsedHttpUrl::parse(&base_url).is_err() {
                 first_error.get_or_insert_with(|| {
                     RouteResolveError::new(
@@ -913,51 +951,89 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .map(str::trim)
                 .unwrap_or("");
 
-            let (api_key, secret_headers) =
-                if kind == "local_identity" && secret_reference.is_empty() {
-                    (String::new(), Vec::new())
-                } else {
-                    if secret_reference.is_empty() {
+            let mut oauth_bearer = false;
+            let keyless_local = kind == "local_identity" && secret_reference.is_empty();
+            let (api_key, secret_headers) = if keyless_local {
+                (String::new(), Vec::new())
+            } else {
+                if secret_reference.is_empty() {
+                    first_error.get_or_insert_with(|| {
+                        RouteResolveError::new(
+                            RouteResolveErrorKind::CredentialSecretMissing,
+                            "credential requires non-empty secret_reference",
+                        )
+                    });
+                    continue;
+                }
+                let ciphertext = match self.store.get_secret(
+                    lookup.owner_user_id,
+                    &lookup.tenant_id,
+                    secret_reference,
+                )? {
+                    Some(ct) => ct,
+                    None => {
                         first_error.get_or_insert_with(|| {
                             RouteResolveError::new(
                                 RouteResolveErrorKind::CredentialSecretMissing,
-                                "credential requires non-empty secret_reference",
+                                format!("secret {secret_reference:?} is missing or deleted"),
                             )
                         });
                         continue;
                     }
-                    let ciphertext = match self.store.get_secret(
+                };
+                if cached_key.is_none() {
+                    cached_key = Some(self.key_source.resolve_key()?);
+                }
+                let key_bytes = cached_key.as_deref().expect("resolved above");
+                let plaintext = match open_secret(
+                    &ciphertext,
+                    lookup.owner_user_id,
+                    secret_reference,
+                    key_bytes,
+                ) {
+                    Ok(pt) => pt,
+                    Err(err) => {
+                        first_error.get_or_insert(err);
+                        continue;
+                    }
+                };
+                if kind == "oauth"
+                    || (self.oauth_manager.is_some() && plaintext_is_oauth_envelope(&plaintext))
+                {
+                    let Some(ref oauth_mgr) = self.oauth_manager else {
+                        first_error.get_or_insert_with(|| {
+                            RouteResolveError::new(
+                                RouteResolveErrorKind::UnsupportedCredentialKind,
+                                "OAuth credential requires OAuthTokenManager",
+                            )
+                        });
+                        continue;
+                    };
+                    let fallback_provider = OAuthProviderKind::parse(&candidate.provider_id)
+                        .or(match candidate.dialect {
+                            ProviderDialect::Anthropic => Some(OAuthProviderKind::Claude),
+                            ProviderDialect::Gemini => Some(OAuthProviderKind::Gemini),
+                            ProviderDialect::Responses => Some(OAuthProviderKind::Codex),
+                            ProviderDialect::Chat => Some(OAuthProviderKind::Kimi),
+                        })
+                        .unwrap_or(OAuthProviderKind::Codex);
+                    match oauth_mgr.resolve_access_token(
                         lookup.owner_user_id,
                         &lookup.tenant_id,
                         secret_reference,
-                    )? {
-                        Some(ct) => ct,
-                        None => {
-                            first_error.get_or_insert_with(|| {
-                                RouteResolveError::new(
-                                    RouteResolveErrorKind::CredentialSecretMissing,
-                                    format!("secret {secret_reference:?} is missing or deleted"),
-                                )
-                            });
-                            continue;
-                        }
-                    };
-                    if cached_key.is_none() {
-                        cached_key = Some(self.key_source.resolve_key()?);
-                    }
-                    let key_bytes = cached_key.as_deref().expect("resolved above");
-                    let plaintext = match open_secret(
-                        &ciphertext,
-                        lookup.owner_user_id,
-                        secret_reference,
-                        key_bytes,
+                        fallback_provider,
+                        Some(&plaintext),
                     ) {
-                        Ok(pt) => pt,
+                        Ok(tok) => {
+                            oauth_bearer = true;
+                            (tok.access_token, tok.extra_headers)
+                        }
                         Err(err) => {
                             first_error.get_or_insert(err);
                             continue;
                         }
-                    };
+                    }
+                } else {
                     match decode_credential_secret(&plaintext, kind) {
                         Ok((key, headers)) => (key, headers),
                         Err(err) => {
@@ -965,7 +1041,8 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                             continue;
                         }
                     }
-                };
+                }
+            };
 
             // Require either non-empty API key or explicit credential headers
             // for `api_key` credentials so an empty/cleared secret fails closed.
@@ -1034,6 +1111,9 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 wire_model_id: candidate.wire_model_id,
                 base_url,
                 dialect: candidate.dialect,
+                vendor,
+                keyless_local,
+                oauth_bearer,
                 api_key,
                 extra_headers,
                 inference_profile,
@@ -1249,6 +1329,30 @@ fn merge_route_headers(
     apply(parse_header_map(deployment_headers)?);
     apply(secret_headers.to_vec());
     Ok(merged)
+}
+
+fn plaintext_is_oauth_envelope(plaintext: &str) -> bool {
+    if let Ok(Value::Object(envelope)) = serde_json::from_str::<Value>(plaintext) {
+        if envelope
+            .get("oauth")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+        if envelope
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || envelope
+                .get("access_token")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn decode_credential_secret(

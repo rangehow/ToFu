@@ -457,7 +457,7 @@ pub fn validate_resume_fields(payload: &Value) -> Result<Value, RpcError> {
 
     // checkpointModifiedFilesTruncated
     let modified_files_truncated = match cfg.get("checkpointModifiedFilesTruncated") {
-        None => false,
+        None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         _ => {
             return Err(proto_err(
@@ -553,6 +553,13 @@ pub fn validate_resume_fields(payload: &Value) -> Result<Value, RpcError> {
         }
     };
 
+    // Optional _resumeBackgroundReceipts validation when present
+    let resume_background_receipts = match cfg.get("_resumeBackgroundReceipts") {
+        None | Some(Value::Null) => Value::Null,
+        Some(v @ Value::Array(_)) => v.clone(),
+        _ => return Err(proto_err("_resumeBackgroundReceipts", "must be a list")),
+    };
+
     let mut max_api_round = 0i64;
     for row in &checkpoint_api_rounds {
         if let Some(r) = row.get("round").and_then(Value::as_i64) {
@@ -571,8 +578,253 @@ pub fn validate_resume_fields(payload: &Value) -> Result<Value, RpcError> {
         "checkpoint_modified_files_truncated": modified_files_truncated,
         "checkpoint_modified_file_list": checkpoint_modified_file_list,
         "checkpoint_injected_notes": checkpoint_injected_notes,
+        "resume_background_receipts": resume_background_receipts,
         "max_api_round": max_api_round,
     }))
+}
+
+const VALID_INITIATORS: &[&str] = &[
+    "human",
+    "autopilot",
+    "proactive",
+    "timer",
+    "brain",
+    "peer",
+    "operator",
+    "swarm",
+    "channel",
+];
+
+fn is_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+    }
+}
+
+fn resolve_initiator(message: &Value) -> &str {
+    let Some(obj) = message.as_object() else {
+        return "human";
+    };
+    match obj.get("_initiator") {
+        None | Some(Value::Null) => {
+            let Some(origin) = obj.get("origin") else {
+                return "human";
+            };
+            if origin.is_null() {
+                return "human";
+            }
+            let init = origin
+                .as_object()
+                .and_then(|o| o.get("initiator"))
+                .and_then(Value::as_str);
+            match init {
+                Some(s) if VALID_INITIATORS.contains(&s) => s,
+                _ => "unknown",
+            }
+        }
+        Some(Value::String(s)) if s == "unknown" => "unknown",
+        Some(Value::String(s)) if VALID_INITIATORS.contains(&s.as_str()) => s.as_str(),
+        _ => "unknown",
+    }
+}
+
+pub fn is_request_message(message: &Value) -> bool {
+    let Some(obj) = message.as_object() else {
+        return false;
+    };
+    if obj.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    for key in [
+        "_isMeta",
+        "_contextComposer",
+        "_isVuDirective",
+        "_isVirtualUser",
+    ] {
+        if is_truthy(obj.get(key)) {
+            return false;
+        }
+    }
+    if is_truthy(obj.get("_containsHumanSteer")) {
+        return true;
+    }
+    if is_truthy(obj.get("_isInboxInject")) {
+        return false;
+    }
+    let actor = match obj.get("_sourceActor") {
+        None => Some("human"),
+        Some(v) => v.as_str(),
+    };
+    if !matches!(actor, Some("human" | "operator")) {
+        return false;
+    }
+    if is_truthy(obj.get("_turnId")) {
+        return true;
+    }
+    matches!(resolve_initiator(message), "human" | "operator")
+}
+
+pub fn resume_view_holds_turn_block(payload: &Value) -> bool {
+    if !payload
+        .get("resume_view_restored")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let block_id = payload
+        .get("block_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let messages = payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let Some(start) = messages.iter().rposition(is_request_message) else {
+        return false;
+    };
+    messages[start + 1..].iter().any(|msg| {
+        msg.as_object().is_some_and(|m| {
+            is_truthy(m.get("_contextComposer"))
+                && m.get("_contextBlocks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| {
+                        blocks.iter().any(|row| {
+                            row.as_object()
+                                .and_then(|r| r.get("id"))
+                                .and_then(Value::as_str)
+                                == Some(block_id)
+                        })
+                    })
+        })
+    })
+}
+
+pub fn plan_apply_resume_state(payload: &Value) -> Value {
+    let resume_view_restored = payload
+        .get("resume_view_restored")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_compaction_resume_outcome = payload
+        .get("has_compaction_resume_outcome")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_checkpoint_tool_rounds_key = payload
+        .get("has_checkpoint_tool_rounds_key")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let checkpoint_messages_count = payload
+        .get("checkpoint_messages_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let checkpoint_tool_rounds_count = payload
+        .get("checkpoint_tool_rounds_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+
+    let should_handle_view =
+        resume_view_restored || checkpoint_messages_count > 0 || has_checkpoint_tool_rounds_key;
+
+    let (view_action, fresh_messages_start) = if !should_handle_view {
+        ("none", Value::Null)
+    } else if resume_view_restored {
+        ("already_restored", Value::Null)
+    } else if has_compaction_resume_outcome {
+        ("append_checkpoint_messages", Value::Null)
+    } else {
+        let messages = payload.get("messages").and_then(Value::as_array);
+        let baseline = payload.get("baseline").and_then(Value::as_array);
+        let start = match (messages, baseline) {
+            (Some(msgs), Some(base))
+                if msgs.len() >= base.len() && msgs[..base.len()] == base[..] =>
+            {
+                json!(base.len())
+            }
+            _ => Value::Null,
+        };
+        ("try_restore_compacted", start)
+    };
+
+    let next_model_round = payload
+        .get("next_model_round")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let last_tool_round = payload
+        .get("last_tool_round")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let cur_tool_round_num = payload
+        .get("cur_tool_round_num")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let cur_tool_call_happened = payload
+        .get("cur_tool_call_happened")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let tid = payload.get("tid").and_then(Value::as_str).unwrap_or("?");
+    let conv_id = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
+    let content_prefix_len = payload
+        .get("content_prefix_len")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let todo_count = payload.get("todo_count").and_then(Value::as_u64);
+
+    let mut logs: Vec<Value> = Vec::new();
+    if content_prefix_len > 0 {
+        logs.push(json!({
+            "kind": "content_prefix",
+            "level": "debug",
+            "message": format!(
+                "[{tid}] conv={conv_id} Applied contentPrefix ({content_prefix_len} chars) from continue checkpoint"
+            ),
+        }));
+    }
+    if checkpoint_tool_rounds_count > 0 {
+        logs.push(json!({
+            "kind": "stash_rounds",
+            "level": "debug",
+            "message": format!(
+                "[{tid}] conv={conv_id} Stashed {checkpoint_tool_rounds_count} checkpoint toolRounds for DB merge"
+            ),
+        }));
+    }
+    if let Some(tc) = todo_count {
+        logs.push(json!({
+            "kind": "todo",
+            "level": "debug",
+            "message": format!(
+                "[{tid}] conv={conv_id} Restored todo snapshot items={tc} on Continue"
+            ),
+        }));
+    }
+
+    let restored_verb_if_view = format!(
+        "[{tid}] conv={conv_id} Restored the working view after {checkpoint_messages_count} checkpoint message(s) from {checkpoint_tool_rounds_count} durable tool round(s)"
+    );
+    let replayed_verb_if_not_view = format!(
+        "[{tid}] conv={conv_id} Replayed {checkpoint_messages_count} checkpoint message(s) from {checkpoint_tool_rounds_count} durable tool round(s)"
+    );
+
+    json!({
+        "should_handle_view": should_handle_view,
+        "view_action": view_action,
+        "fresh_messages_start": fresh_messages_start,
+        "round_state_updates": {
+            "model_round_start": next_model_round,
+            "tool_round_num": cur_tool_round_num.max(last_tool_round),
+            "tool_call_happened": cur_tool_call_happened || checkpoint_messages_count > 0,
+        },
+        "logs": logs,
+        "view_log_restored": restored_verb_if_view,
+        "view_log_replayed": replayed_verb_if_not_view,
+    })
 }
 
 pub fn format_interrupted_effect_note(payload: &Value) -> Value {
@@ -618,4 +870,58 @@ pub fn format_interrupted_effect_note(payload: &Value) -> Value {
         "[Interrupted tool calls] An earlier attempt of this work was interrupted before these calls' completions were durably recorded, so each effect is unknown: {}. If a call's result appears above, rely on that result. Otherwise verify what it would have changed before repeating it; inspect_tool_effect with its operation_id records that you checked.",
         named.join("; ")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_view_holds_turn_block_finds_only_current_turn_blocks() {
+        let msgs = json!([
+            { "role": "user", "content": "turn 1" },
+            { "role": "user", "_contextComposer": true, "_contextBlocks": [{ "id": "old_block" }] },
+            { "role": "user", "content": "turn 2" },
+            { "role": "user", "_contextComposer": true, "_contextBlocks": [{ "id": "relevant_memories" }] }
+        ]);
+        assert!(resume_view_holds_turn_block(&json!({
+            "resume_view_restored": true,
+            "messages": msgs,
+            "block_id": "relevant_memories"
+        })));
+        assert!(!resume_view_holds_turn_block(&json!({
+            "resume_view_restored": true,
+            "messages": msgs,
+            "block_id": "old_block"
+        })));
+        assert!(!resume_view_holds_turn_block(&json!({
+            "resume_view_restored": false,
+            "messages": msgs,
+            "block_id": "relevant_memories"
+        })));
+    }
+
+    #[test]
+    fn plan_apply_resume_state_computes_fresh_messages_slice_and_counters() {
+        let out = plan_apply_resume_state(&json!({
+            "resume_view_restored": false,
+            "has_compaction_resume_outcome": false,
+            "has_checkpoint_tool_rounds_key": true,
+            "checkpoint_messages_count": 2,
+            "checkpoint_tool_rounds_count": 1,
+            "messages": [{ "role": "user", "content": "a" }, { "role": "user", "content": "b" }],
+            "baseline": [{ "role": "user", "content": "a" }],
+            "next_model_round": 4,
+            "last_tool_round": 3,
+            "cur_tool_round_num": 1,
+            "cur_tool_call_happened": false,
+            "tid": "abc",
+            "conv_id": "c1"
+        }));
+        assert_eq!(out["view_action"], "try_restore_compacted");
+        assert_eq!(out["fresh_messages_start"], 1);
+        assert_eq!(out["round_state_updates"]["model_round_start"], 4);
+        assert_eq!(out["round_state_updates"]["tool_round_num"], 3);
+        assert_eq!(out["round_state_updates"]["tool_call_happened"], true);
+    }
 }

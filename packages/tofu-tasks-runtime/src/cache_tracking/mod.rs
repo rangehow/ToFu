@@ -5,6 +5,7 @@ pub mod hashing;
 pub mod health;
 pub mod policy;
 pub mod report;
+pub mod round_pipeline;
 pub mod wire;
 
 use serde_json::Value;
@@ -57,6 +58,19 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
         | "cache.build_l2_roi_event"
         | "cache.format_round_cache_stats"
         | "cache.aggregate_round_records" => detect::dispatch_detect(op, payload),
+
+        "cache.detect_and_advance_round"
+        | "cache.select_scope_predecessor"
+        | "cache.select_scope_teardown_keys"
+        | "cache.find_stale_keys"
+        | "cache.select_prev_turn_read"
+        | "cache.persist_validate_and_mutate"
+        | "cache.apply_rewrite_notice"
+        | "cache.session_stats"
+        | "cache.build_pending_l2_roi"
+        | "cache.compute_prefix_boundary"
+        | "cache.format_diagnostics"
+        | "cache.load_probe_dump_rounds" => round_pipeline::dispatch_round_pipeline(op, payload),
 
         _ => Err(RpcError::value(format!("unknown cache operation: {op}"))),
     }

@@ -3965,9 +3965,15 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
             let def = as_f64_nonbool(payload.get("default")).unwrap_or(0.0);
             Ok(Value::from(safe_seconds_to_ms(payload.get("value"), def)))
         }
-        _ => Err(RpcError::value_error(format!(
-            "unknown turn_trace op: {op}"
-        ))),
+        _ => {
+            if let Some(res) = crate::deep_trace_replay_inspector::dispatch_turn_trace(op, payload)?
+            {
+                return Ok(res);
+            }
+            Err(RpcError::value_error(format!(
+                "unknown turn_trace op: {op}"
+            )))
+        }
     }
 }
 

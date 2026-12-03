@@ -22,13 +22,10 @@ BRIDGE_CONTRACT = CONTRACT['x-bridge']
 CHANNEL_TRAITS = CONTRACT['x-channelTraits']
 GITHUB = CONTRACT['x-github']
 BOT_CHANNELS = tuple(CONTRACT['x-botChannels'])
-WECOM = CONTRACT['x-wecom']
-QQ = CONTRACT['x-qq']
-WECHAT = CONTRACT['x-wechat']
+WECOM, QQ, WECHAT = CONTRACT['x-wecom'], CONTRACT['x-qq'], CONTRACT['x-wechat']
 DEFAULT_MODE_BY_KIND = dict(CONTRACT['x-defaults']['modeByKind'])
 DEFAULT_REPLY_POLICY = CONTRACT['x-defaults']['replyPolicy']
-ASSISTANT = CONTRACT['x-assistant']
-QUOTES = CONTRACT['x-quotes']
+ASSISTANT, QUOTES, DX_ATTACHMENTS = CONTRACT['x-assistant'], CONTRACT['x-quotes'], CONTRACT['x-dxAttachments']
 OWNER_NOTE_MAX_CHARS = _DEFS['OwnerNote']['maxLength']
 
 CHANNELS = tuple(_DEFS['Channel']['enum'])
@@ -43,21 +40,16 @@ OUTBOX_AUTHORITIES = tuple(_DEFS['OutboxAuthority']['enum'])
 OUTBOX_STATES = tuple(_DEFS['OutboxState']['enum'])
 TERMINAL_OUTBOX_STATES = frozenset({'sent', 'discarded'})
 ACTIVE_OUTBOX_STATES = tuple(s for s in OUTBOX_STATES if s not in TERMINAL_OUTBOX_STATES)
-
 TOOLS = CONTRACT['tools']
 TOOL_NAMES = frozenset(tool['function']['name'] for tool in TOOLS)
 TOOL_CONTENT_ARGUMENTS = frozenset({'text', 'attachments'})
-
 SENDER_KINDS = ('user', 'bot', 'system')
 MEDIA_KINDS = ('image', 'file', 'voice')
 MEDIA_STATES = ('pending', 'attached', 'failed')
 QUOTED_ATTACHMENT_KINDS = ('image', 'file', 'voice', 'video')
 CHANGE_KINDS = ('edit', 'recall')
-DX_ATTACHMENTS = CONTRACT['x-dxAttachments']
 
-_BASE_CHANNELS = CHANNELS
-_BASE_BOT_CHANNELS = BOT_CHANNELS
-_BASE_TRAIT_KEYS = frozenset(CHANNEL_TRAITS)
+_BASE_CHANNELS, _BASE_BOT_CHANNELS, _BASE_TRAIT_KEYS = CHANNELS, BOT_CHANNELS, frozenset(CHANNEL_TRAITS)
 _KINDS_BY_CHANNEL = {'dx': frozenset({'gid', 'uid', 'pid'}), 'github': frozenset({'issue'}),
                      **{channel: frozenset({'uid', 'gid'}) for channel in BOT_CHANNELS}}
 _THREAD_KEY_RE = re.compile(_DEFS['ThreadKey']['pattern'])
@@ -85,15 +77,11 @@ class ChannelError(ValueError):
 
 
 def require_external_id(value: Any, *, field_name: str = 'external_id') -> str:
-    return _rust('channels.model.require_external_id', {
-        'value': value, 'field_name': field_name,
-    })['external_id']
+    return _rust('channels.model.require_external_id', {'value': value, 'field_name': field_name})['external_id']
 
 
 @dataclass(frozen=True, order=True)
 class ThreadKey:
-    """One event stream."""
-
     channel: str
     kind: str
     external_id: str
@@ -108,8 +96,8 @@ class ThreadKey:
 
     @classmethod
     def parse(cls, text: Any) -> 'ThreadKey':
-        res = _rust('channels.model.parse_thread_key', {'text': text if isinstance(text, str) else None})
-        return cls(res['channel'], res['kind'], res['external_id'])
+        r = _rust('channels.model.parse_thread_key', {'text': text if isinstance(text, str) else None})
+        return cls(r['channel'], r['kind'], r['external_id'])
 
     @classmethod
     def github(cls, repository: str, number: int) -> 'ThreadKey':
@@ -129,9 +117,9 @@ class ThreadKey:
 
 
 def parse_event_id(text: Any) -> tuple[ThreadKey, str]:
-    res = _rust('channels.model.parse_event_id', {'text': text if isinstance(text, str) else None})
-    th = res['thread']
-    return ThreadKey(th['channel'], th['kind'], th['external_id']), res['external_id']
+    r = _rust('channels.model.parse_event_id', {'text': text if isinstance(text, str) else None})
+    th = r['thread']
+    return ThreadKey(th['channel'], th['kind'], th['external_id']), r['external_id']
 
 
 def order_key(external_id: str) -> str:
@@ -142,10 +130,18 @@ def external_id_after(left: str, right: str | None) -> bool:
     return bool(_rust('channels.model.external_id_after', {'left': str(left), 'right': right})['after'])
 
 
+_MEDIA_SPEC = (
+    ('kind', 'kind', str, None), ('name', 'name', str, ''), ('mime_type', 'mimeType', str, ''),
+    ('size_bytes', 'sizeBytes', int, 0), ('duration_s', 'durationS', int, 0), ('cipher_bytes', 'cipherBytes', int, 0),
+    ('status', 'status', lambda x: x or 'pending', 'pending'), ('detail', 'detail', str, ''),
+    ('retryable', 'retryable', bool, False), ('attachment', 'attachment', lambda x: x, None),
+    ('transcript', 'transcript', str, ''), ('transcript_status', 'transcriptStatus', str, ''),
+    ('transcript_detail', 'transcriptDetail', str, ''),
+)
+
+
 @dataclass(frozen=True)
 class ChannelMedia:
-    """One downloadable original of an event: protocol facts, then its resolution."""
-
     kind: str
     name: str
     mime_type: str = ''
@@ -167,31 +163,16 @@ class ChannelMedia:
             raise ChannelError('invalid_media', 'Unknown channel media kind or state')
 
     def to_record(self) -> dict[str, Any]:
-        return {
-            'kind': self.kind, 'name': self.name, 'mimeType': self.mime_type,
-            'sizeBytes': int(self.size_bytes), 'durationS': int(self.duration_s),
-            'cipherBytes': int(self.cipher_bytes), 'status': self.status, 'detail': self.detail,
-            'retryable': bool(self.retryable), 'attachment': self.attachment,
-            'transcript': self.transcript, 'transcriptStatus': self.transcript_status,
-            'transcriptDetail': self.transcript_detail,
-        }
+        return {k: cast(getattr(self, attr)) for attr, k, cast, _ in _MEDIA_SPEC}
 
     @classmethod
     def from_record(cls, value: dict[str, Any]) -> 'ChannelMedia':
-        return cls(
-            kind=value['kind'], name=value.get('name', ''), mime_type=value.get('mimeType', ''),
-            size_bytes=int(value.get('sizeBytes') or 0), duration_s=int(value.get('durationS') or 0),
-            cipher_bytes=int(value.get('cipherBytes') or 0), status=value.get('status') or 'pending',
-            detail=value.get('detail', ''), retryable=bool(value.get('retryable')),
-            attachment=value.get('attachment'), transcript=value.get('transcript', ''),
-            transcript_status=value.get('transcriptStatus', ''),
-            transcript_detail=value.get('transcriptDetail', ''))
+        return cls(**{attr: (cast(value[k]) if k in value and value[k] is not None else default)
+                      for attr, k, cast, default in _MEDIA_SPEC})
 
 
 @dataclass(frozen=True)
 class QuotedAttachment:
-    """An attachment of a quoted message, described only."""
-
     kind: str
     name: str
     mime_type: str = ''
@@ -205,8 +186,6 @@ class QuotedAttachment:
 
 @dataclass(frozen=True)
 class QuotedMessage:
-    """A quoted message as the platform has it: raw facts, no policy."""
-
     sender_id: str = ''
     sender_name: str = ''
     sender_kind: str = ''
@@ -224,10 +203,19 @@ class QuotedMessage:
             raise ChannelError('invalid_event', 'Quoted attachments must be QuotedAttachment')
 
 
+_EVENT_FIELDS = (
+    ('external_id', 'externalId', str, ''), ('sender_id', 'senderId', str, ''),
+    ('sender_name', 'senderName', str, ''), ('sender_kind', 'senderKind', lambda x: x or 'user', 'user'),
+    ('text', 'text', str, ''), ('sent_at_ms', 'sentAtMs', int, 0), ('thread_title', 'threadTitle', str, ''),
+    ('message_type', 'messageType', lambda x: int(x or 1), 1),
+    ('mentions_all', 'mentionsAll', bool, False), ('reply_to_external_id', 'replyToExternalId', str, ''),
+    ('reply_to_sender_id', 'replyToSenderId', str, ''), ('reply_to_message_id', 'replyToMessageId', str, ''),
+    ('client_id', 'clientId', str, ''), ('url', 'url', str, ''),
+)
+
+
 @dataclass(frozen=True)
 class ChannelEvent:
-    """One inbound message normalized by an adapter; facts only, no policy."""
-
     thread: ThreadKey
     external_id: str
     sender_id: str
@@ -270,36 +258,21 @@ class ChannelEvent:
         return f'{self.thread}/{self.external_id}'
 
     def to_record(self) -> dict[str, Any]:
-        return {
-            'eventId': self.event_id, 'thread': str(self.thread), 'externalId': self.external_id,
-            'senderId': self.sender_id, 'senderName': self.sender_name, 'senderKind': self.sender_kind,
-            'text': self.text, 'sentAtMs': int(self.sent_at_ms), 'threadTitle': self.thread_title,
-            'messageType': int(self.message_type), 'mentionedIds': list(self.mentioned_ids),
-            'mentionsAll': bool(self.mentions_all), 'replyToExternalId': self.reply_to_external_id,
-            'replyToSenderId': self.reply_to_sender_id, 'replyToMessageId': self.reply_to_message_id,
-            'clientId': self.client_id, 'url': self.url, 'media': [item.to_record() for item in self.media],
-        }
+        rec = {'eventId': self.event_id, 'thread': str(self.thread),
+               'mentionedIds': list(self.mentioned_ids), 'media': [m.to_record() for m in self.media]}
+        rec.update({k: cast(getattr(self, attr)) for attr, k, cast, _ in _EVENT_FIELDS})
+        return rec
 
     @classmethod
     def from_record(cls, value: dict[str, Any]) -> 'ChannelEvent':
-        return cls(
-            thread=ThreadKey.parse(value['thread']), external_id=value['externalId'],
-            sender_id=value.get('senderId', ''), sender_name=value.get('senderName', ''),
-            sender_kind=value.get('senderKind') or 'user', text=value.get('text', ''),
-            sent_at_ms=int(value.get('sentAtMs') or 0), thread_title=value.get('threadTitle', ''),
-            message_type=int(value.get('messageType') or 1),
-            mentioned_ids=tuple(value.get('mentionedIds') or ()), mentions_all=bool(value.get('mentionsAll')),
-            reply_to_external_id=value.get('replyToExternalId', ''),
-            reply_to_sender_id=value.get('replyToSenderId', ''),
-            reply_to_message_id=value.get('replyToMessageId', ''),
-            client_id=value.get('clientId', ''), url=value.get('url', ''),
-            media=tuple(ChannelMedia.from_record(item) for item in value.get('media') or ()))
+        kw = {attr: (cast(value[k]) if k in value and value[k] is not None else default)
+              for attr, k, cast, default in _EVENT_FIELDS}
+        return cls(thread=ThreadKey.parse(value['thread']), mentioned_ids=tuple(value.get('mentionedIds') or ()),
+                   media=tuple(ChannelMedia.from_record(m) for m in value.get('media') or ()), **kw)
 
 
 @dataclass(frozen=True)
 class ChannelChange:
-    """An edit or a recall of a message, normalized by an adapter; facts only, no policy."""
-
     kind: str
     thread: ThreadKey
     target: str
@@ -317,10 +290,18 @@ class ChannelChange:
             raise ChannelError('invalid_event', 'A channel change needs its ID and text')
 
 
+_OUTBOX_FIELDS = (
+    ('id', 'id'), ('thread', 'thread'), ('text', 'text'), ('idempotency_key', 'idempotencyKey'),
+    ('state', 'state'), ('origin', 'origin'), ('created_at_ms', 'createdAtMs'), ('updated_at_ms', 'updatedAtMs'),
+    ('queued_at_ms', 'queuedAtMs'), ('queue_seq', 'queueSeq'), ('reply_to', 'replyTo'),
+    ('external_id', 'externalId'), ('client_id', 'clientId'), ('error', 'error'), ('attempt_at_ms', 'attemptAtMs'),
+)
+_OUTBOX_KNOWN = frozenset(k for _, k in _OUTBOX_FIELDS)
+_OUTBOX_INTS = frozenset({'createdAtMs', 'updatedAtMs', 'queuedAtMs', 'queueSeq', 'attemptAtMs'})
+
+
 @dataclass
 class OutboxItem:
-    """One durable outbound message; ``state`` follows ``OutboxState``."""
-
     id: str
     thread: str
     text: str
@@ -339,40 +320,20 @@ class OutboxItem:
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_record(self) -> dict[str, Any]:
-        return {
-            'id': self.id, 'thread': self.thread, 'text': self.text,
-            'idempotencyKey': self.idempotency_key, 'state': self.state,
-            'origin': dict(self.origin), 'createdAtMs': self.created_at_ms,
-            'updatedAtMs': self.updated_at_ms, 'queuedAtMs': self.queued_at_ms,
-            'queueSeq': self.queue_seq, 'replyTo': self.reply_to, 'externalId': self.external_id,
-            'clientId': self.client_id, 'error': self.error,
-            'attemptAtMs': self.attempt_at_ms, **self.extra,
-        }
+        rec = {k: (dict(self.origin) if k == 'origin' else getattr(self, attr)) for attr, k in _OUTBOX_FIELDS}
+        return {**rec, **self.extra}
 
     @classmethod
     def from_record(cls, value: dict[str, Any]) -> 'OutboxItem':
-        known = {'id', 'thread', 'text', 'idempotencyKey', 'state', 'origin', 'createdAtMs',
-                 'updatedAtMs', 'queuedAtMs', 'queueSeq', 'replyTo', 'externalId', 'clientId', 'error',
-                 'attemptAtMs'}
         if value.get('state') not in OUTBOX_STATES:
             raise ChannelError('invalid_outbox_item', 'Stored outbox item has an unknown state')
-        return cls(
-            id=value['id'], thread=value['thread'], text=value['text'],
-            idempotency_key=value['idempotencyKey'], state=value['state'],
-            origin=dict(value.get('origin') or {}),
-            created_at_ms=int(value.get('createdAtMs') or 0),
-            updated_at_ms=int(value.get('updatedAtMs') or 0),
-            queued_at_ms=int(value.get('queuedAtMs') or 0),
-            queue_seq=int(value.get('queueSeq') or 0), reply_to=value.get('replyTo'),
-            external_id=value.get('externalId'), client_id=value.get('clientId'),
-            error=value.get('error'), attempt_at_ms=int(value.get('attemptAtMs') or 0),
-            extra={k: v for k, v in value.items() if k not in known})
+        kw = {attr: (dict(value.get(k) or {}) if k == 'origin'
+                     else int(value.get(k) or 0) if k in _OUTBOX_INTS else value.get(k))
+              for attr, k in _OUTBOX_FIELDS}
+        return cls(**kw, extra={k: v for k, v in value.items() if k not in _OUTBOX_KNOWN})
 
     def view(self, thread_title: str = '') -> dict[str, Any]:
-        """The contract ``OutboxItemView`` projection."""
-        return _rust('channels.model.outbox_item_view', {
-            'record': self.to_record(), 'thread_title': thread_title,
-        })['view']
+        return _rust('channels.model.outbox_item_view', {'record': self.to_record(), 'thread_title': thread_title})['view']
 
 
 def approval_code(item_id: str) -> str:
@@ -384,15 +345,13 @@ def session_owns_status(account: dict[str, Any] | None) -> bool:
 
 
 __all__ = [
-    'ACCOUNT_STATES', 'ACTIVE_OUTBOX_STATES', 'BRIDGE_CONTRACT', 'CHANGE_KINDS', 'CHANNELS', 'CHANNEL_TRAITS',
-    'CONFIGURABLE_MODES', 'CONTRACT', 'ChannelChange', 'ChannelError', 'ChannelEvent', 'ChannelMedia',
-    'DEFAULT_MODE_BY_KIND', 'DEFAULT_REPLY_POLICY', 'DISCLOSURE_LABEL',
-    'EVENT_DISPOSITIONS', 'GITHUB', 'LIMITS', 'MEDIA_KINDS', 'MEDIA_STATES', 'NAMESPACE',
-    'OUTBOX_MARKER_FIELD', 'BOT_CHANNELS', 'QQ', 'SENDER_KINDS', 'WECHAT', 'WECOM',
-    'OUTBOX_STATES', 'OutboxItem', 'PROVIDER_LIMITS', 'QUOTED_ATTACHMENT_KINDS', 'QUOTES', 'QuotedAttachment',
-    'QuotedMessage', 'REPLY_POLICIES', 'SESSION_REPORTED_STATES',
-    'TERMINAL_OUTBOX_STATES', 'THREAD_KINDS', 'THREAD_MODES', 'TOOLS', 'TOOL_CONTENT_ARGUMENTS', 'TOOL_NAMES',
-    'ThreadKey',
+    'ACCOUNT_STATES', 'ACTIVE_OUTBOX_STATES', 'ASSISTANT', 'BOT_CHANNELS', 'BRIDGE_CONTRACT', 'CHANGE_KINDS',
+    'CHANNELS', 'CHANNEL_TRAITS', 'CONFIGURABLE_MODES', 'CONTRACT', 'ChannelChange', 'ChannelError', 'ChannelEvent',
+    'ChannelMedia', 'DEFAULT_MODE_BY_KIND', 'DEFAULT_REPLY_POLICY', 'DISCLOSURE_LABEL', 'DX_ATTACHMENTS',
+    'EVENT_DISPOSITIONS', 'GITHUB', 'LIMITS', 'MEDIA_KINDS', 'MEDIA_STATES', 'NAMESPACE', 'OUTBOX_AUTHORITIES',
+    'OUTBOX_MARKER_FIELD', 'OUTBOX_STATES', 'OWNER_NOTE_MAX_CHARS', 'OutboxItem', 'PROVIDER_LIMITS', 'QQ',
+    'QUOTED_ATTACHMENT_KINDS', 'QUOTES', 'QuotedAttachment', 'QuotedMessage', 'REPLY_POLICIES', 'SENDER_KINDS',
+    'SESSION_REPORTED_STATES', 'TERMINAL_OUTBOX_STATES', 'THREAD_KINDS', 'THREAD_MODES', 'TOOLS',
+    'TOOL_CONTENT_ARGUMENTS', 'TOOL_NAMES', 'ThreadKey', 'WECHAT', 'WECOM', 'approval_code',
     'external_id_after', 'order_key', 'parse_event_id', 'require_external_id', 'session_owns_status',
-    'DX_ATTACHMENTS', 'ASSISTANT', 'OUTBOX_AUTHORITIES', 'OWNER_NOTE_MAX_CHARS', 'approval_code',
 ]

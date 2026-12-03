@@ -42,12 +42,15 @@ tables are the most complete public mapping:
 | emph | 32 | `ooo-emphasis-teeter` | Teeter |
 | exit | 10 | `ooo-exit-fade-out` | Fade |
 
-### python-pptx
+### Native OOXML writer
 
-python-pptx has no API for transitions or timing. Tofu builds the elements
-with lxml on each slide's `_element` before `Presentation.save()`. They go
-into the slide part, and package QA validates the result. Shape ids come from
-`shape.shape_id`, so animation targets always name real `p:cNvPr/@id` values.
+The deck is written by `packages/tofu-media-studio` (`slides_export_pptx`),
+not by python-pptx. It emits transitions, timing and `bldP` builds into the
+same slide part during package construction; `lib/slides/export_pptx.py` is
+the thin Python bridge for asset materialisation, font subsetting and atomic
+publication. Shape ids are allocated by the Rust writer and recorded per
+element, so animation targets always name real `p:cNvPr/@id` values. Package
+QA validates the written archive before it replaces the deliverable.
 
 ## How viewers render it
 

@@ -3,8 +3,9 @@
 ## Scope
 
 This package is the slide-deck production recipe: the PPTD YAML DSL (single
-source of truth), the HTML/PNG preview renderers, the native PPTX exporter,
-and the nine-stage checkpointed pipeline. Shared durable stage, recovery, and
+source of truth), the HTML/PNG preview renderers, the thin Python bridge to
+the native PPTX exporter in `packages/tofu-media-studio`
+(`slides_export_pptx`), and the nine-stage checkpointed pipeline. Shared durable stage, recovery, and
 publication behavior lives in `lib/production/`; theme/font/design-bible
 governance lives in `lib/design_sys/`. Read `docs/modules/production.md`
 first; the domain owner doc is `docs/modules/ingest_media.md` §4.2 and the
@@ -30,7 +31,8 @@ model-facing format contract is `guide/PPTD_CHEATSHEET.md`.
 - Visual repairs use `visual_repair.py` to recover the original YAML/preview
   pair after interruption. A candidate passes page layout and pixel review,
   then whole-deck coherence, before adoption; known major/blocker findings
-  prevent export. Native export is atomic and requires `pptx_qa.py` package QA.
+  prevent export. Native export is atomic, is written by the Rust
+  `slides_export_pptx` owner, and requires `pptx_qa.py` package QA.
   `review_context.py` projects the effective outline and cited excerpts for
   shared visual QA; plan text is never evidence. Review/cache/repair use the
   same context, including owner-approved outline revisions.

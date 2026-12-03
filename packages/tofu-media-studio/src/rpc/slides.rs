@@ -9,9 +9,9 @@ use crate::rpc::{
     arr_slice, bool_field, f64_field, i64_field, str_field, str_field_or, string_vec, usize_field,
 };
 use crate::slides::{
-    author, components, contracts, coverage, creative_plan, export_helpers, import_pptx, layout_qa,
-    material, motion, patch, pptd, pptx_qa, recipe, render_html, review_context, richtext,
-    theme_ops,
+    author, components, contracts, coverage, creative_plan, export_helpers, export_pptx,
+    import_pptx, layout_qa, material, motion, patch, pptd, pptx_qa, recipe, render_html,
+    review_context, richtext, theme_ops,
 };
 
 fn string_map(payload: &Value, key: &str) -> HashMap<String, String> {
@@ -854,6 +854,7 @@ pub(super) fn dispatch(op: &str, payload: &Value) -> Option<RpcResult<Value>> {
                 str_field(payload, "chart_font"),
             ))
         }
+        "slides_export_pptx" => export_pptx::write_pptx_package(payload),
 
         // ── pptx_qa ──
         "slides_pptx_qa_inspect" => {

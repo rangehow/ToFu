@@ -518,6 +518,7 @@ pub fn process_changes_page(
             "head": head,
             "headCursor": head_cursor,
             "reason": reason,
+            "resetFrame": build_reset_required_frame(conversation_id, &head_cursor, &reason),
         }));
     }
 
@@ -678,6 +679,115 @@ pub fn build_tool_effect_inspection_envelope(
     })
 }
 
+/// Validate snapshot params and plan `project_representation_kwargs` for `ConversationSyncService.snapshot`.
+pub fn plan_snapshot_read(
+    segment_payload: &str,
+    tool_payload: &str,
+    provider_replay_payload: &str,
+    turn_limit: Option<i64>,
+    owner_cache_scope: Option<&str>,
+) -> Result<Value, String> {
+    validate_snapshot_params(
+        segment_payload,
+        tool_payload,
+        provider_replay_payload,
+        turn_limit,
+    )?;
+    let use_refs = segment_payload == "refs";
+    let kwargs = if use_refs {
+        let mut m = Map::new();
+        if tool_payload == "lazy" {
+            m.insert("lazy_tool_results".to_owned(), Value::Bool(true));
+        }
+        if provider_replay_payload == "none" {
+            m.insert(
+                "provider_replay".to_owned(),
+                Value::String("none".to_owned()),
+            );
+        }
+        if let Some(scope) = owner_cache_scope {
+            m.insert(
+                "owner_cache_scope".to_owned(),
+                Value::String(scope.to_owned()),
+            );
+        }
+        Value::Object(m)
+    } else {
+        Value::Null
+    };
+    Ok(json!({
+        "useRefs": use_refs,
+        "projectKwargs": kwargs,
+    }))
+}
+
+/// Decide streaming-head read retry/staleness for `round_directory` and `turn_page`.
+pub fn decide_head_read_retry(
+    stored: &Map<String, Value>,
+    expected_sync_sequence: i64,
+    has_position: bool,
+    is_round_directory: bool,
+    attempt_index: usize,
+    max_attempts: usize,
+) -> Value {
+    let stale = stored.get("stale") == Some(&Value::Bool(true));
+    if !stale {
+        return json!({"action": "done"});
+    }
+    let head_key = if is_round_directory {
+        "syncSeq"
+    } else {
+        "syncSequence"
+    };
+    let head = stored.get(head_key).and_then(Value::as_i64).unwrap_or(0);
+    if is_round_directory {
+        if head < expected_sync_sequence || attempt_index + 1 >= max_attempts {
+            json!({"action": "done"})
+        } else {
+            json!({"action": "retry", "nextSequence": head})
+        }
+    } else if head < expected_sync_sequence {
+        if has_position {
+            json!({"action": "stale", "syncSequence": Value::Null, "reason": "cursor_invalid"})
+        } else {
+            json!({"action": "stale", "syncSequence": head, "reason": Value::Null})
+        }
+    } else if attempt_index + 1 >= max_attempts {
+        json!({"action": "stale", "syncSequence": head, "reason": Value::Null})
+    } else {
+        json!({"action": "retry", "nextSequence": head})
+    }
+}
+
+/// Validate `_SharedSnapshotAuthority.representation` request parameters.
+pub fn validate_snapshot_view_request(
+    name: &str,
+    has_projector: bool,
+    has_kwargs: bool,
+) -> Result<bool, String> {
+    if name == "full" {
+        if has_projector || has_kwargs {
+            return Err("The full snapshot representation is authoritative".to_owned());
+        }
+        return Ok(true);
+    }
+    if name.is_empty() || !has_projector {
+        return Err("A derived snapshot representation requires a projector".to_owned());
+    }
+    Ok(false)
+}
+
+/// Validate `changes` payload parameters in one call.
+pub fn validate_changes_params(
+    diagnostic_payload: &str,
+    provider_replay_payload: &str,
+) -> Result<(), String> {
+    if diagnostic_payload != "full" && diagnostic_payload != "none" {
+        return Err("Invalid conversation diagnostic payload".to_owned());
+    }
+    require_provider_replay_payload(provider_replay_payload, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,5 +855,45 @@ mod tests {
         );
         assert_eq!(env["contract"], "tofu.conversation-sync.turn-read/v1");
         assert_eq!(env["turn"]["presentationId"], "t-42");
+    }
+
+    #[test]
+    fn snapshot_plan_head_retry_and_view_validation_work() {
+        let plan = plan_snapshot_read("refs", "lazy", "none", Some(10), Some("scope1")).unwrap();
+        assert_eq!(plan["useRefs"], true);
+        assert_eq!(plan["projectKwargs"]["lazy_tool_results"], true);
+        assert_eq!(plan["projectKwargs"]["provider_replay"], "none");
+        assert_eq!(plan["projectKwargs"]["owner_cache_scope"], "scope1");
+
+        let retry = decide_head_read_retry(
+            json!({"stale": true, "syncSequence": 9})
+                .as_object()
+                .unwrap(),
+            5,
+            true,
+            false,
+            0,
+            4,
+        );
+        assert_eq!(retry["action"], "retry");
+        assert_eq!(retry["nextSequence"], 9);
+
+        let stale = decide_head_read_retry(
+            json!({"stale": true, "syncSequence": 3})
+                .as_object()
+                .unwrap(),
+            5,
+            true,
+            false,
+            0,
+            4,
+        );
+        assert_eq!(stale["action"], "stale");
+        assert_eq!(stale["reason"], "cursor_invalid");
+
+        assert!(validate_snapshot_view_request("full", false, false).unwrap());
+        assert!(validate_snapshot_view_request("full", true, false).is_err());
+        assert!(!validate_snapshot_view_request("refs", true, false).unwrap());
+        assert!(validate_changes_params("bad", "full").is_err());
     }
 }

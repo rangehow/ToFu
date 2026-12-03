@@ -657,22 +657,25 @@ def test_coordinator_status_read_wedge_is_reaped_within_one_silence_threshold(
 def test_task_waiting_on_a_claimed_device_command_not_reaped(reaper_env, put_task):
     from lib.desktop import bridge
     from lib.tasks_pkg.explained_wait import device_wait
-    now = time.time()
-    stale = now - 400
+    bridge.reset_state()
+    stale = time.time() - 400
     task = _mk_task('device-wait-1', _t_last_event=stale, _dispatch_heartbeat=stale,
                     created_at=stale)
+    bridge.register_agent('dev-1', {'name': 'dev',
+                                    'active_command_ids': ['cmd-reaper-1']},
+                          user_id='1')
+    bridge.enqueue_desktop_command('desktop_system_info', {},
+                                   target_agent_id='dev-1', user_id='1',
+                                   cmd_id='cmd-reaper-1')
+    bridge.take_pending_commands(agent_id='dev-1', user_id='1')
     cmd = {'id': 'cmd-reaper-1', 'user_id': '1', 'claimed_agent_id': 'dev-1'}
-    bridge.command_queue['cmd-reaper-1'] = cmd
-    bridge._agents['dev-1'] = {'agent_id': 'dev-1', 'user_id': '1', 'last_seen': now,
-                               'active_command_ids': {'cmd-reaper-1'}}
     try:
         with device_wait(task, cmd):
             put_task(task)
             assert _reap() == 0, 'a claimed command on a connected device is not a wedge'
             assert _get('device-wait-1')['status'] == 'running'
     finally:
-        bridge.command_queue.pop('cmd-reaper-1', None)
-        bridge._agents.pop('dev-1', None)
+        bridge.reset_state()
 
 
 def test_unclaimed_device_command_stays_reapable(reaper_env, put_task):

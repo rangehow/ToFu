@@ -171,9 +171,71 @@ pub fn build_fetch_command_params(
     params
 }
 
+pub fn is_completed_transfer(transfer: Option<&Value>, result: &Value) -> bool {
+    let Some(tid) = transfer
+        .and_then(Value::as_object)
+        .and_then(|t| t.get("transferId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Some(res) = result.as_object() else {
+        return false;
+    };
+    res.get("location").and_then(Value::as_str) == Some("server_staging")
+        && res.get("transferId").and_then(Value::as_str) == Some(tid)
+}
+
+pub fn classify_content_outcome(result: &Value, content: &Value) -> Value {
+    let (status, retry_after) = browser_fetch_document_http(result);
+    let mut kind = match status {
+        None => "unknown",
+        Some(s) if (200..300).contains(&s) => "ok",
+        Some(_) => "http_error",
+    };
+    let cstatus = content.get("status").and_then(Value::as_str).unwrap_or("");
+    let has_text = content
+        .get("content")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let has_records = content
+        .get("records")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let render_body = matches!(cstatus, "ok" | "partial") && (has_text || has_records);
+    if !render_body && kind == "ok" {
+        kind = "empty";
+    }
+    json!({
+        "kind": kind,
+        "status": status,
+        "retry_after": retry_after,
+        "render_body": render_body,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_classify_content_and_completed_transfer() {
+        assert!(is_completed_transfer(
+            Some(&json!({"transferId": "t1"})),
+            &json!({"location": "server_staging", "transferId": "t1"})
+        ));
+        assert!(!is_completed_transfer(
+            Some(&json!({"transferId": "t1"})),
+            &json!({"location": "server_staging", "transferId": "t2"})
+        ));
+        let out = classify_content_outcome(
+            &json!({"url": "https://a.test/x", "mainDocument": {"status": 200}}),
+            &json!({"status": "ok", "content": "", "records": []}),
+        );
+        assert_eq!(out["kind"], "empty");
+        assert_eq!(out["render_body"], false);
+    }
 
     #[test]
     fn test_document_http_receipt() {

@@ -942,6 +942,40 @@ pub fn inventory_network_evidence(
     })
 }
 
+pub fn project_business_records(receipt: &Value, limit: Option<&Value>) -> Vec<Value> {
+    let lim = match limit {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(30),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(30),
+        _ => 30,
+    }
+    .clamp(1, 100) as usize;
+    let Some(records) = receipt.get("records").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    records
+        .iter()
+        .take(lim)
+        .map(|r| {
+            let fields = r
+                .get("fields")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let id = fields
+                .get("id")
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new()));
+            json!({
+                "id": id,
+                "title": r.get("title").cloned().unwrap_or_else(|| Value::String(String::new())),
+                "url": r.get("url").cloned().unwrap_or_else(|| Value::String(String::new())),
+                "snippet": r.get("snippet").cloned().unwrap_or_else(|| Value::String(String::new())),
+                "metadata": Value::Object(fields),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,5 +999,16 @@ mod tests {
         let rendered = render_shape(Some(&Value::Object(shape)));
         assert!(rendered.contains("$.items=array(1)"));
         assert!(rendered.contains("$.items[0].title=string"));
+        let projected = project_business_records(
+            &json!({"records": [{
+                "id": "r1",
+                "title": "Hello",
+                "fields": {"id": "r1", "score": 9}
+            }]}),
+            None,
+        );
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0]["id"], "r1");
+        assert_eq!(projected[0]["metadata"]["score"], 9);
     }
 }

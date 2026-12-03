@@ -461,7 +461,7 @@ pub(crate) async fn delete_knowledge_document_and_files(
     Ok(true)
 }
 
-fn video_analysis_enabled() -> bool {
+pub(crate) fn video_analysis_enabled() -> bool {
     let raw = std::env::var("TOFU_VIDEO_ANALYSIS").unwrap_or_else(|_| "1".to_owned());
     !matches!(
         raw.trim().to_ascii_lowercase().as_str(),
@@ -799,16 +799,6 @@ pub(crate) async fn handle(
             .ok()
             .flatten();
 
-            // Live `processing` rows require OS PID owner_state reconciliation in Python.
-            if rec
-                .as_ref()
-                .and_then(|r| r.get("status"))
-                .and_then(Value::as_str)
-                == Some("processing")
-            {
-                return None;
-            }
-
             let doc = match fetch_doc_metadata(routes, owner_id, &video_id).await {
                 Ok(d) => d,
                 Err(err) => {
@@ -842,16 +832,19 @@ pub(crate) async fn handle(
                 let rec_status = rec_map.get("status").and_then(Value::as_str);
                 let att_status = att.get("status").and_then(Value::as_str);
                 if rec_status == Some("failed") && att_status == Some("processing") {
-                    // Needs `mark_failed` write reconciliation in Python.
-                    return None;
-                }
-                rec_map.insert("attachment".to_owned(), Value::Object(att.clone()));
-                if matches!(att_status, Some("ready" | "failed")) {
-                    if let Some(s) = att.get("status") {
-                        rec_map.insert("status".to_owned(), s.clone());
-                    }
-                    for (k, v) in att {
-                        rec_map.insert(k, v);
+                    // Reconcile stale processing attachment with failed local status.
+                    let mut att_fixed = att.clone();
+                    att_fixed.insert("status".to_owned(), Value::String("failed".to_owned()));
+                    rec_map.insert("attachment".to_owned(), Value::Object(att_fixed));
+                } else {
+                    rec_map.insert("attachment".to_owned(), Value::Object(att.clone()));
+                    if matches!(att_status, Some("ready" | "failed")) {
+                        if let Some(s) = att.get("status") {
+                            rec_map.insert("status".to_owned(), s.clone());
+                        }
+                        for (k, v) in att {
+                            rec_map.insert(k, v);
+                        }
                     }
                 }
             }

@@ -7,24 +7,13 @@ from typing import TypeVar
 
 from lib.orchestration.errors import OrchestrationServiceError
 
-
 _ResultT = TypeVar('_ResultT')
 _ErrorT = TypeVar('_ErrorT', bound=OrchestrationServiceError)
 
 
 def orchestration_dependency_call(
-    callback: Callable[[], _ResultT],
-    *,
-    error_type: type[_ErrorT],
-    message: str,
+    callback: Callable[[], _ResultT], *, error_type: type[_ErrorT], message: str,
 ) -> _ResultT:
-    """Translate dependency failures without hiding service/programmer bugs.
-
-    Existing application errors retain their identity. Only the injected
-    dependency invocation belongs inside this boundary; validation and result
-    projection must stay outside so their defects are never mislabeled as
-    repository or persistence outages.
-    """
     try:
         return callback()
     except OrchestrationServiceError:

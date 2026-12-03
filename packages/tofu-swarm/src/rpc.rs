@@ -27,6 +27,19 @@ use crate::execution::{
     validate_resumable_rows, validate_retained_assignment_context, validate_run_result_record,
     ExecutionAccountingEngine, ProgressBeaconState,
 };
+use crate::lifecycle_core::{
+    build_active_swarm_summary, build_admit_handoff_payload, build_rebind_continue_payload,
+    build_rebuild_tool_cfg, build_retained_manage_error, build_retained_read_result,
+    build_rollback_config, build_run_identity, build_startup_execution_parent,
+    check_dispose_run_receipt, check_sql_scope_match, check_sql_session_current,
+    check_terminated_recovery_allowed, classify_retirement_outcome, diff_mailbox_messages,
+    extract_session_owner_task, format_failure_signature, format_surviving_command_error,
+    normalize_prune_entry_limit, normalize_timeout, plan_inject_messages, plan_retire_previous_run,
+    plan_stage_tool_results, plan_stop_swarm_agent, project_continuation_header,
+    retired_aliases_to_prune, scan_snapshot_turn_page, stamp_turn_projection,
+    summarize_autocontinue_updates, validate_agent_state_row, validate_continue_tool_receipt,
+    validate_rebind_continue_response, validate_recover_session_row,
+};
 use crate::messages::{
     apply_launch_outcome, build_retained_receipt, check_retained_owned_session, classify_launch,
     decode_mailbox, format_message_service_read, html_escape, idle_coordinator_action,
@@ -41,6 +54,16 @@ use crate::messages::{
     retained_validate_record, run_msg_submit_transition, run_msg_validate_target_session,
     team_guidance, team_message_key, uuid5_url, validate_message, validate_message_service_args,
     validate_retained_message_args, MessageLimits, ResidentReceiptsStore,
+};
+use crate::orchestrator_core::{
+    build_agent_start_event, build_artifact_hint, build_assignment_context,
+    build_await_completed_payloads, build_await_pending_input_response, build_named_swarm_error,
+    build_parent_task_proxy, build_retained_proxy_parent, build_role_policy, build_spawning_event,
+    check_idle_timeout_trigger, check_session_matches_task, compute_checkpoint_state,
+    evaluate_delivery_settled, evaluate_wait_covers_pending, filter_by_name_maps,
+    format_artifact_tool_reply, format_message_error_result, normalize_master_limits,
+    normalize_terminal_status, plan_invocation_event, plan_rehydrate_surviving_candidates,
+    plan_run_one_step, prepare_agent_tools, settle_invocation_outcome, validate_assignment_specs,
 };
 use crate::presentation::{
     bounded_browser_tool_call, bounded_browser_tool_timeline, bounded_timeline_call,
@@ -206,6 +229,8 @@ impl RpcState {
             "messages" => self.dispatch_messages(payload),
             "recovery" => self.dispatch_recovery(payload),
             "execution" => self.dispatch_execution(payload),
+            "orchestrator" => self.dispatch_orchestrator(payload),
+            "lifecycle" => self.dispatch_lifecycle(payload),
             other => Err(format!("unknown op: {other}")),
         }
     }
@@ -2532,6 +2557,461 @@ impl RpcState {
             other => Err(format!("unknown execution action: {other}")),
         }
     }
+
+    fn dispatch_orchestrator(&mut self, payload: &Value) -> Result<Value, String> {
+        match req_str(payload, "action")? {
+            "validate_assignment_specs" => {
+                let specs = val_slice(payload, "specs");
+                match validate_assignment_specs(&specs) {
+                    Ok(()) => Ok(json!({"ok": true})),
+                    Err(msg) => Ok(json!({"ok": false, "message": msg})),
+                }
+            }
+            "filter_by_name_maps" => {
+                let carrier = map_field(payload, "carrier");
+                let selected = str_set(payload, "selected");
+                Ok(Value::Object(filter_by_name_maps(&carrier, &selected)))
+            }
+            "build_assignment_context" => {
+                let policy_config = map_field(payload, "policy_config");
+                let conv_tool_policy = map_field(payload, "conv_tool_policy");
+                let tools = val_slice(payload, "tools");
+                let tool_names = str_vec(payload, "tool_names");
+                let model = str_or(payload, "model", "");
+                let project_path = str_or(payload, "project_path", "");
+                let thinking_enabled = payload.get("thinking_enabled").unwrap_or(&Value::Null);
+                let principal = payload.get("principal").cloned().unwrap_or(Value::Null);
+                let tenant_id = payload.get("tenant_id").cloned().unwrap_or(Value::Null);
+                let execution_context = payload
+                    .get("execution_context")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let parent_task_id = str_or(payload, "parent_task_id", "");
+                let parent_conversation_id = str_or(payload, "parent_conversation_id", "");
+                let parent_turn_id = str_or(payload, "parent_turn_id", "");
+                let parent_attempt_id = str_or(payload, "parent_attempt_id", "");
+                let transient_runtime = bool_or(payload, "transient_runtime", false);
+                let requirement_source = payload
+                    .get("requirement_source")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                match build_assignment_context(
+                    &policy_config,
+                    &conv_tool_policy,
+                    tools,
+                    &tool_names,
+                    model,
+                    project_path,
+                    thinking_enabled,
+                    principal,
+                    tenant_id,
+                    execution_context,
+                    parent_task_id,
+                    parent_conversation_id,
+                    parent_turn_id,
+                    parent_attempt_id,
+                    transient_runtime,
+                    requirement_source,
+                ) {
+                    Ok(ctx) => Ok(json!({"ok": true, "context": ctx})),
+                    Err(msg) => Ok(json!({"ok": false, "message": msg})),
+                }
+            }
+            "build_retained_proxy_parent" => {
+                let context = map_field(payload, "context");
+                let owner = i64_or(payload, "owner", 0);
+                let principal_tenant = opt_str(payload, "principal_tenant");
+                let principal_payload = payload.get("principal_payload").unwrap_or(&Value::Null);
+                let session_owner = i64_or(payload, "session_owner", 0);
+                let session_tenant = str_or(payload, "session_tenant", "");
+                let session_conv_id = str_or(payload, "session_conv_id", "");
+                let session_multi_agent = str_or(payload, "session_multi_agent", "");
+                match build_retained_proxy_parent(
+                    &context,
+                    owner,
+                    principal_tenant,
+                    principal_payload,
+                    session_owner,
+                    session_tenant,
+                    session_conv_id,
+                    session_multi_agent,
+                ) {
+                    Ok(parent) => Ok(json!({"ok": true, "parent": parent})),
+                    Err(msg) => Ok(json!({"ok": false, "message": msg})),
+                }
+            }
+            "normalize_master_limits" => Ok(normalize_master_limits(
+                payload.get("max_parallel"),
+                payload.get("max_retries"),
+                i64_or(payload, "parallel_ceiling", 8),
+                i64_or(payload, "retry_ceiling", 1),
+            )),
+            "build_parent_task_proxy" => Ok(build_parent_task_proxy(
+                str_or(payload, "task_id", ""),
+                str_or(payload, "conv_id", ""),
+                payload.get("user_id").unwrap_or(&Value::Null),
+                str_or(payload, "model", ""),
+                payload.get("parent_task_meta").unwrap_or(&Value::Null),
+                &map_field(payload, "parent_config"),
+                &map_field(payload, "execution_context"),
+            )),
+            "build_agent_start_event" => Ok(build_agent_start_event(
+                str_or(payload, "spec_id", ""),
+                str_or(payload, "role", ""),
+                str_or(payload, "objective", ""),
+                str_or(payload, "model", ""),
+            )),
+            "build_spawning_event" => Ok(build_spawning_event(
+                opt_str(payload, "swarm_key"),
+                val_slice(payload, "agents"),
+                bool_or(payload, "rehydrate", false),
+                usize_or(payload, "preloaded", 0),
+            )),
+            "normalize_terminal_status" => Ok(json!(normalize_terminal_status(
+                str_or(payload, "status", ""),
+                str_or(payload, "error_message", ""),
+            ))),
+            "build_await_pending_input_response" => Ok(build_await_pending_input_response(
+                str_vec(payload, "remaining_ids"),
+                str_vec(payload, "unknown"),
+                str_or(payload, "mode", "any"),
+            )),
+            "build_await_completed_payloads" => Ok(Value::Array(build_await_completed_payloads(
+                &str_vec(payload, "completed_ids"),
+                &map_field(payload, "entries"),
+                &map_field(payload, "recovered_partial_outputs"),
+            ))),
+            "plan_rehydrate_surviving_candidates" => {
+                Ok(json!(plan_rehydrate_surviving_candidates(
+                    &val_slice(payload, "specs"),
+                    &val_slice(payload, "persisted_agents"),
+                    bool_or(payload, "resume_parent_stop", false),
+                )))
+            }
+            "evaluate_wait_covers_pending" => Ok(json!(evaluate_wait_covers_pending(
+                &str_vec(payload, "ids"),
+                bool_or(payload, "has_on_settled", false),
+                bool_or(payload, "terminated", false),
+                bool_or(payload, "aborted", false),
+                bool_or(payload, "restart_suspended", false),
+                bool_or(payload, "stop_stalled", false),
+                &str_vec(payload, "required_spec_ids"),
+                &str_set(payload, "result_ids"),
+            ))),
+            "evaluate_delivery_settled" => Ok(json!(evaluate_delivery_settled(
+                &str_vec(payload, "required_spec_ids"),
+                &str_set(payload, "result_ids"),
+            ))),
+            "build_role_policy" => Ok(json!(build_role_policy(
+                str_or(payload, "base_suffix", ""),
+                str_or(payload, "role", ""),
+                bool_or(payload, "is_retained", false),
+                bool_or(payload, "is_read_only", false),
+            ))),
+            "build_artifact_hint" => Ok(json!(build_artifact_hint(&str_vec(payload, "keys")))),
+            "prepare_agent_tools" => {
+                let art_tools = payload
+                    .get("artifact_tools")
+                    .and_then(Value::as_array)
+                    .cloned();
+                let retained = payload.get("retained_selected").and_then(|v| {
+                    v.as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                });
+                Ok(Value::Array(prepare_agent_tools(
+                    val_slice(payload, "tools"),
+                    art_tools,
+                    retained,
+                )))
+            }
+            "plan_invocation_event" => Ok(plan_invocation_event(
+                payload.get("event").unwrap_or(&Value::Null),
+                i64_or(payload, "round_offset", 0),
+                i64_or(payload, "current_rounds", 0),
+                str_or(payload, "current_card_phase", ""),
+                str_or(payload, "current_model", ""),
+                str_or(payload, "child_model", ""),
+            )),
+            "compute_checkpoint_state" => Ok(compute_checkpoint_state(
+                payload.get("child_meta").unwrap_or(&Value::Null),
+                i64_or(payload, "round_offset", 0),
+                i64_or(payload, "rounds", 0),
+                payload.get("usage").unwrap_or(&Value::Null),
+            )),
+            "settle_invocation_outcome" => Ok(settle_invocation_outcome(
+                opt_str(payload, "verdict_status"),
+                bool_or(payload, "verdict_is_content_filter", false),
+                payload.get("exc_info").filter(|v| !v.is_null()),
+                payload.get("child_meta").unwrap_or(&Value::Null),
+                payload.get("usage").unwrap_or(&Value::Null),
+                bool_or(payload, "has_child", false),
+                bool_or(payload, "swarm_parent_stopped", false),
+                str_or(payload, "current_checkpoint_phase", "ready"),
+            )),
+            "format_artifact_tool_reply" => Ok(json!(format_artifact_tool_reply(
+                str_or(payload, "kind", ""),
+                str_or(payload, "key", ""),
+                i64_or(payload, "content_len", 0),
+                &str_vec(payload, "available"),
+                str_or(payload, "tag", ""),
+                bool_or(payload, "quote_key_in_err", false),
+            ))),
+            "plan_run_one_step" => Ok(plan_run_one_step(
+                i64_or(payload, "attempt", 0),
+                i64_or(payload, "effective_retries", 0),
+                bool_or(payload, "invocation_owned", false),
+                str_or(payload, "status", ""),
+                str_or(payload, "error_message", ""),
+                bool_or(payload, "aborted", false),
+                bool_or(payload, "is_aborted_exc", false),
+            )),
+            "build_named_swarm_error" => Ok(json!(build_named_swarm_error(
+                str_or(payload, "kind", ""),
+                payload.get("params").unwrap_or(&Value::Null),
+            ))),
+            "check_session_matches_task" => Ok(json!(check_session_matches_task(
+                i64_or(payload, "session_user_id", -1),
+                i64_or(payload, "task_user_id", -2),
+                str_or(payload, "session_conv_id", ""),
+                str_or(payload, "task_conv_id", ""),
+                str_or(payload, "session_task_id", ""),
+                str_or(payload, "task_id", ""),
+                str_or(payload, "session_tenant_scope", ""),
+                str_or(payload, "task_tenant_scope", ""),
+            ))),
+            "check_idle_timeout_trigger" => Ok(json!(check_idle_timeout_trigger(
+                &str_vec(payload, "ids_in"),
+                payload.get("result").unwrap_or(&Value::Null),
+            ))),
+            "format_message_error_result" => Ok(json!(format_message_error_result(
+                &map_field(payload, "result"),
+                str_or(payload, "next_action", ""),
+            ))),
+            other => Err(format!("unknown orchestrator action: {other}")),
+        }
+    }
+
+    fn dispatch_lifecycle(&mut self, payload: &Value) -> Result<Value, String> {
+        match req_str(payload, "action")? {
+            "normalize_timeout" => Ok(json!(normalize_timeout(
+                payload.get("raw"),
+                f64_or(payload, "default", 2.0),
+            ))),
+            "retired_aliases_to_prune" => Ok(json!(retired_aliases_to_prune(
+                &map_field(payload, "aliases"),
+                &str_set(payload, "active_keys"),
+                usize_or(payload, "cap", 8),
+            ))),
+            "build_active_swarm_summary" => Ok(build_active_swarm_summary(
+                str_or(payload, "swarm_key", ""),
+                str_or(payload, "swarm_id", ""),
+                str_or(payload, "conv_id", ""),
+                val_slice(payload, "agents"),
+                &map_field(payload, "messages"),
+                payload.get("created_at").unwrap_or(&Value::Null),
+            )),
+            "plan_retire_previous_run" => Ok(plan_retire_previous_run(
+                str_or(payload, "swarm_run_id", ""),
+                payload.get("header").unwrap_or(&Value::Null),
+                payload.get("identity").filter(|v| !v.is_null()),
+                payload.get("previous_identity").filter(|v| !v.is_null()),
+            )),
+            "plan_stop_swarm_agent" => Ok(plan_stop_swarm_agent(
+                bool_or(payload, "has_session", false),
+                str_or(payload, "status", ""),
+                bool_or(payload, "kill_ok", false),
+            )),
+            "extract_session_owner_task" => Ok(json!(extract_session_owner_task(
+                payload.get("sess").unwrap_or(&Value::Null),
+            ))),
+            "check_terminated_recovery_allowed" => Ok(json!(check_terminated_recovery_allowed(
+                payload.get("sess").unwrap_or(&Value::Null),
+            ))),
+            "build_rebuild_tool_cfg" => Ok(build_rebuild_tool_cfg(
+                payload.get("config").unwrap_or(&Value::Null),
+            )),
+            "validate_continue_tool_receipt" => {
+                match validate_continue_tool_receipt(
+                    payload.get("names"),
+                    &map_field(payload, "renamed"),
+                ) {
+                    Ok(names) => Ok(json!({"ok": true, "names": names})),
+                    Err(msg) => Ok(json!({"ok": false, "message": msg})),
+                }
+            }
+            "build_rollback_config" => Ok(build_rollback_config(
+                payload.get("sess_config").unwrap_or(&Value::Null),
+                str_or(payload, "attempt_id", ""),
+                str_or(payload, "task_id", ""),
+            )),
+            "build_startup_execution_parent" => Ok(build_startup_execution_parent(
+                str_or(payload, "task_id", ""),
+                str_or(payload, "conv_id", ""),
+                i64_or(payload, "owner_user_id", 0),
+                payload.get("principal_tenant").unwrap_or(&Value::Null),
+                payload.get("principal_payload").unwrap_or(&Value::Null),
+                &map_field(payload, "parent_cfg"),
+                &map_field(payload, "execution_context"),
+                opt_str(payload, "worker_claim_task_id"),
+                bool_or(payload, "has_config_req_source", false),
+                payload.get("config_req_source"),
+            )),
+            "check_sql_session_current" => Ok(json!(check_sql_session_current(
+                payload.get("current").unwrap_or(&Value::Null),
+                payload.get("row").unwrap_or(&Value::Null),
+                bool_or(payload, "is_continue", false),
+                payload.get("durable_config").unwrap_or(&Value::Null),
+                i64_or(payload, "expected_epoch", 0),
+            ))),
+            "build_run_identity" => Ok(build_run_identity(
+                str_or(payload, "swarm_key", ""),
+                payload.get("row").unwrap_or(&Value::Null),
+                i64_or(payload, "owner_id", 0),
+                str_or(payload, "normalized_project_path", ""),
+            )),
+            "build_admit_handoff_payload" => Ok(build_admit_handoff_payload(
+                &map_field(payload, "identity"),
+                str_or(payload, "caller_task_id", ""),
+                payload.get("turn_id").unwrap_or(&Value::Null),
+                payload.get("attempt_id").unwrap_or(&Value::Null),
+                str_or(payload, "stage", ""),
+                bool_or(payload, "continue_binding", false),
+                i64_or(payload, "checkpoint_writer_epoch", 0),
+            )),
+            "build_rebind_continue_payload" => Ok(build_rebind_continue_payload(
+                &map_field(payload, "identity"),
+                str_or(payload, "save_mode", "continue_rebind"),
+                payload.get("expected_updated_at").unwrap_or(&Value::Null),
+                payload.get("config").unwrap_or(&Value::Null),
+                str_or(payload, "caller_task_id", ""),
+                payload.get("turn_id").unwrap_or(&Value::Null),
+                payload.get("attempt_id").unwrap_or(&Value::Null),
+                bool_or(payload, "activation_failed", false),
+                bool_or(payload, "unbound_only", false),
+            )),
+            "validate_rebind_continue_response" => {
+                match validate_rebind_continue_response(
+                    payload.get("result").unwrap_or(&Value::Null),
+                    bool_or(payload, "activation_failed", false),
+                ) {
+                    Ok(epoch) => Ok(json!({"ok": true, "epoch": epoch})),
+                    Err(msg) => Ok(json!({"ok": false, "message": msg})),
+                }
+            }
+            "validate_agent_state_row" => {
+                match validate_agent_state_row(
+                    payload.get("row").unwrap_or(&Value::Null),
+                    str_or(payload, "agent_id", ""),
+                ) {
+                    Ok(v) => Ok(json!({"ok": true, "row": v})),
+                    Err(msg) => Ok(json!({"ok": false, "message": msg})),
+                }
+            }
+            "classify_retirement_outcome" => Ok(json!(classify_retirement_outcome(
+                bool_or(payload, "is_error", false),
+                bool_or(payload, "is_storage_error", false),
+                bool_or(payload, "retryable", false),
+                str_or(payload, "code", ""),
+                payload.get("ack").unwrap_or(&Value::Null),
+            ))),
+            "check_dispose_run_receipt" => Ok(check_dispose_run_receipt(
+                payload.get("receipt").unwrap_or(&Value::Null),
+                payload.get("identity").unwrap_or(&Value::Null),
+                str_or(payload, "disposition", ""),
+            )),
+            "scan_snapshot_turn_page" => Ok(scan_snapshot_turn_page(
+                &val_slice(payload, "turns"),
+                payload.get("snapshot").unwrap_or(&Value::Null),
+                &str_set(payload, "wanted"),
+                &map_field(payload, "fallback_obs_map"),
+                usize_or(payload, "scanned", 0),
+                usize_or(payload, "max_rows", 2000),
+            )),
+            "stamp_turn_projection" => Ok(stamp_turn_projection(
+                payload.get("projection").unwrap_or(&Value::Null),
+                payload.get("snapshot").unwrap_or(&Value::Null),
+                &str_set(payload, "wanted"),
+                &map_field(payload, "fallback_obs_map"),
+            )),
+            "diff_mailbox_messages" => Ok(Value::Array(diff_mailbox_messages(
+                &val_slice(payload, "previous"),
+                &val_slice(payload, "current"),
+            ))),
+            "plan_inject_messages" => Ok(plan_inject_messages(
+                &val_slice(payload, "mailbox_messages"),
+                &val_slice(payload, "existing_messages"),
+                str_or(payload, "mailbox_key", ""),
+            )),
+            "format_failure_signature" => Ok(json!(format_failure_signature(
+                str_or(payload, "exc_type", "Exception"),
+                opt_str(payload, "code"),
+                opt_str(payload, "filename"),
+                opt_str(payload, "func_name"),
+            ))),
+            "build_retained_manage_error" => Ok(json!(build_retained_manage_error(
+                bool_or(payload, "is_storage", false),
+                str_or(payload, "message", ""),
+                bool_or(payload, "retryable", false),
+            ))),
+            "build_retained_read_result" => Ok(build_retained_read_result(
+                &map_field(payload, "outcome"),
+                str_or(payload, "agent_id", ""),
+                payload.get("operation").unwrap_or(&Value::Null),
+            )),
+            "project_continuation_header" => Ok(project_continuation_header(
+                payload.get("row").unwrap_or(&Value::Null),
+                payload
+                    .get("external_blocker")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            )),
+            "format_surviving_command_error" => Ok(json!(format_surviving_command_error(
+                bool_or(payload, "is_os_error", false),
+                str_or(payload, "exc_type", ""),
+                str_or(payload, "tool_call_id", ""),
+                payload.get("pgid").unwrap_or(&Value::Null),
+                str_or(payload, "command_repr", ""),
+            ))),
+            "summarize_autocontinue_updates" => Ok(summarize_autocontinue_updates(
+                &val_slice(payload, "updates"),
+                opt_str(payload, "expected_run_id"),
+            )),
+            "plan_stage_tool_results" => Ok(Value::Array(plan_stage_tool_results(
+                &val_slice(payload, "pending"),
+                &val_slice(payload, "payloads"),
+                str_or(payload, "expected_run_id", ""),
+                i64_or(payload, "expected_epoch", 0),
+            ))),
+            "validate_recover_session_row" => Ok(validate_recover_session_row(
+                payload.get("row").unwrap_or(&Value::Null),
+                payload.get("row_owner").and_then(Value::as_i64),
+                i64_or(payload, "owner", 0),
+                str_or(payload, "conv_id", ""),
+                str_or(payload, "task_id", ""),
+                str_or(payload, "row_tenant_scope", ""),
+                str_or(payload, "task_tenant_scope", ""),
+                str_or(payload, "swarm_run_id", ""),
+                str_or(payload, "agent_id", ""),
+            )),
+            "check_sql_scope_match" => Ok(json!(check_sql_scope_match(
+                payload.get("identity").unwrap_or(&Value::Null),
+                i64_or(payload, "owner", 0),
+                str_or(payload, "tenant", ""),
+                str_or(payload, "conv_id", ""),
+                str_or(payload, "norm_project", ""),
+            ))),
+            "normalize_prune_entry_limit" => Ok(json!(normalize_prune_entry_limit(
+                payload.get("raw"),
+                i64_or(payload, "default_limit", 512),
+                i64_or(payload, "hard_limit", 16384),
+            ))),
+            other => Err(format!("unknown lifecycle action: {other}")),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2682,6 +3162,26 @@ mod tests {
             )
             .unwrap(),
             json!("restart_checkpoint_invalid")
+        );
+
+        // orchestrator
+        assert_eq!(
+            rpc.dispatch_op(
+                "orchestrator",
+                &json!({"action": "normalize_terminal_status", "status": "completed", "error_message": "boom"})
+            )
+            .unwrap(),
+            json!("failed")
+        );
+
+        // lifecycle
+        assert_eq!(
+            rpc.dispatch_op(
+                "lifecycle",
+                &json!({"action": "plan_stop_swarm_agent", "has_session": true, "status": "running", "kill_ok": true})
+            )
+            .unwrap()["outcome"],
+            json!("stopped")
         );
     }
 }

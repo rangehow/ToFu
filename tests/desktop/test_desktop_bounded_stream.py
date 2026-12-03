@@ -7,9 +7,8 @@ pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
-def stream(monkeypatch):
-    for name in ('command_queue', '_streams', '_agents'):
-        monkeypatch.setattr(bridge, name, {})
+def stream():
+    bridge.reset_state()
     bridge.register_agent('agent', {'name': 'fixture', 'capabilities': {'exec': True}},
                           user_id='7')
     address = {'target_agent_id': 'agent', 'user_id': '7'}
@@ -17,7 +16,8 @@ def stream(monkeypatch):
         stream_limits={'bytes': 16, 'frames': 4, 'frame_bytes': 8})
     assert not error
     assert bridge.take_pending_commands(agent_id='agent', user_id='7')[0]['id'] == command_id
-    return command_id, address
+    yield command_id, address
+    bridge.reset_state()
 
 
 def upload(command_id, sequence, data='abcd', *, done=False, owner='7'):
@@ -31,16 +31,17 @@ def test_stream_drains_contiguous_frames_and_deduplicates_after_consumption(stre
     assert bridge.consume_desktop_command(command_id, **address)['frames'] == []
     assert upload(command_id, 1) == 1
     assert len(bridge.consume_desktop_command(command_id, **address)['frames']) == 2
-    assert bridge._streams[command_id]['bytes'] == 0
+    assert bridge.stream_snapshot(command_id)['bytes'] == 0
     assert upload(command_id, 2) == 0
     assert upload(command_id, 3, done=True, owner='8') == 0
     assert bridge.consume_desktop_command(command_id, **{**address, 'user_id': '8'}) is None
     assert upload(command_id, 3, done=True) == 1
     assert bridge.consume_desktop_command(command_id, **address)['stream_done']
     assert not bridge.release_desktop_command(command_id, **{**address, 'user_id': '8'})
-    assert command_id in bridge.command_queue
+    assert bridge.command_snapshot(command_id) is not None
     assert bridge.release_desktop_command(command_id, **address)
-    assert command_id not in bridge._streams and command_id not in bridge.command_queue
+    assert bridge.stream_snapshot(command_id) is None
+    assert bridge.command_snapshot(command_id) is None
 
 
 def test_stream_pressure_fails_explicitly_without_growing_or_discarding_old_bytes(stream):
@@ -48,7 +49,7 @@ def test_stream_pressure_fails_explicitly_without_growing_or_discarding_old_byte
     assert upload(command_id, 1, '12345678') == 1
     assert upload(command_id, 2, '12345678') == 1
     assert upload(command_id, 3) == 0
-    assert bridge._streams[command_id]['bytes'] == 16
+    assert bridge.stream_snapshot(command_id)['bytes'] == 16
     state = bridge.consume_desktop_command(command_id, **address)
     assert state['settled'] and 'bounds' in state['error']
     assert len(state['frames']) == 2
@@ -67,11 +68,11 @@ def test_cancellation_commands_retire_after_claim_or_expiry(stream, monkeypatch)
                                                      **address, ttl=5, fire_and_forget=True)
     assert not error
     assert any(row['id'] == command for row in bridge.take_pending_commands(agent_id='agent', user_id='7'))
-    assert command not in bridge.command_queue
+    assert bridge.command_snapshot(command) is None
     command, error = bridge.enqueue_desktop_command('paper_build_cancel', {'cmd_id': 'cancelled'},
                                                      **address, ttl=5, fire_and_forget=True)
     assert not error
     now = bridge.time.time()
     monkeypatch.setattr(bridge.time, 'time', lambda: now + 6)
     bridge.take_pending_commands(agent_id='agent', user_id='7')
-    assert command not in bridge.command_queue
+    assert bridge.command_snapshot(command) is None

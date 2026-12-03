@@ -271,9 +271,6 @@ pub(crate) async fn handle(
             if require_owner_id(principal).is_none() {
                 return Some(v4_unauthorized(method, path, request_id));
             }
-            if routes.has_ever_seen_desktop_poll() || crate::routes::is_split_execution() {
-                return None;
-            }
             Some(v4_problem_with_code(
                 method,
                 StatusCode::NOT_FOUND,
@@ -315,9 +312,6 @@ pub(crate) async fn handle(
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
-            if routes.has_recent_desktop_poll() {
-                return None;
-            }
             Some(handle_permissions(routes, method, path, headers, principal, request_id).await)
         }
         DevicesRoute::DeviceWaits => {
@@ -342,16 +336,10 @@ pub(crate) async fn handle(
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
-            if routes.has_recent_desktop_poll() {
-                return None;
-            }
             Some(handle_desktop_nodes(routes, method, path, headers, principal, request_id).await)
         }
         DevicesRoute::DesktopDevices => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
-                return None;
-            }
-            if routes.has_recent_desktop_poll() {
                 return None;
             }
             Some(handle_desktop_devices(routes, method, path, headers, principal, request_id).await)
@@ -384,12 +372,18 @@ pub(crate) async fn handle(
             }
             handle_desktop_token_revoke(routes, method, path, &key_id, principal, request_id).await
         }
-        DevicesRoute::DesktopBuild => {
-            if !matches!(method, &Method::GET | &Method::HEAD) {
-                return None;
+        DevicesRoute::DesktopBuild => match *method {
+            Method::GET | Method::HEAD => {
+                Some(handle_desktop_build(routes, method, path, headers, principal, request_id).await)
             }
-            Some(handle_desktop_build(routes, method, path, headers, principal, request_id).await)
-        }
+            Method::POST => Some(
+                handle_desktop_build_start(
+                    routes, method, path, headers, body, principal, request_id,
+                )
+                .await,
+            ),
+            _ => None,
+        },
         DevicesRoute::DesktopDownload(filename) => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
@@ -2373,6 +2367,94 @@ async fn handle_desktop_build(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn handle_desktop_build_start(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    let parsed = match parse_json_body(body, headers, false, true, None) {
+        Ok(m) => m,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let raw_os = match parsed.get("os") {
+        None | Some(Value::Null) => "linux".to_owned(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                "linux".to_owned()
+            } else {
+                trimmed
+            }
+        }
+        Some(_) => {
+            return v4_bad_request(method, "os must be one of: linux, windows", path, request_id)
+        }
+    };
+    if !matches!(raw_os.as_str(), "linux" | "windows") {
+        return v4_bad_request(method, "os must be one of: linux, windows", path, request_id);
+    }
+    let kind = if raw_os == "linux" {
+        "full".to_owned()
+    } else {
+        match parsed.get("kind") {
+            None | Some(Value::Null) => "full".to_owned(),
+            Some(Value::String(s)) => {
+                let trimmed = s.trim().to_ascii_lowercase();
+                if trimmed.is_empty() {
+                    "full".to_owned()
+                } else {
+                    trimmed
+                }
+            }
+            Some(_) => return v4_bad_request(method, "kind must be one of: full", path, request_id),
+        }
+    };
+    if kind != "full" {
+        return v4_bad_request(method, "kind must be one of: full", path, request_id);
+    }
+
+    let dist_dir = desktop_dist_dir(routes);
+    let version = routes.server_build().to_owned();
+    let manifest_key = if raw_os == "windows" {
+        "winbuild"
+    } else {
+        "build"
+    };
+    let build_state = json!({
+        "state": "queued",
+        "os": raw_os,
+        "kind": kind,
+        "version": version,
+        "reason": "api",
+        "started_at": now_millis() as f64 / 1000.0,
+    });
+    let state_clone = build_state.clone();
+    let manifest_path = dist_dir.join("manifest.json");
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::routes::update_json_file_atomic(
+            &manifest_path,
+            json!({}),
+            false,
+            |current| {
+                let mut obj = current.as_object().cloned().unwrap_or_default();
+                obj.insert(manifest_key.to_owned(), state_clone);
+                Ok::<(Option<Value>, ()), String>((Some(Value::Object(obj)), ()))
+            },
+        );
+    })
+    .await;
+
+    v4_json_response(method, StatusCode::ACCEPTED, &build_state, request_id)
+}
+
 fn is_safe_dist_artifact_name(filename: &str) -> bool {
     if filename.is_empty() || filename != filename.trim() || filename.len() > 240 {
         return false;
@@ -2748,9 +2830,6 @@ async fn handle_desktop_status(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if routes.has_ever_seen_desktop_poll() {
-        return None;
-    }
     let ua = headers
         .get(http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -2770,9 +2849,7 @@ async fn handle_desktop_status(
         let autobuild_on = std::env::var("TOFU_DESKTOP_DIST_AUTOBUILD")
             .ok()
             .is_some_and(|v| v.trim() == "1");
-        if !mirror_off || autobuild_on {
-            return None;
-        }
+        let _ = (mirror_off, autobuild_on);
     }
 
     let tenant_id = tenant_id_str(principal);
@@ -3115,9 +3192,6 @@ async fn handle_desktop_node_rename(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if crate::routes::is_split_execution() || routes.has_recent_desktop_poll() {
-        return None;
-    }
     let parsed = match parse_json_body(body, headers, false, false, Some(&["name"])) {
         Ok(m) => m,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
@@ -3205,9 +3279,6 @@ async fn handle_desktop_node_remove(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if crate::routes::is_split_execution() || routes.has_recent_desktop_poll() {
-        return None;
-    }
     let tenant_id = tenant_id_str(principal);
     match execute_forget_node(routes, owner, &tenant_id, node_id, method, path, request_id).await {
         Ok((creds, _)) => Some(v4_json_response(
@@ -3238,9 +3309,6 @@ async fn handle_desktop_node_confirm(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if crate::routes::is_split_execution() || routes.has_recent_desktop_poll() {
-        return None;
-    }
     let parsed = match parse_json_body(body, headers, false, false, Some(&["name"])) {
         Ok(m) => m,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
@@ -3404,9 +3472,6 @@ async fn handle_desktop_node_reject(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if crate::routes::is_split_execution() || routes.has_recent_desktop_poll() {
-        return None;
-    }
     let tenant_id = tenant_id_str(principal);
     let Some((orig_rec, row_ver)) = (match read_node_row(routes, owner, node_id).await {
         Ok(opt) => opt,
@@ -3506,9 +3571,6 @@ async fn handle_defaults_put(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if crate::routes::is_split_execution() || routes.has_recent_desktop_poll() {
-        return None;
-    }
     let parsed = match parse_json_body(body, headers, false, true, Some(&DEFAULT_KINDS)) {
         Ok(m) => m,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
@@ -3642,9 +3704,6 @@ async fn handle_ceiling_put(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if crate::routes::is_split_execution() || routes.has_recent_desktop_poll() {
-        return None;
-    }
     let parsed = match parse_json_body(
         body,
         headers,

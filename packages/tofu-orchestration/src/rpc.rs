@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Map, Value};
 
 use crate::{
-    adoption, chat_projection, contracts, events, graph, io_plane, journal, lifecycle,
-    runtime_state, specs, usage_accounting, validation,
+    adoption, chat_projection, contracts, engine_runtime, events, graph, io_plane, journal,
+    lifecycle, loop_engine, recovery_runtime, runner_policy, runtime_state, service_plane, specs,
+    usage_accounting, validation,
 };
 
 #[derive(Debug, Clone)]
@@ -52,6 +53,22 @@ impl RpcError {
     pub fn recovery_refused(msg: impl Into<String>) -> Self {
         Self {
             kind: "recovery_refused".into(),
+            message: msg.into(),
+            field: None,
+        }
+    }
+
+    pub fn run_recovery(msg: impl Into<String>) -> Self {
+        Self {
+            kind: "run_recovery_error".into(),
+            message: msg.into(),
+            field: None,
+        }
+    }
+
+    pub fn storage_protocol(msg: impl Into<String>) -> Self {
+        Self {
+            kind: "storage_protocol_error".into(),
             message: msg.into(),
             field: None,
         }
@@ -1502,6 +1519,562 @@ impl RpcEngine {
                 Ok(contracts::http_endpoint_registry(replay_query_field))
             }
             "contracts.browser_endpoint_policy" => Ok(contracts::browser_endpoint_policy()),
+
+            // ── loop_engine ─────────────────────────────────────────
+            "loop.constants" => Ok(loop_engine::loop_constants()),
+            "loop.bounded_iterations" => {
+                let val = payload.get("value").unwrap_or(&Value::Null);
+                let default = i64_arg(
+                    payload,
+                    "default",
+                    loop_engine::DEFAULT_EXECUTOR_MAX_ITERATIONS,
+                );
+                Ok(json!(loop_engine::bounded_executor_iterations(
+                    val, default
+                )))
+            }
+            "loop.advance_zero_streak" => Ok(json!(loop_engine::advance_zero_deliverable_streak(
+                i64_arg(payload, "current", 0),
+                bool_arg(payload, "reported", false),
+                i64_arg(payload, "state_changing", 0),
+            ))),
+            "loop.should_inject_zero" => Ok(json!(loop_engine::should_inject_zero_deliverable(
+                i64_arg(payload, "streak", 0),
+            ))),
+            "loop.validate_budget_policy" => {
+                loop_engine::validate_budget_policy(str_arg(payload, "budget_policy"))
+                    .map(|()| json!(true))
+                    .map_err(RpcError::value)
+            }
+            "loop.init" => loop_engine::init_loop_state(
+                str_arg(payload, "loop_id"),
+                payload.get("planner_id").and_then(Value::as_str),
+                i64_arg(payload, "max_iterations", 1),
+                i64_arg(payload, "configured_cap", 1),
+                str_arg(payload, "budget_policy"),
+            )
+            .map_err(RpcError::value),
+            "loop.evaluate_iteration" => {
+                let remaining = payload.get("remaining").and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                });
+                let cum_resolved = payload.get("cum_resolved").and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                });
+                let latest_cum_resolved = payload.get("latest_cum_resolved").and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                });
+                loop_engine::evaluate_iteration(
+                    payload.get("state").unwrap_or(&Value::Null),
+                    str_arg(payload, "verifier_role"),
+                    str_arg(payload, "phase"),
+                    payload.get("defect").and_then(Value::as_str),
+                    remaining,
+                    cum_resolved,
+                    latest_cum_resolved,
+                    i64_arg(payload, "vu_tool_rounds", 0),
+                    usize_arg(payload, "justification_chars", 0),
+                    bool_arg(payload, "stuck_detected", false),
+                    i64_arg(payload, "no_progress_window", 0),
+                )
+                .map_err(RpcError::value)
+            }
+            "loop.finalize_exit_reason" => Ok(json!(loop_engine::finalize_exit_reason(
+                payload.get("state").unwrap_or(&Value::Null),
+            ))),
+
+            // ── engine_runtime ──────────────────────────────────────
+            "engine.walk_step" => {
+                let nodes = map_arg(payload, "nodes");
+                let fwd = map_arg(payload, "fwd");
+                engine_runtime::walk_step(
+                    &nodes,
+                    &fwd,
+                    payload.get("node_id").and_then(Value::as_str),
+                    payload.get("stop_at").and_then(Value::as_str),
+                    usize_arg(payload, "guard", 0),
+                    usize_arg(payload, "budget", 0),
+                )
+                .map_err(RpcError::flow_execution)
+            }
+            "engine.build_artifact_declaration" => Ok(engine_runtime::build_artifact_declaration(
+                payload.get("node").unwrap_or(&Value::Null),
+            )),
+            "engine.role_step_start" => Ok(engine_runtime::role_step_start(
+                payload.get("node").unwrap_or(&Value::Null),
+            )),
+            "engine.role_step_complete" => Ok(engine_runtime::role_step_complete(
+                payload.get("node_id").unwrap_or(&Value::Null),
+                str_arg(payload, "role"),
+                payload.get("emits").unwrap_or(&Value::Null),
+                str_arg(payload, "output"),
+                str_arg(payload, "status"),
+                str_arg(payload, "error"),
+                str_arg(payload, "thinking"),
+                str_arg(payload, "resolved_model"),
+                payload.get("model_route"),
+                &array_arg(payload, "tool_log"),
+                payload.get("output_projection"),
+                i64_arg(payload, "state_changing", 0),
+                i64_arg(payload, "exploratory", 0),
+                &string_vec_arg(payload, "names"),
+            )),
+            "engine.subflow_prepare" => engine_runtime::subflow_prepare(
+                payload.get("node").unwrap_or(&Value::Null),
+                i64_arg(payload, "depth", 0),
+            )
+            .map_err(RpcError::flow_execution),
+            "engine.subflow_finalize" => Ok(engine_runtime::subflow_finalize(
+                payload.get("node_id").unwrap_or(&Value::Null),
+                str_arg(payload, "role"),
+                payload.get("emits").unwrap_or(&Value::Null),
+                str_arg(payload, "context"),
+                payload.get("raw_result").unwrap_or(&Value::Null),
+                payload.get("raw_type_name").and_then(Value::as_str),
+            )),
+            "engine.execution_start_plan" => Ok(engine_runtime::execution_start_plan(
+                payload.get("definition").unwrap_or(&Value::Null),
+                &map_arg(payload, "nodes"),
+                str_arg(payload, "start_id"),
+                str_arg(payload, "initial_context"),
+            )),
+            "engine.execution_finish_plan" => Ok(engine_runtime::execution_finish_plan(
+                payload.get("terminal").unwrap_or(&Value::Null),
+                i64_arg(payload, "agents_run", 0),
+                f64_arg(payload, "elapsed", 0.0),
+                str_arg(payload, "final_output"),
+                payload.get("error").unwrap_or(&Value::Null),
+            )),
+            "engine.parallel_merge" => Ok(json!(engine_runtime::parallel_merge(
+                str_arg(payload, "context"),
+                &string_vec_arg(payload, "outputs"),
+            ))),
+            "engine.parallel_branch_failure" => Ok(engine_runtime::parallel_branch_failure(
+                str_arg(payload, "branch_id"),
+                str_arg(payload, "error_type"),
+                str_arg(payload, "error_msg"),
+            )),
+            "engine.branch_classifier_spec" => Ok(engine_runtime::branch_classifier_spec(
+                str_arg(payload, "branch_id"),
+                payload.get("node").unwrap_or(&Value::Null),
+                str_arg(payload, "context"),
+                &map_arg(payload, "labels"),
+            )),
+            "engine.fanout_prepare" => Ok(engine_runtime::fanout_prepare(
+                payload.get("node").unwrap_or(&Value::Null),
+                str_arg(payload, "execution_scope"),
+                str_arg(payload, "fallback_suffix"),
+            )),
+            "engine.fanout_build_nodes" => Ok(engine_runtime::fanout_build_nodes(
+                str_arg(payload, "scope"),
+                &array_arg(payload, "specs"),
+            )),
+            "engine.fanout_finalize" => Ok(engine_runtime::fanout_finalize(
+                str_arg(payload, "node_id"),
+                str_arg(payload, "scope"),
+                str_arg(payload, "context"),
+                &string_vec_arg(payload, "spec_ids"),
+                &map_arg(payload, "outputs"),
+            )),
+            "engine.human_gate_request_fragment" => {
+                Ok(json!(engine_runtime::human_gate_request_fragment(
+                    str_arg(payload, "value"),
+                    str_arg(payload, "fallback"),
+                )))
+            }
+            "engine.human_gate_request_id" => Ok(json!(engine_runtime::human_gate_request_id(
+                str_arg(payload, "scope"),
+                str_arg(payload, "node_id"),
+                i64_arg(payload, "sequence", 1),
+            ))),
+            "engine.human_gate_prepare" => Ok(engine_runtime::human_gate_prepare(
+                payload.get("node").unwrap_or(&Value::Null),
+            )),
+            "engine.human_gate_build_request" => Ok(engine_runtime::human_gate_build_request(
+                payload.get("node_id").unwrap_or(&Value::Null),
+                str_arg(payload, "label"),
+                str_arg(payload, "mode"),
+                str_arg(payload, "prompt"),
+                str_arg(payload, "request_id"),
+            )),
+            "engine.human_gate_resolve" => Ok(engine_runtime::human_gate_resolve(
+                payload.get("node_id").unwrap_or(&Value::Null),
+                str_arg(payload, "label"),
+                str_arg(payload, "mode"),
+                str_arg(payload, "request_id"),
+                str_arg(payload, "context"),
+                bool_arg(payload, "cancelled", false),
+                payload.get("answer").and_then(Value::as_str),
+                bool_arg(payload, "approved", false),
+            )),
+
+            // ── recovery_runtime ────────────────────────────────────
+            "journal.build_begin_events" => Ok(recovery_runtime::build_begin_events(
+                payload.get("definition").unwrap_or(&Value::Null),
+                str_arg(payload, "initial_context"),
+                &map_arg(payload, "records"),
+                str_arg(payload, "parent_run_id"),
+                bool_arg(payload, "continuation", false),
+                payload.get("launch_metadata"),
+            )),
+            "journal.validate_preparations" => recovery_runtime::validate_preparations(
+                payload.get("preparations").unwrap_or(&Value::Null),
+            )
+            .map(|()| json!(true))
+            .map_err(RpcError::recovery_refused),
+            "journal.build_admit_event" => recovery_runtime::build_admit_event(
+                str_arg(payload, "key"),
+                str_arg(payload, "kind"),
+                str_arg(payload, "digest"),
+                payload.get("invocation_id"),
+                payload.get("completion_binding"),
+                payload.get("preparation"),
+            )
+            .map_err(RpcError::recovery_refused),
+            "journal.verify_reconciled_record" => recovery_runtime::verify_reconciled_record(
+                payload.get("admission").unwrap_or(&Value::Null),
+                payload.get("record").unwrap_or(&Value::Null),
+            )
+            .map(|()| json!(true))
+            .map_err(RpcError::recovery_refused),
+            "recovery.build_completion_candidate" => recovery_runtime::build_completion_candidate(
+                payload.get("event").unwrap_or(&Value::Null),
+                payload.get("child_id").unwrap_or(&Value::Null),
+                payload.get("user_id").unwrap_or(&Value::Null),
+                payload.get("conversation_id").unwrap_or(&Value::Null),
+                payload.get("parent_task_id").unwrap_or(&Value::Null),
+                payload.get("archive_scope").unwrap_or(&Value::Null),
+                payload.get("root_task_id").unwrap_or(&Value::Null),
+                str_arg(payload, "nonce"),
+                payload.get("preparation"),
+            )
+            .map_err(RpcError::recovery_refused),
+            "recovery.verify_completion_envelope" => recovery_runtime::verify_completion_envelope(
+                payload.get("completion").unwrap_or(&Value::Null),
+                payload.get("admission").unwrap_or(&Value::Null),
+            )
+            .map_err(RpcError::recovery_refused),
+            "recovery.validate_checkpoint_ack" => recovery_runtime::validate_checkpoint_ack(
+                payload.get("ack").unwrap_or(&Value::Null),
+                str_arg(payload, "expected_guard"),
+                i64_arg(payload, "prev_version", 0),
+            )
+            .map(|()| json!(true))
+            .map_err(RpcError::recovery_refused),
+            "recovery.validate_actor_binding" => recovery_runtime::validate_actor_binding(
+                payload.get("admission").unwrap_or(&Value::Null),
+                i64_arg(payload, "owner", -1),
+                payload.get("conversation_id").and_then(Value::as_str),
+                payload.get("parent_task_id").and_then(Value::as_str),
+                str_arg(payload, "missing_msg"),
+                str_arg(payload, "mismatch_msg"),
+            )
+            .map_err(RpcError::recovery_refused),
+            "recovery.validate_actor_frontier_inputs" => {
+                let b_arr = array_arg(payload, "bounds");
+                let b_refs: Vec<&Value> = b_arr.iter().collect();
+                recovery_runtime::validate_actor_frontier_inputs(
+                    payload.get("admission").unwrap_or(&Value::Null),
+                    i64_arg(payload, "owner", -1),
+                    str_arg(payload, "conversation_id"),
+                    str_arg(payload, "parent_task_id"),
+                    &b_refs,
+                )
+                .map_err(RpcError::recovery_refused)
+            }
+            "recovery.validate_actor_frontier_state" => {
+                recovery_runtime::validate_actor_frontier_state(
+                    payload.get("frontier").unwrap_or(&Value::Null),
+                    payload.get("binding").unwrap_or(&Value::Null),
+                    i64_arg(payload, "owner", -1),
+                    str_arg(payload, "invocation_id"),
+                )
+                .map(|()| json!(true))
+                .map_err(RpcError::recovery_refused)
+            }
+            "recovery.validate_aggregate_cut" => recovery_runtime::validate_aggregate_cut(
+                payload.get("cut").unwrap_or(&Value::Null),
+                &array_arg(payload, "admissions"),
+                i64_arg(payload, "owner_user_id", -1),
+                str_arg(payload, "parent_task_id"),
+            )
+            .map_err(RpcError::recovery_refused),
+            "recovery.verify_actor_account_cut" => recovery_runtime::verify_actor_account_cut(
+                payload.get("actor_cut").unwrap_or(&Value::Null),
+                payload.get("snapshot_limits").unwrap_or(&Value::Null),
+                payload.get("observed_account").unwrap_or(&Value::Null),
+            )
+            .map(|c| json!(c))
+            .map_err(RpcError::recovery_refused),
+            "recovery.validate_pending_file_tools" => {
+                recovery_runtime::validate_pending_file_tools(
+                    payload.get("frontier").unwrap_or(&Value::Null),
+                    i64_arg(payload, "charged", 0),
+                    payload.get("effect_origin"),
+                )
+                .map_err(RpcError::recovery_refused)
+            }
+            "continuation.build_human_request" => Ok(recovery_runtime::build_human_request(
+                str_arg(payload, "run_id"),
+                str_arg(payload, "key"),
+                payload.get("node").unwrap_or(&Value::Null),
+                str_arg(payload, "context"),
+                str_arg(payload, "digest"),
+                f64_arg(payload, "now_ts", 0.0),
+            )),
+            "continuation.parse_resolve_args" => recovery_runtime::parse_and_validate_resolve_args(
+                str_arg(payload, "request_id"),
+                payload.get("answer").unwrap_or(&Value::Null),
+                str_arg(payload, "mode"),
+                usize_arg(payload, "max_len", 0),
+            )
+            .map_err(RpcError::value),
+            "continuation.plan_resolution" => Ok(recovery_runtime::plan_continuation_resolution(
+                str_arg(payload, "request_id"),
+                payload.get("answer").unwrap_or(&Value::Null),
+                str_arg(payload, "mode"),
+                str_arg(payload, "run_status"),
+                &array_arg(payload, "events"),
+                f64_arg(payload, "now_ts", 0.0),
+                str_arg(payload, "claim_hex"),
+            )),
+            "continuation.plan_expire_wait" => Ok(recovery_runtime::plan_expire_wait(
+                payload.get("last_event").unwrap_or(&Value::Null),
+                f64_arg(payload, "now_ts", 0.0),
+            )),
+            "continuity.auto_resume_enabled" => Ok(json!(recovery_runtime::auto_resume_enabled(
+                str_arg(payload, "raw"),
+            ))),
+            "continuity.is_retryable_storage_code" => Ok(json!(
+                recovery_runtime::is_retryable_storage_code(str_arg(payload, "code"))
+            )),
+            "continuity.post_resume_event" => {
+                Ok(recovery_runtime::build_continuity_post_resume_event(
+                    bool_arg(payload, "acknowledged", false),
+                    str_arg(payload, "successor"),
+                ))
+            }
+            "continuity.failure_event" => Ok(recovery_runtime::build_continuity_failure_event(
+                bool_arg(payload, "retryable", false),
+                str_arg(payload, "error"),
+            )),
+            "recovery.run_id" => Ok(json!(recovery_runtime::recovery_run_id(str_arg(
+                payload,
+                "source_run_id"
+            )))),
+            "recovery.is_interrupted_run" => Ok(json!(recovery_runtime::is_interrupted_run(
+                payload.get("run").unwrap_or(&Value::Null),
+            ))),
+            "recovery.scan_page" => recovery_runtime::scan_recovery_page(
+                &array_arg(payload, "events"),
+                bool_arg(payload, "is_original", false),
+                &string_vec_arg(payload, "goal_formats"),
+            )
+            .map(Value::Array)
+            .map_err(RpcError::run_recovery),
+            "recovery.scan_claims" => recovery_runtime::scan_claim_events(
+                &array_arg(payload, "events"),
+                str_arg(payload, "current_successor"),
+            )
+            .map(|s| json!(s))
+            .map_err(RpcError::run_recovery),
+            "recovery.validate_boot_retirement" => recovery_runtime::validate_boot_retirement(
+                payload.get("result").unwrap_or(&Value::Null),
+            )
+            .map_err(RpcError::storage_protocol),
+            "recovery.match_source_bindings" => recovery_runtime::match_source_bindings(
+                &map_arg(payload, "input_hashes"),
+                &map_arg(payload, "pending_agents"),
+            )
+            .map(Value::Array)
+            .map_err(RpcError::recovery_refused),
+            "recovery.validate_pending_observation" => {
+                recovery_runtime::validate_pending_observation(
+                    str_arg(payload, "key"),
+                    str_arg(payload, "kind"),
+                    str_arg(payload, "input_hash"),
+                    bool_arg(payload, "iteration_valid", false),
+                    bool_arg(payload, "inputs_valid", false),
+                    payload.get("expected"),
+                    bool_arg(payload, "already_found", false),
+                    payload.get("retained_value").unwrap_or(&Value::Null),
+                    i64_arg(payload, "remaining_bytes", 0),
+                )
+                .map(|r| json!(r))
+                .map_err(RpcError::recovery_refused)
+            }
+            "recovery.validate_receipt_account_match" => {
+                recovery_runtime::validate_receipt_account_match(
+                    payload.get("record").unwrap_or(&Value::Null),
+                    payload.get("snapshot").unwrap_or(&Value::Null),
+                )
+                .map(|()| json!(true))
+                .map_err(RpcError::value)
+            }
+
+            // ── runner_policy & chat flow helpers ───────────────────
+            "runner.validate_config" => runner_policy::validate_runner_config(
+                str_arg(payload, "worker_context_policy"),
+                str_arg(payload, "model_routing_policy"),
+                str_arg(payload, "model"),
+            )
+            .map(|()| json!(true))
+            .map_err(RpcError::value),
+            "runner.plan_model_route" => runner_policy::plan_model_route(
+                payload.get("node").unwrap_or(&Value::Null),
+                str_arg(payload, "selected_model"),
+                str_arg(payload, "routing_policy"),
+                str_arg(payload, "pinned_provider_id"),
+                payload.get("owner_user_id").and_then(Value::as_i64),
+                payload.get("tenant_id"),
+                payload.get("native_provider_id").and_then(Value::as_str),
+                payload.get("native_tenant_id"),
+            )
+            .map_err(RpcError::value),
+            "runner.validate_allowed_tools" => {
+                runner_policy::validate_allowed_tools(payload.get("node").unwrap_or(&Value::Null))
+                    .map_err(RpcError::value)
+            }
+            "runner.model_switched_event" => Ok(runner_policy::model_switched_event(
+                payload.get("node_id").unwrap_or(&Value::Null),
+                str_arg(payload, "role"),
+                payload.get("emits").unwrap_or(&Value::Null),
+                str_arg(payload, "selected_model"),
+                str_arg(payload, "resolved_model"),
+                str_arg(payload, "route_role"),
+                str_arg(payload, "route_tier"),
+                payload.get("model_route").unwrap_or(&Value::Null),
+            )),
+            "runner.project_child_event" => Ok(Value::Array(runner_policy::project_child_event(
+                payload.get("event").unwrap_or(&Value::Null),
+                payload.get("node_id").unwrap_or(&Value::Null),
+                str_arg(payload, "role"),
+                payload.get("emits").unwrap_or(&Value::Null),
+                payload.get("model_route").unwrap_or(&Value::Null),
+            ))),
+            "runner.project_completed_child" => Ok(runner_policy::project_completed_child(
+                payload.get("child").unwrap_or(&Value::Null),
+                str_arg(payload, "verdict_status"),
+            )),
+            "chat.launch_task_projection" => Ok(runner_policy::launch_task_projection(
+                str_arg(payload, "projection"),
+                str_arg(payload, "initial_phase"),
+                str_arg(payload, "label"),
+            )),
+            "chat.launch_executor_policy" => Ok(runner_policy::launch_executor_policy(
+                str_arg(payload, "projection"),
+                str_arg(payload, "goal_worker_policy"),
+            )),
+            "chat.final_assistant_text" => Ok(json!(runner_policy::final_assistant_text(
+                &array_arg(payload, "messages"),
+                str_arg(payload, "fallback_final"),
+            ))),
+            "chat.last_vu_user_content" => Ok(json!(runner_policy::last_vu_user_content(
+                &array_arg(payload, "messages"),
+            ))),
+            "chat.build_terminal_events" => Ok(runner_policy::build_chat_terminal_events(
+                i64_arg(payload, "iterations", 0),
+                str_arg(payload, "stop_reason"),
+                str_arg(payload, "finish_reason"),
+                str_arg(payload, "projection"),
+                payload.get("outcome").unwrap_or(&Value::Null),
+                payload.get("usage").unwrap_or(&Value::Null),
+                payload.get("error"),
+                payload.get("model"),
+            )),
+            "chat.unavailable_failure_spec" => Ok(runner_policy::unavailable_failure_spec(
+                payload.get("config").unwrap_or(&Value::Null),
+            )),
+            "chat.autopilot_closeout_plan" => Ok(runner_policy::autopilot_closeout_plan(
+                str_arg(payload, "task_id"),
+                str_arg(payload, "task_goal_run_id"),
+                str_arg(payload, "run_id_from_result"),
+                str_arg(payload, "category"),
+                str_arg(payload, "stop_reason"),
+                str_arg(payload, "report"),
+                str_arg(payload, "full_report"),
+            )),
+            "chat.sink_flow_iteration_plan" => Ok(runner_policy::sink_flow_iteration_plan(
+                payload.get("event").unwrap_or(&Value::Null),
+                str_arg(payload, "prev_phase"),
+            )),
+            "chat.sink_finalize_turn" => Ok(runner_policy::sink_finalize_turn(
+                payload.get("event").unwrap_or(&Value::Null),
+                str_arg(payload, "cur_content"),
+                str_arg(payload, "cur_thinking"),
+            )),
+            "chat.build_live_turn_message" => Ok(runner_policy::build_live_turn_message(
+                payload.get("event").unwrap_or(&Value::Null),
+                payload.get("goal_run_id").and_then(Value::as_str),
+            )),
+            "chat.adapter_init_state" => Ok(runner_policy::adapter_init_state(
+                str_arg(payload, "vu_run_id"),
+                bool_arg(payload, "vu_flow", false),
+                str_arg(payload, "projection"),
+            )),
+
+            // ── service_plane ───────────────────────────────────────
+            "service.composer_finalize" => Ok(service_plane::composer_finalize(
+                payload.get("data").unwrap_or(&Value::Null),
+                payload.get("current"),
+            )),
+            "service.sort_definition_summaries" => Ok(Value::Array(
+                service_plane::sort_definition_summaries(&array_arg(payload, "entries")),
+            )),
+            "service.parse_store_mutation_result" => service_plane::parse_store_mutation_result(
+                payload.get("value").unwrap_or(&Value::Null),
+            )
+            .map_err(RpcError::runtime),
+            "service.outcome_details" => Ok(service_plane::outcome_details(
+                payload.get("outcome").unwrap_or(&Value::Null),
+            )),
+            "service.classify_durable_finalization" => {
+                Ok(service_plane::classify_durable_finalization(
+                    str_arg(payload, "run_id"),
+                    bool_arg(payload, "transition_ok", false),
+                    str_arg(payload, "transition_reason"),
+                    str_arg(payload, "transition_status"),
+                ))
+            }
+            "service.classify_runtime_abort" => Ok(service_plane::classify_runtime_abort(
+                str_arg(payload, "task_id"),
+                bool_arg(payload, "aborted", false),
+                payload.get("task"),
+            )),
+            "service.plan_abort_continuation" => Ok(service_plane::plan_abort_continuation(
+                &array_arg(payload, "events"),
+                str_arg(payload, "run_id"),
+            )),
+            "service.mutation_payload_fields" => Ok(service_plane::mutation_payload_fields_table()),
+            "service.normalize_run_replay_cursor" => {
+                Ok(json!(service_plane::normalize_run_replay_cursor(
+                    payload.get("cursor").unwrap_or(&Value::Null),
+                )))
+            }
+            "service.browser_request_contracts" => Ok(service_plane::browser_request_contracts(
+                &map_arg(payload, "endpoints"),
+                &map_arg(payload, "response_options"),
+                &map_arg(payload, "client_methods"),
+                &map_arg(payload, "required_fields"),
+                i64_arg(payload, "api_major", 4),
+            )),
+            "service.event_sink_plan" => Ok(service_plane::event_sink_plan(
+                payload.get("event").unwrap_or(&Value::Null),
+                bool_arg(payload, "persist_deltas", false),
+                bool_arg(payload, "has_durable", false),
+            )),
+            "service.encode_native_graph_open" => {
+                Ok(json!(service_plane::encode_native_graph_open(
+                    i64_arg(payload, "owner_user_id", 0),
+                    str_arg(payload, "tenant_id"),
+                    str_arg(payload, "task_id"),
+                    &map_arg(payload, "nodes"),
+                    &array_arg(payload, "edges"),
+                )))
+            }
 
             other => Err(RpcError::value(format!(
                 "unknown tofu-orchestration RPC operation: {other}"

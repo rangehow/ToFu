@@ -88,9 +88,9 @@ const contracts: Record<string, OrchestrationRequestContract> = {
       "orch_id": 0
     },
     "bodyArg": 1,
-    "writeOperation": "replace",
     "writeVersionArg": 2,
     "writeContractArg": 3,
+    "writeOperation": "replace",
     "resultMethod": "save",
     "directMethod": "update",
     "optionName": "normalizeSave",
@@ -114,9 +114,9 @@ const contracts: Record<string, OrchestrationRequestContract> = {
     "pathArgs": {
       "orch_id": 0
     },
-    "writeOperation": "delete",
     "writeVersionArg": 1,
     "writeContractArg": 2,
+    "writeOperation": "delete",
     "resultMethod": "remove",
     "directMethod": "remove",
     "optionName": "normalizeDelete",

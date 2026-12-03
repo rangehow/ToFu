@@ -46,6 +46,10 @@ impl RpcError {
         Self::new("attachment_secret", message)
     }
 
+    pub fn attachment_refused(message: impl Into<String>) -> Self {
+        Self::new("attachment_refused", message)
+    }
+
     pub fn project_message(message: impl Into<String>) -> Self {
         Self::new("project_message_error", message)
     }
@@ -60,6 +64,26 @@ impl RpcError {
 
     pub fn storage_protocol(message: impl Into<String>) -> Self {
         Self::new("storage_protocol", message)
+    }
+
+    pub fn storage_conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            kind: "storage_conflict".to_owned(),
+            message: message.into(),
+            field: Some(code.into()),
+        }
+    }
+
+    pub fn lifecycle_conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            kind: "lifecycle_conflict".to_owned(),
+            message: message.into(),
+            field: Some(code.into()),
+        }
+    }
+
+    pub fn lifecycle_not_found(message: impl Into<String>) -> Self {
+        Self::new("lifecycle_not_found", message)
     }
 
     pub fn runtime(message: impl Into<String>) -> Self {

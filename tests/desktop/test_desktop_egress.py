@@ -433,52 +433,37 @@ class TestBridgeTTL(unittest.TestCase):
     def setUp(self):
         from lib.desktop import bridge
         self._bridge = bridge
-        with bridge.command_queue_lock:
-            self._saved_agents = dict(bridge._agents)
-            bridge._agents.clear()
-        bridge.register_agent('ttl-agent', {'name': 'ttl'}, user_id='owner')
+        bridge.reset_state()
+        bridge.register_agent('ttl-agent', {'name': 'ttl',
+                                            'capabilities': {'egress': True}},
+                              user_id='owner')
 
     def tearDown(self):
-        bridge = self._bridge
-        with bridge.command_queue_lock:
-            bridge._agents.clear()
-            bridge._agents.update(self._saved_agents)
+        self._bridge.reset_state()
+
+    def _take_after_age(self, cmd_id, cmd_type, *, ttl, age):
+        from lib.desktop import bridge
+        clock = {'now': time.time()}
+        with mock.patch.object(bridge.time, 'time', lambda: clock['now']):
+            result, error = bridge.enqueue_desktop_command(
+                cmd_type, {}, target_agent_id='ttl-agent', user_id='owner',
+                cmd_id=cmd_id, ttl=ttl)
+            self.assertIsNone(error)
+            self.assertEqual(result, cmd_id)
+            clock['now'] += age
+            return bridge.take_pending_commands(agent_id='ttl-agent', user_id='owner')
 
     def test_per_command_ttl_override(self):
-        from lib.desktop import bridge
-        now = time.time()
-        cmd = {'id': 'c1', 'type': 'egress_http', 'params': {},
-               'created_at': now - 100,  # 超过全局 90s
-               'event': threading.Event(), 'result': None, 'error': None,
-               'ttl': 120, 'user_id': 'owner'}
-        with bridge.command_queue_lock:
-            bridge.command_queue['c1'] = cmd
-        try:
-            pending = bridge.take_pending_commands(
-                agent_id='ttl-agent', user_id='owner')
-            self.assertEqual([c['id'] for c in pending], ['c1'])
-        finally:
-            with bridge.command_queue_lock:
-                bridge.command_queue.pop('c1', None)
+        pending = self._take_after_age('c1', 'egress_http', ttl=120, age=100)
+        self.assertEqual([c['id'] for c in pending], ['c1'])
 
     def test_default_wait_has_no_queue_age_expiry(self):
         from lib.desktop import bridge
-        now = time.time()
-        cmd = {'id': 'c2', 'type': 'desktop_list_files', 'params': {},
-               'created_at': now - 100,
-               'event': threading.Event(), 'result': None, 'error': None,
-               'user_id': 'owner'}
-        with bridge.command_queue_lock:
-            bridge.command_queue['c2'] = cmd
-        try:
-            pending = bridge.take_pending_commands(
-                agent_id='ttl-agent', user_id='owner')
-            self.assertEqual([c['id'] for c in pending], ['c2'])
-            self.assertIsNone(cmd['error'])
-            self.assertFalse(cmd['event'].is_set())
-        finally:
-            with bridge.command_queue_lock:
-                bridge.command_queue.pop('c2', None)
+        pending = self._take_after_age('c2', 'desktop_list_files', ttl=None, age=100)
+        self.assertEqual([c['id'] for c in pending], ['c2'])
+        record = bridge.command_snapshot('c2')
+        self.assertIsNone(record['error'])
+        self.assertFalse(record['settled'])
 
 
 class TestRefreshSingleflight(unittest.TestCase):

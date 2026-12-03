@@ -26,6 +26,7 @@ pub mod handlers;
 pub mod log_safety;
 pub mod media;
 pub mod network_evidence;
+pub mod page;
 pub mod presentation;
 pub mod preview;
 pub mod protocol;

@@ -24,19 +24,17 @@ LINUX = {'os': 'linux', 'release': '6.8.0', 'version': '#1 SMP', 'arch': 'x86_64
 
 
 @pytest.fixture(autouse=True)
-def _clean_bridge(monkeypatch):
-    monkeypatch.setattr(db, '_last_poll', [0.0])
-
-    def clear():
-        with db.command_queue_lock:
-            db.command_queue.clear()
-            db._agents.clear()
-            db._streams.clear()
-        with db._async_waiters_lock:
-            db._async_waiters.clear()
-    clear()
+def _clean_bridge():
+    db.reset_state()
     yield
-    clear()
+    db.reset_state()
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    state = {'now': time.time()}
+    monkeypatch.setattr(db.time, 'time', lambda: state['now'])
+    return state
 
 
 def _register(agent_id, name, *, owner=OWNER, system=None):
@@ -129,10 +127,9 @@ class TestAddressedTools:
         assert 'agent-1' in text and 'agent-2' in text
         assert db.pending_commands_count() == 0
 
-    def test_known_offline_device_is_refused_before_enqueue(self):
+    def test_known_offline_device_is_refused_before_enqueue(self, clock):
         _register('agent-win', 'workstation', system=WINDOWS)
-        with db.command_queue_lock:
-            db._agents['agent-win']['last_seen'] = time.time() - 3600
+        clock['now'] += 3600
         text = _run_tool({'command': 'dir', 'device': 'workstation'})
         assert 'offline' in text
         assert db.pending_commands_count() == 0

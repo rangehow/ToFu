@@ -33,6 +33,9 @@ OPERATIONS:
   review_loops      Review loop spec validation, verdict extraction, briefs & round evaluation
   restart_session   Restart recovery state, session control cursors/commands, session model & workers
   project_domain    Project brain projections/context, project mailbox, report keys & coordination identity
+  turn_ops          Turn lifecycle command builders, validators, paging, event & abort planners
+  mailbox_progress_ops Project mailbox, coordinator progress, evidence & witness domain ops
+  domain_batch2_ops Brain, coordination, reports, workers, continuation, control, loops, catalog ops
   jsonl             Persistent JSON-lines RPC daemon: reads {\"op\":\"...\",\"payload\":{...}}
 ";
 

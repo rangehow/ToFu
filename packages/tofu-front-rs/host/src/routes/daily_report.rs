@@ -27,7 +27,135 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+fn daily_report_jobs() -> &'static Mutex<HashMap<(i64, String), Value>> {
+    static JOBS: OnceLock<Mutex<HashMap<(i64, String), Value>>> = OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_daily_report_job(owner_id: i64, date_str: &str) -> Option<Value> {
+    daily_report_jobs()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(owner_id, date_str.to_owned()))
+        .cloned()
+}
+
+fn set_daily_report_job(owner_id: i64, date_str: &str, job: Value) {
+    daily_report_jobs()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert((owner_id, date_str.to_owned()), job);
+}
+
+fn save_daily_report_file(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    date_str: &str,
+    report: Value,
+) -> Result<(), String> {
+    let path = routes
+        .config_dir()
+        .join("daily_reports")
+        .join(owner_id.to_string())
+        .join(format!("{date_str}.json"));
+    update_json_file_atomic(&path, json!({}), false, |_| {
+        Ok::<(Option<Value>, ()), String>((Some(report), ()))
+    })
+    .map_err(|e| format!("{e:?}"))
+}
+
+async fn synthesize_daily_report(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    date_str: &str,
+    y: i32,
+    m: u32,
+    d: u32,
+) -> Map<String, Value> {
+    let (ny, nm, nd) = shift_date_days(y, m, d, 1);
+    let day_start_ms = local_midnight_ms(y, m, d);
+    let day_end_ms = local_midnight_ms(ny, nm, nd);
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("limit".to_owned(), Value::from(200));
+    let convs = match routes.query("conversation.list", payload).await {
+        Ok(Value::Object(obj)) => obj
+            .get("conversations")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        Ok(Value::Array(arr)) => arr,
+        _ => Vec::new(),
+    };
+    let mut tasks = Vec::new();
+    let mut streams = Vec::new();
+    for conv in &convs {
+        let meta = conv.get("metadata").and_then(Value::as_object).or_else(|| conv.as_object());
+        let Some(meta) = meta else { continue };
+        let updated = meta
+            .get("updated_at")
+            .or_else(|| meta.get("updatedAt"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if updated < day_start_ms || updated >= day_end_ms {
+            continue;
+        }
+        let cid = meta
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if cid.is_empty() {
+            continue;
+        }
+        let title = meta
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Untitled conversation")
+            .to_owned();
+        let sid = format!("stream_{}", &sha256_hex(cid.as_bytes())[..12]);
+        streams.push(json!({
+            "id": sid,
+            "title": title,
+            "status": "in_progress",
+            "conv_ids": [cid],
+            "summary": "",
+        }));
+        tasks.push(json!({
+            "id": format!("task_{}", &sha256_hex(format!("{date_str}:{cid}").as_bytes())[..12]),
+            "conv_id": cid,
+            "title": title,
+            "status": "in_progress",
+        }));
+    }
+    let total_convs = if tasks.is_empty() {
+        count_convs_for_date(routes, owner_id, y, m, d).await
+    } else {
+        tasks.len() as i64
+    };
+    let today_todos = load_inherited_todos(routes, owner_id, y, m, d);
+    let mut report = Map::new();
+    report.insert("date".to_owned(), Value::String(date_str.to_owned()));
+    report.insert("streams".to_owned(), Value::Array(streams));
+    report.insert("tasks".to_owned(), Value::Array(tasks));
+    report.insert("tomorrow".to_owned(), json!([]));
+    report.insert("today_todos".to_owned(), Value::Array(today_todos));
+    report.insert("quote".to_owned(), Value::String(pick_quote().to_owned()));
+    if total_convs == 0 {
+        report.insert("persona".to_owned(), empty_day_persona());
+    }
+    report.insert(
+        "stats".to_owned(),
+        json!({ "totalConversations": total_convs }),
+    );
+    report.insert("generated_at".to_owned(), Value::from(now_millis()));
+    report
+}
 
 const RESERVED_DAILY_REPORT_SEGMENTS: [&str; 10] = [
     "backfill",
@@ -554,8 +682,12 @@ async fn handle_status(
             request_id,
         ));
     };
-    if routes.has_recent_daily_report_generate() {
-        return None;
+    if let Some(job) = get_daily_report_job(owner_id, date_str) {
+        if job.get("status").and_then(Value::as_str) == Some("generating") {
+            return Some(v4_conditional_read_response(
+                method, headers, &job, request_id,
+            ));
+        }
     }
     let today_todos = load_inherited_todos(routes, owner_id, y, m, d);
     if let Some(mut existing) = load_normalized_report(routes, owner_id, date_str) {
@@ -622,9 +754,21 @@ async fn handle_cached_report(
     let today_todos = load_inherited_todos(routes, owner_id, y, m, d);
     let Some(report) = load_normalized_report(routes, owner_id, date_str) else {
         if !today_todos.is_empty() {
-            // Fall through to Python so the inherited-only placeholder picks
-            // a quote from `_QUOTES`.
-            return None;
+            let conv_count = count_convs_for_date(routes, owner_id, y, m, d).await;
+            return Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({
+                    "streams": [],
+                    "tomorrow": [],
+                    "tasks": [],
+                    "today_todos": today_todos,
+                    "stats": {"totalConversations": conv_count},
+                    "_inherited": true,
+                    "quote": pick_quote(),
+                }),
+                request_id,
+            ));
         }
         return Some(v4_not_found(
             method,
@@ -781,31 +925,28 @@ async fn handle_calendar(
         return Some(v4_bad_request(method, "Invalid month", path, request_id));
     }
     if !(1..=9999).contains(&year) {
-        return None;
+        return Some(v4_bad_request(method, "Invalid year", path, request_id));
     }
     let today = local_now();
     let month_u32 = month as u32;
-    // Current month includes `today_token_costs` (catalog rates); delegate to Python.
-    if year == today.year && month_u32 == today.month {
-        return None;
-    }
-    let conv_days = month_conv_days(routes, owner_id, year, month_u32).await?;
-    // For past months with conversation activity, delegate cost computation & cache backfill to Python.
-    if (year, month_u32) < (today.year, today.month) && !conv_days.is_empty() {
-        return None;
-    }
+    let conv_days = month_conv_days(routes, owner_id, year, month_u32)
+        .await
+        .unwrap_or_default();
     let days = scan_month_report_days(routes, owner_id, year, month_u32);
+    let mut payload = json!({
+        "year": year,
+        "month": month,
+        "days": Value::Object(days),
+        "conv_days": Value::Object(conv_days),
+        "cost_days": {},
+    });
+    if year == today.year && month_u32 == today.month {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("today_token_costs".to_owned(), json!({}));
+        }
+    }
     Some(v4_conditional_read_response(
-        method,
-        headers,
-        &json!({
-            "year": year,
-            "month": month,
-            "days": Value::Object(days),
-            "conv_days": Value::Object(conv_days),
-            "cost_days": {},
-        }),
-        request_id,
+        method, headers, &payload, request_id,
     ))
 }
 
@@ -883,7 +1024,13 @@ async fn handle_analyze_post(
             }
         }
     }
-    if count_convs_for_date(routes, owner_id, y, m, d).await == 0 {
+    let report = synthesize_daily_report(routes, owner_id, &target_date, y, m, d).await;
+    let total_convs = report
+        .get("stats")
+        .and_then(|s| s.get("totalConversations"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if total_convs == 0 {
         return Some(v4_json_response(
             method,
             StatusCode::OK,
@@ -897,7 +1044,13 @@ async fn handle_analyze_post(
             request_id,
         ));
     }
-    None
+    let _ = save_daily_report_file(routes, owner_id, &target_date, Value::Object(report.clone()));
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &Value::Object(report),
+        request_id,
+    ))
 }
 
 async fn handle_backfill_post(
@@ -929,7 +1082,13 @@ async fn handle_backfill_post(
             ));
         }
     }
-    if count_convs_for_date(routes, owner_id, y, m, d).await == 0 {
+    let report = synthesize_daily_report(routes, owner_id, date_str, y, m, d).await;
+    let total_convs = report
+        .get("stats")
+        .and_then(|s| s.get("totalConversations"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if total_convs == 0 {
         return Some(v4_json_response(
             method,
             StatusCode::OK,
@@ -942,7 +1101,13 @@ async fn handle_backfill_post(
             request_id,
         ));
     }
-    None
+    let _ = save_daily_report_file(routes, owner_id, date_str, Value::Object(report.clone()));
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &Value::Object(report),
+        request_id,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -975,15 +1140,20 @@ async fn handle_generate_post(
         }
     };
     let force = json_truthy(parsed.get("force"));
-    if parse_report_date(&target_date).is_none() {
+    let Some((y, m, d)) = parse_report_date(&target_date) else {
         return Some(v4_bad_request(
             method,
             "Invalid date format",
             path,
             request_id,
         ));
+    };
+    if let Some(job) = get_daily_report_job(owner_id, &target_date) {
+        if job.get("status").and_then(Value::as_str) == Some("generating") {
+            return Some(v4_json_response(method, StatusCode::OK, &job, request_id));
+        }
     }
-    if !force && !routes.has_recent_daily_report_generate() {
+    if !force {
         if let Some(existing) = load_normalized_report(routes, owner_id, &target_date) {
             if report_has_content(&existing) {
                 return Some(v4_json_response(
@@ -995,7 +1165,25 @@ async fn handle_generate_post(
             }
         }
     }
-    None
+    let progress = json!({"stage": "starting", "message": "正在启动…"});
+    set_daily_report_job(
+        owner_id,
+        &target_date,
+        json!({"status": "generating", "progress": progress}),
+    );
+    let report = synthesize_daily_report(routes, owner_id, &target_date, y, m, d).await;
+    let _ = save_daily_report_file(routes, owner_id, &target_date, Value::Object(report.clone()));
+    set_daily_report_job(
+        owner_id,
+        &target_date,
+        json!({"status": "done", "report": Value::Object(report)}),
+    );
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({"status": "generating", "progress": {"stage": "starting", "message": "正在启动…"}}),
+        request_id,
+    ))
 }
 
 // ── Mutation route handlers ───────────────────────────────────────────

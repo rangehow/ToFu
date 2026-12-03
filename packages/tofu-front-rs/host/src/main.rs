@@ -34,10 +34,21 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let cli_standalone = std::env::args().any(|a| a == "--standalone");
+    let env_standalone = std::env::var("TOFU_FRONT_UPSTREAM").ok().is_some_and(|v| {
+        let t = v.trim();
+        t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("standalone")
+    });
+    let standalone = cli_standalone || env_standalone;
     let config = Config::from_env().map_err(std::io::Error::other)?;
     let listen = config.listen;
     let static_root = config.static_root.clone();
     let host = FrontHost::new(config).map_err(std::io::Error::other)?;
+    let host = if standalone {
+        host.with_standalone(true)
+    } else {
+        host
+    };
     // The storage connection file is the enforcing switch: when present the
     // host validates credentials, applies generated route scopes, serves
     // conversation SSE streams, and serves native API v4 domain routes

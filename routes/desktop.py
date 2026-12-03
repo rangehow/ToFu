@@ -137,16 +137,17 @@ async def desktop_poll():
     )
 
     # Settle results only after binding the poll to its authenticated owner
-    # and stable device identity.
-    resolved = resolve_results(
-        body.get('results', []), agent_id=agent_id, user_id=_bridge_user)
-    if resolved:
-        logger.info('[Desktop] resolved %d command results', resolved)
-    # 1a) RWA P2: streamed-command output frames (reassembly dedupes by seq)
+    # and stable device identity. Ingest output frames first: a frame batch and
+    # its terminal result travel in the same poll, and the command must still
+    # exist for the stream owner check when those frames are applied.
     stream_frames = resolve_streams(
         body.get('streams', []), agent_id=agent_id, user_id=_bridge_user)
     if stream_frames:
         logger.debug('[Desktop] ingested %d stream chunks', stream_frames)
+    resolved = resolve_results(
+        body.get('results', []), agent_id=agent_id, user_id=_bridge_user)
+    if resolved:
+        logger.info('[Desktop] resolved %d command results', resolved)
 
     # Once per connection epoch: wake the conversations waiting for this device
     # (docs/modules/remote_execution.md, "Waiting for an offline device").

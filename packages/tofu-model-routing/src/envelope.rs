@@ -82,3 +82,63 @@ pub fn decode_credential_secret(
     }
     Ok((plaintext.to_owned(), String::new(), Map::new()))
 }
+
+const MAX_SECRET_BYTES: usize = 8192;
+
+/// Validate secret plaintext and optional reference for repository `put_secret`.
+pub fn validate_secret_put(
+    plaintext: &Value,
+    secret_reference: Option<&str>,
+    subscription_account: bool,
+) -> Result<(String, String), RoutingError> {
+    let Some(raw) = plaintext.as_str() else {
+        return Err(RoutingError::routing("credential secret must be a string")
+            .with_kind("credential_secret_invalid"));
+    };
+    let normalized = raw.trim().to_owned();
+    if normalized.len() > MAX_SECRET_BYTES {
+        return Err(RoutingError::routing(format!(
+            "credential secret exceeds {MAX_SECRET_BYTES} bytes"
+        ))
+        .with_kind("credential_secret_invalid"));
+    }
+    if let Some(ref_str) = secret_reference {
+        if subscription_account || ref_str.trim().starts_with("oauth_") {
+            return Err(RoutingError::routing(
+                "Subscription account secret references are immutable",
+            ));
+        }
+        let trimmed = ref_str.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 256 {
+            return Err(
+                RoutingError::routing("secret_reference must be 1..256 characters")
+                    .with_kind("credential_secret_invalid"),
+            );
+        }
+    }
+    let key_hint = if subscription_account {
+        String::new()
+    } else {
+        credential_secret_display_hint(&normalized)
+    };
+    Ok((normalized, key_hint))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_secret_put_checks_bounds_and_oauth_immutability() {
+        let (val, hint) =
+            validate_secret_put(&Value::String(" sk-1234567890 ".into()), None, false).unwrap();
+        assert_eq!(val, "sk-1234567890");
+        assert!(hint.starts_with("sk-1"));
+        assert!(validate_secret_put(&Value::Number(1.into()), None, false).is_err());
+        assert!(validate_secret_put(&Value::String("a".repeat(9000)), None, false).is_err());
+        assert!(
+            validate_secret_put(&Value::String("tok".into()), Some("oauth_abc"), false).is_err()
+        );
+        assert!(validate_secret_put(&Value::String("tok".into()), Some("mrs_abc"), true).is_err());
+    }
+}

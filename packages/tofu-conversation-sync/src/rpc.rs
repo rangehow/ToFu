@@ -20,6 +20,7 @@ pub struct RpcState {
     schema_sets: HashMap<u64, schema_validation::CompiledSchemaSet>,
     admissions: HashMap<u64, snapshot_admission::SnapshotAdmissionRegistry>,
     trackers: HashMap<u64, broker_state::OwnerGenerationTracker>,
+    brokers: HashMap<u64, broker_state::BrokerState>,
     contracts: HashMap<u64, execution_identity::IdentityContract>,
 }
 
@@ -242,12 +243,12 @@ impl RpcState {
             )
             .map(Value::String),
             "validate_request" => {
-                turn_image::validate_turn_image_request(
-                    req_str(p, "conversation_id")?,
-                    req_str(p, "turn_id")?,
-                    req_i64(p, "user_id")?,
-                    req_i64(p, "projection_revision")?,
-                    req_i64(p, "image_index")?,
+                turn_image::validate_turn_image_request_value(
+                    p.get("conversation_id").unwrap_or(&Value::Null),
+                    p.get("turn_id").unwrap_or(&Value::Null),
+                    p.get("user_id").unwrap_or(&Value::Null),
+                    p.get("projection_revision").unwrap_or(&Value::Null),
+                    p.get("image_index").unwrap_or(&Value::Null),
                     req_i64(p, "max_turn_images")?,
                 )?;
                 Ok(Value::Bool(true))
@@ -381,6 +382,14 @@ impl RpcState {
                 let id = self.alloc_id();
                 self.contracts.insert(id, contract);
                 Ok(Value::from(id))
+            }
+            "load_contract" => {
+                let (contract, meta) = execution_identity::IdentityContract::load_from_repo_root(
+                    req_str(p, "repo_root")?,
+                )?;
+                let id = self.alloc_id();
+                self.contracts.insert(id, contract);
+                Ok(json!({"id": id, "meta": meta}))
             }
             "public_execution_fields" => {
                 let value = req_obj(p, "value")?;
@@ -595,13 +604,24 @@ impl RpcState {
                 p.get("owner_scope").and_then(Value::as_str).unwrap_or(""),
             )),
             "tool_result_from_turn" => {
-                match tool_results::tool_result_from_turn(
-                    p.get("turn").unwrap_or(&Value::Null),
-                    req_str(p, "conversation_id")?,
-                    req_str(p, "turn_id")?,
-                    req_i64(p, "round_index")?,
-                    req_i64(p, "projection_revision")?,
-                ) {
+                let res = if let Some(ri) = p.get("round_index") {
+                    tool_results::tool_result_from_turn_value(
+                        p.get("turn").unwrap_or(&Value::Null),
+                        req_str(p, "conversation_id")?,
+                        req_str(p, "turn_id")?,
+                        ri,
+                        req_i64(p, "projection_revision")?,
+                    )
+                } else {
+                    tool_results::tool_result_from_turn_value(
+                        p.get("turn").unwrap_or(&Value::Null),
+                        req_str(p, "conversation_id")?,
+                        req_str(p, "turn_id")?,
+                        &Value::Null,
+                        req_i64(p, "projection_revision")?,
+                    )
+                };
+                match res {
                     Ok(v) => Ok(json!({"status": "ok", "result": v})),
                     Err(tool_results::ToolResultError::Stale(rev)) => {
                         Ok(json!({"status": "stale", "currentRevision": rev}))
@@ -611,12 +631,19 @@ impl RpcState {
                     }
                 }
             }
-            "plan_effect_row_inspection" => Ok(tool_results::plan_effect_row_inspection(
-                p.get("rows").unwrap_or(&Value::Null),
-                req_str(p, "operation_id")?,
-                req_str(p, "expected_scope")?,
-                p.get("expected_task_id").and_then(Value::as_str),
-            )),
+            "plan_effect_row_inspection" => {
+                let set = p
+                    .get("schema_set_id")
+                    .and_then(Value::as_u64)
+                    .and_then(|id| self.schema_sets.get(&id));
+                Ok(tool_results::plan_effect_row_inspection(
+                    p.get("rows").unwrap_or(&Value::Null),
+                    req_str(p, "operation_id")?,
+                    req_str(p, "expected_scope")?,
+                    p.get("expected_task_id").and_then(Value::as_str),
+                    set,
+                ))
+            }
             _ => Err(format!("unknown tool_results action: {action}")),
         }
     }
@@ -745,6 +772,43 @@ impl RpcState {
                     req_str(p, "outcome")?,
                     req_str(p, "reason")?,
                 ))
+            }
+            "plan_snapshot_read" => sync_protocol::plan_snapshot_read(
+                req_str(p, "segment_payload")?,
+                req_str(p, "tool_payload")?,
+                req_str(p, "provider_replay_payload")?,
+                p.get("turn_limit").and_then(Value::as_i64),
+                p.get("owner_cache_scope").and_then(Value::as_str),
+            ),
+            "decide_head_read_retry" => Ok(sync_protocol::decide_head_read_retry(
+                req_obj(p, "stored")?,
+                req_i64(p, "expected_sync_sequence")?,
+                p.get("has_position")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                p.get("is_round_directory")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                p.get("attempt_index").and_then(Value::as_u64).unwrap_or(0) as usize,
+                p.get("max_attempts").and_then(Value::as_u64).unwrap_or(4) as usize,
+            )),
+            "validate_snapshot_view_request" => {
+                Ok(Value::Bool(sync_protocol::validate_snapshot_view_request(
+                    req_str(p, "name")?,
+                    p.get("has_projector")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    p.get("has_kwargs")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                )?))
+            }
+            "validate_changes_params" => {
+                sync_protocol::validate_changes_params(
+                    req_str(p, "diagnostic_payload")?,
+                    req_str(p, "provider_replay_payload")?,
+                )?;
+                Ok(Value::Bool(true))
             }
             _ => Err(format!("unknown sync_protocol action: {action}")),
         }
@@ -925,6 +989,88 @@ impl RpcState {
             )?)
             .map(Value::from)
             .unwrap_or(Value::Null)),
+            "create_broker" => {
+                let cap = req_i64(p, "capacity")?.max(1) as usize;
+                let mut b = broker_state::BrokerState::new(cap);
+                if let Some(entries) = p.get("resync").and_then(Value::as_array) {
+                    b.resync(entries);
+                }
+                let resolved = b.capacity();
+                let id = self.alloc_id();
+                self.brokers.insert(id, b);
+                Ok(json!({"id": id, "capacity": resolved}))
+            }
+            "broker_subscribe" => {
+                let id = req_u64(p, "id")?;
+                let b = self
+                    .brokers
+                    .get_mut(&id)
+                    .ok_or_else(|| "unknown broker id".to_owned())?;
+                let (stale, superseded) = b.subscribe(
+                    req_str(p, "user_id")?,
+                    req_str(p, "conversation_id")?,
+                    req_str(p, "principal_key")?,
+                    p.get("stream_client_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    req_i64(p, "stream_generation")?,
+                    req_u64(p, "subscription_id")?,
+                );
+                Ok(json!({"stale": stale, "superseded": superseded}))
+            }
+            "broker_unsubscribe" => {
+                let id = req_u64(p, "id")?;
+                if let Some(b) = self.brokers.get_mut(&id) {
+                    b.unsubscribe(req_u64(p, "subscription_id")?);
+                }
+                Ok(Value::Bool(true))
+            }
+            "broker_snapshot" => {
+                let id = req_u64(p, "id")?;
+                let b = self
+                    .brokers
+                    .get(&id)
+                    .ok_or_else(|| "unknown broker id".to_owned())?;
+                Ok(b.snapshot())
+            }
+            "broker_invalidate_targets" => {
+                let id = req_u64(p, "id")?;
+                let b = self
+                    .brokers
+                    .get(&id)
+                    .ok_or_else(|| "unknown broker id".to_owned())?;
+                let scopes = p.get("scopes").and_then(Value::as_array).map(Vec::as_slice);
+                Ok(json!(b.invalidate_targets(scopes)))
+            }
+            "broker_wake_targets" => {
+                let id = req_u64(p, "id")?;
+                let b = self
+                    .brokers
+                    .get_mut(&id)
+                    .ok_or_else(|| "unknown broker id".to_owned())?;
+                Ok(json!(b.wake_targets(
+                    req_str(p, "user_id")?,
+                    req_str(p, "conversation_id")?,
+                    p.get("sequence").and_then(Value::as_i64),
+                )))
+            }
+            "build_pending_abort_put_record" => Ok(broker_state::build_pending_abort_put_record(
+                req_str(p, "conversation_id")?,
+                req_i64(p, "owner")?,
+                p.get("timestamp").and_then(Value::as_f64).unwrap_or(0.0),
+            )),
+            "build_repo_query_payload" => broker_state::build_repo_query_payload(
+                req_str(p, "query_op")?,
+                req_obj(p, "params")?,
+            ),
+            "should_warn_unbounded_changes" => {
+                Ok(Value::Bool(broker_state::should_warn_unbounded_changes(
+                    p.get("max_bytes_present")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    p.get("result").and_then(Value::as_object),
+                )))
+            }
             _ => Err(format!("unknown broker action: {action}")),
         }
     }
@@ -986,11 +1132,11 @@ impl RpcState {
             )
             .map(Value::String),
             "validate_resume_source_request" => {
-                dispatch_contract::validate_resume_source_request(
-                    req_str(p, "conversation_id")?,
-                    req_str(p, "turn_id")?,
-                    req_str(p, "attempt_id")?,
-                    req_i64(p, "projection_revision")?,
+                dispatch_contract::validate_resume_source_request_value(
+                    p.get("conversation_id").unwrap_or(&Value::Null),
+                    p.get("turn_id").unwrap_or(&Value::Null),
+                    p.get("attempt_id").unwrap_or(&Value::Null),
+                    p.get("projection_revision").unwrap_or(&Value::Null),
                 )?;
                 Ok(Value::Bool(true))
             }
@@ -1045,6 +1191,23 @@ impl RpcState {
                 )?;
                 Ok(Value::Bool(true))
             }
+            "classify_resume_source_error" => Ok(Value::String(
+                dispatch_contract::classify_resume_source_error(
+                    p.get("code").and_then(Value::as_str).unwrap_or(""),
+                    p.get("message").and_then(Value::as_str).unwrap_or(""),
+                )
+                .to_owned(),
+            )),
+            "extract_task_resume_identities" => {
+                dispatch_contract::extract_task_resume_identities(req_obj(p, "task")?)
+            }
+            "step_producer_ancestry_budget" => dispatch_contract::step_producer_ancestry_budget(
+                req_str(p, "attempt_id")?,
+                req_str(p, "task_id")?,
+                &str_vec(p, "seen"),
+                req_i64(p, "remaining")?,
+            )
+            .map(Value::from),
             _ => Err(format!("unknown dispatch_contract action: {action}")),
         }
     }
@@ -1082,6 +1245,35 @@ impl RpcState {
                     .cloned()
                     .unwrap_or_default();
                 Ok(Value::Bool(resume_plan::closed_tool_occurrences(&msgs)))
+            }
+            "classify_context_read_error" => Ok(Value::String(
+                resume_plan::classify_context_read_error(
+                    p.get("code").and_then(Value::as_str).unwrap_or(""),
+                    p.get("message").and_then(Value::as_str).unwrap_or(""),
+                )
+                .to_owned(),
+            )),
+            "validate_text_candidate_rows" => {
+                let rows = p
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(Value::Bool(resume_plan::validate_text_candidate_rows(
+                    &rows,
+                    &str_vec(p, "pause_causes"),
+                )))
+            }
+            "finalize_cold_candidate_json" => {
+                let msgs = p
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(resume_plan::finalize_cold_candidate_json(
+                    &msgs,
+                    p.get("anchor").unwrap_or(&Value::Null),
+                ))
             }
             _ => Err(format!("unknown resume_plan action: {action}")),
         }
@@ -1135,6 +1327,20 @@ impl RpcState {
                 req_i64(p, "source_projection_revision")?,
                 req_str(p, "reason")?,
                 req_obj(p, "budget")?,
+            )),
+            "finalize_recovery_preview" => Ok(usage_recovery::finalize_recovery_preview(
+                req_str(p, "conversation_id")?,
+                req_str(p, "turn_id")?,
+                req_i64(p, "source_projection_revision")?,
+                req_obj(p, "config")?,
+                req_obj(p, "attempt")?,
+                req_obj(p, "budget_props")?,
+                p.get("input_tokens").and_then(Value::as_i64),
+                p.get("output_reserve").and_then(Value::as_i64).unwrap_or(0),
+                p.get("fallback_reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("blocked"),
+                req_obj(p, "fallback_budget")?,
             )),
             "build_confirmed_recovery" => match usage_recovery::build_confirmed_recovery(
                 req_obj(p, "source")?,
@@ -1306,6 +1512,72 @@ impl RpcState {
                     .unwrap_or(""),
                 req_str(p, "restart_recovery_reason")?,
             )),
+            "validate_exit_checkpoint_ack" => {
+                worker_recovery::validate_exit_checkpoint_ack(
+                    p.get("result").unwrap_or(&Value::Null),
+                    req_str(p, "expected_guard_contract")?,
+                )?;
+                Ok(Value::Bool(true))
+            }
+            "plan_preparation_exit" => worker_recovery::plan_preparation_exit(
+                p.get("witness").unwrap_or(&Value::Null),
+                req_str(p, "exit_format")?,
+                req_obj(p, "attempt")?,
+                p.get("task_user_id"),
+                p.get("expected_user_id").unwrap_or(&Value::Null),
+                p.get("task_context_ok")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ),
+            "evaluate_recovery_entry_and_state" => {
+                worker_recovery::evaluate_recovery_entry_and_state(p)
+            }
+            "plan_worker_dispatch" => worker_recovery::plan_worker_dispatch(
+                p.get("attempt").filter(|v| !v.is_null()),
+                req_str(p, "attempt_id")?,
+            ),
+            "compute_claimed_abort_after_ts" => Ok(Value::from(
+                worker_recovery::compute_claimed_abort_after_ts(
+                    p.get("attempt_dispatch_started_ms").and_then(Value::as_f64),
+                    p.get("attempt_created_at")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0),
+                    p.get("goal_source_run_present")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    p.get("goal_abort_after_ts").and_then(Value::as_f64),
+                ),
+            )),
+            "build_unentered_cancel_carrier_patch" => {
+                Ok(worker_recovery::build_unentered_cancel_carrier_patch(
+                    req_obj(p, "projection")?,
+                    p.get("cancellation_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    p.get("cancellation_detail")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                ))
+            }
+            "validate_unentered_cancel_receipt" => {
+                worker_recovery::validate_unentered_cancel_receipt(
+                    req_str(p, "attempt_status")?,
+                    p.get("has_started_at")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                )?;
+                Ok(Value::Bool(true))
+            }
+            "validate_settled_preconditions" => {
+                worker_recovery::validate_settled_preconditions(
+                    req_str(p, "attempt_status")?,
+                    p.get("terminal_persistence_pending")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                )?;
+                Ok(Value::Bool(true))
+            }
+            "plan_recovery_settlement" => worker_recovery::plan_recovery_settlement(p),
             _ => Err(format!("unknown worker_recovery action: {action}")),
         }
     }
@@ -1576,6 +1848,119 @@ impl RpcState {
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
             ),
+            "local_undo_available" => Ok(Value::Bool(command_policy::local_undo_available(
+                p.get("files").unwrap_or(&Value::Null),
+                p.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+            ))),
+            "owes_input_translation_text" => {
+                Ok(Value::Bool(command_policy::owes_input_translation_text(
+                    p.get("projection").unwrap_or(&Value::Null),
+                )))
+            }
+            "build_attempt_start_error_spec" => Ok(command_policy::build_attempt_start_error_spec(
+                p.get("cause_detail").and_then(Value::as_str),
+                p.get("cause_hint").and_then(Value::as_str),
+                p.get("raw_error").and_then(Value::as_str),
+            )),
+            "plan_restore_accepted_attempt" => command_policy::plan_restore_accepted_attempt(
+                req_obj(p, "accepted_config")?,
+                req_obj(p, "turn")?,
+                req_obj(p, "attempt")?,
+                p.get("user_id").unwrap_or(&Value::Null),
+                p.get("binding")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice),
+                &str_vec(p, "pause_causes"),
+                p.get("has_checkpoint_modified_file_list")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ),
+            "plan_create_turn_pair_args" => Ok(command_policy::plan_create_turn_pair_args(
+                req_obj(p, "data")?,
+                req_str(p, "command_id")?,
+                req_str(p, "output_actor")?,
+                req_str(p, "output_kind")?,
+                p.get("strict_lane")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                p.get("request_started_at")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                p.get("trusted_usage_recovery_revision")
+                    .and_then(Value::as_i64),
+                p.get("expected_conversation_revision")
+                    .and_then(Value::as_i64),
+                p.get("conversation_defaults").filter(|v| !v.is_null()),
+                p.get("queue_binding").filter(|v| !v.is_null()),
+            )),
+            "plan_create_attempt_setup" => Ok(command_policy::plan_create_attempt_setup(
+                req_str(p, "operation")?,
+                p.get("auto_translate")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            )),
+            "plan_file_changes_command" => Ok(command_policy::plan_file_changes_command(
+                req_str(p, "operation")?,
+                req_obj(p, "body")?,
+                req_obj(p, "turn")?,
+                p.get("local_undo_override").and_then(Value::as_bool),
+            )),
+            "validate_create_lane_request" => {
+                match command_policy::validate_create_lane_request(req_obj(p, "body")?) {
+                    Ok(v) => Ok(json!({"ok": true, "result": v})),
+                    Err((field, msg)) => Ok(json!({"ok": false, "field": field, "message": msg})),
+                }
+            }
+            "plan_attempt_start" => command_policy::plan_attempt_start(
+                req_obj(p, "result")?,
+                req_obj(p, "request_config")?,
+                p.get("abort_after_ts").and_then(Value::as_f64),
+                p.get("now_ts").and_then(Value::as_f64).unwrap_or(0.0),
+            ),
+            "build_steer_response" => Ok(command_policy::build_steer_response(
+                p.get("committed").and_then(Value::as_object),
+                req_str(p, "command_id")?,
+                req_str(p, "block_id")?,
+                req_str(p, "conversation_id")?,
+                p.get("already_committed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                p.get("fallback_revision").and_then(Value::as_i64),
+            )),
+            "plan_task_start_preparation" => Ok(command_policy::plan_task_start_preparation(
+                req_obj(p, "config")?,
+                p.get("aborted").and_then(Value::as_bool).unwrap_or(false),
+                p.get("external_runtime")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                p.get("has_flow_entry")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                p.get("now_ts").and_then(Value::as_f64).unwrap_or(0.0),
+                p.get("flow_selected_override").and_then(Value::as_bool),
+            )),
+            "extract_preserved_plan_fields" => Ok(Value::Object(
+                command_policy::extract_preserved_plan_fields(
+                    p.get("current_projection").filter(|v| !v.is_null()),
+                ),
+            )),
+            "plan_execute_plan_turn_args" => Ok(command_policy::plan_execute_plan_turn_args(
+                req_obj(p, "source")?,
+                req_str(p, "command_id")?,
+                req_str(p, "turn_id")?,
+                p.get("handoff").unwrap_or(&Value::Null),
+                p.get("request_started_at")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+            )),
+            "plan_create_turn_phase2" => command_policy::plan_create_turn_phase2(p),
+            "plan_queued_delivery" => command_policy::plan_queued_delivery(p),
+            "plan_task_start_context" => Ok(command_policy::plan_task_start_context(
+                req_str(p, "conv_id")?,
+                p.get("turn_id"),
+                p.get("attempt_id"),
+                req_i64(p, "owner_user_id")?,
+            )),
             _ => Err(format!("unknown command_policy action: {action}")),
         }
     }

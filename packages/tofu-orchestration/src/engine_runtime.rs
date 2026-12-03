@@ -1,0 +1,1009 @@
+//! Pure-Rust execution runtime planners, projections, and event builders
+//! (`engine.py`, `role_runtime.py`, `subflow_runtime.py`, `execution_runtime.py`,
+//! `parallel_runtime.py`, `branch_runtime.py`, `fanout_runtime.py`,
+//! `human_gate_runtime.py`, `human_gate_request_identity.py`).
+
+use std::fmt::Write as _;
+
+use regex::Regex;
+use serde_json::{json, Map, Value};
+
+use crate::events::{
+    event_preview, human_gate_notify_event, human_gate_request_event, human_gate_resolved_event,
+    trace_activity_snapshot,
+};
+use crate::journal::fingerprint;
+use crate::lifecycle::outcome_from_result;
+use crate::runtime_state::{append_role_context, subflow_deliverable};
+use crate::specs::{
+    resolve_node_runtime_param, DEFAULT_HUMAN_APPROVAL_TIMEOUT, MAX_SUBFLOW_DEPTH, VERIFIER_ROLES,
+};
+
+fn py_round_1(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let scaled = v * 10.0;
+    let floor = scaled.floor();
+    let frac = scaled - floor;
+    let rounded = if (frac - 0.5).abs() < 1e-12 {
+        if (floor as i64) % 2 == 0 {
+            floor
+        } else {
+            floor + 1.0
+        }
+    } else {
+        scaled.round()
+    };
+    rounded / 10.0
+}
+
+fn py_repr_str(s: &str) -> String {
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+// ── Walk stepper & artifact declaration (engine.py) ─────────────────────
+
+pub fn walk_step(
+    nodes: &Map<String, Value>,
+    fwd: &Map<String, Value>,
+    node_id: Option<&str>,
+    stop_at: Option<&str>,
+    guard: usize,
+    budget: usize,
+) -> Result<Value, String> {
+    let Some(nid) = node_id.filter(|s| !s.is_empty()) else {
+        return Ok(json!({"action": "halt", "next": Value::Null}));
+    };
+    if stop_at.is_some_and(|s| s == nid) {
+        return Ok(json!({"action": "halt", "next": Value::Null}));
+    }
+    let next_guard = guard + 1;
+    if next_guard > budget {
+        return Err("walk exceeded node budget \u{2014} likely an unhandled cycle".to_string());
+    }
+    let Some(node) = nodes.get(nid) else {
+        return Ok(json!({"action": "halt", "next": Value::Null}));
+    };
+    let kind = node.get("kind").and_then(Value::as_str).unwrap_or("");
+    let ntype = node.get("type").and_then(Value::as_str).unwrap_or("");
+    let single_next = fwd
+        .get(nid)
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str);
+
+    let action = if kind == "stop" {
+        "halt"
+    } else if kind == "start" || kind == "barrier" {
+        "advance"
+    } else if ntype == "role" {
+        "role"
+    } else if ntype == "subflow" {
+        "subflow"
+    } else if kind == "parallel" {
+        "parallel"
+    } else if kind == "fanout" {
+        "fanout"
+    } else if kind == "loop" {
+        "loop"
+    } else if kind == "branch" {
+        "branch"
+    } else if kind == "artifact" {
+        "artifact"
+    } else if kind == "human" {
+        "human"
+    } else {
+        "skip"
+    };
+
+    Ok(json!({
+        "action": action,
+        "node_id": nid,
+        "next": single_next,
+        "guard": next_guard,
+        "kind": kind,
+        "type": ntype,
+    }))
+}
+
+pub fn build_artifact_declaration(node: &Value) -> Value {
+    let params = node.get("params").and_then(Value::as_object);
+    let node_id = node.get("id").cloned().unwrap_or(Value::Null);
+    let path = params
+        .and_then(|p| p.get("path"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let name = node
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or(if path.is_empty() { None } else { Some(path) })
+        .unwrap_or("deliverable");
+    let format = params
+        .and_then(|p| p.get("format"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file");
+    let description = params
+        .and_then(|p| p.get("description"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let entry = json!({
+        "node_id": node_id,
+        "name": name,
+        "path": path,
+        "format": format,
+        "description": description,
+    });
+    let mut event = entry.as_object().cloned().unwrap_or_default();
+    event.insert("type".into(), json!("artifact_declared"));
+    json!({
+        "entry": entry,
+        "event": Value::Object(event),
+    })
+}
+
+// ── Role runtime helpers (role_runtime.py) ──────────────────────────────
+
+pub fn role_step_start(node: &Value) -> Value {
+    let node_id = node.get("id").cloned().unwrap_or(Value::Null);
+    let role = node
+        .get("role")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("general");
+    let shared = resolve_node_runtime_param(node, "isolation").as_str() == Some("shared-context");
+    let verifier = VERIFIER_ROLES.contains(&role);
+    let emits = resolve_node_runtime_param(node, "emits");
+    let isolation = if shared { "shared" } else { "fresh" };
+    let name = node
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(role);
+
+    json!({
+        "node_id": node_id,
+        "role": role,
+        "shared": shared,
+        "verifier": verifier,
+        "emits": emits,
+        "isolation": isolation,
+        "step_start_event": {
+            "type": "step_start",
+            "node_id": node_id,
+            "role": role,
+            "name": name,
+            "emits": emits,
+            "isolation": isolation,
+        },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn role_step_complete(
+    node_id: &Value,
+    role: &str,
+    emits: &Value,
+    output: &str,
+    status: &str,
+    error: &str,
+    thinking: &str,
+    resolved_model: &str,
+    model_route_proj: Option<&Value>,
+    tool_log: &[Value],
+    output_projection: Option<&Value>,
+    state_changing: i64,
+    exploratory: i64,
+    names: &[String],
+) -> Value {
+    let activity =
+        trace_activity_snapshot(&json!(state_changing), &json!(exploratory), &json!(names));
+    let mut ev = Map::new();
+    ev.insert("type".into(), json!("step_complete"));
+    ev.insert("node_id".into(), node_id.clone());
+    ev.insert("role".into(), json!(role));
+    ev.insert("status".into(), json!(status));
+    if !error.is_empty() {
+        ev.insert("error".into(), json!(error));
+    }
+    ev.insert("preview".into(), json!(event_preview(&json!(output))));
+    ev.insert("output".into(), json!(output));
+    ev.insert("thinking".into(), json!(thinking));
+    ev.insert("emits".into(), emits.clone());
+    if !resolved_model.is_empty() {
+        ev.insert("model".into(), json!(resolved_model));
+        if let Some(proj) = model_route_proj {
+            ev.insert("modelRoute".into(), proj.clone());
+        }
+    }
+    if !tool_log.is_empty() {
+        ev.insert("tool_log".into(), Value::Array(tool_log.to_vec()));
+    }
+    if let Some(op) = output_projection.filter(|v| v.as_object().is_some_and(|m| !m.is_empty())) {
+        ev.insert("outputProjection".into(), op.clone());
+    }
+    if let Some(act_obj) = activity.as_object() {
+        for (k, v) in act_obj {
+            ev.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(ev)
+}
+
+// ── Subflow runtime helpers (subflow_runtime.py) ────────────────────────
+
+pub fn subflow_prepare(node: &Value, depth: i64) -> Result<Value, String> {
+    let node_id = node.get("id").cloned().unwrap_or(Value::Null);
+    let node_id_repr = match &node_id {
+        Value::String(s) => py_repr_str(s),
+        Value::Null => "None".to_string(),
+        other => other.to_string(),
+    };
+    if depth + 1 > MAX_SUBFLOW_DEPTH as i64 {
+        return Err(format!(
+            "isolated subflow {node_id_repr} nesting exceeds MAX_SUBFLOW_DEPTH ({MAX_SUBFLOW_DEPTH})"
+        ));
+    }
+    let role = node
+        .get("role")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("general");
+    let emits = resolve_node_runtime_param(node, "emits");
+    let name = node
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(role);
+    let params = node.get("params").and_then(Value::as_object);
+    let embedded = params
+        .and_then(|p| p.get("definition"))
+        .filter(|v| !v.is_null())
+        .cloned();
+    let ref_id = params
+        .and_then(|p| p.get("ref"))
+        .filter(|v| !v.is_null())
+        .cloned();
+
+    Ok(json!({
+        "node_id": node_id,
+        "role": role,
+        "emits": emits,
+        "embedded_definition": embedded,
+        "ref_id": ref_id,
+        "step_start_event": {
+            "type": "step_start",
+            "node_id": node_id,
+            "role": role,
+            "name": name,
+            "emits": emits,
+            "isolation": "isolated",
+            "subflow": true,
+        },
+    }))
+}
+
+pub fn subflow_finalize(
+    node_id: &Value,
+    role: &str,
+    emits: &Value,
+    context: &str,
+    raw_result: &Value,
+    raw_type_name: Option<&str>,
+) -> Value {
+    let result_val = if raw_result.is_object() {
+        raw_result.clone()
+    } else {
+        let tname = raw_type_name.unwrap_or("unknown");
+        json!({
+            "ok": false,
+            "status": "failed",
+            "final": "",
+            "error": format!("invalid child executor result: expected a mapping, got {tname}"),
+        })
+    };
+    let verifier_roles: Vec<String> = VERIFIER_ROLES.iter().map(|s| (*s).to_string()).collect();
+    let output = subflow_deliverable(&result_val, &verifier_roles);
+    let status = result_val
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("completed")
+        .to_string();
+    let error = match result_val.get("error") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    };
+    let aborted = status == "aborted";
+    let child_outcome = outcome_from_result(&result_val, "");
+    let activity = trace_activity_snapshot(&json!(0), &json!(0), &Value::Null);
+    let mut ev = Map::new();
+    ev.insert("type".into(), json!("step_complete"));
+    ev.insert("node_id".into(), node_id.clone());
+    ev.insert("role".into(), json!(role));
+    ev.insert("status".into(), json!(status));
+    ev.insert("preview".into(), json!(event_preview(&json!(output))));
+    ev.insert("output".into(), json!(output));
+    ev.insert("emits".into(), emits.clone());
+    ev.insert("subflow".into(), json!(true));
+    if let Some(act_obj) = activity.as_object() {
+        for (k, v) in act_obj {
+            ev.insert(k.clone(), v.clone());
+        }
+    }
+    let next_context = append_role_context(context, role, &output);
+    let node_id_repr = match node_id {
+        Value::String(s) => py_repr_str(s),
+        Value::Null => "None".to_string(),
+        other => other.to_string(),
+    };
+    let fail_message = if status == "failed" {
+        let detail = if error.is_empty() {
+            "no detail"
+        } else {
+            error.as_str()
+        };
+        Some(format!("isolated subflow {node_id_repr} failed: {detail}"))
+    } else {
+        None
+    };
+
+    json!({
+        "output": output,
+        "status": status,
+        "error": error,
+        "aborted": aborted,
+        "outcome_category": child_outcome.category,
+        "stop_reason": child_outcome.stop_reason,
+        "runtime_error": child_outcome.runtime_error(),
+        "step_complete_event": Value::Object(ev),
+        "next_context": next_context,
+        "fail_message": fail_message,
+    })
+}
+
+// ── Execution runtime helpers (execution_runtime.py) ────────────────────
+
+pub fn execution_start_plan(
+    definition: &Value,
+    nodes: &Map<String, Value>,
+    start_id: &str,
+    initial_context: &str,
+) -> Value {
+    let mut context = initial_context.to_string();
+    if context.trim().is_empty() {
+        if let Some(seed) = nodes
+            .get(start_id)
+            .and_then(|n| n.get("params"))
+            .and_then(|p| p.get("seed"))
+            .and_then(Value::as_str)
+        {
+            if !seed.trim().is_empty() {
+                context = seed.to_string();
+            }
+        }
+    }
+    let name = definition.get("name").cloned().unwrap_or(Value::Null);
+    json!({
+        "context": context,
+        "flow_start_event": {
+            "type": "flow_start",
+            "name": name,
+            "nodes": nodes.len(),
+        },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execution_finish_plan(
+    terminal_wire: &Value,
+    agents_run: i64,
+    elapsed: f64,
+    final_output: &str,
+    error: &Value,
+) -> Value {
+    let ok = terminal_wire
+        .get("ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let engine_status = terminal_wire
+        .get("engine_status")
+        .and_then(Value::as_str)
+        .unwrap_or("failed");
+    let stop_reason = terminal_wire
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lifecycle_status = terminal_wire
+        .get("lifecycle_status")
+        .and_then(Value::as_str)
+        .unwrap_or("error");
+    let category = terminal_wire
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("failure");
+    let finish_reason = terminal_wire
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("error");
+
+    let flow_complete_event = json!({
+        "type": "flow_complete",
+        "status": engine_status,
+        "agents_run": agents_run,
+        "elapsed": py_round_1(elapsed),
+        "ok": ok,
+        "stop_reason": stop_reason,
+        "lifecycle_status": lifecycle_status,
+        "outcome_category": category,
+        "finish_reason": finish_reason,
+        "outcome": terminal_wire,
+    });
+    let result_base = json!({
+        "ok": ok,
+        "status": engine_status,
+        "stop_reason": stop_reason,
+        "outcome": terminal_wire,
+        "final": final_output,
+        "agents_run": agents_run,
+        "error": error,
+    });
+    json!({
+        "flow_complete_event": flow_complete_event,
+        "result_base": result_base,
+    })
+}
+
+// ── Parallel runtime helpers (parallel_runtime.py) ──────────────────────
+
+pub fn parallel_merge(context: &str, outputs: &[String]) -> String {
+    let mut merged = context.to_string();
+    for out in outputs {
+        if merged.is_empty() {
+            merged.push_str(out);
+        } else {
+            merged.push_str("\n\n");
+            merged.push_str(out);
+        }
+    }
+    merged
+}
+
+pub fn parallel_branch_failure(branch_id: &str, error_type: &str, error_msg: &str) -> Value {
+    let detail = format!("{error_type}: {error_msg}");
+    json!({
+        "detail": detail,
+        "output_marker": format!("[branch {branch_id} FAILED: {detail}]"),
+        "envelope_args": {
+            "kind": "generic",
+            "message": "并行分支执行失败\nParallel orchestration branch failed",
+            "detail": format!("parallel branch failed: {error_msg}"),
+            "context": "orchestration:parallel",
+            "source": "lib.orchestration.parallel_runtime",
+            "raw": detail,
+            "retryable": false,
+        },
+    })
+}
+
+// ── Branch runtime helpers (branch_runtime.py) ──────────────────────────
+
+pub fn branch_classifier_spec(
+    branch_id: &str,
+    node: &Value,
+    context: &str,
+    labels: &Map<String, Value>,
+) -> Value {
+    let params = node.get("params").and_then(Value::as_object);
+    let classifier_role = params
+        .and_then(|p| p.get("classifier"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let tier = params
+        .and_then(|p| p.get("tier"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("light");
+    let node_name = node
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("branch");
+    let options = labels
+        .values()
+        .map(|v| py_repr_str(v.as_str().unwrap_or("")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let prompt = format!(
+        "{context}\n\n## Routing decision\nChoose exactly ONE next step by replying with its label.\nOptions: {options}"
+    );
+    json!({
+        "id": format!("{branch_id}__classifier"),
+        "type": "role",
+        "role": classifier_role,
+        "name": format!("{node_name} classifier"),
+        "params": {
+            "objective": prompt,
+            "tier": tier,
+        },
+    })
+}
+
+// ── Fanout runtime helpers (fanout_runtime.py) ──────────────────────────
+
+pub fn fanout_prepare(node: &Value, execution_scope: &str, fallback_suffix: &str) -> Value {
+    let node_id = node.get("id").and_then(Value::as_str).unwrap_or("");
+    let params = node.get("params").and_then(Value::as_object);
+    let raw = params.and_then(|p| p.get("specs_json")).cloned();
+    let suffix = if !execution_scope.is_empty() {
+        fingerprint(&Value::String(execution_scope.to_string()))
+            .chars()
+            .take(32)
+            .collect::<String>()
+    } else {
+        fallback_suffix.to_string()
+    };
+    let scope = format!("{node_id}:{suffix}");
+    let needs_planner = match &raw {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        _ => false,
+    };
+    let planner_node = if needs_planner {
+        let base_obj = params
+            .and_then(|p| p.get("objective"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Decompose this work");
+        json!({
+            "id": format!("{scope}:planner"),
+            "type": "role",
+            "role": "planner",
+            "params": {
+                "objective": format!(
+                    "{base_obj}\nReturn ONLY a JSON array of tasks with id, role, objective, context, depends_on. Dependencies reference task ids. Do not execute tasks. All tools and models remain bounded by inherited authority."
+                ),
+                "tools": [],
+            },
+        })
+    } else {
+        Value::Null
+    };
+    json!({
+        "scope": scope,
+        "raw": raw,
+        "planner_node": planner_node,
+    })
+}
+
+pub fn fanout_build_nodes(scope: &str, specs: &[Value]) -> Value {
+    let mut nodes = Map::new();
+    for spec in specs {
+        let Some(obj) = spec.as_object() else {
+            continue;
+        };
+        let sid = obj.get("id").and_then(Value::as_str).unwrap_or("");
+        let role = obj.get("role").and_then(Value::as_str).unwrap_or("general");
+        let objective = obj.get("objective").and_then(Value::as_str).unwrap_or("");
+        let mut params = Map::new();
+        params.insert("objective".into(), json!(objective));
+        if let Some(mo) = obj
+            .get("model_override")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            params.insert("model_override".into(), json!(mo));
+        }
+        if let Some(tools) = obj.get("tools").filter(|v| !v.is_null()) {
+            params.insert("tools".into(), tools.clone());
+        }
+        nodes.insert(
+            sid.to_string(),
+            json!({
+                "id": format!("{scope}:{sid}"),
+                "type": "role",
+                "role": role,
+                "params": Value::Object(params),
+            }),
+        );
+    }
+    Value::Object(nodes)
+}
+
+pub fn fanout_finalize(
+    node_id: &str,
+    scope: &str,
+    context: &str,
+    spec_ids: &[String],
+    outputs: &Map<String, Value>,
+) -> Value {
+    let output = spec_ids
+        .iter()
+        .map(|sid| {
+            let body = outputs.get(sid).and_then(Value::as_str).unwrap_or("");
+            format!("[{sid}]\n{body}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let complete_event = json!({
+        "type": "fanout_complete",
+        "node_id": node_id,
+        "execution_id": scope,
+        "output": event_preview(&json!(output)),
+        "status": "completed",
+    });
+    let next_context = match (context.is_empty(), output.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => output,
+        (false, true) => context.to_string(),
+        (false, false) => format!("{context}\n\n{output}"),
+    };
+    json!({
+        "complete_event": complete_event,
+        "next_context": next_context,
+    })
+}
+
+// ── Human gate runtime & BLAKE2s request identity ───────────────────────
+
+const BLAKE2S_IV: [u32; 8] = [
+    0x6A09_E667,
+    0xBB67_AE85,
+    0x3C6E_F372,
+    0xA54F_F53A,
+    0x510E_527F,
+    0x9B05_688C,
+    0x1F83_D9AB,
+    0x5BE0_CD19,
+];
+
+const BLAKE2S_SIGMA: [[usize; 16]; 10] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+];
+
+fn blake2s_g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+    v[d] = (v[d] ^ v[a]).rotate_right(16);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(12);
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+    v[d] = (v[d] ^ v[a]).rotate_right(8);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(7);
+}
+
+fn blake2s_compress(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool) {
+    let mut m = [0u32; 16];
+    for (i, chunk) in block.chunks_exact(4).enumerate() {
+        m[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    let mut v = [0u32; 16];
+    v[..8].copy_from_slice(h);
+    v[8..].copy_from_slice(&BLAKE2S_IV);
+    v[12] ^= t as u32;
+    v[13] ^= (t >> 32) as u32;
+    if last {
+        v[14] = !v[14];
+    }
+    for s in &BLAKE2S_SIGMA {
+        blake2s_g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+        blake2s_g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+        blake2s_g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+        blake2s_g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+        blake2s_g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+        blake2s_g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+        blake2s_g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+        blake2s_g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+    }
+    for i in 0..8 {
+        h[i] ^= v[i] ^ v[i + 8];
+    }
+}
+
+/// RFC 7693 BLAKE2s with `digest_size = 4`, returning lowercase 8-char hex.
+pub fn blake2s_4_hex(input: &[u8]) -> String {
+    let mut h = BLAKE2S_IV;
+    h[0] ^= 0x0101_0000 ^ 4;
+    let mut offset = 0usize;
+    let mut t = 0u64;
+    if input.is_empty() {
+        let block = [0u8; 64];
+        blake2s_compress(&mut h, &block, 0, true);
+    } else {
+        while input.len() - offset > 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&input[offset..offset + 64]);
+            t += 64;
+            blake2s_compress(&mut h, &block, t, false);
+            offset += 64;
+        }
+        let rem = input.len() - offset;
+        let mut block = [0u8; 64];
+        block[..rem].copy_from_slice(&input[offset..]);
+        t += rem as u64;
+        blake2s_compress(&mut h, &block, t, true);
+    }
+    let bytes = h[0].to_le_bytes();
+    let mut out = String::with_capacity(8);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn human_gate_request_fragment(value: &str, fallback: &str) -> String {
+    let raw = value.trim();
+    if raw.is_empty() {
+        return fallback.to_string();
+    }
+    let re = Regex::new(r"[^A-Za-z0-9_.-]+").expect("valid regex");
+    let replaced = re.replace_all(raw, "-");
+    let fragment = replaced.trim_matches(|c| matches!(c, '-' | '_' | '.'));
+    if fragment == raw && fragment.chars().count() <= 64 {
+        return fragment.to_string();
+    }
+    let digest = blake2s_4_hex(raw.as_bytes());
+    let base = if fragment.is_empty() {
+        fallback
+    } else {
+        fragment
+    };
+    let prefix: String = base.chars().take(48).collect();
+    format!("{prefix}-{digest}")
+}
+
+pub fn human_gate_request_id(scope: &str, node_id: &str, sequence: i64) -> String {
+    let frag = human_gate_request_fragment(node_id, "human");
+    format!("orch_{scope}_{frag}_{sequence}")
+}
+
+pub fn parse_approval_timeout(value: &Value) -> i64 {
+    match value {
+        Value::Null => DEFAULT_HUMAN_APPROVAL_TIMEOUT,
+        Value::Bool(b) => i64::from(*b),
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+            .unwrap_or(DEFAULT_HUMAN_APPROVAL_TIMEOUT),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                DEFAULT_HUMAN_APPROVAL_TIMEOUT
+            } else {
+                trimmed
+                    .parse::<i64>()
+                    .unwrap_or(DEFAULT_HUMAN_APPROVAL_TIMEOUT)
+            }
+        }
+        _ => DEFAULT_HUMAN_APPROVAL_TIMEOUT,
+    }
+}
+
+pub fn human_gate_prepare(node: &Value) -> Value {
+    let mode = resolve_node_runtime_param(node, "mode")
+        .as_str()
+        .unwrap_or("approve")
+        .to_string();
+    let prompt_val = resolve_node_runtime_param(node, "prompt");
+    let prompt = match &prompt_val {
+        Value::Null => String::new(),
+        Value::String(s) => s.trim().to_string(),
+        other => other.to_string().trim().to_string(),
+    };
+    let node_id = node.get("id").cloned().unwrap_or(Value::Null);
+    let label = node
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Human")
+        .to_string();
+    let timeout_sec = parse_approval_timeout(&resolve_node_runtime_param(node, "timeout_sec"));
+    let notify_event = if mode == "notify" {
+        human_gate_notify_event(&node_id, &json!(label), &json!(prompt))
+    } else {
+        Value::Null
+    };
+    json!({
+        "node_id": node_id,
+        "label": label,
+        "mode": mode,
+        "prompt": prompt,
+        "timeout_sec": timeout_sec,
+        "notify_event": notify_event,
+    })
+}
+
+pub fn human_gate_build_request(
+    node_id: &Value,
+    label: &str,
+    mode: &str,
+    prompt: &str,
+    request_id: &str,
+) -> Value {
+    human_gate_request_event(
+        node_id,
+        &json!(label),
+        &json!(mode),
+        &json!(prompt),
+        &json!(request_id),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn human_gate_resolve(
+    node_id: &Value,
+    label: &str,
+    mode: &str,
+    request_id: &str,
+    context: &str,
+    cancelled: bool,
+    answer: Option<&str>,
+    approved_in: bool,
+) -> Value {
+    let mode_val = json!(mode);
+    let req_val = json!(request_id);
+    if mode == "input" {
+        if cancelled || answer.is_none() {
+            let ev =
+                human_gate_resolved_event(node_id, &mode_val, &req_val, "cancelled", None, None);
+            return json!({
+                "resolved_event": ev,
+                "context": context,
+                "aborted": true,
+            });
+        }
+        let ans = answer.unwrap_or("");
+        let ans_val = json!(ans);
+        let ev = human_gate_resolved_event(
+            node_id,
+            &mode_val,
+            &req_val,
+            "answered",
+            None,
+            Some(&ans_val),
+        );
+        let block = format!("[Human input \u{2014} {label}]\n{ans}");
+        let next_context = if context.is_empty() {
+            block
+        } else {
+            format!("{context}\n\n{block}")
+        };
+        return json!({
+            "resolved_event": ev,
+            "context": next_context,
+            "aborted": false,
+        });
+    }
+
+    let approved = approved_in && !cancelled;
+    let resolution = if cancelled {
+        "cancelled"
+    } else if approved {
+        "approved"
+    } else {
+        "rejected"
+    };
+    let ev = human_gate_resolved_event(
+        node_id,
+        &mode_val,
+        &req_val,
+        resolution,
+        Some(approved),
+        None,
+    );
+    json!({
+        "resolved_event": ev,
+        "context": context,
+        "aborted": !approved,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blake2s_4_matches_python_hashlib_vectors() {
+        assert_eq!(blake2s_4_hex(b""), "36e9d246");
+        assert_eq!(blake2s_4_hex(b"abc"), "df7101d3");
+        assert_eq!(blake2s_4_hex(b"hello world"), "60e5d1c0");
+        assert_eq!(blake2s_4_hex(b"node/1:weird spaces!"), "015fb75a");
+    }
+
+    #[test]
+    fn human_gate_request_fragment_sanitizes_and_hashes() {
+        assert_eq!(
+            human_gate_request_fragment("clean_id-1.2", "human"),
+            "clean_id-1.2"
+        );
+        assert_eq!(human_gate_request_fragment("   ", "human"), "human");
+        assert_eq!(
+            human_gate_request_fragment("node/1:weird spaces!", "human"),
+            "node-1-weird-spaces-015fb75a"
+        );
+    }
+
+    #[test]
+    fn walk_step_dispatches_node_kinds_and_enforces_budget() {
+        let nodes = json!({
+            "s": {"id": "s", "type": "control", "kind": "start"},
+            "w": {"id": "w", "type": "role", "role": "worker"},
+            "e": {"id": "e", "type": "control", "kind": "stop"},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let fwd = json!({"s": ["w"], "w": ["e"], "e": []})
+            .as_object()
+            .unwrap()
+            .clone();
+        let st1 = walk_step(&nodes, &fwd, Some("s"), None, 0, 10).unwrap();
+        assert_eq!(st1["action"], "advance");
+        assert_eq!(st1["next"], "w");
+        let st2 = walk_step(&nodes, &fwd, Some("w"), None, 1, 10).unwrap();
+        assert_eq!(st2["action"], "role");
+        let st3 = walk_step(&nodes, &fwd, Some("e"), None, 2, 10).unwrap();
+        assert_eq!(st3["action"], "halt");
+        assert!(walk_step(&nodes, &fwd, Some("w"), None, 10, 10).is_err());
+    }
+
+    #[test]
+    fn parallel_merge_and_human_gate_resolve_match_contracts() {
+        assert_eq!(
+            parallel_merge("seed", &["a".into(), "b".into()]),
+            "seed\n\na\n\nb"
+        );
+        assert_eq!(parallel_merge("", &["a".into()]), "a");
+        let res = human_gate_resolve(
+            &json!("h1"),
+            "Reviewer",
+            "input",
+            "req1",
+            "ctx",
+            false,
+            Some("yes"),
+            false,
+        );
+        assert_eq!(res["aborted"], false);
+        assert_eq!(
+            res["context"],
+            "ctx\n\n[Human input \u{2014} Reviewer]\nyes"
+        );
+        assert_eq!(res["resolved_event"]["resolution"], "answered");
+    }
+}

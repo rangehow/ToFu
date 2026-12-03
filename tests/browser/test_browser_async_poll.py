@@ -65,21 +65,13 @@ def _clean_state():
         q._commands.clear()
     with q._async_waiters_lock:
         q._async_waiters.clear()
-    with db.command_queue_lock:
-        db.command_queue.clear()
-        db._agents.clear()
-    with db._async_waiters_lock:
-        db._async_waiters.clear()
+    db.reset_state()
     yield
     with q._commands_lock:
         q._commands.clear()
     with q._async_waiters_lock:
         q._async_waiters.clear()
-    with db.command_queue_lock:
-        db.command_queue.clear()
-        db._agents.clear()
-    with db._async_waiters_lock:
-        db._async_waiters.clear()
+    db.reset_state()
 
 
 @pytest.mark.unit

@@ -129,3 +129,30 @@ def test_outline_gate_accepts_evidence_driven_layout_repetition():
     errors = _outline_errors(
         {'artifacts': {'research': {'cards': []}}}, {'pages': pages})
     assert not any('variety' in error for error in errors)
+
+
+def test_font_embedding_failure_ships_the_deck_unembedded(tmp_path, monkeypatch):
+    """Embedding is a polish layer; a subsetter failure must not cost the deck."""
+    import lib.slides.export_pptx as exporter
+
+    page = {
+        'pageType': 'content',
+        'background': {'type': 'solid', 'color': '$bg'},
+        'elements': [{
+            'elementId': 'copy', 'elementType': 'text',
+            'bounds': [80, 80, 800, 100],
+            'content': {'text': '仍然交付', 'style': '$body'},
+        }],
+    }
+
+    def boom(*args, **kwargs):
+        raise RuntimeError('fontTools exploded')
+
+    monkeypatch.setattr(exporter, '_prepare_fonts', boom)
+    output = tmp_path / 'degraded.pptx'
+    summary = exporter.export_pptx(_deck(tmp_path, page), str(output))
+    assert summary['embeddedFonts'] == 0
+    assert summary['embeddedFontParts'] == 0
+    assert summary['unembeddedFontStyleSlots'] == []
+    with zipfile.ZipFile(output) as archive:
+        assert archive.testzip() is None

@@ -1,9 +1,4 @@
-"""Structured validation issues with rolling string-list compatibility.
-
-Validators report one issue once.  Existing consumers continue receiving
-``errors`` and ``warnings`` as string lists, while inspection-aware consumers
-also receive stable ``severity``/``code``/JSON-Pointer ``path`` diagnostics.
-"""
+"""Structured validation issues with rolling string-list compatibility (Rust-backed)."""
 
 from __future__ import annotations
 
@@ -24,28 +19,19 @@ class ValidationIssueList(list[str]):
         text = str(message)
         super().append(text)
         self.diagnostics.append({
-            'severity': self.severity,
-            'code': str(code or ''),
-            'path': str(path or ''),
-            'message': text,
+            'severity': self.severity, 'code': str(code or ''),
+            'path': str(path or ''), 'message': text,
         })
 
-    def append(self, message: str) -> None:
-        self.add(message)
+    def append(self, message: str) -> None: self.add(message)
 
     def extend(self, messages: Iterable[str]) -> None:
         for message in messages:
             self.add(message)
 
 
-def report_validation_issue(
-    target: list,
-    message: object,
-    *,
-    code: str = '',
-    path: str = '',
-) -> None:
-    """Report through the structured collector or a legacy plain list."""
+def report_validation_issue(target: list, message: object, *,
+                            code: str = '', path: str = '') -> None:
     add = getattr(target, 'add', None)
     if callable(add):
         add(message, code=code, path=path)
@@ -54,68 +40,43 @@ def report_validation_issue(
 
 
 def validation_diagnostics(*issue_lists: list) -> list[dict[str, str]]:
-    """Return detached diagnostics from structured issue lists."""
-    diagnostics: list[dict[str, str]] = []
-    for issues in issue_lists:
-        for diagnostic in getattr(issues, 'diagnostics', ()):
-            diagnostics.append(dict(diagnostic))
-    return diagnostics
+    return [dict(d) for issues in issue_lists for d in getattr(issues, 'diagnostics', ())]
 
 
 def report_nested_validation_verdict(
-    errors: list,
-    warnings: list,
-    verdict: dict,
-    *,
-    message_prefix: str,
-    path_prefix: str,
-    fallback_code_prefix: str = 'nested.child',
+    errors: list, warnings: list, verdict: dict, *, message_prefix: str,
+    path_prefix: str, fallback_code_prefix: str = 'nested.child',
 ) -> None:
-    """Project a child verdict once while preserving legacy string messages."""
-    diagnostics = verdict.get('diagnostics') or []
-    for severity, target, key in (
-        ('error', errors, 'errors'),
-        ('warning', warnings, 'warnings'),
-    ):
-        metadata = [item for item in diagnostics
-                    if isinstance(item, dict)
-                    and item.get('severity') == severity]
-        for index, message in enumerate(verdict.get(key) or []):
-            diagnostic = metadata[index] if index < len(metadata) else {}
+    merged = _rust_call('validate.merge_nested_verdict', {
+        'verdict': verdict if isinstance(verdict, dict) else {},
+        'message_prefix': str(message_prefix or ''),
+        'path_prefix': str(path_prefix or ''),
+        'fallback_code_prefix': str(fallback_code_prefix or 'nested.child'),
+    })
+    for target, key in ((errors, 'errors'), (warnings, 'warnings')):
+        for item in merged.get(key) or ():
             report_validation_issue(
-                target, f'{message_prefix}{message}',
-                code=(diagnostic.get('code')
-                      or f'{fallback_code_prefix}.{severity}'),
-                path=join_json_pointer(
-                    path_prefix, diagnostic.get('path') or ''),
-            )
+                target, item['message'], code=item.get('code') or '', path=item.get('path') or '')
 
 
 def join_json_pointer(prefix: str, child: str) -> str:
-    """Join two already-encoded JSON Pointer paths."""
     return _rust_call('validate.join_json_pointer', {
         'prefix': str(prefix or ''), 'child': str(child or ''),
     })
 
 
 def json_pointer_token(value: object) -> str:
-    """Encode one RFC 6901 reference token."""
     return _rust_call('validate.json_pointer_token', {'value': str(value)})
 
 
 def json_pointer_path(prefix: str, *tokens: object) -> str:
-    """Append encoded reference tokens to a JSON Pointer prefix."""
     return _rust_call('validate.json_pointer_path', {
         'prefix': str(prefix or ''), 'tokens': [str(t) for t in tokens],
     })
 
 
 __all__ = [
-    'ValidationIssueList',
-    'report_validation_issue',
-    'validation_diagnostics',
-    'report_nested_validation_verdict',
-    'join_json_pointer',
-    'json_pointer_token',
-    'json_pointer_path',
+    'ValidationIssueList', 'report_validation_issue', 'validation_diagnostics',
+    'report_nested_validation_verdict', 'join_json_pointer',
+    'json_pointer_token', 'json_pointer_path',
 ]

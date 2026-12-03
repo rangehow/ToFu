@@ -337,9 +337,7 @@ def clean_bridge():
     from lib.desktop import bridge, node_registry
 
     def clear():
-        with bridge.command_queue_lock:
-            bridge.command_queue.clear()
-            bridge._agents.clear()
+        bridge.reset_state()
         with node_registry._LOCK:
             node_registry._PRESENCE.clear()
         for owner in (OWNER, OTHER):
@@ -432,7 +430,7 @@ def test_two_paired_nodes_are_listed_routed_tier_checked_and_revocable(
                                             timeout=0, target_agent_id='node-b',
                                             user_id=str(OWNER))
     assert err and 'exec permission' in err
-    assert not bridge.command_queue
+    assert bridge.pending_commands_count() == 0
     bridge.register_agent('node-b', {'name': 'Workstation',
                                      'capabilities': {'exec': True}},
                           user_id=str(OWNER), key_id=_key_id(flask_client, auth, 'Workstation'))
@@ -448,7 +446,7 @@ def test_two_paired_nodes_are_listed_routed_tier_checked_and_revocable(
 
     waiter = threading.Thread(target=wait_for_result)
     waiter.start()
-    _wait(lambda: bridge.command_queue)
+    _wait(lambda: bridge.pending_commands_count())
     r = flask_client.delete('/api/v4/desktop/nodes/node-a', headers=auth)
     assert r.status_code == 200, r.get_data(as_text=True)
     assert r.get_json()['disconnected'] == ['node-a']
@@ -542,7 +540,7 @@ def _deliver_and_settle(bridge, cmd_type, target):
 
     thread = threading.Thread(target=call)
     thread.start()
-    _wait(lambda: bridge.command_queue)
+    _wait(lambda: bridge.pending_commands_count())
     received = []
     for node in ('node-a', 'node-b'):
         cmds = bridge.take_pending_commands(agent_id=node, user_id=str(OWNER))

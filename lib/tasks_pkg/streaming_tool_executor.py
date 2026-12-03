@@ -609,34 +609,41 @@ class StreamingToolAccumulator:
                 self._tid, fn_name, exc.code, exc.path)
 
         occurrence_signature = _stream_occurrence_signature(tool_call)
-        if tc_id in self._announced:
-            if self._announced_signatures.get(tc_id) == occurrence_signature:
-                # This may be a retransmitted callback or a distinct exact twin.
-                # One early row/prefetch is enough for latency; the final parser
-                # still retains and independently settles every response position.
-                logger.warning(
-                    '[%s] StreamingToolExec: duplicate callback call_id=%s '
-                    'ignored before announcement/prefetch',
-                    self._tid, tc_id)
-                return
-            # Same id, different action in one response: repair the callback
-            # object itself. SSE finalization retains this object, so the final
-            # assistant protocol and early row share the fresh identity.
-            ensure_unique_tool_call_ids(
-                [tool_call], self._claimed_callback_ids,
-                id_prefix=f'stream_r{self._round_num}')
-            tc_id = tool_call['id']
+        _identity_plan = _bridge.call(
+            'lifecycle_and_delivery.streaming_callback_identity_plan',
+            {
+                'tc_id': tc_id,
+                'occurrence_signature': occurrence_signature,
+                'announced_signatures': dict(self._announced_signatures),
+                'claimed_ids': sorted(self._claimed_callback_ids),
+                'round_num': self._round_num,
+            },
+            sanitize=True,
+        )
+        _identity_action = str(_identity_plan['action'])
+        if _identity_action == 'ignore_duplicate':
+            # This may be a retransmitted callback or a distinct exact twin.
+            # One early row/prefetch is enough for latency; the final parser
+            # still retains and independently settles every response position.
             logger.warning(
-                '[%s] StreamingToolExec: conflicting callback call_id reminted '
-                'before announcement (tool=%s id=%s)',
-                self._tid, fn_name, tc_id)
-        elif tc_id in self._claimed_callback_ids:
-            # The same provider id came back after an explicit attempt restart.
-            # It is a new response occurrence even when payload bytes match.
+                '[%s] StreamingToolExec: duplicate callback call_id=%s '
+                'ignored before announcement/prefetch',
+                self._tid, tc_id)
+            return
+        if _identity_action in ('remint_conflict', 'remint_claimed'):
             ensure_unique_tool_call_ids(
                 [tool_call], self._claimed_callback_ids,
-                id_prefix=f'stream_retry_r{self._round_num}')
+                id_prefix=str(_identity_plan['id_prefix']))
             tc_id = tool_call['id']
+            if _identity_action == 'remint_conflict':
+                # Same id, different action in one response: repair the
+                # callback object itself. SSE finalization retains this object,
+                # so the final assistant protocol and early row share the
+                # fresh identity.
+                logger.warning(
+                    '[%s] StreamingToolExec: conflicting callback call_id '
+                    'reminted before announcement (tool=%s id=%s)',
+                    self._tid, fn_name, tc_id)
         else:
             self._claimed_callback_ids.add(tc_id)
 
@@ -651,17 +658,33 @@ class StreamingToolAccumulator:
         # device containment and read-before-write tokens remain authoritative.
         from lib.tasks_pkg.tool_hooks import speculative_pre_hooks_safe
         from lib.tasks_pkg.tool_dispatch._prefetch import speculative_admission_safe
-        prefetch = (
-            contract_allows_prefetch and fn_name in _STREAMABLE_TOOLS and fn_args
-            and speculative_pre_hooks_safe(fn_name, fn_args, self._task)
-            and speculative_admission_safe(
-                self._task, fn_name, tc_id, fn_args)
-            and not (fn_name == 'read_files'
-                     and fn_args.get('bind_sources') is True)
-            and not (fn_name in ('read_files', 'search_files', 'grep_search',
-                                 'find_files', 'list_dir')
-                     and (self._task.get('config') or {}).get('project_remote'))
-            and _has_executable_target(fn_name, fn_args))
+        _prefetch_flags = {
+            'contract_allows_prefetch': bool(contract_allows_prefetch),
+            'fn_name': fn_name,
+            'has_arguments': bool(fn_args),
+            'speculative_pre_hooks_safe': False,
+            'speculative_admission_safe': False,
+            'bind_sources': bool(fn_args.get('bind_sources') is True),
+            'remote_project': bool(
+                (self._task.get('config') or {}).get('project_remote')),
+            'has_executable_target': False,
+        }
+        if (_prefetch_flags['contract_allows_prefetch']
+                and fn_name in _STREAMABLE_TOOLS and fn_args):
+            _prefetch_flags['speculative_pre_hooks_safe'] = bool(
+                speculative_pre_hooks_safe(fn_name, fn_args, self._task))
+            if _prefetch_flags['speculative_pre_hooks_safe']:
+                _prefetch_flags['speculative_admission_safe'] = bool(
+                    speculative_admission_safe(
+                        self._task, fn_name, tc_id, fn_args))
+                if _prefetch_flags['speculative_admission_safe']:
+                    _prefetch_flags['has_executable_target'] = bool(
+                        _has_executable_target(fn_name, fn_args))
+        prefetch = bool(_bridge.call(
+            'lifecycle_and_delivery.streaming_prefetch_plan',
+            _prefetch_flags,
+            sanitize=True,
+        )['prefetch'])
 
         stream_start = (None if prefetch or not contract_allows_prefetch
                         else self._stream_start_port(fn_name, fn_args))

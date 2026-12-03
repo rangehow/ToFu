@@ -9,3 +9,4 @@ pub mod program;
 pub mod quality_eval;
 pub mod records_action;
 pub mod science_reduction;
+pub mod survey;

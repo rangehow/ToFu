@@ -88,16 +88,6 @@ _HARVEST_MAX_PAPERS = PAPER_FANIN_MAX_PAPERS
 _HARVEST_PDF_SPOOL_MEMORY_BYTES = 1024 * 1024
 
 
-def _harvest_paper_id(arxiv_id: str) -> str:
-    """Deterministic bookshelf id for a harvested arXiv paper.
-
-    ``harvest_<arxiv_id with / → _>`` — reproducible (same paper → same id →
-    same row on re-harvest) and within the ingest id validator's charset.
-    """
-    return _rust_call(
-        'harvest_paper_id', {'arxiv_id': arxiv_id or ''})
-
-
 class HarvestResult:
     """Outcome of harvesting one paper. A small value object (not a dataclass
     to keep the module dependency-free and trivially JSON-projectable)."""

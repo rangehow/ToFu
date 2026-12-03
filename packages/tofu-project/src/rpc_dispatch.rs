@@ -178,6 +178,40 @@ pub fn dispatch_op_dispatch(
             let args = payload.get("args").unwrap_or(&Value::Null);
             Ok(Value::Array(dc::scope_paths(name, args)?))
         })()),
+        "pd_scope_granted_tools" => Some((|| {
+            let profile = payload.get("profile").unwrap_or(&Value::Null);
+            let coordinator = vec_strings(payload, "coordinator_catalog");
+            let scheduler = vec_strings(payload, "scheduler_tools");
+            let artifacts = vec_strings(payload, "artifact_tools");
+            let checkpoint = req_str(payload, "checkpoint_tool")?;
+            let submit = req_str(payload, "submit_tool")?;
+            Ok(dc::scope_granted_tools(
+                profile,
+                &coordinator,
+                &scheduler,
+                &artifacts,
+                checkpoint,
+                submit,
+            ))
+        })()),
+        "pd_scope_file_plan" => Some((|| {
+            let profile = payload.get("profile").unwrap_or(&Value::Null);
+            let name = req_str(payload, "name")?;
+            let args = payload.get("args").unwrap_or(&Value::Null);
+            let remote = opt_bool(payload, "remote_worktree", false);
+            Ok(dc::scope_file_plan(profile, name, args, remote))
+        })()),
+        "pd_scope_file_target_check" => Some((|| {
+            let path = payload.get("path").unwrap_or(&Value::Null);
+            let paths = vec_values(payload, "paths");
+            let read = vec_values(payload, "read_prefixes");
+            let write = vec_values(payload, "write_prefixes");
+            let tool = req_str(payload, "tool")?;
+            let write_flag = opt_bool(payload, "write", false);
+            Ok(dc::scope_file_target_check(
+                path, &paths, &read, &write, tool, write_flag,
+            ))
+        })()),
 
         // ── dependencies.py ─────────────────────────────────────────────
         "pd_dep_check_graph" => Some((|| {
@@ -383,6 +417,50 @@ pub fn dispatch_op_dispatch(
         })()),
 
         // ── delegation.py ───────────────────────────────────────────────
+        "pd_del_check_active_scope" => Some((|| {
+            Ok(dcd::del_check_active_scope(
+                payload.get("scope").unwrap_or(&Value::Null),
+                opt_i64(payload, "owner", 0),
+                req_str(payload, "project")?,
+                opt_bool(payload, "aborted", false),
+                opt_bool(payload, "abort_event_set", false),
+                opt_bool(payload, "plan_mode", false),
+                opt_bool(payload, "for_budget", false),
+            ))
+        })()),
+        "pd_del_check_synthetic" => Some(Ok(dcd::del_check_synthetic(
+            opt_str(payload, "principal_kind").unwrap_or(""),
+            payload.get("principal_owner").and_then(Value::as_i64),
+            opt_i64(payload, "owner", 0),
+            payload.get("attended").and_then(Value::as_bool),
+        ))),
+        "pd_del_issued_policy_check" => Some(Ok(dcd::del_issued_policy_check(
+            opt_bool(payload, "has_realtime_policy", false),
+            opt_bool(payload, "tools_nonempty", false),
+            opt_str(payload, "coordinator_model").unwrap_or(""),
+        ))),
+        "pd_del_original_delegation" => Some((|| {
+            let turn_id = req_str(payload, "turn_id")?;
+            let attempt_id = req_str(payload, "attempt_id")?;
+            let task_id = req_str(payload, "task_id")?;
+            Ok(dcd::del_original_delegation(
+                payload.get("current").unwrap_or(&Value::Null),
+                payload.get("prior").unwrap_or(&Value::Null),
+                payload.get("shared_account").unwrap_or(&Value::Null),
+                payload.get("policy").unwrap_or(&Value::Null),
+                turn_id,
+                attempt_id,
+                task_id,
+            ))
+        })()),
+        "pd_del_original_granter" => Some((|| {
+            Ok(dcd::del_original_granter(
+                payload.get("current_grant").unwrap_or(&Value::Null),
+                opt_i64(payload, "owner", 0),
+                req_str(payload, "subject")?,
+                req_str(payload, "tenant")?,
+            ))
+        })()),
         "pd_del_resolve_model_candidates" => Some((|| {
             Ok(dcd::del_resolve_model_candidates(
                 payload.get("settings").unwrap_or(&Value::Null),

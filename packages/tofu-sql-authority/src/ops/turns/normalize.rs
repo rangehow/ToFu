@@ -124,7 +124,8 @@ const ORIGIN_FIELDS: &[&str] = &[
     "channel",
     "forwardedFrom",
 ];
-const FORWARDED_FROM_FIELDS: &[&str] = &["conversationId", "turnId", "steerId", "instructionId"];
+const FORWARDED_FROM_FIELDS: &[&str] =
+    &["conversationId", "turnId", "steerId", "instructionId", "questionId", "question", "excerpt"];
 const COMPACTION_FIELDS: &[&str] = &[
     "blockId",
     "archiveId",
@@ -1421,4 +1422,34 @@ pub fn normalize_activity_timeline(raw: &Value) -> Option<Value> {
     let dropped = nonnegative_int(get(raw, "droppedCount"), COUNT_MAX).unwrap_or(0);
     let (entries, dropped) = trim_entries(entries, dropped);
     Some(timeline_document(&entries, dropped))
+}
+
+#[cfg(test)]
+mod forwarded_fields_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn forwarded_origin_keeps_question_and_excerpt_provenance() {
+        let projection = json!({
+            "origin": {
+                "initiator": "human",
+                "forwardedFrom": {
+                    "conversationId": "router",
+                    "turnId": "turn-1",
+                    "questionId": "hg_abc123",
+                    "question": "Which provider?",
+                    "excerpt": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "unknown": "dropped"
+                }
+            }
+        });
+        let normalized =
+            normalize_origin(projection.as_object().expect("projection object")).expect("normalizes").expect("origin");
+        let forwarded = normalized.get("forwardedFrom").and_then(Value::as_object).expect("forwardedFrom");
+        assert_eq!(forwarded.get("questionId"), Some(&json!("hg_abc123")));
+        assert_eq!(forwarded.get("question"), Some(&json!("Which provider?")));
+        assert!(forwarded.contains_key("excerpt"));
+        assert!(!forwarded.contains_key("unknown"));
+    }
 }

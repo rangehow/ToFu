@@ -296,16 +296,28 @@ def capture_worker_policy(task, config, catalog, model, *, worker_model=None, en
 def _active_scope(repository, task, *, for_budget):
     from lib.tasks_pkg.coordinator_policy import coordinator_scope
     scope = coordinator_scope(task)
-    if (not scope or scope['user_id'] != repository.owner or scope['project_path'] != repository.project
-            or task.get('aborted') or task.get('abort_event') and task['abort_event'].is_set()
-            or not for_budget and (task.get('config') or {}).get('planMode')):
-        raise PermissionError('Delegation requires the current executing Coordinator request')
+    error = _rust_bridge.call('pd_del_check_active_scope', {
+        'scope': dict(scope) if scope else None,
+        'owner': repository.owner, 'project': repository.project,
+        'aborted': bool(task.get('aborted')),
+        'abort_event_set': bool(task.get('abort_event') is not None and task['abort_event'].is_set()),
+        'plan_mode': bool((task.get('config') or {}).get('planMode')),
+        'for_budget': bool(for_budget),
+    }, sanitize=True)
+    if error is not None:
+        raise PermissionError(error)
     return scope
 
 
 def _refuse_synthetic(repository, task, principal):
-    if principal.kind != 'user' or principal.require_owner() != repository.owner or task.get('_attended') is False:
-        raise PermissionError('Synthetic input cannot authorize new workers')
+    error = _rust_bridge.call('pd_del_check_synthetic', {
+        'principal_kind': principal.kind,
+        'principal_owner': principal.require_owner() if principal.kind == 'user' else None,
+        'owner': repository.owner,
+        'attended': task.get('_attended'),
+    }, sanitize=True)
+    if error is not None:
+        raise PermissionError(error)
 
 
 def _refuse_read_only(repository, task):
@@ -316,12 +328,16 @@ def _refuse_read_only(repository, task):
 
 def _issued_policy(task):
     policy = task.get('_coordinatorWorkerPolicy')
-    if not isinstance(policy, CoordinatorWorkerPolicy) or not policy.tools:
-        raise PermissionError('Coordinator worker capabilities have not been issued by tool assembly')
-    if not policy.coordinator_model:
-        raise CoordinatorModelMissing(
-            'This Coordinator request has no model, so it cannot issue Workers: the human selects '
-            'a model in this conversation (or configures a default model), then sends the request again')
+    has_policy = isinstance(policy, CoordinatorWorkerPolicy)
+    verdict = _rust_bridge.call('pd_del_issued_policy_check', {
+        'has_realtime_policy': has_policy,
+        'tools_nonempty': bool(has_policy and policy.tools),
+        'coordinator_model': policy.coordinator_model if has_policy else '',
+    })
+    if not verdict['ok']:
+        if verdict['kind'] == 'missing_model':
+            raise CoordinatorModelMissing(verdict['error'])
+        raise PermissionError(verdict['error'])
     return policy
 
 

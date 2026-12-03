@@ -332,6 +332,41 @@ impl FairLaneState {
     pub fn is_shutdown(&self) -> bool {
         self.shutdown
     }
+
+    /// Compound worker poll: returns `pop` (atomically popping next job),
+    /// `retire`, `exit`, or `wait` with optional idle timeout.
+    pub fn worker_poll(&mut self, resident_threads: usize, after_timeout: bool) -> Value {
+        if self.pending_count > 0 {
+            let popped = self.pop_next();
+            return json!({
+                "action": "pop",
+                "job_id": popped["job_id"],
+                "queued_at": popped["queued_at"],
+            });
+        }
+        if self.should_retire_idle(resident_threads) || after_timeout {
+            return json!({ "action": "retire" });
+        }
+        if self.shutdown {
+            return json!({ "action": "exit" });
+        }
+        json!({
+            "action": "wait",
+            "timeout": if self.idle_seconds <= 0.0 { Value::Null } else { json!(self.idle_seconds) },
+        })
+    }
+
+    pub fn attach_publish_and_desired(&self, mut val: Value, resident_threads: usize) -> Value {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "desired_workers".into(),
+                Value::from(self.desired_workers()),
+            );
+            obj.insert("publish".into(), self.publish_state(resident_threads));
+            obj.insert("shutdown".into(), Value::Bool(self.shutdown));
+        }
+        val
+    }
 }
 
 #[cfg(test)]

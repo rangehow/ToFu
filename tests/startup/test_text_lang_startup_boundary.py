@@ -52,6 +52,28 @@ def test_language_key_export_does_not_load_text_processing():
 
 
 @pytest.mark.unit
+def test_partial_text_language_bridge_is_never_served_to_a_concurrent_caller():
+    """A package import publishes its bridge submodule before ``call`` exists.
+
+    The server-boot accessor must skip that partial module and load the
+    canonical alias, otherwise a concurrent request fails with
+    ``partially initialized module ... has no attribute 'call'``.
+    """
+    proc = _run_isolated(
+        'import sys, types; '
+        'sys.modules.pop("lib.text_lang._rust_bridge", None); '
+        'sys.modules.pop("_tofu_lib_tail_rust_bridge", None); '
+        'sys.modules["lib.text_lang._rust_bridge"] = types.ModuleType('
+        '"lib.text_lang._rust_bridge"); '
+        'from lib.server_boot._tail_bridge import get_bridge; '
+        'mod = get_bridge(); '
+        'print("BRIDGE", callable(getattr(mod, "call", None)), mod.__name__)'
+    )
+    assert proc.returncode == 0, proc.stderr[-1200:]
+    assert 'BRIDGE True _tofu_lib_tail_rust_bridge' in proc.stdout
+
+
+@pytest.mark.unit
 def test_server_boot_keeps_text_language_cascade_dormant():
     proc = _run_isolated(
         'import sys; import server; '

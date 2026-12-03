@@ -1175,6 +1175,428 @@ pub fn translation_model_from_usage(usage: &Value) -> String {
     String::new()
 }
 
+// ── Deep Pass 2: Deepen / QA / Translate / LengthContinuation ops ─────────
+
+pub const DEEPEN_MODES: &[&str] = &["deeper", "derive", "eli5"];
+pub const TRANSLATE_MAX_SOURCE_CHARS: usize = 1_000_000;
+pub const TRANSLATE_MAX_CHUNKS: usize = 128;
+pub const PAPER_TRANSLATION_MAX_OUTPUT_CHARS: usize = 2_000_000;
+pub const PAPER_TRANSLATION_MAX_OUTPUT_BYTES: usize = 4_000_000;
+
+/// Validate a `start_deepen` request against the stored report and compute
+/// policy telemetry, cache isolation flag, and dedup key.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_deepen_start_request(
+    paper_hash: &str,
+    lang: &str,
+    mode: &str,
+    section_idx: Option<i64>,
+    report_md: Option<&str>,
+    model: Option<&str>,
+    ui_lang: Option<&str>,
+    user_id: i64,
+    config: Option<&Value>,
+) -> Value {
+    if !DEEPEN_MODES.contains(&mode) {
+        return json!({
+            "ok": false,
+            "error": format!("unknown deepen mode: {mode}"),
+            "status": 400,
+        });
+    }
+    let resolved_ui_lang = ui_lang
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if lang == "zh" { "zh" } else { "en" });
+    let Some(report) = report_md.filter(|s| !s.is_empty()) else {
+        return json!({
+            "ok": false,
+            "error": "no generated report for this paper+language yet",
+            "status": 409,
+        });
+    };
+    let Some(section) = extract_report_section(report, section_idx) else {
+        let idx_str = section_idx
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| "None".to_string());
+        return json!({
+            "ok": false,
+            "error": format!("section index {idx_str} out of range"),
+            "status": 400,
+        });
+    };
+    let cfg_val = config.cloned().unwrap_or_else(|| json!({}));
+    let request_policy = paper_request_policy_telemetry(model.unwrap_or(""), &cfg_val);
+    let cache_isolated =
+        request_policy.get("cacheMode").and_then(Value::as_str) == Some("request_local");
+    let fp = request_policy
+        .get("executionFingerprint")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let idx = section_idx.unwrap_or(0);
+    json!({
+        "ok": true,
+        "ui_lang": resolved_ui_lang,
+        "section": section,
+        "request_policy": request_policy,
+        "cache_isolated": cache_isolated,
+        "dedup_key": [user_id, paper_hash, lang, mode, idx, fp],
+        "cache_lang_key": deepen_lang_key(mode, idx, resolved_ui_lang),
+    })
+}
+
+/// Validate a cached deepen row against the current section content hash.
+pub fn validate_deepen_cache_row(
+    report: Option<&str>,
+    meta: Option<&Value>,
+    model: &str,
+    expected_section_hash: &str,
+) -> Value {
+    let Some(rep) = report.filter(|s| !s.is_empty()) else {
+        return json!({"hit": false, "reason": "empty"});
+    };
+    let Some(meta_obj) = meta.and_then(Value::as_object) else {
+        return json!({"hit": false, "reason": "bad_meta"});
+    };
+    let stored_hash = meta_obj.get("section_hash").and_then(Value::as_str);
+    if stored_hash != Some(expected_section_hash) {
+        return json!({"hit": false, "reason": "stale"});
+    }
+    json!({
+        "hit": true,
+        "entry": {
+            "content": rep,
+            "usage": meta_obj.get("usage").cloned().unwrap_or(Value::Null),
+            "model": model,
+        },
+    })
+}
+
+/// Build the composite `lang_key` and `meta` dict for persisting a deepen row.
+pub fn build_deepen_cache_meta(
+    mode: &str,
+    section_idx: i64,
+    ui_lang: &str,
+    section_hash: &str,
+    usage: &Value,
+) -> Value {
+    json!({
+        "lang_key": deepen_lang_key(mode, section_idx, ui_lang),
+        "meta": {
+            "kind": "deep",
+            "v": 1,
+            "mode": mode,
+            "section_idx": section_idx,
+            "section_hash": section_hash,
+            "usage": usage,
+        },
+    })
+}
+
+/// Build `meta`, `fields`, and `request_policy` for `_new_deepen_task`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_deepen_task_fields(
+    task_id: &str,
+    phash: &str,
+    lang: &str,
+    model: Option<&str>,
+    section_idx: i64,
+    mode: &str,
+    section_heading: &str,
+    config: Option<&Value>,
+) -> Value {
+    let detached_config = match config {
+        Some(Value::Object(m)) => Value::Object(m.clone()),
+        _ => json!({}),
+    };
+    let request_policy = paper_request_policy_telemetry(model.unwrap_or(""), &detached_config);
+    let fp = request_policy
+        .get("executionFingerprint")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let model_val = model
+        .map(|s| Value::String(s.to_string()))
+        .unwrap_or(Value::Null);
+    json!({
+        "meta": {
+            "paper_hash": phash,
+            "lang": lang,
+            "model": model_val,
+            "section_idx": section_idx,
+            "mode": mode,
+            "execution_fingerprint": fp,
+        },
+        "fields": {
+            "task_id": task_id,
+            "paper_hash": phash,
+            "lang": lang,
+            "model": model_val,
+            "section_idx": section_idx,
+            "mode": mode,
+            "section_heading": section_heading,
+            "config": detached_config,
+            "execution_fingerprint": fp,
+            "requestPolicyV1": request_policy,
+            "full_text": "",
+            "tool_rounds": [],
+            "round_counter": 0,
+        },
+        "request_policy": request_policy,
+    })
+}
+
+/// Assemble terminal QA task convergence events and terminal_event_fields.
+pub fn build_qa_task_terminal_payload(
+    aborted: bool,
+    continued: bool,
+    terminal_text: Option<&str>,
+    full_content: &str,
+    paper_hash: &str,
+    agent_usage: &Value,
+) -> Value {
+    if aborted {
+        return json!({
+            "status": "aborted",
+            "final_content": full_content,
+            "needs_reset": false,
+            "reset_events": [],
+            "terminal_event_fields": {
+                "type": "aborted",
+                "partial": full_content,
+                "paperHash": paper_hash,
+                "agentUsageV1": agent_usage,
+            },
+        });
+    }
+    let needs_reset = continued && terminal_text.is_some_and(|t| t != full_content);
+    let final_content = if needs_reset {
+        terminal_text.unwrap_or(full_content)
+    } else {
+        full_content
+    };
+    let reset_events = if needs_reset {
+        vec![
+            json!({"type": "delta_reset"}),
+            json!({"type": "delta", "delta": final_content}),
+        ]
+    } else {
+        Vec::new()
+    };
+    json!({
+        "status": "done",
+        "final_content": final_content,
+        "needs_reset": needs_reset,
+        "reset_events": reset_events,
+        "terminal_event_fields": {
+            "type": "done",
+            "answer": final_content,
+            "paperHash": paper_hash,
+            "agentUsageV1": agent_usage,
+        },
+    })
+}
+
+fn translate_lang_name(code: &str) -> &str {
+    match code {
+        "zh" => "Chinese",
+        "en" => "English",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "fr" => "French",
+        "de" => "German",
+        "es" => "Spanish",
+        other => other,
+    }
+}
+
+/// Validate bounds, resolve target language + system prompt, and split paper text
+/// into translation chunks (`translate_engine.py:74-110`).
+pub fn prepare_paper_translation_plan(
+    paper_text: &str,
+    lang: &str,
+    model: Option<&str>,
+    force: bool,
+    max_source_chars: usize,
+    chunk_size: usize,
+    max_chunks: usize,
+) -> PaperResult<Value> {
+    let real_lang = lang.rsplit(':').next().unwrap_or(lang);
+    let target_name = translate_lang_name(real_lang);
+    if paper_text.chars().count() > max_source_chars {
+        return Err(PaperError::value_error(format!(
+            "paper_text exceeds {max_source_chars} characters"
+        )));
+    }
+    let chunks = split_paper_translation_chunks(paper_text, chunk_size as i64)?;
+    if chunks.is_empty() {
+        return Err(PaperError::value_error(
+            "paper_text has no translatable content",
+        ));
+    }
+    if chunks.len() > max_chunks {
+        return Err(PaperError::value_error(format!(
+            "paper translation requires {} chunks; limit is {max_chunks}",
+            chunks.len()
+        )));
+    }
+    let sys_prompt = format!(
+        "You are a professional academic translator. Translate the following \
+text into {target_name}. Preserve all formatting (Markdown, LaTeX/KaTeX \
+math, bullet structure), equations, and technical terms. Output ONLY \
+the translation — no preamble, no commentary."
+    );
+    let use_chunk_cache = !force && model.is_none_or(str::is_empty);
+    let total = chunks.len();
+    Ok(json!({
+        "real_lang": real_lang,
+        "target_name": target_name,
+        "chunks": chunks,
+        "total": total,
+        "sys_prompt": sys_prompt,
+        "use_chunk_cache": use_chunk_cache,
+    }))
+}
+
+/// Validate a translated chunk against non-empty and cumulative char/byte caps
+/// (`translate_engine.py:139-170`).
+#[allow(clippy::too_many_arguments)]
+pub fn validate_translated_chunk_bounds(
+    piece: Option<&str>,
+    chunk_index: usize,
+    total: usize,
+    prev_chars: usize,
+    prev_bytes: usize,
+    has_prev_parts: bool,
+    max_output_chars: usize,
+    max_output_bytes: usize,
+) -> PaperResult<Value> {
+    let Some(trimmed) = piece.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(PaperError::value_error(format!(
+            "empty translation result for paper chunk {}/{total}",
+            chunk_index + 1
+        )));
+    };
+    let separator_size = if has_prev_parts { 2 } else { 0 };
+    let next_chars = prev_chars + separator_size + trimmed.chars().count();
+    let next_bytes = prev_bytes + separator_size + trimmed.len();
+    if next_chars > max_output_chars {
+        return Err(PaperError::value_error(format!(
+            "paper translation output exceeds {max_output_chars} characters"
+        )));
+    }
+    if next_bytes > max_output_bytes {
+        return Err(PaperError::value_error(format!(
+            "paper translation output exceeds {max_output_bytes} UTF-8 bytes"
+        )));
+    }
+    Ok(json!({
+        "piece": trimmed,
+        "next_chars": next_chars,
+        "next_bytes": next_bytes,
+        "progress": {"done": chunk_index + 1, "total": total},
+        "chunk_event": {
+            "type": "chunk",
+            "index": chunk_index,
+            "total": total,
+            "text": trimmed,
+        },
+    }))
+}
+
+/// Resolve the persisted model provenance for a completed whole-paper translation
+/// (`translate_engine.py:185-192`).
+pub fn resolve_translation_artifact_model(
+    requested_model: Option<&str>,
+    resolved_models: &[String],
+    fallback_model: &str,
+) -> String {
+    if let Some(m) = requested_model.filter(|s| !s.is_empty()) {
+        return m.to_string();
+    }
+    if let Some(m) = resolved_models
+        .iter()
+        .rev()
+        .find(|s| s.as_str() != "identity")
+    {
+        return m.clone();
+    }
+    if let Some(m) = resolved_models.last() {
+        return m.clone();
+    }
+    fallback_model.to_string()
+}
+
+/// Pure state transitions for `LengthContinuation` (`observe` and `advance`).
+pub fn continuation_observe_and_advance(
+    action: &str,
+    terminal_text: Option<&str>,
+    continued_prefix: Option<&str>,
+    message: Option<&Value>,
+    ui_lang: Option<&str>,
+) -> PaperResult<Value> {
+    match action {
+        "observe" => {
+            let mut new_terminal = terminal_text.map(str::to_string);
+            if let Some(obj) = message.and_then(Value::as_object) {
+                let has_tool_calls = obj
+                    .get("tool_calls")
+                    .map(crate::paper_tools::py_truthy)
+                    .unwrap_or(false);
+                if !has_tool_calls {
+                    let content = obj.get("content").and_then(Value::as_str).unwrap_or("");
+                    if let Some(prefix) = continued_prefix {
+                        let tail =
+                            crate::prompts_and_report::join_length_continuation(prefix, content);
+                        new_terminal = Some(format!("{prefix}{tail}"));
+                    } else {
+                        new_terminal = Some(content.to_string());
+                    }
+                }
+            }
+            Ok(json!({
+                "terminal_text": new_terminal,
+                "continued_prefix": continued_prefix,
+                "continued": continued_prefix.is_some(),
+            }))
+        }
+        "advance" => {
+            let prefix = continued_prefix.unwrap_or("");
+            let terminal = terminal_text.unwrap_or("");
+            let added: String = terminal.chars().skip(prefix.chars().count()).collect();
+            if added.trim().is_empty() {
+                return Ok(json!({
+                    "advanced": false,
+                    "terminal_text": terminal_text,
+                    "continued_prefix": continued_prefix,
+                    "continued": continued_prefix.is_some(),
+                }));
+            }
+            let stripped_message = message.and_then(Value::as_object).map(|obj| {
+                let mut m = Map::new();
+                for (k, v) in obj {
+                    if k != "tool_calls" {
+                        m.insert(k.clone(), v.clone());
+                    }
+                }
+                Value::Object(m)
+            });
+            let lang = ui_lang.unwrap_or("en");
+            Ok(json!({
+                "advanced": true,
+                "terminal_text": terminal,
+                "continued_prefix": terminal,
+                "continued": true,
+                "stripped_message": stripped_message,
+                "injection_id": "paper_length_continuation",
+                "injection_text": crate::prompts_and_report::length_continuation_prompt(lang),
+            }))
+        }
+        other => Err(PaperError::value_error(format!(
+            "unknown continuation action: {other}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1220,5 +1642,73 @@ mod tests {
         let chunks = split_paper_translation_chunks(text, 10).unwrap();
         assert!(!chunks.is_empty());
         assert!(chunks.iter().all(|c| c.chars().count() <= 10));
+    }
+
+    #[test]
+    fn deepen_translation_and_continuation_ops_work() {
+        let md = "# Title\n\n## Method\nDetails here.\n";
+        let v = validate_deepen_start_request(
+            "abc",
+            "en",
+            "deeper",
+            Some(0),
+            Some(md),
+            Some("m1"),
+            None,
+            7,
+            None,
+        );
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["section"]["heading"], "Method");
+        let sh = v["section"]["hash"].as_str().unwrap();
+        let hit = validate_deepen_cache_row(
+            Some("deep body"),
+            Some(&json!({"section_hash": sh, "usage": {"prompt_tokens": 5}})),
+            "m1",
+            sh,
+        );
+        assert_eq!(hit["hit"], true);
+
+        let plan = prepare_paper_translation_plan(
+            "Para one.\n\nPara two.",
+            "review:neurips:zh",
+            None,
+            false,
+            TRANSLATE_MAX_SOURCE_CHARS,
+            DEFAULT_TRANSLATE_CHUNK_SIZE,
+            TRANSLATE_MAX_CHUNKS,
+        )
+        .unwrap();
+        assert_eq!(plan["real_lang"], "zh");
+        assert_eq!(plan["target_name"], "Chinese");
+        assert_eq!(plan["use_chunk_cache"], true);
+        assert_eq!(
+            resolve_translation_artifact_model(
+                None,
+                &["identity".into(), "gpt-5".into(), "identity".into()],
+                "fallback"
+            ),
+            "gpt-5"
+        );
+
+        let obs = continuation_observe_and_advance(
+            "observe",
+            None,
+            None,
+            Some(&json!({"role": "assistant", "content": "Part 1"})),
+            Some("en"),
+        )
+        .unwrap();
+        assert_eq!(obs["terminal_text"], "Part 1");
+        let adv = continuation_observe_and_advance(
+            "advance",
+            obs["terminal_text"].as_str(),
+            None,
+            Some(&json!({"role": "assistant", "content": "Part 1", "tool_calls": []})),
+            Some("en"),
+        )
+        .unwrap();
+        assert_eq!(adv["advanced"], true);
+        assert!(adv["stripped_message"].get("tool_calls").is_none());
     }
 }

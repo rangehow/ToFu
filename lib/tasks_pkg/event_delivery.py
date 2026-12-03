@@ -33,6 +33,7 @@ from lib.agent_core.publication import accepted_publication_context
 from lib.agent_core.storage_event_policy import resolve_storage_event_budget
 from lib.agent_core.storage_waits import storage_wait_owner
 from lib.task_replay.task_replay import TASK_REPLAY_TERMINAL_EVENT_TYPES
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.utils import retained_graph_bytes
 
 if TYPE_CHECKING:
@@ -364,42 +365,69 @@ class EventDeliveryCoordinator:
             # owns immutable inputs; structural events and other scopes
             # split batches. No canonical frame/sequence is discarded.
             tail = lane.pending[-1] if lane.pending else None
-            if (progress_frame is not None and tail is not None
-                    and not tail.persistence_started
-                    and tail.progress_frames is not None
-                    and tail.projection_identity is projection_identity
-                    and tail.sequence + 1 == sequence
-                    and len(tail.progress_frames) < self.progress_batch_limit):
-                merged_bytes = tail.progress_wire_bytes + retained_bytes
-                extra_bytes = merged_bytes - tail.retained_bytes
-                if tail.progress_payload_bytes + progress_payload_bytes <= self.progress_batch_byte_limit:
-                    if tail.profile is not None:
-                        self.profiler.observe('accept_frame', tail.profile, sequence)
-                    tail.progress_frames.append(progress_frame)
-                    tail.sequence = sequence
-                    tail.persist = persist
-                    tail.persist_progress = persist_progress
-                    tail.batch_scope = batch_scope
-                    tail.persist_batch = persist_batch
-                    tail.batch_entry = batch_entry
-                    tail.context = item.context
-                    tail.retained_bytes = merged_bytes
-                    tail.progress_wire_bytes += progress_wire_bytes
-                    tail.progress_payload_bytes += progress_payload_bytes
-                    self.bytes += extra_bytes
-                    lane.accepted += 1
-                    if projection_source is not None:
-                        self._retain_projection(lane, LaneProjection(
-                            projection_source, projection_bytes, projection_identity))
-                    self.metrics['accepted'] += 1
-                    self.pending_frames += 1
-                    self.metrics['peak_events'] = max(self.metrics['peak_events'], self.pending_frames)
-                    self.metrics['merged_progress'] += 1
-                    self.metrics['peak_bytes'] = max(self.metrics['peak_bytes'], self.bytes)
-                    return
-            charge = retained_bytes
-            if projection_identity is not None and projection_identity not in self.projections:
-                charge += projection_bytes
+            submit_plan = None
+            if progress_frame is not None and tail is not None:
+                submit_plan = _rust_bridge.call(
+                    'manager.plan_delivery_submit',
+                    {
+                        'has_progress': True,
+                        'has_tail': True,
+                        'tail_persistence_started': bool(tail.persistence_started),
+                        'tail_has_progress': tail.progress_frames is not None,
+                        'same_identity': (
+                            tail.projection_identity is projection_identity),
+                        'contiguous': tail.sequence + 1 == sequence,
+                        'tail_event_count': (
+                            len(tail.progress_frames)
+                            if tail.progress_frames is not None else 0),
+                        'progress_batch_limit': self.progress_batch_limit,
+                        'tail_progress_wire_bytes': tail.progress_wire_bytes,
+                        'retained_bytes': retained_bytes,
+                        'tail_retained_bytes': tail.retained_bytes,
+                        'tail_progress_payload_bytes': tail.progress_payload_bytes,
+                        'progress_payload_bytes': progress_payload_bytes,
+                        'progress_batch_byte_limit': self.progress_batch_byte_limit,
+                        'projection_identity_present': projection_identity is not None,
+                        'projection_identity_resident': (
+                            projection_identity is not None
+                            and projection_identity in self.projections),
+                        'projection_bytes': projection_bytes,
+                    },
+                    sanitize=True)
+            if submit_plan is not None and submit_plan['merge']:
+                merged_bytes = submit_plan['merged_bytes']
+                extra_bytes = submit_plan['extra_bytes']
+                if tail.profile is not None:
+                    self.profiler.observe('accept_frame', tail.profile, sequence)
+                tail.progress_frames.append(progress_frame)
+                tail.sequence = sequence
+                tail.persist = persist
+                tail.persist_progress = persist_progress
+                tail.batch_scope = batch_scope
+                tail.persist_batch = persist_batch
+                tail.batch_entry = batch_entry
+                tail.context = item.context
+                tail.retained_bytes = merged_bytes
+                tail.progress_wire_bytes += progress_wire_bytes
+                tail.progress_payload_bytes += progress_payload_bytes
+                self.bytes += extra_bytes
+                lane.accepted += 1
+                if projection_source is not None:
+                    self._retain_projection(lane, LaneProjection(
+                        projection_source, projection_bytes, projection_identity))
+                self.metrics['accepted'] += 1
+                self.pending_frames += 1
+                self.metrics['peak_events'] = max(self.metrics['peak_events'], self.pending_frames)
+                self.metrics['merged_progress'] += 1
+                self.metrics['peak_bytes'] = max(self.metrics['peak_bytes'], self.bytes)
+                return
+            if submit_plan is not None:
+                charge = submit_plan['charge']
+            else:
+                charge = retained_bytes
+                if (projection_identity is not None
+                        and projection_identity not in self.projections):
+                    charge += projection_bytes
             if projection_identity is not None:
                 residency = self.projections.setdefault(projection_identity, [projection_bytes, 0])
                 residency[1] += 1
@@ -654,20 +682,29 @@ class EventDeliveryCoordinator:
         batch port end runs; a run of one persists through its own port.
         """
         head = lane.pending[0]
+        tail_items = [
+            {
+                'has_batch': item.persist_batch is not None,
+                'same_scope': item.batch_scope == head.batch_scope,
+                'starts_run': bool(item.starts_run),
+                'event_count': item.event_count,
+            }
+            for item in islice(lane.pending, 1, None)
+        ]
+        run_plan = _rust_bridge.call(
+            'manager.plan_delivery_run',
+            {
+                'head_persistence_started': bool(head.persistence_started),
+                'head_run_length': head.run_length,
+                'head_has_batch': head.persist_batch is not None,
+                'head_event_count': head.event_count,
+                'structural_batch_limit': self.structural_batch_limit,
+                'items': tail_items,
+            },
+            sanitize=True)
         if not head.persistence_started:
-            length = 1
-            rows = head.event_count
-            if head.persist_batch is not None:
-                for item in islice(lane.pending, 1, None):
-                    if (item.persist_batch is None or item.batch_scope != head.batch_scope
-                            or item.starts_run):
-                        break
-                    if rows + item.event_count > self.structural_batch_limit:
-                        break
-                    length += 1
-                    rows += item.event_count
-            head.run_length = length
-            for item in islice(lane.pending, length):
+            head.run_length = run_plan['run_length']
+            for item in islice(lane.pending, run_plan['mark_started_count']):
                 item.persistence_started = True
         # The run is one batch: its head's timing record carries its cost.
         head.timing.queued += time.monotonic() - max(head.accepted_at, lane.head_ready_at)

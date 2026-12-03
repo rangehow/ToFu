@@ -651,6 +651,143 @@ fn validate_forwarded_origin(turn: &Value) -> Result<Value, RpcError> {
     Ok(Value::Object(forwarded.clone()))
 }
 
+fn verify_forwarded_authorization(payload: &Value) -> Result<Value, RpcError> {
+    let forwarded = payload
+        .get("forwarded")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value("Malformed forwarded authorization origin"))?;
+    let router = payload.get("router").unwrap_or(&Value::Null);
+    let available = router.get("availability").and_then(Value::as_str) == Some("available");
+    let router_id = router
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !available || forwarded.get("conversationId").and_then(Value::as_str) != Some(router_id) {
+        return Err(RpcError::value(
+            "Forwarded authorization does not come from the owner\u{2019}s Global Router",
+        ));
+    }
+    if payload.get("turn_conversation_id").and_then(Value::as_str)
+        == forwarded.get("conversationId").and_then(Value::as_str)
+    {
+        return Err(RpcError::value(
+            "A Global Router Turn cannot be forwarded into itself",
+        ));
+    }
+    if payload
+        .get("source_origin")
+        .and_then(Value::as_object)
+        .is_some_and(|origin| origin.contains_key("forwardedFrom"))
+    {
+        return Err(RpcError::value(
+            "A forwarded request cannot be forwarded again",
+        ));
+    }
+    Ok(json!({ "ok": true }))
+}
+
+fn source_media(payload: &Value) -> Value {
+    let projection = payload.get("projection").unwrap_or(&Value::Null);
+    let steer_id = payload
+        .get("steer_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let block_prefix = payload
+        .get("steer_block_prefix")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut raw_images: Vec<Value> = Vec::new();
+    let mut raw_attachments: Vec<Value> = Vec::new();
+    if let Some(steer_id) = steer_id {
+        let block_id = format!("{block_prefix}{steer_id}");
+        if let Some(records) = projection
+            .get("_userSteerInjects")
+            .and_then(Value::as_array)
+        {
+            for record in records {
+                let Some(obj) = record.as_object() else {
+                    continue;
+                };
+                if obj.get("commandId").and_then(Value::as_str) != Some(steer_id)
+                    || obj.get("blockId").and_then(Value::as_str) != Some(block_id.as_str())
+                {
+                    continue;
+                }
+                for preview in obj
+                    .get("previews")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                {
+                    let Some(preview) = preview.as_object() else {
+                        continue;
+                    };
+                    if let Some(images) = preview.get("images").and_then(Value::as_array) {
+                        raw_images.extend(images.iter().filter(|v| v.is_object()).cloned());
+                    }
+                    if let Some(attachments) = preview.get("attachments").and_then(Value::as_array)
+                    {
+                        raw_attachments.extend(attachments.iter().cloned());
+                    }
+                }
+            }
+        }
+    } else {
+        if let Some(images) = projection.get("images").and_then(Value::as_array) {
+            raw_images.extend(images.iter().filter(|v| v.is_object()).cloned());
+        }
+        if let Some(attachments) = projection.get("attachments").and_then(Value::as_array) {
+            raw_attachments.extend(attachments.iter().cloned());
+        }
+    }
+    let attachments: Vec<Value> = raw_attachments
+        .into_iter()
+        .filter(|item| {
+            item.as_object()
+                .and_then(|obj| obj.get("attachmentId"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+        .collect();
+    json!({ "images": raw_images, "attachments": attachments })
+}
+
+fn target_project(payload: &Value) -> Result<Value, RpcError> {
+    let project = payload.get("project").and_then(Value::as_str).unwrap_or("");
+    let is_abs = payload
+        .get("is_abs")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_dir = payload
+        .get("is_dir")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !is_abs || !is_dir {
+        return Err(RpcError::value(
+            "project_path must be an existing absolute local project directory",
+        ));
+    }
+    if payload
+        .get("is_router_home")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(RpcError::value(
+            "The router home is not a project; delegate home work with delegate_project_work",
+        ));
+    }
+    if payload
+        .get("is_watchdog")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(RpcError::value(
+            "The Watchdog is not a project and receives no forwarded requests",
+        ));
+    }
+    Ok(json!({ "project": project }))
+}
+
 fn verify_forwarded_text(payload: &Value) -> Result<Value, RpcError> {
     let forwarded = payload
         .get("forwarded")
@@ -1034,6 +1171,9 @@ pub fn dispatch_forwarding(sub_op: &str, payload: &Value) -> Result<Value, RpcEr
             let turn = payload.get("turn").unwrap_or(&Value::Null);
             Ok(json!({ "forwarded": validate_forwarded_origin(turn)? }))
         }
+        "verify_forwarded_authorization" => verify_forwarded_authorization(payload),
+        "target_project" => target_project(payload),
+        "source_media" => Ok(source_media(payload)),
         "verify_forwarded_text" => verify_forwarded_text(payload),
         "deliver_next_step" => {
             let replayed = payload
@@ -1055,5 +1195,124 @@ Router."
         }
         "bounce_undelivered" => Ok(bounce_undelivered_payload(payload)),
         _ => Err(RpcError::unknown_op(format!("router.forwarding.{sub_op}"))),
+    }
+}
+
+#[cfg(test)]
+mod forwarding_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn forwarded() -> Value {
+        json!({"conversationId": "router", "turnId": "turn-1"})
+    }
+
+    #[test]
+    fn verify_forwarded_authorization_accepts_only_the_owner_router() {
+        let ok = verify_forwarded_authorization(&json!({
+            "forwarded": forwarded(),
+            "router": {"availability": "available", "conversationId": "router"},
+            "turn_conversation_id": "project-router",
+            "source_origin": {"initiator": "human"},
+        }))
+        .expect("owner router accepts");
+        assert_eq!(ok["ok"], json!(true));
+
+        let err = verify_forwarded_authorization(&json!({
+            "forwarded": forwarded(),
+            "router": {"availability": "available", "conversationId": "another"},
+            "turn_conversation_id": "project-router",
+        }))
+        .expect_err("a foreign router refuses");
+        assert!(err.message.contains("does not come from the owner"));
+    }
+
+    #[test]
+    fn verify_forwarded_authorization_refuses_self_and_double_forwards() {
+        let err = verify_forwarded_authorization(&json!({
+            "forwarded": forwarded(),
+            "router": {"availability": "available", "conversationId": "router"},
+            "turn_conversation_id": "router",
+        }))
+        .expect_err("a router turn refuses");
+        assert!(err.message.contains("cannot be forwarded into itself"));
+
+        let err = verify_forwarded_authorization(&json!({
+            "forwarded": forwarded(),
+            "router": {"availability": "available", "conversationId": "router"},
+            "turn_conversation_id": "project-router",
+            "source_origin": {"forwardedFrom": forwarded()},
+        }))
+        .expect_err("a forwarded source refuses");
+        assert!(err.message.contains("cannot be forwarded again"));
+    }
+
+    #[test]
+    fn source_media_reads_the_steered_preview_or_the_turn_projection() {
+        let plain = source_media(&json!({
+            "projection": {
+                "images": [{"url": "/api/images/a.png"}, "not-an-object"],
+                "attachments": [{"attachmentId": "at-1"}, {"attachmentId": "  "}, "bad"],
+            },
+        }));
+        assert_eq!(plain["images"], json!([{"url": "/api/images/a.png"}]));
+        assert_eq!(plain["attachments"], json!([{"attachmentId": "at-1"}]));
+
+        let steered = source_media(&json!({
+            "projection": {
+                "images": [{"url": "/api/images/ignored.png"}],
+                "_userSteerInjects": [{
+                    "commandId": "steer-1", "blockId": "steer-block:steer-1",
+                    "previews": [
+                        {"images": [{"url": "/api/images/b.png"}],
+                         "attachments": [{"attachmentId": "at-2"}]},
+                        {"images": [{"url": "/api/images/c.png"}]},
+                    ],
+                }, {
+                    "commandId": "other", "blockId": "steer-block:other",
+                    "previews": [{"images": [{"url": "/api/images/other.png"}]}],
+                }],
+            },
+            "steer_id": "steer-1",
+            "steer_block_prefix": "steer-block:",
+        }));
+        assert_eq!(
+            steered["images"],
+            json!([{"url": "/api/images/b.png"}, {"url": "/api/images/c.png"}])
+        );
+        assert_eq!(steered["attachments"], json!([{"attachmentId": "at-2"}]));
+    }
+
+    #[test]
+    fn target_project_refuses_missing_home_and_watchdog_paths() {
+        let err = target_project(&json!({
+            "project": "/missing", "is_abs": true, "is_dir": false,
+            "is_router_home": false, "is_watchdog": false,
+        }))
+        .expect_err("missing directory refuses");
+        assert!(err
+            .message
+            .contains("existing absolute local project directory"));
+
+        let err = target_project(&json!({
+            "project": "/home", "is_abs": true, "is_dir": true,
+            "is_router_home": true, "is_watchdog": false,
+        }))
+        .expect_err("router home refuses");
+        assert!(err.message.contains("router home is not a project"));
+
+        let err = target_project(&json!({
+            "project": "/watchdog", "is_abs": true, "is_dir": true,
+            "is_router_home": false, "is_watchdog": true,
+        }))
+        .expect_err("watchdog refuses");
+        assert!(err.message.contains("Watchdog is not a project"));
+
+        let ok = target_project(&json!({
+            "project": "/project", "is_abs": true, "is_dir": true,
+            "is_router_home": false, "is_watchdog": false,
+        }))
+        .expect("a project accepts");
+        assert_eq!(ok["project"], json!("/project"));
     }
 }

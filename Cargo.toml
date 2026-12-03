@@ -13,6 +13,7 @@ exclude = [
     "packages/tofu-harness-py",
     "packages/tofu-node",
     "packages/tofu-front-rs",
+    "packages/tofu-server",
     "benchmarks/native_event",
     "benchmarks/context_compiler/native_json",
     "benchmarks/harness_db_bench",

@@ -580,6 +580,92 @@ pub fn validate_positive_user_id(user_id: &Value, method_name: &str) -> Result<i
 /// Track `AdmissionLedger` instances by handle.
 pub type AdmissionLedgerMap = HashMap<u64, AdmissionLedger>;
 
+// ── Cross-replica durable abort/interrupt signal planning ────────────
+
+pub fn abort_signal_plan_plant(
+    kind: &str,
+    task_id: &str,
+    user_id: i64,
+    distributed: bool,
+) -> Value {
+    if task_id.is_empty() || !distributed {
+        return json!({ "plant": false });
+    }
+    if kind == "interrupt" {
+        json!({
+            "plant": true,
+            "flag_kind": "cmd-interrupt",
+            "ttl_s": 60.0,
+            "key": task_id,
+            "value": user_id.to_string(),
+            "audit_event": "task_durable_interrupt_planted",
+        })
+    } else {
+        json!({
+            "plant": true,
+            "flag_kind": "task-abort",
+            "ttl_s": 900.0,
+            "key": task_id,
+            "value": user_id.to_string(),
+            "audit_event": "task_durable_abort_planted",
+        })
+    }
+}
+
+pub fn abort_signal_evaluate_sweep(kind: &str, entries: &[Value], now: f64) -> Value {
+    let mut delete_keys: Vec<String> = Vec::new();
+    let mut actions: Vec<Value> = Vec::new();
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let task_id = obj.get("task_id").and_then(Value::as_str).unwrap_or("");
+        if task_id.is_empty() {
+            continue;
+        }
+        let Some(flag_val) = obj.get("flag_value").and_then(Value::as_str) else {
+            continue;
+        };
+        let owner = obj.get("owner").and_then(Value::as_i64).unwrap_or(0);
+        if owner < 1 || flag_val != owner.to_string() {
+            continue;
+        }
+        delete_keys.push(task_id.to_owned());
+        if kind == "interrupt" {
+            let pid = obj.get("subprocess_pid");
+            let has_pid = match pid {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+                Some(Value::Number(n)) => n.as_i64().is_none_or(|i| i != 0),
+                Some(Value::String(s)) => !s.is_empty(),
+                _ => true,
+            };
+            if has_pid {
+                actions.push(json!({
+                    "task_id": task_id,
+                    "fields": {
+                        "_cmd_interrupt": {
+                            "source": "user",
+                            "ts": now,
+                            "note": "",
+                            "pid": pid.cloned().unwrap_or(Value::Null),
+                        }
+                    },
+                }));
+            }
+        } else {
+            actions.push(json!({
+                "task_id": task_id,
+                "user_id": owner,
+                "source": "durable_abort_signal",
+            }));
+        }
+    }
+    json!({
+        "delete_keys": delete_keys,
+        "actions": actions,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

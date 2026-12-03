@@ -218,6 +218,14 @@ pub fn python_json_dumps_default(value: &Value) -> String {
     out
 }
 
+/// Exact equivalent of Python `json.dumps(val, ensure_ascii=False, sort_keys=True)`
+/// (default separators `(", ", ": ")`).
+pub fn python_json_dumps_sorted(value: &Value) -> String {
+    let mut out = String::new();
+    write_canonical_value(&mut out, value, true, ", ", ": ");
+    out
+}
+
 /// Exact equivalent of Python `json.dumps(val, sort_keys=True)` (ASCII-escaped, default separators).
 pub fn python_json_dumps_ascii_sorted(value: &Value) -> String {
     let mut raw = String::new();

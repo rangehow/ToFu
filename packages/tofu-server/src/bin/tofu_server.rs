@@ -1,0 +1,169 @@
+//! `tofu-server`: the Rust-only server composition binary.
+//!
+//! Usage:
+//! - `tofu-server serve` (default): compose, bind and serve native routes.
+//! - `tofu-server check`: compose, print the truthful composition JSON, exit.
+//! - `--listen ADDR`: override `TOFU_FRONT_LISTEN` (ephemeral `:0` is valid).
+//! - `--log-level debug|info|warn|error`: logging detail only.
+//! - `--log-file PATH`: append the same structured lines to a file.
+//!
+//! There is no proxy/standalone flag: the binary is always standalone. A named
+//! `TOFU_FRONT_UPSTREAM` exits `2` with a typed configuration error.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use tofu_server::config::ConfigError;
+use tofu_server::server::{run_check, run_serve};
+use tofu_server::{LogLevel, Logger, ServerConfig, ServerError};
+
+const USAGE: &str = "\
+tofu-server — Rust-only server composition
+
+Usage:
+  tofu-server [serve|check] [options]
+
+Commands:
+  serve                 Compose, bind and serve native routes (default)
+  check                 Compose, print the composition JSON, exit
+
+Options:
+  --listen ADDR         Listener address (default: TOFU_FRONT_LISTEN or 127.0.0.1:15010)
+  --log-level LEVEL     debug|info|warn|error (default: info)
+  --log-file PATH       Append structured log lines to PATH
+  -h, --help            Print this help
+";
+
+enum Command {
+    Serve,
+    Check,
+}
+
+struct Cli {
+    command: Command,
+    listen: Option<std::net::SocketAddr>,
+    log_level: Option<LogLevel>,
+    log_file: Option<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    let cli = match parse_cli() {
+        Ok(Some(cli)) => cli,
+        Ok(None) => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            eprintln!("tofu-server: {error}");
+            eprintln!();
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut config = match ServerConfig::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("tofu-server: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(listen) = cli.listen {
+        config = config.with_listen(listen);
+    }
+    if let Some(level) = cli.log_level {
+        config = config.with_log_level(level);
+    }
+    let logger = match Logger::new(config.log_level, cli.log_file.as_deref()) {
+        Ok(logger) => logger,
+        Err(error) => {
+            eprintln!("tofu-server: open log file: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("tofu-server: tokio runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let result = match cli.command {
+        Command::Serve => runtime.block_on(run_serve(config, logger)).map(|_| ()),
+        Command::Check => {
+            let result = run_check(config, logger);
+            if let Ok(report) = &result {
+                match serde_json::to_string_pretty(&report.to_json()) {
+                    Ok(json) => println!("{json}"),
+                    Err(error) => {
+                        eprintln!("tofu-server: render boot report: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            result.map(|_| ())
+        }
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("tofu-server: {error}");
+            match &error {
+                ServerError::Config(_) => ExitCode::from(2),
+                _ => ExitCode::FAILURE,
+            }
+        }
+    }
+}
+
+fn parse_cli() -> Result<Option<Cli>, ConfigError> {
+    let mut args = std::env::args().skip(1);
+    let mut command = Command::Serve;
+    let mut listen = None;
+    let mut log_level = None;
+    let mut log_file = None;
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "serve" => command = Command::Serve,
+            "check" => command = Command::Check,
+            "-h" | "--help" => return Ok(None),
+            "--listen" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| ConfigError::MissingValue("--listen".to_owned()))?;
+                listen = Some(
+                    value
+                        .trim()
+                        .parse()
+                        .map_err(|_| ConfigError::InvalidListen(value))?,
+                );
+            }
+            "--log-level" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| ConfigError::MissingValue("--log-level".to_owned()))?;
+                let level = LogLevel::parse(&value).ok_or(ConfigError::InvalidLogLevel(value))?;
+                log_level = Some(level);
+            }
+            "--log-file" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| ConfigError::MissingValue("--log-file".to_owned()))?;
+                log_file = Some(PathBuf::from(value));
+            }
+            other => return Err(ConfigError::UnknownArgument(other.to_owned())),
+        }
+    }
+    Ok(Some(Cli {
+        command,
+        listen,
+        log_level,
+        log_file,
+    }))
+}

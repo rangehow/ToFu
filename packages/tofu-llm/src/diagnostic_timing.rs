@@ -384,6 +384,49 @@ impl DiagnosticTimingEngine {
             .collect()
     }
 
+    /// Finish all open direct children of `parent_id` in one Rust call.
+    /// When `error_type` is present, annotates each child with `error_type` and
+    /// optional `error_code` and finishes with outcome `"error"`; otherwise `"ok"`.
+    pub fn finish_subtree(
+        &mut self,
+        parent_id: Option<u64>,
+        error_type: Option<&str>,
+        error_code: Option<&Value>,
+        now: f64,
+    ) -> Value {
+        let child_ids = self.open_children(parent_id);
+        let mut finished_ordinals: Vec<u64> = Vec::with_capacity(child_ids.len());
+        let mut emit_events: Vec<Value> = Vec::new();
+        let outcome = if error_type.is_some() { "error" } else { "ok" };
+
+        let mut err_fields = Map::new();
+        if let Some(et) = error_type {
+            err_fields.insert("error_type".to_owned(), Value::String(et.to_owned()));
+            if let Some(ec) = error_code {
+                if !ec.is_null() {
+                    err_fields.insert("error_code".to_owned(), ec.clone());
+                }
+            }
+        }
+
+        for cid in child_ids {
+            if !err_fields.is_empty() {
+                self.annotate(cid, &err_fields);
+            }
+            let res = self.finish_phase(cid, outcome, now);
+            if res.get("already_closed").and_then(Value::as_bool) != Some(true) {
+                finished_ordinals.push(cid);
+                if let Some(ev) = res.get("emit_event").filter(|v| !v.is_null()) {
+                    emit_events.push(ev.clone());
+                }
+            }
+        }
+        json!({
+            "finished_ordinals": finished_ordinals,
+            "emit_events": emit_events,
+        })
+    }
+
     pub fn snapshot(&self, now: f64) -> Value {
         if let Some(summary) = &self.summary {
             return summary.clone();

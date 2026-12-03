@@ -48,6 +48,96 @@ impl ToolCallIdContractSpec {
         let invalid = self.compiled_invalid()?;
         Ok(invalid.is_none_or(|re| !re.is_match(value)))
     }
+
+    /// Return the contract satisfied only by IDs both `self` and `other` accept.
+    /// Mirrors `ToolCallIdContract.narrowed` in `lib/llm/tool_call_ids.py`.
+    pub fn narrowed(&self, other: &Self) -> Self {
+        let mut patterns: Vec<String> = Vec::new();
+        for pat in [&self.invalid_char_pattern, &other.invalid_char_pattern]
+            .into_iter()
+            .flatten()
+        {
+            if !pat.is_empty() && !patterns.iter().any(|p| p == pat) {
+                patterns.push(pat.clone());
+            }
+        }
+        let invalid_char_pattern = match patterns.len() {
+            0 => None,
+            1 => Some(patterns.remove(0)),
+            _ => Some(
+                patterns
+                    .into_iter()
+                    .map(|p| format!("(?:{p})"))
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            ),
+        };
+        let max_length = match (self.max_length, other.max_length) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        Self {
+            name: format!("{}+{}", self.name, other.name),
+            invalid_char_pattern,
+            max_length,
+            fixed_length: self.fixed_length || other.fixed_length,
+        }
+    }
+}
+
+pub fn contract_anthropic_messages() -> ToolCallIdContractSpec {
+    ToolCallIdContractSpec {
+        name: "anthropic_messages".to_owned(),
+        invalid_char_pattern: Some("[^a-zA-Z0-9_-]".to_owned()),
+        max_length: None,
+        fixed_length: false,
+    }
+}
+
+pub fn contract_openai_chat_completions() -> ToolCallIdContractSpec {
+    ToolCallIdContractSpec {
+        name: "openai_chat_completions".to_owned(),
+        invalid_char_pattern: None,
+        max_length: Some(40),
+        fixed_length: false,
+    }
+}
+
+pub fn contract_openai_responses() -> ToolCallIdContractSpec {
+    ToolCallIdContractSpec {
+        name: "openai_responses".to_owned(),
+        invalid_char_pattern: None,
+        max_length: Some(64),
+        fixed_length: false,
+    }
+}
+
+pub fn contract_mistral() -> ToolCallIdContractSpec {
+    ToolCallIdContractSpec {
+        name: "mistral".to_owned(),
+        invalid_char_pattern: Some("[^a-zA-Z0-9]".to_owned()),
+        max_length: Some(MISTRAL_TOOL_CALL_ID_CHARS),
+        fixed_length: true,
+    }
+}
+
+/// Resolve the wire tool-call ID contract for `(protocol, creator_family)`.
+/// Mirrors `tool_call_id_contract` in `lib/llm/tool_call_ids.py`.
+pub fn resolve_contract(protocol: &str, creator_family: &str) -> ToolCallIdContractSpec {
+    if creator_family == "mistral" {
+        return contract_mistral();
+    }
+    let contract = match protocol {
+        "anthropic" => contract_anthropic_messages(),
+        "responses" => contract_openai_responses(),
+        _ => contract_openai_chat_completions(),
+    };
+    if creator_family == "anthropic" && contract.name != "anthropic_messages" {
+        return contract.narrowed(&contract_anthropic_messages());
+    }
+    contract
 }
 
 fn div_rem_u256_by_62(bytes: &mut [u8; 32]) -> usize {

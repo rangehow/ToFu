@@ -91,7 +91,9 @@ it that its model received, else the owner's answer to that reply's own `ask_hum
 card that its model received (`guidanceId`), else, for callers acting on Workers
 (`delegated=True`), the owner's delegation to every lead: `lead_source`, scope
 `lead_authority`, docs/ROUTER.md R9) and pre-role tool assembly, using the same grant CAS
-and physical accounting.
+and physical accounting. Its active-scope/synthetic/issued-policy gates and the
+original delegation/granter precedence are pure Rust planners (`pd_del_*`); the
+Python side keeps the storage reads, audit records and effects they decide.
 Its review pins exact results/checkpoints as Coordinator judgment, never human
 acceptance. `project` workers use normal tools in owned isolated workspaces;
 legacy consult/file profiles retain their restrictions. Contract and operational
@@ -115,7 +117,10 @@ views derive, where an unjudged check is unknown. Verify
 `test_coordinator_acceptance_checks.py`.
 
 `continuation.py` derives result-driven grants and immutable completion receipts
-from the original policy, with no spend ceiling or deadline. Stalled turns retry
+from the original policy, with no spend ceiling or deadline. Its wake/proposal
+assembly and original delegation/granter precedence are Rust planners
+(`pd_cont_*`, `pd_del_*`); Python keeps the storage reads and command effects.
+Stalled turns retry
 with backoff before a blocked report; `request_decision` keeps a request open and
 applies the recommendation when the human stays silent. Timed wakes are a
 process-local reminder over durable due times; startup/settlement recovery is the
@@ -156,6 +161,11 @@ fold/replay idempotency, restart and startup rollback.
 `scope.py` owns the explicit file profile and descriptor fence; root dispatch
 pins the first-party handler before plugin/MCP routing. `admission.py` resolves
 exact bound physical task and registered workspace, never cwd or sibling tasks.
+`scope.granted_tools`, the file-call path/prefix plan, every `FileScope` target
+fence, admission's model/turn gates and its account-binding role/continuation
+plan are pure Rust planners (`pd_scope_*`, `pd_adm_*` in `packages/tofu-project`);
+Python keeps descriptor I/O, task mutation and the durable reads those planners
+consume.
 One admission validates once: `validated_dispatch` hands the validated row to that
 same decision only, never to a later admission or request. A tool batch is one
 admission: its `DispatchAdmission` reaches its calls' executors and, through

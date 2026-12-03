@@ -101,31 +101,37 @@ def granted_tools(profile, *, assignment=None):
     entries, and touch only that run's in-process store. A project Worker's
     ``mcpServers`` admit every tool of those servers (``GrantedTools``).
     """
-    tools = frozenset(profile['tools'])
-    servers = frozenset(profile.get('mcpServers') or ()) if profile.get('mode') == 'project' else frozenset()
-    if profile.get('mode') == 'coordinator':
+    mode = profile.get('mode')
+    coordinator_catalog = []
+    scheduler_tools = []
+    artifact_tools = []
+    if mode == 'coordinator':
         if assignment is None:
             raise ValueError('A Coordinator grant admits the catalog of the role it is bound to; '
                              'pass its assignment')
         from lib.tasks_pkg.coordinator_policy import coordinator_tool_ceiling
-        tools |= coordinator_tool_ceiling(coordinator_grant_scope(assignment))
-    elif profile.get('mode') == 'project':
-        # Older immutable grants named the two execution lanes separately.
-        # Expose the unified carrier, but admit_call still checks the exact
-        # submitted lane against that frozen original grant before any effect.
-        if tools & {'execute_tools', 'execute_program'}:
-            tools |= {'execute'}
+        coordinator_catalog = sorted(
+            coordinator_tool_ceiling(coordinator_grant_scope(assignment)))
+    elif mode == 'project':
         # Agents schedule recurring work themselves (docs/modules/scheduling_ops.md,
         # "Agent-created schedules"). lib.scheduler.authority bounds every call by
         # the actor's own grant (code rows need run_command in this profile), so the
         # family adds no capability; deriving it here reaches policies frozen before.
         from lib.scheduler.tool_defs import ROLE_SCHEDULER_TOOL_NAMES
-        tools |= ROLE_SCHEDULER_TOOL_NAMES
-        if WORKSPACE_CHECKPOINT_TOOL in tools:
-            tools |= {WORKSPACE_SUBMIT_TOOL}
-    if 'spawn_agents' in tools:
+        scheduler_tools = sorted(ROLE_SCHEDULER_TOOL_NAMES)
+    if 'spawn_agents' in profile.get('tools', ()):
         from lib.swarm.tools import ARTIFACT_TOOL_NAMES
-        tools |= ARTIFACT_TOOL_NAMES
+        artifact_tools = sorted(ARTIFACT_TOOL_NAMES)
+    plan = _rust_bridge.call('pd_scope_granted_tools', {
+        'profile': profile,
+        'coordinator_catalog': coordinator_catalog,
+        'scheduler_tools': scheduler_tools,
+        'artifact_tools': artifact_tools,
+        'checkpoint_tool': WORKSPACE_CHECKPOINT_TOOL,
+        'submit_tool': WORKSPACE_SUBMIT_TOOL,
+    }, sanitize=True)
+    tools = frozenset(plan['tools'])
+    servers = frozenset(plan['mcp_servers'])
     return GrantedTools(tools, mcp_servers=servers) if servers else tools
 
 
@@ -175,16 +181,6 @@ def _argument_refusal(name, error):
     return ToolContractError('invalid_argument_value', message)
 
 
-def _paths(name, args):
-    if not isinstance(args, dict):
-        raise ValueError('File scope refuses unknown/internal control fields and alternate transports')
-    if name == 'read_files' and 'reads' in args and not isinstance(args['reads'], list):
-        raise ValueError('Scoped reads must be a nonempty explicit file list')
-    if name not in ('read_files', 'write_file') and not isinstance(args.get('edits'), list):
-        raise ValueError('Scoped edits require a nonempty explicit edit list')
-    return _rust_bridge.call('pd_scope_paths', {'name': name, 'args': args})
-
-
 @dataclass(frozen=True)
 class FileScope:
     task: dict
@@ -205,11 +201,15 @@ class FileScope:
         row = owned_workspace(self.task, binding)
         if row['workspace_path'] != self.root:
             raise ToolAdmissionRefused('File execution workspace ownership changed')
-        path = _relative(path)
-        if (path not in self.paths or not relative_path_allowed(path, self.read_prefixes)
-                or write and (self.tool == 'read_files' or not relative_path_allowed(path, self.write_prefixes))):
-            raise ValueError('Target is outside the exact admitted tool/path prefixes')
-        return path
+        verdict = _rust_bridge.call('pd_scope_file_target_check', {
+            'path': path, 'paths': list(self.paths),
+            'read_prefixes': list(self.read_prefixes),
+            'write_prefixes': list(self.write_prefixes),
+            'tool': self.tool, 'write': bool(write),
+        }, sanitize=True)
+        if not verdict['ok']:
+            raise ValueError(verdict['error'])
+        return verdict['path']
 
     @contextmanager
     def parent(self, path, *, write=False, create=False):
@@ -417,17 +417,17 @@ def admit_call(task, name, args, project_path=None, *, admission=None):
                 f'workspace {row["workspace_path"]!r}', tool_name=name)
         return None, admission
     from lib.desktop.remote import remote_worktree_binding
-    if remote_worktree_binding(cfg):
-        raise ToolAdmissionRefused('File dispatch cannot use a remote transport', tool_name=name)
-    try:
-        requested = _paths(name, args)
-    except ValueError as error:
-        raise _argument_refusal(name, error) from error
-    paths = tuple(_relative(path) for path in requested)
-    for path in paths:
-        if (not relative_path_allowed(path, profile['readPaths'])
-                or name != 'read_files' and not relative_path_allowed(path, profile['writePaths'])):
-            raise ToolAdmissionRefused('File target is outside its accepted read/write prefixes', tool_name=name)
+    plan = _rust_bridge.call('pd_scope_file_plan', {
+        'profile': profile, 'name': name, 'args': args,
+        'remote_worktree': bool(remote_worktree_binding(cfg)),
+    }, sanitize=True)
+    if not plan['ok']:
+        if plan['kind'] == 'shape':
+            raise _argument_refusal(name, ValueError(plan['error'])) from None
+        if plan['kind'] == 'value':
+            raise ValueError(plan['error'])
+        raise ToolAdmissionRefused(plan['error'], tool_name=name)
+    paths = tuple(plan['paths'])
     row = admission.registered_workspace(task)
     root = row['workspace_path']
     if project_path is not None and project_path != root:

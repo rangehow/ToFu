@@ -71,9 +71,32 @@ pub fn filter_cookie_rows(result: &Value) -> Vec<Value> {
         .collect()
 }
 
+pub fn is_cooldown_active(last_attempt: Option<f64>, now: f64, cooldown_s: f64) -> bool {
+    match last_attempt {
+        Some(ts) => now >= ts && now - ts < cooldown_s,
+        None => false,
+    }
+}
+
+pub fn is_auth_source_fresh(updated_at: Option<f64>, now: f64) -> bool {
+    match updated_at {
+        Some(ts) => now - ts < 3600.0,
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cooldown_and_freshness() {
+        assert!(is_cooldown_active(Some(100.0), 500.0, 900.0));
+        assert!(!is_cooldown_active(Some(100.0), 1000.0, 900.0));
+        assert!(!is_cooldown_active(Some(500.0), 100.0, 900.0));
+        assert!(is_auth_source_fresh(Some(1000.0), 2000.0));
+        assert!(!is_auth_source_fresh(Some(1000.0), 5000.0));
+    }
 
     #[test]
     fn test_login_wall_detection() {

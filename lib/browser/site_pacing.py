@@ -6,10 +6,8 @@ import time
 
 from . import _rust_bridge
 
-_LOCK = threading.Lock()
-_ROUTES: dict[tuple[str, str, str], dict] = {}
+_LOCK, _ROUTES, _TTL = threading.Lock(), {}, 900
 _ROUTES_ID = id(_ROUTES)
-_TTL = 900
 
 
 class SiteReadThrottled(RuntimeError):
@@ -25,17 +23,12 @@ def _sync_reset_locked() -> None:
 
 
 def admit(owner, device, site, *, interval_s, cooldown_s):
-    key = (str(owner), str(device), str(site))
-    now = time.monotonic()
+    key, now = (str(owner), str(device), str(site)), time.monotonic()
     with _LOCK:
         _sync_reset_locked()
         bounded_cd = float(_rust_bridge.call('site_pacing_admit', {
-            'owner': key[0],
-            'device': key[1],
-            'site': key[2],
-            'interval_s': float(interval_s),
-            'cooldown_s': float(cooldown_s),
-            'now': float(now),
+            'owner': key[0], 'device': key[1], 'site': key[2],
+            'interval_s': float(interval_s), 'cooldown_s': float(cooldown_s), 'now': float(now),
         }))
         for route, state in list(_ROUTES.items()):
             if now - state['seen'] > _TTL:
@@ -51,12 +44,7 @@ def settle(ticket, *, empty=False, blocked=False):
         if key not in _ROUTES:
             return
         _rust_bridge.call('site_pacing_settle', {
-            'owner': key[0],
-            'device': key[1],
-            'site': key[2],
-            'cooldown_s': float(cooldown_s),
-            'empty': bool(empty),
-            'blocked': bool(blocked),
-            'now': float(now),
+            'owner': key[0], 'device': key[1], 'site': key[2], 'cooldown_s': float(cooldown_s),
+            'empty': bool(empty), 'blocked': bool(blocked), 'now': float(now),
         })
         _ROUTES[key]['seen'] = now

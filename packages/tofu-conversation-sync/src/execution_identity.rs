@@ -2,6 +2,8 @@
 //! `lib/conversation_sync/execution_identity.py`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
@@ -107,6 +109,48 @@ impl IdentityContract {
             binding_field,
             binding_fields,
         })
+    }
+
+    /// Load and parse the identity & worker lifecycle contracts directly from `repo_root/contracts/`.
+    pub fn load_from_repo_root(repo_root: &str) -> Result<(Self, Value), String> {
+        let contracts_dir = Path::new(repo_root).join("contracts");
+        let id_raw =
+            fs::read_to_string(contracts_dir.join("conversation_execution_identity_v1.json"))
+                .map_err(|e| format!("failed to read execution identity contract: {e}"))?;
+        let wk_raw = fs::read_to_string(contracts_dir.join("worker_job_lifecycle_v1.json"))
+            .map_err(|e| format!("failed to read worker lifecycle contract: {e}"))?;
+        let mut id_val: Value = serde_json::from_str(&id_raw)
+            .map_err(|e| format!("invalid execution identity contract JSON: {e}"))?;
+        let wk_val: Value = serde_json::from_str(&wk_raw)
+            .map_err(|e| format!("invalid worker lifecycle contract JSON: {e}"))?;
+        let worker_key = wk_val
+            .get("conversationExecutionWitness")
+            .and_then(|w| w.get("configKey"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing conversationExecutionWitness.configKey".to_owned())?
+            .to_owned();
+        if let Some(obj) = id_val.as_object_mut() {
+            obj.insert(
+                "workerExecutionConfigKey".to_owned(),
+                Value::String(worker_key.clone()),
+            );
+        }
+        let contract = Self::from_value(&id_val)?;
+        let review_source = id_val
+            .get("reviewSource")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let meta = json!({
+            "configKey": contract.config_key,
+            "workerExecutionConfigKey": contract.worker_execution_config_key,
+            "reservedConfigFields": contract.reserved_fields.iter().cloned().collect::<Vec<_>>(),
+            "reviewSourceConfigKey": review_source.get("configKey").cloned().unwrap_or(Value::Null),
+            "reviewSourceSchema": review_source.get("schema").cloned().unwrap_or(Value::Null),
+            "bindingField": contract.binding_field,
+            "bindingFields": contract.binding_fields,
+        });
+        Ok((contract, meta))
     }
 }
 
@@ -678,5 +722,24 @@ mod tests {
             validate_restore_execution_identity(&contract, bound.as_object().unwrap(), 7).unwrap();
         assert_eq!(restored["owner_user_id"], 7);
         assert_eq!(restored["tenant_id"], "t1");
+    }
+
+    #[test]
+    fn loads_contracts_directly_from_repo_root() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let (contract, meta) =
+            IdentityContract::load_from_repo_root(root.to_str().unwrap()).unwrap();
+        assert_eq!(meta["configKey"], contract.config_key);
+        assert_eq!(
+            meta["workerExecutionConfigKey"],
+            contract.worker_execution_config_key
+        );
+        assert!(contract
+            .reserved_fields
+            .contains(&contract.worker_execution_config_key));
+        assert!(meta["reviewSourceConfigKey"].is_string());
     }
 }

@@ -18,16 +18,9 @@ from lib.observability import measure_task_startup
 from lib.tasks_pkg.manager import cleanup_old_tasks, create_task
 
 logger = get_logger(__name__)
-_CLEANUP_TTL = 60.0
-_last_cleanup_ts = 0.0
-_cleanup_lock = threading.Lock()
-
-
-def _run_cleanup_sweep():
-    try:
-        cleanup_old_tasks()
-    except Exception:
-        logger.warning("[TaskStart] background task cleanup sweep failed", exc_info=True)
+_cmd, _pick = _rb.op("command_policy"), _rb.pick
+_CLEANUP_TTL, _last_cleanup_ts, _cleanup_lock = 60.0, 0.0, threading.Lock()
+_POLICY_KEYS = ("flowDefinition", "flowBuiltin", "flowId", "autopilot", RESUME_MODEL_SWITCH_FROM_CONFIG_KEY, "model")
 
 
 def _throttled_cleanup_old_tasks():
@@ -37,35 +30,17 @@ def _throttled_cleanup_old_tasks():
         if now - _last_cleanup_ts < _CLEANUP_TTL:
             return
         _last_cleanup_ts = now
-    threading.Thread(target=_run_cleanup_sweep, name="turn-start-task-cleanup", daemon=True).start()
+    def _sweep():
+        try:
+            cleanup_old_tasks()
+        except Exception:
+            logger.warning("[TaskStart] background task cleanup sweep failed", exc_info=True)
+    threading.Thread(target=_sweep, name="turn-start-task-cleanup", daemon=True).start()
 
 
-def _policy(config: dict[str, Any]) -> dict[str, Any]:
-    probe = {
-        k: _rb.encode_for_validation(config[k])
-        for k in ("flowDefinition", "flowBuiltin", "flowId", "autopilot",
-                  RESUME_MODEL_SWITCH_FROM_CONFIG_KEY, "model")
-        if k in config
-    }
-    return _rb.call("command_policy", {"action": "resolve_task_start_policy", "config": probe})
-
-
-def _announce_resume_model_switch(task: dict[str, Any], config: dict[str, Any]) -> None:
-    pol = _policy(config)
-    if not pol["announceSwitch"]:
-        return
-    from lib.agent_core.events import EventType, build_event
-    from lib.tasks_pkg.manager import append_event
-    switch_from, switch_to = pol["switchFrom"], pol["switchTo"]
-    task["_fallback_from"] = switch_from
-    task["_fallback_model"] = switch_to
-    task["_fallback_kind"] = "user_switch"
-    task["_fallback_reason"] = ""
-    append_event(task, build_event(
-        EventType.MODEL_FALLBACK,
-        fallbackModel=switch_to, fallbackFrom=switch_from,
-        fallbackKind="user_switch", fallbackReason="",
-    ))
+def _prep_plan(config: dict[str, Any], *, aborted: bool = False, external_runtime: bool = False, has_flow_entry: bool = False, flow_selected_override: bool | None = None) -> dict[str, Any]:
+    return _cmd("plan_task_start_preparation", config=_pick(config, *_POLICY_KEYS), aborted=aborted,
+                external_runtime=external_runtime, has_flow_entry=has_flow_entry, now_ts=time.time(), flow_selected_override=flow_selected_override)
 
 
 def _context_stage(name: str, details: dict | None = None):
@@ -73,64 +48,49 @@ def _context_stage(name: str, details: dict | None = None):
 
 
 def _discard_unstarted_task(task: dict[str, Any], conv_id: str) -> None:
-    task_id = task["id"]
     try:
         from lib.tasks_pkg.manager import discard_task
-        discard_task(task_id, conv_id)
+        discard_task(task["id"], conv_id)
     except Exception:
-        logger.exception("[Chat] Failed to discard unstarted task=%s conv=%s",
-                         task_log_tag(task_id), conv_id)
+        logger.exception("[Chat] Failed to discard unstarted task=%s conv=%s", task_log_tag(task["id"]), conv_id)
 
 
-def _prepare_unbound_task_dispatch(
-    task: dict[str, Any], conv_id: str, config: dict[str, Any],
-    owner_user_id: int, abort_after_ts: float | None,
-) -> tuple[dict[str, Any], Any, bool]:
-    task_id = task["id"]
+def _prepare_unbound_task_dispatch(task: dict[str, Any], conv_id: str, config: dict[str, Any], owner_user_id: int, abort_after_ts: float | None) -> tuple[dict[str, Any], Any, bool]:
+    aborted = False
     if abort_after_ts is not None:
         from lib.conversation_sync.pending_abort import was_pending_abort_after
         with measure_task_startup("preparation_abort_fence"):
             aborted = was_pending_abort_after(conv_id, owner_user_id, abort_after_ts)
-        if aborted:
-            task["aborted"] = True
-            task["_abort_timestamp"] = time.time()
-            task["_abort_reason"] = "send_abort_race"
-            logger.info("[Chat] Task %s conv=%s — abort marker predates task registration",
-                        task_log_tag(task_id), conv_id)
-    pol = _policy(config)
-    flow_selected = bool(pol["flowSelected"])
-    if pol["dropAutopilot"]:
-        logger.info("[Chat] conv=%s autopilot dropped — an orchestration flow is selected", conv_id)
-        config = dict(config)
-        config["autopilot"] = False
-        task["config"] = config
     from lib.orchestration.chat_flow_runner import resolve_chat_flow_entry
+    plan = _prep_plan(config, aborted=aborted, external_runtime=bool(task.get("_externalRuntime")))
+    if aborted:
+        task.update(plan["abortTaskUpdates"])
+        logger.info("[Chat] Task %s conv=%s — abort marker predates task registration", task_log_tag(task["id"]), conv_id)
+    if plan["dropAutopilot"]:
+        logger.info("[Chat] conv=%s autopilot dropped — an orchestration flow is selected", conv_id)
+        config = task["config"] = {**config, "autopilot": False}
     flow_entry = resolve_chat_flow_entry(config)
-    if task.get("_externalRuntime") and flow_entry is not None:
+    if flow_entry is not None and task.get("_externalRuntime"):
+        err = _prep_plan(config, external_runtime=True, has_flow_entry=True)["externalRuntimeError"]
         from lib.tasks_pkg.external_runtime_bridge import ExternalRuntimeError
-        raise ExternalRuntimeError(
-            "external_runtime_interactive_only",
-            "Antigravity (本机 CLI) 仅支持交互式普通对话，不支持工作流或 Goal Mode。",
-            hint=(
-                "请切换为标准对话模式，或改选模型路由中的 API 模型。\n"
-                "Antigravity local CLI supports interactive standard chat turns only."
-            ),
-        )
-    return config, flow_entry, flow_selected
+        raise ExternalRuntimeError(err["code"], err["message"], hint=err["hint"])
+    return config, flow_entry, bool(plan["flowSelected"])
 
 
 def start_conversation_attempt_executor(
-    conv_id: str, config: dict[str, Any], *,
-    abort_after_ts: float | None = None,
-    on_task_registered: Callable[[str], None] | None = None,
-    execution_clock=None, worker_context=None, application=None,
+    conv_id: str, config: dict[str, Any], *, abort_after_ts: float | None = None,
+    on_task_registered: Callable[[str], None] | None = None, execution_clock=None, worker_context=None, application=None,
 ):
     from lib.agent_core.execution_clock import ExecutionClock
     from lib.conversation_sync.attempt_identity import is_conversation_attempt
-    from lib.conversation_sync.execution_identity import (
-        ManualDetectAdmission, restore_execution_identity, restore_manual_detect_admission,
-    )
+    from lib.conversation_sync.execution_identity import ManualDetectAdmission, restore_execution_identity, restore_manual_detect_admission
     from lib.identity import require_user_id
+    from lib.tasks_pkg.coordinator_policy import pin_coordinator_request_policy
+    from lib.tasks_pkg.memory_listing import prepare_memory_listing
+    from lib.tasks_pkg.persistence_wait import wait_for_persistence
+    from lib.tasks_pkg.plan_mode import normalize_interaction_mode_runtime_config
+    from lib.turn_lifecycle import build_api_messages
+
     if execution_clock is None:
         execution_clock = ExecutionClock.start()
     elif not isinstance(execution_clock, ExecutionClock):
@@ -142,81 +102,48 @@ def start_conversation_attempt_executor(
     detect_binding = restore_manual_detect_admission(config, principal, conv_id)
     if worker_context is not None:
         from lib.tasks_pkg.worker_binding import worker_task_identity
-        worker_task_identity(
-            worker_context, conversation_id=conv_id,
-            attempt_id=config.get("_attemptId"), turn_id=config.get("_turnId"), principal=principal,
-        )
-    from lib.tasks_pkg.coordinator_policy import pin_coordinator_request_policy
-    from lib.tasks_pkg.memory_listing import prepare_memory_listing
-    from lib.tasks_pkg.persistence_wait import wait_for_persistence
-    from lib.tasks_pkg.plan_mode import normalize_interaction_mode_runtime_config
-    from lib.turn_lifecycle import build_api_messages
+        worker_task_identity(worker_context, conversation_id=conv_id, attempt_id=config.get("_attemptId"), turn_id=config.get("_turnId"), principal=principal)
     config = normalize_interaction_mode_runtime_config(config)
-    timing_identity = {
-        "conversation_id": conv_id, "turn_id": config.get("_turnId"),
-        "attempt_id": config.get("_attemptId"), "user_id": owner_user_id,
-    }
+    ctx_plan = _cmd("plan_task_start_context", conv_id=conv_id, turn_id=_rb.encode_for_validation(config.get("_turnId")),
+                    attempt_id=_rb.encode_for_validation(config.get("_attemptId")), owner_user_id=owner_user_id)
+    timing_identity, read_task = ctx_plan["timingIdentity"], ctx_plan["readTask"]
     with measure_task_startup("request_policy", identity=timing_identity):
         config = pin_coordinator_request_policy(conv_id, config, owner_user_id)
     prepare_memory_listing(config)
     with measure_task_startup("cleanup", identity=timing_identity):
         _throttled_cleanup_old_tasks()
-    read_task: dict[str, Any] = {
-        "id": "conversation-context:" + str(config.get("_attemptId") or ""),
-        "convId": conv_id,
-    }
     if worker_context is not None:
         read_task["_invocationAbortCheck"] = lambda: bool(worker_context.cancellation_requested)
     with measure_task_startup("context", identity=timing_identity):
         api_messages = wait_for_persistence(
-            read_task,
-            lambda: build_api_messages(
-                conv_id, config.get("_turnId") or "", config,
-                user_id=owner_user_id, observe_stage=_context_stage,
-            ),
+            read_task, lambda: build_api_messages(conv_id, config.get("_turnId") or "", config, user_id=owner_user_id, observe_stage=_context_stage),
             label="turn.context.read", effect_free=True,
-            stopping=(
-                lambda: bool(
-                    worker_context.authority_lost
-                    or (worker_context.shutdown_event is not None and worker_context.shutdown_event.is_set())
-                )
-                if worker_context is not None else False
-            ),
+            stopping=(lambda: bool(worker_context.authority_lost or (worker_context.shutdown_event is not None and worker_context.shutdown_event.is_set()))) if worker_context is not None else False,
         )
     if api_messages is None:
         return None, "conversation_not_found"
     if not api_messages:
         return None, "empty_model_context"
-
     with measure_task_startup("registration", identity=timing_identity):
-        task = create_task(
-            conv_id, api_messages, config, user_id=owner_user_id, principal=principal,
-            supersede=False, execution_clock=execution_clock,
-            **({"worker_context": worker_context} if worker_context is not None else {}),
-        )
+        task = create_task(conv_id, api_messages, config, user_id=owner_user_id, principal=principal, supersede=False,
+                           execution_clock=execution_clock, **({"worker_context": worker_context} if worker_context is not None else {}))
     task["_attended"] = attended
     if detect_binding is not None:
         task["_manualDetectAdmission"] = ManualDetectAdmission(task["id"], principal, *detect_binding)
         if worker_context is not None and application is not None:
             task["_manualDetectHostShutdown"] = application.extensions.get("tofu_shutdown_requested")
-    task_id = task["id"]
-    timing_identity["task_id"] = task_id
-
+    task_id = timing_identity["task_id"] = task["id"]
     try:
         with measure_task_startup("preparation", identity=timing_identity):
             if "_projectDispatchAdmission" in config:
                 from lib.project_dispatch.admission import bind_account
                 with measure_task_startup("preparation_account"):
                     bind_account(task)
-            config, flow_entry, flow_selected = _prepare_unbound_task_dispatch(
-                task, conv_id, config, owner_user_id, abort_after_ts,
-            )
+            config, flow_entry, flow_selected = _prepare_unbound_task_dispatch(task, conv_id, config, owner_user_id, abort_after_ts)
             if not task.get("_externalRuntime"):
                 from lib.tasks_pkg.native_application import bind_application_native_task
                 with measure_task_startup("preparation_native"):
-                    bind_application_native_task(
-                        task, flow=flow_entry is not None, application=application
-                    )
+                    bind_application_native_task(task, flow=flow_entry is not None, application=application)
         if on_task_registered is not None:
             with measure_task_startup("binding", identity=timing_identity):
                 on_task_registered(task_id)
@@ -228,24 +155,20 @@ def start_conversation_attempt_executor(
         raise
     except BaseException:
         _discard_unstarted_task(task, conv_id)
-        logger.exception("[Chat] Pre-spawn task preparation/binding failed task=%s conv=%s",
-                         task_log_tag(task_id), conv_id)
+        logger.exception("[Chat] Pre-spawn task preparation/binding failed task=%s conv=%s", task_log_tag(task_id), conv_id)
         raise
-    _announce_resume_model_switch(task, config)
 
-    cfg_model = config.get("model", "?")
+    post = _prep_plan(config, has_flow_entry=flow_entry is not None, flow_selected_override=bool(flow_selected))
+    if post["fallbackTaskUpdates"]:
+        from lib.agent_core.events import EventType, build_event
+        from lib.tasks_pkg.manager import append_event
+        task.update(post["fallbackTaskUpdates"])
+        append_event(task, build_event(EventType.MODEL_FALLBACK, **post["fallbackEventKwargs"]))
     if flow_entry is not None:
-        task["flow_mode"] = True
-        task["_flow_managed"] = True
-        task["_flow_phase"] = "working"
-        task["_flow_iteration"] = 0
-        if flow_selected:
-            task["_flow_projection"] = "flow"
-        logger.info("[Chat] Queueing FLOW task %s for conv %s model=%s via=%s",
-                    task_log_tag(task_id), conv_id, cfg_model, flow_entry.__name__)
+        task.update(post["flowTaskUpdates"])
+        logger.info("[Chat] Queueing FLOW task %s for conv %s model=%s via=%s", task_log_tag(task_id), conv_id, config.get("model", "?"), flow_entry.__name__)
     else:
-        logger.info("[Chat] Queueing task %s for conv %s model=%s",
-                    task_log_tag(task_id), conv_id, cfg_model)
+        logger.info("[Chat] Queueing task %s for conv %s model=%s", task_log_tag(task_id), conv_id, config.get("model", "?"))
     if worker_context is not None:
         from lib.tasks_pkg.spawn import run_task_inline
         run_task_inline(task, runner=flow_entry)
@@ -255,8 +178,7 @@ def start_conversation_attempt_executor(
             with measure_task_startup("submission", identity=timing_identity):
                 spawn_task(task, **({"runner": flow_entry} if flow_entry else {}))
         except Exception:
-            logger.exception("[Chat] Failed to start task %s conv=%s",
-                             task_log_tag(task_id), conv_id)
+            logger.exception("[Chat] Failed to start task %s conv=%s", task_log_tag(task_id), conv_id)
             _discard_unstarted_task(task, conv_id)
             return None, "executor_start_failed"
     return task_id, None

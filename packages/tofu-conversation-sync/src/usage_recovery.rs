@@ -435,6 +435,46 @@ pub fn build_recovery_preview(
     })
 }
 
+/// Compute budget + budget-sufficiency reason + preview in a single pass.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_recovery_preview(
+    conversation_id: &str,
+    turn_id: &str,
+    source_projection_revision: i64,
+    config: &Map<String, Value>,
+    attempt: &Map<String, Value>,
+    budget_props: &Map<String, Value>,
+    input_tokens: Option<i64>,
+    output_reserve: i64,
+    fallback_reason: &str,
+    fallback_budget: &Map<String, Value>,
+) -> Value {
+    if let Some(required_input) = input_tokens {
+        let budget = compute_budget(config, attempt, budget_props, required_input);
+        let max_tokens = budget.get("maxTokens").and_then(Value::as_i64).unwrap_or(0);
+        let reason = if max_tokens < required_input + output_reserve {
+            "budget_insufficient"
+        } else {
+            "ready"
+        };
+        build_recovery_preview(
+            conversation_id,
+            turn_id,
+            source_projection_revision,
+            reason,
+            &budget,
+        )
+    } else {
+        build_recovery_preview(
+            conversation_id,
+            turn_id,
+            source_projection_revision,
+            fallback_reason,
+            fallback_budget,
+        )
+    }
+}
+
 pub fn build_confirmed_recovery(
     source: &Map<String, Value>,
     preview: &Map<String, Value>,
@@ -519,5 +559,25 @@ mod tests {
         let out = fresh_recovery_model_messages(&msgs, "tofu_state_origin");
         assert_eq!(out[1]["_responses_items"].as_array().unwrap().len(), 1);
         assert_eq!(out[1]["_responses_items"][0]["type"], "function_call");
+
+        let props = json!({
+            "maxTokens": {"minimum": 1, "maximum": 100000, "default": 40000},
+            "maxToolCalls": {"minimum": 1, "maximum": 100, "default": 20},
+            "durationSeconds": {"minimum": 1, "maximum": 600, "default": 120}
+        });
+        let preview = finalize_recovery_preview(
+            "c1",
+            "t1",
+            3,
+            json!({}).as_object().unwrap(),
+            json!({}).as_object().unwrap(),
+            props.as_object().unwrap(),
+            Some(1000),
+            2000,
+            "not_applicable",
+            json!({"maxTokens": 1}).as_object().unwrap(),
+        );
+        assert_eq!(preview["state"], "ready");
+        assert_eq!(preview["reason"], "ready");
     }
 }

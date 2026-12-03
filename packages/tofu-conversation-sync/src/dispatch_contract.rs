@@ -38,6 +38,25 @@ pub fn validate_resume_source_request(
     Ok(())
 }
 
+/// Validate raw JSON-encoded resume source pin parameters (type & i64-bound checks).
+pub fn validate_resume_source_request_value(
+    conversation_id: &Value,
+    turn_id: &Value,
+    attempt_id: &Value,
+    projection_revision: &Value,
+) -> Result<(), String> {
+    let err = || "prospective resume requires an exact source pin".to_owned();
+    let cid = conversation_id.as_str().ok_or_else(err)?;
+    let tid = turn_id.as_str().ok_or_else(err)?;
+    let aid = attempt_id.as_str().ok_or_else(err)?;
+    let rev = match projection_revision {
+        Value::Number(n) if !n.is_f64() => n.as_i64(),
+        _ => None,
+    }
+    .ok_or_else(err)?;
+    validate_resume_source_request(cid, tid, aid, rev)
+}
+
 /// Parse the storage response of `turn.resume.plan.read`.
 pub fn parse_resume_source_snapshot(
     result: &Value,
@@ -204,6 +223,56 @@ pub fn validate_ancestry_attempt(
     Ok(())
 }
 
+pub fn classify_resume_source_error(code: &str, message: &str) -> &'static str {
+    if matches!(code, "unknown_operation" | "operation_not_implemented")
+        || (code == "database_protocol_error" && message == "Unknown storage operation")
+    {
+        "source_unavailable"
+    } else {
+        "reraise"
+    }
+}
+
+pub fn extract_task_resume_identities(task: &Map<String, Value>) -> Result<Value, String> {
+    let config = task.get("config").and_then(Value::as_object);
+    let pick = |primary: Option<&Value>, fallback: Option<&Value>| -> Option<String> {
+        primary
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback.and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .map(str::to_owned)
+    };
+    let attempt_id = pick(
+        task.get("_attemptId"),
+        config.and_then(|c| c.get("_attemptId")),
+    );
+    let turn_id = pick(task.get("_turnId"), config.and_then(|c| c.get("_turnId")));
+    let conv_id = pick(task.get("convId"), None);
+    let task_id = pick(task.get("id"), None);
+    match (attempt_id, turn_id, conv_id, task_id) {
+        (Some(a), Some(t), Some(c), Some(id)) => Ok(json!({
+            "attemptId": a,
+            "turnId": t,
+            "conversationId": c,
+            "taskId": id,
+        })),
+        _ => Err("resume lineage requires bound task identities".to_owned()),
+    }
+}
+
+pub fn step_producer_ancestry_budget(
+    attempt_id: &str,
+    task_id: &str,
+    seen: &[String],
+    remaining: i64,
+) -> Result<i64, String> {
+    let next = remaining - (attempt_id.len() as i64) - (task_id.len() as i64) - 128;
+    if seen.iter().any(|s| s == attempt_id) || next < 0 {
+        return Err("resume producer ancestry is cyclic or exceeds its byte bound".to_owned());
+    }
+    Ok(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +297,39 @@ mod tests {
         let parsed = parse_resume_source_snapshot(&pinned, "c1", "t1", "a1", 3).unwrap();
         assert_eq!(parsed["kind"], "snapshot");
         assert_eq!(parsed["sourceStatus"], "interrupted");
+        assert_eq!(
+            classify_resume_source_error("unknown_operation", ""),
+            "source_unavailable"
+        );
+        let ids = extract_task_resume_identities(
+            json!({"id": "t-1", "convId": "c1", "config": {"_attemptId": "a1", "_turnId": "turn1"}}).as_object().unwrap(),
+        ).unwrap();
+        assert_eq!(ids["attemptId"], "a1");
+        assert!(step_producer_ancestry_budget("a1", "t1", &["a1".into()], 1024).is_err());
+        assert_eq!(
+            step_producer_ancestry_budget("a2", "t1", &["a1".into()], 200).unwrap(),
+            68
+        );
+        assert!(validate_resume_source_request_value(
+            &json!("c1"),
+            &json!("t1"),
+            &json!("a1"),
+            &json!(0)
+        )
+        .is_ok());
+        assert!(validate_resume_source_request_value(
+            &json!("c1"),
+            &json!("t1"),
+            &json!("a1"),
+            &json!(true)
+        )
+        .is_err());
+        assert!(validate_resume_source_request_value(
+            &json!("c1"),
+            &json!("t1"),
+            &json!("a1"),
+            &json!(9_223_372_036_854_775_808_u64)
+        )
+        .is_err());
     }
 }

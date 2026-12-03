@@ -903,3 +903,229 @@ pub fn advanced_tool_definitions() -> Value {
         "ADVANCED_BROWSER_TOOL_NAMES": ["browser_menu_click", "browser_fill_form"],
     })
 }
+
+pub fn validate_upload_size(basename: &str, size: i64) -> Option<String> {
+    if size > MAX_UPLOAD_BYTES as i64 {
+        Some(format!(
+            "'{basename}' is {:.1} MB — over the 20 MB browser upload limit; attach it manually or compress it",
+            (size as f64) / 1_048_576.0
+        ))
+    } else {
+        None
+    }
+}
+
+pub fn classify_tag_results(
+    tag_targets: &[Value],
+    tag_page: &Value,
+    tag_error: Option<&str>,
+) -> Map<String, Value> {
+    let mut failures = Map::new();
+    let target_indices: Vec<i64> = tag_targets
+        .iter()
+        .filter_map(|f| f.get("index").and_then(Value::as_i64))
+        .collect();
+    if let Some(err) = tag_error.filter(|s| !s.is_empty()) {
+        for idx in &target_indices {
+            failures.insert(
+                idx.to_string(),
+                Value::String(format!("could not locate the file input: {err}")),
+            );
+        }
+        return failures;
+    }
+    let mut tagged = std::collections::HashSet::new();
+    if let Some(m) = tag_page.as_object() {
+        if m.get("__error")
+            .is_some_and(|v| !v.is_null() && v != &json!(false))
+        {
+            let msg = m
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            for idx in &target_indices {
+                failures.insert(
+                    idx.to_string(),
+                    Value::String(format!("could not locate the file input: {msg}")),
+                );
+            }
+            return failures;
+        }
+        if let Some(rows) = m.get("results").and_then(Value::as_array) {
+            for r in rows {
+                if let Some(idx) = r.get("index").and_then(Value::as_i64) {
+                    if r.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                        tagged.insert(idx);
+                    } else {
+                        let msg = r
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("file input not found");
+                        failures.insert(idx.to_string(), Value::String(msg.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    for idx in &target_indices {
+        let key = idx.to_string();
+        if !tagged.contains(idx) && !failures.contains_key(&key) {
+            failures.insert(key, Value::String("file input not tagged".to_owned()));
+        }
+    }
+    failures
+}
+
+pub fn fill_failure(shape: &str, total: usize, elapsed_ms: Option<f64>) -> Value {
+    let mut out = json!({
+        "success": false,
+        "fields_filled": 0,
+        "fields_failed": total,
+        "field_results": [],
+        "submitted": false,
+        "steps_completed": 0,
+        "error": shape,
+    });
+    if let Some(ms) = elapsed_ms {
+        out["elapsed_ms"] = json!((ms * 100.0).round() / 100.0);
+    }
+    out
+}
+
+pub fn format_menu_step_error(
+    kind: &str,
+    label: &str,
+    detail: &str,
+    needle: &str,
+    avail: Option<&[Value]>,
+    step: Option<i64>,
+) -> Value {
+    let mut cap_label = String::new();
+    let mut chars = label.chars();
+    if let Some(first) = chars.next() {
+        for ch in first.to_uppercase() {
+            cap_label.push(ch);
+        }
+        cap_label.push_str(chars.as_str());
+    }
+    let error = match kind {
+        "enum_rc" => format!("Failed to get {label} elements: {detail}"),
+        "enum_hover" => format!("Failed to enumerate revealed menu: {detail}"),
+        "not_found" => format!("{cap_label} item '{needle}' not found"),
+        "click_fail" => format!("Click {label} item failed: {detail}"),
+        _ => detail.to_owned(),
+    };
+    let mut out = Map::new();
+    out.insert("success".into(), Value::Bool(false));
+    if let Some(s) = step {
+        out.insert("steps_completed".into(), json!(s));
+    }
+    out.insert("error".into(), Value::String(error));
+    if let Some(items) = avail {
+        out.insert("available_items".into(), Value::Array(items.to_vec()));
+    }
+    Value::Object(out)
+}
+
+pub fn format_menu_success(
+    via: Option<&str>,
+    target: &str,
+    menu_item: &str,
+    submenu_item: Option<&str>,
+    elapsed_ms: f64,
+    steps: Option<i64>,
+) -> Value {
+    let mut details = Map::new();
+    if let Some(v) = via {
+        details.insert("via".into(), Value::String(v.to_owned()));
+    }
+    details.insert("target".into(), Value::String(target.to_owned()));
+    details.insert("menu_item".into(), Value::String(menu_item.to_owned()));
+    details.insert(
+        "submenu_item".into(),
+        submenu_item
+            .map(|s| Value::String(s.to_owned()))
+            .unwrap_or(Value::Null),
+    );
+    let mut out = Map::new();
+    out.insert("success".into(), Value::Bool(true));
+    if let Some(s) = steps {
+        out.insert("steps_completed".into(), json!(s));
+    }
+    out.insert(
+        "elapsed_ms".into(),
+        json!((elapsed_ms * 100.0).round() / 100.0),
+    );
+    out.insert("details".into(), Value::Object(details));
+    Value::Object(out)
+}
+
+pub fn validate_fill_page_result(page: &Value, error: Option<&str>, total: usize) -> Option<Value> {
+    if let Some(err) = error.filter(|s| !s.is_empty()) {
+        return Some(fill_failure(
+            &format!("form fill command failed: {err}"),
+            total,
+            None,
+        ));
+    }
+    if let Some(m) = page.as_object() {
+        if m.get("__error")
+            .is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
+        {
+            let msg = m
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            return Some(fill_failure(
+                &format!("page script error: {msg}"),
+                total,
+                None,
+            ));
+        }
+        if m.get("results").is_some_and(Value::is_array) {
+            return None;
+        }
+    }
+    Some(fill_failure("page returned no field results", total, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_upload_size_and_tag_results() {
+        assert!(validate_upload_size("small.pdf", 1024).is_none());
+        assert!(validate_upload_size("big.bin", MAX_UPLOAD_BYTES as i64 + 1)
+            .unwrap()
+            .contains("over the 20 MB"));
+        let fails = classify_tag_results(
+            &[json!({"index": 0}), json!({"index": 1})],
+            &json!({"results": [{"index": 0, "ok": true}]}),
+            None,
+        );
+        assert!(!fails.contains_key("0"));
+        assert_eq!(fails["1"], "file input not tagged");
+        let me = format_menu_step_error(
+            "not_found",
+            "menu",
+            "",
+            "Save",
+            Some(&[json!("Open")]),
+            Some(5),
+        );
+        assert_eq!(me["error"], "Menu item 'Save' not found");
+        assert_eq!(me["steps_completed"], 5);
+        let ms = format_menu_success(Some("hover"), "#btn", "Save", None, 12.345, None);
+        assert_eq!(ms["success"], true);
+        assert_eq!(ms["details"]["via"], "hover");
+        assert!(validate_fill_page_result(&json!({"results": []}), None, 1).is_none());
+        assert!(
+            validate_fill_page_result(&json!({"__error": true, "message": "boom"}), None, 1)
+                .is_some()
+        );
+    }
+}

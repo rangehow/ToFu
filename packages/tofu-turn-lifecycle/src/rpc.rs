@@ -7,9 +7,9 @@ use serde_json::{json, Map, Value};
 
 pub use crate::error::RpcError;
 use crate::{
-    batch, commitments, continuation, conversations_ext, deliverables, diagnostic, folders,
-    progress, project_domain, projection, restart_session, review_loops, search_title, secrets,
-    task_history, text,
+    batch, commitments, continuation, conversations_ext, deliverables, diagnostic,
+    domain_batch2_ops, folders, mailbox_progress_ops, progress, project_domain, projection,
+    restart_session, review_loops, search_title, secrets, task_history, text, turn_ops,
 };
 
 #[derive(Debug, Serialize)]
@@ -48,6 +48,9 @@ impl RpcEngine {
             "restart_session" => self.op_restart_session(payload),
             "project_domain" => self.op_project_domain(payload),
             "conversations_ext" => self.op_conversations_ext(payload),
+            "turn_ops" => self.op_turn_ops(payload),
+            "mailbox_progress_ops" => self.op_mailbox_progress_ops(payload),
+            "domain_batch2_ops" => self.op_domain_batch2_ops(payload),
             other => Err(RpcError::value(format!("unknown operation: {other}"))),
         }
     }
@@ -74,6 +77,9 @@ impl RpcEngine {
                 "restart_session",
                 "project_domain",
                 "conversations_ext",
+                "turn_ops",
+                "mailbox_progress_ops",
+                "domain_batch2_ops",
             ],
         };
         serde_json::to_value(info).map_err(|e| RpcError::runtime(e.to_string()))
@@ -1998,6 +2004,221 @@ impl RpcEngine {
             }
             other => Err(RpcError::value(format!(
                 "unknown conversations_ext action: {other}"
+            ))),
+        }
+    }
+
+    fn op_turn_ops(&self, p: &Value) -> Result<Value, RpcError> {
+        match action(p)? {
+            "prepare_create_turn_pair" => turn_ops::prepare_create_turn_pair(p),
+            "classify_lifecycle_storage_error" => Ok(turn_ops::classify_lifecycle_storage_error(
+                req_str(p, "op"),
+                req_str(p, "code"),
+                opt_bool(p, "is_command_reuse", false),
+            )),
+            "prepare_create_attempt" => turn_ops::prepare_create_attempt(p),
+            "prepare_append_settled" => Ok(turn_ops::prepare_append_settled(p)),
+            "prepare_commit_steer" => Ok(turn_ops::prepare_commit_steer(p)),
+            "prepare_update_projection" => Ok(turn_ops::prepare_update_projection(p)),
+            "prepare_turn_perception" => turn_ops::prepare_turn_perception(p),
+            "prepare_delete_turns" => turn_ops::prepare_delete_turns(p),
+            "delete_receipt_command_id" => Ok(Value::String(turn_ops::delete_receipt_command_id(
+                req_str(p, "kind"),
+                &get_string_vec(p, "identities"),
+            ))),
+            "prepare_read_events" => Ok(turn_ops::prepare_read_events(p)),
+            "prepare_list_dispatchable" => turn_ops::prepare_list_dispatchable(p),
+            "validate_turn_read" => turn_ops::validate_turn_read(p),
+            "validate_attempt_read" => turn_ops::validate_attempt_read(p),
+            "validate_turn_metadata_row" => turn_ops::validate_turn_metadata_row(p),
+            "plan_lane_page" => turn_ops::plan_lane_page(p),
+            "extract_branch_lane_ids" => Ok(json!(turn_ops::extract_branch_lane_ids(get_v(
+                p,
+                "projection"
+            )))),
+            "is_busy_lane_row" => Ok(Value::Bool(turn_ops::is_busy_lane_row(
+                get_v(p, "row"),
+                get_v(p, "attempt"),
+            ))),
+            "filter_light_projection" => Ok(turn_ops::filter_light_projection(get_v(
+                p,
+                "projection",
+            ))),
+            "check_list_turns_delta_eligible" => {
+                Ok(turn_ops::check_list_turns_delta_eligible(p))
+            }
+            "plan_commit_round_file_changes" => Ok(turn_ops::plan_commit_round_file_changes(p)),
+            "plan_abort_attempt" => Ok(turn_ops::plan_abort_attempt(p)),
+            "build_synthetic_abort_task" => Ok(turn_ops::build_synthetic_abort_task(p)),
+            "classify_record_event_error" => Ok(turn_ops::classify_record_event_error(p)),
+            "plan_post_record_event" => turn_ops::plan_post_record_event(p),
+            "build_background_command_ack" => Ok(turn_ops::build_background_command_ack(get_v(
+                p, "receipt",
+            ))),
+            "validate_batch_entries" => turn_ops::validate_batch_entries(p),
+            "classify_context_read_error" => Ok(Value::Bool(
+                turn_ops::classify_context_read_error(req_str(p, "code"), req_str(p, "message")),
+            )),
+            "prepare_raw_context_messages" => Ok(Value::Array(
+                turn_ops::prepare_raw_context_messages(&get_vec(p, "rows")),
+            )),
+            "plan_recover_step" => turn_ops::plan_recover_step(p),
+            "validate_cleanup_count" => Ok(json!(turn_ops::validate_cleanup_count(get_v(
+                p, "result"
+            ))?)),
+            "compute_retry_backoff" => Ok(turn_ops::compute_retry_backoff(p)),
+            other => Err(RpcError::value(format!("unknown turn_ops action: {other}"))),
+        }
+    }
+
+    fn op_mailbox_progress_ops(&self, p: &Value) -> Result<Value, RpcError> {
+        match action(p)? {
+            "validate_mailbox_scope_settings" => Ok(Value::String(
+                mailbox_progress_ops::validate_mailbox_scope_settings(p)?,
+            )),
+            "validate_task_identity" => mailbox_progress_ops::validate_task_identity(p),
+            "resolve_locator_entry" => mailbox_progress_ops::resolve_locator_entry(p),
+            "validate_sender_pointer" => mailbox_progress_ops::validate_sender_pointer(p),
+            "plan_seal_segment" => mailbox_progress_ops::plan_seal_segment(p),
+            "validate_claim_page" => mailbox_progress_ops::validate_claim_page(p),
+            "claimed_ticket_segment" => {
+                Ok(json!(mailbox_progress_ops::claimed_ticket_segment(p)?))
+            }
+            "plan_read_slices" => Ok(mailbox_progress_ops::plan_read_slices(p)),
+            "filter_sealed_pending_positions" => Ok(json!(
+                mailbox_progress_ops::filter_sealed_pending_positions(p)
+            )),
+            "validate_submit_same" => mailbox_progress_ops::validate_submit_same(p),
+            "build_retraction_args" => Ok(mailbox_progress_ops::build_retraction_args(p)),
+            "format_directory_rows" => Ok(Value::Array(
+                mailbox_progress_ops::format_directory_rows(
+                    &get_vec(p, "rows"),
+                    opt_bool(p, "truncate_256", false),
+                ),
+            )),
+            "format_page_view" => Ok(mailbox_progress_ops::format_page_view(p)),
+            "build_wake_payload" => Ok(mailbox_progress_ops::build_wake_payload(p)),
+            "validate_board_call_rules" => mailbox_progress_ops::validate_board_call_rules(p),
+            "plan_check_blockers" => mailbox_progress_ops::plan_check_blockers(p),
+            "validate_progress_head_integrity" => {
+                mailbox_progress_ops::validate_progress_head_integrity(p)
+            }
+            "filter_board_for_coordinator" => {
+                Ok(mailbox_progress_ops::filter_board_for_coordinator(p))
+            }
+            "plan_ensure_task" => Ok(mailbox_progress_ops::plan_ensure_task(p)),
+            "classify_replaceable_blocker" => Ok(
+                mailbox_progress_ops::classify_replaceable_blocker(get_v(p, "blocker")),
+            ),
+            "finalize_progress_read_state" => {
+                Ok(mailbox_progress_ops::finalize_progress_read_state(p))
+            }
+            "filter_work_evidence_linked" => {
+                Ok(mailbox_progress_ops::filter_work_evidence_linked(p))
+            }
+            "check_witness_observe" => Ok(mailbox_progress_ops::check_witness_observe(p)),
+            "check_witness_verify" => Ok(json!(mailbox_progress_ops::check_witness_verify(p))),
+            other => Err(RpcError::value(format!(
+                "unknown mailbox_progress_ops action: {other}"
+            ))),
+        }
+    }
+
+    fn op_domain_batch2_ops(&self, p: &Value) -> Result<Value, RpcError> {
+        match action(p)? {
+            "fnmatch_glob" => Ok(Value::Bool(domain_batch2_ops::fnmatch_glob(
+                req_str(p, "name"),
+                req_str(p, "pattern"),
+            ))),
+            "build_work_item_start" => Ok(domain_batch2_ops::build_work_item_start(p)),
+            "extract_changed_paths_raw" => {
+                Ok(json!(domain_batch2_ops::extract_changed_paths_raw(p)))
+            }
+            "compose_settled_work_summary" => Ok(Value::String(
+                domain_batch2_ops::compose_settled_work_summary(p),
+            )),
+            "build_checker_result" => Ok(domain_batch2_ops::build_checker_result(p)),
+            "match_checker_globs" => Ok(Value::Array(domain_batch2_ops::match_checker_globs(p))),
+            "build_narrative_command" => domain_batch2_ops::build_narrative_command(p),
+            "build_integration_failure_narrative" => Ok(
+                domain_batch2_ops::build_integration_failure_narrative(p),
+            ),
+            "extract_cancelled_recovery_candidates" => Ok(Value::Array(
+                domain_batch2_ops::extract_cancelled_recovery_candidates(p),
+            )),
+            "validate_recovery_next_cursor" => {
+                domain_batch2_ops::validate_recovery_next_cursor(p)
+            }
+            "build_coordination_public" => Ok(domain_batch2_ops::build_coordination_public(p)),
+            "prepare_coordination_provision" => {
+                domain_batch2_ops::prepare_coordination_provision(p)
+            }
+            "validate_worker_thinking_depth" => {
+                domain_batch2_ops::validate_worker_thinking_depth(p)
+            }
+            "build_binding_receipt_command_id" => Ok(Value::String(
+                domain_batch2_ops::build_binding_receipt_command_id(
+                    req_str(p, "key"),
+                    req_str(p, "command_id"),
+                ),
+            )),
+            "validate_report_record_meta" => domain_batch2_ops::validate_report_record_meta(p),
+            "validate_report_deliver_turn" => domain_batch2_ops::validate_report_deliver_turn(p),
+            "validate_report_recovery_page" => {
+                domain_batch2_ops::validate_report_recovery_page(p)
+            }
+            "slice_request_workers" => domain_batch2_ops::slice_request_workers(p),
+            "build_running_workers_instruction" => Ok(Value::String(
+                domain_batch2_ops::build_running_workers_instruction(p),
+            )),
+            "classify_wait_news_and_done" => {
+                Ok(domain_batch2_ops::classify_wait_news_and_done(p))
+            }
+            "build_missing_assignment_refusal" => Ok(
+                domain_batch2_ops::build_missing_assignment_refusal(req_str(p, "identity")),
+            ),
+            "render_continuation_sections" => Ok(Value::String(
+                domain_batch2_ops::render_continuation_sections(p),
+            )),
+            "validate_control_session_args" => {
+                domain_batch2_ops::validate_control_session_args(p)
+            }
+            "validate_control_session_fields" => {
+                domain_batch2_ops::validate_control_session_fields(p)
+            }
+            "validate_control_session_attempt" => {
+                domain_batch2_ops::validate_control_session_attempt(p)
+            }
+            "plan_hold_attempt" => domain_batch2_ops::plan_hold_attempt(p),
+            "review_loop_prefix" => Ok(Value::String(domain_batch2_ops::review_loop_prefix(
+                opt_i64(p, "owner", 0),
+                req_str(p, "project"),
+            ))),
+            "validate_review_loop_record" => domain_batch2_ops::validate_review_loop_record(p),
+            "filter_pending_review_loops" => Ok(Value::Array(
+                domain_batch2_ops::filter_pending_review_loops(p),
+            )),
+            "validate_report_file_paths" => {
+                Ok(json!(domain_batch2_ops::validate_report_file_paths(p)?))
+            }
+            "build_report_file_entry" => Ok(domain_batch2_ops::build_report_file_entry(p)),
+            "parse_attachment_reference" => domain_batch2_ops::parse_attachment_reference(p),
+            "format_attachment_record" => Ok(domain_batch2_ops::format_attachment_record(get_v(
+                p, "ref_obj",
+            ))),
+            "collect_message_image_urls" => {
+                Ok(json!(domain_batch2_ops::collect_message_image_urls(p)))
+            }
+            "validate_catalog_page_result" => domain_batch2_ops::validate_catalog_page_result(p),
+            "validate_scan_bounded_args" => domain_batch2_ops::validate_scan_bounded_args(p),
+            "find_timestamp_boundary" => Ok(domain_batch2_ops::find_timestamp_boundary(p)),
+            "validate_catalog_query_init" => domain_batch2_ops::validate_catalog_query_init(p),
+            "resolve_session_policy_plan" => {
+                Ok(domain_batch2_ops::resolve_session_policy_plan(p))
+            }
+            "build_birth_row" => Ok(domain_batch2_ops::build_birth_row(p)),
+            other => Err(RpcError::value(format!(
+                "unknown domain_batch2_ops action: {other}"
             ))),
         }
     }

@@ -1,7 +1,4 @@
-"""Private subscription-account fields on the revisioned routing aggregate.
-
-Single-path pure-Rust authority via ``_rust_bridge``.
-"""
+"""Private subscription-account fields (pure-Rust authority via ``_rust_bridge``)."""
 
 from __future__ import annotations
 
@@ -22,13 +19,6 @@ def normalize_accounts(rows):
 
 def retain_private_accounts(candidate, current, *, account_mutation):
     """Preserve private account metadata on generic aggregate writes."""
-    return dict(
-        _rust_call(
-            "retain_private_accounts",
-            {
-                "candidate": candidate,
-                "current": current,
-                "account_mutation": bool(account_mutation),
-            },
-        )
-    )
+    return dict(_rust_call("retain_private_accounts", {
+        "candidate": candidate, "current": current, "account_mutation": bool(account_mutation),
+    }))

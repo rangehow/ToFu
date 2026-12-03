@@ -1,4 +1,8 @@
-"""Bind computed v2 candidates into the existing request execution engine."""
+"""Bind computed v2 candidates into the existing request execution engine.
+
+Credential secret decoding and empty-route failure classification delegate to
+pure Rust via ``_rust_bridge``; live slot minting and publication stay here.
+"""
 
 from __future__ import annotations
 
@@ -6,8 +10,8 @@ from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 import secrets
-from typing import Callable, ContextManager, Mapping
 from types import MappingProxyType
+from typing import Callable, ContextManager, Mapping
 
 from lib.llm_dispatch.ephemeral import (
     EphemeralSlotHandle,
@@ -16,51 +20,19 @@ from lib.llm_dispatch.ephemeral import (
     publish_ephemeral_slots,
 )
 from lib.llm_dispatch.slot import key_stats_namespace
-from lib.provider.provider_headers import sanitise_extra_headers
+from lib.model_routing._rust_bridge import call as _rust_call
 
-from .credential_envelope import decode_credential_envelope
 from .domain import ModelRoutingError, NativeModelSelection
 from .health import RouteHealthRegistry
 from .inference import candidate_inference_metadata
 from .repository import OwnerBoundary, RepositoryPort, StoredAuthority
-from .routing import (
-    RouteCandidate,
-    RoutePolicy,
-    RouteSnapshotBuilder,
-    RouteCandidateCompiler,
-)
+from .routing import RouteCandidate, RouteCandidateCompiler, RoutePolicy, RouteSnapshotBuilder
 
 
-def decode_credential_secret(
-    plaintext: str,
-    *,
-    kind: str,
-) -> tuple[str, str, dict[str, str]]:
+def decode_credential_secret(plaintext: str, *, kind: str) -> tuple[str, str, dict[str, str]]:
     """Decode an encrypted secret envelope, accepting raw API-key drafts."""
-    value = str(plaintext or "")
-    decoded = decode_credential_envelope(value)
-    if decoded is not None:
-        raw_headers = decoded.get("extra_headers") or {}
-        if not isinstance(raw_headers, Mapping):
-            raise ModelRoutingError(
-                "credential secret extra_headers is invalid",
-                kind="credential_secret_invalid",
-            )
-        clean_headers, header_error = sanitise_extra_headers(dict(raw_headers))
-        if header_error:
-            raise ModelRoutingError(
-                header_error,
-                kind="credential_secret_invalid",
-                field="credential.extra_headers",
-            )
-        return (
-            str(decoded.get("api_key") or ""),
-            str(decoded.get("oauth") or ""),
-            clean_headers,
-        )
-    if kind == "oauth":
-        return "", value.removeprefix("oauth:"), {}
-    return value, "", {}
+    res = _rust_call("decode_credential_secret", {"plaintext": str(plaintext or ""), "kind": str(kind or "")})
+    return (str(res[0]), str(res[1]), dict(res[2]))
 
 
 @dataclass(slots=True)
@@ -79,33 +51,7 @@ class RoutedSlotGroup:
 def candidate_route_identity(candidate: RouteCandidate, revision: int) -> dict:
     """Stable secret-free witness shared by planner and request materializer."""
     return {
-        'revision': revision, 'providerId': candidate.provider_id,
-        'providerAccessId': candidate.provider_access['provider_access_id'],
-        'offeringId': candidate.offering['offering_id'],
-        'deploymentId': candidate.deployment['deployment_id'],
-        'connectionId': candidate.connection['connection_id'],
-        'credentialId': candidate.credential['credential_id'],
-    }
-
-
-def candidate_key_stats_identity(candidate: RouteCandidate,
-                                 boundary: OwnerBoundary) -> tuple[str, str, str]:
-    """``(namespace, key name, model)`` the slot minted for *candidate* reports.
-
-    Equal to that slot's ``key_stats_provider_id()``, ``key_stats_key_name()``
-    and wire ``model`` (see ``_prepare_and_publish_group`` and
-    ``prepare_ephemeral_slot``), so a planner reads the billing stops and
-    overrides that dispatch admission reads for it.
-    """
-    return (key_stats_namespace(boundary.owner_user_id, candidate.provider_id),
-            candidate.credential['credential_id'],
-            candidate.deployment['wire_model_id'].strip())
-
-
-def issued_route_identity(candidate: RouteCandidate, boundary: OwnerBoundary, revision: int) -> dict:
-    """Secret-free snapshot binding a native transition to an admitted route."""
-    return {
-        **boundary.payload(), "revision": revision,
+        "revision": revision,
         "providerId": candidate.provider_id,
         "providerAccessId": candidate.provider_access["provider_access_id"],
         "offeringId": candidate.offering["offering_id"],
@@ -115,23 +61,33 @@ def issued_route_identity(candidate: RouteCandidate, boundary: OwnerBoundary, re
     }
 
 
-def _account_quota_snapshots(document: Mapping) -> dict:
-    """Latest per-account quota projections for this snapshot's linked accounts.
+def candidate_key_stats_identity(candidate: RouteCandidate, boundary: OwnerBoundary) -> tuple[str, str, str]:
+    """``(namespace, key name, model)`` the slot minted for *candidate* reports."""
+    return (
+        key_stats_namespace(boundary.owner_user_id, candidate.provider_id),
+        candidate.credential["credential_id"],
+        candidate.deployment["wire_model_id"].strip(),
+    )
 
-    Secret-free runtime evidence: the transport records each bound generation's
-    windows under its own account id (lib/subscription_quota.py). Absent rows or
-    absent snapshots yield an empty mapping, leaving ranking unchanged.
-    """
-    rows = document.get('subscription_accounts') or ()
+
+def issued_route_identity(candidate: RouteCandidate, boundary: OwnerBoundary, revision: int) -> dict:
+    """Secret-free snapshot binding a native transition to an admitted route."""
+    return {**boundary.payload(), **candidate_route_identity(candidate, revision)}
+
+
+def _account_quota_snapshots(document: Mapping) -> dict:
+    rows = document.get("subscription_accounts") or ()
     if not rows:
         return {}
     from lib.subscription_quota import account_quota_cache_key, latest_subscription_quota
+
     snapshots = {}
     for row in rows:
-        snapshot = latest_subscription_quota(cache_key=account_quota_cache_key(
-            row.get('provider', ''), row.get('account_id', '')))
+        snapshot = latest_subscription_quota(
+            cache_key=account_quota_cache_key(row.get("provider", ""), row.get("account_id", ""))
+        )
         if snapshot is not None:
-            snapshots[row['account_id']] = snapshot
+            snapshots[row["account_id"]] = snapshot
     return snapshots
 
 
@@ -146,76 +102,38 @@ def _select_route_candidates(
 ) -> list[RouteCandidate]:
     """Plan one authority snapshot; release its indexes before secret materialization."""
     rejections: dict[str, int] = {}
-    # Repository ports other than ModelRoutingRepository (fakes, adapters)
-    # return documents that still need validation.
-    compiler = RouteCandidateCompiler(
-        authority.document, normalized=getattr(authority, 'normalized', False))
+    compiler = RouteCandidateCompiler(authority.document, normalized=getattr(authority, "normalized", False))
     account_quota = _account_quota_snapshots(authority.document) or None
     primary_candidates = compiler.compile(
-        selection, policy=policy, health=health,
-        rejections=rejections,
-        max_candidates=(None
-            if expected_route_identity is not None else max_candidates),
-        account_quota=account_quota)
-    if expected_route_identity is not None:
-        primary_candidates = [candidate for candidate in primary_candidates
-            if candidate_route_identity(candidate, authority.revision) == dict(expected_route_identity)]
+        selection, policy=policy, health=health, rejections=rejections,
+        max_candidates=None if expected_route_identity is not None else max_candidates,
+        account_quota=account_quota,
+    )
+    expected_dict = dict(expected_route_identity) if expected_route_identity is not None else None
+    if expected_dict is not None:
+        primary_candidates = [c for c in primary_candidates if candidate_route_identity(c, authority.revision) == expected_dict]
         if not primary_candidates:
-            raise ModelRoutingError('planned route changed', kind='model_route_changed')
-    if not primary_candidates and rejections.get('model_registration_incomplete'):
-        raise ModelRoutingError(
-            '模型资料待补全或待验证，请在模型设置中查看缺项 / Model registration is incomplete; inspect missing metadata in Model settings',
-            kind='model_registration_incomplete')
-    if not primary_candidates and rejections.get('model_identity_pending'):
-        raise ModelRoutingError(
-            '服务商模型尚未绑定已注册的官方模型 / Model identity is pending: no registered official Model is bound to this provider model',
-            kind='model_identity_pending')
+            raise ModelRoutingError("planned route changed", kind="model_route_changed")
     if not primary_candidates:
-        raise ModelRoutingError(
-            "no authorized, healthy Deployment satisfies the request"
-            + ("; rejected: " + ", ".join(
-                f"{reason}={count}" for reason, count in sorted(rejections.items())
-            ) if rejections else ""),
-            kind="model_route_unavailable",
-        )
+        _rust_call("dispatch_classify_empty_primary", {"rejections": rejections})
     candidates = list(primary_candidates)
-    # Provider-scoped pending identities cannot cross their service boundary.
-    # Official models may degrade only after every candidate for the requested
-    # identity, preserving the compiler's preferred-provider stability first.
-    if (expected_route_identity is None and selection.model is not None
-            and (max_candidates is None or len(candidates) < max_candidates)):
+    if expected_dict is None and selection.model is not None and (max_candidates is None or len(candidates) < max_candidates):
         fallbacks = compiler.compile_fallbacks(
-            selection,
-            policy=policy,
-            health=health,
-            original_provider_id=(selection.preferred_provider_id
-                                  or primary_candidates[0].provider_id),
-            max_candidates=(None if max_candidates is None else max_candidates - len(candidates)),
+            selection, policy=policy, health=health,
+            original_provider_id=selection.preferred_provider_id or primary_candidates[0].provider_id,
+            max_candidates=None if max_candidates is None else max_candidates - len(candidates),
             account_quota=account_quota,
         )
-        emitted = {
-            (candidate.deployment["deployment_id"],
-             candidate.credential["credential_id"])
-            for candidate in candidates
-        }
-        for candidate in fallbacks:
-            identity = (
-                candidate.deployment["deployment_id"],
-                candidate.credential["credential_id"],
-            )
-            if identity in emitted:
-                continue
-            emitted.add(identity)
-            candidates.append(candidate)
+        emitted = {(c.deployment["deployment_id"], c.credential["credential_id"]) for c in candidates}
+        for c in fallbacks:
+            ident = (c.deployment["deployment_id"], c.credential["credential_id"])
+            if ident not in emitted:
+                emitted.add(ident)
+                candidates.append(c)
     if max_candidates is not None:
         candidates = candidates[:max_candidates]
-
-    if expected_route_identity is not None:
-        # Summary preflight is secret-free. Reject changed/revoked witnesses
-        # before resolving plaintext, rather than silently minting another route.
-        if (len(candidates) != 1 or candidate_route_identity(candidates[0], authority.revision)
-                != dict(expected_route_identity)):
-            raise ModelRoutingError('planned route changed', kind='model_route_changed')
+    if expected_dict is not None and (len(candidates) != 1 or candidate_route_identity(candidates[0], authority.revision) != expected_dict):
+        raise ModelRoutingError("planned route changed", kind="model_route_changed")
     return candidates
 
 
@@ -228,63 +146,39 @@ def mint_routed_slot_group(
     health: RouteHealthRegistry | None = None,
     owner_tag: str = "",
     max_candidates: int | None = None,
-
     expected_route_identity: Mapping | None = None,
     observe_stage: Callable[[str], ContextManager] | None = None,
 ) -> RoutedSlotGroup:
-    """Plan one owner snapshot, then mint and publish its whole route group.
-
-    ``observe_stage(name)`` optionally times the ``route`` (authority read
-    and candidate planning) and ``mint`` (credential resolution, slot
-    preparation and the single publication) stages for the caller.
-    """
-    if max_candidates is not None and (isinstance(max_candidates, bool)
-            or not isinstance(max_candidates, int) or max_candidates < 1):
+    """Plan one owner snapshot, then mint and publish its whole route group."""
+    if max_candidates is not None and (isinstance(max_candidates, bool) or not isinstance(max_candidates, int) or max_candidates < 1):
         raise ModelRoutingError(
             "max_candidates must be a positive integer or None",
-            kind="model_route_resource_budget_invalid",
-            field="max_candidates",
+            kind="model_route_resource_budget_invalid", field="max_candidates",
         )
     stage = observe_stage or (lambda _name: nullcontext())
     with stage("route"):
         authority = repository.get(boundary)
         candidates = _select_route_candidates(
             authority, selection, policy=policy, health=health,
-            max_candidates=max_candidates,
-            expected_route_identity=expected_route_identity,
+            max_candidates=max_candidates, expected_route_identity=expected_route_identity,
         )
     pin_id = f"model-route:{boundary.owner_user_id}:{secrets.token_hex(8)}"
     handles: list[EphemeralSlotHandle] = []
-    runnable_candidates: list[RouteCandidate] = []
-    initialization_errors: list[ValueError] = []
-    # One admitted authority/owner snapshot may expand a credential into many
-    # model/deployment slots. Resolve/decode it once within this request only;
-    # a global plaintext cache would outlive revocation and owner boundaries.
-    resolved_secrets: dict[
-        tuple[str, str], tuple[str, str, dict[str, str]] | ModelRoutingError
-    ] = {}
-    # Endpoint checks (egress DNS validation, reachability probe) run once per
-    # distinct base URL of this group, never across requests.
-    endpoint_verdicts: dict = {}
+    runnable: list[RouteCandidate] = []
     try:
         with stage("mint"):
             _prepare_and_publish_group(
                 repository, boundary, selection, candidates, pin_id=pin_id,
                 revision=authority.revision, owner_tag=owner_tag, handles=handles,
-                runnable_candidates=runnable_candidates,
-                initialization_errors=initialization_errors,
-                resolved_secrets=resolved_secrets,
-                endpoint_verdicts=endpoint_verdicts, authority=authority)
-        witness = MappingProxyType(issued_route_identity(
-            runnable_candidates[0], boundary, authority.revision))
-        return RoutedSlotGroup(pin_id, handles, runnable_candidates, route_identity=witness)
+                runnable_candidates=runnable, initialization_errors=[],
+                resolved_secrets={}, endpoint_verdicts={}, authority=authority,
+            )
+        witness = MappingProxyType(issued_route_identity(runnable[0], boundary, authority.revision))
+        return RoutedSlotGroup(pin_id, handles, runnable, route_identity=witness)
     except BaseException as creation_error:
         try:
-            dispose_routed_slot_group(
-                RoutedSlotGroup(pin_id, handles, runnable_candidates))
+            dispose_routed_slot_group(RoutedSlotGroup(pin_id, handles, runnable))
         except BaseException as cleanup_error:
-            # Preserve construction/cancellation as the primary failure while
-            # retaining cleanup evidence, after attempting every sibling.
             raise creation_error from cleanup_error
         raise
 
@@ -305,12 +199,8 @@ def _prepare_and_publish_group(
     endpoint_verdicts: dict,
     authority,
 ) -> None:
-    """Prepare one slot per runnable candidate, then publish them together.
-
-    Appends into the caller's lists so its cleanup owns every prepared
-    handle even when this raises. Route metadata and rank are final before
-    publication; one dispatcher-lock acquisition publishes the group.
-    """
+    """Prepare one slot per runnable candidate, then publish them together."""
+    _cred_err_kinds = {"credential_secret_missing", "credential_secret_invalid"}
     for candidate in candidates:
         credential = candidate.credential
         try:
@@ -318,14 +208,10 @@ def _prepare_and_publish_group(
             decoded = resolved_secrets.get(secret_key)
             if decoded is None:
                 try:
-                    secret = repository.resolve_secret(
-                        boundary, credential["secret_reference"]
-                    ) if credential["secret_reference"] else ""
+                    secret = repository.resolve_secret(boundary, credential["secret_reference"]) if credential["secret_reference"] else ""
                     decoded = decode_credential_secret(secret, kind=credential["kind"])
                 except ModelRoutingError as exc:
-                    if exc.kind not in {
-                        'credential_secret_missing', 'credential_secret_invalid',
-                    }:
+                    if exc.kind not in _cred_err_kinds:
                         raise
                     decoded = exc
                 resolved_secrets[secret_key] = decoded
@@ -333,26 +219,16 @@ def _prepare_and_publish_group(
                 raise decoded
             api_key, oauth, secret_headers = decoded
             if candidate.codex_account_fingerprints and (oauth != "codex" or api_key):
-                raise ModelRoutingError("scoped Codex grant requires direct OAuth transport",
-                                        kind="credential_secret_invalid")
+                raise ModelRoutingError("scoped Codex grant requires direct OAuth transport", kind="credential_secret_invalid")
         except ModelRoutingError as exc:
-            if exc.kind not in {
-                'credential_secret_missing', 'credential_secret_invalid',
-            }:
+            if exc.kind not in _cred_err_kinds:
                 raise
-            # A known bad credential cannot mask a later authorized path.
-            # Storage availability and owner-boundary failures still abort.
             initialization_errors.append(exc)
             continue
-        logical_model = (
-            candidate.model["model_id"] if candidate.model is not None
-            else candidate.offering["pending_model_id"]
-        )
+        logical_model = candidate.model["model_id"] if candidate.model is not None else candidate.offering["pending_model_id"]
         try:
             handle = prepare_ephemeral_slot(
-                base_url=candidate.connection["base_url"],
-                api_key=api_key,
-                model_id=logical_model,
+                base_url=candidate.connection["base_url"], api_key=api_key, model_id=logical_model,
                 **candidate_inference_metadata(candidate),
                 wire_model_id=candidate.deployment["wire_model_id"],
                 owner=owner_tag or f"owner:{boundary.owner_user_id}",
@@ -361,80 +237,54 @@ def _prepare_and_publish_group(
                     **(candidate.deployment.get("extra_headers") or {}),
                     **secret_headers,
                 },
-                capabilities=candidate.dispatch_capabilities,
-                protocol=candidate.connection["protocol"],
-                oauth=oauth,
-                adapter=dict(candidate.connection.get("adapter") or {}),
-                routing_owner_user_id=boundary.owner_user_id,
-                routing_tenant_id=boundary.tenant_id,
-                provider_pin_id=pin_id,
-                endpoint_verdicts=endpoint_verdicts,
+                capabilities=candidate.dispatch_capabilities, protocol=candidate.connection["protocol"],
+                oauth=oauth, adapter=dict(candidate.connection.get("adapter") or {}),
+                routing_owner_user_id=boundary.owner_user_id, routing_tenant_id=boundary.tenant_id,
+                provider_pin_id=pin_id, endpoint_verdicts=endpoint_verdicts,
             )
         except ValueError as exc:
-            # One stale/unreachable Connection must not mask later
-            # authorized Deployments in the same bounded route group.
-            # Nothing is published yet: preparation validates endpoint and
-            # model identity before anything is registered.
             initialization_errors.append(exc)
             continue
         handles.append(handle)
         runnable_candidates.append(candidate)
-        if oauth == 'codex':
+        if oauth == "codex":
             from lib.oauth.accounts import SubscriptionAccounts
-            if candidate.subscription_account_id:
-                binding = SubscriptionAccounts.issued_for_account(
-                    authority, oauth, candidate.subscription_account_id)
-            else:
-                binding = SubscriptionAccounts.issued_default(authority, oauth)
+            binding = (
+                SubscriptionAccounts.issued_for_account(authority, oauth, candidate.subscription_account_id)
+                if candidate.subscription_account_id
+                else SubscriptionAccounts.issued_default(authority, oauth)
+            )
             if binding is not None:
                 handle.slot.subscription_account = (binding, repository)
-                # Router-selected account generations may rotate to a sibling
-                # account on failure; caller-pinned bindings stay terminal.
                 handle.slot.subscription_account_rotation = True
 
     if not handles:
         if initialization_errors and isinstance(initialization_errors[0], ModelRoutingError):
             raise initialization_errors[0]
-        detail = str(initialization_errors[0]) if initialization_errors else (
-            'no candidate could be initialized')
-        raise ModelRoutingError(
-            detail, kind='model_route_endpoint_invalid')
+        detail = str(initialization_errors[0]) if initialization_errors else "no candidate could be initialized"
+        raise ModelRoutingError(detail, kind="model_route_endpoint_invalid")
 
-    for rank, (handle, candidate) in enumerate(
-            zip(handles, runnable_candidates)):
-        credential = candidate.credential
+    from .serving_locality import candidate_is_local_inference
+    for rank, (handle, candidate) in enumerate(zip(handles, runnable_candidates)):
         slot = handle.slot
         slot.routing_provider_id = candidate.provider_id
         slot.route_offering_id = candidate.offering["offering_id"]
         slot.route_deployment_id = candidate.deployment["deployment_id"]
         slot.route_connection_id = candidate.connection["connection_id"]
-        slot.route_credential_id = credential["credential_id"]
+        slot.route_credential_id = candidate.credential["credential_id"]
         slot.codex_account_fingerprints = candidate.codex_account_fingerprints
         slot.route_witness = MappingProxyType(issued_route_identity(candidate, boundary, revision))
-        from .serving_locality import candidate_is_local_inference
         slot.local_inference = candidate_is_local_inference(candidate)
-        slot.max_output_tokens = int(
-            candidate.deployment.get("max_output_tokens") or 0)
-        snapshot_builder = RouteSnapshotBuilder(selection)
+        slot.max_output_tokens = int(candidate.deployment.get("max_output_tokens") or 0)
+        sb = RouteSnapshotBuilder(selection)
         if initialization_errors:
-            snapshot_builder.record_degradation(
-                f'{len(initialization_errors)} route candidate(s) could '
-                'not be initialized')
-        # A candidate is not an attempted route. Dispatch builds ancestry
-        # from actual invocations, including retries within this group.
-        snapshot_builder.record_transition(
-            source=None, target=candidate,
-            reason="computed_v2_route", kind="initial")
-        slot.route_snapshot = snapshot_builder.finalize(candidate)
-        # A 1 ms score offset loses to the scorer's random jitter, cost,
-        # and inflight penalties. Keep the compiler order explicit.
+            sb.record_degradation(f"{len(initialization_errors)} route candidate(s) could not be initialized")
+        sb.record_transition(source=None, target=candidate, reason="computed_v2_route", kind="initial")
+        slot.route_snapshot = sb.finalize(candidate)
         slot.route_rank = rank
         pricing = candidate.offering.get("actual_pricing") or {}
         slot.route_actual_pricing = deepcopy(pricing) if pricing and not slot.oauth else None
-        slot.cost_per_1k_tokens = (
-            float(pricing.get("input") or 0.0)
-            + float(pricing.get("output") or 0.0)
-        ) / 2000.0
+        slot.cost_per_1k_tokens = (float(pricing.get("input") or 0.0) + float(pricing.get("output") or 0.0)) / 2000.0
     publish_ephemeral_slots(handles)
 
 
@@ -442,22 +292,13 @@ def dispose_routed_slot_group(group: RoutedSlotGroup | None) -> bool:
     if group is None or group.disposed:
         return False
     try:
-        # One dispatcher-lock acquisition withdraws every sibling by identity;
-        # every sibling's exemption release is attempted even if one fails.
         disposed = any(dispose_ephemeral_slots(group.handles))
     finally:
-        # Request-scoped plaintext must not survive in a retained handle,
-        # including when detachment failed and the group stays retryable.
         for handle in group.handles:
-            handle.slot.api_key = ''
+            handle.slot.api_key = ""
             handle.slot.extra_headers = {}
     group.disposed = True
     return disposed
 
 
-__all__ = [
-    "RoutedSlotGroup",
-    "decode_credential_secret",
-    "dispose_routed_slot_group",
-    "mint_routed_slot_group",
-]
+__all__ = ["RoutedSlotGroup", "decode_credential_secret", "dispose_routed_slot_group", "mint_routed_slot_group"]

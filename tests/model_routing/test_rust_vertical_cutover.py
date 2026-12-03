@@ -54,3 +54,52 @@ def test_rust_bridge_reconstructs_typed_model_routing_errors():
         normalize_document({"contract_version": "tofu.model-routing/v1"})
     assert exc_info.value.field == "contract_version"
     assert exc_info.value.kind == "model_routing_invalid"
+
+
+def test_rust_bridge_does_not_hold_lock_during_json_serialization_or_loads(monkeypatch):
+    seen_lock_states: dict[str, bool] = {}
+    orig_dumps = _rust_bridge._dumps_request
+    orig_loads = _rust_bridge.json.loads
+
+    def wrapped_dumps(*args, **kwargs):
+        seen_lock_states["dumps"] = _rust_bridge._lock.locked()
+        return orig_dumps(*args, **kwargs)
+
+    def wrapped_loads(*args, **kwargs):
+        seen_lock_states["loads"] = _rust_bridge._lock.locked()
+        return orig_loads(*args, **kwargs)
+
+    monkeypatch.setattr(_rust_bridge, "_dumps_request", wrapped_dumps)
+    monkeypatch.setattr(_rust_bridge.json, "loads", wrapped_loads)
+    info = _rust_bridge.call("version")
+    assert info["crate"] == "tofu-model-routing"
+    assert seen_lock_states == {"dumps": False, "loads": False}
+
+
+def test_rust_bridge_reset_after_fork_and_lock_free_queue_drop():
+    import os
+
+    assert _rust_bridge.call("version")["crate"] == "tofu-model-routing"
+    assert _rust_bridge._daemon_pid == os.getpid()
+    # queue_drop must remain lock-free even when _lock is held
+    with _rust_bridge._lock:
+        _rust_bridge.queue_drop("compiler_drop", 999_999, 0)
+    assert _rust_bridge._pending_drops
+
+    old_proc = _rust_bridge._daemon_proc
+    _rust_bridge._reset_after_fork()
+    try:
+        assert _rust_bridge._daemon_proc is None
+        assert _rust_bridge._daemon_bin == ""
+        assert _rust_bridge._daemon_pid == 0
+        assert _rust_bridge._pending_drops == []
+        assert _rust_bridge.call("version")["crate"] == "tofu-model-routing"
+        assert _rust_bridge._daemon_pid == os.getpid()
+    finally:
+        if old_proc is not None and old_proc.poll() is None:
+            try:
+                if old_proc.stdin:
+                    old_proc.stdin.close()
+                old_proc.wait(timeout=3)
+            except Exception:
+                old_proc.kill()

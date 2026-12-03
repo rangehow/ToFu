@@ -26,6 +26,8 @@ OPERATIONS:
   messages        Mailbox validation/decode/transitions, XML rendering, resident receipts & retained-agent coordination
   recovery        Restart recovery settlement, autocontinue continuation IDs/chains, delivery hints & workspace validation
   execution       Design Principle 3 execution accounting gate, ProgressBeacon, child limit planning & spawn normalization
+  orchestrator    Master/agent/scheduler/tool-dispatch planners, event builders, outcome reducers & typed error envelopes
+  lifecycle       Session registry, rehydration, persistence payloads, turn-page snapshot stamping & messaging/delivery helpers
   health          Health check
   jsonl           Persistent JSON-lines RPC daemon reading {\"id\":...,\"op\":...,\"payload\":{...}}
 ";

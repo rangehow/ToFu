@@ -1,28 +1,22 @@
-"""Bounded read workflows over native adapters, leases and content receipts.
+"""Bounded read workflows over native adapters, leases and content receipts (Rust-backed)."""
 
-Entry points: session_status, validate_session, execute_workflow. No credential
-registry, arbitrary scripts, persistent cache or secondary browser authority.
-Each workflow owns its pages; independent reads start on demand.
-"""
-from lib.agent_core.worker_executor import RecoverableAgentExecutor
 from concurrent.futures import ThreadPoolExecutor
-import json
-import base64
 import threading
 import time
 
-from . import _rust_bridge
-from . import adapters
+from lib.agent_core.worker_executor import RecoverableAgentExecutor
+from lib.log import get_logger
+
+from . import _rust_bridge, adapters
 from .access import is_read_allowed
 from .metrics import measure_browser
 from .network_evidence import redact_value
 from .page import BrowserPage
 from .sessions import acquire_browser_lease, release_browser_lease
-from .workflow_contract import SESSION_SCHEMA, SESSION_REF_SCHEMA, WORKFLOW_SCHEMA
-
-from lib.log import get_logger
+from .workflow_contract import SESSION_REF_SCHEMA, SESSION_SCHEMA, WORKFLOW_SCHEMA
 
 logger = get_logger(__name__)
+
 
 def session_status(adapter, runtime):
     from .queue import get_connected_clients
@@ -31,14 +25,10 @@ def session_status(adapter, runtime):
     permitted = all(is_read_allowed(runtime.owner_user_id, domain) for domain in adapter.domains)
     health = adapters.adapter_health(adapter, client_id=runtime.client_id) if client else {}
     return _rust_bridge.call('workflow_build_session_status', {
-        'owner': str(runtime.owner_user_id),
-        'device': str(runtime.client_id or ''),
-        'profile': str((client or {}).get('profile') or ''),
-        'site': adapter.id,
-        'permitted': bool(permitted),
-        'has_client': client is not None,
-        'healthy': bool(health.get('healthy')),
-        'missing_capabilities': list(health.get('missing_capabilities') or ()),
+        'owner': str(runtime.owner_user_id), 'device': str(runtime.client_id or ''),
+        'profile': str((client or {}).get('profile') or ''), 'site': adapter.id,
+        'permitted': bool(permitted), 'has_client': client is not None,
+        'healthy': bool(health.get('healthy')), 'missing_capabilities': list(health.get('missing_capabilities') or ()),
         'now': time.time(),
     })
 
@@ -49,42 +39,32 @@ def validate_session(reference, adapter, runtime):
     adapters._validate_value(SESSION_SCHEMA, decoded, path='session_ref')
     current = session_status(adapter, runtime)
     _rust_bridge.call('workflow_verify_session_match', {
-        'reference': decoded,
-        'expected_ref_b64': current.get('session_ref'),
-        'now': time.time(),
+        'reference': decoded, 'expected_ref_b64': current.get('session_ref'), 'now': time.time(),
     })
 
 
 def _validate_workflow(adapter, workflow):
     adapters._validate_value(WORKFLOW_SCHEMA, workflow, path='workflow')
-    if len(json.dumps(workflow, ensure_ascii=False)) > 65536:
-        raise adapters.AdapterValidationError('Workflow input exceeds 65536 characters')
-    known = set()
+    cmds_meta = {
+        c.name: {
+            'access': c.access, 'session': c.session, 'window_mode': c.window_mode,
+            'input_properties': list((c.input_schema.get('properties') or {}).keys()),
+        }
+        for c in adapter.commands
+    }
+    _rust_bridge.call('workflow_validate_structure', {
+        'workflow': workflow, 'commands_meta': cmds_meta, 'adapter_id': adapter.id,
+    }, sanitize=True)
     for step in workflow['steps']:
-        if step['id'] in known:
-            raise adapters.AdapterValidationError('Workflow step IDs must be unique')
-        command = adapter.command(step['operation'])
-        if command.access != 'read' or command.session != 'ephemeral' or command.window_mode == 'current':
-            raise adapters.AdapterValidationError('Workflows support ephemeral read operations only')
-        each = step.get('foreach')
-        if each:
-            if each['step'] not in known:
-                raise adapters.AdapterValidationError('foreach must reference an earlier step')
-            if each['parameter'] not in command.input_schema.get('properties', {}):
-                raise adapters.AdapterValidationError('foreach parameter is not declared by the operation')
-        else:
-            adapters._validate_params(command.input_schema, step.get('params', {}))
-        known.add(step['id'])
+        if not step.get('foreach'):
+            adapters._validate_params(adapter.command(step['operation']).input_schema, step.get('params', {}))
 
 
 def execute_workflow(adapter, workflow, runtime):
     _validate_workflow(adapter, workflow)
     started = time.monotonic()
     deadline = started + workflow.get('timeout_s', 120)
-    completed = []
-    values = {}
-    stopped = threading.Event()
-    last_start = [None]
+    completed, values, stopped, last_start = [], {}, threading.Event(), [None]
 
     def check_budget():
         cancellation = getattr(runtime, 'cancel_event', None)
@@ -95,23 +75,18 @@ def execute_workflow(adapter, workflow, runtime):
 
     def open_page():
         check_budget()
-        lease = acquire_browser_lease(owner_user_id=runtime.owner_user_id,
-                                      client_id=runtime.client_id, session='ephemeral',
-                                      timeout=max(1, deadline - time.monotonic()) + 10)
+        lease = acquire_browser_lease(
+            owner_user_id=runtime.owner_user_id, client_id=runtime.client_id,
+            session='ephemeral', timeout=max(1, deadline - time.monotonic()) + 10)
         try:
-            return BrowserPage(lease, reuse_tab=True, deadline=deadline,
-                               cancel_event=getattr(runtime, 'cancel_event', None))
+            return BrowserPage(lease, reuse_tab=True, deadline=deadline, cancel_event=getattr(runtime, 'cancel_event', None))
         except BaseException:
-            # The page's context manager owns release; without a page the
-            # lease would hold its slot and tab until expiry.
             release_browser_lease(lease, reason='error')
             raise
 
     def invoke(operation, params, page, collector):
         check_budget()
         command = adapter.command(operation)
-        # Respect the declared normal interval inside one workflow. A real
-        # cooldown/other caller's pacing still fails through adapter admission.
         if command.min_interval_s and last_start[0] is not None:
             delay = command.min_interval_s - (time.monotonic() - last_start[0])
             if delay > 0:
@@ -120,17 +95,14 @@ def execute_workflow(adapter, workflow, runtime):
                 wait_until = time.monotonic() + delay
                 while time.monotonic() < wait_until:
                     check_budget()
-                    stopped.wait(min(.25, max(0, wait_until - time.monotonic())))
+                    stopped.wait(min(0.25, max(0, wait_until - time.monotonic())))
                 check_budget()
         last_start[0] = time.monotonic()
         with measure_browser(collector):
-            result = adapters.invoke_adapter(adapter.id, operation, params,
-                                             owner_user_id=runtime.owner_user_id,
-                                             client_id=runtime.client_id, _page=page,
-                                             cancel_event=getattr(runtime, 'cancel_event', None))
-        # Credential redaction/admission stays at the browser evidence boundary;
-        # model presentation sizing belongs to shared L0, not workflow arguments.
-        return redact_value(result['result'], max_string_chars=80000)
+            res = adapters.invoke_adapter(
+                adapter.id, operation, params, owner_user_id=runtime.owner_user_id,
+                client_id=runtime.client_id, _page=page, cancel_event=getattr(runtime, 'cancel_event', None))
+        return redact_value(res['result'], max_string_chars=80000)
 
     def independent(operation, params, collector):
         try:
@@ -146,59 +118,42 @@ def execute_workflow(adapter, workflow, runtime):
             with open_page() as page:
                 for step in workflow['steps']:
                     check_budget()
-                    calls = [step.get('params', {})]
                     each = step.get('foreach')
-                    if each:
-                        previous = values[each['step']]
-                        if not isinstance(previous, list):
-                            raise adapters.AdapterValidationError('foreach source must be an array result')
-                        calls = []
-                        for row in previous[:each.get('limit', len(previous))]:
-                            if not isinstance(row, dict) or each['field'] not in row:
-                                raise adapters.AdapterValidationError('foreach source record is missing the requested field')
-                            calls.append({**step.get('params', {}), each['parameter']: row[each['field']]})
-                    # Validate every expanded input before executing this group.
-                    for params in calls:
-                        adapters._validate_params(adapter.command(step['operation']).input_schema, params)
-                    results = []
-                    entry = {'id': step['id'], 'status': 'partial', 'result': results,
-                             'completed_items': []}
-                    completed.append(entry)
+                    calls = (_rust_bridge.call('workflow_expand_foreach', {'step': step, 'previous': values[each['step']]}, sanitize=True)
+                             if each else [step.get('params', {})])
                     command = adapter.command(step['operation'])
+                    for params in calls:
+                        adapters._validate_params(command.input_schema, params)
+                    results = []
+                    entry = {'id': step['id'], 'status': 'partial', 'result': results, 'completed_items': []}
+                    completed.append(entry)
                     parallel = each and each.get('parallelism', len(calls)) > 1 and not command.min_interval_s
                     if parallel and calls:
-                        # Explicit caller concurrency is a workload preference;
-                        # absent that preference, every independent read starts.
                         requested = each.get('parallelism')
-                        executor = (ThreadPoolExecutor(max_workers=min(requested, len(calls)),
-                                        thread_name_prefix='browser-workflow')
-                                    if requested is not None else
-                                    RecoverableAgentExecutor(max_workers=len(calls), queue_capacity=0,
-                                        max_abandoned_workers=1, idle_retain_threads=0,
-                                        thread_name_prefix='browser-workflow', metric_pool='browser-workflow'))
+                        executor = (
+                            ThreadPoolExecutor(max_workers=min(requested, len(calls)), thread_name_prefix='browser-workflow')
+                            if requested is not None else
+                            RecoverableAgentExecutor(
+                                max_workers=len(calls), queue_capacity=0, max_abandoned_workers=1,
+                                idle_retain_threads=0, thread_name_prefix='browser-workflow', metric_pool='browser-workflow')
+                        )
                         with executor as pool:
-                            futures = [pool.submit(independent, step['operation'], params, timings)
-                                       for params in calls]
+                            futures = [pool.submit(independent, step['operation'], params, timings) for params in calls]
                             failure = None
-                            for index, future in enumerate(futures):
+                            for idx, future in enumerate(futures):
                                 try:
-                                    item = future.result()
-                                    results.append(item)
-                                    entry['completed_items'].append(index)
+                                    results.append(future.result())
+                                    entry['completed_items'].append(idx)
                                 except Exception as exc:
-                                    # Only the first failure is re-raised below;
-                                    # log each one so later failures are not lost.
                                     from .log_safety import text_for_log
-                                    logger.debug(
-                                        '[Browser:Workflow] parallel step failed: %s',
-                                        redact_value(text_for_log(exc, max_chars=256)))
+                                    logger.debug('[Browser:Workflow] parallel step failed: %s', redact_value(text_for_log(exc, max_chars=256)))
                                     failure = failure or exc
                             if failure is not None:
                                 raise failure
                     else:
-                        for index, params in enumerate(calls):
+                        for idx, params in enumerate(calls):
                             results.append(invoke(step['operation'], params, page, timings))
-                            entry['completed_items'].append(index)
+                            entry['completed_items'].append(idx)
                     value = results if each else results[0]
                     entry.update(status='ok', result=value)
                     values[step['id']] = value
@@ -206,17 +161,10 @@ def execute_workflow(adapter, workflow, runtime):
             from .log_safety import text_for_log
             cancellation = getattr(runtime, 'cancel_event', None)
             code = 'cancelled' if cancellation is not None and cancellation.is_set() else getattr(exc, 'code', 'execution_failed')
-            error = {'code': code,
-                     'message': redact_value(text_for_log(exc, max_chars=256)),
-                     'retryable': bool(getattr(exc, 'retryable', False))}
+            error = {'code': code, 'message': redact_value(text_for_log(exc, max_chars=256)), 'retryable': bool(getattr(exc, 'retryable', False))}
         finally:
             stopped.set()
-        has_results = any(row['status'] == 'ok' or row['completed_items'] for row in completed)
-        receipt = {'status': 'partial' if error and has_results else 'unavailable' if error else 'ok',
-                'steps': completed, 'error': error,
-                'next_action': ('Resume only unfinished reads after resolving the reported error.' if error else 'complete'),
-                'coverage': {'completed_steps': sum(row['status'] == 'ok' for row in completed),
-                             'requested_steps': len(workflow['steps'])},
-                'metrics': {**timings.summary(), 'elapsed_ms': round((time.monotonic() - started) * 1000),
-                            'model_calls': 1}}
-        return receipt
+        return _rust_bridge.call('workflow_build_receipt', {
+            'completed': completed, 'error': error, 'requested_steps': len(workflow['steps']),
+            'timings_summary': timings.summary(), 'elapsed_ms': round((time.monotonic() - started) * 1000),
+        }, sanitize=True)

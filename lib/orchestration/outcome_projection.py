@@ -12,9 +12,7 @@ def outcome_from_run_header(run: dict | None) -> TerminalOutcome | None:
         from lib.orchestration.run_status import is_terminal_run_status
         if is_terminal_run_status(str(payload.get('status') or '')):
             payload['terminal'] = True
-    res = _rust_call('lifecycle.outcome_from_run_header', {
-        'run': payload,
-    })
+    res = _rust_call('lifecycle.outcome_from_run_header', {'run': payload})
     return TerminalOutcome(**res) if res is not None else None
 
 
@@ -24,28 +22,17 @@ def project_run_header_outcome(run: dict | None) -> dict | None:
     projected = _rust_call('lifecycle.project_run_header_outcome', {'run': run})
     if isinstance(projected, dict) and 'outcome' not in projected:
         from lib.orchestration.run_status import is_terminal_run_status
-        if is_terminal_run_status(str(projected.get('status') or '')):
-            outcome = outcome_from_run_header(projected)
-            if outcome is not None:
-                projected['outcome'] = outcome.as_dict()
+        if is_terminal_run_status(str(projected.get('status') or '')) and (out := outcome_from_run_header(projected)):
+            projected['outcome'] = out.as_dict()
     return projected
 
 
-def project_terminal_result(
-    result: dict | None,
-    outcome: TerminalOutcome,
-) -> dict:
-    return _rust_call('lifecycle.project_terminal_result', {
-        'result': result or {},
-        'outcome': outcome.as_dict(),
-    })
+def project_terminal_result(result: dict | None, outcome: TerminalOutcome) -> dict:
+    return _rust_call('lifecycle.project_terminal_result', {'result': result or {}, 'outcome': outcome.as_dict()})
 
 
 def failure_result(exc: Exception, failure_kind: str) -> dict:
-    return _rust_call('lifecycle.failure_result', {
-        'detail': f'{type(exc).__name__}: {exc}',
-        'failure_kind': failure_kind,
-    })
+    return _rust_call('lifecycle.failure_result', {'detail': f'{type(exc).__name__}: {exc}', 'failure_kind': failure_kind})
 
 
 def aborted_result(result: dict | None) -> dict:

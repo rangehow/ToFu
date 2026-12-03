@@ -1,23 +1,18 @@
-"""Undo capability for canonical file changes; shared by projection and commands.
+"""Undo capability for canonical file changes, backed by Rust."""
 
-Local task history owns undo. External project receipts expose committed facts
-but do not grant the local history gateway authority over a remote filesystem.
-"""
+from lib.conversation_sync import _rust_bridge as _rb
 
 try:
     import tofu_turn_lifecycle as _native
-except ImportError:  # source checkout / pure install: Python oracle below.
+except ImportError:
     _native = None
-
-
-def _python_local_undo_available(files, *, truncated=False):
-    from lib.project_mod.receipts import is_host_file_change
-    return bool(files) and not truncated and all(
-        is_host_file_change(row) and row.get('undoAvailable') is not False
-        for row in files)
 
 
 def local_undo_available(files, *, truncated=False):
     if _native is not None:
         return _native.local_undo_available(files, bool(truncated))
-    return _python_local_undo_available(files, truncated=truncated)
+    return bool(_rb.call("command_policy", {
+        "action": "local_undo_available",
+        "files": _rb.encode_for_validation(files),
+        "truncated": bool(truncated),
+    }))

@@ -9,37 +9,27 @@ from lib.swarm._rust_bridge import op as _rust_op
 from lib.swarm.retained import _reconcile, _repository
 from lib.swarm.retained_launch import apply_launch_outcome, classify_launch, launch_lookup
 from lib.swarm.retained_repository import RetainedAgentError
-from lib.swarm.run_messages import RunMessageError, _raise_msg_err, validate_message
+from lib.swarm.run_messages import RunMessageError, _check_utf8, _raise_msg_err, validate_message
 
 _msgs = _rust_op("messages")
+_life = _rust_op("lifecycle")
 
 
 def _target(task, args, project_path, *, sending):
-    if isinstance(args, dict) and isinstance(args.get('idempotency_key'), str):
-        try:
-            args['idempotency_key'].encode('utf-8')
-        except UnicodeEncodeError as error:
-            raise RunMessageError('message_invalid_identity', 'idempotency_key must be valid UTF-8') from error
-    if isinstance(args, dict) and isinstance(args.get('content'), str):
-        try:
-            args['content'].encode('utf-8')
-        except UnicodeEncodeError as error:
-            raise RunMessageError('message_invalid_content', 'Message is not valid UTF-8 text') from error
-    from lib.swarm.team_messages import worker_binding
-    # Check unknown fields before worker_binding so callers see argument errors first, matching original order.
-    if not isinstance(args, dict):
+    if isinstance(args, dict):
+        _check_utf8(args.get('idempotency_key'), 'message_invalid_identity', 'idempotency_key must be valid UTF-8')
+        _check_utf8(args.get('content'), 'message_invalid_content', 'Message is not valid UTF-8 text')
+    else:
         _raise_msg_err(_msgs("validate_retained_message_args", args=None, sending=sending, is_worker=False))
+    from lib.swarm.team_messages import worker_binding
     is_worker = worker_binding(task) is not None
     if not is_worker:
         message_service._caller(task)
     res = _msgs("validate_retained_message_args", args=args, sending=sending, is_worker=is_worker)
     _raise_msg_err(res)
-    agent_id = res["agent_id"]
-    op_key = res["scope"]
-    requested_scope = res["extra"]
+    agent_id, op_key, requested_scope = res["agent_id"], res["scope"], res["extra"]
     try:
-        repository, scope = _repository(task, project_path=project_path,
-                                       requested_scope=requested_scope)
+        repository, scope = _repository(task, project_path=project_path, requested_scope=requested_scope)
         found = repository.get(scope, agent_id)
     except RetainedAgentError as error:
         raise RunMessageError('message_identity_unavailable', str(error)) from error
@@ -75,12 +65,8 @@ def _owned_session(repository, assignment, agent_id, scope):
     from lib.swarm.persistence import load_session
     row = load_session(assignment['swarm_key'], required=True)
     child = _msgs(
-        "check_retained_owned_session",
-        session=row,
-        user_id=repository.user_id,
-        tenant_id=repository.tenant_id,
-        scope=scope,
-        retained_agent_id=agent_id,
+        "check_retained_owned_session", session=row, user_id=repository.user_id,
+        tenant_id=repository.tenant_id, scope=scope, retained_agent_id=agent_id,
         child_agent_id=str(assignment.get('agent_id') or ''),
         swarm_run_id=str(assignment.get('swarm_run_id') or ''),
         conversation_id=str(assignment.get('conversation_id') or ''),
@@ -89,22 +75,17 @@ def _owned_session(repository, assignment, agent_id, scope):
 
 
 def _receipt(agent_id, scope, operation, *, state, launch=None, mailbox=None):
-    return _msgs(
-        "build_retained_receipt",
-        agent_id=agent_id,
-        scope=scope,
-        operation=operation,
-        state=state,
-        launch=launch,
-        mailbox=mailbox,
-    )
+    return _msgs("build_retained_receipt", agent_id=agent_id, scope=scope, operation=operation,
+                 state=state, launch=launch, mailbox=mailbox)
 
 
 def _unknown():
-    raise RunMessageError('message_activation_unknown',
+    raise RunMessageError(
+        'message_activation_unknown',
         'This message is pinned to its original assignment; execution/submission is not yet proved. '
         'Inspect get_agent_messages with the same stable identity and idempotency_key. Do not launch a replacement.',
-        submission_state='unknown')
+        submission_state='unknown',
+    )
 
 
 def _observe(task, repository, scope, agent_id, operation, *, raise_failed=True):
@@ -115,15 +96,13 @@ def _observe(task, repository, scope, agent_id, operation, *, raise_failed=True)
                                   submission_state=outcome.get('submission_state', 'unknown'))
         if operation['mode'] != 'active_run' or outcome.get('status') == 'error':
             return outcome
-
     assignment = operation['assignment']
     if operation['mode'] == 'active_run':
-        request = {'agent_id': assignment['agent_id'], 'swarm_run_id': assignment['swarm_run_id'],
-                   'content': operation['request']['content'], 'kind': operation['request']['kind'],
-                   'idempotency_key': operation['message_id']}
-        original_task = {**task, 'convId': assignment['conversation_id']}
+        req = {'agent_id': assignment['agent_id'], 'swarm_run_id': assignment['swarm_run_id'],
+               'content': operation['request']['content'], 'kind': operation['request']['kind'],
+               'idempotency_key': operation['message_id']}
         try:
-            mailbox = message_service.existing_receipt(original_task, request)
+            mailbox = message_service.existing_receipt({**task, 'convId': assignment['conversation_id']}, req)
         except RunMessageError:
             if operation.get('outcome') is not None:
                 return copy.deepcopy(operation['outcome'])
@@ -131,15 +110,10 @@ def _observe(task, repository, scope, agent_id, operation, *, raise_failed=True)
         if mailbox is not None:
             return _receipt(agent_id, scope, operation, state=mailbox['state'], mailbox=mailbox)
     else:
-        value = repository.get(scope, agent_id)
-        current = value[0] if value else {}
-        witness = _msgs("retained_msg_resolve_witness", current=current, operation=operation)
-        operation = witness["operation"]
-        assignment = witness["assignment"]
-        proved = bool(witness["proved"])
-        if not proved:
-            proved = _owned_session(repository, assignment, agent_id, scope) is not None
-        if proved:
+        val = repository.get(scope, agent_id)
+        witness = _msgs("retained_msg_resolve_witness", current=val[0] if val else {}, operation=operation)
+        operation, assignment = witness["operation"], witness["assignment"]
+        if witness["proved"] or _owned_session(repository, assignment, agent_id, scope) is not None:
             return _receipt(agent_id, scope, operation, state='turn_started')
     _unknown()
 
@@ -147,10 +121,7 @@ def _observe(task, repository, scope, agent_id, operation, *, raise_failed=True)
 def _save_outcome(repository, scope, agent_id, op_key, outcome, *, release=False):
     return repository.change(
         scope, agent_id,
-        lambda value: _msgs(
-            "retained_msg_save_outcome",
-            value=value, op_key=op_key, outcome=outcome, release=bool(release),
-        ),
+        lambda v: _msgs("retained_msg_save_outcome", value=v, op_key=op_key, outcome=outcome, release=bool(release)),
     )['message_dispatches'][op_key]['outcome']
 
 
@@ -167,34 +138,25 @@ def send(task: dict, args: dict, *, cfg: dict, all_tools: list, project_path: st
     existing = (value.get('message_dispatches') or {}).get(op_key)
     if existing is not None:
         if existing['request'] != request:
-            raise RunMessageError('message_idempotency_conflict', 'The same idempotency_key has different content, kind or intent')
+            raise RunMessageError('message_idempotency_conflict',
+                                  'The same idempotency_key has different content, kind or intent')
         return _observe(task, repository, scope, agent_id, existing)
     value = _reconcile(repository, scope, value)
     from lib.swarm.integration import get_active_session, swarm_key_for
     swarm_key = swarm_key_for(task)
     session = get_active_session(swarm_key)
     session_id = session.task_id if session is not None and not session.is_terminated else task['id']
-    claim_id = uuid.uuid4().hex
-    run_id = uuid.uuid4().hex[:16]
+    claim_id, run_id = uuid.uuid4().hex, uuid.uuid4().hex[:16]
 
     def reserve(current):
         _caller_active(task, abort_check)
-        res = _msgs(
-            "retained_msg_reserve",
-            current=current, op_key=op_key, request=request, claim_id=claim_id,
-            run_id=run_id, session_id=session_id, conv_id=str(task['convId']),
-            swarm_key=swarm_key, scope=scope, agent_id=agent_id,
-            owned_session=None, has_checked_session=False,
-        )
+        common = dict(current=current, op_key=op_key, request=request, claim_id=claim_id,
+                      run_id=run_id, session_id=session_id, conv_id=str(task['convId']),
+                      swarm_key=swarm_key, scope=scope, agent_id=agent_id)
+        res = _msgs("retained_msg_reserve", owned_session=None, has_checked_session=False, **common)
         if res.get("need_owned_session"):
             row = _owned_session(repository, res["assignment"], agent_id, scope)
-            res = _msgs(
-                "retained_msg_reserve",
-                current=current, op_key=op_key, request=request, claim_id=claim_id,
-                run_id=run_id, session_id=session_id, conv_id=str(task['convId']),
-                swarm_key=swarm_key, scope=scope, agent_id=agent_id,
-                owned_session=row, has_checked_session=True,
-            )
+            res = _msgs("retained_msg_reserve", owned_session=row, has_checked_session=True, **common)
         _raise_msg_err(res)
         return res["value"]
 
@@ -208,31 +170,32 @@ def send(task: dict, args: dict, *, cfg: dict, all_tools: list, project_path: st
     try:
         _caller_active(task, abort_check)
         _validate_conversation(task, project_path)
+        assignment = operation['assignment']
         if operation['mode'] == 'active_run':
-            assignment = operation['assignment']
-            mailbox = message_service.send({**task, 'convId': assignment['conversation_id']}, {
-                'agent_id': assignment['agent_id'], 'swarm_run_id': assignment['swarm_run_id'],
-                'content': content, 'kind': kind, 'idempotency_key': operation['message_id'],
-            }, get_active_session(assignment['swarm_key']), abort_check=lambda: (
-                _caller_active(task, abort_check) or False))
-            outcome = _receipt(agent_id, scope, operation, state=mailbox['state'], mailbox=mailbox)
-            return _save_outcome(repository, scope, agent_id, op_key, outcome)
+            mailbox = message_service.send(
+                {**task, 'convId': assignment['conversation_id']},
+                {'agent_id': assignment['agent_id'], 'swarm_run_id': assignment['swarm_run_id'],
+                 'content': content, 'kind': kind, 'idempotency_key': operation['message_id']},
+                get_active_session(assignment['swarm_key']),
+                abort_check=lambda: (_caller_active(task, abort_check) or False),
+            )
+            return _save_outcome(repository, scope, agent_id, op_key,
+                                 _receipt(agent_id, scope, operation, state=mailbox['state'], mailbox=mailbox))
         from lib.swarm.integration import execute_swarm_tool
         try:
-            launched = execute_swarm_tool('spawn_agents', {'agents': [{
-                'id': operation['assignment']['agent_id'], 'role': reserved['role'],
-                'objective': content, 'max_retries': 0,
-            }]}, task, cfg=cfg, all_tools=all_tools, project_path=project_path,
+            launched = execute_swarm_tool(
+                'spawn_agents', {'agents': [{'id': assignment['agent_id'], 'role': reserved['role'],
+                                             'objective': content, 'max_retries': 0}]},
+                task, cfg=cfg, all_tools=all_tools, project_path=project_path,
                 on_event=on_event, abort_check=abort_check,
-                retained_binding={'scope': scope, 'agent_id': agent_id,
-                                  'run_id': operation['assignment']['agent_id']})
+                retained_binding={'scope': scope, 'agent_id': agent_id, 'run_id': assignment['agent_id']},
+            )
         except Exception as error:
             raise RunMessageError('message_activation_unknown',
                                   'Ordinary launch did not return an authoritative receipt',
                                   submission_state='unknown') from error
-        assignment = operation['assignment']
         launch = classify_launch(launched, run_id=assignment['agent_id'],
-            swarm_key=assignment['swarm_key'], conversation_id=assignment['conversation_id'])
+                                 swarm_key=assignment['swarm_key'], conversation_id=assignment['conversation_id'])
         handle = launch.handle
         lookup = launch_lookup(run_id=assignment['agent_id'], swarm_key=assignment['swarm_key'],
                                session_id=assignment['swarm_run_id'], handle=handle)
@@ -247,38 +210,31 @@ def send(task: dict, args: dict, *, cfg: dict, all_tools: list, project_path: st
             if launch.state == 'accepted':
                 dispatches[op_key]['assignment'] = operation['assignment']
             current['message_dispatches'] = dispatches
-            if launch.state == 'rejected':
-                return current
-            return apply_launch_outcome(current, run_id=assignment['agent_id'],
-                generation=operation['generation'], outcome=launch)
+            return current if launch.state == 'rejected' else apply_launch_outcome(
+                current, run_id=assignment['agent_id'], generation=operation['generation'], outcome=launch)
 
         repository.change(scope, agent_id, record_launch)
         if launch.state == 'accepted':
-            compact_launch = _msgs(
-                "retained_msg_compact_launch",
-                handle=handle,
-                child_agent_id=str(operation['assignment']['agent_id']),
-            )
-            outcome = _receipt(agent_id, scope, operation, state='turn_started', launch=compact_launch)
-            return _save_outcome(repository, scope, agent_id, op_key, outcome)
+            compact = _msgs("retained_msg_compact_launch", handle=handle,
+                            child_agent_id=str(operation['assignment']['agent_id']))
+            return _save_outcome(repository, scope, agent_id, op_key,
+                                 _receipt(agent_id, scope, operation, state='turn_started', launch=compact))
         if launch.state == 'rejected':
-            outcome = {**handle, 'submission_state': 'rejected'}
-            _save_outcome(repository, scope, agent_id, op_key, outcome, release=True)
+            _save_outcome(repository, scope, agent_id, op_key, {**handle, 'submission_state': 'rejected'}, release=True)
             raise RunMessageError(handle['code'], handle.get('message') or 'Launch rejected')
         _unknown()
     except RunMessageError as error:
         if error.submission_state != 'rejected':
             raise
-        outcome = {'status': 'error', 'code': error.code, 'retryable': False,
-                   'message': str(error), 'submission_state': 'rejected',
+        outcome = {'status': 'error', 'code': error.code, 'retryable': False, 'message': str(error),
+                   'submission_state': 'rejected',
                    'next_action': 'Inspect the original message; use a new key only for a new authorized message.'}
-        _save_outcome(repository, scope, agent_id, op_key, outcome,
-                      release=operation['mode'] == 'fresh_turn')
+        _save_outcome(repository, scope, agent_id, op_key, outcome, release=operation['mode'] == 'fresh_turn')
         raise
     except Exception as error:
         raise RunMessageError('message_submission_unknown',
-            'Could not persist the final message outcome; inspect the same key and pinned assignment',
-            submission_state='unknown') from error
+                              'Could not persist the final message outcome; inspect the same key and pinned assignment',
+                              submission_state='unknown') from error
 
 
 def read(task: dict, args: dict, *, project_path: str) -> dict:
@@ -292,11 +248,9 @@ def read(task: dict, args: dict, *, project_path: str) -> dict:
     except RunMessageError as error:
         if error.submission_state != 'unknown':
             raise
-        outcome = {'status': 'error', 'code': error.code, 'message': str(error),
-                   'submission_state': 'unknown', 'launch_lookup': operation.get('launch_lookup') or {},
-                   'assignment': {
-                       key: operation['assignment'][key] for key in (
-                           'agent_id', 'swarm_run_id', 'conversation_id')}}
-    return {**outcome, 'retained_agent_id': agent_id, 'message_id': operation['message_id'],
-            'content': operation['request']['content'], 'kind': operation['request']['kind'],
-            'intent': operation['request']['intent']}
+        outcome = {
+            'status': 'error', 'code': error.code, 'message': str(error), 'submission_state': 'unknown',
+            'launch_lookup': operation.get('launch_lookup') or {},
+            'assignment': {k: operation['assignment'][k] for k in ('agent_id', 'swarm_run_id', 'conversation_id')},
+        }
+    return _life("build_retained_read_result", outcome=outcome, agent_id=agent_id, operation=operation)

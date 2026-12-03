@@ -7,8 +7,10 @@ pub mod continuation;
 pub mod conversations_ext;
 pub mod deliverables;
 pub mod diagnostic;
+pub mod domain_batch2_ops;
 pub mod error;
 pub mod folders;
+pub mod mailbox_progress_ops;
 pub mod progress;
 pub mod project_domain;
 pub mod projection;
@@ -19,6 +21,7 @@ pub mod search_title;
 pub mod secrets;
 pub mod task_history;
 pub mod text;
+pub mod turn_ops;
 
 #[cfg(feature = "python")]
 mod python_api {

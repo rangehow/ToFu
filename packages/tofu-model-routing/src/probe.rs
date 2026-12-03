@@ -1087,3 +1087,405 @@ pub fn apply_recommendations(
     }
     Ok(changed)
 }
+
+/// Phase 1 of `matrix_probe_plan`: validate scope, connections, and eligible credentials
+/// before resolving any secrets. Returns eligible `[index, secret_reference, kind]` entries.
+pub fn probe_plan_prepare(
+    bundle: &Value,
+    manual: bool,
+    selected_credential_indices: &[i64],
+    selected_model_ids: Option<&[String]>,
+) -> Result<Value, RoutingError> {
+    let cred_scope = if selected_credential_indices.is_empty() {
+        None
+    } else {
+        Some(selected_credential_indices)
+    };
+    validate_probe_scope(bundle, manual, cred_scope, selected_model_ids)?;
+    let bobj = as_plain_object(bundle).ok_or_else(|| {
+        RoutingError::routing("provider access has no enabled connection with a base_url")
+            .with_kind("provider_probe_no_connection")
+    })?;
+    let connections: Vec<&Map<String, Value>> = bobj
+        .get("connections")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(as_plain_object)
+                .filter(|r| {
+                    (manual || r.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+                        && !py_text_or_empty(r.get("base_url")).trim().is_empty()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if connections.is_empty() {
+        let msg = if manual {
+            "Configure a saved connection address before detecting."
+        } else {
+            "provider access has no enabled connection with a base_url"
+        };
+        return Err(RoutingError::routing(msg).with_kind("provider_probe_no_connection"));
+    }
+    let selected_set: BTreeSet<i64> = selected_credential_indices.iter().copied().collect();
+    let credentials = bobj
+        .get("credentials")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut eligible: Vec<Value> = Vec::new();
+    for (index, cred) in credentials.iter().enumerate() {
+        let Some(cobj) = as_plain_object(cred) else {
+            continue;
+        };
+        let allow_disabled = manual && selected_set.contains(&(index as i64));
+        let enabled = cobj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        if allow_disabled || enabled {
+            let reference = py_text_or_empty(cobj.get("secret_reference"));
+            let kind = {
+                let k = py_text_or_empty(cobj.get("kind"));
+                if k.is_empty() {
+                    "api_key".to_owned()
+                } else {
+                    k
+                }
+            };
+            eligible.push(json!([index, reference, kind]));
+        }
+    }
+    if eligible.is_empty() {
+        return Err(
+            RoutingError::routing("provider access has no credentials to probe")
+                .with_kind("provider_probe_no_credentials"),
+        );
+    }
+    Ok(json!({ "eligible": eligible }))
+}
+
+/// Phase 2 of `matrix_probe_plan`: build full probe plan from bundle and decoded secrets.
+/// `decoded_by_index` maps stringified index -> `[api_key, oauth, secret_headers]`.
+pub fn probe_plan_build(
+    bundle: &Value,
+    manual: bool,
+    decoded_by_index: &Map<String, Value>,
+) -> Result<Value, RoutingError> {
+    let bobj = as_plain_object(bundle).ok_or_else(|| {
+        RoutingError::routing("provider access has no enabled connection with a base_url")
+            .with_kind("provider_probe_no_connection")
+    })?;
+    let connections: Vec<&Map<String, Value>> = bobj
+        .get("connections")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(as_plain_object)
+                .filter(|r| {
+                    (manual || r.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+                        && !py_text_or_empty(r.get("base_url")).trim().is_empty()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(&primary) = connections.first() else {
+        let msg = if manual {
+            "Configure a saved connection address before detecting."
+        } else {
+            "provider access has no enabled connection with a base_url"
+        };
+        return Err(RoutingError::routing(msg).with_kind("provider_probe_no_connection"));
+    };
+    let connections_by_id: BTreeMap<String, &Map<String, Value>> = connections
+        .iter()
+        .map(|c| (py_text_or_empty(c.get("connection_id")), *c))
+        .collect();
+
+    let cred_count = bobj
+        .get("credentials")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let mut api_keys: Vec<Value> = Vec::with_capacity(cred_count);
+    let mut eligible_oauth_names: Vec<String> = Vec::new();
+    let mut credential_contexts: Vec<Value> = Vec::with_capacity(cred_count);
+    for index in 0..cred_count {
+        let key = index.to_string();
+        if let Some(arr) = decoded_by_index.get(&key).and_then(Value::as_array) {
+            let api_key = py_text_or_empty(arr.first());
+            let oauth = py_text_or_empty(arr.get(1));
+            let secret_headers = arr
+                .get(2)
+                .and_then(as_plain_object)
+                .cloned()
+                .unwrap_or_default();
+            api_keys.push(Value::String(if !oauth.is_empty() {
+                "oauth-managed".to_owned()
+            } else {
+                api_key
+            }));
+            eligible_oauth_names.push(oauth.clone());
+            credential_contexts.push(json!({
+                "oauth": oauth,
+                "extra_headers": Value::Object(secret_headers),
+            }));
+        } else {
+            api_keys.push(Value::String(String::new()));
+            credential_contexts.push(json!({
+                "enabled": false,
+                "oauth": "",
+                "extra_headers": {},
+            }));
+        }
+    }
+    let oauth_mode = !eligible_oauth_names.is_empty()
+        && eligible_oauth_names
+            .iter()
+            .all(|name| !name.is_empty() && name == &eligible_oauth_names[0]);
+    let oauth_top = if oauth_mode {
+        eligible_oauth_names[0].clone()
+    } else {
+        String::new()
+    };
+
+    let mut wires_by_offering: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut request_contexts: Map<String, Value> = Map::new();
+    if let Some(deps) = bobj.get("deployments").and_then(Value::as_array) {
+        for dep in deps {
+            let Some(dobj) = as_plain_object(dep) else {
+                continue;
+            };
+            let wire_id = py_text_or_empty(dobj.get("wire_model_id"))
+                .trim()
+                .to_owned();
+            if wire_id.is_empty() {
+                continue;
+            }
+            let cid = py_text_or_empty(dobj.get("connection_id"));
+            if let Some(conn) = connections_by_id.get(&cid) {
+                let mut merged_headers = conn
+                    .get("extra_headers")
+                    .and_then(as_plain_object)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(dh) = dobj.get("extra_headers").and_then(as_plain_object) {
+                    for (k, v) in dh {
+                        merged_headers.insert(k.clone(), v.clone());
+                    }
+                }
+                let proto = {
+                    let p = py_text_or_empty(conn.get("protocol"));
+                    if p.is_empty() {
+                        "openai".to_owned()
+                    } else {
+                        p
+                    }
+                };
+                request_contexts.insert(
+                    wire_id.clone(),
+                    json!({
+                        "base_url": conn.get("base_url").cloned().unwrap_or(Value::String(String::new())),
+                        "protocol": proto,
+                        "extra_headers": Value::Object(merged_headers),
+                        "inference_profile": conn.get("inference_profile").and_then(as_plain_object).cloned().map(Value::Object).unwrap_or_else(|| json!({})),
+                        "adapter": conn.get("adapter").and_then(as_plain_object).cloned().map(Value::Object).unwrap_or_else(|| json!({})),
+                    }),
+                );
+            }
+            let oid = py_text_or_empty(dobj.get("offering_id"));
+            let entry = wires_by_offering.entry(oid).or_default();
+            if !entry.contains(&wire_id) {
+                entry.push(wire_id);
+            }
+        }
+    }
+
+    let primary_proto = {
+        let p = py_text_or_empty(primary.get("protocol"));
+        if p.is_empty() {
+            "openai".to_owned()
+        } else {
+            p
+        }
+    };
+    let primary_headers = primary
+        .get("extra_headers")
+        .and_then(as_plain_object)
+        .cloned()
+        .unwrap_or_default();
+    let primary_profile = primary
+        .get("inference_profile")
+        .and_then(as_plain_object)
+        .cloned()
+        .unwrap_or_default();
+    let primary_adapter = primary
+        .get("adapter")
+        .and_then(as_plain_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut models: Vec<Value> = Vec::new();
+    if let Some(offerings) = bobj.get("offerings").and_then(Value::as_array) {
+        for off in offerings {
+            let Some(oobj) = as_plain_object(off) else {
+                continue;
+            };
+            if !oobj.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+                continue;
+            }
+            let root_id = oobj
+                .get("model")
+                .and_then(as_plain_object)
+                .map(|m| py_text_or_empty(m.get("model_id")))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| py_text_or_empty(oobj.get("pending_model_id")));
+            if root_id.is_empty() {
+                continue;
+            }
+            let oid = py_text_or_empty(oobj.get("offering_id"));
+            let caps = oobj
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut entry = Map::new();
+            entry.insert("model_id".into(), Value::String(root_id.clone()));
+            entry.insert("aliases".into(), Value::Array(Vec::new()));
+            entry.insert("capabilities".into(), Value::Array(caps));
+            if let Some(wires) = wires_by_offering.get(&oid).filter(|w| !w.is_empty()) {
+                entry.insert(
+                    "request_ids".into(),
+                    Value::Array(wires.iter().cloned().map(Value::String).collect()),
+                );
+            } else {
+                request_contexts.insert(
+                    root_id,
+                    json!({
+                        "base_url": primary.get("base_url").cloned().unwrap_or(Value::String(String::new())),
+                        "protocol": primary_proto,
+                        "extra_headers": Value::Object(primary_headers.clone()),
+                        "inference_profile": Value::Object(primary_profile.clone()),
+                        "adapter": Value::Object(primary_adapter.clone()),
+                    }),
+                );
+            }
+            models.push(Value::Object(entry));
+        }
+    }
+    if models.is_empty() {
+        let msg = if manual {
+            "Add a model and request name before detecting."
+        } else {
+            "provider access has no enabled offerings to probe"
+        };
+        return Err(RoutingError::routing(msg).with_kind("provider_probe_no_offerings"));
+    }
+
+    let provider_id = bobj
+        .get("provider")
+        .and_then(as_plain_object)
+        .map(|p| py_text_or_empty(p.get("provider_id")))
+        .unwrap_or_default();
+    Ok(json!({
+        "provider": {
+            "id": provider_id,
+            "base_url": py_text_or_empty(primary.get("base_url")),
+            "protocol": primary_proto,
+            "faces": {},
+        },
+        "models": models,
+        "api_keys": api_keys,
+        "oauth": oauth_top,
+        "request_contexts": Value::Object(request_contexts),
+        "credential_contexts": credential_contexts,
+        "adapter": Value::Object(primary_adapter),
+        "extra_headers": Value::Object(primary_headers),
+    }))
+}
+
+/// Extract eligible provider bundles for daily automated probe maintenance.
+pub fn daily_probe_bundles(document: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Some(providers) = document.get("providers").and_then(Value::as_array) else {
+        return out;
+    };
+    for prov in providers {
+        let Some(pid) = prov.get("provider_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(bundle) = provider_bundle(document, pid) else {
+            continue;
+        };
+        let access_enabled = bundle
+            .get("provider_access")
+            .and_then(as_plain_object)
+            .is_some_and(|a| a.get("enabled").and_then(Value::as_bool).unwrap_or(true));
+        let has_cred = bundle
+            .get("credentials")
+            .and_then(Value::as_array)
+            .is_some_and(|creds| {
+                creds
+                    .iter()
+                    .any(|c| c.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+            });
+        let has_offerings = bundle
+            .get("offerings")
+            .and_then(Value::as_array)
+            .is_some_and(|o| !o.is_empty());
+        if access_enabled && has_cred && has_offerings {
+            out.push(bundle);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_plan_prepare_and_build_merges_headers_and_oauth_mode() {
+        let bundle = json!({
+            "provider": {"provider_id": "p1"},
+            "provider_access": {"provider_access_id": "pa1", "enabled": true},
+            "connections": [{
+                "connection_id": "c1",
+                "base_url": "https://api.example.invalid/v1",
+                "protocol": "openai",
+                "enabled": true,
+                "extra_headers": {"X-Conn": "1"}
+            }],
+            "credentials": [
+                {"credential_id": "k1", "kind": "api_key", "secret_reference": "mrs_1", "enabled": true},
+                {"credential_id": "k2", "kind": "api_key", "secret_reference": "mrs_2", "enabled": false}
+            ],
+            "offerings": [{
+                "offering_id": "o1",
+                "enabled": true,
+                "model": {"creator_id": "acme", "model_id": "alpha"},
+                "capabilities": ["text"]
+            }],
+            "deployments": [{
+                "deployment_id": "d1",
+                "offering_id": "o1",
+                "connection_id": "c1",
+                "wire_model_id": "alpha-wire",
+                "extra_headers": {"X-Dep": "2"}
+            }]
+        });
+        let prep = probe_plan_prepare(&bundle, false, &[], None).unwrap();
+        assert_eq!(prep["eligible"], json!([[0, "mrs_1", "api_key"]]));
+        let mut decoded = Map::new();
+        decoded.insert("0".into(), json!(["sk-secret", "", {"X-Cred": "3"}]));
+        let plan = probe_plan_build(&bundle, false, &decoded).unwrap();
+        assert_eq!(plan["api_keys"], json!(["sk-secret", ""]));
+        assert_eq!(plan["oauth"], "");
+        assert_eq!(plan["models"][0]["request_ids"], json!(["alpha-wire"]));
+        assert_eq!(
+            plan["request_contexts"]["alpha-wire"]["extra_headers"]["X-Conn"],
+            "1"
+        );
+        assert_eq!(
+            plan["request_contexts"]["alpha-wire"]["extra_headers"]["X-Dep"],
+            "2"
+        );
+        assert_eq!(plan["credential_contexts"][1]["enabled"], false);
+    }
+}

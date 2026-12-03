@@ -1,8 +1,4 @@
-"""Positive request-aware Worker evidence for a current task-board read.
-
-The latest-request page is preserved. One newest order-index page may add
-explicitly linked older requests; neither subset proves total coverage.
-"""
+"""Positive request-aware Worker evidence for a current task-board read."""
 from lib.conversations import _rust_bridge as _rb
 from lib.log import get_logger
 
@@ -23,72 +19,56 @@ def read_evidence(owner, project, scope, head, *, client, bindings, principal, w
     from lib.project_dispatch.repository import ProjectDispatchRepository
     from lib.project_dispatch.segmented import SegmentedDispatch
     from lib.project_dispatch.service import HistoryBuildCancelled, ProjectDispatchService
-
     cancelled = cancelled or (lambda: False)
-
-    def check_cancelled():
+    def check():
         if cancelled():
             raise HistoryBuildCancelled('Coordinator board read requester disconnected')
-
-    check_cancelled()
+    check()
     result = unknown_evidence()
-    repository = ProjectDispatchRepository(owner, project, client=client, binding_repository=bindings)
+    repo = ProjectDispatchRepository(owner, project, client=client, binding_repository=bindings)
     try:
         documents = {}
-        check_cancelled()
-        request, assignments = SegmentedDispatch(repository).latest_request_page(
+        check()
+        request, assignments = SegmentedDispatch(repo).latest_request_page(
             evidence_documents=documents if witness is not None else None)
-        check_cancelled()
+        check()
         if (request is None or request['coordinatorId'] != scope['coordinatorId']
-                or request['bindingRevision'] != scope['bindingRevision']
-                or request['tenant'] != principal.tenant_id):
+                or request['bindingRevision'] != scope['bindingRevision'] or request['tenant'] != principal.tenant_id):
             return result
-        result['requestId'] = request['id']
-        result['sourceTurnId'] = request['authorizationSource']['turnId']
-        keys = set(board_task_keys(head))
-        rows = [row for row in assignments
-                if row['grant']['owner'] == owner and row['grant']['tenant'] == principal.tenant_id
-                and row['request']['projectPath'] == project
-                and row['request']['coordinatorId'] == scope['coordinatorId']
-                and row['grant'].get('bindingRevision') == scope['bindingRevision']
-                and row['request'].get('delegation', {}).get('policy', {}).get('requestBudgetId') == request['id']
-                and row['request'].get('profile', {}).get('mode') != 'coordinator']
-        linked = [row for row in rows
-                  if any(key in keys for key in row['request'].get('boardTaskKeys', ()))]
-        check_cancelled()
-        service = ProjectDispatchService(repository)
+        result['requestId'], result['sourceTurnId'] = request['id'], request['authorizationSource']['turnId']
+        filtered = _rb.invoke('mailbox_progress_ops', 'filter_work_evidence_linked',
+            assignments=assignments, owner=int(owner), tenant_id=principal.tenant_id, project=project,
+            scope=scope, request_id=request['id'], board_keys=list(board_task_keys(head)))
+        linked = [assignments[i] for i in filtered['indices']]
+        check()
+        svc = ProjectDispatchService(repo)
         try:
-            evidence = service.settlement_evidence(linked, cancelled=cancelled)
+            evidence = svc.settlement_evidence(linked, cancelled=cancelled)
         except Exception:
             logger.debug('Task-board request evidence batch unavailable', exc_info=True)
             evidence = None
-        for row in linked:
-            check_cancelled()
-            task_keys = list(dict.fromkeys(key for key in row['request'].get('boardTaskKeys', ()) if key in keys))
+        for row, task_keys in zip(linked, filtered['task_keys']):
+            check()
             phase = 'unknown'
             try:
-                phase = _phase(service._view(row, settlement_only=True, diagnostic_receipts=True,
-                                             evidence=evidence))
+                phase = _phase(svc._view(row, settlement_only=True, diagnostic_receipts=True, evidence=evidence))
             except Exception:
                 logger.debug('Task-board Worker receipt unavailable', exc_info=True)
             result['rows'].append({'assignmentId': row['id'], 'conversationId': row['request']['recipientId'],
                                    'taskKeys': task_keys, 'phase': phase})
-        check_cancelled()
+        check()
         from .coordinator_parallel_evidence import read_additional
-        additional = read_additional(repository, scope, head, request['id'], principal, witness=additional_witness)
-        if additional:
+        if additional := read_additional(repo, scope, head, request['id'], principal, witness=additional_witness):
             result['additionalRequests'] = additional
-        check_cancelled()
-        latest = SegmentedDispatch(repository).head()
-        if (latest is None or latest['value']['state']['phase'] != 'ready'
-                or latest['value']['state'].get('latestBudgetId') != request['id']):
+        check()
+        latest = SegmentedDispatch(repo).head()
+        if latest is None or latest['value']['state']['phase'] != 'ready' or latest['value']['state'].get('latestBudgetId') != request['id']:
             return unknown_evidence()
         if witness is not None:
-            check_cancelled()
-            selected = {('head', 'root'), ('requestBudgets', request['id'])}
-            selected.update(('assignments', row['assignmentId']) for row in result['rows'])
-            witness.observe(repository, {identity: documents[identity] for identity in selected})
-            witness.observe(repository, {('head', 'root'): latest})
+            check()
+            sel = {('head', 'root'), ('requestBudgets', request['id'])} | {('assignments', r['assignmentId']) for r in result['rows']}
+            witness.observe(repo, {i: documents[i] for i in sel})
+            witness.observe(repo, {('head', 'root'): latest})
         return result
     except HistoryBuildCancelled:
         raise

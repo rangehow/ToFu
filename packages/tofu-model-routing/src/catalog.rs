@@ -399,3 +399,213 @@ pub fn merge_missing_catalog_entities(
     }
     Ok(())
 }
+
+/// Port of `catalog_merge.defer_incomplete_discovered_models(incoming, existing_models=...)`.
+#[allow(clippy::too_many_arguments)]
+pub fn defer_incomplete_discovered_models(
+    incoming: &mut Value,
+    existing_models: &[Value],
+    defaults: &crate::model_defaults::ModelDefaultsTable,
+    extra_thinking_formats: &[String],
+    release_dates: &Map<String, Value>,
+    official_pricing_rows: &Map<String, Value>,
+    pricing_model_ids: &BTreeSet<String>,
+    media_facts: &BTreeMap<(String, String), Value>,
+    registered_dialects: &BTreeSet<String>,
+) -> Result<(), RoutingError> {
+    let known: BTreeSet<(String, String)> = existing_models
+        .iter()
+        .filter_map(as_plain_object)
+        .map(|r| {
+            (
+                py_text_or_empty(r.get("creator_id")),
+                py_text_or_empty(r.get("model_id")),
+            )
+        })
+        .collect();
+    let projected = crate::registration::public_projection_document(
+        incoming,
+        defaults,
+        extra_thinking_formats,
+        release_dates,
+        official_pricing_rows,
+        media_facts,
+    )?;
+    let mut deferred: BTreeSet<(String, String)> = BTreeSet::new();
+    if let Some(arr) = projected.get("models").and_then(Value::as_array) {
+        for row in arr {
+            if let Some(obj) = as_plain_object(row) {
+                let key = (
+                    py_text_or_empty(obj.get("creator_id")),
+                    py_text_or_empty(obj.get("model_id")),
+                );
+                if !known.contains(&key)
+                    && !crate::registration::registration_missing_fields(
+                        row,
+                        defaults,
+                        pricing_model_ids,
+                        media_facts,
+                        registered_dialects,
+                    )
+                    .is_empty()
+                {
+                    deferred.insert(key);
+                }
+            }
+        }
+    }
+    if deferred.is_empty() {
+        return Ok(());
+    }
+    let Some(inc) = incoming.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(models) = inc.get_mut("models").and_then(Value::as_array_mut) {
+        models.retain(|r| {
+            as_plain_object(r).is_none_or(|o| {
+                !deferred.contains(&(
+                    py_text_or_empty(o.get("creator_id")),
+                    py_text_or_empty(o.get("model_id")),
+                ))
+            })
+        });
+    }
+    let mut pending_ids: BTreeSet<String> = BTreeSet::new();
+    if let Some(offerings) = inc.get_mut("offerings").and_then(Value::as_array_mut) {
+        for offering in offerings.iter_mut() {
+            let Some(off) = offering.as_object_mut() else {
+                continue;
+            };
+            let key = off.get("model").and_then(as_plain_object).map(|m| {
+                (
+                    py_text_or_empty(m.get("creator_id")),
+                    py_text_or_empty(m.get("model_id")),
+                )
+            });
+            if let Some((c, m)) = key {
+                if deferred.contains(&(c, m.clone())) {
+                    off.insert(
+                        "identity_state".into(),
+                        Value::String("pending_identity".to_owned()),
+                    );
+                    off.insert("pending_model_id".into(), Value::String(m));
+                    off.remove("model");
+                    pending_ids.insert(py_text_or_empty(off.get("offering_id")));
+                }
+            }
+        }
+    }
+    if let Some(deps) = inc.get_mut("deployments").and_then(Value::as_array_mut) {
+        for dep in deps.iter_mut() {
+            if let Some(dobj) = dep.as_object_mut() {
+                if pending_ids.contains(&py_text_or_empty(dobj.get("offering_id"))) {
+                    dobj.insert(
+                        "identity_confidence".into(),
+                        Value::String("pending".to_owned()),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(creds) = inc.get_mut("credentials").and_then(Value::as_array_mut) {
+        for cred in creds.iter_mut() {
+            if let Some(models) = cred
+                .as_object_mut()
+                .and_then(|c| c.get_mut("authorization"))
+                .and_then(Value::as_object_mut)
+                .and_then(|a| a.get_mut("models"))
+                .and_then(Value::as_array_mut)
+            {
+                models.retain(|r| {
+                    as_plain_object(r).is_none_or(|o| {
+                        !deferred.contains(&(
+                            py_text_or_empty(o.get("creator_id")),
+                            py_text_or_empty(o.get("model_id")),
+                        ))
+                    })
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defer_incomplete_moves_unknown_incomplete_models_to_pending() {
+        let mut incoming = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 0,
+            "creators": [{"creator_id": "acme", "name": "Acme"}],
+            "models": [{
+                "creator_id": "acme",
+                "model_id": "draft-1",
+                "display_name": "Draft 1",
+                "capabilities": ["text"],
+                "context_window": 128000,
+                "quality_rank": 1,
+                "lifecycle": "active"
+            }],
+            "providers": [{"provider_id": "p1", "name": "P1", "brand": "acme", "scope": "public"}],
+            "provider_accesses": [{"provider_access_id": "pa1", "provider_id": "p1", "display_name": "P1", "enabled": true, "quota_policy": {}}],
+            "connections": [{"connection_id": "c1", "provider_access_id": "pa1", "base_url": "https://api.example.invalid/v1", "protocol": "openai", "enabled": true, "extra_headers": {}}],
+            "credentials": [{
+                "credential_id": "k1",
+                "provider_access_id": "pa1",
+                "kind": "api_key",
+                "secret_reference": "mrs_1",
+                "key_hint": "****",
+                "enabled": true,
+                "quota_policy": {},
+                "authorization": {
+                    "connection_ids": ["c1"],
+                    "models": [{"creator_id": "acme", "model_id": "draft-1"}]
+                }
+            }],
+            "offerings": [{
+                "offering_id": "o1",
+                "provider_access_id": "pa1",
+                "identity_state": "confirmed",
+                "model": {"creator_id": "acme", "model_id": "draft-1"},
+                "capabilities": ["text"],
+                "context_window": 128000,
+                "enabled": true
+            }],
+            "deployments": [{
+                "deployment_id": "d1",
+                "offering_id": "o1",
+                "connection_id": "c1",
+                "wire_model_id": "draft-1",
+                "identity_confidence": "high",
+                "probe_status": "passed",
+                "enabled": true
+            }]
+        });
+        defer_incomplete_discovered_models(
+            &mut incoming,
+            &[],
+            &crate::model_defaults::ModelDefaultsTable::default(),
+            &[],
+            &Map::new(),
+            &Map::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(incoming["models"].as_array().unwrap().is_empty());
+        assert_eq!(
+            incoming["offerings"][0]["identity_state"],
+            "pending_identity"
+        );
+        assert_eq!(incoming["offerings"][0]["pending_model_id"], "draft-1");
+        assert_eq!(incoming["deployments"][0]["identity_confidence"], "pending");
+        assert!(incoming["credentials"][0]["authorization"]["models"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+}

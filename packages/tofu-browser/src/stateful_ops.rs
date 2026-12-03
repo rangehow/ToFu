@@ -510,9 +510,324 @@ pub fn select_best_credit_hub_quota(
     best
 }
 
+pub fn normalize_queue_route(
+    client_id: &str,
+    owner_user_id: &str,
+) -> Result<[String; 2], BrowserError> {
+    let cid = client_id.trim();
+    let owner = owner_user_id.trim();
+    if cid.is_empty() {
+        return Err(BrowserError::value_error("client_id is required"));
+    }
+    if !is_valid_positive_owner(owner) {
+        return Err(BrowserError::value_error(
+            "owner_user_id must be a positive integer",
+        ));
+    }
+    Ok([cid.to_owned(), owner.to_owned()])
+}
+
+pub fn validate_positive_owner(owner_user_id: &str) -> Result<String, BrowserError> {
+    let owner = owner_user_id.trim();
+    if !is_valid_positive_owner(owner) {
+        return Err(BrowserError::value_error(
+            "owner_user_id must be a positive integer",
+        ));
+    }
+    Ok(owner.to_owned())
+}
+
+pub fn validate_wait_connected_args(
+    owner_user_id: &str,
+    timeout: Option<f64>,
+) -> Result<String, BrowserError> {
+    let Some(t) = timeout else {
+        return Err(BrowserError::value_error(
+            "Browser connection wait must be finite and nonnegative",
+        ));
+    };
+    if !t.is_finite() || t < 0.0 {
+        return Err(BrowserError::value_error(
+            "Browser connection wait must be finite and nonnegative",
+        ));
+    }
+    let owner = owner_user_id.trim();
+    if !is_valid_positive_owner(owner) {
+        return Err(BrowserError::value_error(
+            "Browser connection wait requires an authenticated owner",
+        ));
+    }
+    Ok(owner.to_owned())
+}
+
+pub fn sessions_choose_client(
+    clients: &[Value],
+    client_id: Option<&str>,
+) -> Result<Value, BrowserError> {
+    let cid = client_id.unwrap_or("").trim();
+    if !cid.is_empty() {
+        let Some(matched) = clients
+            .iter()
+            .find(|c| val_to_str(c.get("client_id")) == cid)
+        else {
+            return Err(BrowserError::runtime_error(format!(
+                "Browser client {} is not connected for this user",
+                char_slice(cid, 8)
+            )));
+        };
+        return Ok(json!({
+            "client_id": cid,
+            "profile": val_to_str(matched.get("profile")),
+        }));
+    }
+    let Some(matched) = clients.iter().max_by(|a, b| {
+        let la = a.get("last_poll").and_then(Value::as_f64).unwrap_or(0.0);
+        let lb = b.get("last_poll").and_then(Value::as_f64).unwrap_or(0.0);
+        la.total_cmp(&lb)
+    }) else {
+        return Err(BrowserError::runtime_error(
+            "Browser extension is not connected",
+        ));
+    };
+    Ok(json!({
+        "client_id": val_to_str(matched.get("client_id")),
+        "profile": val_to_str(matched.get("profile")),
+    }))
+}
+
+pub fn validate_locked_out_entry(
+    client_id: &str,
+    owner_user_id: &str,
+    ext_version: &str,
+) -> Result<Option<Value>, BrowserError> {
+    let cid = client_id.trim();
+    let owner = owner_user_id.trim();
+    if cid.is_empty() {
+        return Ok(None);
+    }
+    if !is_valid_positive_owner(owner) {
+        return Err(BrowserError::value_error(
+            "owner_user_id must be a positive integer",
+        ));
+    }
+    Ok(Some(json!({
+        "client_id": cid,
+        "owner_user_id": owner,
+        "ext_version": ext_version,
+    })))
+}
+
+pub fn validate_incompatible_entry(
+    client_id: &str,
+    owner_user_id: &str,
+    ext_version: &str,
+    protocol_version: Option<&Value>,
+    reason: &str,
+) -> Result<Option<Value>, BrowserError> {
+    let cid = client_id.trim();
+    let owner = owner_user_id.trim();
+    if cid.is_empty() || char_len(cid) > 128 {
+        return Ok(None);
+    }
+    if !is_valid_positive_owner(owner) {
+        return Err(BrowserError::value_error(
+            "owner_user_id must be a positive integer",
+        ));
+    }
+    let reported_protocol = match protocol_version {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        Some(Value::Bool(b)) => i64::from(*b),
+        _ => 0,
+    };
+    let raw_reason = if reason.is_empty() {
+        "incompatible browser protocol"
+    } else {
+        reason
+    };
+    Ok(Some(json!({
+        "client_id": cid,
+        "owner_user_id": owner,
+        "ext_version": char_slice(ext_version, 32),
+        "protocol_version": reported_protocol,
+        "reason": char_slice(raw_reason, 240),
+    })))
+}
+
+pub fn has_retained_client(
+    clients: &Map<String, Value>,
+    owner_user_id: &str,
+    now: f64,
+    retention_s: f64,
+) -> bool {
+    let owner = owner_user_id.trim();
+    if !is_valid_positive_owner(owner) {
+        return false;
+    }
+    clients.values().any(|info| {
+        info.as_object().is_some_and(|m| {
+            val_to_str(m.get("owner_user_id")) == owner
+                && now - m.get("last_poll").and_then(Value::as_f64).unwrap_or(0.0) <= retention_s
+        })
+    })
+}
+
+pub fn is_extension_connected(client_info: Option<&Value>, owner_user_id: &str, now: f64) -> bool {
+    if owner_user_id.is_empty() {
+        return false;
+    }
+    let Some(m) = client_info.and_then(Value::as_object) else {
+        return false;
+    };
+    val_to_str(m.get("owner_user_id")) == owner_user_id
+        && now - m.get("last_poll").and_then(Value::as_f64).unwrap_or(0.0) < 15.0
+}
+
+pub fn validate_tool_runtime(
+    owner_user_id: &str,
+    client_id: &str,
+    work_key: &str,
+) -> Result<Value, BrowserError> {
+    let owner = owner_user_id.trim();
+    let client = client_id.trim();
+    let wk = work_key.trim();
+    if !is_valid_positive_owner(owner) {
+        return Err(BrowserError::value_error(
+            "owner_user_id must be a positive integer",
+        ));
+    }
+    if client.is_empty() {
+        return Err(BrowserError::value_error("client_id is required"));
+    }
+    if char_len(wk) > 128 {
+        return Err(BrowserError::value_error(
+            "browser work context is too long",
+        ));
+    }
+    Ok(json!({
+        "owner_user_id": owner,
+        "client_id": client,
+        "work_key": wk,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn queue_merge_poll_row(
+    existing: Option<&Value>,
+    now: f64,
+    owner: &str,
+    protocol_version: i64,
+    capabilities: &[Value],
+    profile: &str,
+    chrome_major: i64,
+    ext_version: &str,
+    credit_hub_quota: Option<&Value>,
+) -> Value {
+    let mut row = existing
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut m = Map::new();
+            m.insert("first_seen".into(), json!(now));
+            m.insert("name".into(), Value::String(String::new()));
+            m.insert("poll_count".into(), json!(0));
+            m.insert("chrome_major".into(), json!(chrome_major));
+            m.insert("ext_version".into(), Value::String(ext_version.to_owned()));
+            m
+        });
+    let polls = row.get("poll_count").and_then(Value::as_i64).unwrap_or(0) + 1;
+    row.insert("last_poll".into(), json!(now));
+    row.insert("poll_count".into(), json!(polls));
+    row.insert("owner_user_id".into(), Value::String(owner.to_owned()));
+    row.insert("protocol_version".into(), json!(protocol_version));
+    row.insert("capabilities".into(), Value::Array(capabilities.to_vec()));
+    row.insert("profile".into(), Value::String(profile.to_owned()));
+    if chrome_major != 0 {
+        row.insert("chrome_major".into(), json!(chrome_major));
+    }
+    if !ext_version.is_empty() {
+        row.insert("ext_version".into(), Value::String(ext_version.to_owned()));
+    }
+    if let Some(q) = credit_hub_quota.filter(|v| !v.is_null() && **v != json!({})) {
+        row.insert("credit_hub_quota".into(), q.clone());
+    }
+    Value::Object(row)
+}
+
+pub fn queue_merge_recovery_row(
+    existing: Option<&Value>,
+    now: f64,
+    ext_version: &str,
+    protocol_version: i64,
+    reason: &str,
+    is_incompatible: bool,
+) -> Value {
+    let existing_map = existing.and_then(Value::as_object);
+    let should_log = match existing_map {
+        None => true,
+        Some(m) => m.get("reason").and_then(Value::as_str).unwrap_or("") != reason,
+    };
+    let mut row = existing_map.cloned().unwrap_or_else(|| {
+        let mut m = Map::new();
+        m.insert("first_seen".into(), json!(now));
+        m.insert("ext_version".into(), Value::String(ext_version.to_owned()));
+        m.insert("fail_count".into(), json!(0));
+        m
+    });
+    let fails = row.get("fail_count").and_then(Value::as_i64).unwrap_or(0) + 1;
+    row.insert("last_seen".into(), json!(now));
+    row.insert("fail_count".into(), json!(fails));
+    if !ext_version.is_empty() {
+        row.insert("ext_version".into(), Value::String(ext_version.to_owned()));
+    }
+    if is_incompatible {
+        row.insert("protocol_version".into(), json!(protocol_version));
+        row.insert("reason".into(), Value::String(reason.to_owned()));
+    }
+    json!({"row": Value::Object(row), "should_log": should_log})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_queue_and_session_validators() {
+        assert_eq!(
+            normalize_queue_route(" dev1 ", " 41 ").unwrap(),
+            ["dev1".to_owned(), "41".to_owned()]
+        );
+        assert!(normalize_queue_route("", "41").is_err());
+        assert!(normalize_queue_route("dev1", "0").is_err());
+        assert!(validate_wait_connected_args("41", Some(-1.0)).is_err());
+        assert!(validate_wait_connected_args("41", Some(f64::NAN)).is_err());
+        let chosen = sessions_choose_client(
+            &[
+                json!({"client_id": "a", "last_poll": 10.0, "profile": "p1"}),
+                json!({"client_id": "b", "last_poll": 20.0, "profile": "p2"}),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(chosen["client_id"], "b");
+        assert!(validate_tool_runtime("41", "dev1", &"x".repeat(129)).is_err());
+        let merged = queue_merge_poll_row(
+            None,
+            10.0,
+            "41",
+            2,
+            &[json!("read")],
+            "Work",
+            120,
+            "1.0",
+            None,
+        );
+        assert_eq!(merged["poll_count"], 1);
+        assert_eq!(merged["profile"], "Work");
+        let rec = queue_merge_recovery_row(None, 10.0, "0.9", 1, "old", true);
+        assert_eq!(rec["should_log"], true);
+        assert_eq!(rec["row"]["fail_count"], 1);
+    }
 
     #[test]
     fn test_poll_admission_and_timings() {

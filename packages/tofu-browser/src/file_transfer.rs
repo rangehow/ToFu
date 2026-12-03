@@ -1100,6 +1100,23 @@ fn public_receipt(receipt: &Value) -> Value {
     Value::Object(out)
 }
 
+pub fn build_server_stage_receipt(
+    final_path: &str,
+    filename: &str,
+    content_type: &str,
+    size_bytes: usize,
+    digest: &str,
+) -> Value {
+    json!({
+        "location": "server_staging",
+        "path": final_path,
+        "filename": filename,
+        "contentType": content_type,
+        "sizeBytes": size_bytes,
+        "sha256": digest,
+    })
+}
+
 fn parse_int_strict(v: &Value) -> Option<i64> {
     match v {
         Value::Number(n) => n.as_i64(),
@@ -1247,9 +1264,126 @@ pub fn classify_fetch_file_result(
     Ok(())
 }
 
+pub fn prepare_server_stage(
+    owner_user_id: &str,
+    source_url: &str,
+    size_bytes: i64,
+    content_type: &str,
+    suggested_filename: &str,
+    guessed_ext_override: Option<&str>,
+) -> Result<Value, BrowserError> {
+    let owner = positive_owner(owner_user_id)?;
+    let source = validate_http_url(source_url, "source_url")?;
+    if size_bytes > MAX_TRANSFER_BYTES {
+        return Err(BrowserError::file_transfer(
+            "server_download_too_large",
+            format!("Server download exceeds the {MAX_TRANSFER_BYTES}-byte hard limit"),
+            413,
+        ));
+    }
+    let id = Uuid::new_v4().simple().to_string();
+    let part_id = Uuid::new_v4().simple().to_string();
+    let filename = safe_filename_core(
+        SERVER_DOWNLOAD_FILENAME_PREFIX,
+        &id,
+        suggested_filename,
+        &source,
+        content_type,
+        "server-file",
+        guessed_ext_override,
+    );
+    let partial_name = format!(".{filename}.{part_id}.part");
+    let source_domain = PyUrlSplit::parse(&source)
+        .ok()
+        .and_then(|p| p.hostname())
+        .unwrap_or_default();
+    Ok(json!({
+        "owner": owner,
+        "source": source,
+        "filename": filename,
+        "partial_name": partial_name,
+        "source_domain": source_domain,
+        "content_type": bounded_text(content_type, 256),
+    }))
+}
+
+pub fn prepare_fetch_file(
+    owner_user_id: &str,
+    client_id: &str,
+    url: &str,
+    timeout: i64,
+) -> Result<Value, BrowserError> {
+    let owner = positive_owner(owner_user_id)?;
+    let device = client_id.trim().to_owned();
+    let source = validate_http_url(url, "url")?;
+    let command_timeout =
+        (if timeout == 0 { 35 } else { timeout }).clamp(35, MAX_TRANSFER_COMMAND_TIMEOUT_SECONDS);
+    let timeout_ms = (command_timeout - 10) * 1000;
+    Ok(json!({
+        "owner": owner,
+        "device": device,
+        "source": source,
+        "command_timeout": command_timeout,
+        "timeout_ms": timeout_ms,
+    }))
+}
+
+pub fn build_fetch_file_params(source: &str, transfer: &Value, timeout_ms: i64) -> Value {
+    json!({
+        "url": source,
+        "transferId": transfer.get("transferId").cloned().unwrap_or(Value::Null),
+        "transferToken": transfer.get("transferToken").cloned().unwrap_or(Value::Null),
+        "maxBytes": transfer.get("maxBytes").cloned().unwrap_or(Value::Null),
+        "chunkBytes": transfer.get("chunkBytes").cloned().unwrap_or(Value::Null),
+        "timeoutMs": timeout_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_prepare_server_stage_and_fetch_file() {
+        let st = prepare_server_stage(
+            "41",
+            "https://files.example.test/doc.pdf",
+            1024,
+            "application/pdf",
+            "report.pdf",
+            None,
+        )
+        .unwrap();
+        assert_eq!(st["owner"], "41");
+        assert_eq!(st["source_domain"], "files.example.test");
+        assert!(st["filename"]
+            .as_str()
+            .unwrap()
+            .starts_with(SERVER_DOWNLOAD_FILENAME_PREFIX));
+        assert!(prepare_server_stage(
+            "41",
+            "https://files.example.test/doc.pdf",
+            MAX_TRANSFER_BYTES + 1,
+            "",
+            "",
+            None,
+        )
+        .is_err());
+        let ff = prepare_fetch_file("41", " dev1 ", "https://a.test/x.zip", 10).unwrap();
+        assert_eq!(ff["device"], "dev1");
+        assert_eq!(ff["command_timeout"], 35);
+        assert_eq!(ff["timeout_ms"], 25_000);
+        let p = build_fetch_file_params(
+            "https://a.test/x.zip",
+            &json!({"transferId": "t1", "transferToken": "tok", "maxBytes": 100, "chunkBytes": 16384}),
+            25_000,
+        );
+        assert_eq!(p["transferId"], "t1");
+        assert_eq!(p["timeoutMs"], 25_000);
+        let rec = build_server_stage_receipt("/tmp/a.pdf", "a.pdf", "application/pdf", 12, "abc");
+        assert_eq!(rec["location"], "server_staging");
+        assert_eq!(rec["sizeBytes"], 12);
+    }
 
     #[test]
     fn test_filename_and_disposition() {

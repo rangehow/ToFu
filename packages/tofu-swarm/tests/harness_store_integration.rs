@@ -245,7 +245,9 @@ fn eight_parallel_cow_workers_isolated_hybrid_memory_and_selective_merge() {
             )
             .unwrap();
         assert!(
-            shared_hits.iter().any(|h| h.doc_id == "mem-shared-baseline"),
+            shared_hits
+                .iter()
+                .any(|h| h.doc_id == "mem-shared-baseline"),
             "{wid} must inherit baseline memory in O(1)"
         );
 
@@ -257,7 +259,9 @@ fn eight_parallel_cow_workers_isolated_hybrid_memory_and_selective_merge() {
             )
             .unwrap();
         assert!(
-            own_hits.iter().any(|h| h.doc_id == format!("mem-{wid}-private")),
+            own_hits
+                .iter()
+                .any(|h| h.doc_id == format!("mem-{wid}-private")),
             "{wid} must recall its own branch-local hybrid memory"
         );
 
@@ -270,7 +274,11 @@ fn eight_parallel_cow_workers_isolated_hybrid_memory_and_selective_merge() {
         );
 
         let sibling_vec_hits = store
-            .worker_recall(&run, &wid, &HybridQuery::vector(worker_embedding(sibling_idx), 10))
+            .worker_recall(
+                &run,
+                &wid,
+                &HybridQuery::vector(worker_embedding(sibling_idx), 10),
+            )
             .unwrap();
         assert!(
             sibling_vec_hits
@@ -313,7 +321,10 @@ fn eight_parallel_cow_workers_isolated_hybrid_memory_and_selective_merge() {
             )
             .unwrap();
 
-        assert!(outcome.report.merged, "winning worker {wid} must merge cleanly");
+        assert!(
+            outcome.report.merged,
+            "winning worker {wid} must merge cleanly"
+        );
         assert!(outcome.report.conflicts.is_empty());
         assert!(outcome.verification_recorded);
         assert!(outcome.branch_deleted);
@@ -364,7 +375,8 @@ fn eight_parallel_cow_workers_isolated_hybrid_memory_and_selective_merge() {
             .main_recall(&run, &HybridQuery::hybrid(token, worker_embedding(idx), 5))
             .unwrap();
         assert!(
-            hits.iter().any(|h| h.doc_id == format!("mem-{wid}-private")),
+            hits.iter()
+                .any(|h| h.doc_id == format!("mem-{wid}-private")),
             "main must recall merged memory from winning worker {wid}"
         );
 
@@ -450,7 +462,11 @@ fn crash_reopen_frontier_recovery_separates_reusable_tools_from_outcome_unknown(
 
         for (wid, role, obj) in [
             ("w_done", "research", "Fetch schema and summarize"),
-            ("w_crashed_intent", "coder", "Fetch schema then deploy migration"),
+            (
+                "w_crashed_intent",
+                "coder",
+                "Fetch schema then deploy migration",
+            ),
             ("w_crashed_running", "ops", "Publish release artifact"),
             ("w_failed_tool", "tester", "Run failing integration probe"),
         ] {
@@ -538,7 +554,11 @@ fn crash_reopen_frontier_recovery_separates_reusable_tools_from_outcome_unknown(
             .unwrap();
 
         // Worker 3 (`w_crashed_running`): external tool left in `Running` at crash time!
-        let run_c1 = ToolCallRecord::new("call-cr-1", "publish_package", json!({"crate": "tofu-harness-db"}));
+        let run_c1 = ToolCallRecord::new(
+            "call-cr-1",
+            "publish_package",
+            json!({"crate": "tofu-harness-db"}),
+        );
         let mut req_running = WorkerStepRequest::completed_assistant(
             "w_crashed_running",
             "cmd-cr-1",
@@ -747,17 +767,31 @@ fn cascading_dag_fork_cas_fencing_and_message_contract_validation() {
 
     // Child inherits parent's memory in O(1); forgetting on child does NOT affect parent!
     let child_before = store
-        .worker_recall(&run, "w_child", &HybridQuery::text("kryptonite_parent_fact", 5))
+        .worker_recall(
+            &run,
+            "w_child",
+            &HybridQuery::text("kryptonite_parent_fact", 5),
+        )
         .unwrap();
     assert_eq!(child_before.len(), 1);
-    assert!(store.worker_forget(&run, "w_child", "mem-parent-only").unwrap());
     assert!(store
-        .worker_recall(&run, "w_child", &HybridQuery::text("kryptonite_parent_fact", 5))
+        .worker_forget(&run, "w_child", "mem-parent-only")
+        .unwrap());
+    assert!(store
+        .worker_recall(
+            &run,
+            "w_child",
+            &HybridQuery::text("kryptonite_parent_fact", 5)
+        )
         .unwrap()
         .is_empty());
     assert_eq!(
         store
-            .worker_recall(&run, "w_parent", &HybridQuery::text("kryptonite_parent_fact", 5))
+            .worker_recall(
+                &run,
+                "w_parent",
+                &HybridQuery::text("kryptonite_parent_fact", 5)
+            )
             .unwrap()
             .len(),
         1

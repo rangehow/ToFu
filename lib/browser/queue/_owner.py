@@ -1,11 +1,4 @@
-"""Bridge-owner selection for the worker-facing queue verbs.
-
-The process that terminates extension polls owns the queue (``_registry`` /
-``_dispatch``). A resident execution host selects that owner through
-``lib.browser.bridge_relay``; every other composition keeps the local owner.
-These wrappers are the only public spelling of the verbs task code uses, so
-tool calls, availability evidence and connection waits read one registry.
-"""
+"""Bridge-owner selection for the worker-facing queue verbs."""
 
 from . import _dispatch, _registry
 
@@ -17,64 +10,52 @@ def _relay():
 
 def get_connected_clients(*, owner_user_id: str | None):
     relay = _relay()
-    if relay is None:
-        return _registry.get_connected_clients(owner_user_id=owner_user_id)
-    return relay.call('connected_clients', {
-        'owner_user_id': None if owner_user_id is None else str(owner_user_id)})
+    return (_registry.get_connected_clients(owner_user_id=owner_user_id) if relay is None
+            else relay.call('connected_clients', {'owner_user_id': None if owner_user_id is None else str(owner_user_id)}))
 
 
 def has_retained_client(*, owner_user_id):
     relay = _relay()
-    if relay is None:
-        return _registry.has_retained_client(owner_user_id=str(owner_user_id or ''))
-    return bool(relay.call('retained_client', {
-        'owner_user_id': str(owner_user_id or '')}))
+    return (_registry.has_retained_client(owner_user_id=str(owner_user_id or '')) if relay is None
+            else bool(relay.call('retained_client', {'owner_user_id': str(owner_user_id or '')})))
 
 
 def is_extension_connected(client_id, *, owner_user_id):
     relay = _relay()
-    if relay is None:
-        return _registry.is_extension_connected(client_id, owner_user_id=owner_user_id)
-    return bool(relay.call('extension_connected', {
-        'client_id': str(client_id or ''), 'owner_user_id': str(owner_user_id or '')}))
+    return (_registry.is_extension_connected(client_id, owner_user_id=owner_user_id) if relay is None
+            else bool(relay.call('extension_connected', {'client_id': str(client_id or ''), 'owner_user_id': str(owner_user_id or '')})))
 
 
 def client_owner_user_id(client_id):
     relay = _relay()
-    if relay is None:
-        return _registry.client_owner_user_id(client_id)
-    return str(relay.call('client_owner', {'client_id': str(client_id or '')}) or '')
+    return (_registry.client_owner_user_id(client_id) if relay is None
+            else str(relay.call('client_owner', {'client_id': str(client_id or '')}) or ''))
 
 
 def get_credit_hub_quota(*, owner_user_id):
     relay = _relay()
-    if relay is None:
-        return _registry.get_credit_hub_quota(owner_user_id=owner_user_id)
-    return relay.call('credit_hub_quota', {'owner_user_id': str(owner_user_id or '')})
+    return (_registry.get_credit_hub_quota(owner_user_id=owner_user_id) if relay is None
+            else relay.call('credit_hub_quota', {'owner_user_id': str(owner_user_id or '')}))
 
 
-def wait_for_connected_clients(*, owner_user_id, client_id=None, timeout=0,
-                               cancellation=None):
+def wait_for_connected_clients(*, owner_user_id, client_id=None, timeout=0, cancellation=None):
     relay = _relay()
     if relay is None:
         return _registry.wait_for_connected_clients(
-            owner_user_id=owner_user_id, client_id=client_id, timeout=timeout,
-            cancellation=cancellation)
+            owner_user_id=owner_user_id, client_id=client_id, timeout=timeout, cancellation=cancellation)
     from lib.browser.bridge_relay import is_cancelled
-    result = relay.call('wait_connected', {
-        'owner_user_id': str(owner_user_id or ''),
-        'client_id': None if client_id is None else str(client_id),
-        'timeout': float(timeout)}, wait_seconds=float(timeout), cancel_event=cancellation)
-    return [] if is_cancelled(result) else result
+    res = relay.call('wait_connected', {
+        'owner_user_id': str(owner_user_id or ''), 'client_id': None if client_id is None else str(client_id),
+        'timeout': float(timeout),
+    }, wait_seconds=float(timeout), cancel_event=cancellation)
+    return [] if is_cancelled(res) else res
 
 
-def send_browser_command(cmd_type, params=None, timeout=30, *, client_id,
-                         owner_user_id, cancel_event=None):
+def send_browser_command(cmd_type, params=None, timeout=30, *, client_id, owner_user_id, cancel_event=None):
     relay = _relay()
     if relay is None:
         result, error = _dispatch.send_browser_command(
-            cmd_type, params, timeout, client_id=client_id,
-            owner_user_id=owner_user_id, cancel_event=cancel_event)
+            cmd_type, params, timeout, client_id=client_id, owner_user_id=owner_user_id, cancel_event=cancel_event)
     else:
         from lib.browser.bridge_relay import RelayUnavailable, is_cancelled
         if cancel_event is not None and cancel_event.is_set():
@@ -91,9 +72,8 @@ def send_browser_command(cmd_type, params=None, timeout=30, *, client_id,
         result, error = response[0], response[1]
     if cmd_type == 'get_interactive_elements' and not error:
         from lib.browser.element_receipt import validate_interactive_result
-        element_params = params if isinstance(params, dict) else {}
+        p = params if isinstance(params, dict) else {}
         return validate_interactive_result(
-            result, tab_id=element_params.get('tabId'), owner_user_id=owner_user_id,
-            frame_id=element_params.get('frameId'),
-            expected_document_id=element_params.get('expectedDocumentId'))
+            result, tab_id=p.get('tabId'), owner_user_id=owner_user_id,
+            frame_id=p.get('frameId'), expected_document_id=p.get('expectedDocumentId'))
     return result, error

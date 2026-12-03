@@ -19,6 +19,12 @@ their verification, not a production-readiness claim.
 | `rust-cutover/w14-phase5-tofu-project-and-tools-deep-retire-part2` | `a125d9f4` | tools registry/gateway/artifact contracts and project Git landing | 43 + 31 + 20 Rust tests; lane-only failures 0; 196 main-baseline failures repaired (288 → 92) |
 | `rust-cutover/w17-tasks-tool-dispatch-native` | `e75c2942` | tool-dispatch settlement, streaming admission, cache-sync and deferred-capability planners | 76 + 52 Rust tests; targeted task suites 146 passed, 2 skipped |
 | `rust-cutover/w19-storage-native` | `12324ec8` | storage supervisor lifecycle and migration-resume planners | 23 Rust tests; 152 targeted storage tests passed |
+| `rust-cutover/w14-phase5-tofu-paper-llm-agent-deep-retire-part2` | `1c6f19e0` | paper, LLM transport, dispatch and agent-core logic | stream/abort 60 passed; `tests/llm_dispatch` 8 failed (strict subset of main's 12); `tofu-llm` 37 Rust tests |
+| `rust-cutover/w23-mcp-research-native` | `a2089a86` | MCP catalog/search-only and research survey planners | 44 + 35 + 13 Rust tests; 124 targeted Python tests passed |
+| `rust-cutover/w28-rust-server-composition` | `8c3979f0` | standalone `packages/tofu-server` composition and front request gate | 20 + 6 server tests; all `tofu-front-host` suites pass; `/proc` has no Python child |
+| `rust-cutover/w24-tasks-manager-events-native` | `0a35422e` | task manager readoption/withheld/terminal/delivery and event-log retention planners | 80 Rust tests; 82 targeted Python tests passed |
+| `rust-cutover/w21-router-native` | `71ce537b` | router office facts, forwarding authority and watchdog quota plans | 29 channels-router + 133 sql-authority Rust tests; 112 targeted router tests passed |
+| `rust-cutover/w29-tools-deep-retire-part3` | `5ade9566` | tools contracts, retained agents, Hope queue, JS cache and program budgets | 57 Rust tests; 240 targeted Python tests passed |
 
 ## Measured size after those merges
 
@@ -28,7 +34,7 @@ From the repository root, tracked files only:
 git ls-files 'lib/**/*.py' 'routes/**/*.py' 'serverctl_pkg/**/*.py' \
   'bootstrap_pkg/**/*.py' 'tofu_agent/**/*.py' 'tofu_db/**/*.py' \
   'tofu_workers/**/*.py' 'export_pkg/**/*.py' | xargs wc -l | tail -1
-# 490336 total
+# 487913 total
 
 git ls-files 'packages/**/*.rs' | xargs wc -l | tail -1
 # 2272811 total
@@ -50,16 +56,15 @@ caller moves, which is the next phase.
   registry/gateway and project Git landing. Rust crates are green; wire
   diagnostic and artifact contract gaps are being closed. Baseline main
   `tests/tools`: 207 failed, 162 errors; the lane is already below that.
-- `rust-cutover/w21-router-native` — moves Global Router binding, forwarding,
-  office facts, watchdog and proactive plans into Rust.
 - `rust-cutover/w22-project-dispatch-native` — moves project dispatch
-  admission/scope/delegation/continuation into Rust.
-- `rust-cutover/w23-mcp-research-native` — moves MCP protocol/catalog,
-  research and longform pipeline planners into Rust.
-- `rust-cutover/w24-tasks-manager-events-native` — moves task manager
-  registry/persistence/event log/event delivery state machines into Rust.
+  admission/scope/delegation/continuation into Rust (3 lane-only recovery
+  failures being fixed).
 - `rust-cutover/w25-tasks-handlers-native` — moves task tool handlers
   (gateway, project, code execution, misc) into Rust.
+- `rust-cutover/w26-tasks-background-workspace-native` — moves background
+  command and workspace delivery planners into Rust.
+- `rust-cutover/w30-storage-v2-client-native` — wires the Rust storage.v2
+  client into Python and removes the duplicate Python client loop.
 
 ## Verification rule used
 

@@ -363,11 +363,15 @@ def _maybe_auto_retry_turn(task: dict[str, Any], cfg: dict[str, Any]) -> bool:
     backoff — in which case the caller finalizes and surfaces the error as
     usual, so manual Retry still works.
     """
+    tid = task_log_tag(task['id'])
     if (task.get('_suppress_whole_turn_retry_to_preserve_partial')
             and task.get('error')):
-        logger.warning(
-            '[%s] whole-turn auto-retry suppressed: a partial stream reply is '
-            'being preserved across a later terminal error', task_log_tag(task['id']))
+        _suppressed = _rust_call('orchestrator.plan_auto_retry_turn', {
+            'suppress_partial': True,
+            'has_error': True,
+            'tid': tid,
+        })
+        logger.warning('%s', _suppressed['warning_log'])
         return False
 
     from lib.tasks_pkg.turn_retry import (
@@ -383,47 +387,57 @@ def _maybe_auto_retry_turn(task: dict[str, Any], cfg: dict[str, Any]) -> bool:
             for row in task.get('toolRounds') or [] if isinstance(row, dict)):
         return False
 
-    tid = task_log_tag(task['id'])
     err = task.get('error')
     attempt = int(task.get('_auto_turn_retry_count') or 0)
     retry, backoff_s = should_auto_retry_turn(err, attempt, cfg)
     if not retry:
         return False
 
-    _kind = err.get('kind', '?') if isinstance(err, dict) else '?'
     _cap = auto_turn_retry_max(cfg)
-    _next = attempt + 1
+    _plan = _rust_call('orchestrator.plan_auto_retry_turn', {
+        'suppress_partial': False,
+        'has_error': bool(err),
+        'tid': tid,
+        'tool_call_count': int(task.get('toolCallCount') or 0),
+        'tool_rounds': [
+            {'status': row.get('status')}
+            for row in (task.get('toolRounds') or ())
+            if isinstance(row, dict)
+        ],
+        'retry_allowed': True,
+        'error': ({'kind': err.get('kind')}
+                  if isinstance(err, dict) else None),
+        'attempt': attempt,
+        'cap': _cap,
+        'backoff_s': backoff_s,
+        'conv_id': task.get('convId', ''),
+        'model': task.get('model', ''),
+        'cfg_model': (cfg or {}).get('model', ''),
+        'spent_usage': task.get('usage') or {},
+    })
+    _next = int(_plan['next_attempt'])
+    _kind = str(_plan['kind'])
 
     from lib.log import audit_log
-    audit_log('turn_auto_retry', tid=tid, conv=task.get('convId', ''),
-              kind=_kind, attempt=_next, max=_cap,
-              backoff_s=round(backoff_s, 2),
-              model=task.get('model', '') or (cfg.get('model', '')))
+    audit_log('turn_auto_retry', **_plan['audit_kwargs'])
     # Cross-attempt traceability: the discarded attempt's error (with its
     # failure attribution) is linked to this retry decision BEFORE the task
     # error slot is cleared, so the terminal settlement can persist the whole
     # chain instead of orphaning attempt N when attempt N+1 begins.
     append_turn_retry_receipt(
         task, attempt=_next, kind=_kind, backoff_s=backoff_s, error=err)
-    logger.warning(
-        '[%s] ⟳ TURN AUTO-RETRY (%d/%d): transient error kind=%s — re-running '
-        'the whole turn after %.1fs backoff (transparent, no user action). '
-        'conv=%s',
-        tid, _next, _cap, _kind, backoff_s, task.get('convId', ''))
+    logger.warning('%s', _plan['warning_log'])
 
     # ── (1) Tell the client to clear the failed attempt's partial bubble ──
     #     retry_reset is non-terminal; the task stays 'running'.
-    _detail = (f'⚠️ 请求失败（{_kind}），正在自动重试整轮 '
-               f'({_next}/{_cap}）… / Transient error — auto-retrying the turn')
     try:
         content_epoch = reset_task_text(task)
         append_event(task, build_event(
-            EventType.RETRY_RESET, attempt=_next, max=_cap, kind=_kind,
+            EventType.RETRY_RESET, **_plan['retry_reset_fields'],
             contentEpoch=content_epoch))
         # (2) transient status bar (same contract as inner stream retries)
         append_event(task, build_phase(
-            Phase.RETRYING, detail=_detail,
-            attempt=_next, max=_cap, bucket='turn'))
+            Phase.RETRYING, **_plan['retrying_phase_fields']))
     except Exception as _ev_err:
         logger.debug('[%s] auto-retry event emit failed (non-fatal): %s',
                      tid, _ev_err)
@@ -449,25 +463,10 @@ def _maybe_auto_retry_turn(task: dict[str, Any], cfg: dict[str, Any]) -> bool:
     if _pristine is not None:
         task['messages'] = list(_pristine)
     task['_auto_turn_retry_count'] = _next
-    # Text was cleared atomically with retry_reset before the backoff. Keeping
-    # one reset seam prevents a poll snapshot from pairing the new epoch with
-    # the discarded attempt's old text.
-    # HONEST ACCOUNTING — the discarded attempt was BILLED.
-    #   By the time a turn settles into abnormal_stop / premature_close, the
-    #   inner stream-anomaly loop may already have burned up to 16 attempts'
-    #   worth of tokens, all correctly folded into task['usage'] / apiRounds.
-    #   Wiping them here made the gateway's charge invisible: the re-run starts
-    #   a fresh accumulated_usage (_run.py) and the wallet settles from the
-    #   FINAL task['usage'] (lib/billing/request_flow.settle_task), so the user
-    #   paid for up to 4 attempts and was charged for one. Same failure mode as
-    #   the FloorRetry accounting bug — a real billed request hidden from the
-    #   cost report.
-    #
-    #   Fold it into the SAME carry-forward slots the continue-checkpoint path
-    #   uses; _finalize_task merges them into the terminal usage / apiRounds.
-    #   Semantically exact ("billed before this run_task invocation") and
-    #   ADDITIVE, so a task that is both resumed-from-checkpoint and
-    #   auto-retried keeps both bills, and repeated retries accumulate.
+    # HONEST ACCOUNTING — the discarded attempt was BILLED. Fold it into the
+    # SAME carry-forward slots the continue-checkpoint path uses; finalize
+    # merges them into the terminal usage / apiRounds. The Rust plan has
+    # already filtered the numeric counters it recognizes.
     _spent = task.get('usage') or {}
     if _spent:
         from lib.cost import merge_usage_totals as _merge_usage
@@ -481,21 +480,14 @@ def _maybe_auto_retry_turn(task: dict[str, Any], cfg: dict[str, Any]) -> bool:
         logger.warning(
             '[%s] auto-retry: carrying forward the discarded attempt\'s billed '
             'usage (%s) so the wallet and cost popover see every request the '
-            'gateway charged for', tid,
-            {k: v for k, v in _spent.items() if isinstance(v, (int, float))})
+            'gateway charged for', tid, _plan['numeric_spent'])
     # The re-run must still START clean — it accumulates its own usage from
     # zero; the carry-forward above is merged back only at finalize.
-    task['usage'] = {}
-    task['apiRounds'] = []
-    task['status'] = 'running'
-    task['error'] = None
-    task['finishReason'] = None
-    task['toolRounds'] = []
-    task['programRuns'] = []
+    task.update(_plan['reset_task_fields'])
     # Clear per-phase inner-retry counters so the re-run starts with a fresh
     # inner budget (the stream-anomaly retries are per-attempt, not lifetime).
-    task.pop('_premature_retry_count_phase', None)
-    task.pop('_force_rotate_pair', None)
+    for _key in _plan['pop_task_keys']:
+        task.pop(str(_key), None)
 
     # ── (5) Re-run the whole turn ──
     try:

@@ -239,7 +239,8 @@ impl NativeEnginePortsFactory {
 
 impl EnginePortsFactory for NativeEnginePortsFactory {
     fn validate(&self, task: &StartRequest) -> Result<(), HostError> {
-        self.provider(task).map(|_| ())
+        self.provider(task)?;
+        self.store(task).map(|_| ())
     }
 
     fn ports(&self, task: &StartRequest) -> Result<EnginePorts, HostError> {

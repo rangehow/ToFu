@@ -146,8 +146,9 @@ port factory binds:
 task/conversation/turn/attempt identity, model and already-reconstructed
 messages. A duplicate start of the same attempt is an idempotent receipt;
 another attempt of a running task is a typed `409`; a foreign owner reads as
-`404`. `POST /api/v4/tasks/{id}/abort` accepts a Stop through the engine's
-cancel token and settles the Turn through its normal terminal path. The
+`404`. `POST /api/v4/tasks/{id}/abort` and its
+`POST /api/v4/chat/abort/{id}` alias accept a Stop through the engine's
+cancel token and settle the Turn through its normal terminal path. The
 `ExecutionPort` preflight admits start/abort and returns a typed
 `501 execution_operation_unsupported` for the other execution routes; it never
 falls back to `503 execution_host_unavailable` once the native owner is

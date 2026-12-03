@@ -171,8 +171,8 @@ pub trait ExecutionPort: Send + Sync {
 pub struct UnavailableExecution;
 
 pub const RESIDENT_HOST_REASON: &str =
-    "tofu-core-rs is an evidence-only prototype and the resident Python execution host is not \
-     composed in this process";
+    "this composition did not compose the native resident execution host; the retained Python \
+     execution host is not spawned as a fallback in this process";
 
 impl ExecutionPort for UnavailableExecution {
     fn capability(&self) -> ExecutionCapability {
@@ -370,7 +370,9 @@ mod tests {
         assert_eq!(refusal.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(refusal.code, "execution_host_unavailable");
         assert!(refusal.detail.contains("no Python child was spawned"));
-        assert!(refusal.detail.contains("tofu-core-rs"));
+        assert!(refusal
+            .detail
+            .contains("did not compose the native resident execution host"));
     }
 
     #[test]

@@ -79,6 +79,7 @@ impl ExecutionPort for NativeExecution {
         }
         if request.path == "/api/v4/tasks/start"
             || task_segment(&request.path, "/abort").is_some()
+            || chat_abort_task_id(&request.path).is_some()
         {
             return Ok(());
         }
@@ -135,7 +136,9 @@ impl ExecutionPort for NativeExecution {
                 accepted: receipt.accepted,
             });
         }
-        if let Some(task_id) = task_segment(&request.path, "/abort") {
+        if let Some(task_id) = task_segment(&request.path, "/abort")
+            .or_else(|| chat_abort_task_id(&request.path))
+        {
             let receipt = self
                 .host
                 .abort(AbortRequest {
@@ -232,6 +235,14 @@ fn task_segment(path: &str, suffix: &str) -> Option<String> {
     let rest = path.strip_prefix("/api/v4/tasks/")?;
     let task_id = rest.strip_suffix(suffix)?;
     if task_id.is_empty() || task_id.contains('/') || task_id == "start" {
+        return None;
+    }
+    Some(task_id.to_owned())
+}
+
+fn chat_abort_task_id(path: &str) -> Option<String> {
+    let task_id = path.strip_prefix("/api/v4/chat/abort/")?;
+    if task_id.is_empty() || task_id.contains('/') {
         return None;
     }
     Some(task_id.to_owned())
@@ -463,6 +474,7 @@ mod tests {
         for path in [
             "/api/v4/tasks/start",
             "/api/v4/tasks/task-1/abort",
+            "/api/v4/chat/abort/task-1",
         ] {
             execution
                 .preflight(&ExecutionRequest {

@@ -15,7 +15,8 @@
 /// Who owns one agent/model round for this process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EngineOwner {
-    /// The evidence-only `tofu-core-rs` prototype.
+    /// The `tofu-core-rs` engine. The resident multi-round host composes its
+    /// session loop directly; this single-round port is not used by it.
     TofuCoreRsPrototype,
     /// The retained resident Python agent loop.
     ResidentPythonAgent,
@@ -69,8 +70,8 @@ impl std::fmt::Display for EngineError {
         match self {
             Self::EvidencePrototypeOnly => write!(
                 formatter,
-                "tofu-core-rs is an evidence-only prototype and is not wired into the product; \
-                 the resident Python agent loop remains the engine owner"
+                "the composition has no single-round engine owner; resident multi-round execution \
+                 is composed separately through tofu-execution-host"
             ),
         }
     }
@@ -89,8 +90,8 @@ pub trait EnginePort: Send + Sync {
 pub struct UnavailableEngine;
 
 pub const ENGINE_REASON: &str =
-    "tofu-core-rs is an evidence-only prototype (not wired into the product) and the resident \
-     Python agent loop is not composed in this process";
+    "the composition has no single-round engine owner; resident multi-round execution is \
+     composed separately through tofu-execution-host";
 
 impl EnginePort for UnavailableEngine {
     fn capability(&self) -> EngineCapability {
@@ -116,7 +117,7 @@ mod tests {
         let capability = engine.capability();
         assert!(!capability.available);
         assert_eq!(capability.owner, EngineOwner::TofuCoreRsPrototype);
-        assert!(capability.reason.contains("evidence-only"));
+        assert!(capability.reason.contains("tofu-execution-host"));
         let error = engine
             .run_round(EngineRoundRequest {
                 conversation_id: "c1".to_owned(),

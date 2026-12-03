@@ -258,6 +258,15 @@ fn serves_native_routes_and_never_proxies_or_spawns_python() {
         "the first native start is not a duplicate:\n{started}"
     );
 
+    let aborted = request(
+        address,
+        "POST /api/v4/chat/abort/native-task-1 HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        aborted.starts_with("HTTP/1.1 200"),
+        "the native chat-abort route is admitted:\n{aborted}"
+    );
+
     let refused = request(
         address,
         "POST /api/v4/tasks/start HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",

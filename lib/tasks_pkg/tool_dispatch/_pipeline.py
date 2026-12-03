@@ -57,12 +57,9 @@ from lib.turn_verdict import stopped_tool_result
 from lib.tasks_pkg.tool_dispatch._approval import _handle_approval
 from lib.tasks_pkg.tool_dispatch._prefetch import discard_prefetch, remap_prefetch
 from lib.tasks_pkg.tool_dispatch._flags import (
-    ORDERED_STATE_TOOLS as _ORDERED_STATE_TOOLS,
-    SEARCH_EVIDENCE_TOOLS,
     _cache_entry_producer_metadata,
     _cache_entry_projection_items,
     _build_cache_hit_meta,
-    _call_id_signature,
     _ensure_tool_call_id_receipts,
     _ensure_tool_result_cache,
     _discard_tool_result_cache_entry,
@@ -335,61 +332,49 @@ def _repair_current_tool_call_identity(
     remains a fresh action; receipts describe it but never replay it.
     """
     tc, fn_name, tc_id, fn_args, rn, round_entry, parse_error = item
-    if tc_id in historical_used_ids:
-        # Fresh IDs need no receipt comparison. Avoid serializing large tool
-        # arguments here when settlement will create their signature later.
-        call_signature = _call_id_signature(fn_name, fn_args)
-        receipt = receipts.get(tc_id)
-        exact_reemit = isinstance(receipt, dict) and (
-            receipt.get('signature') == call_signature
-            and receipt.get('name') == fn_name)
-        settled_results.pop(tc_id, None)
-        pending_envelopes.pop(tc_id, None)
+    _historical = tc_id in historical_used_ids
+    _will_mint = _historical or tc_id in claimed_ids
+    _identity = _rust_call('dispatch.plan_call_id_repair', {
+        'fn_name': fn_name,
+        # Signature/receipt facts are only consumed by the historical branch;
+        # a fresh occurrence must never serialize a large write payload.
+        'fn_args': fn_args if _historical else {},
+        'tc_id': tc_id,
+        'round_num': round_num,
+        'tid': tid,
+        'historical_used_ids': [tc_id] if _historical else [],
+        'used_ids': sorted(used_ids) if _will_mint else [],
+        'claimed_ids': sorted(claimed_ids) if _will_mint else [],
+        'receipt': receipts.get(tc_id) if _historical else None,
+        'random_hexes': (
+            [uuid.uuid4().hex[:8] for _ in range(4)]
+            if _will_mint else []),
+    })
+    _pop_settled_id = _identity.get('pop_settled_id')
+    if _pop_settled_id is not None:
+        settled_results.pop(str(_pop_settled_id), None)
+        pending_envelopes.pop(str(_pop_settled_id), None)
 
-        original_id = tc_id
-        tc_id = _mint_fresh_call_id(
-            task, messages, original_id, round_num, used_ids=used_ids)
-        tc['id'] = tc_id
-        if isinstance(round_entry, dict):
-            round_entry['toolCallId'] = tc_id
-        item = (
-            tc, fn_name, tc_id, fn_args, rn, round_entry, parse_error)
-        _store_tool_call_id_receipt(task, original_id, {
-            'signature': call_signature,
-            'name': fn_name,
-            'status': 'reissued',
-        })
-        if exact_reemit:
-            logger.info(
-                '[Task %s] call_id re-emit: %s id=%s re-issued with '
-                'identical args — reminted unique id=%s and executing LIVE '
-                '(no receipt replay)', tid, fn_name, original_id[:12],
-                tc_id[-12:])
-        elif isinstance(receipt, dict):
-            logger.warning(
-                '[Task %s] call_id CONFLICT: %s id=%s recycled with new '
-                'args — reminted unique id=%s and executing as a fresh call',
-                tid, fn_name, original_id[:12], tc_id[-12:])
+    _reissued = _identity.get('store_reissued_receipt')
+    if isinstance(_reissued, dict):
+        _store_tool_call_id_receipt(
+            task, str(_reissued['call_id']), dict(_reissued['receipt']))
+    for _log in _identity.get('logs') or ():
+        _message = str((_log or {}).get('message') or '')
+        if (_log or {}).get('level') == 'info':
+            logger.info('%s', _message)
         else:
-            logger.warning(
-                '[Task %s] historical call_id reuse: %s id=%s had no '
-                'retained signature receipt — reminted unique id=%s and '
-                'executing LIVE', tid, fn_name, original_id[:12], tc_id[-12:])
-
-    if tc_id in claimed_ids:
-        conflicting_id = tc_id
-        tc_id = _mint_fresh_call_id(
-            task, messages, conflicting_id, round_num, used_ids=used_ids)
+            logger.warning('%s', _message)
+    _repaired_id = str(_identity.get('tc_id') or tc_id)
+    if _repaired_id != tc_id:
+        tc_id = _repaired_id
         tc['id'] = tc_id
         if isinstance(round_entry, dict):
             round_entry['toolCallId'] = tc_id
         item = (
             tc, fn_name, tc_id, fn_args, rn, round_entry, parse_error)
-        logger.warning(
-            '[Task %s] duplicate in-batch call_id: %s id=%s reminted as %s '
-            'for an independent response occurrence',
-            tid, fn_name, conflicting_id[:12], tc_id[-12:])
-
+    used_ids.update(
+        str(minted) for minted in (_identity.get('minted_ids') or ()))
     claimed_ids.add(tc_id)
     used_ids.add(tc_id)
     parsed_tcs[item_index] = item
@@ -398,14 +383,16 @@ def _repair_current_tool_call_identity(
 
 def _bounded_tool_env_int(name: str, default: int, minimum: int,
                           maximum: int) -> int:
-    raw = os.environ.get(name, '')
-    try:
-        value = int(raw) if raw else default
-    except (TypeError, ValueError):
-        logger.warning('[ToolPipeline] invalid %s=%r; using %d',
-                       name, raw, default)
-        value = default
-    return max(minimum, min(value, maximum))
+    res = _rust_call('dispatch.bounded_env_int', {
+        'name': name,
+        'raw': os.environ.get(name, ''),
+        'default': default,
+        'minimum': minimum,
+        'maximum': maximum,
+    })
+    if res.get('warning'):
+        logger.warning('%s', res['warning'])
+    return int(res['value'])
 
 
 def _completed_tools_until_cancel(futures, task, deadlines):
@@ -564,15 +551,22 @@ def _record_round_search_evidence(
     task, parsed_tcs, tool_results, tool_verdicts, results: list[str],
 ) -> None:
     """Admit this round's web evidence for the no-prose fallback, in call order."""
+    _items = []
     for _tc, fn_name, tc_id, _args, _rn, round_entry, _parse_error in parsed_tcs:
-        settled = (round_entry or {}).get('toolContent')
-        if (fn_name in SEARCH_EVIDENCE_TOOLS
-                and tool_results.get(tc_id, (None, False))[1]
-                and not tool_verdicts.get(tc_id)
-                and isinstance(settled, str)
-                and round_entry.get('status') == 'done'):
-            with _tool_receipt_lock(task):
-                _append_search_result_text(results, settled)
+        _settled = (round_entry or {}).get('toolContent')
+        _items.append({
+            'fn_name': fn_name,
+            'is_search': bool(tool_results.get(tc_id, (None, False))[1]),
+            'verdict': str(tool_verdicts.get(tc_id) or ''),
+            'status': str((round_entry or {}).get('status') or ''),
+            'tool_content': _settled if isinstance(_settled, str) else None,
+        })
+    _texts = _rust_call(
+        'dispatch.collect_search_evidence_texts', {'items': _items})
+    if _texts:
+        with _tool_receipt_lock(task):
+            for _text in _texts:
+                _append_search_result_text(results, str(_text))
 
 
 def bounded_search_results_text(
@@ -988,39 +982,42 @@ def _settle_tool_result(
         tool_content = clamp_tool_result_text(
             fn_name, tool_content, tc_id=tc_id, conv_id=_conv_id_hc)
 
-    # Sync the budgeted/offloaded form back into the dedup cache.
-    # The cache entry was populated with the PRE-budget content (the
-    # parallel-phase writer / the streaming prefetch injector), while
-    # budgeting above only rewrote the local message copy. Left unsynced, the
-    # full result (e.g. a 680 KB web_search dump) stays pinned in the live task
-    # and is replayed verbatim on a later dedup hit, re-flooding context with
-    # content the offloader had already spilled to disk. Rewrite content[0]
-    # to the budgeted string, preserving the rest of
-    # the entry (is_search / source / display / engine_breakdown / vertical)
-    # so the rich UI-replay path is unchanged. Producer sidecars in slots 8–9
-    # are consumed here: the cache then owns the final internal envelope and
-    # must not retain a second preview/omission representation.
+    # Producer cache-entry sync eligibility & [:6] tail trim. The decision is
+    # the Rust cache-sync planner's; this lane owns the expected-entry write.
+    _producer_cached_chars = None
+    _producer_has_projection = False
+    _producer_has_metadata = False
     if (captured_result.execution_status == 'ok'
-            and isinstance(tool_content, str) and fn_name in idempotent_tools):
-        _cached_entry = _producer_cache_entry
-        if (_cached_entry is not None
-                and isinstance(_cached_entry, (tuple, list))
-                and len(_cached_entry) >= 1
-                and isinstance(_cached_entry[0], str)):
-            _cached_projection = _cache_entry_projection_items(_cached_entry)
-            _cached_producer_metadata = _cache_entry_producer_metadata(
-                _cached_entry)
-            if (len(_cached_entry[0]) > len(tool_content)
-                    or _cached_projection is not None
-                    or _cached_producer_metadata is not None):
-                _cache_tail = tuple(_cached_entry)[1:]
-                if (_cached_projection is not None
-                        or _cached_producer_metadata is not None):
-                    _cache_tail = _cache_tail[:6]
-                _store_tool_result_cache_entry(
-                    task, _sync_key, (tool_content, *_cache_tail),
-                    generation=getattr(_cached_entry, 'generation', None),
-                    expected_entry=_cached_entry)
+            and isinstance(tool_content, str)
+            and fn_name in idempotent_tools
+            and isinstance(_producer_cache_entry, (tuple, list))
+            and len(_producer_cache_entry) >= 1
+            and isinstance(_producer_cache_entry[0], str)):
+        _producer_cached_chars = len(_producer_cache_entry[0])
+        _producer_has_projection = (
+            _cache_entry_projection_items(_producer_cache_entry) is not None)
+        _producer_has_metadata = (
+            _cache_entry_producer_metadata(_producer_cache_entry) is not None)
+    _cache_sync = _rust_call('dispatch.plan_cache_sync', {
+        'execution_status': str(captured_result.execution_status or 'ok'),
+        'tool_content_is_str': isinstance(tool_content, str),
+        'is_idempotent': fn_name in idempotent_tools,
+        'producer_cached_chars': _producer_cached_chars,
+        'producer_has_projection': _producer_has_projection,
+        'producer_has_metadata': _producer_has_metadata,
+        'budgeted_content_chars': (
+            len(tool_content) if isinstance(tool_content, str) else 0),
+    })
+    if (_cache_sync.get('sync_cache_entry')
+            and _sync_key is not None
+            and _producer_cache_entry is not None):
+        _cache_tail = tuple(_producer_cache_entry)[1:]
+        if _cache_sync.get('cache_trim_tail_to_6'):
+            _cache_tail = _cache_tail[:6]
+        _store_tool_result_cache_entry(
+            task, _sync_key, (tool_content, *_cache_tail),
+            generation=getattr(_producer_cache_entry, 'generation', None),
+            expected_entry=_producer_cache_entry)
 
     # The canonical V2 envelope is server-owned evidence. Keep it only through
     # the current round's aggregate-budget pass, and place the sparse projection
@@ -1044,157 +1041,89 @@ def _settle_tool_result(
         if pending_envelopes is not None:
             pending_envelopes[tc_id] = internal_envelope
 
-    # Stamp semantic compaction against the model-visible value, not against
-    # the larger server envelope that never enters provider context. The L0
-    # stamp claims the model never saw the full result, so it requires real
-    # withholding: a truncated V2 envelope (bounded preview / artifactRef
-    # recovery), or any shrink in the legacy/clamp lanes, which only shrink
-    # by replacing content with a placeholder. A complete V2 "ok" envelope
-    # merely re-serializes a structured result (sorted keys, tight
-    # separators); that can shrink chars while losing nothing, and stamping
-    # it renders a false COMPACTED pill. An unparseable envelope
-    # (evidence is None) means the hard clamp mangled it — real loss.
-    _l0_withheld_content = (not _uses_v2_result_contract
-                            or tool_result_evidence is None
-                            or bool(tool_result_evidence.get('truncated')))
-    if (round_entry
-            and isinstance(tool_content, str)
-            and _l0_pre_chars > len(tool_content)
-            and _l0_withheld_content):
-        round_entry['compactionLayer'] = 'L0'
-        round_entry['compactedFromChars'] = _l0_pre_chars
-        round_entry['compactedToChars'] = len(tool_content)
+    # Settlement projection is owned by the Rust planner: terminal status,
+    # L0 stamp, timing, tool_complete fields and cache-sync policy all derive
+    # from the values computed above. This function keeps the side effects
+    # (events, cache mutation, receipts, working sources).
+    if isinstance(tool_content, str):
+        tc_content_str = tool_content
+    else:
+        tc_content_str = json.dumps(tool_content, ensure_ascii=False)
+    _tc_tokens = _safe_count_tokens(
+        tc_content_str, model=task.get('model', '') if task else '')
+    _settlement_row = None
+    if isinstance(round_entry, dict):
+        _settlement_row = {
+            key: round_entry.get(key)
+            for key in (
+                'status', 'tStart', 'tEnd', 'inspectorRef',
+                'toolModelContent', 'rawToolTokens', 'compactionLayer',
+                'compactedFromChars', 'compactedToChars',
+            )
+            if key in round_entry
+        }
+    _settlement = _rust_call('dispatch.plan_tool_settlement', {
+        'fn_name': fn_name,
+        'tc_id': tc_id,
+        'fn_args': fn_args,
+        'rn': rn,
+        'round_entry': _settlement_row,
+        'round_entry_truthy': bool(round_entry),
+        'execution_status': str(captured_result.execution_status or 'ok'),
+        'terminal_status': terminal_status,
+        'tool_content_is_str': isinstance(tool_content, str),
+        'tc_content_str': tc_content_str,
+        'l0_pre_chars': _l0_pre_chars,
+        'uses_v2_result_contract': _uses_v2_result_contract,
+        'tool_result_evidence': tool_result_evidence,
+        'tc_tokens': _tc_tokens,
+        'now_ms': task_execution_time_ms(task),
+        'transient_runtime': bool(task.get('_transientRuntime')),
+        'stopped_by_restart_or_fence': _stopped_by_restart_or_fence(task),
+    })
+    _round_patches = _settlement.get('round_patches') or {}
+    if _round_patches and isinstance(round_entry, dict):
+        round_entry.update(_round_patches)
 
-    # Successful settlement is terminal even when the display adapter emits
-    # no result cards. Otherwise the task-end sweep mislabels a returned tool
-    # as aborted. Explicit refusal/failure/interruption verdicts stay intact.
-    if round_entry is not None:
-        if terminal_status:
-            round_entry['status'] = terminal_status
-        elif round_entry.get('status') in ('queued', 'searching', 'executing'):
-            round_entry['status'] = 'done'
+    # ``spawn_agents`` can finish an entire fast wave before its returned
+    # handle reaches this round. Completion callbacks then had nowhere to
+    # attach their snapshot (no live handle match and no durable round
+    # yet), leaving history with the "details were not persisted" shell.
+    # Settlement is the first guaranteed handle-readable boundary: repair
+    # the exact round from the still-authoritative active session. The
+    # snapshot helper is monotonic/idempotent, so a callback that already
+    # won remains untouched.
+    if fn_name == 'spawn_agents' and round_entry is not None:
+        from lib.swarm.snapshot import (
+            reconcile_spawn_round_from_active_session,
+        )
+        reconcile_spawn_round_from_active_session(task, round_entry)
+    if isinstance(tool_content, str):
+        remember_full_result(
+            task,
+            tool_name=fn_name,
+            arguments=fn_args,
+            tool_call_id=tc_id,
+            projection=unchanged_projection,
+            final_model_content=tool_content,
+            result_evidence=tool_result_evidence,
+            enabled=unchanged_enabled,
+            final_model_tokens=_tc_tokens,
+        )
 
-    # Emit tool_complete AFTER budgeting so that toolContent
-    #   reflects the ACTUAL content given to the model (budgeted/
-    #   persisted form).  Preview must show what the model sees.
+    # Emit tool_complete AFTER budgeting so that toolContent reflects the
+    # ACTUAL content given to the model (budgeted/persisted form).
     try:
-        if isinstance(tool_content, str):
-            tc_content_str = tool_content
-        else:
-            tc_content_str = json.dumps(tool_content, ensure_ascii=False)
-        # L0/V2 and the hard result ceiling already bound this value. A second
-        # display-only truncation here would make Continue replay different
-        # bytes from the content just returned to the model.
-
-        # Persist toolContent on round_entry so checkpoint writes
-        #   it to DB.  Without this, crash-recovery loses tool
-        #   context and Continue rolls back ALL tool rounds
-        #   (toolContent == null → incomplete).
-        if round_entry:
-            round_entry['toolContent'] = tc_content_str
-            if _stopped_by_restart_or_fence(task):
-                # The model never reads a result settled after this stop; a
-                # resume may drop a repeatable cut batch (restart_effect_class).
-                from lib.tools.restart_effect_class import RESTART_CUT_FIELD
-                round_entry[RESTART_CUT_FIELD] = True
-            if tool_result_evidence is not None:
-                round_entry['toolResultEvidence'] = dict(
-                    tool_result_evidence)
-
-        # ``spawn_agents`` can finish an entire fast wave before its returned
-        # handle reaches this round. Completion callbacks then had nowhere to
-        # attach their snapshot (no live handle match and no durable round
-        # yet), leaving history with the "details were not persisted" shell.
-        # Settlement is the first guaranteed handle-readable boundary: repair
-        # the exact round from the still-authoritative active session. The
-        # snapshot helper is monotonic/idempotent, so a callback that already
-        # won remains untouched.
-        if fn_name == 'spawn_agents' and round_entry is not None:
-            from lib.swarm.snapshot import (
-                reconcile_spawn_round_from_active_session,
-            )
-            reconcile_spawn_round_from_active_session(task, round_entry)
-        # Per-tool token count: gives the frontend an accurate
-        # measure of the cost the model actually pays for this
-        # result. Falls back to 0 on backend failure; the
-        # frontend then renders chars instead.
-        _tc_tokens = _safe_count_tokens(tc_content_str,
-                                        model=task.get('model', '') if task else '')
-        if round_entry and _tc_tokens > 0:
-            round_entry['toolTokens'] = _tc_tokens
-        if isinstance(tool_content, str):
-            remember_full_result(
-                task,
-                tool_name=fn_name,
-                arguments=fn_args,
-                tool_call_id=tc_id,
-                projection=unchanged_projection,
-                final_model_content=tool_content,
-                result_evidence=tool_result_evidence,
-                enabled=unchanged_enabled,
-                final_model_tokens=_tc_tokens,
-            )
-
-        # Timing: carry the round's own clocks onto the terminal frame so the
-        # row stays self-describing on a cold replay that never saw the
-        # tool_start (see _finalize_tool_round for the same contract).
-        #
-        # Write them back onto the round. Stamping only the event is not enough:
-        #   cold projections ship the whole ``toolRounds`` objects, so a lane
-        #   that settled here without writing back
-        #   left its round with a tStart and NO tEnd — the execution segment
-        #   unresolvable exactly on the recovery paths a user takes when
-        #   investigating a slow turn (and for any client with no SSE at all).
-        #   ``or task_execution_time_ms(task)`` is load-bearing in the other direction: a round that
-        #   already went through ``_finalize_tool_round`` carries the REAL
-        #   completion instant, and overwriting it with a later "now" would
-        #   silently shrink a slow tool's measured duration toward zero.
-        _t_start = (round_entry or {}).get('tStart')
-        _t_end = (round_entry or {}).get('tEnd') or task_execution_time_ms(task)
-        if _t_start is None:
-            _t_start = _t_end
-        if round_entry is not None:
-            round_entry['tStart'] = _t_start
-            round_entry['tEnd'] = _t_end
-
         _evt = build_event(
             EventType.TOOL_COMPLETE,
-            roundNum=rn,
-            toolCallId=tc_id,
-            toolName=fn_name,
-            toolContent=tc_content_str,
-            tStart=_t_start,
-            tEnd=_t_end,
-        )
-        if isinstance((round_entry or {}).get('inspectorRef'), dict):
-            _evt['inspectorRef'] = dict(round_entry['inspectorRef'])
-        if tool_result_evidence is not None:
-            _evt['toolResultEvidence'] = dict(tool_result_evidence)
-        if ((round_entry or {}).get('toolModelContent') is not None
+            **dict(_settlement.get('tool_complete_event') or {}))
+        if (isinstance(round_entry, dict)
+                and round_entry.get('toolModelContent') is not None
                 and not task.get('_transientRuntime')):
             _evt['toolModelContent'] = round_entry['toolModelContent']
-        # Terminal verdict (). A lane that never executed the tool
-        #   settles with a NON-SUCCESS verdict. Stamp it on the round so the
-        #   spinner stops NOW instead of at the end-of-task dangling sweep, and
-        #   carry it on the wire so the client does not promote it to 'done' —
-        #   rendering a refused write as applied is strictly worse than the
-        #   latency this settle removes.
-        _status = terminal_status or (round_entry or {}).get('status')
-        if terminal_status and round_entry is not None:
-            round_entry['status'] = terminal_status
-        if _status and _status not in ('done', 'queued', 'searching', 'executing'):
-            _evt['status'] = _status
         _rejection = tool_rejection_descriptor(round_entry)
         if _rejection is not None:
             stamp_tool_rejection(_evt, _rejection)
-        if _tc_tokens > 0:
-            _evt['toolTokens'] = _tc_tokens
-        if round_entry and round_entry.get('compactionLayer'):
-            _evt['compactionLayer'] = round_entry['compactionLayer']
-            _evt['compactedFromChars'] = round_entry.get('compactedFromChars')
-            _evt['compactedToChars'] = round_entry.get('compactedToChars')
-            if round_entry.get('rawToolTokens'):
-                _evt['rawToolTokens'] = round_entry['rawToolTokens']
         append_event(task, _evt)
     except Exception as e:
         logger.warning(
@@ -1208,11 +1137,8 @@ def _settle_tool_result(
         logger.debug('[WorkingSource] Unavailable scope or invalid canonical text; no source issued', exc_info=True)
 
     _settled[tc_id] = tool_content
-    _store_tool_call_id_receipt(task, tc_id, {
-        'signature': _call_id_signature(fn_name, fn_args),
-        'name': fn_name,
-        'status': terminal_status or (round_entry or {}).get('status') or 'done',
-    })
+    _store_tool_call_id_receipt(
+        task, tc_id, dict(_settlement.get('call_id_receipt') or {}))
     from lib.tasks_pkg.tool_call_outcome import audit_round_outcome
     audit_round_outcome(
         task, round_entry,
@@ -1250,53 +1176,29 @@ def _prepare_screenshot_replay(task, row, screenshot, model, tool_name, call_id)
         from types import SimpleNamespace
         from lib.tasks_pkg.mcp_result_media import (
             capture_mcp_result_images, task_media_lock)
-        payloads = []
-        for block in blocks:
-            if block.get('type') == 'image_url':
-                header, encoded = block['image_url']['url'].split(',', 1)
-                payloads.append({'mimeType': header[5:].split(';')[0], 'data': encoded})
+        _payload_plan = _rust_call('dispatch.plan_screenshot_replay_projection', {
+            'phase': 'extract_payloads',
+            'blocks': blocks,
+        })
         capture_mcp_result_images(
-            task, SimpleNamespace(image_contents=payloads),
+            task, SimpleNamespace(image_contents=_payload_plan['payloads']),
             source_tool=tool_name, tool_call_id=call_id, reference_field='_toolModelImages')
-        refs = {ref.get('sourceOrdinal'): ref for ref in task.get('_toolModelImages', [])
-                if ref.get('toolCallId') == call_id and ref.get('sourceTool') == tool_name}
-        projected = []
-        live_projected = []
-        ordinal = 0
-        for block in blocks:
-            if block.get('type') != 'image_url':
-                projected.append(block)
-                live_projected.append(block)
-                continue
-            if ordinal in refs:
-                projected.append({'type': 'image_url', 'image_url': {
-                    'url': 'tofu-media:' + refs[ordinal]['attachmentId']}})
-                live_projected.append(block)
-            else:
-                # Retention failure must not blind the active model. A small
-                # inline receipt is the bounded storage-failure fallback;
-                # larger pixels remain available to this call and the next
-                # model-view checkpoint, with an honest cold-replay marker.
-                url = block['image_url']['url']
-                encoded_bytes = (len(url.encode('utf-8')) if len(url) <= _INLINE_MODEL_IMAGE_MAX_BYTES
-                                 else _INLINE_MODEL_IMAGE_MAX_BYTES + 1)
-                with task_media_lock(task):
-                    inline_used = int(task.get('_inlineModelImageBytes') or 0)
-                    if (encoded_bytes <= _INLINE_MODEL_IMAGE_MAX_BYTES
-                            and inline_used + encoded_bytes <= _INLINE_MODEL_IMAGES_PER_TURN_MAX_BYTES):
-                        retain_inline = True
-                        task['_inlineModelImageBytes'] = inline_used + encoded_bytes
-                    else:
-                        retain_inline = False
-                projected.append(block if retain_inline else {'type': 'text', 'text':
-                    '[Image unavailable on cold replay: the source could not be retained.]'})
-                live_projected.append(block)
-            ordinal += 1
-        blocks = projected
-        screenshot['_modelReplayBlocks'] = live_projected
-        screenshot['_modelReplaySources'] = [
-            block['image_url']['url'] for block in projected
-            if block.get('type') == 'image_url' and block['image_url']['url'].startswith('tofu-media:')]
+        with task_media_lock(task):
+            _projection = _rust_call('dispatch.plan_screenshot_replay_projection', {
+                'phase': 'project',
+                'blocks': blocks,
+                'tool_name': tool_name,
+                'call_id': call_id,
+                'tool_model_images': list(task.get('_toolModelImages') or ()),
+                'max_single_bytes': _INLINE_MODEL_IMAGE_MAX_BYTES,
+                'max_turn_bytes': _INLINE_MODEL_IMAGES_PER_TURN_MAX_BYTES,
+                'inline_used_bytes': int(
+                    task.get('_inlineModelImageBytes') or 0),
+            })
+            blocks = _projection['projected']
+            task['_inlineModelImageBytes'] = _projection['inline_used_bytes']
+        screenshot['_modelReplayBlocks'] = _projection['live_projected']
+        screenshot['_modelReplaySources'] = _projection['replay_sources']
     row['toolModelContent'] = blocks
     screenshot.setdefault('_modelReplayBlocks', blocks)
 
@@ -1403,88 +1305,57 @@ def _apply_round_aggregate_budget(
                 round_entry['toolResultEvidence'] = dict(
                     tool_result_evidence)
         _existing_content = message.get('content')
-        _existing_text = _existing_content
-        if isinstance(_existing_content, list):
-            # Multimodal projection: the budget rewrite owns the text part;
-            # compare against it so an unchanged result is a true no-op
-            # (no spurious L0 compaction stamp/event for an image message).
-            _existing_text = next(
-                (block.get('text') for block in reversed(_existing_content)
-                 if isinstance(block, dict) and block.get('type') == 'text'),
-                None)
-        if (new_content == _existing_content
-                or (_existing_text is not None
-                    and new_content == _existing_text)):
+        _content_text = (
+            new_content if isinstance(new_content, str) else str(new_content))
+        _tool_tokens = _safe_count_tokens(
+            _content_text, model=task.get('model', '') if task else '')
+        _agg_plan = _rust_call('dispatch.plan_aggregate_budget_updates', {
+            'phase': 'apply',
+            'tool_call_id': tool_call_id,
+            'tool_name': parsed_call[1] if parsed_call is not None else '',
+            'entry_round_num': parsed_call[4] if parsed_call is not None else 0,
+            'existing_content': _existing_content,
+            'new_content': new_content,
+            # The plan only derives the artifact pointer from this value; the
+            # origin registration below owns the full envelope, so keep the
+            # bridge payload free of a potentially huge duplicate.
+            'new_internal_content': '',
+            'original_chars': original_chars_by_call_id.get(tool_call_id, 0),
+            'tool_tokens': _tool_tokens,
+            'tool_result_evidence': tool_result_evidence,
+        })
+        if not _agg_plan['changed']:
             continue
-        if isinstance(_existing_content, list) and isinstance(new_content, str):
-            # Multimodal projection (retained tofu-media image blocks plus a
-            # text receipt): compact only the text part. The image blocks
-            # remain valid evidence beside the compacted text; dropping them
-            # here would re-blind a vision model the projection just served.
-            _kept_blocks = [block for block in _existing_content
-                            if not (isinstance(block, dict)
-                                    and block.get('type') == 'text')]
-            _kept_blocks.append({'type': 'text', 'text': new_content})
-            message['content'] = _kept_blocks
-            if parsed_call is not None:
-                _mv_row = parsed_call[5]
-                if isinstance(_mv_row, dict) and isinstance(
-                        _mv_row.get('toolModelContent'), list):
-                    import copy as _copy_mv
-                    _mv_row['toolModelContent'] = _copy_mv.deepcopy(
-                        _kept_blocks)
-        else:
-            message['content'] = new_content
+        message['content'] = _agg_plan['message_content']
 
         if parsed_call is not None:
             round_entry = parsed_call[5]
             entry_round_num = parsed_call[4]
             tool_name = parsed_call[1]
             if round_entry:
-                content_text = (
-                    new_content
-                    if isinstance(new_content, str)
-                    else str(new_content)
-                )
-                round_entry['toolContent'] = content_text
-                original_chars = original_chars_by_call_id.get(tool_call_id, 0)
-                compacted_chars = len(content_text)
+                _compacted = _agg_plan['compacted_event']
+                round_entry['toolContent'] = _agg_plan['content_text']
                 round_entry['compactionLayer'] = 'L0'
-                round_entry['compactedFromChars'] = original_chars
-                round_entry['compactedToChars'] = compacted_chars
+                round_entry['compactedFromChars'] = _compacted[
+                    'compactedFromChars']
+                round_entry['compactedToChars'] = _compacted[
+                    'compactedToChars']
+                if (_agg_plan.get('update_tool_model_content')
+                        and isinstance(
+                            round_entry.get('toolModelContent'), list)):
+                    import copy as _copy_mv
+                    round_entry['toolModelContent'] = _copy_mv.deepcopy(
+                        _agg_plan['message_content'])
 
                 # Parse the internal envelope, not the sparse model text.
                 _register_spilled_artifact_origin(
                     task, round_entry, tool_name, new_internal_content)
-                round_entry['toolTokens'] = _safe_count_tokens(
-                    content_text,
-                    model=task.get('model', '') if task else '',
-                )
+                round_entry['toolTokens'] = _tool_tokens
                 try:
                     compacted_event = build_event(
-                        EventType.TOOL_COMPACTED,
-                        roundNum=entry_round_num,
-                        toolCallId=tool_call_id,
-                        toolName=tool_name,
-                        compactionLayer='L0',
-                        compactedFromChars=original_chars,
-                        compactedToChars=compacted_chars,
-                        toolTokens=round_entry.get('toolTokens', 0),
-                        compactedContent=content_text,
-                    )
-                    if tool_result_evidence is not None:
-                        compacted_event['toolResultEvidence'] = dict(
-                            tool_result_evidence)
+                        EventType.TOOL_COMPACTED, **dict(_compacted))
                     append_event(task, compacted_event)
-                    logger.info(
-                        '[L0] tool_compacted emitted: tc_id=%s tool=%s '
-                        'round=%s %dch→%dch (%+.0f%% chars)',
-                        tool_call_id if tool_call_id else '?',
-                        tool_name or '?', entry_round_num,
-                        original_chars, compacted_chars,
-                        (compacted_chars / original_chars - 1) * 100
-                        if original_chars else 0,
-                    )
+                    logger.info('%s', _agg_plan['log_message'])
                 except Exception as event_error:
                     logger.warning(
                         '[L0] tool_compacted SSE emit failed: tc_id=%s '
@@ -1705,117 +1576,89 @@ def _approval_stops_tool_call(
     # Auto, and a browser tool without a durable grant still asks. Only the
     # narrow documented exceptions (navigate/close_tab/research_page, a
     # verification command, or a live domain grant) may demote a confirmation
-    # tool.
-    _demoted_by_exception = False
+    # tool. The Rust policy owner resolves the decision matrix; this lane
+    # gathers the request-owned facts it consumes.
+    _auto_approval_tools: list[str] = []
     if fn_name in confirmation_tools:
         from lib.tools.registry import all_specs
-        if fn_name == 'run_command':
-            from lib.project_mod.command_analysis import (
-                run_command_requires_approval,
-            )
-            _demoted_by_exception = not run_command_requires_approval(
-                fn_args.get('command', ''))
-        elif fn_name.startswith('browser_'):
-            if fn_name in (
-                    'browser_navigate', 'browser_close_tab',
-                    'browser_research_page'):
-                _demoted_by_exception = True
-            else:
-                try:
-                    from lib.browser.access import browser_tool_access
-                    browser_tool_access(
-                        fn_name, fn_args,
-                        owner_user_id=str(task.get('_userId') or ''),
-                        client_id=str(cfg.get('browserClientId') or ''),
-                        cancellation=task.get('abort_event'))
-                    _demoted_by_exception = True
-                except Exception as exc:
-                    logger.debug(
-                        '[ToolPipeline] browser access check keeps approval '
-                        'for %s: %s', fn_name, exc)
-                    _demoted_by_exception = False
-        else:
-            # Registry-declared Auto authority (skills.md trust boundary); undeclared keeps strictest.
-            _demoted_by_exception = any(fn_name in spec.auto_approval_tools for spec in all_specs())
-    if (fn_name in confirmation_tools and auto_apply and not task['aborted']
-            and _demoted_by_exception):
-        from lib.tasks_pkg.tool_dispatch._approval import mint_approval_receipt
-        allowed = any(fn_name in spec.auto_approval_tools for spec in all_specs())
-        if allowed and mint_approval_receipt(
-                task, fn_name, tc_id, fn_args, authority='auto_write_mode'):
-            return False
-    def git_approval_hint(content):
-        if not git_approval_diagnostics:
-            return content
-        return (str(content or '') + '\n[git-guard] Syntax or external execution could not '
-                'be proven ordinary; this is not evidence of a file conflict or '
-                'active writer. Inspect exact Git options and target/index state. '
-                'Unknown/signing forms require the existing approval; do not '
-                'disable protections, force an overwrite or retry unchanged.')
-
-    requires_confirmation = (
-        fn_name in confirmation_tools and not task['aborted'])
-    if requires_confirmation and not attended:
-        reject_content = (
-            f'{fn_name} requires attended human confirmation and was not '
-            'executed in this unattended task.')
-
-        reject_content = git_approval_hint(reject_content)
-        stamp_tool_rejection(
-            round_entry,
-            {'kind': 'confirmation_required', 'tool': fn_name,
-             **({'gitDiagnostics': git_approval_diagnostics} if git_approval_diagnostics else {})},
-            reason=reject_content, retryable=False,
+        if any(fn_name in spec.auto_approval_tools for spec in all_specs()):
+            _auto_approval_tools = [fn_name]
+    _run_cmd_requires_approval = None
+    if fn_name == 'run_command':
+        from lib.project_mod.command_analysis import (
+            run_command_requires_approval,
         )
-        tool_results[tc_id] = (reject_content, False)
+        _run_cmd_requires_approval = bool(run_command_requires_approval(
+            fn_args.get('command', '')))
+    _browser_access_granted = None
+    if (fn_name.startswith('browser_')
+            and fn_name not in (
+                'browser_navigate', 'browser_close_tab',
+                'browser_research_page')
+            and (fn_name in confirmation_tools or fn_name in write_tools)):
+        try:
+            from lib.browser.access import browser_tool_access
+            browser_tool_access(
+                fn_name, fn_args,
+                owner_user_id=str(task.get('_userId') or ''),
+                client_id=str(cfg.get('browserClientId') or ''),
+                cancellation=task.get('abort_event'))
+            _browser_access_granted = True
+        except Exception as exc:
+            logger.debug(
+                '[ToolPipeline] browser access check keeps approval '
+                'for %s: %s', fn_name, exc)
+            _browser_access_granted = False
+    _policy_payload = {
+        'fn_name': fn_name,
+        'confirmation_tools': sorted(confirmation_tools),
+        'write_tools': sorted(write_tools),
+        'auto_approval_tools': _auto_approval_tools,
+        'attended': bool(attended),
+        'auto_apply': bool(auto_apply),
+        'aborted': bool(task.get('aborted')),
+        'round_entry_tool_name': (
+            (round_entry or {}).get('toolName') or ''),
+        'run_command_requires_approval': _run_cmd_requires_approval,
+        'browser_access_granted': _browser_access_granted,
+        'receipt_required': bool(receipt_required),
+        'git_approval_diagnostics': git_approval_diagnostics,
+    }
+    _policy = _rust_call('dispatch.eval_approval_policy', _policy_payload)
+    if _policy['action'] == 'mint_auto_receipt':
+        from lib.tasks_pkg.tool_dispatch._approval import mint_approval_receipt
+        if mint_approval_receipt(
+                task, fn_name, tc_id, fn_args,
+                authority=str(_policy['authority'])):
+            return False
+        # Receipt binding failed: keep the strictest gate.
+        _policy_payload['auto_approval_tools'] = []
+        _policy = _rust_call('dispatch.eval_approval_policy', _policy_payload)
+    if _policy['action'] == 'reject_unattended':
+        _reject_content = str(_policy['reject_content'])
+        stamp_tool_rejection(
+            round_entry, _policy['rejection_descriptor'],
+            reason=_reject_content, retryable=False,
+        )
+        tool_results[tc_id] = (_reject_content, False)
         settle(
             task, fn_name, tc_id, fn_args, rn, round_entry,
-            reject_content, idempotent_tools=idempotent_tools,
+            _reject_content, idempotent_tools=idempotent_tools,
             cache=cache, tid=tid, round_num=round_num,
             terminal_status='rejected',
             internal_result_sink=internal_result_sink,
             settled_results=settled_results, pending_envelopes=pending_envelopes)
         return True
-
-    needs_approval = requires_confirmation or (
-        fn_name in write_tools
-        and attended and not auto_apply and not task['aborted']
-        and not (round_entry and round_entry.get('toolName') == 'code_exec')
-    )
-    if needs_approval and fn_name == 'run_command':
-        from lib.project_mod.command_analysis import (
-            run_command_requires_approval,
-        )
-        needs_approval = run_command_requires_approval(
-            fn_args.get('command', ''))
-
-    if needs_approval and fn_name.startswith('browser_'):
-        if fn_name in (
-                'browser_navigate', 'browser_close_tab',
-                'browser_research_page'):
-            needs_approval = False
-        else:
-            try:
-                from lib.browser.access import browser_tool_access
-                browser_tool_access(
-                    fn_name, fn_args,
-                    owner_user_id=str(task.get('_userId') or ''),
-                    client_id=str(cfg.get('browserClientId') or ''),
-                    cancellation=task.get('abort_event'))
-                needs_approval = False
-            except Exception as exc:
-                logger.debug(
-                    '[ToolPipeline] browser access check requires approval '
-                    'for %s: %s', fn_name, exc)
-                needs_approval = True
-
-    if not needs_approval:
-        if receipt_required:
-            from lib.tasks_pkg.tool_dispatch._approval import mint_approval_receipt
-            if not mint_approval_receipt(task, fn_name, tc_id, fn_args, authority='auto_write_mode'):
+    if _policy['action'] == 'allow':
+        if _policy.get('mint_auto_receipt'):
+            from lib.tasks_pkg.tool_dispatch._approval import (
+                mint_approval_receipt)
+            if not mint_approval_receipt(
+                    task, fn_name, tc_id, fn_args,
+                    authority=str(_policy.get('authority') or 'auto_write_mode')):
                 raise ValueError('Automatic tool policy could not bind its receipt')
         return False
-
+    _mint_receipt = bool(_policy.get('mint_receipt'))
     # Approval delegation: an agent-registered policy (set_approval_delegate)
     # adjudicates before the human gate. Fail-closed by construction:
     #   * never applies to child invocations (no human-interaction port, and
@@ -1833,40 +1676,35 @@ def _approval_stops_tool_call(
             verdict = adjudicate_tool_call(
                 task, fn_name=fn_name, fn_args=fn_args,
                 policy=delegate_policy, model=model)
-            if verdict is not None and verdict.get('approve') is True:
+            _verdict_plan = _rust_call(
+                'dispatch.plan_approval_rejection', {
+                    'kind': 'delegate_verdict',
+                    'fn_name': fn_name,
+                    'tid': tid,
+                    'verdict': verdict,
+                }) if verdict is not None else None
+            _verdict = _verdict_plan or {}
+            if _verdict.get('decision') == 'approve':
                 from lib.tasks_pkg.tool_dispatch._approval import (
                     mint_approval_receipt)
                 if mint_approval_receipt(
                         task, fn_name, tc_id, fn_args,
                         authority='agent_adjudicator'):
                     if round_entry is not None:
-                        round_entry['approvalDelegate'] = {
-                            'decision': 'approved',
-                            'reason': str(verdict.get('reason') or '')[:300],
-                            'authority': 'agent_adjudicator',
-                        }
-                    logger.info(
-                        '[Task %s] %s approved by adjudicator: %s',
-                        tid, fn_name, str(verdict.get('reason'))[:160])
+                        round_entry['approvalDelegate'] = dict(
+                            _verdict['approval_delegate'])
+                    logger.info('%s', _verdict['log_approved'])
                     return False
                 # Receipt binding failed — do not honor the verdict blindly;
                 # fall through to the human gate.
-                logger.warning('[Task %s] adjudicator approve for %s could '
-                               'not bind a receipt — human gate decides',
-                               tid, fn_name)
-            elif verdict is not None and verdict.get('approve') is False:
-                reject_content = (
-                    f'⚠️ Approval delegate denied this {fn_name} call: '
-                    f'{verdict.get("reason") or "denied by policy"}. You may '
-                    'adjust the call to fit the policy, update the policy '
-                    'with set_approval_delegate, or let it reach the human '
-                    'gate by clearing the delegate first.')
+                logger.warning('%s', _verdict['log_bind_failed'])
+            elif _verdict.get('decision') == 'deny':
+                reject_content = str(_verdict['reject_content'])
                 stamp_tool_rejection(
                     round_entry,
-                    {'kind': 'approval_denied', 'tool': fn_name,
-                     'authority': 'agent_adjudicator'},
+                    _verdict['rejection_descriptor'],
                     reason=reject_content,
-                    retryable=True,
+                    retryable=bool(_verdict['retryable']),
                 )
                 tool_results[tc_id] = (reject_content, False)
                 settle(
@@ -1880,17 +1718,22 @@ def _approval_stops_tool_call(
 
     approved, reject_content = _handle_approval(
         task, fn_name, fn_args, rn, round_entry, project_path,
-        round_num, model, cfg=cfg, mint_receipt=requires_confirmation or receipt_required)
+        round_num, model, cfg=cfg, mint_receipt=_mint_receipt)
     if task.get('aborted') or approved:
         # Fall through to the existing post-approval abort settlement.
         return False
 
-    reject_content = git_approval_hint(reject_content)
+    _denial = _rust_call('dispatch.plan_approval_rejection', {
+        'kind': 'human_denied',
+        'fn_name': fn_name,
+        'content': reject_content or '',
+        'git_approval_diagnostics': git_approval_diagnostics,
+    })
+    reject_content = str(_denial['reject_content'])
     stamp_tool_rejection(
         round_entry,
-        {'kind': 'approval_denied', 'tool': fn_name,
-         **({'gitDiagnostics': git_approval_diagnostics} if git_approval_diagnostics else {})},
-        reason=reject_content or 'User rejected the tool call.',
+        _denial['rejection_descriptor'],
+        reason=str(_denial['reason']),
         retryable=True,
     )
     tool_results[tc_id] = (reject_content, False)
@@ -2164,24 +2007,30 @@ def _append_ordered_tool_replay(
                                      if isinstance(tool_content, _TRT) else None)
                     if _gw_canonical is not None:
                         _gw_media_refs = _gw_canonical.media_references()
+            _plan = _rust_call('dispatch.plan_ordered_tool_replay', {
+                'tc_id': tc_id,
+                'caller': (tc.get('caller')
+                           if isinstance(tc.get('caller'), dict) else None),
+                'content': ('' if not _gw_media_refs
+                            else (tool_content if isinstance(tool_content, str)
+                                  else str(tool_content))),
+                'gw_media_refs': list(_gw_media_refs),
+                'has_tool_model_content': bool(
+                    isinstance(round_entry, dict)
+                    and round_entry.get('toolModelContent') is not None),
+                'verdict': tool_verdicts.get(tc_id),
+                'round_status': (round_entry or {}).get('status'),
+            })
+            _tool_msg = _plan['tool_message']
             if _gw_media_refs:
-                import copy as _copy
-                _gw_blocks = [
-                    {'type': 'image_url', 'image_url': {'url': _ref}}
-                    for _ref in _gw_media_refs]
-                _gw_blocks.append(
-                    {'type': 'text', 'text': str(tool_content)})
-                _tool_msg = {'role': 'tool', 'tool_call_id': tc_id,
-                             'content': _gw_blocks,
-                             '_modelImageSources': list(_gw_media_refs)}
                 if (isinstance(round_entry, dict)
-                        and round_entry.get('toolModelContent') is None):
-                    round_entry['toolModelContent'] = _copy.deepcopy(_gw_blocks)
+                        and _plan.get('new_tool_model_content') is not None):
+                    round_entry['toolModelContent'] = _plan[
+                        'new_tool_model_content']
             else:
-                _tool_msg = {'role': 'tool', 'tool_call_id': tc_id,
-                             'content': tool_content}
-            if isinstance(tc.get('caller'), dict):
-                _tool_msg['caller'] = dict(tc['caller'])
+                # Preserve the producer's string subclass (canonical capture)
+                # and any non-string result object unchanged.
+                _tool_msg['content'] = tool_content
             messages.append(_tool_msg)
             _appended_tool_msgs.append(_tool_msg)
 
@@ -2225,85 +2074,63 @@ def _authority_stops_tool_call(
     # policy remains an authority rule even if prompt guidance is ignored.
     _agent_name = _blocked_multi_agent_write(
         tc, fn_name, multi_agent_banned)
+    _authority_payload = {'fn_name': fn_name, 'tid': tid}
     if _agent_name:
-        _blocked = (
-            'Tool call rejected: native Multi-agent subagents are '
-            'read-only. Return the finding to /root; only the root agent '
-            'may request a state-changing action.')
-        stamp_tool_rejection(
-            round_entry,
-            {'kind': 'multi_agent_read_only', 'agent': _agent_name,
-             'tool': fn_name},
-            reason=_blocked, retryable=False,
-        )
+        _authority_payload['blocked_multi_agent'] = _agent_name
+    else:
+        from lib.tasks_pkg.coordinator_policy import coordinator_call_rejection
+        _denial = coordinator_call_rejection(
+            task, fn_name, fn_args, project_path)
+        if _denial:
+            _authority_payload['coordinator_denial'] = _denial
+        else:
+            # ── Delegate Mode orchestration-only guard ──
+            # Assembly already narrowed the root catalog; this lane closes
+            # replayed rounds, gateway batches and any schema that reached
+            # the wire anyway.
+            from lib.tasks_pkg.delegate_mode import delegate_call_rejection
+            _denial = delegate_call_rejection(task, fn_name, fn_args)
+            if _denial:
+                _authority_payload['delegate_denial'] = _denial
+            else:
+                # ── Plan Mode read-only guard ──
+                # The assembly-time wire filter keeps mutating schemas away
+                # from the model, but a call can still reach dispatch (Tool
+                # Search resurfacing, late-discovered MCP tools, a stale
+                # replayed round). Plan Mode's read-only contract is an
+                # authority rule, not a prompt suggestion.
+                from lib.tasks_pkg.manager import task_user_id
+                from lib.tasks_pkg.plan_mode import (
+                    plan_mode_call_allowed, plan_mode_rejection)
+                if (plan_mode and not plan_mode_call_allowed(
+                        fn_name, fn_args, write_tools,
+                        owner_user_id=task_user_id(task))):
+                    _authority_payload['plan_mode_denial'] = (
+                        plan_mode_rejection(fn_name))
+    _authority = _rust_call(
+        'dispatch.plan_authority_rejection', _authority_payload)
+    if not _authority.get('stopped'):
+        return False
+    _blocked = str(_authority['content'])
+    stamp_tool_rejection(
+        round_entry, _authority['descriptor'],
+        reason=_blocked, retryable=bool(_authority.get('retryable')))
+    if _authority.get('audit_outcome'):
         from lib.tasks_pkg.tool_call_outcome import audit_round_outcome
         audit_round_outcome(task, round_entry, status='rejected')
-        tool_results[tc_id] = (_blocked, False)
-        tool_verdicts[tc_id] = 'rejected'
-        settle_current(
-            task, fn_name, tc_id, fn_args, rn, round_entry, _blocked,
-            idempotent_tools=idempotent_tools, cache=cache, tid=tid,
-            round_num=round_num, terminal_status='rejected')
-        logger.warning('[Task %s] Rejected Multi-agent subagent write: '
-                       'agent=%s tool=%s', tid, _agent_name, fn_name)
-        return True
-
-    from lib.tasks_pkg.coordinator_policy import coordinator_call_rejection
-    coordinator_denial = coordinator_call_rejection(task, fn_name, fn_args, project_path)
-    if coordinator_denial:
-        stamp_tool_rejection(round_entry,
-            {'kind': 'coordinator_dispatch_only', 'tool': fn_name},
-            reason=coordinator_denial, retryable=False)
-        tool_results[tc_id] = (coordinator_denial, False)
-        tool_verdicts[tc_id] = 'rejected'
-        settle_current(task, fn_name, tc_id, fn_args, rn, round_entry, coordinator_denial,
-            idempotent_tools=idempotent_tools, cache=cache, tid=tid,
-            round_num=round_num, terminal_status='rejected')
-        return True
-
-    # ── Delegate Mode orchestration-only guard ──
-    # Assembly already narrowed the root catalog; this lane closes replayed
-    # rounds, gateway batches and any schema that reached the wire anyway.
-    from lib.tasks_pkg.delegate_mode import delegate_call_rejection
-    delegate_denial = delegate_call_rejection(task, fn_name, fn_args)
-    if delegate_denial:
-        stamp_tool_rejection(round_entry,
-            {'kind': 'delegate_orchestration_only', 'tool': fn_name},
-            reason=delegate_denial, retryable=False)
-        tool_results[tc_id] = (delegate_denial, False)
-        tool_verdicts[tc_id] = 'rejected'
-        settle_current(task, fn_name, tc_id, fn_args, rn, round_entry, delegate_denial,
-            idempotent_tools=idempotent_tools, cache=cache, tid=tid,
-            round_num=round_num, terminal_status='rejected')
-        return True
-
-    # ── Plan Mode read-only guard ──
-    # The assembly-time wire filter keeps mutating schemas away from the
-    # model, but a call can still reach dispatch (Tool Search resurfacing,
-    # late-discovered MCP tools, caller-supplied tools=[...], a stale
-    # replayed round). Reject it with a model-visible error — Plan Mode's
-    # read-only contract is an authority rule, not a prompt suggestion.
-    from lib.tasks_pkg.manager import task_user_id
-    from lib.tasks_pkg.plan_mode import plan_mode_call_allowed, plan_mode_rejection
-    if (plan_mode
-            and not plan_mode_call_allowed(fn_name, fn_args, write_tools,
-                                           owner_user_id=task_user_id(task))):
-        _blocked = plan_mode_rejection(fn_name)
-        stamp_tool_rejection(
-            round_entry,
-            {'kind': 'plan_mode_read_only', 'tool': fn_name},
-            reason=_blocked, retryable=False,
-        )
-        tool_results[tc_id] = (_blocked, False)
-        tool_verdicts[tc_id] = 'rejected'
-        settle_current(
-            task, fn_name, tc_id, fn_args, rn, round_entry, _blocked,
-            idempotent_tools=idempotent_tools, cache=cache, tid=tid,
-            round_num=round_num, terminal_status='rejected')
-        logger.info('[Task %s] Plan Mode rejected mutating tool call: %s',
-                    tid, fn_name)
-        return True
-    return False
+    tool_results[tc_id] = (_blocked, False)
+    tool_verdicts[tc_id] = 'rejected'
+    settle_current(
+        task, fn_name, tc_id, fn_args, rn, round_entry, _blocked,
+        idempotent_tools=idempotent_tools, cache=cache, tid=tid,
+        round_num=round_num, terminal_status='rejected')
+    _log_message = _authority.get('log_message')
+    if _log_message:
+        if _authority.get('log_level') == 'warning':
+            logger.warning('%s', _log_message)
+        else:
+            logger.info('%s', _log_message)
+    return True
 
 
 def _emit_post_tool_snapshot(
@@ -2380,41 +2207,35 @@ def _settle_parse_rejection(
 ):
     """Settle parser and contract rejections with their canonical event metadata."""
     tc, fn_name, tc_id, fn_args, rn, round_entry, _parse_err = item
+    _parse_plan = None
     if round_entry:
+        _parse_plan = _rust_call('dispatch.plan_parse_and_hook_rejection', {
+            'lane': 'parse_rejection',
+            'fn_name': fn_name,
+            'rn': rn,
+            'round_entry': round_entry,
+            'parse_err': _parse_err,
+        })
         _rejected = tool_rejection_descriptor(round_entry)
-        _contract_error = round_entry.get('_contractError')
-        _err_meta = {'type': 'error', 'content': _parse_err,
-                     'toolName': fn_name}
-        if _rejected or _contract_error:
+        _err_meta = _parse_plan['err_meta']
+        if _rejected:
+            stamp_tool_rejection(
+                _err_meta, _rejected,
+                legacy_result_alias=True,
+            )
+        if _parse_plan['use_rejected_event']:
             # Keep the distinct 'rejected' status (don't let
             # _finalize_tool_round flip it to 'done') and carry the
             # typed descriptor onto result meta + event so the
             # frontend cannot project a refused call as completed.
-            if _rejected:
-                stamp_tool_rejection(
-                    _err_meta, _rejected,
-                    legacy_result_alias=True,
-                )
-            if _contract_error:
-                _err_meta['contractError'] = _contract_error
             round_entry['results'] = [_err_meta]
             round_entry['status'] = 'rejected'
             _event = build_event(
                 EventType.TOOL_RESULT,
-                roundNum=rn,
-                toolCallId=round_entry.get('toolCallId', ''),
-                toolName=fn_name,
-                query=round_entry.get('query', fn_name),
                 results=[_err_meta],
-                status='rejected',
-            )
-            for key in ('taskId', 'attemptId', 'llmRound'):
-                if round_entry.get(key) is not None:
-                    _event[key] = round_entry[key]
+                **dict(_parse_plan['event_fields'] or {}))
             if _rejected:
                 stamp_tool_rejection(_event, _rejected)
-            if _contract_error:
-                _event['_contractError'] = _contract_error
             append_event(task, _event)
             from lib.tasks_pkg.tool_call_outcome import (
                 audit_round_outcome)
@@ -2423,7 +2244,7 @@ def _settle_parse_rejection(
             _finalize_tool_round(
                 task, rn, round_entry,
                 [_err_meta],
-                query_override=round_entry.get('query', fn_name),
+                query_override=_parse_plan['query_override'],
             )
     tool_results[tc_id] = (_parse_err, False)
     # Settle NOW (). This tool never ran, so the round is
@@ -2449,17 +2270,24 @@ def _pre_hook_stops_tool_call(
     if _hook_result and _hook_result.action == 'block':
         logger.info('[Task %s] Pre-hook BLOCKED tool %s: %s',
                     tid, fn_name, _hook_result.message)
-        _blocked_content = f'Tool blocked by pre-execution hook: {_hook_result.message}'
-        # Surface the hook's recovery guidance to the model so a block is
-        # an ACTIONABLE redirect (what was refused + how to proceed safely)
-        # rather than a dead-end the loop can't recover from.
-        _recovery = getattr(_hook_result, 'additional_context', '') or ''
-        if _recovery:
-            _blocked_content = f'{_blocked_content}\n\n{_recovery}'
+        # The Rust planner owns the blocked result text, descriptor, the
+        # purpose-built run_command/code_exec terminal meta and the wire event
+        # fields; this lane only publishes them.
+        _hook_plan = _rust_call('dispatch.plan_parse_and_hook_rejection', {
+            'lane': 'pre_hook_block',
+            'fn_name': fn_name,
+            'fn_args': fn_args,
+            'rn': rn,
+            'round_entry': round_entry,
+            'hook_message': str(_hook_result.message),
+            'additional_context': str(
+                getattr(_hook_result, 'additional_context', '') or ''),
+        })
+        _blocked_content = str(_hook_plan['blocked_content'])
         _hook_rejection = stamp_tool_rejection(
-            round_entry,
-            {'kind': 'pre_execution_hook', 'tool': fn_name},
-            reason=_blocked_content, retryable=bool(_recovery),
+            round_entry, _hook_plan['descriptor'],
+            reason=_blocked_content,
+            retryable=bool(_hook_plan['retryable']),
         )
         tool_results[tc_id] = (_blocked_content, False)
         # Settle the round NOW. Without this the round stays in its
@@ -2471,43 +2299,19 @@ def _pre_hook_stops_tool_call(
         #   past it. Emit a terminal 'rejected' result exactly like the
         #   parse-error / hallucinated-tool branch above.
         if round_entry is not None:
-            _block_meta = {
-                'type': 'error',
-                'content': _blocked_content,
-                'toolName': fn_name,
-                'source': 'Blocked',
-                'snippet': _hook_result.message,
-                'badge': 'blocked',
-            }
+            _block_meta = _hook_plan['block_meta']
             stamp_tool_rejection(
                 _block_meta, _hook_rejection,
                 legacy_result_alias=True,
             )
-            # For run_command / code_exec, shape the meta so the frontend's
-            # purpose-built "not run" terminal card renders it (⊘ blocked +
-            # inline reason) — that renderer keys on meta.command / notRun.
-            # A generic error meta would fall through to a plain error line.
-            if fn_name in ('run_command', 'code_exec'):
-                _block_meta['command'] = fn_args.get('command') or round_entry.get('query') or ''
-                _block_meta['notRun'] = True
-                _block_meta['exitCode'] = 'not-run'
-                _block_meta['reason'] = _blocked_content
             round_entry['results'] = [_block_meta]
             round_entry['status'] = 'rejected'
             round_entry['toolContent'] = _blocked_content
             try:
                 _block_event = build_event(
                     EventType.TOOL_RESULT,
-                    roundNum=rn,
-                    toolCallId=round_entry.get('toolCallId', ''),
-                    toolName=fn_name,
-                    query=round_entry.get('query', fn_name),
                     results=[_block_meta],
-                    status='rejected',
-                )
-                for key in ('taskId', 'attemptId', 'llmRound'):
-                    if round_entry.get(key) is not None:
-                        _block_event[key] = round_entry[key]
+                    **dict(_hook_plan['event_fields'] or {}))
                 stamp_tool_rejection(_block_event, _hook_rejection)
                 append_event(task, _block_event)
             except Exception as _blk_ev:
@@ -2633,21 +2437,15 @@ def _publish_admitted_gateway_siblings(task, round_num, parsed_tcs, admitted) ->
         if name not in GATEWAY_TOOL_NAMES])
 
 
-def _unbounded_call(name, arguments, write_tools) -> bool:
-    return (name in write_tools or name in _ORDERED_STATE_TOOLS
-            or _is_exempt_wait(name, arguments))
-
-
 def _unbounded_occurrence(name, arguments, write_tools) -> bool:
     """Whether an occurrence keeps no collection deadline.
 
     An ``execute_tools`` carrier of an unbounded call is unbounded too: it
     cannot return before that child, so a ceiling would only report the
     still-running child effect as unknown (integration_checkpoint under host
-    load, 2026-11-10).
+    load, 2026-11-10). The decision matrix lives in the Rust dispatcher owner;
+    this wrapper only normalizes the gateway payload it consumes.
     """
-    if _unbounded_call(name, arguments, write_tools):
-        return True
     calls = arguments.get('calls') if name == EXECUTE_TOOLS_NAME else None
     if name == EXECUTE_NAME:
         from lib.tools.gateway import normalize_unified_execute_payload
@@ -2655,11 +2453,23 @@ def _unbounded_occurrence(name, arguments, write_tools) -> bool:
             calls = normalize_unified_execute_payload(arguments).get('calls')
         except ValueError:
             calls = None
-    return isinstance(calls, list) and any(
-        isinstance(call, dict) and _unbounded_call(
-            str(call.get('name') or ''),
-            call['arguments'] if isinstance(call.get('arguments'), dict) else {}, write_tools)
-        for call in calls)
+    child_calls = []
+    for call in calls or ():
+        if not isinstance(call, dict):
+            continue
+        child_name = str(call.get('name') or '')
+        child_args = (call['arguments']
+                      if isinstance(call.get('arguments'), dict) else {})
+        child_calls.append({
+            'name': child_name,
+            'is_exempt_wait': bool(_is_exempt_wait(child_name, child_args)),
+        })
+    return bool(_rust_call('dispatch.is_unbounded_occurrence', {
+        'name': name,
+        'write_tools': sorted(write_tools),
+        'is_exempt_wait': bool(_is_exempt_wait(name, arguments or {})),
+        'calls': child_calls,
+    }))
 
 
 def _declared_parallel_names(task, cfg, write_tools, confirmation_tools):

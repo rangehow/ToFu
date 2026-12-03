@@ -152,6 +152,7 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
 
         // ── pipeline_plan.rs ──
         "dispatch.plan_tool_settlement"
+        | "dispatch.plan_cache_sync"
         | "dispatch.eval_approval_policy"
         | "dispatch.plan_approval_rejection"
         | "dispatch.plan_aggregate_budget_updates"

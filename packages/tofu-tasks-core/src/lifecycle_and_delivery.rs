@@ -139,6 +139,10 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
         "lifecycle_and_delivery.streaming_match_announced_orphans" => {
             streaming_match_announced_orphans(payload)
         }
+        "lifecycle_and_delivery.streaming_prefetch_plan" => streaming_prefetch_plan(payload),
+        "lifecycle_and_delivery.streaming_callback_identity_plan" => {
+            streaming_callback_identity_plan(payload)
+        }
         "lifecycle_and_delivery.streaming_fetch_metadata" => streaming_fetch_metadata(payload),
         // ── Workspace delivery ──
         "lifecycle_and_delivery.workspace_task_outcome" => workspace_task_outcome(payload),
@@ -2402,8 +2406,101 @@ fn streaming_match_announced_orphans(payload: &Value) -> RpcResult<Value> {
     Ok(json!({"orphan_ids": orphan_ids}))
 }
 
-fn streaming_fetch_metadata(payload: &Value) -> RpcResult<Value> {
-    let truncated = payload
+/// Which read-only calls may be executed before the provider response ends.
+///
+/// This is the single admission policy the streaming executor consults: a
+/// speculative call is submitted only when its contract allows prefetch, the
+/// tool is concurrency-safe, both speculative hook and admission fences pass,
+/// the source is not bound/remote, and a concrete target exists.
+fn streaming_prefetch_plan(payload: &Value) -> RpcResult<Value> {
+    const STREAMABLE_TOOLS: [&str; 7] = [
+        "read_files",
+        "search_files",
+        "grep_search",
+        "find_files",
+        "list_dir",
+        "web_search",
+        "fetch_url",
+    ];
+    const PROJECT_READ_TOOLS: [&str; 5] = [
+        "read_files",
+        "search_files",
+        "grep_search",
+        "find_files",
+        "list_dir",
+    ];
+    let fn_name = payload.get("fn_name").and_then(Value::as_str).unwrap_or("");
+    let flag = |key: &str| {
+        payload
+            .get(key)
+            .map(is_truthy)
+            .unwrap_or(false)
+    };
+    let bind_sources = fn_name == "read_files" && flag("bind_sources");
+    let remote_project = PROJECT_READ_TOOLS.contains(&fn_name) && flag("remote_project");
+    let prefetch = flag("contract_allows_prefetch")
+        && STREAMABLE_TOOLS.contains(&fn_name)
+        && flag("has_arguments")
+        && flag("speculative_pre_hooks_safe")
+        && flag("speculative_admission_safe")
+        && !bind_sources
+        && !remote_project
+        && flag("has_executable_target");
+    Ok(json!({ "prefetch": prefetch }))
+}
+
+/// Duplicate/conflict policy for one callback-visible streaming occurrence.
+fn streaming_callback_identity_plan(payload: &Value) -> RpcResult<Value> {
+    let tc_id = payload.get("tc_id").and_then(Value::as_str).unwrap_or("");
+    let round_num = payload
+        .get("round_num")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let signature = payload
+        .get("occurrence_signature")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let announced = payload
+        .get("announced_signatures")
+        .and_then(Value::as_object);
+    let claimed: HashSet<String> = payload
+        .get("claimed_ids")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let action = if announced.is_some_and(|m| m.contains_key(tc_id)) {
+        let prior = announced
+            .and_then(|m| m.get(tc_id))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if prior == signature {
+            "ignore_duplicate"
+        } else {
+            "remint_conflict"
+        }
+    } else if claimed.contains(tc_id) {
+        "remint_claimed"
+    } else {
+        "claim"
+    };
+    let id_prefix = match action {
+        "remint_conflict" => format!("stream_r{round_num}"),
+        "remint_claimed" => format!("stream_retry_r{round_num}"),
+        _ => String::new(),
+    };
+    Ok(json!({
+        "action": action,
+        "id_prefix": id_prefix,
+    }))
+}
+
+fn streaming_fetch_metadata(payload: &Value) -> RpcResult<Value> {    let truncated = payload
         .get("source_truncated")
         .map(is_truthy)
         .unwrap_or(false)
@@ -4290,5 +4387,87 @@ mod tests {
             "info"
         );
         assert!(res["plan_restricted_schemas"].get("read_files").is_none());
+    }
+
+    #[test]
+    fn streaming_prefetch_and_callback_identity_plans() {
+        let allow = streaming_prefetch_plan(&json!({
+            "contract_allows_prefetch": true,
+            "fn_name": "read_files",
+            "has_arguments": true,
+            "speculative_pre_hooks_safe": true,
+            "speculative_admission_safe": true,
+            "bind_sources": false,
+            "remote_project": false,
+            "has_executable_target": true,
+        }))
+        .unwrap();
+        assert_eq!(allow["prefetch"], json!(true));
+
+        let remote = streaming_prefetch_plan(&json!({
+            "contract_allows_prefetch": true,
+            "fn_name": "read_files",
+            "has_arguments": true,
+            "speculative_pre_hooks_safe": true,
+            "speculative_admission_safe": true,
+            "remote_project": true,
+            "has_executable_target": true,
+        }))
+        .unwrap();
+        assert_eq!(remote["prefetch"], json!(false));
+
+        let bound = streaming_prefetch_plan(&json!({
+            "contract_allows_prefetch": true,
+            "fn_name": "read_files",
+            "has_arguments": true,
+            "speculative_pre_hooks_safe": true,
+            "speculative_admission_safe": true,
+            "bind_sources": true,
+            "has_executable_target": true,
+        }))
+        .unwrap();
+        assert_eq!(bound["prefetch"], json!(false));
+
+        let new_call = streaming_callback_identity_plan(&json!({
+            "tc_id": "c1",
+            "occurrence_signature": ["a", "b", [1, 2]],
+            "announced_signatures": {},
+            "claimed_ids": [],
+            "round_num": 3,
+        }))
+        .unwrap();
+        assert_eq!(new_call["action"], json!("claim"));
+
+        let duplicate = streaming_callback_identity_plan(&json!({
+            "tc_id": "c1",
+            "occurrence_signature": ["a", "b", [1, 2]],
+            "announced_signatures": {"c1": ["a", "b", [1, 2]]},
+            "claimed_ids": [],
+            "round_num": 3,
+        }))
+        .unwrap();
+        assert_eq!(duplicate["action"], json!("ignore_duplicate"));
+
+        let conflict = streaming_callback_identity_plan(&json!({
+            "tc_id": "c1",
+            "occurrence_signature": ["a", "b", [9]],
+            "announced_signatures": {"c1": ["a", "b", [1, 2]]},
+            "claimed_ids": [],
+            "round_num": 3,
+        }))
+        .unwrap();
+        assert_eq!(conflict["action"], json!("remint_conflict"));
+        assert_eq!(conflict["id_prefix"], json!("stream_r3"));
+
+        let claimed = streaming_callback_identity_plan(&json!({
+            "tc_id": "c1",
+            "occurrence_signature": null,
+            "announced_signatures": {},
+            "claimed_ids": ["c1"],
+            "round_num": 3,
+        }))
+        .unwrap();
+        assert_eq!(claimed["action"], json!("remint_claimed"));
+        assert_eq!(claimed["id_prefix"], json!("stream_retry_r3"));
     }
 }

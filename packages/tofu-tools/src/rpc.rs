@@ -41,6 +41,9 @@ use crate::gateway_schema::{
     source_wire_tool_schema_error, tool_schema_fingerprint, wire_tool_schema_error,
     without_json_schema_annotations, without_schema_annotations, EXECUTE_NAME,
 };
+use crate::javascript_cache::{
+    load as javascript_cache_load, store as javascript_cache_store,
+};
 use crate::hope_queue::{
     applicable_entries as hope_queue_applicable_entries, default_entries as hope_queue_default_entries,
     queues_in_conf as hope_queue_queues_in_conf, refusal as hope_queue_refusal,
@@ -837,6 +840,15 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> ToolsResu
             );
             Ok(json!({"call": call, "error": err}))
         }
+
+        "javascript_cache_load" => Ok(javascript_cache_load(
+            str_arg(payload, "path"),
+            opt_i64_arg(payload, "owner_uid").map(|uid| uid.max(0) as u64),
+        )),
+        "javascript_cache_store" => javascript_cache_store(
+            str_arg(payload, "path"),
+            str_arg(payload, "payload_b64"),
+        ),
 
         "interrupted_file_effect_changes" => Ok(Value::Array(
             interrupted_file_effect_changes(

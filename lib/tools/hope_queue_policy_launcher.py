@@ -1,8 +1,9 @@
 """Install the owner Hope-queue guard ahead of ``hope`` and ``mlp`` on PATH.
 
 The generated directory contains only tiny POSIX launchers. They execute the
-stdlib-only policy helper from ``PinnedHelperSource.path()`` with the Tofu
-interpreter in isolated mode, then exec the real CLI with unchanged arguments.
+frozen policy helper from ``PinnedHelperSource.path()`` with the Tofu
+interpreter in isolated mode, pass the repository root so the helper can reach
+the pure-Rust policy owner, then exec the real CLI with unchanged arguments.
 Policy location and caller project are baked into each launcher, so an agent's
 shell cannot unset them to bypass the check. The real executable is resolved
 against the child's actual PATH (including a project .venv) while excluding

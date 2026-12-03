@@ -38,7 +38,7 @@ def _root_from_argv(argv: list[str]) -> str:
     return ''
 
 
-_ROOT = _root_from_argv(sys.argv)
+_ROOT = _root_from_argv(sys.argv) if __name__ == '__main__' else ''
 if _ROOT and _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 

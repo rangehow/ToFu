@@ -11,9 +11,10 @@
 //! - process lifecycle state ([`lifecycle`]) and a manager boundary
 //!   ([`manager`]) that names the external `tofu-manager` supervisor as the
 //!   restart owner instead of pretending to replace it;
-//! - a resident execution port ([`execution`]) that fails closed with a typed
-//!   `execution_host_unavailable` while `tofu-core-rs` remains an evidence-only
-//!   prototype.
+//! - a resident native execution owner ([`native_execution`],
+//!   `tofu-execution-host`) for `native-turn` start/abort over the
+//!   `tofu-core-rs` agent loop; unsupported execution operations stay typed
+//!   `501`s and never spawn Python.
 //!
 //! The server runs `standalone`: a named `TOFU_FRONT_UPSTREAM` is a typed
 //! configuration error, unclaimed paths are `404`, and nothing proxies to or
@@ -21,8 +22,9 @@
 //! [`server::run_check`].
 //!
 //! Known gaps are recorded in `docs/ARCHITECTURE.md`, "Rust-only server
-//! composition": resident task/agent execution, the WS `/api/push` socket
-//! door, manager-owned restart/rollback, and TLS termination.
+//! composition": scheduler/background/external-event execution, multi-owner
+//! fan-out, the WS `/api/push` socket door, manager-owned restart/rollback,
+//! and TLS termination.
 
 pub mod composition;
 pub mod config;
@@ -31,6 +33,7 @@ pub mod execution;
 pub mod lifecycle;
 pub mod logging;
 pub mod manager;
+pub mod native_execution;
 pub mod server;
 pub mod storage;
 
@@ -47,6 +50,7 @@ pub use execution::{
 pub use lifecycle::{Lifecycle, LifecycleState};
 pub use logging::{LogLevel, Logger};
 pub use manager::{ExternalSupervisor, ManagerError, ManagerKind, ManagerPort, ManagerStatus};
+pub use native_execution::NativeExecution;
 pub use storage::{OpenedStorage, StorageError, StorageMode};
 
 /// Typed startup/serve failure. Configuration and storage errors are rendered

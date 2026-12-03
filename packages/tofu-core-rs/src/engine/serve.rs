@@ -808,7 +808,10 @@ mod signals {
 
 // ── Live Turn projection & steer bridge ──────────────────────────────────────
 
-struct LiveProjection {
+/// The live Turn projection owner used by the resident engine. Exposed so a
+/// composed host can bind the same projection to `StorageV2DurableStore`
+/// instead of growing a second projection implementation.
+pub struct LiveProjection {
     next_sequence: AtomicU64,
     next_revision: AtomicU64,
     state: Mutex<ProjectionAccumulator>,
@@ -822,7 +825,7 @@ struct ProjectionAccumulator {
 }
 
 impl LiveProjection {
-    fn new(
+    pub fn new(
         base_revision: u64,
         next_sequence: u64,
         initial_content: String,

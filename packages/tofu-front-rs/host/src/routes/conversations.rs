@@ -8604,6 +8604,30 @@ async fn handle_chat_abort(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    if let Some(execution) = routes.task_execution() {
+        match execution.abort_task(owner_id, task_id) {
+            Ok(data) => {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &data,
+                    request_id,
+                ))
+            }
+            Err(error) if error.status == StatusCode::NOT_FOUND => {}
+            Err(error) => {
+                return Some(v4_problem(
+                    method,
+                    error.status,
+                    &error.code,
+                    &error.title,
+                    &error.detail,
+                    path,
+                    request_id,
+                ))
+            }
+        }
+    }
     if is_split_execution() || routes.has_execution_activity() {
         return None;
     }

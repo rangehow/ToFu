@@ -22,10 +22,13 @@ leaf [tofu-search](#phase-5-leaf-tofu-search) has its first two steps in
 2026-11-26 its extension was built and executed in-process on the serving
 interpreter for the first time (see
 [In-process execution](#in-process-execution-and-the-interpreter-contract)).
-Phase 1, the rest of Phase 3, Phases 4–5 beyond those leaf owners and the rest
-of Phase 7 are not delivered here. Phase 6 has all node commands ported, but distribution
-still ships the Python node. The one other Rust round that exists is the
-evidence-only prototype in [Core loop prototype](#core-loop-prototype).
+Phase 1, the rest of Phase 3, Phase 4's scheduler/background-command/restart
+surface, and Phases 5 beyond those leaf owners are not delivered here. Phase 4
+now has a resident native host routed for `native-turn` execution
+([Phase 4 progress](#phase-4-execution-engine-resident-host-candidate-routed-for-native-turn));
+the remaining evidence-only boundary is the single-round `EnginePort`.
+Phase 6 has all node commands ported, but distribution
+still ships the Python node.
 [Where time goes](#where-time-goes) measures real Turns. The rest of this
 document is the design evidence for that decision and answers four questions: what
 exists, what it depends on, what the Rust system looks like, and how to reach it
@@ -1251,11 +1254,15 @@ HTML/preview; it is not a narrow operation gate. No checker tests are repeated,
 no references/tolerances are changed, and no full-import parity follows from
 this source-only specification.
 
-**Phase 4 (execution engine): implementation candidate; not accepted or
-routed.** `packages/tofu-core-rs/src/engine/` extends the prototype. Its
-library/replay-only scope excludes the resident scheduler, launch defaults and
-`serverctl_pkg/execution_host.py`.
-No live Turn runs on it, and no production restart is part of verification.
+**Phase 4 (execution engine): resident host candidate routed for
+`native-turn`.** `packages/tofu-core-rs/src/engine/` extends the prototype.
+`packages/tofu-execution-host` now owns owner-scoped start/steer/abort over
+that loop in-process, and `tofu-server` composes it as the `ExecutionPort`
+plus the task-start/abort route port for `kind: "native-turn"`. This is not a
+full replacement for `serverctl_pkg/execution_host.py`: the scheduler, launch
+defaults, background-command handoff, task-scoped external events, durable
+steer commit/requeue, multi-owner fan-out and restart recovery dispatch remain
+explicit gaps in `docs/ARCHITECTURE.md`. No Python child is spawned.
 
 | Plan item | Delivered as | Gate |
 |---|---|---|

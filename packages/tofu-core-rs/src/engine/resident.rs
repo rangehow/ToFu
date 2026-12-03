@@ -1113,7 +1113,16 @@ impl StorageRpcMetricsObserver {
 }
 
 impl StorageObserver for StorageRpcMetricsObserver {
-    fn rpc(&self, kind: &str, operation: &str, elapsed: Duration, outcome: &str, _attempts: u32) {
+    fn rpc(
+        &self,
+        kind: &str,
+        operation: &str,
+        elapsed: Duration,
+        outcome: &str,
+        _code: &str,
+        _command_id: Option<&str>,
+        _attempts: u32,
+    ) {
         let seconds = elapsed.as_secs_f64();
         let norm_outcome = match outcome {
             "success" | "error" | "cancelled" => outcome,
@@ -2746,6 +2755,8 @@ mod tests {
             "worker_job.claim_horizon",
             Duration::from_millis(3),
             "success",
+            "",
+            None,
             1,
         );
         handler.storage_metrics.rpc(
@@ -2753,6 +2764,8 @@ mod tests {
             "turn.commit_event",
             Duration::from_millis(20),
             "error",
+            "",
+            None,
             2,
         );
 

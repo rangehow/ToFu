@@ -5,11 +5,16 @@
 //! and `tofu-engine`) and via the persistent `tofu-paper-cli jsonl` RPC daemon.
 
 pub mod bib_citations;
+pub mod build_ops;
 pub mod error;
+pub mod harvest_pipeline;
 pub mod insight_recommend;
+pub mod overleaf_ops;
+pub mod paper_tools;
 pub mod pdf_fidelity;
 pub mod podcast;
 pub mod prompts_and_report;
+pub mod repositories;
 pub mod research_pipeline;
 pub mod review;
 pub mod rpc;

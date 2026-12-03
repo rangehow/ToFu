@@ -19,13 +19,29 @@ _BRIDGE_FILE = Path(__file__).resolve().parents[1] / 'text_lang' / '_rust_bridge
 _load_lock = threading.Lock()
 
 
+def _usable_bridge(mod):
+    """Return *mod* only once its public RPC surface is initialized.
+
+    ``lib.text_lang.__init__`` imports submodules that import
+    ``lib.text_lang._rust_bridge``; while that module is executing, the
+    interpreter already publishes it in ``sys.modules`` without ``call``.
+    A concurrent request must not adopt that partial module (the pre-fix
+    failure was ``partially initialized module ... has no attribute 'call'``);
+    it loads the canonical alias instead, and the interrupted import later
+    reuses that same module through the alias branch.
+    """
+    return mod if mod is not None and callable(getattr(mod, 'call', None)) else None
+
+
 def get_bridge() -> Any:
     """Return the canonical `lib/text_lang/_rust_bridge.py` module without importing `lib.text_lang`."""
-    mod = sys.modules.get('lib.text_lang._rust_bridge') or sys.modules.get(_CANONICAL_ALIAS)
+    mod = _usable_bridge(sys.modules.get('lib.text_lang._rust_bridge')) or _usable_bridge(
+        sys.modules.get(_CANONICAL_ALIAS))
     if mod is not None:
         return mod
     with _load_lock:
-        mod = sys.modules.get('lib.text_lang._rust_bridge') or sys.modules.get(_CANONICAL_ALIAS)
+        mod = _usable_bridge(sys.modules.get('lib.text_lang._rust_bridge')) or _usable_bridge(
+            sys.modules.get(_CANONICAL_ALIAS))
         if mod is not None:
             return mod
         spec = importlib.util.spec_from_file_location(_CANONICAL_ALIAS, str(_BRIDGE_FILE))

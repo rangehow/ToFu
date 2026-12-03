@@ -241,6 +241,82 @@ pub fn apply_profile(
     (effective, name, filled, known)
 }
 
+/// Read `profiles_dir/*.json` via `std::fs::read_dir` and evaluate `list`, `get`, or `apply`.
+pub fn profiles_load_from_dir(
+    profiles_dir: &str,
+    mode: &str,
+    name: Option<&str>,
+    cfg: Option<&Map<String, Value>>,
+) -> Value {
+    let mut file_profiles = Map::new();
+    let mut loaded: Vec<Value> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+
+    if !profiles_dir.is_empty() {
+        if let Ok(rd) = std::fs::read_dir(profiles_dir) {
+            let mut paths: Vec<std::path::PathBuf> = rd
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+                .collect();
+            paths.sort();
+            for path in paths {
+                let path_str = path.to_string_lossy().into_owned();
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let parsed = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+                match parsed {
+                    Some(Value::Object(obj)) => {
+                        file_profiles.insert(stem.clone(), Value::Object(obj));
+                        loaded.push(json!([stem, path_str]));
+                    }
+                    _ => {
+                        skipped.push(path_str);
+                    }
+                }
+            }
+        }
+    }
+
+    match mode {
+        "get" => {
+            let (prof, known) = get_profile(name.unwrap_or(""), Some(&file_profiles));
+            json!({
+                "profile": prof,
+                "known": known,
+                "loaded": loaded,
+                "skipped": skipped,
+            })
+        }
+        "apply" => {
+            let (effective, resolved_name, filled, known) =
+                apply_profile(cfg, Some(&file_profiles));
+            json!({
+                "effective": effective,
+                "name": resolved_name,
+                "filled": filled,
+                "known": known,
+                "loaded": loaded,
+                "skipped": skipped,
+            })
+        }
+        _ => {
+            let profiles = list_profiles(Some(&file_profiles));
+            json!({
+                "profiles": profiles,
+                "file_profiles": file_profiles,
+                "loaded": loaded,
+                "skipped": skipped,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

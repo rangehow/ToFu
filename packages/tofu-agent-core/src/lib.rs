@@ -9,20 +9,27 @@
 pub mod archive_policy;
 pub mod budget;
 pub mod budget_ops;
+pub mod budget_state;
 pub mod clock_delivery;
+pub mod direct_stream;
 pub mod events;
 pub mod fair_lane;
 pub mod frontier;
 pub mod limits;
+pub mod native_controllers;
 pub mod native_protocol;
 pub mod policy;
 pub mod progress;
 pub mod push;
+pub mod push_bus;
+pub mod push_front_door;
+pub mod push_hub;
 pub mod rpc;
 pub mod run_contract;
 pub mod runtime_helpers;
 pub mod session;
 pub mod task_runtime;
+pub mod worker_pool;
 
 /// Crate version reported by `tofu-agent-core-cli --version` and `version` RPC.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

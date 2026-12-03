@@ -100,6 +100,88 @@ pub fn sanitize_attempt_label(value: &str, limit: usize) -> String {
     value.chars().take(limit).collect()
 }
 
+/// Build the attempt-start telemetry fields (`_attempt_timing.py::AttemptObserver._start`).
+pub fn policy_attempt_start(
+    ordinal: i64,
+    span_id: &str,
+    model: &str,
+    provider_id: &str,
+    routing_provider_id: &str,
+    key_hint: &str,
+) -> Value {
+    let next_ordinal = ordinal + 1;
+    let eff_provider = if !routing_provider_id.is_empty() {
+        routing_provider_id
+    } else {
+        provider_id
+    };
+    let kh: String = key_hint.chars().take(64).collect();
+    json!({
+        "ordinal": next_ordinal,
+        "fields": {
+            "spanId": span_id,
+            "requestLevel": "provider_attempt",
+            "attempt": next_ordinal,
+            "attemptScope": "dispatcher",
+            "model": sanitize_attempt_label(model, 160),
+            "providerId": sanitize_attempt_label(eff_provider, 160),
+            "keyHint": kh,
+        },
+    })
+}
+
+/// Finalize attempt-complete telemetry fields (`_attempt_timing.py::AttemptObserver._complete`).
+#[allow(clippy::too_many_arguments)]
+pub fn policy_attempt_complete(
+    fields: &Map<String, Value>,
+    duration_ms: i64,
+    has_error: bool,
+    error_type_name: &str,
+    envelope_kind: &str,
+    status_code: Option<i64>,
+    is_verified_complete: bool,
+    finish_reason: &str,
+    stream_state: &str,
+) -> Value {
+    let mut out = fields.clone();
+    out.insert("durationMs".into(), json!(duration_ms.max(0)));
+    if has_error {
+        let aborted = matches!(
+            error_type_name,
+            "AbortedError" | "CancelledError" | "GeneratorExit"
+        );
+        out.insert(
+            "status".into(),
+            json!(if aborted { "aborted" } else { "failed" }),
+        );
+        let ek: String = error_type_name.chars().take(160).collect();
+        out.insert("errorKind".into(), json!(ek));
+        if !aborted && !envelope_kind.is_empty() {
+            out.insert("envelopeKind".into(), json!(envelope_kind));
+        }
+        if let Some(code) = status_code {
+            if code > 0 && code <= 599 {
+                out.insert("statusCode".into(), json!(code));
+            }
+        }
+    } else {
+        out.insert(
+            "status".into(),
+            json!(if is_verified_complete {
+                "succeeded"
+            } else {
+                "failed"
+            }),
+        );
+        out.insert(
+            "finishReason".into(),
+            json!(sanitize_attempt_label(finish_reason, 80)),
+        );
+        out.insert("streamState".into(), json!(stream_state));
+    }
+    Value::Object(out)
+}
+
 /// Seed `(capabilities, rpm, latency_ms, cost_per_1k)` for an ephemeral slot.
 pub fn seed_ephemeral_defaults(
     model_id: &str,

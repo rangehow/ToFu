@@ -961,6 +961,592 @@ pub fn request_parameter_receipt(request: &Map<String, Value>) -> Value {
     Value::Object(receipt)
 }
 
+// ── Attempt headers builder ──────────────────────────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+pub fn wire_build_attempt_headers(
+    api_protocol: &str,
+    api_key: &str,
+    default_api_key: &str,
+    extra_headers: Option<&Map<String, Value>>,
+    oauth: &str,
+    gateway_anthropic_headers: Option<&Map<String, Value>>,
+    inference_profile: Option<&Value>,
+    cache_affinity_key: &str,
+    required_headers: Option<&Map<String, Value>>,
+    trace_id: &str,
+    content_encoding: &str,
+    multi_agent_enabled: bool,
+    include_trace_id_for_codex: bool,
+) -> Map<String, Value> {
+    let mut hdrs = if api_protocol == "anthropic" {
+        let mut h = crate::anthropic_inbound::anthropic_headers(api_key, extra_headers);
+        if oauth == "claude" {
+            h.remove("Authorization");
+        } else if let Some(gw) = gateway_anthropic_headers {
+            for (k, v) in gw {
+                h.insert(k.clone(), v.clone());
+            }
+        }
+        h
+    } else {
+        let mut h = Map::new();
+        h.insert(
+            "Content-Type".to_owned(),
+            Value::String("application/json".to_owned()),
+        );
+        let effective_key = if !api_key.is_empty() {
+            api_key
+        } else {
+            default_api_key
+        };
+        h.insert(
+            "Authorization".to_owned(),
+            Value::String(format!("Bearer {effective_key}")),
+        );
+        if let Some(extra) = extra_headers {
+            for (k, v) in extra {
+                h.insert(k.clone(), v.clone());
+            }
+        }
+        h
+    };
+
+    // Merge cache affinity headers (without overriding existing keys)
+    if !cache_affinity_key.is_empty() {
+        let affinity =
+            cache_affinity_headers(inference_profile, api_protocol, oauth, cache_affinity_key);
+        let present: HashSet<String> = hdrs.keys().map(|k| k.to_ascii_lowercase()).collect();
+        for (name, val) in affinity {
+            if !present.contains(&name.to_ascii_lowercase()) {
+                hdrs.insert(name, val);
+            }
+        }
+    }
+
+    if let Some(req) = required_headers {
+        if !req.is_empty() {
+            hdrs = crate::request_repair::merge_required_request_headers(&hdrs, req);
+        }
+    }
+
+    if !trace_id.is_empty() && (include_trace_id_for_codex || oauth != "codex") {
+        hdrs.insert("M-TraceId".to_owned(), Value::String(trace_id.to_owned()));
+    }
+
+    if !content_encoding.is_empty() {
+        hdrs.insert(
+            "Content-Encoding".to_owned(),
+            Value::String(content_encoding.to_owned()),
+        );
+    }
+
+    if api_protocol == "responses" && multi_agent_enabled {
+        let beta_key = hdrs
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("openai-beta"))
+            .cloned()
+            .unwrap_or_else(|| "OpenAI-Beta".to_owned());
+        let beta = hdrs
+            .get(&beta_key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let marker = "responses_multi_agent=v1";
+        if !beta.contains(marker) {
+            let next = if beta.is_empty() {
+                marker.to_owned()
+            } else {
+                format!("{beta},{marker}")
+            };
+            hdrs.insert(beta_key, Value::String(next));
+        }
+    }
+
+    hdrs
+}
+
+// ── Callable wire tool names ─────────────────────────────────────────────
+
+fn collect_wire_tool_names(tools: &[Value], out: &mut BTreeSet<String>) {
+    for tool in tools {
+        let Some(obj) = tool.as_object() else {
+            continue;
+        };
+        let ttype = obj.get("type").and_then(Value::as_str);
+        if ttype == Some("namespace") {
+            if let Some(nested) = obj.get("tools").and_then(Value::as_array) {
+                collect_wire_tool_names(nested, out);
+            }
+            continue;
+        }
+        if let Some(func) = obj.get("function").and_then(Value::as_object) {
+            if let Some(name) = func.get("name").and_then(Value::as_str) {
+                if !name.is_empty() {
+                    out.insert(name.to_owned());
+                    continue;
+                }
+            }
+        }
+        if ttype == Some("function") {
+            if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                if !name.is_empty() {
+                    out.insert(name.to_owned());
+                    continue;
+                }
+            }
+        }
+        if !matches!(ttype, Some("tool_search" | "programmatic_tool_calling")) {
+            if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                if !name.is_empty() {
+                    out.insert(name.to_owned());
+                }
+            }
+        }
+    }
+}
+
+pub fn wire_tool_names(tools: &[Value]) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    collect_wire_tool_names(tools, &mut set);
+    set.into_iter().collect()
+}
+
+// ── SentFrame validation & evidence ──────────────────────────────────────
+
+pub const MAX_REASON_CHARS: usize = 64;
+const SENT_FRAME_MAX_COUNT: i64 = 1i64 << 53;
+
+pub fn wire_validate_sent_frame(params: &Value) -> Result<Value, crate::rpc::RpcError> {
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine;
+
+    let transport = params
+        .get("transport")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !FRAME_TRANSPORTS.contains(&transport) {
+        return Err(crate::rpc::RpcError::value_error(format!(
+            "unsupported sent-frame transport: {transport:?}"
+        )));
+    }
+    let kind = params.get("kind").and_then(Value::as_str).unwrap_or("");
+    if !FRAME_KINDS.contains(&kind) {
+        return Err(crate::rpc::RpcError::value_error(format!(
+            "unsupported sent-frame kind: {kind:?}"
+        )));
+    }
+    let content_encoding = params
+        .get("content_encoding")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !FRAME_CONTENT_ENCODINGS.contains(&content_encoding) {
+        return Err(crate::rpc::RpcError::value_error(format!(
+            "unsupported sent-frame content encoding: {content_encoding:?}"
+        )));
+    }
+
+    let (sha256, byte_length): (String, i64) =
+        if let Some(payload_b64) = params.get("payload_b64").and_then(Value::as_str) {
+            let bytes = BASE64_STANDARD.decode(payload_b64).map_err(|e| {
+                crate::rpc::RpcError::value_error(format!("invalid payload_b64: {e}"))
+            })?;
+            (hex::encode(Sha256::digest(&bytes)), bytes.len() as i64)
+        } else if let Some(payload_text) = params.get("payload_text").and_then(Value::as_str) {
+            let bytes = payload_text.as_bytes();
+            (hex::encode(Sha256::digest(bytes)), bytes.len() as i64)
+        } else {
+            let sha = params.get("sha256").and_then(Value::as_str).unwrap_or("");
+            if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(crate::rpc::RpcError::value_error(
+                    "sent-frame sha256 must be 64 lowercase hex characters",
+                ));
+            }
+            let bl = params.get("byte_length").ok_or_else(|| {
+                crate::rpc::RpcError::value_error(
+                    "sent-frame byte_length must be a non-negative integer below 2**53",
+                )
+            })?;
+            if bl.is_boolean() {
+                return Err(crate::rpc::RpcError::value_error(
+                    "sent-frame byte_length must be a non-negative integer below 2**53",
+                ));
+            }
+            let bl_i = bl.as_i64().ok_or_else(|| {
+                crate::rpc::RpcError::value_error(
+                    "sent-frame byte_length must be a non-negative integer below 2**53",
+                )
+            })?;
+            if !(0..SENT_FRAME_MAX_COUNT).contains(&bl_i) {
+                return Err(crate::rpc::RpcError::value_error(
+                    "sent-frame byte_length must be a non-negative integer below 2**53",
+                ));
+            }
+            (sha.to_owned(), bl_i)
+        };
+
+    let check_opt_count = |key: &str| -> Result<Option<i64>, crate::rpc::RpcError> {
+        match params.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) if v.is_boolean() => Err(crate::rpc::RpcError::value_error(format!(
+                "sent-frame {key} must be a non-negative integer below 2**53"
+            ))),
+            Some(v) => match v.as_i64() {
+                Some(n) if (0..SENT_FRAME_MAX_COUNT).contains(&n) => Ok(Some(n)),
+                _ => Err(crate::rpc::RpcError::value_error(format!(
+                    "sent-frame {key} must be a non-negative integer below 2**53"
+                ))),
+            },
+        }
+    };
+    let logical_items = check_opt_count("logical_items")?;
+    let sent_items = match check_opt_count("sent_items")? {
+        Some(v) => Some(v),
+        None => logical_items,
+    };
+
+    let reason = match params.get("reason") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.chars().take(MAX_REASON_CHARS).collect(),
+        Some(_) => {
+            return Err(crate::rpc::RpcError::coded(
+                "TypeError",
+                "TypeError",
+                "sent-frame reason must be a string",
+            ));
+        }
+    };
+
+    let request_prefix_id = params
+        .get("request_prefix_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let semantic_id = params
+        .get("semantic_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let protocol = params.get("protocol").and_then(Value::as_str).unwrap_or("");
+
+    let evidence = json!({
+        "semantic_request_id": semantic_id,
+        "provider_prefix_id": request_prefix_id,
+        "protocol": protocol,
+        "frame_sha256": sha256,
+        "frame_bytes": byte_length,
+        "frame_kind": kind,
+        "frame_reason": if reason.is_empty() { Value::Null } else { Value::String(reason.clone()) },
+        "frame_content_encoding": content_encoding,
+    });
+
+    Ok(json!({
+        "request_prefix_id": request_prefix_id,
+        "semantic_id": semantic_id,
+        "protocol": protocol,
+        "transport": transport,
+        "kind": kind,
+        "sha256": sha256,
+        "byte_length": byte_length,
+        "logical_items": logical_items,
+        "sent_items": sent_items,
+        "reason": reason,
+        "content_encoding": content_encoding,
+        "evidence": evidence,
+    }))
+}
+
+// ── Cache exchange receipt ───────────────────────────────────────────────
+
+pub fn wire_cache_exchange_receipt(params: &Value) -> Value {
+    let protocol = params.get("protocol").and_then(Value::as_str).unwrap_or("");
+    let transport = params
+        .get("transport")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let verified = params
+        .get("verified")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let semantic_id = params
+        .get("semantic_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let request_prefix_id = params
+        .get("request_prefix_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let reused_connection = params
+        .get("reused_connection")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let reused_idle_connection = params
+        .get("reused_idle_connection")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut logical_items = params.get("logical_items").and_then(Value::as_i64);
+    let mut sent_items = params.get("sent_items").and_then(Value::as_i64);
+    let mut incremental = params
+        .get("incremental")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut full_reason = params
+        .get("full_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    let matched_frame = params.get("frame").and_then(Value::as_object).filter(|f| {
+        f.get("transport").and_then(Value::as_str) == Some(transport)
+            && f.get("protocol").and_then(Value::as_str) == Some(protocol)
+            && f.get("semantic_id").and_then(Value::as_str) == Some(semantic_id)
+            && f.get("request_prefix_id").and_then(Value::as_str) == Some(request_prefix_id)
+    });
+
+    if let Some(f) = matched_frame {
+        logical_items = f.get("logical_items").and_then(Value::as_i64);
+        sent_items = f
+            .get("sent_items")
+            .and_then(Value::as_i64)
+            .or(logical_items);
+        incremental = f.get("kind").and_then(Value::as_str) == Some("incremental");
+        full_reason = f
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+    }
+
+    let provider_input = params
+        .get("provider_input_tokens")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let provider_cached = params
+        .get("provider_cached_tokens")
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let mut receipt = Map::new();
+    receipt.insert("protocol".to_owned(), Value::String(protocol.to_owned()));
+    receipt.insert("transport".to_owned(), Value::String(transport.to_owned()));
+    receipt.insert("verified".to_owned(), Value::Bool(verified));
+    receipt.insert("logical_input_items".to_owned(), json!(logical_items));
+    receipt.insert(
+        "sent_input_items".to_owned(),
+        json!(sent_items.or(logical_items)),
+    );
+    receipt.insert("incremental".to_owned(), Value::Bool(incremental));
+    receipt.insert(
+        "reused_connection".to_owned(),
+        Value::Bool(reused_connection),
+    );
+    receipt.insert(
+        "reused_idle_connection".to_owned(),
+        Value::Bool(reused_idle_connection),
+    );
+    receipt.insert(
+        "full_reason".to_owned(),
+        if full_reason.is_empty() {
+            Value::Null
+        } else {
+            Value::String(full_reason)
+        },
+    );
+    receipt.insert("provider_input_tokens".to_owned(), provider_input);
+    receipt.insert("provider_cached_tokens".to_owned(), provider_cached);
+
+    if let Some(f) = matched_frame {
+        receipt.insert(
+            "frame_sha256".to_owned(),
+            f.get("sha256").cloned().unwrap_or(Value::Null),
+        );
+        receipt.insert(
+            "frame_bytes".to_owned(),
+            f.get("byte_length").cloned().unwrap_or(Value::Null),
+        );
+        receipt.insert(
+            "frame_kind".to_owned(),
+            f.get("kind").cloned().unwrap_or(Value::Null),
+        );
+        let fr = f.get("reason").and_then(Value::as_str).unwrap_or("");
+        receipt.insert(
+            "frame_reason".to_owned(),
+            if fr.is_empty() {
+                Value::Null
+            } else {
+                Value::String(fr.to_owned())
+            },
+        );
+        receipt.insert(
+            "frame_content_encoding".to_owned(),
+            f.get("content_encoding")
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new())),
+        );
+    }
+
+    Value::Object(receipt)
+}
+
+// ── Request checkpoint key ───────────────────────────────────────────────
+
+pub fn wire_request_checkpoint_key(
+    endpoint: &str,
+    headers: &Map<String, Value>,
+    scope: &str,
+    owner: &str,
+    transient_headers: &HashSet<String>,
+) -> String {
+    let mut stable: Vec<(String, String)> = headers
+        .iter()
+        .filter_map(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            if transient_headers.contains(&lower) {
+                return None;
+            }
+            let val_s = match v {
+                Value::String(s) => s.clone(),
+                Value::Null => "None".to_owned(),
+                Value::Bool(true) => "True".to_owned(),
+                Value::Bool(false) => "False".to_owned(),
+                other => other.to_string(),
+            };
+            Some((lower, val_s))
+        })
+        .collect();
+    stable.sort();
+    let stable_json: Vec<Value> = stable.into_iter().map(|(k, v)| json!([k, v])).collect();
+    let material_val = json!([endpoint, stable_json, scope, owner]);
+    let material = crate::diagnostics::dumps_py_default(&material_val);
+    hex::encode(Sha256::digest(material.as_bytes()))
+}
+
+// ── OpenAI body to Chat Completions projection ───────────────────────────
+
+fn strip_internal_keys_map(map: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in map {
+        if !k.starts_with('_') {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+pub fn wire_openai_body_to_chat(
+    body: &Map<String, Value>,
+    preserve_text_parts: bool,
+    id_contract: &crate::tool_call_ids::ToolCallIdContractSpec,
+) -> Result<Value, crate::rpc::RpcError> {
+    let pce = |code: &str| {
+        crate::rpc::RpcError::coded(
+            "ProtocolConversionError",
+            code,
+            format!("protocol_conversion:{code}"),
+        )
+    };
+    let mut projected = strip_internal_keys_map(body);
+
+    if let Some(tools) = projected.get("tools").and_then(Value::as_array) {
+        let mut cleaned = Vec::with_capacity(tools.len());
+        let mut changed = false;
+        for tool in tools {
+            if let Some(tobj) = tool.as_object() {
+                if let Some(fobj) = tobj.get("function").and_then(Value::as_object) {
+                    if fobj.contains_key("x-tofu-freeform") {
+                        let mut nf = fobj.clone();
+                        nf.remove("x-tofu-freeform");
+                        let mut nt = tobj.clone();
+                        nt.insert("function".to_owned(), Value::Object(nf));
+                        cleaned.push(Value::Object(nt));
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            cleaned.push(tool.clone());
+        }
+        if changed {
+            projected.insert("tools".to_owned(), Value::Array(cleaned));
+        }
+    }
+
+    let raw_messages: &[Value] = match body.get("messages") {
+        None => &[],
+        Some(Value::Array(arr)) => arr.as_slice(),
+        Some(_) => return Err(pce("request_list_required")),
+    };
+
+    let wire_ids_map = crate::tool_call_ids::wire_tool_call_ids(raw_messages, id_contract)
+        .map_err(crate::rpc::RpcError::value_error)?;
+    let wire_ids: std::collections::HashMap<String, String> = wire_ids_map
+        .into_iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_owned())))
+        .collect();
+
+    let mut out_messages = Vec::with_capacity(raw_messages.len());
+    let mut lineage_pairs: Vec<Value> = Vec::new();
+    for (index, message) in raw_messages.iter().enumerate() {
+        let Some(msg_obj) = message.as_object() else {
+            return Err(pce("message_object_required"));
+        };
+        let mut clean = if msg_obj.keys().any(|k| k.starts_with('_')) {
+            strip_internal_keys_map(msg_obj)
+        } else {
+            msg_obj.clone()
+        };
+        if !preserve_text_parts {
+            if let Some(parts) = clean.get("content").and_then(Value::as_array) {
+                let all_plain_text = !parts.is_empty()
+                    && parts.iter().all(|part| {
+                        part.as_object().is_some_and(|pobj| {
+                            pobj.get("type").and_then(Value::as_str) == Some("text")
+                                && pobj.get("text").is_some_and(Value::is_string)
+                                && pobj.keys().all(|k| k == "type" || k == "text")
+                        })
+                    });
+                if all_plain_text {
+                    let mut joined = String::new();
+                    for part in parts {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            joined.push_str(t);
+                        }
+                    }
+                    clean.insert("content".to_owned(), Value::String(joined));
+                }
+            }
+        }
+        if !wire_ids.is_empty() {
+            let (changed, respelled) =
+                crate::tool_call_ids::respell_chat_message(&clean, &wire_ids);
+            if changed {
+                clean = respelled;
+            }
+        }
+        lineage_pairs.push(json!({
+            "index": index,
+            "clean_content": clean.get("content").cloned().unwrap_or(Value::Null),
+        }));
+        out_messages.push(Value::Object(clean));
+    }
+    projected.insert("messages".to_owned(), Value::Array(out_messages));
+
+    let report = crate::conversion::conversion_report(
+        raw_messages,
+        "openai",
+        false,
+        &HashSet::new(),
+        false,
+    )?;
+    if !report.is_empty() {
+        projected.insert("_conversion_report".to_owned(), Value::Object(report));
+    }
+
+    Ok(json!({
+        "projected": Value::Object(projected),
+        "lineage_pairs": lineage_pairs,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import atexit
 import hashlib
+import itertools
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX platforms
@@ -41,20 +42,22 @@ _REPO_ROOT = _MOD_DIR.parent.parent
 _RUST_DIR = _REPO_ROOT / "packages" / "tofu-llm"
 _BIN_NAME = "tofu-llm-cli.exe" if sys.platform == "win32" else "tofu-llm-cli"
 
-# Bind stdlib JSON codecs at import time so internal Rust IPC framing is
-# unaffected when callers or tests monkeypatch `json.dumps` / `json.loads`
-# to instrument or fault wire payload serialization.
+# Bind stdlib JSON codecs and Popen at import time so internal Rust IPC framing
+# is unaffected when callers or tests monkeypatch `json.dumps` / `json.loads`
+# or `subprocess.Popen`.
 _JSON_DUMPS = json.dumps
 _JSON_LOADS = json.loads
+_SUBPROCESS_POPEN = subprocess.Popen
 
 _lock = threading.Lock()
 _explicit_bin: str = ""
 _cached_auto_bin: str = ""
 _daemon_bin: str = ""
+_daemon_mtime: float = 0.0
 _daemon_pid: int = 0
 _daemon_proc: subprocess.Popen | None = None
 _daemon_generation: int = 0
-_next_req_id: int = 0
+_req_counter = itertools.count(1)
 _pending_drops: list[tuple[str, int, int]] = []
 
 
@@ -211,11 +214,12 @@ def resolve_cli_bin() -> str:
 
 
 def _close_daemon_locked() -> None:
-    global _daemon_proc, _daemon_bin, _daemon_pid
+    global _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid
     proc = _daemon_proc
     pid = _daemon_pid
     _daemon_proc = None
     _daemon_bin = ""
+    _daemon_mtime = 0.0
     _daemon_pid = 0
     if proc is not None and pid == os.getpid():
         try:
@@ -229,6 +233,21 @@ def _close_daemon_locked() -> None:
                 pass
 
 
+def _reset_after_fork() -> None:
+    """Discard inherited parent lock, daemon pipes, and pending drops in forked child."""
+    global _lock, _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid
+    _lock = threading.Lock()
+    _daemon_proc = None
+    _daemon_bin = ""
+    _daemon_mtime = 0.0
+    _daemon_pid = 0
+    _pending_drops.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 @atexit.register
 def _shutdown_daemon() -> None:
     with _lock:
@@ -236,18 +255,23 @@ def _shutdown_daemon() -> None:
 
 
 def _ensure_daemon_locked() -> subprocess.Popen:
-    global _daemon_proc, _daemon_bin, _daemon_pid, _daemon_generation
+    global _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid, _daemon_generation
     binary = resolve_cli_bin()
     cur_pid = os.getpid()
+    try:
+        bin_mtime = Path(binary).stat().st_mtime
+    except OSError:
+        bin_mtime = 0.0
     if (
         _daemon_proc is not None
         and _daemon_pid == cur_pid
         and _daemon_proc.poll() is None
         and _daemon_bin == binary
+        and _daemon_mtime == bin_mtime
     ):
         return _daemon_proc
     _close_daemon_locked()
-    _daemon_proc = subprocess.Popen(
+    _daemon_proc = _SUBPROCESS_POPEN(
         [binary, "jsonl"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -257,6 +281,7 @@ def _ensure_daemon_locked() -> subprocess.Popen:
         bufsize=1,
     )
     _daemon_bin = binary
+    _daemon_mtime = bin_mtime
     _daemon_pid = cur_pid
     _daemon_generation += 1
     return _daemon_proc
@@ -302,7 +327,6 @@ def _dumps_request(req_id: int, op: str, payload: dict[str, Any], *, strict_json
 
 
 def _drain_pending_drops_locked(proc: subprocess.Popen) -> None:
-    global _next_req_id
     if not _pending_drops:
         return
     batch: list[tuple[str, int, int]] = []
@@ -315,28 +339,37 @@ def _drain_pending_drops_locked(proc: subprocess.Popen) -> None:
     for drop_op, handle, gen in batch:
         if gen != _daemon_generation:
             continue
-        _next_req_id += 1
-        line = _dumps_request(_next_req_id, drop_op, {"handle": handle})
+        req_id = next(_req_counter)
+        line = _JSON_DUMPS(
+            {"id": req_id, "op": str(drop_op), "payload": {"handle": int(handle)}},
+            ensure_ascii=False,
+            allow_nan=False,
+        )
         proc.stdin.write(line + "\n")
         proc.stdin.flush()
         proc.stdout.readline()
 
 
 def call(op: str, payload: dict[str, Any] | None = None, *, strict_json: bool = False) -> Any:
-    """Execute one pure-Rust `tofu-llm-cli jsonl` operation."""
-    global _next_req_id
-    with _lock:
-        _next_req_id += 1
-        req_id = _next_req_id
-        line = _dumps_request(
-            req_id, op, payload if payload is not None else {}, strict_json=strict_json
-        )
-        for attempt in range(2):
+    """Execute one pure-Rust `tofu-llm-cli jsonl` operation.
+
+    GC-safe locking discipline: `_lock` is held strictly around pipe I/O and
+    daemon lifecycle only — never across JSON serialization, deserialization,
+    or exception construction.
+    """
+    req_id = next(_req_counter)
+    line = _dumps_request(
+        req_id, op, payload if payload is not None else {}, strict_json=strict_json
+    )
+    payload_line = line + "\n"
+    raw = ""
+    for attempt in range(2):
+        with _lock:
             proc = _ensure_daemon_locked()
             assert proc.stdin is not None and proc.stdout is not None
             try:
                 _drain_pending_drops_locked(proc)
-                proc.stdin.write(line + "\n")
+                proc.stdin.write(payload_line)
                 proc.stdin.flush()
                 raw = proc.stdout.readline()
             except (BrokenPipeError, OSError):
@@ -349,16 +382,18 @@ def call(op: str, payload: dict[str, Any] | None = None, *, strict_json: bool = 
                 if attempt == 0:
                     continue
                 raise RuntimeError(f"tofu-llm-cli exited while executing op={op}")
-            resp = _JSON_LOADS(raw)
-            if not resp.get("ok"):
-                err_msg = str(resp.get("error") or f"Rust op {op} failed")
-                err_type = str(resp.get("error_type") or "ValueError")
-                err_code = str(resp.get("code") or "")
-                if err_type == "RuntimeError":
-                    raise RuntimeError(err_msg)
-                raise RustRpcError(err_msg, error_type=err_type, code=err_code)
-            return resp.get("result")
-    raise RuntimeError(f"tofu-llm-cli failed for op={op}")
+            break
+    if not raw:
+        raise RuntimeError(f"tofu-llm-cli failed for op={op}")
+    resp = _JSON_LOADS(raw)
+    if not resp.get("ok"):
+        err_msg = str(resp.get("error") or f"Rust op {op} failed")
+        err_type = str(resp.get("error_type") or "ValueError")
+        err_code = str(resp.get("code") or "")
+        if err_type == "RuntimeError":
+            raise RuntimeError(err_msg)
+        raise RustRpcError(err_msg, error_type=err_type, code=err_code)
+    return resp.get("result")
 
 
 bridge = sys.modules[__name__]

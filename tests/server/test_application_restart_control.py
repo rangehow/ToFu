@@ -30,14 +30,17 @@ def target(tmp_path, monkeypatch):
     (roles / '__init__.py').write_text('')
     shutil.copyfile(Path(control.__file__).parents[1] / 'lib/process_roles.py',
                     roles / 'process_roles.py')
-    (tmp_path / 'serverctl.py').write_text('''
+    server_pkg = roles / 'server'
+    server_pkg.mkdir()
+    (server_pkg / '__init__.py').write_text('')
+    (server_pkg / 'tofu_prepare.py').write_text('''
 import os
 from serverctl_pkg.native_engine import _report_stage
-def prepare_native_engine_artifact(reason, *, project):
+def prepare_native_engine_artifact(reason, *, project=None, uncertified_engine_override=None):
     _report_stage('compiling', 'target generation engine preparation')
     os.environ['TOFUDB_EXPECTED_SHA256'] = 'new-pin'
     return ''
-def prepare_source_frontend_artifact(reason, *, capture_output):
+def prepare_source_frontend_artifact(reason, *, capture_output=False):
     assert capture_output is True
     return ''
 ''')
@@ -63,7 +66,7 @@ def test_preparation_ignores_cached_modules_and_relays_progress(target, monkeypa
 
 def test_managed_preparation_leaves_the_storage_engine_to_the_manager(target, monkeypatch):
     """A broken engine build must not refuse an application-only restart."""
-    module = target / 'serverctl.py'
+    module = target / 'lib/server/tofu_prepare.py'
     module.write_text(module.read_text().replace(
         "    _report_stage('compiling', 'target generation engine preparation')",
         "    raise AssertionError('managed restarts prepare no storage engine')"))
@@ -101,7 +104,7 @@ def test_a_late_stderr_line_cannot_displace_the_receipt(target):
 
 
 def test_preparation_failure_keeps_build_diagnostics(target):
-    (target / 'serverctl.py').write_text('''
+    (target / 'lib/server/tofu_prepare.py').write_text('''
 def prepare_native_engine_artifact(*args, **kwargs):
     return 'candidate engine rejected: synthetic compile diagnostic'
 def prepare_source_frontend_artifact(*args, **kwargs):
@@ -156,6 +159,6 @@ def test_invalid_role_refuses_preparation_before_shutdown(target, monkeypatch):
 
 def test_worker_role_does_not_build_frontend(target, monkeypatch):
     monkeypatch.setenv('TOFU_PROCESS_ROLE', 'worker')
-    module = target / 'serverctl.py'
+    module = target / 'lib/server/tofu_prepare.py'
     module.write_text(module.read_text().replace("assert capture_output is True", "raise AssertionError('worker must not build frontend')"))
     assert control.run_application_restart_control(str(target), stage='prepare')['ok'] is True

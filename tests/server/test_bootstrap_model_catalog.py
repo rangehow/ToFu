@@ -7,8 +7,9 @@ import socket
 
 import pytest
 
-import bootstrap
 import bootstrap_pkg.providers as _bootstrap_providers
+
+bootstrap = _bootstrap_providers
 
 pytestmark = pytest.mark.unit
 

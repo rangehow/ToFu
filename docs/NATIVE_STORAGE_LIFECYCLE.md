@@ -927,7 +927,7 @@ must not become certification inputs.
 - **Admission** (`native_engine.verify_admissible`) applies the same keep rule,
   so the kept engine starts; exact identity remains required for isolated
   certification (`--prepare-only`).
-- **Operator override.** `serverctl.py restart --deploy-uncertified-engine REASON`
+- **Operator override.** `tofu ctl restart --deploy-uncertified-engine REASON`
   is accepted only from an interactive terminal, never from the environment, a
   dotenv file or an approval token. serverctl audits the decision
   (`storage_engine.uncertified_override`) and passes it as an argument through

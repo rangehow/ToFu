@@ -183,7 +183,7 @@ def _start_storage_authority_sql():
     from lib.storage.service import storage_runtime
 
     if not os.environ.get('TOFU_STORAGE_CONNECTION_FILE'):
-        from serverctl import prepare_native_engine_artifact
+        from lib.server.tofu_prepare import prepare_native_engine_artifact
         preparation_error = prepare_native_engine_artifact('storage startup', project=_PROJECT_ROOT)
         if preparation_error:
             raise RuntimeError(preparation_error)

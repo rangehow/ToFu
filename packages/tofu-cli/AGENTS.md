@@ -11,11 +11,15 @@ replacing `serverctl.py`, `healthcheck.py`, and `bootstrap_pkg/` entry glue
   `/reload` re-exec with preserved resident-service descriptors.
 - **Native lifecycle controller (`src/ctl.rs`, `src/approval.rs`,
   `src/login_url.rs`, `src/support_bundle.rs`)**: `tofu ctl
-  <start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|inspect-conversation>`
+  <start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|inspect-conversation|prepare-frontend>`
   speaks loopback HTTP directly to `tofu-manager` (`src/http_client.rs`, no
   ambient proxy) with exact `supervisor_protocol` JSON payload parity,
   native human-approval gating (`lifecycle_approvals.json`), crontab boot
   recovery, redacted support bundles, and first-run login URL recovery.
+- **Native artifact preflight (`src/prepare.rs`)**: `tofu ctl prepare-frontend`
+  owns the manager's frontend build lock, canary browser admission, Vite
+  validation/rebuild loop and storage-engine child decision relay. It is the
+  surface the retired `serverctl.py` shim forwards to.
 - **Native diagnostics (`src/doctor.rs`, `src/healthcheck.rs`)**:
   `tofu doctor` and `tofu healthcheck [--runtime]` probe `/healthz`,
   `/api/health`, `/api/ready`, `/` HTML, supervisor `/health` and `/status`,

@@ -6,8 +6,9 @@
 //! Rust subsystem binaries (`docs/RUST_REWRITE_EVIDENCE.md`):
 //!
 //! - `tofu manager ...` — in-process `tofu-manager` lifecycle supervisor (zero fork)
-//! - `tofu ctl <start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle> ...`
-//!   — native Rust replacement for `serverctl.py` over loopback HTTP
+//! - `tofu ctl <start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|prepare-frontend> ...`
+//!   — native Rust replacement for `serverctl.py` over loopback HTTP and the
+//!   artifact preflight the lifecycle manager runs before a replacement
 //! - `tofu doctor ...` — native Rust replacement for `serverctl.py doctor`
 //! - `tofu healthcheck ...` — native Rust replacement for `healthcheck.py` (default & `--runtime`)
 //! - `tofu bootstrap ...` — native Rust replacement for `bootstrap.py` / `bootstrap_pkg/launcher.py`
@@ -32,6 +33,7 @@ pub mod http_client;
 pub mod install_tx;
 pub mod login_url;
 pub mod manager_cmd;
+pub mod prepare;
 pub mod python_wheels;
 pub mod runtime_repair;
 pub mod support_bundle;

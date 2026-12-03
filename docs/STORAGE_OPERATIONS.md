@@ -1323,8 +1323,8 @@ runs in the first maintenance round after boot (167,184 retained history
 segments against a policy of 64), so a plain binary rollback works only in the
 first minutes after a deploy. After that, roll back like this:
 
-1. Stop Tofu and keep it stopped: `python3 serverctl.py stop` (it asks for
-   confirmation). `python3 serverctl.py status` shows it stopped and
+1. Stop Tofu and keep it stopped: `tofu ctl stop` (it asks for
+   confirmation). `tofu ctl status` shows it stopped and
    `ps -eo pid,args | grep '[t]ofu-db serve'` lists no daemon on
    `data/tofudb-authority`. The converter takes the authority's `LOCK` lease and
    fails with `another tofu-db process owns the data directory` while a daemon on
@@ -1347,7 +1347,7 @@ first minutes after a deploy. After that, roll back like this:
 5. Optional, with the older binary `OLD`: `OLD inspect --data-dir
    data/tofudb-authority` prints `format=tofu-db.v1 ...` instead of the mismatch;
    `OLD verify --data-dir data/tofudb-authority` is the full read-only walk.
-6. Check out the older revision and `python3 serverctl.py start`: preparation
+6. Check out the older revision and `tofu ctl start`: preparation
    builds and certifies its engine, which opens the converted authority. The
    search projection (`data/projections/tofudb-search`) retires history
    without writing routing pages and needs no conversion (step 3 on it
@@ -2445,7 +2445,7 @@ prefix and restarts from zero. The concurrent WAL prefix is always recopied,
 and the previously published snapshot/WAL pair remains untouched until the new
 image and WAL prefix are both ready for publication. A resumed image retains
 the first checkpoint's `recovery_point_at`: canonical backup manifests carry
-that boundary, and `serverctl.py doctor` measures freshness from it rather than
+that boundary, and `tofu doctor` measures freshness from it rather than
 the later artifact mtime. `snapshot_progress_bytes`,
 `snapshot_resume_count`, and `snapshot_resumed_bytes` expose this lifecycle. The
 backup deadline used by the scheduler and online/offline maintenance CLI is
@@ -2456,7 +2456,7 @@ the current WAL and reserve; publication rechecks the pair after concurrent WAL
 growth. Only the validated, actually allocated durable resume prefix counts as
 reusable capacity, and a short WAL read refuses publication.
 
-`serverctl.py doctor` derives freshness only from canonical
+`tofu doctor` derives freshness only from canonical
 `storage-sqlite-*.sqlite3` artifacts whose Sidecar checksum manifest is present
 and structurally complete. The retired `data/db_snapshots/` owner is never
 treated as current recovery health; its published and interrupted logical byte

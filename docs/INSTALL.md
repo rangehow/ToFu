@@ -31,7 +31,7 @@ could run `git pull --ff-only` in it. Decision: one checkout predicate adds
 since v0.6.0 and in both export tiers; it gates the working-directory and
 script-directory defaults, the log location and the existing-installation
 branch. Alternatives: requiring files that only newer releases ship
-(`serverctl.py`, `bootstrap_pkg/`) or a new marker file would refuse older
+(`serverctl.py` and `bootstrap.py` are exec shims to `tofu ctl` / `tofu bootstrap`; `bootstrap_pkg/`) or a new marker file would refuse older
 checkouts that a rerun must still upgrade; matching the Git remote fails for
 exports, forks and archives; a confirmation prompt is unavailable to piped and
 unattended installs.
@@ -53,7 +53,7 @@ need one integration per harness and would duplicate the installer contract.
 
 Problem: native wheel tags and versions can claim compatibility even when the actual library cannot load. Decision: installation (including `--no-launch`) and both pip/conda bootstrap repair verify the shipped JavaScript WASM reactor plus a synthetic host-tool round trip before reporting success. On Linux glibc loader failure, installer admission automatically builds the exact pinned Wasmtime C API against the host, using checksum-pinned upstream source and its locked Cargo dependencies. The complete Python binding and reactor are tested in staging before atomic native-library replacement; a failed final probe or cancellation restores the original library. Alternative: blind reinstall repeats the incompatible artifact; downgrading changes runtime semantics; replacing system glibc affects unrelated applications.
 
-With the application interpreter, `python -m bootstrap_pkg.runtime_checks` and `healthcheck.py --runtime` remain read-only drift diagnostics. `python -m bootstrap_pkg.runtime_checks --repair` explicitly enables installer admission/repair. Repair requires Rust >=1.96 and a host C compiler; missing CMake is provisioned privately as a temporary build dependency. Missing prerequisites, checksum failures or unsuccessful execution fail installation and preserve the selected environment; the installer never publishes an unverified candidate. No compilation or download occurs inside a programmatic tool call. Repair downloads are bounded to 64 MiB/120 seconds, extraction to 256 MiB, and the build to 30 minutes with process-tree teardown. Build jobs default from the canonical CPU/memory probe (one job per available GiB, bounded by effective CPUs); explicit `CARGO_BUILD_JOBS` remains honored, with toolchain overrides read from project `.env` and process environment taking precedence. Build files, private CMake and staged bindings are reclaimed on every settled exit; no persistent build cache is added. Measured on a glibc 2.17 host with 63 derived jobs: repair completed in 113 seconds, with largest child peak RSS 1.92 GiB; the reactor and host-tool round trip passed.
+With the application interpreter, `python -m bootstrap_pkg.runtime_checks` and `tofu healthcheck --runtime` remain read-only drift diagnostics. `python -m bootstrap_pkg.runtime_checks --repair` explicitly enables installer admission/repair. Repair requires Rust >=1.96 and a host C compiler; missing CMake is provisioned privately as a temporary build dependency. Missing prerequisites, checksum failures or unsuccessful execution fail installation and preserve the selected environment; the installer never publishes an unverified candidate. No compilation or download occurs inside a programmatic tool call. Repair downloads are bounded to 64 MiB/120 seconds, extraction to 256 MiB, and the build to 30 minutes with process-tree teardown. Build jobs default from the canonical CPU/memory probe (one job per available GiB, bounded by effective CPUs); explicit `CARGO_BUILD_JOBS` remains honored, with toolchain overrides read from project `.env` and process environment taking precedence. Build files, private CMake and staged bindings are reclaimed on every settled exit; no persistent build cache is added. Measured on a glibc 2.17 host with 63 derived jobs: repair completed in 113 seconds, with largest child peak RSS 1.92 GiB; the reactor and host-tool round trip passed.
 
 ## Pre-configuring the install (Linux / macOS)
 
@@ -126,7 +126,7 @@ An install rerun preserves the selected backend, local source edits, unspecified
 provider settings, and the configured port. Clean source checkouts update only
 by fast-forward; `--no-update` skips that step. Matching frontend artifacts are
 reused without a download or Node. When a source checkout has local Vite build
-dependencies, stale frontend assets are prepared through `serverctl.py
+dependencies, stale frontend assets are prepared through `tofu ctl
 prepare-frontend --parts frontend` before environment publication; a failed
 source build preserves the selected environment and published frontend rather
 than downloading a release graph from another source revision. Release trees
@@ -134,13 +134,13 @@ without a local builder retain the verified archive path. `--port` overrides an 
 both configuration and child startup. No occupied port is silently changed and
 no unrelated listener is killed. A healthy worker identified by the existing
 lifecycle manager is verified, not restarted, when it provably runs this
-checkout's code: its `processStartedAt` (`serverctl.py status --json`) is at
+checkout's code: its `processStartedAt` (`tofu ctl status --json`) is at
 least one second after HEAD last moved (the newest HEAD reflog entry, which has
 whole-second resolution). A worker keeps the code it imported at boot, so after
 `git pull` or the installer's own fast-forward an older worker is stale. An
 unavailable start time or reflog entry (no `.git`, no `/proc`) also counts as
 stale; uncommitted edits do not move HEAD and are not detected. For a stale
-worker an interactive rerun runs `serverctl.py restart`, which asks for
+worker an interactive rerun runs `tofu ctl restart`, which asks for
 confirmation, then verifies the restarted worker. A non-interactive rerun
 (`--non-interactive` or non-TTY stdin) leaves the worker untouched; it, a
 declined restart (exit 3) and a restart that reports no ready worker end, after
@@ -155,7 +155,7 @@ changed; scanning source mtimes is slow on large checkouts and flags unrelated
 generated or uncommitted writes; `TOFU_AUTO_RESTART` is a separate, default-off
 policy.
 
-The JSON receipt has `schema: 1`, `exit_code`, `status` (`installed`, `ready`, `restart-required`, `failed`), `phase`, `install_dir`, `python`, `url`, `log`, and `duration_seconds`. Only a verified live launch earns `ready`; `--no-launch` earns `installed` with no URL. `restart-required` exits 0: installation and runtime verification passed, but the verified worker at `url` may predate this checkout's code until `serverctl.py restart` runs. Runtime failure remains nonzero with `failed`. Receipts contain no provider credentials, but do contain local paths. They require a working Python at exit. Help/usage errors are side-effect-free and do not produce a receipt.
+The JSON receipt has `schema: 1`, `exit_code`, `status` (`installed`, `ready`, `restart-required`, `failed`), `phase`, `install_dir`, `python`, `url`, `log`, and `duration_seconds`. Only a verified live launch earns `ready`; `--no-launch` earns `installed` with no URL. `restart-required` exits 0: installation and runtime verification passed, but the verified worker at `url` may predate this checkout's code until `tofu ctl restart` runs. Runtime failure remains nonzero with `failed`. Receipts contain no provider credentials, but do contain local paths. They require a working Python at exit. Help/usage errors are side-effect-free and do not produce a receipt.
 Use a unique result path per invocation.
 
 Install-directory and selected conda-environment locks reject concurrent
@@ -479,7 +479,7 @@ any value that cannot be round-tripped safely is rejected before system state
 changes.
 
 If the port already belongs to this checkout's project-local worker, the handoff
-goes through `serverctl.py stop` and therefore retains the human approval gate.
+goes through `tofu ctl stop` and therefore retains the human approval gate.
 An unidentifiable listener is not killed. A parse, activation, startup, or
 health failure restores the previous supervisord config and, after a manual
 worker handoff, attempts to restore project-local ownership. Use `--no-handoff`
@@ -609,7 +609,7 @@ For a bug report or an assistant, one command collects the whole bounded,
 credential-redacted bundle even when the server is offline:
 
 ```bash
-python serverctl.py support-bundle \
+tofu ctl support-bundle \
   --output "tofu-support-$(date +%Y%m%d-%H%M%S).json"
 ```
 
@@ -621,10 +621,10 @@ sharing: logs may contain user text or secrets that redaction does not recognize
 For interactive troubleshooting, run these in order. All four are read-only:
 
 ```bash
-python serverctl.py status --json
-python serverctl.py doctor --json
-python serverctl.py logs -n 200
-python healthcheck.py --runtime
+tofu ctl status --json
+tofu ctl doctor --json
+tofu ctl logs -n 200
+python tofu healthcheck --runtime
 ```
 
 `status` answers who owns the process and whether it is ready. In JSON,
@@ -640,12 +640,12 @@ manual expansion of the support bundle; do not hand-query the database or guess
 which process to kill.
 
 For a conversation ID, run the read-only configured-backend inspector first:
-`python3 debug/inspect_conversation.py <conv_id>` (or the `serverctl.py
+`python3 debug/inspect_conversation.py <conv_id>` (or the `tofu ctl
 inspect-conversation` facade). Its transcript may contain private user text;
 review before sharing and use `--no-logs` when appropriate.
 
 If startup itself failed, the installer prints these commands automatically.
-Use `python serverctl.py start` to retry after correcting the reported cause.
+Use `tofu ctl start` to retry after correcting the reported cause.
 
 ### "GLIBC_2.25 not found" or "GLIBC_2.28 not found" at startup
 
@@ -808,7 +808,7 @@ explicitly recover the one-shot URL (the credential is intentionally redacted
 from general logs):
 
 ```bash
-docker compose exec tofu python serverctl.py login-url
+docker compose exec tofu tofu ctl login-url
 ```
 
 Open that URL once to install the browser cookie; only then deliberately change
@@ -878,7 +878,7 @@ cache or retention setting.
 Native artifacts copied between containers still require actual host execution:
 matching wheel tags and versions alone cannot prove loader compatibility. The
 Wasmtime reactor/host-tool and PDF checks run before candidate publication;
-`healthcheck.py --runtime` verifies launched application readiness separately.
+`tofu healthcheck --runtime` verifies launched application readiness separately.
 Supported repair and diagnostic commands are documented above.
 
 Installer diagnostics redact provider and package-index secrets supplied in

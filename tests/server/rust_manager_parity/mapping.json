@@ -77,6 +77,11 @@
       "note": "Empty tracked file with no tests; application boot fingerprint area.",
       "rust": []
     },
+    "tests/server/test_boot_phase_diagnostics.py": {
+      "category": "application-owner",
+      "note": "Startup-phase diagnostics in server.py/lib; the manager's restart preparation is separately covered by the parity cases.",
+      "rust": []
+    },
     "tests/server/test_bootstrap_model_catalog.py": {
       "category": "application-owner",
       "note": "Application process, HTTP layer or shared library (server.py/lib); not Phase 2.",
@@ -204,13 +209,6 @@
       "category": "application-owner",
       "note": "Application process, HTTP layer or shared library (server.py/lib); not Phase 2.",
       "rust": []
-    },
-    "tests/server/test_frontend_preparation_lock.py": {
-      "category": "python-owner-retained",
-      "note": "serverctl.py prepare-frontend child owns the frontend gate the Rust manager runs as a preparation child.",
-      "rust": [
-        "tests/server/rust_manager_parity/test_lifecycle_parity.py::test_frontend_preparation_failure_refuses_before_stop"
-      ]
     },
     "tests/server/test_headless_agent_server.py": {
       "category": "application-owner",
@@ -364,6 +362,11 @@
     "tests/server/test_logging_shared_rotation.py": {
       "category": "application-owner",
       "note": "Application process, HTTP layer or shared library (server.py/lib); not Phase 2.",
+      "rust": []
+    },
+    "tests/server/test_loop_watchdog_hooks_provider.py": {
+      "category": "application-owner",
+      "note": "Application loop-watchdog helper ownership in server.py/lib; not the lifecycle manager.",
       "rust": []
     },
     "tests/server/test_loopback_channels_disable_nagle.py": {
@@ -597,15 +600,6 @@
         "packages/tofu-manager/src/restart_preparation.rs::tests::frames_outside_the_contract_are_rejected"
       ]
     },
-    "tests/server/test_restart_preparation_safety.py": {
-      "category": "python-owner-retained",
-      "note": "serverctl.py prepare-frontend budgets and descendant cleanup; Rust composes the same budgets and kills the child group.",
-      "rust": [
-        "packages/tofu-manager/src/preparation.rs::tests::budgets_compose_like_restart_budget",
-        "packages/tofu-manager/src/child.rs::tests::timeout_kills_the_whole_group",
-        "packages/tofu-manager/src/child.rs::tests::failure_reports_exit_and_both_streams"
-      ]
-    },
     "tests/server/test_restart_resume_application.py": {
       "category": "application-owner",
       "note": "Application chat resume and router wake across a restart; application owner.",
@@ -668,6 +662,11 @@
     "tests/server/test_server_entry.py": {
       "category": "application-owner",
       "note": "Application process, HTTP layer or shared library (server.py/lib); not Phase 2.",
+      "rust": []
+    },
+    "tests/server/test_server_entrypoint_shim.py": {
+      "category": "client-unchanged",
+      "note": "server.py is a pure exec shim for the Rust tofu-server serving entrypoint.",
       "rust": []
     },
     "tests/server/test_server_fault_capture.py": {
@@ -769,17 +768,7 @@
     },
     "tests/server/test_serverctl.py": {
       "category": "client-unchanged",
-      "note": "serverctl.py CLI (cron ensure, status, manager refresh) talks to whichever manager answers the unchanged HTTP protocol.",
-      "rust": []
-    },
-    "tests/server/test_serverctl_browser_preparation.py": {
-      "category": "client-unchanged",
-      "note": "serverctl.py browser preparation and status reporting; client side.",
-      "rust": []
-    },
-    "tests/server/test_serverctl_start_deadline.py": {
-      "category": "client-unchanged",
-      "note": "serverctl.py lifecycle request deadline; client side of the unchanged protocol.",
+      "note": "serverctl.py is a pure exec shim; the tests pin its historical spelling and the native tofu ctl prepare-frontend surface.",
       "rust": []
     },
     "tests/server/test_shutdown_hard_deadline.py": {
@@ -864,6 +853,11 @@
       "note": "Application process, HTTP layer or shared library (server.py/lib); not Phase 2.",
       "rust": []
     },
+    "tests/server/test_upload_image_shrink_quality.py": {
+      "category": "application-owner",
+      "note": "Upload image encoding in routes/lib; not Phase 2.",
+      "rust": []
+    },
     "tests/server/test_upload_resource_limits.py": {
       "category": "application-owner",
       "note": "Application process, HTTP layer or shared library (server.py/lib); not Phase 2.",
@@ -902,21 +896,6 @@
     "tests/server/test_zombie_liveness_consumers.py": {
       "category": "application-owner",
       "note": "Application/storage liveness consumers of zombie processes; not the manager.",
-      "rust": []
-    },
-    "tests/server/test_boot_phase_diagnostics.py": {
-      "category": "application-owner",
-      "note": "Startup-phase diagnostics in server.py/lib; the manager's restart preparation is separately covered by the parity cases.",
-      "rust": []
-    },
-    "tests/server/test_loop_watchdog_hooks_provider.py": {
-      "category": "application-owner",
-      "note": "Application loop-watchdog helper ownership in server.py/lib; not the lifecycle manager.",
-      "rust": []
-    },
-    "tests/server/test_upload_image_shrink_quality.py": {
-      "category": "application-owner",
-      "note": "Upload image encoding in routes/lib; not Phase 2.",
       "rust": []
     }
   },

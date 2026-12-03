@@ -13,8 +13,8 @@ pytestmark = pytest.mark.unit
 @pytest.fixture(autouse=True)
 def _isolate_engine_preparation(monkeypatch):
     # These tests own boot ordering/retries, not an installation's artifacts.
-    import serverctl
-    monkeypatch.setattr(serverctl, 'prepare_native_engine_artifact', lambda *a, **k: '')
+    import lib.server.tofu_prepare as prepare
+    monkeypatch.setattr(prepare, 'prepare_native_engine_artifact', lambda *a, **k: '')
 
 
 @pytest.fixture(autouse=True)
@@ -31,19 +31,24 @@ def _assembly_boot_epoch(monkeypatch):
     # Re-executing server.py re-runs inject_runtime, which rebinds this
     # global, and those fixtures restore only sys.modules. Bind the live
     # server module's boot epoch before these tests own recovery ordering.
-    import server
     import lib.server.server_assembly as assembly
-    monkeypatch.setattr(assembly, '_BOOT_STARTED_AT', server._BOOT_T0)
+    monkeypatch.setattr(assembly, '_BOOT_STARTED_AT', 1_700_000_000.0)
 
 
 def test_init_database_runs_complete_recovery_sequence(monkeypatch):
-    import server
+    import lib.server.server_assembly as assembly
     import lib.orchestration.startup_recovery as orchestration_recovery
     import lib.conversations.project_brain_startup as brain_startup
     import lib.shutdown_marker as shutdown_marker
     import lib.swarm.integration as swarm_integration
     import lib.tasks_pkg.manager as task_manager
     import lib.turn_lifecycle as turns
+
+    from types import SimpleNamespace
+    monkeypatch.setattr(assembly, '_DEPLOYMENT_CONFIGURATION',
+                        SimpleNamespace(process_role='all', mode='personal',
+                                        distributed_preview_read_only=False))
+    monkeypatch.setattr(assembly, '_boot', lambda *_: None)
 
     calls = []
     previous_shutdown = {'verdict': 'unclean'}
@@ -89,7 +94,7 @@ def test_init_database_runs_complete_recovery_sequence(monkeypatch):
         swarm_integration, 'start_swarm_output_cleanup',
         lambda: calls.append('swarm-output-cleanup'))
     monkeypatch.setattr(
-        server, '_start_log_aggregate_runtime_after_recovery',
+        assembly, '_start_log_aggregate_runtime_after_recovery',
         lambda: calls.append('log-aggregate-flusher'))
     import lib.message_queue as message_queue
     monkeypatch.setattr(
@@ -107,7 +112,7 @@ def test_init_database_runs_complete_recovery_sequence(monkeypatch):
         restart_notice, 'deliver_restart_notices',
         lambda: calls.append('restart-notices') or [])
 
-    server._init_database()
+    assembly._init_database()
 
     # Readiness-critical recovery stays in the boot phase; reconstructible
     # best-effort work moved behind the readiness gate
@@ -116,7 +121,7 @@ def test_init_database_runs_complete_recovery_sequence(monkeypatch):
     assert calls == [
         'brain-cutover',
         'shutdown-marker',
-        ('task-recovery', previous_shutdown, int(server._BOOT_T0 * 1000)),
+        ('task-recovery', previous_shutdown, int(1_700_000_000.0 * 1000)),
         ('boot-recovered', None),
         'brain-recovery',
         ('orchestration-recovery', 'worker_lost'),
@@ -243,8 +248,8 @@ def test_start_storage_does_not_retry_typed_integrity_failure(monkeypatch):
     import lib.server.server_assembly as assembly
     import lib.storage as storage_pkg
     from lib.storage.errors import StorageError
-    import serverctl
-    monkeypatch.setattr(serverctl, 'prepare_native_engine_artifact', lambda *a, **k: '')
+    import lib.server.tofu_prepare as prepare
+    monkeypatch.setattr(prepare, 'prepare_native_engine_artifact', lambda *a, **k: '')
     monkeypatch.setattr(assembly, '_boot', lambda *a, **k: None)
     monkeypatch.setattr(assembly.time, 'sleep', lambda _: pytest.fail('integrity failure must fail immediately'))
     calls = []
@@ -263,10 +268,10 @@ def test_external_storage_boot_never_rebuilds_its_owner_engine(monkeypatch):
     import lib.server.server_assembly as assembly
     import lib.storage as storage_pkg
     from lib.storage.errors import StorageError
-    import serverctl
+    import lib.server.tofu_prepare as prepare
 
     monkeypatch.setenv('TOFU_STORAGE_CONNECTION_FILE', '/private/native-connection.json')
-    monkeypatch.setattr(serverctl, 'prepare_native_engine_artifact',
+    monkeypatch.setattr(prepare, 'prepare_native_engine_artifact',
                         lambda *a, **k: pytest.fail('attaching application must not replace the owner engine'))
     monkeypatch.setattr(assembly, '_boot', lambda *a, **k: None)
     calls = []

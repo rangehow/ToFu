@@ -2,9 +2,10 @@
 
 ## Scope
 
-This package contains reusable support for `serverctl.py`. Server lifecycle
-ownership remains in the application lifecycle modules; conversation diagnosis
-begins with `debug/inspect_conversation.py`.
+This package contains reusable support for the Rust `tofu ctl` artifact
+preflight and for the legacy Python application restart bridge. The historical
+`serverctl.py` is a pure exec shim; lifecycle ownership is Rust `tofu-manager`.
+Conversation diagnosis begins with `debug/inspect_conversation.py`.
 
 `native_engine.py` owns compiled source identity, bounded staging/build/download, and
 pre-shutdown preparation. It never opens user databases or restarts a service.

@@ -1847,3 +1847,48 @@ fn status_page_cli_enforces_security_and_writes_private_dotenv() {
     let status = child.wait().unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn ctl_prepare_frontend_help_invalid_parts_and_fresh_artifact() {
+    let help = Command::new(tofu_bin())
+        .args(["ctl", "prepare-frontend", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("storage-engine"), "{help_text}");
+
+    let bad = Command::new(tofu_bin())
+        .args(["ctl", "prepare-frontend", "--parts", "nope"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid choice"));
+
+    let dir = TempDir::new("prepare-fresh");
+    fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    fs::write(
+        dir.path().join("scripts/verify_frontend_dist.py"),
+        "raise SystemExit(0)\n",
+    )
+    .unwrap();
+    let fresh = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "--project",
+            dir.path().to_str().unwrap(),
+            "prepare-frontend",
+            "--parts",
+            "frontend",
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .output()
+        .unwrap();
+    assert!(
+        fresh.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&fresh.stdout),
+        String::from_utf8_lossy(&fresh.stderr)
+    );
+    assert!(String::from_utf8_lossy(&fresh.stdout).contains("Frontend artifact is ready."));
+}

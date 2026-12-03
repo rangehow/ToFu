@@ -16,6 +16,7 @@ use crate::doctor::{
 use crate::healthcheck;
 use crate::http_client::{self, percent_encode, HttpError};
 use crate::login_url;
+use crate::prepare;
 use crate::support_bundle;
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
@@ -134,6 +135,7 @@ Actions:
   login-url            Print the local UI URL or recover the first-run private login URL
   support-bundle       Emit bounded diagnostics with common credentials redacted
   inspect-conversation Read one conversation and its matching log evidence
+  prepare-frontend     Validate or repair worker artifacts before a replacement
 
 Global options (accepted before or after <ACTION>):
   --project PATH           Project checkout path (default: auto-detected)
@@ -367,7 +369,7 @@ pub fn run(args: &[String]) -> i32 {
 
     if matches!(
         action.as_str(),
-        "start" | "stop" | "restart" | "ensure" | "install-recovery"
+        "start" | "stop" | "restart" | "ensure" | "install-recovery" | "prepare-frontend"
     ) {
         if let Err(msg) = check_inherited_instance_env(&config) {
             eprintln!("Refused: {msg}");
@@ -408,6 +410,7 @@ pub fn run(args: &[String]) -> i32 {
         "login-url" => login_url::cmd_login_url(&config, &action_args),
         "support-bundle" => support_bundle::cmd_support_bundle(&config, &action_args),
         "inspect-conversation" => cmd_inspect_conversation(&config, &action_args),
+        "prepare-frontend" => prepare::cmd_prepare_frontend(&config, &action_args),
         other => {
             eprintln!(
                 "error: unknown `tofu ctl` action `{other}` (expected start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle)"
@@ -1829,12 +1832,32 @@ fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i
         map.insert("serverArgs".into(), server_args_val);
         map.insert("serverEnv".into(), json!(server_env));
         if let Some(reason) = &uncertified_reason {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
             let operator = std::env::var("USER")
                 .or_else(|_| std::env::var("LOGNAME"))
-                .unwrap_or_default();
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "unknown".to_owned());
+            // The manager accepts the audited 32-hex decision id, not the raw
+            // operator sentence. Derive it from this invocation's identity.
+            let mut first = DefaultHasher::new();
+            std::process::id().hash(&mut first);
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+                .hash(&mut first);
+            reason.hash(&mut first);
+            let mut second = DefaultHasher::new();
+            operator.hash(&mut second);
+            reason.hash(&mut second);
+            let decision_id = format!("{:016x}{:016x}", first.finish(), second.finish());
             map.insert(
                 "engineOverride".into(),
                 json!({
+                    "decisionId": decision_id,
                     "reason": reason,
                     "door": "tofu ctl restart",
                     "operator": operator,

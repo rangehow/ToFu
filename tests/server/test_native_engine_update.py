@@ -223,9 +223,9 @@ def test_external_override_is_never_overwritten(project, tmp_path, monkeypatch):
 
 
 def test_gui_update_cannot_report_success_when_engine_preparation_fails(monkeypatch):
-    import serverctl
+    import lib.server.tofu_prepare as prepare
     from lib.self_update._apply import _prepare_updated_engine
-    monkeypatch.setattr(serverctl, 'prepare_native_engine_artifact', lambda *_a, **_kw: 'engine unavailable')
+    monkeypatch.setattr(prepare, 'prepare_native_engine_artifact', lambda *_a, **_kw: 'engine unavailable')
     events = []
     result = _prepare_updated_engine({'ok': True, 'changed': True, 'needs_restart': True}, lambda *args: events.append(args))
     assert not result['ok'] and not result['needs_restart']
@@ -239,10 +239,10 @@ def test_in_place_restart_engine_stage_refuses_before_any_frontend_work(monkeypa
     stage leaves the engine to the manager (test_application_restart_control.py,
     docs/NATIVE_STORAGE_LIFECYCLE.md "Application restarts never depend on the
     storage engine build")."""
-    import serverctl
+    import lib.server.tofu_prepare as prepare
     from serverctl_pkg.application_restart import main
-    monkeypatch.setattr(serverctl, 'prepare_native_engine_artifact', lambda *_, **__: 'engine unavailable')
-    monkeypatch.setattr(serverctl, 'prepare_source_frontend_artifact',
+    monkeypatch.setattr(prepare, 'prepare_native_engine_artifact', lambda *_, **__: 'engine unavailable')
+    monkeypatch.setattr(prepare, 'prepare_source_frontend_artifact',
                         lambda *_, **__: pytest.fail('must stop at engine refusal'))
     assert main(['--stage', 'prepare-storage-engine']) == 1
 
@@ -281,33 +281,38 @@ def test_unconfigured_personal_backend_keeps_existing_sqlite_authority(
     assert not engines.prepare(project, {})
 
 
-def test_cli_uses_canonical_native_selection(project, monkeypatch):
-    import serverctl
-    monkeypatch.setenv('TOFU_PERSONAL_STORAGE_BACKEND', 'tofudb')
+def test_engine_preparation_glue_calls_the_rust_cli(project, monkeypatch):
+    import subprocess
+    import lib.server.tofu_prepare as prepare
+    monkeypatch.setattr(prepare, 'resolve_tofu_binary', lambda *_a, **_k: '/opt/tofu')
     calls = []
-    monkeypatch.setattr(engines, '_run', lambda command, **kw: calls.append((command, kw)) or '')
-    assert serverctl.prepare_native_engine_artifact('test', project=str(project)) == ''
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, stdout='engine ready\n', stderr='')
+    monkeypatch.setattr(prepare.subprocess, 'run', run)
+    assert prepare.prepare_native_engine_artifact('test', project=str(project)) == ''
     assert len(calls) == 1
-    assert calls[0][0][1:3] == ['-m', 'serverctl_pkg.native_engine']
-    assert calls[0][1]['progress']
-    assert calls[0][1]['termination_grace'] > 5  # Worker must finish compiler cleanup.
+    argv = calls[0][0]
+    assert argv[:4] == ['/opt/tofu', 'ctl', '--project', str(project)]
+    assert argv[4:8] == ['prepare-frontend', '--operation', 'test', '--parts']
+    assert argv[8] == 'storage-engine'
 
 
 def test_cold_boot_prepares_before_storage_and_stops_on_failure(monkeypatch):
-    import serverctl
+    import lib.server.tofu_prepare as prepare
     import lib.server.server_assembly as assembly
     import lib.storage as storage
     calls = []
     monkeypatch.setattr(assembly, '_boot', lambda *_: None)
     monkeypatch.setattr(assembly, '_server_log', __import__('logging').getLogger('test'))
-    monkeypatch.setattr(serverctl, 'prepare_native_engine_artifact',
+    monkeypatch.setattr(prepare, 'prepare_native_engine_artifact',
                         lambda *a, **k: calls.append('prepare') or '')
     monkeypatch.setattr('lib.storage.service.storage_runtime', lambda: SimpleNamespace(start=lambda: calls.append('storage')))
     monkeypatch.setattr(storage, 'storage_status', lambda: {'ready': True})
     assembly._start_storage_authority_sql()
     assert calls == ['prepare', 'storage']
     calls.clear()
-    monkeypatch.setattr(serverctl, 'prepare_native_engine_artifact', lambda *a, **k: 'engine unavailable')
+    monkeypatch.setattr(prepare, 'prepare_native_engine_artifact', lambda *a, **k: 'engine unavailable')
     with pytest.raises(RuntimeError, match='engine unavailable'):
         assembly._start_storage_authority_sql()
     assert calls == []

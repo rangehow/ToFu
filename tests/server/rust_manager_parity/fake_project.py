@@ -345,6 +345,16 @@ def build_project(root: Path, *, native_storage: bool = False, execution: bool =
     (project / 'data').mkdir(parents=True)
     (project / 'logs').mkdir()
     (project / 'server.py').write_text(WORKER)
+    # The lifecycle manager spawns the Rust serving entrypoint. This disposable
+    # project keeps the stdlib worker double as its body, named tofu-server so
+    # the manager's command-line identity check accepts the real door.
+    server_bin = project / 'target' / 'release' / 'tofu-server'
+    server_bin.parent.mkdir(parents=True)
+    server_bin.write_text(
+        '#!/usr/bin/env python3\n'
+        'exec(compile(open("server.py", encoding="utf-8").read(), "server.py", "exec"))\n'
+    )
+    server_bin.chmod(0o755)
     (project / 'stop.sh').write_text('#!/bin/sh\nexit 0\n')
     (project / 'serverctl.py').write_text(SERVERCTL)
     if native_storage or execution:

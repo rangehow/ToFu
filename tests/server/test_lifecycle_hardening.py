@@ -239,65 +239,6 @@ def test_guard_healthy_probes_recorded_protocol_first(tmp_path):
     assert 'https://' not in first, 'http mode probed https first'
 
 
-def test_server_records_serve_mode_after_tls_decision(tmp_path):
-    import server
-    p = tmp_path / '.last_serve_mode'
-    server._record_serve_mode('https', path=str(p))
-    assert p.read_text().strip() == 'https'
-    server._record_serve_mode('http', path=str(p))
-    assert p.read_text().strip() == 'http'
-    with pytest.raises(ValueError):
-        server._record_serve_mode('ftp', path=str(p))
-
-    src = _read(SERVER_PY)
-    decide = src.index('_tls_cert, _tls_key = _ensure_tls_certs(')
-    record = src.index("_record_serve_mode('https' if")
-    assert record > decide, \
-        'the mode must be recorded AFTER the TLS decision, not before it'
-
-
-@pytest.mark.parametrize(
-    ('kwargs', 'expected_tls', 'expected_reason'),
-    [
-        ({}, False, 'proxy-safe-default'),
-        ({'behind_proxy': True}, False, 'reverse-proxy'),
-        ({'tls_value': '1'}, True, 'explicitly-enabled'),
-        ({'tls_value': 'true'}, True, 'explicitly-enabled'),
-        ({'tls_value': '0'}, False, 'explicitly-disabled'),
-        ({'tls_value': 'off'}, False, 'explicitly-disabled'),
-        ({'certfile': 'cert.pem', 'keyfile': 'key.pem'},
-         True, 'configured-certificate'),
-        ({'behind_proxy': True, 'tls_value': '1'},
-         True, 'explicitly-enabled'),
-        ({'no_tls': True, 'tls_value': '1'},
-         False, 'command-line-disabled'),
-        ({'tls_value': '0', 'certfile': 'cert.pem', 'keyfile': 'key.pem'},
-         False, 'explicitly-disabled'),
-    ],
-)
-def test_listener_tls_policy_is_explicit_and_proxy_safe(
-        kwargs, expected_tls, expected_reason):
-    """Unknown/sparse launch environments must never guess TLS.
-
-    This covers interactive starts, manager recovery, cron/systemd's reduced
-    environment, and arbitrary HTTPS-terminating proxies. Direct TLS remains
-    available through an explicit flag or certificate pair.
-    """
-    import server
-    use_tls, reason, invalid = server._resolve_tls_policy(**kwargs)
-    assert use_tls is expected_tls
-    assert reason == expected_reason
-    assert invalid == ''
-
-
-def test_listener_tls_policy_rejects_ambiguous_values_to_http():
-    import server
-    use_tls, reason, invalid = server._resolve_tls_policy(tls_value='sometimes')
-    assert use_tls is False
-    assert reason == 'proxy-safe-default'
-    assert invalid == 'sometimes'
-
-
 # ─────────────────────────────────────────────────────────────────────
 #  D. heartbeat-wedge relaunch (first cause) + serve-death self-kill
 # ─────────────────────────────────────────────────────────────────────
@@ -478,17 +419,6 @@ def test_guard_boot_in_progress_still_yields_without_heartbeat(tmp_path):
             holder.kill()
             holder.wait(timeout=5)
 
-
-def test_listener_unavailability_decision_matrix():
-    """Consecutive listener loss is observable and recovery resets the streak."""
-    import server
-    f = server._listener_death_decide
-    assert f(False, False, 0, 5) == (False, 0, False), \
-        'startup window (never bound) must not fire'
-    assert f(False, True, 0, 5) == (True, 0, False), 'first sight of bound arms the watch'
-    assert f(True, False, 0, 5) == (True, 1, False), 'first miss only counts'
-    assert f(True, False, 4, 5) == (True, 5, True), 'K consecutive misses ⇒ report unavailable'
-    assert f(True, True, 3, 5) == (True, 0, False), 'recovery resets the streak'
 
 
 

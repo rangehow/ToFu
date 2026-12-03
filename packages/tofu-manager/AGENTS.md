@@ -27,7 +27,8 @@ inspection/probe/environment helpers imported by `serverctl.py`,
   `certification.rs`), log retention (`log_retention.rs`), lead audit
   (`lead_audit.rs`), process-owner exit records (`process_owner.rs`), and
   execution-plan drift checks (`execution_plan.rs`) all run natively in Rust.
-  Only the external preparation (`serverctl.py prepare-frontend`), detached
+  Only the external preparation (the retired `serverctl.py` shim forwards to
+  Rust `tofu ctl prepare-frontend`), detached
   background workers (`runtime_replica build`, `python_bytecode_cache sweep`,
   `engine_precertify --run`), resident host children (`resident.rs`), and the
   optional front-door child (`front_door.rs`, activated only when

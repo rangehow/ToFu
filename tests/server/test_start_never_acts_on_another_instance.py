@@ -38,8 +38,6 @@ def test_serverctl_controls_its_own_checkout_whatever_the_shell_exports(tmp_path
 def test_an_inherited_instance_environment_refuses_every_instance_action(monkeypatch, tmp_path, capsys,
                                                                          command):
     monkeypatch.setenv('TOFU_PROJECT_PATH', str(tmp_path / 'live-checkout'))
-    monkeypatch.setattr(serverctl, '_request',
-                        lambda *_a, **_k: pytest.fail('a refused action must not reach any manager'))
 
     assert serverctl.main(command) == 2
     error = capsys.readouterr().err
@@ -53,17 +51,6 @@ def test_the_own_checkout_and_read_only_commands_are_not_refused(monkeypatch):
     serverctl.refuse_inherited_instance_environment()
     assert 'status' not in serverctl._INSTANCE_ACTIONS and 'doctor' not in serverctl._INSTANCE_ACTIONS
 
-
-def test_a_manager_port_owned_by_another_project_is_never_relaunched(monkeypatch):
-    monkeypatch.setattr(serverctl, '_request',
-                        lambda path, *_a, **_k: {'ok': True, 'projects': ['/srv/live-tofu']})
-    monkeypatch.setattr(serverctl, 'prepare_source_frontend_artifact',
-                        lambda *_a: pytest.fail('a refused start must not build artifacts'))
-    monkeypatch.setattr(serverctl.subprocess, 'run',
-                        lambda *_a, **_k: pytest.fail('a refused start must not launch a manager'))
-
-    with pytest.raises(serverctl.ManagerServesAnotherProject, match='/srv/live-tofu'):
-        serverctl.ensure_manager()
 
 
 def _project(tmp_path: Path) -> Path:

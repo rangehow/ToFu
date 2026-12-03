@@ -407,7 +407,7 @@ uv run make test-unit
 ├── frontend/
 ├── routes/
 ├── server.py
-├── serverctl.py
+├── serverctl.py    # exec shim -> tofu ctl
 ├── Dockerfile
 ├── pyproject.toml
 └── MANIFEST.in

@@ -116,20 +116,6 @@ def test_work_failure_releases_lock_and_deadline_scope(tmp_path, monkeypatch):
         pass  # A failed owner must not strand the next preparation.
 
 
-def test_cli_child_timeout_covers_queue_and_preparation(monkeypatch, tmp_path):
-    import runtime_guards
-    import serverctl
-    monkeypatch.setattr(runtime_guards, 'load_deployment_configuration',
-                        lambda _: SimpleNamespace(storage_backend='tofudb'))
-    monkeypatch.setattr(engines, 'reconcile_project_pin', lambda *_: False)
-    budgets = []
-    def child(*_, timeout, **kwargs):
-        budgets.append(timeout)
-        return ''
-    monkeypatch.setattr(engines, '_run', child)
-    assert serverctl.prepare_native_engine_artifact('restart', project=str(tmp_path)) == ''
-    assert budgets == [engines.PREPARATION_TOTAL_TIMEOUT_SECONDS + 30]
-
 
 @pytest.mark.parametrize('wait_seconds', [0, 495, 599])
 def test_work_uses_unused_queue_budget_without_renewing_total(tmp_path, monkeypatch, wait_seconds):

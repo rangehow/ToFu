@@ -25,7 +25,8 @@ use crate::contracts::{
     wait_execution_timeout_ms,
 };
 use crate::discovery::{
-    argument_signature, disclosed_names_for_catalog, extract_terms, normalized_entries,
+    argument_signature, capability_search_concepts, disclosed_names_for_catalog, extract_terms,
+    normalized_entries,
     record_search_items, route_capability_aliases, routed_native_spec_keys, schema_fingerprint,
     StickyExposureCache,
 };
@@ -65,7 +66,9 @@ use crate::process_and_restart::{
     validate_custom_tool_specs, validate_environment,
 };
 use crate::programmatic::{
-    called_tool, catalog_search_arguments, encode_programmatic_output,
+    budget_begin as programmatic_budget_begin, budget_commit as programmatic_budget_commit,
+    budget_new as programmatic_budget_new, called_tool, catalog_search_arguments,
+    encode_programmatic_output,
     local_programmatic_tool_names, local_ptc_guidance, observation_payload,
     parse_user_action_requirement, program_backend, programmatic_output_schema, programmatic_tier,
     requirement_scope, split_batch_limits, text_lane_content, truncate_utf8,
@@ -481,6 +484,7 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> ToolsResu
         ))),
 
         // ── discovery, routing & disclosure_state ────────────────────────
+        "capability_search_concepts" => Ok(capability_search_concepts()),
         "route_capability_aliases" => {
             Ok(json!(route_capability_aliases(str_arg(payload, "group"))))
         }
@@ -1162,6 +1166,20 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> ToolsResu
             i64_arg(payload, "remaining", 0).max(0) as usize,
             &string_vec_arg(payload, "call_ids"),
         ))),
+        "programmatic_budget_new" => Ok(programmatic_budget_new(i64_arg(
+            payload,
+            "max_bytes",
+            0,
+        ))),
+        "programmatic_budget_begin" => Ok(programmatic_budget_begin(
+            payload.get("state").unwrap_or(&Value::Null),
+            &vec_arg(payload, "call_ids"),
+        )),
+        "programmatic_budget_commit" => Ok(programmatic_budget_commit(
+            payload.get("state").unwrap_or(&Value::Null),
+            &vec_arg(payload, "deliveries"),
+        )),
+
         "catalog_search_arguments" => Ok(Value::Array(catalog_search_arguments(&vec_arg(
             payload, "args",
         ))?)),

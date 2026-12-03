@@ -115,11 +115,8 @@ class ProgrammaticResultBudget:
     """One-program, memory-bounded lane for local JavaScript child results."""
 
     def __init__(self, max_bytes: int = PROGRAMMATIC_MAX_OUTPUT_BYTES):
-        self._max_bytes = max(0, int(max_bytes))
-        self._remaining = self._max_bytes
-        self._raw_bytes = 0
-        self._output_bytes = 0
-        self._truncated_results = 0
+        self._state = dict(_bridge.call(
+            'programmatic_budget_new', {'max_bytes': int(max_bytes)}))
         self._canonical_remaining = 1024 * 1024
         self._lock = threading.Lock()
 
@@ -128,34 +125,35 @@ class ProgrammaticResultBudget:
         if not ordered:
             return ProgrammaticResultBatch(self, {})
         with self._lock:
-            remaining = self._remaining
+            state = dict(self._state)
         limits = {
-            k: int(v)
-            for k, v in _bridge.call(
-                'split_batch_limits',
-                {'remaining': remaining, 'call_ids': ordered},
-            ).items()
+            key: int(value)
+            for key, value in _bridge.call(
+                'programmatic_budget_begin',
+                {'state': state, 'call_ids': ordered},
+            )['limits'].items()
         }
         return ProgrammaticResultBatch(self, limits)
 
-    def _commit(self, *, raw_bytes: int, output_bytes: int,
-                truncated_results: int) -> None:
+    def _commit(self, deliveries: list[dict[str, Any]]) -> None:
+        projections = [
+            {
+                'rawBytes': int(value.get('rawBytes') or 0),
+                'outputBytes': int(value.get('outputBytes') or 0),
+                'truncated': bool(value.get('truncated')),
+            }
+            for value in deliveries
+        ]
         with self._lock:
-            consumed = min(self._remaining, max(0, int(output_bytes)))
-            self._remaining -= consumed
-            self._raw_bytes += max(0, int(raw_bytes))
-            self._output_bytes += consumed
-            self._truncated_results += max(0, int(truncated_results))
+            self._state = dict(_bridge.call(
+                'programmatic_budget_commit',
+                {'state': self._state, 'deliveries': projections},
+                sanitize=True,
+            ))
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
-            return {
-                'maxBytes': self._max_bytes,
-                'rawBytes': self._raw_bytes,
-                'outputBytes': self._output_bytes,
-                'remainingBytes': self._remaining,
-                'truncatedResults': self._truncated_results,
-            }
+            return dict(self._state)
 
 
 class ProgrammaticResultBatch:
@@ -201,11 +199,7 @@ class ProgrammaticResultBatch:
                 return
             self._finished = True
             values = list(self._results.values())
-        self._owner._commit(
-            raw_bytes=sum(int(value.get('rawBytes') or 0) for value in values),
-            output_bytes=sum(int(value.get('outputBytes') or 0) for value in values),
-            truncated_results=sum(bool(value.get('truncated')) for value in values),
-        )
+        self._owner._commit(values)
 
 
 __all__ = [

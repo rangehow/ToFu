@@ -56,7 +56,7 @@ from lib.llm._rust_bridge import (
 )
 from lib.llm._sse_framer import SSEEvent
 from lib.llm.llm_errors import ProviderToolCallFloodError as ProviderToolCallFloodError
-from lib.llm._transport import StreamProgress, chat_url, headers
+from lib.llm._transport import StreamProgress, chat_url
 from lib.llm.cache import add_cache_breakpoints
 from lib.llm.diagnostics import RawSSEDumper
 from lib.llm.stream_result import (
@@ -90,7 +90,6 @@ from lib.llm.llm_errors import (
 from lib.llm.request_repair import (
     apply_learned_request_facts,
     mark_status_line_refusal,
-    merge_required_request_headers,
 )
 from lib.log import get_logger
 from lib.model_info import (
@@ -449,8 +448,7 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
     from lib.llm.route_features import body_route_profile, route_feature
     _route_inference_profile = body_route_profile(body)
     from lib.llm.cache_affinity import (
-        cache_affinity_evidence, cache_affinity_key,
-        merge_cache_affinity_headers)
+        cache_affinity_evidence, cache_affinity_key)
     _cache_affinity_key = cache_affinity_key(body)
 
     # All routes use the local verified continuation owner. Legacy native
@@ -706,42 +704,31 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
     _context_lineage = _admitted_request.context_diagnostics()
     if _context_lineage:
         _context_lineage['traceId'] = trace_id
-    if api_protocol == 'anthropic':
-        from lib.llm.anthropic_outbound import anthropic_headers
-        hdrs = anthropic_headers(api_key, extra_headers)
-        if oauth == 'claude':
-            # Subscription tokens are rejected on Authorization: Bearer
-            # (401 since 2026); the token must ride x-api-key only.
-            hdrs.pop('Authorization', None)
-        else:
-            from lib.llm.gateway_shape import gateway_anthropic_headers
-            hdrs.update(gateway_anthropic_headers(base_url))
-    else:
-        hdrs = headers()
-        if api_key:
-            hdrs['Authorization'] = f'Bearer {api_key}'
-        if extra_headers:
-            hdrs.update(extra_headers)
-    merge_cache_affinity_headers(
-        hdrs, _route_inference_profile, protocol=api_protocol, oauth=oauth,
-        key=_cache_affinity_key)
-    merge_required_request_headers(hdrs, _required_headers)
-    if oauth != 'codex':
-        # Gateway trace correlation. chatgpt.com has no consumer for it, and
-        # first-party Codex requests never carry it; plan.trace_id still
-        # correlates local logs and archives.
-        hdrs['M-TraceId'] = trace_id
-    if _admitted_request.content_encoding:
-        hdrs['Content-Encoding'] = _admitted_request.content_encoding
-    if (api_protocol == 'responses'
+    # One pure-Rust merge owns protocol credentials, caller extras, the
+    # prompt-cache affinity carrier, required learned headers, the trace id
+    # (never for first-party Codex) and the Responses multi-agent beta marker.
+    _gateway_headers = None
+    if api_protocol == 'anthropic' and oauth != 'claude':
+        from lib.llm.gateway_shape import gateway_anthropic_headers
+        _gateway_headers = gateway_anthropic_headers(base_url)
+    hdrs = _rust_call("wire_build_attempt_headers", {
+        "api_protocol": api_protocol,
+        "api_key": api_key or '',
+        "default_api_key": (_lib.LLM_API_KEYS[0] if _lib.LLM_API_KEYS else ''),
+        "extra_headers": extra_headers,
+        "oauth": oauth,
+        "gateway_anthropic_headers": _gateway_headers,
+        "inference_profile": _route_inference_profile,
+        "cache_affinity_key": _cache_affinity_key,
+        "required_headers": _required_headers,
+        "trace_id": trace_id,
+        "content_encoding": _admitted_request.content_encoding,
+        "multi_agent_enabled": (
+            api_protocol == 'responses'
             and isinstance(body.get('multi_agent'), dict)
-            and body['multi_agent'].get('enabled')):
-        beta_key = next((key for key in hdrs
-                         if key.lower() == 'openai-beta'), 'OpenAI-Beta')
-        beta = str(hdrs.get(beta_key) or '')
-        marker = 'responses_multi_agent=v1'
-        if marker not in beta:
-            hdrs[beta_key] = f'{beta},{marker}' if beta else marker
+            and bool(body['multi_agent'].get('enabled'))),
+        "include_trace_id_for_codex": False,
+    })
 
     if _request_activity_sink is not None:
         try:

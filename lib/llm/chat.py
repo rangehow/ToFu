@@ -43,39 +43,32 @@ def _attempt_headers(*, api_protocol, api_key, extra_headers, oauth, base_url,
                      required_headers=None):
     """Headers for one physical attempt: protocol credentials, caller extras,
     the prompt-cache affinity carrier, the trace id and the Responses
-    multi-agent beta marker."""
-    from lib.llm._transport import headers
-    from lib.llm.cache_affinity import merge_cache_affinity_headers
-    if api_protocol == 'anthropic':
-        from lib.llm.anthropic_outbound import anthropic_headers
+    multi-agent beta marker. The whole merge is pure-Rust
+    ``wire_build_attempt_headers``.
+    """
+    from lib.llm._rust_bridge import call as _rust_call
+    gateway_headers = None
+    if api_protocol == 'anthropic' and oauth != 'claude':
         from lib.llm.gateway_shape import gateway_anthropic_headers
-        hdrs = anthropic_headers(api_key, extra_headers)
-        if oauth == 'claude':
-            hdrs.pop('Authorization', None)
-        else:
-            hdrs.update(gateway_anthropic_headers(base_url))
-    else:
-        hdrs = headers()
-        if api_key:
-            hdrs['Authorization'] = f'Bearer {api_key}'
-        if extra_headers:
-            hdrs.update(extra_headers)
-    merge_cache_affinity_headers(
-        hdrs, inference_profile, protocol=api_protocol, oauth=oauth,
-        key=cache_affinity_key)
-    from lib.llm.request_repair import merge_required_request_headers
-    merge_required_request_headers(hdrs, required_headers)
-    hdrs['M-TraceId'] = trace_id
-    if (api_protocol == 'responses' and isinstance(body.get('multi_agent'), dict)
-            and body['multi_agent'].get('enabled')):
-        beta_key = next((key for key in hdrs
-                         if key.lower() == 'openai-beta'),
-                        'OpenAI-Beta')
-        beta = str(hdrs.get(beta_key) or '')
-        marker = 'responses_multi_agent=v1'
-        if marker not in beta:
-            hdrs[beta_key] = f'{beta},{marker}' if beta else marker
-    return hdrs
+        gateway_headers = gateway_anthropic_headers(base_url)
+    return _rust_call("wire_build_attempt_headers", {
+        "api_protocol": api_protocol,
+        "api_key": api_key or '',
+        "default_api_key": (_lib.LLM_API_KEYS[0] if _lib.LLM_API_KEYS else ''),
+        "extra_headers": extra_headers,
+        "oauth": oauth,
+        "gateway_anthropic_headers": gateway_headers,
+        "inference_profile": inference_profile,
+        "cache_affinity_key": cache_affinity_key,
+        "required_headers": required_headers,
+        "trace_id": trace_id,
+        "content_encoding": '',
+        "multi_agent_enabled": (
+            api_protocol == 'responses'
+            and isinstance(body.get('multi_agent'), dict)
+            and bool(body['multi_agent'].get('enabled'))),
+        "include_trace_id_for_codex": True,
+    })
 
 
 def _parse_nonstream_response(resp, *, responses, anthropic, cloak_reverse,

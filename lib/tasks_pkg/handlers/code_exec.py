@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import re
 import threading
 import time
 
@@ -730,30 +729,35 @@ def _handle_code_exec(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
         task=task, cfg=cfg, command=cmd)
     if redirected is not None:
         round_entry['authenticatedDownloadRedirected'] = True
-        meta = {
-            'toolName': 'code_exec',
-            'command': redirected.display_command,
-            'output': redirected.tool_content,
-            'exitCode': '0' if redirected.ok else 'not-run',
-            'timedOut': False,
-            'badge': redirected.badge,
-            'authenticatedDownloadRedirected': True,
-        }
-        if redirected.receipt:
-            meta['serverStagingReceipt'] = redirected.receipt
+        prepared = _rust_bridge.call(
+            'handlers.build_code_exec_preflight_meta',
+            {
+                'kind': 'redirected',
+                'command': redirected.display_command,
+                'tool_content': redirected.tool_content,
+                'ok': bool(redirected.ok),
+                'badge': redirected.badge,
+                'receipt': redirected.receipt,
+            },
+            sanitize=True,
+        )
         _finalize_tool_round(
-            task, rn, round_entry, [meta],
-            status='done' if redirected.ok else 'error')
+            task, rn, round_entry, [dict(prepared['meta'])],
+            status=str(prepared['status']))
         return tc_id, redirected.tool_content, False
     # Explicit mode uses the same durable completion lane as steer handoff.
     if fn_args.get('background'):
         from lib.tasks_pkg.conversation_delivery import deferred_completion_refusal
         refusal = deferred_completion_refusal(task, fn_name, fn_args)
         if refusal:
-            meta = {'toolName': 'code_exec', 'command': cmd, 'output': refusal,
-                    'exitCode': 'not-run', 'notRun': True, 'timedOut': False,
-                    'badge': 'unsupported'}
-            _finalize_tool_round(task, rn, round_entry, [meta], status='error')
+            prepared = _rust_bridge.call(
+                'handlers.build_code_exec_preflight_meta',
+                {'kind': 'deferred_refusal', 'command': cmd, 'refusal': refusal},
+                sanitize=True,
+            )
+            _finalize_tool_round(
+                task, rn, round_entry, [dict(prepared['meta'])],
+                status=str(prepared['status']))
             return tc_id, refusal, False
         from lib.tasks_pkg.background_commands import (
             background_command_result, start_background_command,
@@ -799,14 +803,19 @@ def _handle_code_exec(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
             cwd=str(fn_args.get('working_dir') or project_path or ''),
         )
         tool_content = background_command_result(cmd, bg_cmd_id, task=task)
-        meta = {
-            'toolName': 'code_exec', 'command': cmd,
-            'output': tool_content, 'exitCode': 'background',
-            'timedOut': False, 'backgrounded': True,
-            'backgroundCommandId': bg_cmd_id,
-            'badge': 'background',
-        }
-        _finalize_tool_round(task, rn, round_entry, [meta])
+        prepared = _rust_bridge.call(
+            'handlers.build_code_exec_preflight_meta',
+            {
+                'kind': 'explicit_background',
+                'command': cmd,
+                'tool_content': tool_content,
+                'background_command_id': bg_cmd_id,
+            },
+            sanitize=True,
+        )
+        _finalize_tool_round(
+            task, rn, round_entry, [dict(prepared['meta'])],
+            status=str(prepared['status']))
         return tc_id, tool_content, False
     cb = (None if task.get('_unattended')
           else _make_stdin_callback(task, rn, round_entry, cmd))
@@ -874,44 +883,29 @@ def _handle_code_exec(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
         },
         sanitize=True,
     )
-    exit_code = parsed_term['exitCode']
-    timed_out = bool(parsed_term['timedOut'])
-    interrupted = bool(parsed_term['interrupted'])
-    not_run = bool(parsed_term['notRun'])
-    output_text = parsed_term['outputText']
-    if not_run:
+    not_run_badge = ''
+    if parsed_term['notRun']:
         from lib.project_mod.command_log import command_log_fields
         from lib.tools.meta import _classify_not_run_badge
         reason = (tool_content or '').strip()
         # The reason is the tool result, which opens with the command's echo.
+        not_run_badge = _classify_not_run_badge(reason)
         logger.warning('[code_exec] command not run (refused/blocked/error) badge=%s %s',
-                       _classify_not_run_badge(reason),
+                       not_run_badge,
                        command_log_fields(cmd, task=task, tool_call_id=tc_id))
-        meta = {
-            'toolName': 'code_exec', 'command': cmd,
-            'output': reason, 'reason': reason,
-            'exitCode': 'not-run', 'notRun': True, 'timedOut': False,
-            'badge': _classify_not_run_badge(reason),
-        }
-    elif backgrounded:
-        meta = {
-            'toolName': 'code_exec', 'command': cmd,
-            'output': output_text, 'exitCode': 'background',
-            'timedOut': False, 'backgrounded': True,
-            'badge': 'background',
-        }
-    else:
-        meta = {
-            'toolName': 'code_exec', 'command': cmd, 'output': output_text,
-            'exitCode': 'timeout' if timed_out else exit_code, 'timedOut': timed_out,
-        }
-        if interrupted:
-            meta['interrupted'] = True
-            meta['badge'] = 'interrupted'
-    if round_entry.get('backgroundCommandId'):
-        meta['backgroundCommandId'] = round_entry['backgroundCommandId']
-    if round_entry.get('grepSearchIntercepted'):
-        meta['grepSearchIntercepted'] = True
+    terminal = _rust_bridge.call(
+        'handlers.build_code_exec_terminal_meta',
+        {
+            'cmd': cmd,
+            'tool_content': str(tool_content or ''),
+            'backgrounded': bool(backgrounded),
+            'not_run_badge': not_run_badge,
+            'background_command_id': str(round_entry.get('backgroundCommandId') or ''),
+            'grep_search_intercepted': bool(round_entry.get('grepSearchIntercepted')),
+        },
+        sanitize=True,
+    )
+    meta = dict(terminal['meta'])
     _finalize_tool_round(task, rn, round_entry, [meta])
     return tc_id, tool_content, False
 
@@ -970,31 +964,18 @@ def _handle_kill_background(task, tc, fn_name, tc_id, fn_args, rn, round_entry, 
     """Kill a running background command."""
     from lib.tasks_pkg.background_commands import kill_background_command
     command_id = fn_args.get('command_id', '')
-    if not command_id:
-        tool_content = 'Error: command_id is required.'
-        meta = _build_simple_meta(
-            fn_name, tool_content, source='BackgroundCommand',
-            title='Missing command_id', snippet='No command_id provided',
-            badge='error',
-        )
-        _finalize_tool_round(task, rn, round_entry, [meta])
-        return tc_id, tool_content, False
-
-    killed = kill_background_command(command_id, user_id=task.get('_userId'))
-    if killed:
-        tool_content = f'Background command {command_id} kill signalled.'
-        badge = 'killed'
-    else:
-        tool_content = (
-            f'Background command {command_id} not found or already finished.'
-        )
-        badge = 'error'
-
+    killed = bool(kill_background_command(
+        command_id, user_id=task.get('_userId'))) if command_id else False
+    result = _rust_bridge.call(
+        'handlers.format_kill_background_result',
+        {'command_id': command_id, 'killed': killed},
+        sanitize=True,
+    )
+    tool_content = str(result['tool_content'])
     meta = _build_simple_meta(
-        fn_name, tool_content, source='BackgroundCommand',
-        title=command_id,
-        snippet=tool_content[:200],
-        badge=badge,
+        fn_name, tool_content, source=str(result['source']),
+        title=str(result['title']), snippet=str(result['snippet']),
+        badge=str(result['badge']),
     )
     _finalize_tool_round(task, rn, round_entry, [meta])
     return tc_id, tool_content, False

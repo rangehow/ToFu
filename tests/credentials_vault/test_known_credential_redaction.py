@@ -72,12 +72,34 @@ def _v1_client(captured):
     return client
 
 
+class _CaptureAdapter:
+    def __init__(self, captured):
+        self.captured = captured
+
+    def request(self, operation, body, command_id, deadline_unix_ms):
+        self.captured.append(body)
+        return {'status': 0, 'payload': {}, 'error_code': None,
+                'error_message': None, 'retryable': False}
+
+    def request_many(self, requests, deadline_unix_ms):
+        return [self.request(operation, body, None, deadline_unix_ms)
+                for operation, body in requests]
+
+    def probe_liveness(self):
+        return True
+
+    def set_timeout(self, _seconds):
+        pass
+
+    def close(self):
+        pass
+
+
 def _v2_client(captured):
     from lib.storage.v2_client import StorageV2Client
-    client = StorageV2Client.__new__(StorageV2Client)
-    client._owner_id = 1
-    client._call = lambda kind, operation, payload, **kw: captured.append(payload) or {}
-    return client
+    return StorageV2Client(
+        '127.0.0.1', 0, b'c' * 32, owner_id=1, tenant_id=None,
+        _transport_adapter=_CaptureAdapter(captured))
 
 
 @pytest.mark.parametrize('make_client', [_v1_client, _v2_client])

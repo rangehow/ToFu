@@ -52,46 +52,6 @@ _FONT_SLOT_TARGETS = {
 }
 
 
-def _font_family_name(value) -> str:
-    if isinstance(value, dict):
-        value = value.get('ea') or value.get('latin')
-    from lib.design_sys.fonts import canonical_font_family
-    return canonical_font_family(value, fallback='MiSans')
-
-
-def _font_slot(*, bold: bool, italic: bool) -> str:
-    if bold and italic:
-        return 'boldItalic'
-    if bold:
-        return 'bold'
-    if italic:
-        return 'italic'
-    return 'regular'
-
-
-def _add_text_font_usage(usage: dict, content: dict, theme: dict) -> None:
-    """Accumulate the exact characters each effective family/style uses.
-
-    This deliberately mirrors :func:`_fill_text_frame`: theme style first,
-    rich-text run override second, and list markers inserted into the first
-    run.  Keeping the collector beside the exporter prevents a visually
-    unused theme/default face from bloating the package.
-    """
-    st = text_style(content, theme)
-    paragraphs = parse_rich_text(str(content.get('text') or ''), theme)
-    for para in paragraphs:
-        prefix = ''
-        if para.list_kind:
-            prefix = f'{para.list_index}. ' if para.list_kind == 'ol' else '• '
-        for ri, run in enumerate(para.runs):
-            family = _font_family_name(run.font_family
-                                       or st.get('fontFamily'))
-            slot = _font_slot(bold=bool(run.bold or st.get('bold')),
-                              italic=bool(run.italic or st.get('italic')))
-            text = (prefix if ri == 0 else '') + run.text
-            usage.setdefault(family, {}).setdefault(slot, set()).update(text)
-
-
 def _collect_font_usage(deck: Deck) -> dict:
     """``{family: {PowerPoint slot: set(characters)}}`` actually exported."""
     from lib.design_sys.fonts import canonical_font_family
@@ -525,7 +485,18 @@ def export_pptx(deck: Deck, out_path: str, *, transition: str = 'fade',
         candidate = os.path.join(scratch, 'deck.pptx')
         assets = _prepare_assets(deck, scratch)
         if embed_fonts:
-            font_summary, embedded_fonts = _prepare_fonts(deck, scratch)
+            try:
+                font_summary, embedded_fonts = _prepare_fonts(deck, scratch)
+            except Exception as exc:
+                # Embedding is a polish layer: a failure must never cost the
+                # deck itself. A strict caller still refuses to publish.
+                logger.warning('[Slides→PPTX] font embedding failed, shipping '
+                               'unembedded: %s', exc, exc_info=True)
+                if require_embedded_fonts:
+                    raise ExportError(
+                        f'portable font embedding failed: {exc}') from exc
+                font_summary = _empty_font_summary()
+                embedded_fonts = []
         else:
             font_summary = _empty_font_summary()
             embedded_fonts = []

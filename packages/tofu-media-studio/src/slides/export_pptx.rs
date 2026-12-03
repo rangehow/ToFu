@@ -892,8 +892,8 @@ fn build_table_xml(
     let mut trs_xml = String::new();
     for ri in 0..n_rows {
         let mut tcs_xml = String::new();
-        for ci in 0..n_cols {
-            if covered.contains(&(ri, ci)) && grid[ri][ci].is_none() {
+        for (ci, cell_slot) in grid[ri].iter().enumerate() {
+            if covered.contains(&(ri, ci)) && cell_slot.is_none() {
                 let mut attrs = String::new();
                 if h_merged.contains(&(ri, ci)) {
                     attrs.push_str(" hMerge=\"1\"");
@@ -906,7 +906,7 @@ fn build_table_xml(
                 ));
                 continue;
             }
-            let cell_data = grid[ri][ci].clone().unwrap_or_else(|| json!({}));
+            let cell_data = cell_slot.clone().unwrap_or_else(|| json!({}));
             let rs = cell_data
                 .get("rowSpan")
                 .and_then(Value::as_u64)

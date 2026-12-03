@@ -1,23 +1,72 @@
 #!/usr/bin/env python3
-"""bootstrap.py — Thin shim delegating smart launch/repair to Rust ``tofu bootstrap``.
+"""Retired Python bootstrap entrypoint — a pure exec shim for ``tofu bootstrap``.
 
-Wave 7A retired the Python launcher, status page, installer, and provider
-catalogue internals into ``packages/tofu-cli`` (``tofu bootstrap``). This facade
-retains CLI compatibility (--help/--version/dotenv preflight) and historical
-re-exports for external test harnesses.
+The Rust launcher in ``packages/tofu-cli`` owns dependency diagnosis, bounded
+repair, the status page, SIGKILL watchdog and dotenv preflight. This file
+contains no launcher, installer, provider or re-exec logic: it resolves the
+compiled ``tofu`` binary, preserves the historical CLI diagnostics, and
+``execv``s it in this same process (no Python parent survives, no Python child
+is spawned).
+
+Usage:
+    python bootstrap.py
+    python bootstrap.py --version
+    python bootstrap.py --help
+
+Build the binary with:
+    cargo build --release -p tofu-cli --bin tofu
 """
 from __future__ import annotations
 
 import os
-import socket  # noqa: F401
+import shutil
 import sys
-import time  # noqa: F401
-import urllib.error  # noqa: F401
-import urllib.parse  # noqa: F401
-import urllib.request  # noqa: F401
+from pathlib import Path
+
+BASE_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+BUILD_HINT = 'cargo build --release -p tofu-cli --bin tofu'
 
 
-def _print_cli_help() -> None:
+def resolve_tofu_binary(
+    base_dir: str | Path = BASE_DIR,
+    environ: dict[str, str] | None = None,
+) -> str:
+    """Resolve the compiled Rust ``tofu`` executable or fail closed."""
+    root = Path(base_dir)
+    env = os.environ if environ is None else environ
+    manager_override = str(env.get('TOFU_MANAGER_BINARY') or '').strip()
+    if manager_override and manager_override != 'python':
+        sibling = Path(manager_override).with_name('tofu')
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return str(sibling)
+
+    for candidate in (
+        root / 'target' / 'release' / 'tofu',
+        root / 'target' / 'debug' / 'tofu',
+        root / 'packages' / 'tofu-cli' / 'target' / 'release' / 'tofu',
+        root / 'packages' / 'tofu-cli' / 'target' / 'debug' / 'tofu',
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+
+    from_path = shutil.which('tofu', path=env.get('PATH'))
+    if from_path and os.path.isfile(from_path) and os.access(from_path, os.X_OK):
+        return from_path
+
+    raise RuntimeError(
+        f'Unified Rust CLI binary `tofu` not found. Build it with `{BUILD_HINT}`.'
+    )
+
+
+def _version_text() -> str:
+    try:
+        version = (Path(BASE_DIR) / 'VERSION').read_text(encoding='utf-8').strip()
+    except OSError:
+        version = 'unknown'
+    return f'Tofu {version or "unknown"}'
+
+
+def _print_help() -> None:
     print(
         'usage: python bootstrap.py\n\n'
         'Start Tofu with automatic dependency diagnosis and bounded repair.\n'
@@ -25,92 +74,39 @@ def _print_cli_help() -> None:
         'This repair launcher does not accept server command-line options.\n\n'
         'For normal managed startup, prefer: tofu-server serve\n'
         'For lifecycle diagnostics, run:  python serverctl.py doctor\n'
-        'For this help, run:              python bootstrap.py --help'
+        'For this help, run:              python bootstrap.py --help\n\n'
+        'This Python file is a retirement shim only; it execs the compiled\n'
+        f'binary `tofu bootstrap`. Build: {BUILD_HINT}'
     )
 
 
-if __name__ == '__main__':
-    if any(arg in ('-h', '--help') for arg in sys.argv[1:]):
-        _print_cli_help()
-        raise SystemExit(0)
-    if '--version' in sys.argv[1:]:
-        try:
-            with open(os.path.join(os.path.dirname(__file__), 'VERSION'), encoding='utf-8') as _vf:
-                _version = _vf.read().strip() or 'unknown'
-        except OSError:
-            _version = 'unknown'
-        print(f'Tofu {_version}')
-        raise SystemExit(0)
-    if sys.argv[1:]:
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if any(argument in ('-h', '--help') for argument in raw):
+        _print_help()
+        return 0
+    if raw in (['--version'], ['-V']):
+        print(_version_text())
+        return 0
+    if raw:
         print(
             'bootstrap.py: server command-line options are not supported; '
             'use `tofu-server serve [OPTIONS]`, or put persistent '
             'settings such as PORT in the project .env.',
             file=sys.stderr,
         )
-        raise SystemExit(2)
+        return 2
 
-from bootstrap_pkg.env_reexec import (
-    BASE_DIR,
-    _tofu_export_env_native_paths,
-    _tofu_maybe_reexec_into_env,
-)
+    try:
+        binary = resolve_tofu_binary(BASE_DIR)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    os.environ.setdefault('TOFU_PROJECT_PATH', BASE_DIR)
+    if argv is None:
+        os.execv(binary, [binary, 'bootstrap'])
+    return 127  # unreachable in the executable path
 
-_tofu_maybe_reexec_into_env()
-
-from bootstrap_pkg.runtime import _load_dotenv
-
-try:
-    _load_dotenv()
-except OSError as _dotenv_error:
-    if __name__ != '__main__':
-        raise
-    print(f'[bootstrap] Invalid project .env: {_dotenv_error}', file=sys.stderr)
-    print(
-        '[bootstrap] Fix or replace the project .env, then run '
-        '`python serverctl.py doctor`.',
-        file=sys.stderr,
-    )
-    raise SystemExit(2) from None
-
-from bootstrap_pkg.install import (
-    _CONDA_PYTHON_DEPS,
-    _CRITICAL_BOOT_PACKAGES,
-    _INSTALL_BLOCKLIST,
-    PIP_TIMEOUT,
-    _is_import_or_package_error,
-    _is_mypyc_error,
-    _pip_install,
-    _running_in_conda_env,
-    _try_conda_install_deps,
-    _try_fix_mypyc,
-    _try_requirements_txt,
-)
-from bootstrap_pkg.launcher import MAX_REPAIR_ROUNDS, _is_external_kill, main
-from bootstrap_pkg.providers import (
-    _BUILTIN_PROVIDER_TEMPLATES,
-    _bootstrap_choose_model,
-    _bootstrap_data_root,
-    _bootstrap_discover_models,
-    _bootstrap_infer_capabilities,
-    _bootstrap_persist_provider,
-    _bootstrap_template_models,
-    _load_provider_templates,
-)
-
-__all__ = [
-    'socket', 'urllib', 'BASE_DIR', '_tofu_export_env_native_paths',
-    '_tofu_maybe_reexec_into_env', '_load_dotenv',
-    '_BUILTIN_PROVIDER_TEMPLATES', '_bootstrap_choose_model',
-    '_bootstrap_data_root', '_bootstrap_discover_models',
-    '_bootstrap_infer_capabilities', '_bootstrap_persist_provider',
-    '_bootstrap_template_models', '_load_provider_templates',
-    '_CONDA_PYTHON_DEPS', '_CRITICAL_BOOT_PACKAGES', '_INSTALL_BLOCKLIST',
-    'PIP_TIMEOUT', '_is_import_or_package_error', '_is_mypyc_error',
-    '_pip_install', '_running_in_conda_env', '_try_conda_install_deps',
-    '_try_fix_mypyc', '_try_requirements_txt',
-    'MAX_REPAIR_ROUNDS', '_is_external_kill', 'main',
-]
 
 if __name__ == '__main__':
     raise SystemExit(main())

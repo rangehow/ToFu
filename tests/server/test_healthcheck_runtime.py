@@ -685,18 +685,17 @@ def test_bootstrap_explains_unreadable_dotenv_without_traceback(
         tmp_path, contents, message):
     checkout = tmp_path / 'checkout'
     checkout.mkdir()
-    shutil.copy(os.path.join(ROOT, 'bootstrap.py'), checkout / 'bootstrap.py')
-    shutil.copy(os.path.join(ROOT, 'tofu_dotenv.py'), checkout / 'tofu_dotenv.py')
-    shutil.copytree(os.path.join(ROOT, 'bootstrap_pkg'), checkout / 'bootstrap_pkg')
     (checkout / '.env').write_bytes(contents)
+    from healthcheck import resolve_tofu_binary
+    tofu = resolve_tofu_binary()
 
     result = subprocess.run(
-        [sys.executable, str(checkout / 'bootstrap.py')],
+        [tofu, 'bootstrap', '--project', str(checkout)],
         cwd=checkout,
         env=dict(os.environ, HOME=str(tmp_path)),
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=15,
     )
 
     assert result.returncode == 2

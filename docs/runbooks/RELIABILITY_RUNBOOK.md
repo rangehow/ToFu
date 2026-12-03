@@ -25,7 +25,7 @@ cold launch, launch after stop, option forwarding, and worker/import bypass.
    推理、浏览器或构建任务共享同一个内存额度。共享 cgroup 中任一兄弟进程和页缓存
    都能触发 memcg OOM；Python 无法捕获内核的 `SIGKILL`。
 2. **必须有进程外生命周期所有者。** 源码部署执行一次
-   `python serverctl.py install-recovery`；Docker 使用仓库的 Compose 配置和
+   `tofu ctl install-recovery`；Docker 使用仓库的 Compose 配置和
    `restart: unless-stopped`。不要同时运行 manager、旧 `tofu_guard` 和
    supervisord 三套所有者。
 3. **硬件从不限制工作。** CPU 数量、内存容量/余量、进程 RSS 与 cgroup 压力
@@ -59,9 +59,9 @@ Decision：排队等待最多 600 秒；获得锁后，校验、下载、编译�
 源码部署：
 
 ```bash
-python serverctl.py install-recovery
-python serverctl.py status
-python serverctl.py doctor
+tofu ctl install-recovery
+tofu ctl status
+tofu ctl doctor
 ```
 
 `setsid` 只隔离终端会话，不会迁出启动者的 systemd cgroup。若从 IDE 启动，
@@ -96,7 +96,7 @@ and refuses any logging from the signal callback.
 调用必须消费用户在 Tofu UI 中批准的一次性 `shutdown` / `restart` 记录。服务本来
 就未运行时，`stop` 保持幂等且不要求批准；`status`、`doctor`、`logs` 均为只读。
 界面的“批准并执行”会直接执行该操作并消费记录。CLI 登记待批准请求后，使用
-`python serverctl.py status` 观察执行结果；再次调用 `restart` / `stop` 是新的操作，
+`tofu ctl status` 观察执行结果；再次调用 `restart` / `stop` 是新的操作，
 并非领取前一次界面操作的结果。
 
 启动控制请求必须等待共享的源码产物准备窗口。此前 `start` 沿用普通查询的
@@ -277,7 +277,7 @@ TOFU_SQLITE_SNAPSHOT_DIR=/mnt/remote-backup/tofu
 TOFU_SQLITE_SNAPSHOT_MAX_AGE_HOURS=26
 ```
 
-`python serverctl.py doctor` 的 `Probe`/`Budget` 行会显示本次探查输入、实际数据
+`tofu ctl doctor` 的 `Probe`/`Budget` 行会显示本次探查输入、实际数据
 路径、日志/存储余量和当前零配置预算；`unlimited` 设置显示为 `unlimited`。启动器
 把同一次快照物化进 child 环境，避免主进程与 Sidecar 因瞬时余量变化选择不同的保留
 预算；执行类默认值在所有主机上相同。显式 `.env` 值优先，并单独显示在
@@ -335,11 +335,11 @@ spec:
 
 ```bash
 date -Is
-python serverctl.py support-bundle \
+tofu ctl support-bundle \
   --output "tofu-support-$(date +%Y%m%d-%H%M%S).json"
-python serverctl.py status --json
-python serverctl.py doctor --json
-python serverctl.py logs -n 200
+tofu ctl status --json
+tofu ctl doctor --json
+tofu ctl logs -n 200
 python3 -m lib.logging_pkg.log_diagnostics --max-bytes 32768 --pretty
 ```
 
@@ -347,7 +347,7 @@ python3 -m lib.logging_pkg.log_diagnostics --max-bytes 32768 --pretty
 [`LOGGING.md`](../LOGGING.md)。不要先把完整 `app.log` / `error.log` 喂给模型；
 先用有界诊断报告按 fingerprint/关联 ID 缩小到一段证据。
 若已有侧边栏复制出的 conversation ID，执行
-`python serverctl.py inspect-conversation <conversation-id>` 一次性读取权威存储投影和
+`tofu ctl inspect-conversation <conversation-id>` 一次性读取权威存储投影和
 压缩归档回执及匹配日志。命令会自动识别当前 Sidecar/fastpath 写前端，不会把遗留的
 `data/tofu.db` 当成当前状态；无法唯一证明权威路径时会拒绝并给出下一步。该命令只读，
 但输出包含对话正文，分享前必须检查，必要时加 `--no-logs`。
@@ -357,7 +357,7 @@ python3 -m lib.logging_pkg.log_diagnostics --max-bytes 32768 --pretty
 应检查，严格场景使用 `--no-logs`。`doctor` 会显示 cgroup 使用量/上限、swap 上限、内核 OOM 次数、当前 worker RSS、
 Supervisor 已加载/磁盘期望的源码指纹，以及 worker 当前/下一次启动的资源预算
 （`TOFU_MAX_INFLIGHT_TASKS`、`TOFU_AGENT_WORKERS`）。`supervisor_source_stale` 只需执行
-`serverctl.py ensure`，不会停止 worker；`worker_resource_budget_stale` 必须等任务空闲后
+`tofu ctl ensure`，不会停止 worker；`worker_resource_budget_stale` 必须等任务空闲后
 执行一次获批的 managed restart，禁止为消除 warning 强杀仍在运行的对话。
 最近快照年龄和路径。manager 状态将 worker exit 分成 `workerFailureCount` 与
 `plannedExitCount`；只有前者进入滚动故障窗口。`restartCount` 是升级前后兼容的历史
@@ -414,8 +414,8 @@ python -m pytest -q tests/cgroup_guard/test_cgroup_guard.py tests/server/test_se
   tests/storage/test_storage_runtime_shutdown.py tests/lifecycle_approval/test_update_restart_guard.py \
   tests/tasks_pkg/test_shutdown_quiesce.py tests/server/test_shutdown_hard_deadline.py \
   tests/meta/test_hardware_never_limits_work.py
-python healthcheck.py
-python serverctl.py doctor
+tofu healthcheck
+tofu ctl doctor
 ```
 
 每月至少在预发布环境演练一次：强制杀 worker 后确认 manager 在 60 秒内换 PID；
@@ -488,13 +488,13 @@ home 目录状态（`~/.codex`、`~/.tofu`、`~/.chatui`、`~/.gitconfig`、
 `refs/tofu/host-move/<旧主机名>/…`（不写 checkout 的 HEAD、index 和文件，
 `data/host-state/manifest.json` 记录对应关系）；`--check` 只读检查新机前提；
 `--start` 先把 home 状态补回 `~`（已存在的绝不覆盖），再跑 `--check`，全部通过才
-执行 `serverctl.py start` 并探测 `/api/ready`。
+执行 `tofu ctl start` 并探测 `/api/ready`。
 
 两台机器不能同时服务同一个 data root：存储 lease 和 manager 状态文件都在
 DolphinFS 上，新机的 `--start` 在旧机还在服务时直接拒绝。所以顺序是"新机
 `--check` 通过 → 停旧机 → 新机 `--start`"，而不是先起新机再停旧机。
 
-旧机要用 `serverctl.py stop` 正常停下来，不要直接关容器：停止时 manager 等执行
+旧机要用 `tofu ctl stop` 正常停下来，不要直接关容器：停止时 manager 等执行
 进程物理退出后，把退出证明写到 `data/process-exits/`。新机只能靠这份记录确认旧机
 上未结束的 Turn 已经退出，进而把它们收尾为"重启中断"并可继续。没有这份记录
 （旧机被强杀、容器直接销毁）时，新机第一次启动接管 `data/.server.lock` 会把旧主机记为
@@ -515,7 +515,7 @@ DolphinFS 上，新机的 `--start` 在旧机还在服务时直接拒绝。所�
    不要停。`headless browser` / `CJK fonts` 是 WARN，不阻止启动：缺 Chromium 时
    `--start` 先恢复 `~/.cache/ms-playwright`，没有副本时第一次前端构建经
    `HTTPS_PROXY` 自动安装 headless shell（也可手动 `.venv/bin/python -m playwright
-   install --only-shell chromium`）。直接 `python server.py` / `serverctl.py start`
+   install --only-shell chromium`）。直接 `python server.py` / `tofu ctl start`
    不会恢复 home 状态（`.codex` 等），换机后第一次启动请用 `--start`。每一步都先 `cd` 到上面的 checkout：`.venv/bin/python` 是相对路径，在别的
    目录会报 No such file。
 
@@ -545,7 +545,7 @@ DolphinFS 上，新机的 `--start` 在旧机还在服务时直接拒绝。所�
 
    ```bash
    cd /mnt/your-fs
-   python3 serverctl.py stop
+   tofu ctl stop
    .venv/bin/python scripts/migrate_host.py --save
    ```
 
@@ -561,11 +561,11 @@ DolphinFS 上，新机的 `--start` 在旧机还在服务时直接拒绝。所�
 
    它会打印浏览器地址：新机的 `VSCODE_PROXY_URI` 把 `{{port}}` 换成 15000，即
    `https://<新实例 ID>-vscode-<集群>.mlp.internal.example.com/proxy/15000/`。浏览器打开
-   这个地址（新 origin 需要重新登录：`.venv/bin/python serverctl.py login-url
+   这个地址（新 origin 需要重新登录：`.venv/bin/tofu ctl login-url
    --base-url <上面的地址>`）；浏览器扩展的服务器地址改成同一个地址；桌面端在
    本机控制里"添加电脑"重新配对（旧 gateway 的连接会失效）。若 `serverctl` 报告
    "still starting"，重跑同一条 `--start`（幂等）。
-4. 回滚：新机起不来时，在旧机执行 `python3 serverctl.py start`；旧机的 `/tmp`
+4. 回滚：新机起不来时，在旧机执行 `tofu ctl start`；旧机的 `/tmp`
    缓存和 checkout 都还在。确认新机稳定前不要清理旧机任何东西。
 
 迁移对进行中工作的影响：会话、Turn、任务和 Worker 派发状态都在 TofuDB 里，随

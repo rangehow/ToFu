@@ -118,7 +118,7 @@ WEDGE_STATE="${PROJ}/data/.tofu_guard_wedge"
 cd "${PROJ}" || { echo "FATAL: cannot cd ${PROJ}"; exit 1; }
 mkdir -p "${PROJ}/data" "${PROJ}/logs"
 
-# ── env python, mirroring restart_15000.sh / bootstrap.py (.tofu_env.json) ──
+# ── env python, mirroring restart_15000.sh / `tofu bootstrap` (.tofu_env.json) ──
 detect_python() {
   local marker="${PROJ}/.tofu_env.json"
   local bootstrap='' candidate='' py=''

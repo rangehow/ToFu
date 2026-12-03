@@ -281,7 +281,7 @@ def _apply_via_tarball(tag: str, progress=None) -> dict:
 def _prepare_updated_engine(result: dict, progress) -> dict:
     if not result.get('ok'):
         return result
-    from serverctl import prepare_native_engine_artifact
+    from lib.server.tofu_prepare import prepare_native_engine_artifact
     from lib.self_update._config import _ROOT as default_root
 
     def _emit(status: str, detail: str):

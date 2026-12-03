@@ -491,7 +491,7 @@ its integration boundaries. The full subsystem catalogue lives in
 ├── frontend/
 ├── routes/
 ├── server.py
-├── serverctl.py
+├── serverctl.py    # exec shim -> tofu ctl
 ├── Dockerfile
 ├── pyproject.toml
 └── MANIFEST.in

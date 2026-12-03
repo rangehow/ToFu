@@ -3,7 +3,6 @@
 and busy-port refusal contracts."""
 from __future__ import annotations
 
-import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -45,14 +44,6 @@ def tofu_binary(tmp_path_factory) -> Path:
     return target / 'debug' / 'tofu'
 
 
-@pytest.fixture()
-def boot():
-    spec = importlib.util.spec_from_file_location('tofu_bootstrap', str(ROOT / 'bootstrap.py'))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX subprocess signal return codes')
 @pytest.mark.parametrize('stop_signal', ['SIGINT', 'SIGTERM'])
 def test_signalled_server_stop_never_enters_dependency_repair(
@@ -75,19 +66,6 @@ def test_signalled_server_stop_never_enters_dependency_repair(
     )
     assert res.returncode == 0, res.stderr
     assert 'Entering dependency repair mode' not in res.stderr
-
-
-def test_is_external_kill_signals(boot):
-    assert boot._is_external_kill(-9) is True
-    assert boot._is_external_kill(137) is True
-    assert boot._is_external_kill(0) is False
-    assert boot._is_external_kill(1) is False
-    assert boot._is_external_kill(-15) is False
-    assert boot._is_external_kill(143) is False
-
-
-def test_neuter_sigkill_without_branch_would_repair(boot):
-    assert not boot._is_import_or_package_error('')
 
 
 def test_busy_configured_port_fails_without_start_or_implicit_shift(

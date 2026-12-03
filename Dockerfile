@@ -55,7 +55,8 @@ COPY . .
 RUN cargo build --release --locked --features embedded-mimalloc \
       --manifest-path packages/tofu-db/Cargo.toml \
     && cargo build --release --locked \
-      --manifest-path packages/tofu-server/Cargo.toml
+      --manifest-path packages/tofu-server/Cargo.toml \
+    && cargo build --release --locked -p tofu-cli
 
 FROM ${PYTHON_IMAGE} AS runtime-base
 ARG TOFU_UID=10001
@@ -77,6 +78,11 @@ COPY --from=engine-builder --chown=tofu:tofu \
 COPY --from=engine-builder --chown=tofu:tofu \
     /build/packages/tofu-server/target/release/tofu-server \
     /app/packages/tofu-server/target/release/tofu-server
+# Unified operator CLI: `docker compose exec tofu tofu ctl status` (the
+# historical serverctl.py/bootstrap.py shims exec this same binary).
+COPY --from=engine-builder --chown=tofu:tofu \
+    /build/target/release/tofu \
+    /app/target/release/tofu
 RUN mkdir -p /app/data/backups /app/logs /app/uploads \
     && chown -R tofu:tofu /app/data /app/logs /app/uploads
 ENV PORT=15000 \

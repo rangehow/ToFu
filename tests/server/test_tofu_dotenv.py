@@ -101,7 +101,6 @@ def test_all_runtime_consumers_delegate_to_the_canonical_parser():
         'bootstrap_pkg/runtime.py': 'load_dotenv_file',
         'healthcheck.py': 'read_dotenv_values',
         'server_manager.py': 'read_dotenv_values',
-        'serverctl.py': 'read_dotenv_values',
         'serverctl_pkg/support_bundle.py': 'parse_dotenv',
     }
     for relative, symbol in expected.items():
@@ -116,19 +115,14 @@ def test_all_runtime_consumers_delegate_to_the_canonical_parser():
         assert symbol in imports
 
 
-def test_executable_startup_surfaces_dotenv_failures_as_actionable_errors():
-    """Both direct launchers must stop before treating bad config as repair."""
+def test_rust_bootstrap_surfaces_dotenv_failures_as_actionable_errors():
+    """The launcher's dotenv preflight is Rust-owned now; keep its diagnostic."""
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    for relative_path, prefix in (
-        ('bootstrap.py', '[bootstrap] Invalid project .env:'),
-        ('server.py', '[server.py] Invalid project .env:'),
-    ):
-        with open(os.path.join(root, relative_path), encoding='utf-8') as stream:
-            source = stream.read()
-        assert 'except OSError as _dotenv_error:' in source
-        assert prefix in source
-        assert 'python serverctl.py doctor' in source
-        assert 'raise SystemExit(2) from None' in source
+    source = open(os.path.join(root, 'packages/tofu-cli/src/bootstrap.rs'),
+                  encoding='utf-8').read()
+    assert 'Invalid project .env' in source
+    assert 'Fix or replace the project .env' in source
+    assert 'run_frontend_preflight' not in source.split('Invalid project .env')[0][-500:]
 
 
 def test_lifecycle_manager_reader_stays_compatible_with_canonical_syntax(

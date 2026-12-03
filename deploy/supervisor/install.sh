@@ -3,8 +3,9 @@
 # The repository contains no rendered host paths; this script resolves and
 # validates them, renders tofu.conf.template, applies it transactionally, and
 # proves both supervisord ownership and application readiness.
-# Entrypoint: execute this file. Dependencies: render_config.py, serverctl.py,
-# healthcheck.py, a Python 3.12+ Tofu environment, and a running supervisord.
+# Entrypoint: execute this file. Dependencies: render_config.py, serverctl.py
+# and healthcheck.py (retirement shims that exec the compiled `tofu` CLI), a
+# Python 3.12+ Tofu environment, and a running supervisord.
 
 set -euo pipefail
 umask 077

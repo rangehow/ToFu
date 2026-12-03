@@ -63,14 +63,14 @@ def main(argv: list[str] | None = None) -> int:
     project = str(Path.cwd().resolve())
     try:
         if args.stage == 'prepare-storage-engine':
-            from serverctl import prepare_native_engine_artifact
+            from lib.server.tofu_prepare import prepare_native_engine_artifact
             before = {k: os.environ.get(k) for k in _MANAGED_ENGINE_ENVIRONMENT}
             if err := prepare_native_engine_artifact('in-place restart', project=project):
                 raise RuntimeError(err)
             after = {k: os.environ.get(k) for k in _MANAGED_ENGINE_ENVIRONMENT}
             result = {'ok': True, 'environmentChanges': _rcall('serverctl_ar_env_diff', {'before': before, 'after': after})}
         elif args.stage == 'prepare':
-            from serverctl import prepare_source_frontend_artifact
+            from lib.server.tofu_prepare import prepare_source_frontend_artifact
             from .native_engine import _report_stage
             from lib.process_roles import CAPABILITY_FRONTEND, process_role_has
             if process_role_has(os.environ.get('TOFU_PROCESS_ROLE') or 'all', CAPABILITY_FRONTEND):

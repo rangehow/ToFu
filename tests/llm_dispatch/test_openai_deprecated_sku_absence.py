@@ -51,7 +51,7 @@ class TestDeprecatedOpenAISkuAbsence:
         """The bootstrap installer's OpenAI template — hot-loaded from
         lib/model_info/data/openai.json — must not offer a retired SKU as
         a first-run default."""
-        from bootstrap import _load_provider_templates
+        from bootstrap_pkg.providers import _load_provider_templates
         openai_tpl = next(
             t for t in _load_provider_templates() if t['key'] == 'openai'
         )

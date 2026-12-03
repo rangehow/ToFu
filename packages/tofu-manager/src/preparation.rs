@@ -2,9 +2,10 @@
 //!
 //! The manager imports no application graph: the frontend gate and the
 //! storage-engine preparation (including the engine certification gate's
-//! decision) run in `serverctl.py prepare-frontend` children with composed
-//! deadlines from `serverctl_pkg/restart_budget.py`. Their decision reaches
-//! the manager as a `TOFU_ENGINE_DECISION <json>` line on stderr.
+//! decision) run in `serverctl.py prepare-frontend` children. That historical
+//! entrypoint is an exec shim to Rust `tofu ctl prepare-frontend`; deadlines
+//! are composed from `serverctl_pkg/restart_budget.py`. The engine decision
+//! reaches the manager as a `TOFU_ENGINE_DECISION <json>` line on stderr.
 
 use crate::child::{self, Spec};
 use crate::envpolicy::{read_dotenv, Env};

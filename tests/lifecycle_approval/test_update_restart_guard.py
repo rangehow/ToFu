@@ -581,13 +581,13 @@ if __name__ == '__main__':
 
 @pytest.mark.unit
 def test_restart_reuses_successful_source_preparation_without_duplicate_reads(monkeypatch):
-    import serverctl
+    import lib.server.tofu_prepare as prepare
     import lib.vite_assets as assets
     from serverctl_pkg.application_restart import main
     calls = []
     monkeypatch.setenv('TOFU_PROCESS_ROLE', 'all')
-    monkeypatch.setattr(serverctl, 'prepare_native_engine_artifact', lambda *_, **__: '')
-    monkeypatch.setattr(serverctl, 'prepare_source_frontend_artifact', lambda reason, **options: calls.append((reason, options)) or '')
+    monkeypatch.setattr(prepare, 'prepare_native_engine_artifact', lambda *_, **__: '')
+    monkeypatch.setattr(prepare, 'prepare_source_frontend_artifact', lambda reason, **options: calls.append((reason, options)) or '')
     monkeypatch.setattr(assets, 'validate_vite_artifact', lambda: pytest.fail('the owner already validated'))
     assert main(['--stage', 'prepare']) == 0
     assert calls == [('in-app restart', {'capture_output': True})]

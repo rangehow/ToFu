@@ -275,7 +275,6 @@ _CPU_COUNT = re.compile(
 # policy decision: a reader that caps, queues or refuses work is never allowed.
 CPU_COUNT_READERS = {
     'tofu_workers/resources.py': 'the launch probe itself',
-    'serverctl.py': 'prints the probe snapshot',
     'lib/local_serve/_probe.py': 'local model server threads use every allowed core',
     'lib/onnx_thread_guard.py': 'ONNX threads use every allowed core',
     'lib/pdf_parser/_common.py': 'PDF parser threads use every allowed core',
@@ -313,7 +312,6 @@ _MEMORY_READING = re.compile(
 MEMORY_READERS = {
     'tofu_workers/resources.py': 'the launch probe itself',
     'runtime_guards.py': 'sizes evict-only retention settings only',
-    'serverctl.py': 'prints the probe snapshot',
     'bootstrap_pkg/runtime_repair.py': 'native build job count',
     'serverctl_pkg/native_engine.py': 'native build job count',
     'lib/http_transport/request_body.py': 'RAM-versus-file spill hint for request bodies',
@@ -347,7 +345,6 @@ CGROUP_GUARD_IMPORTERS = {
     'lib/motion_video/engine.py': 'drops page cache of render outputs',
     'lib/server/server_runtime_probes.py': 'stall diagnostics text only',
     'lib/local_serve/_probe.py': 'local-model placement hints, never a fit refusal',
-    'serverctl.py': 'doctor diagnostics',
 }
 _CGROUP_GUARD_IMPORT = re.compile(
     r'^\s*(?:from\s+lib(?:\s+import\s+[^\n]*\bcgroup_guard\b|\.cgroup_guard\s+import)'

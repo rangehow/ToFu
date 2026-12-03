@@ -67,6 +67,11 @@ def resolve_server_binary(
 def server_argv(args: list[str], environ: dict[str, str] | None = None) -> list[str]:
     """Translate the retained CLI spelling to ``tofu-server serve`` argv."""
     env = os.environ if environ is None else environ
+    for name in ('TOFU_TLS', 'TLS_CERTFILE', 'TLS_KEYFILE'):
+        if str(env.get(name) or '').strip():
+            raise ValueError(
+                f'{name} requests TLS, but tofu-server composes plaintext '
+                'HTTP only; terminate TLS at a reverse proxy instead')
     host = str(env.get('BIND_HOST') or DEFAULT_HOST).strip() or DEFAULT_HOST
     port = str(env.get('PORT') or DEFAULT_PORT).strip() or DEFAULT_PORT
     listen = ''
@@ -156,8 +161,8 @@ def main(argv: list[str] | None = None) -> int:
         _print_help()
         return 0
     try:
-        binary = resolve_server_binary()
         argv_out = server_argv(args)
+        binary = resolve_server_binary()
     except (RuntimeError, ValueError) as exc:
         sys.stderr.write(f'server.py: {exc}\n')
         return 2

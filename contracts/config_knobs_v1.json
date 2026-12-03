@@ -432,11 +432,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "LOGNAME": {
-      "description": "POSIX login-name fallback used with USER for diagnostic attribution of an operator-initiated restart/stop in audited approval provenance. Unset leaves the operator name empty; never authentication or authorization evidence.",
-      "owner": "serverctl.py",
-      "status": "documented"
-    },
     "LocalAppData": {
       "description": "",
       "owner": "",
@@ -722,16 +717,6 @@
       "owner": "tests/evaluations/test_pi_native_contract.py",
       "status": "documented"
     },
-    "TLS_CERTFILE": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TLS_KEYFILE": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "TMPDIR": {
       "description": "",
       "owner": "",
@@ -808,7 +793,7 @@
       "status": "documented"
     },
     "TOFUDB_TRANSPORT": {
-      "description": "Native TofuDB authority transport: auto (default; resolves at launch from the authority volume class — embedded everywhere except observed network mounts, where the engine's Normal durability tier requires the daemon; classifier in lib/storage/volume_class.py mirrors packages/tofu-db/src/resource_probe.rs), daemon (supervised tofu-db serve child over loopback storage.v2), or embedded (same engine in-process via libtofu_db.so). A transport choice, never a second authority; invalid values fail closed.",
+      "description": "Native TofuDB authority transport: auto (default; resolves at launch from the authority volume class \u2014 embedded everywhere except observed network mounts, where the engine's Normal durability tier requires the daemon; classifier in lib/storage/volume_class.py mirrors packages/tofu-db/src/resource_probe.rs), daemon (supervised tofu-db serve child over loopback storage.v2), or embedded (same engine in-process via libtofu_db.so). A transport choice, never a second authority; invalid values fail closed.",
       "owner": "lib/storage/supervisor.py",
       "status": "documented"
     },
@@ -1098,11 +1083,6 @@
       "status": "legacy"
     },
     "TOFU_AUTOPILOT_SUMMARY_RETENTION": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_AUTO_KEY": {
       "description": "",
       "owner": "",
       "status": "legacy"
@@ -1767,16 +1747,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "TOFU_EXTERNAL_CONSOLE_LOG": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_EXTERNAL_CONSOLE_STREAM": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "TOFU_FACT_CONSUMER_MEASURE_OUTPUT": {
       "description": "Optional output directory for working-fact consumer measurements; defaults to the test-owned temporary directory.",
       "owner": "tests/memory/test_working_fact_consumers.py",
@@ -1968,7 +1938,7 @@
       "status": "legacy"
     },
     "TOFU_HTTP_WRITE_STALL_SECS": {
-      "description": "Seconds without observed buffer drain or TCP acknowledgement progress before resetting a peer; default 300, range 1–86400; renews during HTTP/WebSocket writes and normal close, independently of explicit shutdown grace and durable storage budgets.",
+      "description": "Seconds without observed buffer drain or TCP acknowledgement progress before resetting a peer; default 300, range 1\u201386400; renews during HTTP/WebSocket writes and normal close, independently of explicit shutdown grace and durable storage budgets.",
       "owner": "lib/hypercorn_runtime.py",
       "status": "documented"
     },
@@ -2153,7 +2123,7 @@
       "status": "documented"
     },
     "TOFU_LIVE_PIPELINE_HISTORY": {
-      "description": "Comma-separated stored historical Turn counts for the opt-in full-application browser diagnostic; defaults to 0,256. Each count is bounded to 0–65536; this does not change product pagination or memory limits.",
+      "description": "Comma-separated stored historical Turn counts for the opt-in full-application browser diagnostic; defaults to 0,256. Each count is bounded to 0\u201365536; this does not change product pagination or memory limits.",
       "owner": "tests/visual/test_visual_live_pipeline.py",
       "status": "documented"
     },
@@ -2777,11 +2747,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "TOFU_NODE": {
-      "description": "Explicit Node executable override used by frontend lifecycle preparation; read from environment or project environment values before automatic runnable Node selection. It is also the one durable setting of the 大象 launcher's Node (bundles/yourprovider/tofu_yourprovider/dx/runtime.py): verified at boot against contract x-dx.bridgeNode and handed to the bridge (DX_NODE) and its SSO step (MTSSO_NODE_EXECUTABLE, MTSSO_NODE_VERIFIED).",
-      "owner": "serverctl.py",
-      "status": "documented"
-    },
     "TOFU_NUMERIC_THREADS": {
       "description": "",
       "owner": "",
@@ -3357,11 +3322,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "TOFU_SEARCH_PATH": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "TOFU_SEARCH_PROXY_DUAL_ATTEMPT": {
       "description": "Existing search proxy dual attempt environment override, read through the local configuration adapter in lib/search/search_bridge.py; defaults and validation remain owned there.",
       "owner": "lib/search/search_bridge.py",
@@ -3427,11 +3387,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "TOFU_SKIP_LOCK": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "TOFU_SKIP_NETWORK_E2E": {
       "description": "",
       "owner": "",
@@ -3481,11 +3436,6 @@
       "description": "Existing static mirror reserve bytes environment override, read through the local configuration adapter in lib/static_mirror.py; defaults and validation remain owned there.",
       "owner": "lib/static_mirror.py",
       "status": "documented"
-    },
-    "TOFU_STATIC_SEND_TIMEOUT": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
     },
     "TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE": {
       "description": "",
@@ -3818,11 +3768,6 @@
       "status": "documented"
     },
     "TOFU_THEME": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
-    "TOFU_TLS": {
       "description": "",
       "owner": "",
       "status": "legacy"
@@ -4192,11 +4137,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "_TOFU_VIA_BOOTSTRAP": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "http_proxy": {
       "description": "",
       "owner": "",
@@ -4536,9 +4476,14 @@
       "description": "Numeric owner user ID context propagated into git landing commit trailers when no explicit lane owner user ID is supplied; runtime hand-off, not a tuning knob.",
       "owner": "lib/project_mod/branch_landing.py",
       "status": "documented"
+    },
+    "TOFU_NODE": {
+      "description": "Explicit Node executable override used by frontend lifecycle preparation; read from environment or project environment values before automatic runnable Node selection. The Rust `tofu ctl prepare-frontend` command consumes it; the Python bridge forwards it unchanged.",
+      "owner": "lib/server/tofu_prepare.py",
+      "status": "documented"
     }
   },
-  "legacy_count": 558,
+  "legacy_count": 548,
   "taskConfig": {
     "compaction.summaryBudgetSeconds": {
       "description": "Legacy values are ignored, including zero and positive values. Summary completion has no wall-clock deadline; cancellation and provider transport failures still apply. Elapsed duration is telemetry, never permission to adopt incomplete output or discard its source.",

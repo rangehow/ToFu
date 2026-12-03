@@ -340,6 +340,4 @@ def test_rust_nodes_on_the_python_home_keep_the_multi_device_invariants(live_ser
         for node_id in [n for n in _nodes(live_server)]:
             _api(live_server, 'DELETE', f'/api/v4/desktop/nodes/{node_id}')
         _api(live_server, 'PUT', '/api/v4/devices/defaults', {'computer': None})
-        with db.command_queue_lock:
-            db.command_queue.clear()
-            db._agents.clear()
+        db.reset_state()

@@ -1,0 +1,2874 @@
+//! Wave 14E pure-Rust Git & worktree integration engines for:
+//! - `lib/project_mod/lanes.py`
+//! - `lib/project_mod/stale_residue.py`
+//! - `lib/project_mod/git_object_maintenance.py`
+//!
+//! Zero `unsafe` code, zero new Cargo dependencies, 100% `--locked --offline`.
+
+use base64::Engine;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use crate::deep_retire_core::{ln_cleanup_dry_run_entry, ln_cleanup_wip_ref_entry};
+use crate::deep_retire_part3::ln_format_lane_row;
+use crate::deep_retire_part4::{
+    ln_cleanup_finalize_entry, ln_cleanup_guard_entry, ln_remove_precheck,
+    ln_restore_status_message,
+};
+use crate::delivery_verify_core::{
+    gom_format_counts, gom_format_report, gom_parse_object_counts, gom_remove_unused_commit_graph,
+};
+use crate::error::{ProjectError, ProjectResult};
+use crate::landing_core::{
+    lanes_branch_slug, lanes_is_checkpoint_body, lanes_parse_checkouts, lanes_parse_reflog_trees,
+};
+use crate::landing_ops_core::{
+    ln_free_path, ln_move_checkout, ln_unreachable_spares, sr_match_discarded_batch,
+    sr_replace_file,
+};
+use crate::managed_repo_core::{
+    excludes_file_text, outermost, plan_content, validate_manifest,
+};
+use crate::workspace_meta::{sr_is_staged, sr_match_superseded, sr_parse_head_entry};
+
+const WIP_REF_PREFIX: &str = "refs/tofu/lanes/";
+const TASK_INPUT_REF_PREFIX: &str = "refs/tofu/inputs/";
+const SPARE_PREFIX: &str = ".spare-";
+const PREPARING_PREFIX: &str = ".preparing-";
+const CHECKPOINT_TRAILER: &str = "Tofu-Lane-Checkpoint:";
+const BRIDGED_DEPENDENCIES: &[&str] = &["node_modules", ".venv"];
+const IN_PROGRESS_MARKERS: &[&str] = &[
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "BISECT_LOG",
+];
+const PROJECT_MANIFESTS: &[&str] = &[
+    "Cargo.toml",
+    "Gemfile",
+    "Makefile",
+    "Package.swift",
+    "build.gradle",
+    "build.gradle.kts",
+    "composer.json",
+    "go.mod",
+    "package.json",
+    "pom.xml",
+    "pyproject.toml",
+    "setup.cfg",
+    "setup.py",
+];
+const LARGE_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const BULK_DIRECTORY_FILES: usize = 2000;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> ProjectResult<Self> {
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}{}-{}-{}",
+            std::process::id(),
+            now_ns,
+            seq
+        ));
+        fs::create_dir_all(&dir)
+            .map_err(|e| ProjectError::os(format!("cannot create temp dir: {e}")))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GitOutput {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl GitOutput {
+    pub fn stdout_str(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    pub fn stderr_str(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+fn lane_err(msg: impl Into<String>) -> ProjectError {
+    ProjectError::runtime(msg)
+}
+
+fn stale_err(commit: &str, branch: &str) -> ProjectError {
+    ProjectError::runtime(format!("STALE_CHECKOUT:{commit}:{branch}"))
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn run_git_cmd(
+    git_bin: &str,
+    cwd: &Path,
+    args: &[&str],
+    base_env: &HashMap<String, String>,
+    extra_env: &[(&str, &str)],
+    stdin_bytes: Option<&[u8]>,
+) -> ProjectResult<GitOutput> {
+    let mut cmd = Command::new(git_bin);
+    cmd.current_dir(cwd);
+    if !base_env.is_empty() {
+        cmd.env_clear();
+        for (k, v) in base_env {
+            cmd.env(k, v);
+        }
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.args(args);
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ProjectError::os(format!("failed to spawn git: {e}")))?;
+    if let Some(data) = stdin_bytes {
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(data);
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| ProjectError::os(format!("failed waiting on git: {e}")))?;
+    Ok(GitOutput {
+        code: out.status.code().unwrap_or(1),
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
+}
+
+fn lanes_env(caller_env: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut env = HashMap::with_capacity(caller_env.len() + 2);
+    for (k, v) in caller_env {
+        if !k.starts_with("GIT_")
+            || k.starts_with("GIT_AUTHOR_")
+            || k.starts_with("GIT_COMMITTER_")
+        {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    env.insert("LC_ALL".to_owned(), "C".to_owned());
+    env.insert("GIT_OPTIONAL_LOCKS".to_owned(), "0".to_owned());
+    env
+}
+
+fn lanes_git(
+    cwd: &Path,
+    args: &[&str],
+    caller_env: &HashMap<String, String>,
+    extra_env: &[(&str, &str)],
+    excludes_file: &str,
+    stdin_bytes: Option<&[u8]>,
+    check: bool,
+) -> ProjectResult<GitOutput> {
+    let env = lanes_env(caller_env);
+    let mut full: Vec<String> = vec!["-c".to_owned(), "core.hooksPath=/dev/null".to_owned()];
+    if !excludes_file.is_empty() {
+        full.push("-c".to_owned());
+        full.push(format!("core.excludesFile={excludes_file}"));
+    }
+    for a in args {
+        full.push((*a).to_owned());
+    }
+    let refs: Vec<&str> = full.iter().map(String::as_str).collect();
+    let res = run_git_cmd("git", cwd, &refs, &env, extra_env, stdin_bytes)?;
+    if check && res.code != 0 {
+        let sub = args.first().copied().unwrap_or("");
+        let detail = truncate_chars(res.stderr_str().trim(), 600);
+        return Err(lane_err(format!("git {sub} failed: {detail}")));
+    }
+    Ok(res)
+}
+
+fn canonical_path_str(p: &Path) -> String {
+    fs::canonicalize(p)
+        .unwrap_or_else(|_| p.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn realpath_lossy(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn operations_in_progress_rust(
+    checkout: &Path,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Vec<String>> {
+    let mut args = vec!["rev-parse", "--path-format=absolute"];
+    let mut git_path_args = Vec::with_capacity(IN_PROGRESS_MARKERS.len() * 2);
+    for m in IN_PROGRESS_MARKERS {
+        git_path_args.push("--git-path");
+        git_path_args.push(*m);
+    }
+    args.extend(git_path_args);
+    let out = lanes_git(checkout, &args, caller_env, &[], "", None, true)?;
+    let mut busy = Vec::new();
+    for (marker, line) in IN_PROGRESS_MARKERS.iter().zip(out.stdout_str().lines()) {
+        let p = Path::new(line.trim());
+        if p.exists() {
+            busy.push((*marker).to_owned());
+        }
+    }
+    Ok(busy)
+}
+
+fn unmerged_rust(checkout: &Path, caller_env: &HashMap<String, String>) -> ProjectResult<bool> {
+    let out = lanes_git(
+        checkout,
+        &["ls-files", "-u", "-z"],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )?;
+    Ok(!out.stdout.is_empty())
+}
+
+fn resolve_repository(
+    start: &Path,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<(PathBuf, PathBuf)> {
+    let start_abs = realpath_lossy(start);
+    let id = lanes_git(
+        &start_abs,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )?;
+    let stdout = id.stdout_str();
+    let fields: Vec<&str> = stdout.lines().collect();
+    if id.code == 0 && fields.len() == 3 {
+        let top = PathBuf::from(fields[0]);
+        let git_dir = PathBuf::from(fields[1]);
+        let common = PathBuf::from(fields[2]);
+        if git_dir == common {
+            return Ok((top, common));
+        }
+    }
+    let common_raw = lanes_git(
+        &start_abs,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?
+    .stdout_str();
+    let common = realpath_lossy(Path::new(common_raw.trim()));
+    let wt_out = lanes_git(
+        &start_abs,
+        &["worktree", "list", "--porcelain"],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?
+    .stdout_str();
+    let lines: Vec<&str> = wt_out.lines().collect();
+    let first_ok = lines
+        .first()
+        .map(|l| l.starts_with("worktree "))
+        .unwrap_or(false);
+    let is_bare = lines
+        .get(1..3)
+        .map(|s| s.contains(&"bare"))
+        .unwrap_or(false);
+    if !first_ok || is_bare {
+        return Err(lane_err(format!(
+            "{} belongs to a repository without a main checkout",
+            start_abs.display()
+        )));
+    }
+    let top = PathBuf::from(&lines[0]["worktree ".len()..]);
+    Ok((top, common))
+}
+
+fn checkout_identity(
+    path: &Path,
+    caller_env: &HashMap<String, String>,
+) -> Option<(PathBuf, PathBuf)> {
+    if !path.is_dir() {
+        return None;
+    }
+    let out = lanes_git(
+        path,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+        ],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )
+    .ok()?;
+    if out.code != 0 {
+        return None;
+    }
+    let s = out.stdout_str();
+    let lines: Vec<&str> = s.lines().collect();
+    if lines.len() != 2 {
+        return None;
+    }
+    Some((PathBuf::from(lines[0]), realpath_lossy(Path::new(lines[1]))))
+}
+
+fn trunk_ref(top: &Path, caller_env: &HashMap<String, String>) -> ProjectResult<String> {
+    let out = lanes_git(
+        top,
+        &["symbolic-ref", "-q", "HEAD"],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )?;
+    let r = out.stdout_str().trim().to_owned();
+    if !r.starts_with("refs/heads/") {
+        return Err(lane_err(format!(
+            "the main checkout {} has no branch checked out",
+            top.display()
+        )));
+    }
+    Ok(r)
+}
+
+pub fn branch_tip(top: &Path, branch: &str, caller_env: &HashMap<String, String>) -> String {
+    let r = format!("refs/heads/{branch}");
+    lanes_git(
+        top,
+        &["rev-parse", "--verify", "--quiet", &r],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )
+    .map(|o| o.stdout_str().trim().to_owned())
+    .unwrap_or_default()
+}
+
+fn reflog_trees(cwd: &Path, git_ref: &str, caller_env: &HashMap<String, String>) -> Map<String, Value> {
+    let Ok(out) = lanes_git(
+        cwd,
+        &["reflog", "show", "--format=%H %T", git_ref],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    ) else {
+        return Map::new();
+    };
+    if out.code != 0 {
+        return Map::new();
+    }
+    lanes_parse_reflog_trees(&out.stdout_str())
+}
+
+fn replayed_tree_inner(
+    cwd: &Path,
+    git_ref: &str,
+    tree: &str,
+    caller_env: &HashMap<String, String>,
+) -> Option<String> {
+    reflog_trees(cwd, git_ref, caller_env)
+        .get(tree)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn replayed_checkpoint_inner(
+    cwd: &Path,
+    branch: &str,
+    tree: &str,
+    caller_env: &HashMap<String, String>,
+) -> Option<String> {
+    replayed_tree_inner(cwd, &format!("refs/heads/{branch}"), tree, caller_env)
+        .or_else(|| replayed_tree_inner(cwd, "HEAD", tree, caller_env))
+}
+
+fn is_lane_path(path: &Path, lane_parents: &[String]) -> bool {
+    let real = realpath_lossy(path);
+    let Some(parent) = real.parent() else {
+        return false;
+    };
+    let parent_str = parent.to_string_lossy();
+    lane_parents.iter().any(|p| p == parent_str.as_ref())
+}
+
+fn bridge_deps(top: &Path, checkout: &Path, caller_env: &HashMap<String, String>) {
+    for name in BRIDGED_DEPENDENCIES {
+        let source = top.join(name);
+        let target = checkout.join(name);
+        if source.exists() && fs::symlink_metadata(&target).is_err() {
+            if let Ok(out) = lanes_git(
+                checkout,
+                &["check-ignore", "-q", "--no-index", name],
+                caller_env,
+                &[],
+                "",
+                None,
+                false,
+            ) {
+                if out.code == 0 {
+                    let _ = std::os::unix::fs::symlink(&source, &target);
+                }
+            }
+        }
+    }
+}
+
+fn move_checkout_rust(
+    old: &Path,
+    new_path: &Path,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<bool> {
+    let res = ln_move_checkout(&old.to_string_lossy(), &new_path.to_string_lossy())?;
+    let status = res.get("status").and_then(Value::as_str).unwrap_or("");
+    if status == "need_git_move" {
+        let old_s = old.to_string_lossy().into_owned();
+        let new_s = new_path.to_string_lossy().into_owned();
+        lanes_git(
+            old,
+            &["worktree", "move", &old_s, &new_s],
+            caller_env,
+            &[],
+            "",
+            None,
+            true,
+        )?;
+        return Ok(true);
+    }
+    Ok(status == "moved")
+}
+
+fn take_spare_rust(
+    root: &Path,
+    target: &Path,
+    caller_env: &HashMap<String, String>,
+) -> bool {
+    let Ok(rd) = fs::read_dir(root) else {
+        return false;
+    };
+    let mut spares: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.starts_with(SPARE_PREFIX))
+                .unwrap_or(false)
+        })
+        .collect();
+    spares.sort();
+    for spare in spares {
+        let moved = match move_checkout_rust(&spare, target, caller_env) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if moved {
+            if let Ok(chk) = lanes_git(
+                target,
+                &["rev-parse", "--git-dir"],
+                caller_env,
+                &[],
+                "",
+                None,
+                false,
+            ) {
+                if chk.code == 0 {
+                    return true;
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(target);
+    }
+    false
+}
+
+fn read_managed_manifest(common_dir: &Path) -> Option<Value> {
+    let path = common_dir.join("tofu-managed.json");
+    let raw = fs::read_to_string(&path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    if validate_manifest(&val) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn unversioned_paths_rust(
+    checkout: &Path,
+    caller_env: &HashMap<String, String>,
+    extra_env: &[(&str, &str)],
+) -> ProjectResult<Vec<String>> {
+    let common_raw = lanes_git(
+        checkout,
+        &["rev-parse", "--git-common-dir"],
+        caller_env,
+        extra_env,
+        "",
+        None,
+        true,
+    )?
+    .stdout_str();
+    let common_p = PathBuf::from(common_raw.trim());
+    let common = if common_p.is_absolute() {
+        common_p
+    } else {
+        checkout.join(common_p)
+    };
+    let Some(manifest) = read_managed_manifest(&common) else {
+        let mut names = Vec::new();
+        if let Ok(rd) = fs::read_dir(checkout) {
+            for ent in rd.flatten() {
+                if let Some(n) = ent.file_name().to_str() {
+                    if n.starts_with(".tofu") {
+                        names.push(n.to_owned());
+                    }
+                }
+            }
+        }
+        names.sort();
+        return Ok(names);
+    };
+    let untracked_raw = lanes_git(
+        checkout,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        caller_env,
+        extra_env,
+        "",
+        None,
+        true,
+    )?
+    .stdout_str();
+    let untracked: Vec<String> = untracked_raw
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let tracked_raw = lanes_git(
+        checkout,
+        &["ls-files", "-z"],
+        caller_env,
+        extra_env,
+        "",
+        None,
+        true,
+    )?
+    .stdout_str();
+    let tracked: Vec<String> = tracked_raw
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let (large_bytes, bulk_files) = match manifest.get("policy").and_then(Value::as_object) {
+        Some(p) => (
+            p.get("largeFileBytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(LARGE_FILE_BYTES),
+            p.get("bulkDirectoryFiles")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(BULK_DIRECTORY_FILES),
+        ),
+        None => (LARGE_FILE_BYTES, BULK_DIRECTORY_FILES),
+    };
+    let manifests: HashSet<String> = PROJECT_MANIFESTS.iter().map(|s| (*s).to_owned()).collect();
+    let plan = plan_content(
+        &checkout.to_string_lossy(),
+        &untracked,
+        &tracked,
+        large_bytes,
+        bulk_files,
+        None,
+        &manifests,
+    );
+    let mut combined = Vec::new();
+    if let Some(shared) = plan.get("shared").and_then(Value::as_object) {
+        combined.extend(shared.keys().cloned());
+    }
+    if let Some(skipped) = plan.get("skipped").and_then(Value::as_array) {
+        for v in skipped {
+            if let Some(s) = v.as_str() {
+                combined.push(s.to_owned());
+            }
+        }
+    }
+    Ok(outermost(&combined))
+}
+
+pub fn lanes_capture_working_tree(
+    checkout: &str,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let checkout_p = Path::new(checkout);
+    let head = lanes_git(
+        checkout_p,
+        &["rev-parse", "HEAD"],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    let index_s = lanes_git(
+        checkout_p,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    let index_p = PathBuf::from(&index_s);
+
+    let tmp = TempDirGuard::new("lane-wip-")?;
+    let private = tmp.path().join("index");
+    if index_p.exists() {
+        fs::copy(&index_p, &private)
+            .map_err(|e| ProjectError::os(format!("cannot copy git index: {e}")))?;
+        if let Ok(meta) = fs::metadata(&index_p) {
+            if let Ok(mtime) = meta.modified() {
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(&private) {
+                    let _ = f.set_modified(mtime);
+                }
+            }
+        }
+    }
+    let priv_str = private.to_string_lossy().into_owned();
+    let extra = [("GIT_INDEX_FILE", priv_str.as_str())];
+    let entries_raw = lanes_git(
+        checkout_p,
+        &["ls-files", "-v", "-z"],
+        caller_env,
+        &extra,
+        "",
+        None,
+        true,
+    )?
+    .stdout_str();
+    let mut flagged = Vec::new();
+    for entry in entries_raw.split('\0') {
+        if entry.len() >= 2 {
+            let first = entry.as_bytes()[0] as char;
+            if first.is_ascii_lowercase() || first == 'S' {
+                flagged.push(&entry[2..]);
+            }
+        }
+    }
+    if !flagged.is_empty() {
+        let mut stdin_buf = flagged.join("\0");
+        stdin_buf.push('\0');
+        for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
+            lanes_git(
+                checkout_p,
+                &["update-index", flag, "-z", "--stdin"],
+                caller_env,
+                &extra,
+                "",
+                Some(stdin_buf.as_bytes()),
+                true,
+            )?;
+        }
+    }
+    let unversioned = unversioned_paths_rust(checkout_p, caller_env, &extra)?;
+    let excludes_txt = excludes_file_text(&unversioned, &[]);
+    let excludes_path_str = if let Some(txt) = excludes_txt {
+        let ep = tmp.path().join("exclude");
+        fs::write(&ep, txt.as_bytes())
+            .map_err(|e| ProjectError::os(format!("cannot write excludes file: {e}")))?;
+        ep.to_string_lossy().into_owned()
+    } else {
+        String::new()
+    };
+    lanes_git(
+        checkout_p,
+        &["add", "-A"],
+        caller_env,
+        &extra,
+        &excludes_path_str,
+        None,
+        true,
+    )?;
+    let tree = lanes_git(
+        checkout_p,
+        &["write-tree"],
+        caller_env,
+        &extra,
+        "",
+        None,
+        true,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    Ok(json!({"head": head, "tree": tree}))
+}
+
+pub fn lanes_repository(path: &str, caller_env: &HashMap<String, String>) -> ProjectResult<Value> {
+    let (top, common) = resolve_repository(Path::new(path), caller_env)?;
+    Ok(json!({
+        "top": top.to_string_lossy(),
+        "common": common.to_string_lossy(),
+    }))
+}
+
+pub fn lanes_bound_task_checkout(
+    cwd: &str,
+    virtual_env: Option<&str>,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let Some(here) = checkout_identity(Path::new(cwd), caller_env) else {
+        return Ok(Value::Null);
+    };
+    let mut candidates = vec![here.clone()];
+    if let Some(venv) = virtual_env.filter(|s| !s.is_empty()) {
+        if let Some(parent) = Path::new(venv).parent() {
+            if let Some(act) = checkout_identity(parent, caller_env) {
+                if act.1 == here.1 {
+                    candidates.push(act);
+                }
+            }
+        }
+    }
+    for (top, _) in candidates {
+        let owner = top
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let owner_ok = owner.len() >= 2
+            && owner.starts_with('u')
+            && owner[1..].bytes().all(|b| b.is_ascii_digit());
+        if !owner_ok {
+            continue;
+        }
+        let Some(name) = top.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let ref_name = format!("{TASK_INPUT_REF_PREFIX}{owner}/{name}");
+        if let Ok(out) = lanes_git(
+            &top,
+            &["rev-parse", "--verify", "--quiet", &ref_name],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        ) {
+            if out.code == 0 {
+                return Ok(Value::String(top.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    Ok(Value::Null)
+}
+
+pub fn lanes_checkouts(top: &str, caller_env: &HashMap<String, String>) -> ProjectResult<Value> {
+    let out = lanes_git(
+        Path::new(top),
+        &["worktree", "list", "--porcelain"],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?;
+    Ok(Value::Array(lanes_parse_checkouts(&out.stdout_str())))
+}
+
+pub fn lanes_is_checkpoint_commit(
+    cwd: &str,
+    revision: &str,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<bool> {
+    let out = lanes_git(
+        Path::new(cwd),
+        &["log", "-1", "--format=%B", revision],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )?;
+    if out.code != 0 {
+        return Ok(false);
+    }
+    Ok(lanes_is_checkpoint_body(
+        &out.stdout_str(),
+        CHECKPOINT_TRAILER,
+    ))
+}
+
+pub fn lanes_replayed_tree(
+    cwd: &str,
+    git_ref: &str,
+    tree: &str,
+    caller_env: &HashMap<String, String>,
+) -> Option<String> {
+    replayed_tree_inner(Path::new(cwd), git_ref, tree, caller_env)
+}
+
+pub fn lanes_create(
+    top: &str,
+    branch: &str,
+    base: Option<&str>,
+    lane_root_str: &str,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let top_p = Path::new(top);
+    lanes_git(
+        top_p,
+        &["check-ref-format", "--branch", branch],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?;
+    if !branch_tip(top_p, branch, caller_env).is_empty() {
+        return Err(lane_err(format!(
+            "branch {branch} already exists; continue it with `python3 scripts/lane.py restore {branch}` or choose another name"
+        )));
+    }
+    let base_ref = match base.filter(|s| !s.is_empty()) {
+        Some(b) => b.to_owned(),
+        None => trunk_ref(top_p, caller_env)?,
+    };
+    let start_spec = format!("{base_ref}^{{commit}}");
+    let start = lanes_git(
+        top_p,
+        &["rev-parse", "--verify", &start_spec],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    let root_p = Path::new(lane_root_str);
+    fs::create_dir_all(root_p)
+        .map_err(|e| ProjectError::os(format!("cannot create lane root: {e}")))?;
+    let slug = lanes_branch_slug(branch);
+    let target = PathBuf::from(ln_free_path(lane_root_str, &slug));
+    let recycled = take_spare_rust(root_p, &target, caller_env);
+    if recycled {
+        lanes_git(
+            &target,
+            &["checkout", "-q", "-B", branch, &start],
+            caller_env,
+            &[],
+            "",
+            None,
+            true,
+        )?;
+    } else {
+        let target_s = target.to_string_lossy().into_owned();
+        lanes_git(
+            top_p,
+            &["worktree", "add", "-q", "-b", branch, &target_s, &start],
+            caller_env,
+            &[],
+            "",
+            None,
+            true,
+        )?;
+    }
+    bridge_deps(top_p, &target, caller_env);
+    Ok(json!({
+        "path": target.to_string_lossy(),
+        "recycled": recycled,
+    }))
+}
+
+pub fn lanes_restore(
+    top: &str,
+    branch: &str,
+    lane_root_str: &str,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let top_p = Path::new(top);
+    let wt_out = lanes_git(
+        top_p,
+        &["worktree", "list", "--porcelain"],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?
+    .stdout_str();
+    for item in lanes_parse_checkouts(&wt_out) {
+        if item.get("branch").and_then(Value::as_str) == Some(branch) {
+            return Ok(json!({
+                "path": item.get("path").and_then(Value::as_str).unwrap_or(""),
+                "outcome": "its checkout already exists",
+            }));
+        }
+    }
+    let wip_ref = format!("{WIP_REF_PREFIX}{branch}");
+    let wip = lanes_git(
+        top_p,
+        &["rev-parse", "--verify", "--quiet", &wip_ref],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    let mut tip = branch_tip(top_p, branch, caller_env);
+    let mut recovered = false;
+    if tip.is_empty() {
+        if wip.is_empty() {
+            return Err(lane_err(format!("branch {branch} does not exist")));
+        }
+        let parent_spec = format!("{wip}^");
+        let parent = lanes_git(
+            top_p,
+            &["rev-parse", "-q", "--verify", &parent_spec],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned();
+        if parent.is_empty() {
+            let short = truncate_chars(&wip, 12);
+            return Err(lane_err(format!(
+                "saved work {short} for {branch} has no parent commit"
+            )));
+        }
+        lanes_git(
+            top_p,
+            &["branch", "--quiet", branch, &parent],
+            caller_env,
+            &[],
+            "",
+            None,
+            true,
+        )?;
+        tip = parent;
+        recovered = true;
+    }
+    let root_p = Path::new(lane_root_str);
+    fs::create_dir_all(root_p)
+        .map_err(|e| ProjectError::os(format!("cannot create lane root: {e}")))?;
+    let slug = lanes_branch_slug(branch);
+    let target = PathBuf::from(ln_free_path(lane_root_str, &slug));
+    if take_spare_rust(root_p, &target, caller_env) {
+        lanes_git(
+            &target,
+            &["checkout", "-q", branch],
+            caller_env,
+            &[],
+            "",
+            None,
+            true,
+        )?;
+    } else {
+        let target_s = target.to_string_lossy().into_owned();
+        lanes_git(
+            top_p,
+            &["worktree", "add", "-q", &target_s, branch],
+            caller_env,
+            &[],
+            "",
+            None,
+            true,
+        )?;
+    }
+    bridge_deps(top_p, &target, caller_env);
+    if wip.is_empty() {
+        let res = ln_restore_status_message("", recovered, false, None);
+        return Ok(json!({
+            "path": target.to_string_lossy(),
+            "outcome": res.get("message").and_then(Value::as_str).unwrap_or(""),
+        }));
+    }
+    let wip_parent = lanes_git(
+        top_p,
+        &["rev-parse", &format!("{wip}^")],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    let matches_tip = wip_parent == tip;
+    let replayed = if matches_tip {
+        let wip_tree = lanes_git(
+            top_p,
+            &["rev-parse", &format!("{wip}^{{tree}}")],
+            caller_env,
+            &[],
+            "",
+            None,
+            true,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned();
+        replayed_checkpoint_inner(&target, branch, &wip_tree, caller_env)
+    } else {
+        None
+    };
+    let res = ln_restore_status_message(&wip, recovered, matches_tip, replayed.as_deref());
+    if res.get("apply").and_then(Value::as_bool).unwrap_or(false) {
+        lanes_git(
+            &target,
+            &["read-tree", "-m", "-u", "HEAD", &wip],
+            caller_env,
+            &[],
+            "",
+            None,
+            true,
+        )?;
+        lanes_git(&target, &["reset", "-q"], caller_env, &[], "", None, true)?;
+    }
+    Ok(json!({
+        "path": target.to_string_lossy(),
+        "outcome": res.get("message").and_then(Value::as_str).unwrap_or(""),
+    }))
+}
+
+pub fn lanes_save_wip(
+    checkout: &str,
+    captured: Option<(&str, &str)>,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let cp = Path::new(checkout);
+    let branch = lanes_git(
+        cp,
+        &["symbolic-ref", "-q", "--short", "HEAD"],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    if branch.is_empty() {
+        return Ok(Value::Null);
+    }
+    let (head, tree) = match captured {
+        Some((h, t)) => (h.to_owned(), t.to_owned()),
+        None => {
+            let cap = lanes_capture_working_tree(checkout, caller_env)?;
+            (
+                cap["head"].as_str().unwrap_or("").to_owned(),
+                cap["tree"].as_str().unwrap_or("").to_owned(),
+            )
+        }
+    };
+    let ref_name = format!("{WIP_REF_PREFIX}{branch}");
+    let head_tree = lanes_git(
+        cp,
+        &["rev-parse", "HEAD^{tree}"],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    if tree == head_tree {
+        let _ = lanes_git(
+            cp,
+            &["update-ref", "-d", &ref_name],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        );
+        return Ok(Value::Null);
+    }
+    if let Some(replayed) = replayed_checkpoint_inner(cp, &branch, &tree, caller_env) {
+        return Err(stale_err(&replayed, &branch));
+    }
+    let existing = lanes_git(
+        cp,
+        &["rev-parse", "--verify", "--quiet", &ref_name],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    if !existing.is_empty() {
+        let ep = lanes_git(
+            cp,
+            &["rev-parse", "--verify", "--quiet", &format!("{existing}^")],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned();
+        let et = lanes_git(
+            cp,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{existing}^{{tree}}"),
+            ],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned();
+        if ep == head && et == tree {
+            return Ok(Value::String(existing));
+        }
+    }
+    let msg = format!("Uncommitted work of lane {branch}");
+    let commit = lanes_git(
+        cp,
+        &["commit-tree", &tree, "-p", &head, "-m", &msg],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    lanes_git(
+        cp,
+        &["update-ref", &ref_name, &commit],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?;
+    Ok(Value::String(commit))
+}
+
+pub fn lanes_commit_checkpoint(
+    checkout: &str,
+    captured: Option<(&str, &str)>,
+    message: &str,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let cp = Path::new(checkout);
+    let branch = lanes_git(
+        cp,
+        &["symbolic-ref", "-q", "--short", "HEAD"],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    if branch.is_empty() {
+        return Ok(Value::Null);
+    }
+    let busy = operations_in_progress_rust(cp, caller_env)?;
+    if !busy.is_empty() {
+        return Err(lane_err(format!(
+            "the lane has an operation in progress ({})",
+            busy.join(", ")
+        )));
+    }
+    if unmerged_rust(cp, caller_env)? {
+        return Err(lane_err("the lane has unresolved merge conflicts"));
+    }
+    let (head, tree) = match captured {
+        Some((h, t)) => (h.to_owned(), t.to_owned()),
+        None => {
+            let cap = lanes_capture_working_tree(checkout, caller_env)?;
+            (
+                cap["head"].as_str().unwrap_or("").to_owned(),
+                cap["tree"].as_str().unwrap_or("").to_owned(),
+            )
+        }
+    };
+    let ref_name = format!("{WIP_REF_PREFIX}{branch}");
+    let head_tree = lanes_git(
+        cp,
+        &["rev-parse", "HEAD^{tree}"],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    if tree == head_tree {
+        let _ = lanes_git(
+            cp,
+            &["update-ref", "-d", &ref_name],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        );
+        return Ok(Value::String(head));
+    }
+    if let Some(replayed) = replayed_checkpoint_inner(cp, &branch, &tree, caller_env) {
+        return Err(stale_err(&replayed, &branch));
+    }
+    let subject = if message.is_empty() {
+        format!("Lane checkpoint: {branch}")
+    } else {
+        message.to_owned()
+    };
+    let full_msg = format!("{subject}\n\n{CHECKPOINT_TRAILER} {branch}");
+    let commit = lanes_git(
+        cp,
+        &["commit-tree", &tree, "-p", &head, "-m", &full_msg],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    let head_ref = format!("refs/heads/{branch}");
+    lanes_git(
+        cp,
+        &["update-ref", &head_ref, &commit, &head],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?;
+    lanes_git(cp, &["read-tree", "HEAD"], caller_env, &[], "", None, true)?;
+    let _ = lanes_git(
+        cp,
+        &["update-ref", "-d", &ref_name],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    );
+    Ok(Value::String(commit))
+}
+
+pub fn lanes_sync_with_trunk(
+    checkout: &str,
+    top: &str,
+    lane_parents: &[String],
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let cp = Path::new(checkout);
+    if !is_lane_path(cp, lane_parents) {
+        return Ok(json!({"status": "not-a-lane"}));
+    }
+    let branch = lanes_git(
+        cp,
+        &["symbolic-ref", "-q", "--short", "HEAD"],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    if branch.is_empty() {
+        return Ok(json!({"status": "detached"}));
+    }
+    let busy = operations_in_progress_rust(cp, caller_env)?;
+    if !busy.is_empty() {
+        return Ok(json!({
+            "status": "busy",
+            "detail": format!("operation in progress: {}", busy.join(", ")),
+        }));
+    }
+    if unmerged_rust(cp, caller_env)? {
+        return Ok(json!({
+            "status": "busy",
+            "detail": "unresolved merge conflicts",
+        }));
+    }
+    let head = lanes_git(cp, &["rev-parse", "HEAD"], caller_env, &[], "", None, true)?
+        .stdout_str()
+        .trim()
+        .to_owned();
+    let top_p = Path::new(top);
+    let tr = trunk_ref(top_p, caller_env)?;
+    let trunk_tip = lanes_git(top_p, &["rev-parse", &tr], caller_env, &[], "", None, true)?
+        .stdout_str()
+        .trim()
+        .to_owned();
+    let anc = lanes_git(
+        cp,
+        &["merge-base", "--is-ancestor", &trunk_tip, &head],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )?;
+    if anc.code == 0 {
+        return Ok(json!({"status": "up-to-date", "tip": head}));
+    }
+    let merged = lanes_git(
+        cp,
+        &["merge", "-q", "--no-edit", &trunk_tip],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )?;
+    if merged.code == 0 {
+        let new_tip = lanes_git(cp, &["rev-parse", "HEAD"], caller_env, &[], "", None, true)?
+            .stdout_str()
+            .trim()
+            .to_owned();
+        return Ok(json!({"status": "merged", "tip": new_tip}));
+    }
+    let unm = lanes_git(
+        cp,
+        &["ls-files", "-u", "-z"],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )?
+    .stdout_str();
+    let mut path_set: HashSet<String> = HashSet::new();
+    for entry in unm.split('\0') {
+        if let Some((_, p)) = entry.split_once('\t') {
+            path_set.insert(p.to_owned());
+        }
+    }
+    let mut paths: Vec<String> = path_set.into_iter().collect();
+    paths.sort();
+    let detail_raw = if !merged.stderr.is_empty() {
+        merged.stderr_str()
+    } else {
+        merged.stdout_str()
+    };
+    let detail = truncate_chars(detail_raw.trim(), 400);
+    let _ = lanes_git(cp, &["merge", "--abort"], caller_env, &[], "", None, false);
+    Ok(json!({
+        "status": "conflict",
+        "tip": head,
+        "paths": paths,
+        "detail": detail,
+    }))
+}
+
+fn has_any_spare(root: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(root) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .map(|s| s.starts_with(SPARE_PREFIX))
+            .unwrap_or(false)
+    })
+}
+
+fn unique_hex_12() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(now.to_le_bytes());
+    h.update(seq.to_le_bytes());
+    h.update(std::process::id().to_le_bytes());
+    hex::encode(h.finalize())[..12].to_owned()
+}
+
+pub fn lanes_retire(
+    top: &str,
+    checkout: &str,
+    tip: &str,
+    lane_root_str: &str,
+    has_free_space: bool,
+    blocked_by_binding: bool,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<String> {
+    let cp = Path::new(checkout);
+    let status = lanes_git(
+        cp,
+        &["status", "--porcelain", "--untracked-files=normal"],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )?;
+    if status.code != 0 || !status.stdout_str().trim().is_empty() {
+        return Ok("kept".to_owned());
+    }
+    if blocked_by_binding {
+        return Ok("kept".to_owned());
+    }
+    let root_real = realpath_lossy(Path::new(lane_root_str));
+    let checkout_real = realpath_lossy(cp);
+    if checkout_real.parent() == Some(root_real.as_path())
+        && has_free_space
+        && !has_any_spare(&root_real)
+    {
+        lanes_git(
+            cp,
+            &["checkout", "-q", "--detach", tip],
+            caller_env,
+            &[],
+            "",
+            None,
+            true,
+        )?;
+        let spare_path = root_real.join(format!("{SPARE_PREFIX}{}", unique_hex_12()));
+        move_checkout_rust(cp, &spare_path, caller_env)?;
+        return Ok("spare".to_owned());
+    }
+    let cp_s = cp.to_string_lossy().into_owned();
+    lanes_git(
+        Path::new(top),
+        &["worktree", "remove", &cp_s],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?;
+    Ok("removed".to_owned())
+}
+
+pub fn lanes_remove(
+    top: &str,
+    branch: &str,
+    lane_root_str: &str,
+    lane_parents: &[String],
+    has_free_space: bool,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let top_p = Path::new(top);
+    let trunk = trunk_ref(top_p, caller_env)?;
+    let tip = branch_tip(top_p, branch, caller_env);
+    let checkout: Option<String> = if !tip.is_empty() {
+        let wt_out = lanes_git(
+            top_p,
+            &["worktree", "list", "--porcelain"],
+            caller_env,
+            &[],
+            "",
+            None,
+            true,
+        )?
+        .stdout_str();
+        lanes_parse_checkouts(&wt_out).into_iter().find_map(|item| {
+            if item.get("branch").and_then(Value::as_str) == Some(branch) {
+                item.get("path").and_then(Value::as_str).map(str::to_owned)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let lane_ok = checkout
+        .as_deref()
+        .map(|p| is_lane_path(Path::new(p), lane_parents))
+        .unwrap_or(false);
+    let ahead: i64 = if lane_ok {
+        let range = format!("{trunk}..{tip}");
+        lanes_git(
+            top_p,
+            &["rev-list", "--count", &range],
+            caller_env,
+            &[],
+            "",
+            None,
+            true,
+        )?
+        .stdout_str()
+        .trim()
+        .parse()
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    let saved = if lane_ok && ahead == 0 {
+        let r = format!("{WIP_REF_PREFIX}{branch}");
+        lanes_git(
+            top_p,
+            &["rev-parse", "--verify", "--quiet", &r],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned()
+    } else {
+        String::new()
+    };
+    ln_remove_precheck(
+        branch,
+        &trunk,
+        &tip,
+        checkout.as_deref(),
+        lane_ok,
+        ahead,
+        &saved,
+    )?;
+    let checkout_str = checkout.as_deref().unwrap_or("");
+    let outcome = lanes_retire(
+        top,
+        checkout_str,
+        &tip,
+        lane_root_str,
+        has_free_space,
+        false,
+        caller_env,
+    )?;
+    if outcome == "kept" {
+        return Err(lane_err(format!(
+            "lane {branch} has uncommitted or untracked files in {checkout_str}"
+        )));
+    }
+    lanes_git(
+        top_p,
+        &["branch", "-q", "-d", branch],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?;
+    Ok(json!({
+        "checkout": checkout_str,
+        "outcome": outcome,
+    }))
+}
+
+fn content_contained(
+    top: &Path,
+    trunk: &str,
+    branch: &str,
+    caller_env: &HashMap<String, String>,
+) -> bool {
+    let Ok(merged) = lanes_git(
+        top,
+        &["merge-tree", "--write-tree", trunk, branch],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    ) else {
+        return false;
+    };
+    if merged.code != 0 {
+        return false;
+    }
+    let out = merged.stdout_str();
+    let tree = out.lines().next().map(str::trim).unwrap_or("");
+    if tree.is_empty() {
+        return false;
+    }
+    let trunk_tree = lanes_git(
+        top,
+        &["rev-parse", &format!("{trunk}^{{tree}}")],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )
+    .map(|o| o.stdout_str().trim().to_owned())
+    .unwrap_or_default();
+    !trunk_tree.is_empty() && tree == trunk_tree
+}
+
+pub fn lanes_branch_integrated(
+    top: &str,
+    trunk: &str,
+    branch: &str,
+    caller_env: &HashMap<String, String>,
+) -> bool {
+    content_contained(Path::new(top), trunk, branch, caller_env)
+}
+
+pub fn branch_contained(
+    top: &Path,
+    trunk: &str,
+    branch: &str,
+    caller_env: &HashMap<String, String>,
+) -> (bool, i64) {
+    let tip = branch_tip(top, branch, caller_env);
+    if tip.is_empty() {
+        return (false, 0);
+    }
+    if let Ok(anc) = lanes_git(
+        top,
+        &["merge-base", "--is-ancestor", &tip, trunk],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    ) {
+        if anc.code == 0 {
+            return (true, 0);
+        }
+    }
+    let range = format!("{trunk}..{branch}");
+    let ahead_total: i64 = lanes_git(
+        top,
+        &["rev-list", "--count", &range],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )
+    .ok()
+    .and_then(|o| o.stdout_str().trim().parse().ok())
+    .unwrap_or(0);
+    let merges: i64 = lanes_git(
+        top,
+        &["rev-list", "--count", "--merges", &range],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )
+    .ok()
+    .and_then(|o| o.stdout_str().trim().parse().ok())
+    .unwrap_or(0);
+    if merges > 0 {
+        let c = content_contained(top, trunk, branch, caller_env);
+        return (c, if c { 0 } else { ahead_total });
+    }
+    let Ok(cherry) = lanes_git(
+        top,
+        &["cherry", trunk, branch],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    ) else {
+        return (false, 1);
+    };
+    if cherry.code != 0 {
+        return (false, 1);
+    }
+    let ahead = cherry
+        .stdout_str()
+        .lines()
+        .filter(|l| l.starts_with('+'))
+        .count() as i64;
+    (ahead == 0, ahead)
+}
+
+fn wip_contained(top: &Path, trunk: &str, wip: &str, caller_env: &HashMap<String, String>) -> bool {
+    if wip.is_empty() {
+        return true;
+    }
+    if let Ok(d) = lanes_git(
+        top,
+        &["diff", "--quiet", &format!("{wip}^"), wip],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    ) {
+        if d.code == 0 {
+            return true;
+        }
+    }
+    let Ok(cherry) = lanes_git(
+        top,
+        &["cherry", trunk, wip],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    ) else {
+        return false;
+    };
+    if cherry.code != 0 {
+        return false;
+    }
+    !cherry.stdout_str().lines().any(|l| l.starts_with('+'))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn lanes_cleanup_merged(
+    top: &str,
+    lane_root_str: &str,
+    lane_parents: &[String],
+    active_roots: &HashSet<String>,
+    skip_branches: &HashSet<String>,
+    cwd_real: &str,
+    dry_run: bool,
+    force: bool,
+    save_dirty: bool,
+    has_free_space: bool,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let top_p = Path::new(top);
+    let trunk = trunk_ref(top_p, caller_env)?;
+    let mut cleaned: Vec<Value> = Vec::new();
+    let mut saved_list: Vec<Value> = Vec::new();
+    let mut kept: Vec<Value> = Vec::new();
+    let mut clear_bindings: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let wt_out = lanes_git(
+        top_p,
+        &["worktree", "list", "--porcelain"],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?
+    .stdout_str();
+
+    for item in lanes_parse_checkouts(&wt_out) {
+        let path_str = item.get("path").and_then(Value::as_str).unwrap_or("");
+        let branch = item.get("branch").and_then(Value::as_str).unwrap_or("");
+        if branch.is_empty() || !is_lane_path(Path::new(path_str), lane_parents) {
+            continue;
+        }
+        seen.insert(branch.to_owned());
+        let checkout_real = canonical_path_str(Path::new(path_str));
+        let in_active = active_roots.contains(&checkout_real);
+        let guard = ln_cleanup_guard_entry(
+            branch,
+            path_str,
+            &checkout_real,
+            cwd_real,
+            skip_branches.contains(branch),
+            in_active,
+        );
+        if !guard.is_null() {
+            kept.push(guard);
+            continue;
+        }
+        let (merged, ahead) = branch_contained(top_p, &trunk, branch, caller_env);
+        if !merged {
+            kept.push(json!({
+                "branch": branch,
+                "checkout": path_str,
+                "reason": "unmerged-commits",
+                "ahead": ahead,
+            }));
+            continue;
+        }
+        let wip_ref = format!("{WIP_REF_PREFIX}{branch}");
+        let wip = lanes_git(
+            top_p,
+            &["rev-parse", "--verify", "--quiet", &wip_ref],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned();
+        let status = lanes_git(
+            Path::new(path_str),
+            &["status", "--porcelain", "--untracked-files=normal"],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        )?;
+        if status.code != 0 {
+            kept.push(json!({
+                "branch": branch,
+                "checkout": path_str,
+                "reason": "status-failed",
+                "detail": truncate_chars(status.stderr_str().trim(), 300),
+            }));
+            continue;
+        }
+        let dirty = !status.stdout_str().trim().is_empty();
+        if dry_run {
+            let wc = !dirty && !wip.is_empty() && wip_contained(top_p, &trunk, &wip, caller_env);
+            let entry = ln_cleanup_dry_run_entry(branch, path_str, dirty, &wip, wc);
+            let bucket = entry["bucket"].as_str().unwrap_or("kept");
+            let ev = entry["entry"].clone();
+            match bucket {
+                "cleaned" => cleaned.push(ev),
+                "saved" => saved_list.push(ev),
+                _ => kept.push(ev),
+            }
+            continue;
+        }
+        let mut saved_wip = String::new();
+        let wip_unmerged: bool;
+        if dirty {
+            if !force && !save_dirty {
+                kept.push(json!({
+                    "branch": branch,
+                    "checkout": path_str,
+                    "reason": "unmerged-working-tree",
+                }));
+                continue;
+            }
+            match lanes_save_wip(path_str, None, caller_env) {
+                Ok(v) => {
+                    saved_wip = v.as_str().unwrap_or("").to_owned();
+                }
+                Err(err) => {
+                    kept.push(json!({
+                        "branch": branch,
+                        "checkout": path_str,
+                        "reason": "save-failed",
+                        "detail": truncate_chars(&err.to_string(), 300),
+                    }));
+                    continue;
+                }
+            }
+            if !force {
+                saved_list.push(json!({
+                    "branch": branch,
+                    "checkout": path_str,
+                    "wip": truncate_chars(&saved_wip, 12),
+                    "kept": true,
+                    "reason": "unmerged-working-tree",
+                    "outcome": "saved",
+                }));
+                continue;
+            }
+            wip_unmerged =
+                !saved_wip.is_empty() && !wip_contained(top_p, &trunk, &saved_wip, caller_env);
+            let tip = branch_tip(top_p, branch, caller_env);
+            lanes_git(
+                Path::new(path_str),
+                &["reset", "--hard", &tip],
+                caller_env,
+                &[],
+                "",
+                None,
+                true,
+            )?;
+            lanes_git(
+                Path::new(path_str),
+                &["clean", "-fd"],
+                caller_env,
+                &[],
+                "",
+                None,
+                true,
+            )?;
+        } else {
+            wip_unmerged = !wip.is_empty() && !wip_contained(top_p, &trunk, &wip, caller_env);
+        }
+        let tip = branch_tip(top_p, branch, caller_env);
+        let ancestor = lanes_git(
+            top_p,
+            &["merge-base", "--is-ancestor", &tip, &trunk],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        )
+        .map(|o| o.code == 0)
+        .unwrap_or(false);
+        let blocked = !force && in_active;
+        let outcome = lanes_retire(
+            top,
+            path_str,
+            &tip,
+            lane_root_str,
+            has_free_space,
+            blocked,
+            caller_env,
+        )?;
+        if outcome != "kept" {
+            clear_bindings.push(path_str.to_owned());
+        }
+        let (delete_rc, delete_stderr) = if outcome != "kept" && !wip_unmerged {
+            let del_flag = if ancestor { "-d" } else { "-D" };
+            let d = lanes_git(
+                top_p,
+                &["branch", "-q", del_flag, branch],
+                caller_env,
+                &[],
+                "",
+                None,
+                false,
+            )?;
+            (d.code, d.stderr_str())
+        } else {
+            (0, String::new())
+        };
+        let fin = ln_cleanup_finalize_entry(
+            branch,
+            path_str,
+            &outcome,
+            wip_unmerged,
+            &saved_wip,
+            &wip,
+            i64::from(delete_rc),
+            &delete_stderr,
+        );
+        if fin
+            .get("drop_wip")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let _ = lanes_git(
+                top_p,
+                &["update-ref", "-d", &wip_ref],
+                caller_env,
+                &[],
+                "",
+                None,
+                false,
+            );
+        }
+        let bucket = fin["bucket"].as_str().unwrap_or("kept");
+        let ev = fin["entry"].clone();
+        match bucket {
+            "cleaned" => cleaned.push(ev),
+            "saved" => saved_list.push(ev),
+            _ => kept.push(ev),
+        }
+    }
+
+    let refs_out = lanes_git(
+        top_p,
+        &["for-each-ref", "--format=%(refname)", WIP_REF_PREFIX],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )?
+    .stdout_str();
+    for full_ref in refs_out.lines() {
+        let Some(branch) = full_ref.strip_prefix(WIP_REF_PREFIX) else {
+            continue;
+        };
+        if branch.is_empty() || seen.contains(branch) || skip_branches.contains(branch) {
+            continue;
+        }
+        let wip = lanes_git(
+            top_p,
+            &["rev-parse", "--verify", "--quiet", full_ref],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned();
+        if wip.is_empty() {
+            continue;
+        }
+        let tip = branch_tip(top_p, branch, caller_env);
+        if !tip.is_empty() {
+            let (merged, ahead) = branch_contained(top_p, &trunk, branch, caller_env);
+            if !merged {
+                kept.push(json!({
+                    "branch": branch,
+                    "checkout": "",
+                    "reason": "unmerged-commits",
+                    "ahead": ahead,
+                    "wip": truncate_chars(&wip, 12),
+                }));
+                continue;
+            }
+        }
+        let contained = wip_contained(top_p, &trunk, &wip, caller_env);
+        let entry = ln_cleanup_wip_ref_entry(branch, &wip, contained, dry_run);
+        if entry
+            .get("drop_wip")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let _ = lanes_git(
+                top_p,
+                &["update-ref", "-d", full_ref],
+                caller_env,
+                &[],
+                "",
+                None,
+                false,
+            );
+        }
+        let bucket = entry["bucket"].as_str().unwrap_or("kept");
+        let ev = entry["entry"].clone();
+        match bucket {
+            "cleaned" => cleaned.push(ev),
+            "saved" => saved_list.push(ev),
+            _ => kept.push(ev),
+        }
+    }
+
+    Ok(json!({
+        "result": {
+            "dryRun": dry_run,
+            "busy": false,
+            "force": force,
+            "cleaned": cleaned,
+            "saved": saved_list,
+            "kept": kept,
+        },
+        "clear_bindings": clear_bindings,
+    }))
+}
+
+pub fn lanes_list(
+    top: &str,
+    lane_parents: &[String],
+    queued_states: &HashMap<String, String>,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Vec<Value>> {
+    let top_p = Path::new(top);
+    let trunk = trunk_ref(top_p, caller_env)?;
+    let wt_out = lanes_git(
+        top_p,
+        &["worktree", "list", "--porcelain"],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?
+    .stdout_str();
+    let mut lanes = Vec::new();
+    let mut seen = HashSet::new();
+    for item in lanes_parse_checkouts(&wt_out) {
+        let path_str = item.get("path").and_then(Value::as_str).unwrap_or("");
+        let branch = item.get("branch").and_then(Value::as_str).unwrap_or("");
+        if branch.is_empty() || !is_lane_path(Path::new(path_str), lane_parents) {
+            continue;
+        }
+        seen.insert(branch.to_owned());
+        let range = format!("{trunk}...refs/heads/{branch}");
+        let counts = lanes_git(
+            top_p,
+            &["rev-list", "--left-right", "--count", &range],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        )?
+        .stdout_str();
+        let dirty_count = lanes_git(
+            Path::new(path_str),
+            &["status", "--porcelain", "--untracked-files=normal"],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        )?
+        .stdout_str()
+        .lines()
+        .count();
+        let wip_ref = format!("{WIP_REF_PREFIX}{branch}");
+        let saved = lanes_git(
+            top_p,
+            &["rev-parse", "--verify", "--quiet", &wip_ref],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned();
+        let landing = queued_states.get(branch).map(String::as_str).unwrap_or("");
+        lanes.push(ln_format_lane_row(
+            branch,
+            path_str,
+            &counts,
+            dirty_count,
+            &saved,
+            Some(landing),
+        ));
+    }
+    let refs_out = lanes_git(
+        top_p,
+        &["for-each-ref", "--format=%(refname)", WIP_REF_PREFIX],
+        caller_env,
+        &[],
+        "",
+        None,
+        false,
+    )?
+    .stdout_str();
+    for full_ref in refs_out.lines() {
+        let Some(branch) = full_ref.strip_prefix(WIP_REF_PREFIX) else {
+            continue;
+        };
+        if branch.is_empty() || seen.contains(branch) {
+            continue;
+        }
+        let wip = lanes_git(
+            top_p,
+            &["rev-parse", "--verify", "--quiet", full_ref],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned();
+        if wip.is_empty() {
+            continue;
+        }
+        let counts = if !branch_tip(top_p, branch, caller_env).is_empty() {
+            let range = format!("{trunk}...refs/heads/{branch}");
+            lanes_git(
+                top_p,
+                &["rev-list", "--left-right", "--count", &range],
+                caller_env,
+                &[],
+                "",
+                None,
+                false,
+            )?
+            .stdout_str()
+        } else {
+            String::new()
+        };
+        lanes.push(ln_format_lane_row(branch, "", &counts, 0, &wip, None));
+    }
+    Ok(lanes)
+}
+
+pub fn lanes_prepare_spare_step(
+    top: &str,
+    root_str: &str,
+    lane_parents: &[String],
+    abandoned_entries: &[String],
+    create_name: Option<&str>,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let top_p = Path::new(top);
+    let root_p = Path::new(root_str);
+    for entry_s in abandoned_entries {
+        let _ = lanes_git(
+            top_p,
+            &["worktree", "remove", "--force", entry_s],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        );
+        let _ = fs::remove_dir_all(entry_s);
+        let _ = fs::remove_file(format!("{entry_s}.lock"));
+    }
+    let current_real = canonical_path_str(root_p);
+    let unreachable = ln_unreachable_spares(lane_parents, &current_real, SPARE_PREFIX);
+    for sp in unreachable {
+        let _ = lanes_git(
+            top_p,
+            &["worktree", "remove", &sp],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        );
+    }
+    if let Some(name) = create_name {
+        let preparing = root_p.join(format!("{PREPARING_PREFIX}{name}"));
+        let spare = root_p.join(format!("{SPARE_PREFIX}{name}"));
+        let tr = trunk_ref(top_p, caller_env)?;
+        let prep_s = preparing.to_string_lossy().into_owned();
+        let res = lanes_git(
+            top_p,
+            &["worktree", "add", "-q", "--detach", &prep_s, &tr],
+            caller_env,
+            &[],
+            "",
+            None,
+            true,
+        )
+        .and_then(|_| move_checkout_rust(&preparing, &spare, caller_env));
+        if let Err(err) = res {
+            let _ = lanes_git(
+                top_p,
+                &["worktree", "remove", "--force", &prep_s],
+                caller_env,
+                &[],
+                "",
+                None,
+                false,
+            );
+            let _ = fs::remove_dir_all(&preparing);
+            return Err(err);
+        }
+        return Ok(json!({"status": "ready"}));
+    }
+    Ok(json!({"has_spare": has_any_spare(root_p)}))
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  stale_residue.py pure-Rust Git + FS engine
+// ═══════════════════════════════════════════════════════════════════════
+
+fn cl_git(
+    top: &Path,
+    args: &[&str],
+    caller_env: &HashMap<String, String>,
+    stdin_bytes: Option<&[u8]>,
+    check: bool,
+) -> ProjectResult<GitOutput> {
+    let mut env = HashMap::with_capacity(caller_env.len() + 2);
+    for (k, v) in caller_env {
+        if !k.starts_with("GIT_") {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    env.insert("LC_ALL".to_owned(), "C".to_owned());
+    env.insert("GIT_OPTIONAL_LOCKS".to_owned(), "0".to_owned());
+    let mut full: Vec<&str> = vec!["-c", "core.hooksPath=/dev/null"];
+    full.extend_from_slice(args);
+    let res = run_git_cmd("git", top, &full, &env, &[], stdin_bytes)?;
+    if check && res.code != 0 {
+        let sub = args.first().copied().unwrap_or("");
+        let detail = truncate_chars(res.stderr_str().trim(), 800);
+        return Err(ProjectError::runtime(format!("git {sub} failed: {detail}")));
+    }
+    Ok(res)
+}
+
+pub fn sr_superseded_git(
+    top: &Path,
+    head: &str,
+    path: &str,
+    oid: &str,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Option<Value>> {
+    if oid.is_empty() || head.is_empty() {
+        return Ok(None);
+    }
+    let rev_out = cl_git(top, &["rev-list", head, "--", path], caller_env, None, false)?;
+    let revisions: Vec<String> = rev_out
+        .stdout_str()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    if revisions.is_empty() {
+        return Ok(None);
+    }
+    let mut query = String::new();
+    for rev in &revisions {
+        query.push_str(rev);
+        query.push(':');
+        query.push_str(path);
+        query.push('\n');
+    }
+    let ans = cl_git(
+        top,
+        &["cat-file", "--batch-check"],
+        caller_env,
+        Some(query.as_bytes()),
+        true,
+    )?;
+    Ok(sr_match_superseded(&revisions, &ans.stdout_str(), oid))
+}
+
+fn sr_wrote_it_git(
+    top: &Path,
+    entry: &Value,
+    path: &str,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<bool> {
+    let changed = |base: &str, tip: &str| -> ProjectResult<bool> {
+        if base.is_empty() || tip.is_empty() {
+            return Ok(false);
+        }
+        let out = cl_git(
+            top,
+            &["diff", "--no-renames", "--name-only", "-z", base, tip, "--", path],
+            caller_env,
+            None,
+            true,
+        )?;
+        Ok(!out.stdout_str().trim_matches('\0').is_empty())
+    };
+    let snapshot = entry
+        .get("source_snapshot")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let checkpoint = entry
+        .get("checkpoint")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let source_head = entry
+        .get("source_head")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Ok(changed(snapshot, checkpoint)? && !changed(source_head, snapshot)?)
+}
+
+pub fn sr_prove_git(
+    top: &str,
+    head: &str,
+    candidates: &BTreeMap<String, String>,
+    discarded: &[Value],
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Map<String, Value>> {
+    let top_p = Path::new(top);
+    let mut proofs = Map::new();
+    let mut rest_paths = Vec::new();
+    let mut rest_oids: HashMap<String, String> = HashMap::new();
+    for (path, oid) in candidates {
+        if let Some(found) = sr_superseded_git(top_p, head, path, oid, caller_env)? {
+            proofs.insert(path.clone(), found);
+        } else {
+            rest_paths.push(path.clone());
+            rest_oids.insert(path.clone(), oid.clone());
+        }
+    }
+    if !rest_paths.is_empty() && !discarded.is_empty() {
+        let mut queries = String::new();
+        for p in &rest_paths {
+            for entry in discarded {
+                let ck = entry.get("checkpoint").and_then(Value::as_str).unwrap_or("");
+                queries.push_str(ck);
+                queries.push(':');
+                queries.push_str(p);
+                queries.push('\n');
+            }
+        }
+        let ans = cl_git(
+            top_p,
+            &["cat-file", "--batch-check"],
+            caller_env,
+            Some(queries.as_bytes()),
+            true,
+        )?;
+        let matches =
+            sr_match_discarded_batch(&rest_paths, &rest_oids, discarded, &ans.stdout_str());
+        for m in matches {
+            let path = m.get("path").and_then(Value::as_str).unwrap_or("");
+            if path.is_empty() || proofs.contains_key(path) {
+                continue;
+            }
+            let idx = m.get("entry_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let Some(entry) = discarded.get(idx) else {
+                continue;
+            };
+            if sr_wrote_it_git(top_p, entry, path, caller_env)? {
+                let label = entry.get("label").and_then(Value::as_str).unwrap_or("");
+                let ck = entry.get("checkpoint").and_then(Value::as_str).unwrap_or("");
+                let short = truncate_chars(ck, 12);
+                proofs.insert(
+                    path.to_owned(),
+                    json!({
+                        "kind": "discarded_delivery",
+                        "evidence": format!("{label} recorded it at {short}"),
+                    }),
+                );
+            }
+        }
+    }
+    Ok(proofs)
+}
+
+fn stat_key(meta: &fs::Metadata) -> (u32, u64, i64, i64, i64, i64, u64, u64) {
+    (
+        meta.mode(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+        meta.ino(),
+        meta.dev(),
+    )
+}
+
+pub fn sr_discard_git(
+    top: &str,
+    paths: &[String],
+    discarded: &[Value],
+    pid: u32,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Vec<Value>> {
+    let top_p = Path::new(top);
+    let head = cl_git(
+        top_p,
+        &["rev-parse", "--verify", "HEAD"],
+        caller_env,
+        None,
+        false,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    if head.is_empty() {
+        return Ok(paths
+            .iter()
+            .map(|p| {
+                json!({
+                    "path": p,
+                    "status": "refused",
+                    "reason": "the checkout has no committed branch to compare against",
+                })
+            })
+            .collect());
+    }
+    let mut results = Vec::with_capacity(paths.len());
+    for path in paths {
+        let target = top_p.join(path);
+        let head_out = cl_git(
+            top_p,
+            &["ls-tree", "-z", &head, "--", path],
+            caller_env,
+            None,
+            true,
+        )?
+        .stdout_str();
+        let entry = sr_parse_head_entry(&head_out, path);
+        let info = match fs::symlink_metadata(&target) {
+            Ok(m) => m,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(20) /* ENOTDIR */ =>
+            {
+                if entry.is_some() {
+                    results.push(json!({
+                        "path": path,
+                        "status": "refused",
+                        "reason": "the checkout deleted this path; restoring it is its owner's decision, not residue disposal",
+                    }));
+                } else {
+                    results.push(json!({"path": path, "status": "clean"}));
+                }
+                continue;
+            }
+            Err(e) => return Err(ProjectError::os(e.to_string())),
+        };
+        if !info.file_type().is_file() {
+            results.push(json!({
+                "path": path,
+                "status": "refused",
+                "reason": "only a regular file can hold disposable residue",
+            }));
+            continue;
+        }
+        let staged_out = cl_git(
+            top_p,
+            &["ls-files", "-s", "-z", "--", path],
+            caller_env,
+            None,
+            true,
+        )?
+        .stdout_str();
+        if sr_is_staged(&staged_out, path, entry.as_ref()) {
+            results.push(json!({
+                "path": path,
+                "status": "refused",
+                "reason": "the index has this path staged; a staged change is its owner's deliberate intent and no proof covers it",
+            }));
+            continue;
+        }
+        let hash_stdin = format!("{path}\n");
+        let oid = cl_git(
+            top_p,
+            &["hash-object", "--stdin-paths"],
+            caller_env,
+            Some(hash_stdin.as_bytes()),
+            true,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned();
+        let mut cands = BTreeMap::new();
+        cands.insert(path.clone(), oid.clone());
+        let proofs = sr_prove_git(top, &head, &cands, discarded, caller_env)?;
+        let Some(proof) = proofs.get(path).cloned() else {
+            results.push(json!({
+                "path": path,
+                "status": "refused",
+                "reason": "no proof disposes these bytes: they are not committed anywhere the branch reaches and no unpublished delivery recorded them",
+            }));
+            continue;
+        };
+        let oid2 = cl_git(
+            top_p,
+            &["hash-object", "--stdin-paths"],
+            caller_env,
+            Some(hash_stdin.as_bytes()),
+            true,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned();
+        let info2 = fs::symlink_metadata(&target)
+            .map_err(|e| ProjectError::os(e.to_string()))?;
+        if oid2 != oid || stat_key(&info2) != stat_key(&info) {
+            results.push(json!({
+                "path": path,
+                "status": "refused",
+                "reason": "the bytes changed while they were being proved; rerun",
+            }));
+            continue;
+        }
+        let status = if let Some(ent) = entry {
+            let ent_oid = ent.get("oid").and_then(Value::as_str).unwrap_or("");
+            let ent_mode = ent.get("mode").and_then(Value::as_str).unwrap_or("");
+            let path_flag = format!("--path={path}");
+            let data = cl_git(
+                top_p,
+                &["cat-file", "--filters", &path_flag, ent_oid],
+                caller_env,
+                None,
+                true,
+            )?
+            .stdout;
+            let data_b64 = base64::engine::general_purpose::STANDARD.encode(&data);
+            sr_replace_file(
+                &target.to_string_lossy(),
+                &data_b64,
+                ent_mode == "100755",
+                pid,
+            )?;
+            "restored"
+        } else {
+            fs::remove_file(&target).map_err(|e| ProjectError::os(e.to_string()))?;
+            "removed"
+        };
+        results.push(json!({
+            "path": path,
+            "status": status,
+            "proof": proof,
+        }));
+    }
+    Ok(results)
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  git_object_maintenance.py pure-Rust Git engine
+// ═══════════════════════════════════════════════════════════════════════
+
+fn gom_git(
+    git_bin: &str,
+    repo: &Path,
+    args: &[&str],
+    policy_env: &HashMap<String, String>,
+) -> ProjectResult<GitOutput> {
+    let repo_s = repo.to_string_lossy().into_owned();
+    let mut full: Vec<&str> = vec!["-C", &repo_s];
+    full.extend_from_slice(args);
+    let res = run_git_cmd(git_bin, repo, &full, policy_env, &[], None)?;
+    if res.code != 0 {
+        let joined = args.join(" ");
+        let raw = if !res.stderr.is_empty() {
+            res.stderr_str()
+        } else {
+            res.stdout_str()
+        };
+        let trimmed = raw.trim();
+        let tail: String = if trimmed.chars().count() > 2000 {
+            let skip = trimmed.chars().count() - 2000;
+            trimmed.chars().skip(skip).collect()
+        } else {
+            trimmed.to_owned()
+        };
+        return Err(ProjectError::runtime(format!(
+            "git {joined} exited {}: {tail}",
+            res.code
+        )));
+    }
+    Ok(res)
+}
+
+pub fn gom_report_git(
+    git_bin: &str,
+    repo: &str,
+    expiry: &str,
+    policy_env: &HashMap<String, String>,
+) -> ProjectResult<Vec<String>> {
+    let repo_p = Path::new(repo);
+    let counts = Value::Object(gom_parse_object_counts(
+        &gom_git(git_bin, repo_p, &["count-objects", "-v"], policy_env)?.stdout_str(),
+    ));
+    let wt_out = gom_git(
+        git_bin,
+        repo_p,
+        &["worktree", "list", "--porcelain"],
+        policy_env,
+    )?
+    .stdout_str();
+    let exp_arg = format!("--expire={expiry}");
+    let prune_out = gom_git(
+        git_bin,
+        repo_p,
+        &["prune", "--dry-run", &exp_arg],
+        policy_env,
+    )?
+    .stdout_str();
+    let graph_status = match gom_git(git_bin, repo_p, &["commit-graph", "verify"], policy_env) {
+        Ok(_) => "valid".to_owned(),
+        Err(err) => {
+            let s = err.to_string();
+            let first = s.lines().next().unwrap_or("");
+            format!("invalid: {}", truncate_chars(first, 300))
+        }
+    };
+    let shallow = gom_git(
+        git_bin,
+        repo_p,
+        &["rev-parse", "--is-shallow-repository"],
+        policy_env,
+    )?
+    .stdout_str()
+    .trim()
+        == "true";
+    Ok(gom_format_report(
+        &counts,
+        &wt_out,
+        &prune_out,
+        expiry,
+        &graph_status,
+        shallow,
+    ))
+}
+
+pub fn gom_apply_git(
+    git_bin: &str,
+    repo: &str,
+    common: &str,
+    expiry: &str,
+    fsck: bool,
+    policy_env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let repo_p = Path::new(repo);
+    let mut lines: Vec<String> = Vec::new();
+    let before = Value::Object(gom_parse_object_counts(
+        &gom_git(git_bin, repo_p, &["count-objects", "-v"], policy_env)?.stdout_str(),
+    ));
+    lines.push(gom_format_counts("before", &before));
+
+    let shallow = gom_git(
+        git_bin,
+        repo_p,
+        &["rev-parse", "--is-shallow-repository"],
+        policy_env,
+    )?
+    .stdout_str()
+    .trim()
+        == "true";
+    let unpack_arg = format!("--unpack-unreachable={expiry}");
+    let expire_arg = format!("--expire={expiry}");
+
+    let mut steps: Vec<(&str, Option<Vec<&str>>)> = vec![
+        ("pack-refs", Some(vec!["pack-refs", "--all", "--prune"])),
+        ("repack", Some(vec!["repack", "-d", "-l", "-A", &unpack_arg])),
+        ("prune", Some(vec!["prune", &expire_arg])),
+        (
+            "commit-graph",
+            if shallow {
+                None
+            } else {
+                Some(vec!["commit-graph", "write", "--reachable"])
+            },
+        ),
+        ("verify", Some(vec!["commit-graph", "verify"])),
+    ];
+    if fsck {
+        steps.push((
+            "fsck",
+            Some(vec![
+                "fsck",
+                "--connectivity-only",
+                "--no-dangling",
+                "--no-progress",
+            ]),
+        ));
+    }
+    for (name, maybe_args) in steps {
+        let started = Instant::now();
+        match maybe_args {
+            None => {
+                let removed = gom_remove_unused_commit_graph(common)?;
+                if removed.is_empty() {
+                    lines.push(format!(
+                        "{name}: shallow repository, removed unused nothing"
+                    ));
+                } else {
+                    let py_list = removed
+                        .iter()
+                        .map(|s| format!("'{s}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    lines.push(format!(
+                        "{name}: shallow repository, removed unused [{py_list}]"
+                    ));
+                }
+            }
+            Some(args) => {
+                gom_git(git_bin, repo_p, &args, policy_env)?;
+                lines.push(format!(
+                    "{name}: ok in {:.1}s",
+                    started.elapsed().as_secs_f64()
+                ));
+            }
+        }
+    }
+    let after = Value::Object(gom_parse_object_counts(
+        &gom_git(git_bin, repo_p, &["count-objects", "-v"], policy_env)?.stdout_str(),
+    ));
+    lines.push(gom_format_counts("after", &after));
+    Ok(json!({
+        "lines": lines,
+        "after": after,
+    }))
+}
+
+pub fn gom_threshold_git(
+    git_bin: &str,
+    repo: &str,
+    name: &str,
+    default_val: i64,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<i64> {
+    let mut env = HashMap::with_capacity(caller_env.len());
+    for (k, v) in caller_env {
+        if !k.starts_with("GIT_") {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    let repo_p = Path::new(repo);
+    let out = run_git_cmd(
+        git_bin,
+        repo_p,
+        &["-C", repo, "config", "--int", "--get", name],
+        &env,
+        &[],
+        None,
+    )?;
+    if out.code == 0 {
+        if let Ok(v) = out.stdout_str().trim().parse::<i64>() {
+            return Ok(v);
+        }
+    }
+    Ok(default_val)
+}

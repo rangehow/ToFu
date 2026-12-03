@@ -4,6 +4,7 @@ pub mod contracts;
 pub mod coverage;
 pub mod creative_plan;
 pub mod export_helpers;
+pub mod export_pptx;
 pub mod import_pptx;
 pub mod layout_qa;
 pub mod material;

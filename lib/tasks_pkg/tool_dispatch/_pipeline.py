@@ -888,8 +888,13 @@ def _settle_tool_result(
                     or receipt_tokens >= paid_baseline_tokens):
                 unchanged_projection = UnchangedProjection(
                     unchanged_projection.raw_digest, fresh_result_content)
-        tool_content = TrustedResultText(unchanged_projection.model_content,
-                                         canonical=captured_result)
+        tool_content = TrustedResultText(
+            unchanged_projection.model_content,
+            canonical=captured_result,
+            envelope=(not unchanged_projection.compacted
+                      and isinstance(fresh_result_content, TrustedResultText)
+                      and fresh_result_content.envelope),
+        )
         if unchanged_projection.compacted and round_entry is not None:
             round_entry['compactionLayer'] = 'unchanged'
             round_entry['compactedFromChars'] = fresh_result_chars

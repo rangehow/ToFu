@@ -27,20 +27,9 @@ from lib.desktop import bridge as db
 @pytest.fixture(autouse=True)
 def _clean_bridge(monkeypatch):
     monkeypatch.delenv('TOFU_REMOTE_WORKTREE', raising=False)
-    monkeypatch.setattr(db, '_last_poll', [0.0])
-    with db.command_queue_lock:
-        db.command_queue.clear()
-        db._agents.clear()
-        db._streams.clear()
-    with db._async_waiters_lock:
-        db._async_waiters.clear()
+    db.reset_state()
     yield
-    with db.command_queue_lock:
-        db.command_queue.clear()
-        db._agents.clear()
-        db._streams.clear()
-    with db._async_waiters_lock:
-        db._async_waiters.clear()
+    db.reset_state()
 
 
 # ═══════════════════════════════════════════════════════════
@@ -148,8 +137,7 @@ class TestDevicesEndpoints:
         assert body['token'] and body['id']
         # 铸出的 token 真能过 poll 认证(scope + user 绑定)
         db.register_agent('agent-Z', {'name': 'z'}, user_id='')
-        with db.command_queue_lock:
-            db._agents.clear()
+        db.clear_agents()
         rp = flask_client.post('/api/desktop/poll',
                                json={'results': [], 'agent': {
                                    'agent_id': 'agent-Z', 'name': 'z'}},

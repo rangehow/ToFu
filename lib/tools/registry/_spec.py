@@ -27,6 +27,7 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any
 
 from lib.log import get_logger, task_log_tag
+from lib.tools import _rust_bridge as _bridge
 
 if TYPE_CHECKING:
     from lib.tools.environment_capabilities import EnvironmentSnapshot
@@ -580,193 +581,130 @@ def register_tool_spec(spec: ToolSpec, *, replace: bool = False) -> None:
             raise
 
 
-def _register_tool_spec_unlocked(spec: ToolSpec, *, replace: bool) -> None:
-    if spec.source not in {'builtin', 'plugin'}:
-        raise ValueError(
-            f'ToolSpec {spec.key!r} source must be builtin or plugin, '
-            f'got {spec.source!r}')
-    if spec.handler is not None and not (
-            spec.handler_special or spec.handler_names or spec.provides):
-        raise ValueError(
-            f'ToolSpec {spec.key!r} has a handler but no dispatch names')
-    for policy_name in (
-            'idempotent_tools', 'programmatic_tools', 'confirmation_tools',
-            'unchanged_receipt_tools', 'auto_approval_tools',
-            'saved_conversation_tools'):
-        undeclared = set(getattr(spec, policy_name)) - set(spec.provides)
-        if undeclared:
-            raise ValueError(
-                f'ToolSpec {spec.key!r} {policy_name} contains undeclared '
-                f'tool names: {sorted(undeclared)}')
-    if spec.cacheable_tools is not None:
-        undeclared_cache = set(spec.cacheable_tools) - set(spec.provides)
-        if undeclared_cache:
-            raise ValueError(
-                f'ToolSpec {spec.key!r} cacheable_tools contains undeclared '
-                f'tool names: {sorted(undeclared_cache)}')
-    undeclared_recovery = set(spec.result_recovery_by_name) - set(spec.provides)
-    if undeclared_recovery:
-        raise ValueError(
-            f'ToolSpec {spec.key!r} result_recovery_by_name contains '
-            f'undeclared tool names: {sorted(undeclared_recovery)}')
-    invalid_recovery = {
-        name: policy for name, policy in spec.result_recovery_by_name.items()
-        if policy not in {'artifact', 'source', 'none'}
+def spec_from_descriptor(desc: dict[str, Any], build: Callable[[ToolContext], list[dict]], **overrides: Any) -> ToolSpec:
+    """Instantiate a ToolSpec from a pure-Rust descriptor dict plus live Python hooks."""
+    cacheable = desc.get('cacheable_tools')
+    kwargs: dict[str, Any] = {
+        'key': str(desc['key']),
+        'build': build,
+        'phase': str(desc.get('phase') or 'capability'),
+        'provides': frozenset(desc.get('provides') or ()),
+        'write_tools': frozenset(desc.get('write_tools') or ()),
+        'idempotent_tools': frozenset(desc.get('idempotent_tools') or ()),
+        'cacheable_tools': None if cacheable is None else frozenset(cacheable),
+        'unchanged_receipt_tools': frozenset(desc.get('unchanged_receipt_tools') or ()),
+        'programmatic_tools': frozenset(desc.get('programmatic_tools') or ()),
+        'confirmation_tools': frozenset(desc.get('confirmation_tools') or ()),
+        'auto_approval_tools': frozenset(desc.get('auto_approval_tools') or ()),
+        'compatibility_tools': frozenset(desc.get('compatibility_tools') or ()),
+        'contextual_tools': frozenset(desc.get('contextual_tools') or ()),
+        'direct_wire_tools': frozenset(desc.get('direct_wire_tools') or ()),
+        'saved_conversation_tools': frozenset(desc.get('saved_conversation_tools') or ()),
+        'discovery_policy': str(desc.get('discovery_policy') or 'eager'),
+        'discovery_policy_by_name': dict(desc.get('discovery_policy_by_name') or {}),
+        'search_hints': dict(desc.get('search_hints') or {}),
+        'timeout_ms_by_name': dict(desc.get('timeout_ms_by_name') or {}),
+        'result_recovery_by_name': dict(desc.get('result_recovery_by_name') or {}),
+        'environment_requirements_by_name': {
+            k: frozenset(v) for k, v in (desc.get('environment_requirements_by_name') or {}).items()
+        },
+        'native_route_groups': frozenset(desc.get('native_route_groups') or ()),
+        'script_safe': bool(desc.get('script_safe', False)),
+        'catalog_active_only': bool(desc.get('catalog_active_only', False)),
+        'pin_on_exposure': bool(desc.get('pin_on_exposure', False)),
+        'category': str(desc.get('category') or ''),
+        'description': str(desc.get('description') or ''),
+        'gate': str(desc.get('gate') or ''),
+        'source': str(desc.get('source') or 'builtin'),
+        'plugin_name': str(desc.get('plugin_name') or ''),
+        'host_owned': bool(desc.get('host_owned', False)),
+        'handler_names': frozenset(desc.get('handler_names') or ()),
+        'handler_special': str(desc.get('handler_special') or ''),
     }
-    if invalid_recovery:
-        raise ValueError(
-            f'ToolSpec {spec.key!r} has invalid result recovery policies: '
-            f'{invalid_recovery}')
-    from lib.tools.environment_capabilities import ENVIRONMENT_CAPABILITIES
-    undeclared_environment = (
-        set(spec.environment_requirements_by_name) - set(spec.provides))
-    unknown_capabilities = {
-        name: sorted(set(requirements) - set(ENVIRONMENT_CAPABILITIES))
-        for name, requirements in spec.environment_requirements_by_name.items()
-        if not requirements or set(requirements) - set(ENVIRONMENT_CAPABILITIES)
-    }
-    if undeclared_environment or unknown_capabilities:
-        raise ValueError(
-            f'ToolSpec {spec.key!r} environment_requirements_by_name must map '
-            f'declared tool names to known capabilities; undeclared names: '
-            f'{sorted(undeclared_environment)}, unknown or empty requirements: '
-            f'{unknown_capabilities}')
-    stream_start = set(spec.stream_start_by_name)
-    if stream_start and (spec.source != 'builtin' or not stream_start <= (
-            set(spec.provides) & set(spec.write_tools))
-            or not all(isinstance(port, StreamStartPort)
-                       and (name in spec.idempotent_tools or port.key_argument)
-                       for name, port in spec.stream_start_by_name.items())):
-        raise ValueError(
-            f'ToolSpec {spec.key!r} stream_start_by_name must map built-in, declared '
-            f'writes, idempotent or keyed by the port\'s key_argument, to StreamStartPort: '
-            f'{sorted(stream_start)}')
-    undeclared_timeout = set(spec.timeout_ms_by_name) - set(spec.provides)
-    if undeclared_timeout:
-        raise ValueError(
-            f'ToolSpec {spec.key!r} timeout_ms_by_name contains undeclared '
-            f'tool names: {sorted(undeclared_timeout)}')
-    invalid_timeout = {
-        name: value
-        for name, value in spec.timeout_ms_by_name.items()
-        if (not isinstance(value, int) or isinstance(value, bool)
-            or value < TOOL_TIMEOUT_MS_MIN or value > TOOL_TIMEOUT_MS_MAX)
-    }
-    if invalid_timeout:
-        raise ValueError(
-            f'ToolSpec {spec.key!r} has invalid timeout_ms values '
-            f'(must be int within [{TOOL_TIMEOUT_MS_MIN}, '
-            f'{TOOL_TIMEOUT_MS_MAX}]): {invalid_timeout}')
-    non_writes = set(spec.confirmation_tools) - set(spec.write_tools)
-    if non_writes:
-        raise ValueError(
-            f'ToolSpec {spec.key!r} confirmation_tools must also be writes: '
-            f'{sorted(non_writes)}')
-    if not spec.auto_approval_tools <= spec.confirmation_tools:
-        raise ValueError(
-            f'ToolSpec {spec.key!r} auto_approval_tools must require receipts')
+    kwargs.update(overrides)
+    return ToolSpec(**kwargs)
 
-    claims = _ordinary_claims(spec)
-    name_collisions = [
-        (existing, sorted(claims & _ordinary_claims(existing)))
-        for existing in _TOOL_SPECS
-        if (existing.key != spec.key
-            and claims & _ordinary_claims(existing))
-    ]
-    if name_collisions and spec.source == 'plugin' and not spec.host_owned:
-        details = ', '.join(
-            f'{owner.key}:{names}' for owner, names in name_collisions)
-        logger.warning(
-            '[ToolRegistry] plugin %r REFUSED spec key=%r — declared tool '
-            'names already have owners (%s)', spec.plugin_name or '?',
-            spec.key, details)
-        return
-    if name_collisions:
-        builtin_collisions = [
-            (owner, names) for owner, names in name_collisions
-            if owner.source == 'builtin' or owner.host_owned
-        ]
-        if builtin_collisions:
-            details = ', '.join(
-                f'{owner.key}:{names}' for owner, names in builtin_collisions)
-            raise ValueError(
-                f'Built-in ToolSpec {spec.key!r} duplicates core tool names: '
-                f'{details}')
-        # Core specs normally load first. In a synthetic late-arrival case,
-        # remove a colliding plugin family in full: partially trimming a
-        # frozen spec would desynchronise its partitions and handler_names.
-        for owner, names in name_collisions:
-            logger.warning(
-                '[ToolRegistry] built-in spec key=%r reclaimed names %s; '
-                'removing colliding plugin spec key=%r (plugin=%r)',
-                spec.key, names, owner.key, owner.plugin_name or '?')
+
+def _spec_meta_for_rust(spec: ToolSpec) -> dict[str, Any]:
+    return {
+        'key': spec.key,
+        'phase': spec.phase,
+        'source': spec.source,
+        'plugin_name': spec.plugin_name,
+        'host_owned': bool(spec.host_owned),
+        'has_handler': spec.handler is not None,
+        'handler_special': spec.handler_special,
+        'handler_names': sorted(spec.handler_names),
+        'provides': sorted(spec.provides),
+        'write_tools': sorted(spec.write_tools),
+        'idempotent_tools': sorted(spec.idempotent_tools),
+        'cacheable_tools': None if spec.cacheable_tools is None else sorted(spec.cacheable_tools),
+        'unchanged_receipt_tools': sorted(spec.unchanged_receipt_tools),
+        'programmatic_tools': sorted(spec.programmatic_tools),
+        'confirmation_tools': sorted(spec.confirmation_tools),
+        'auto_approval_tools': sorted(spec.auto_approval_tools),
+        'compatibility_tools': sorted(spec.compatibility_tools),
+        'contextual_tools': sorted(spec.contextual_tools),
+        'direct_wire_tools': sorted(spec.direct_wire_tools),
+        'saved_conversation_tools': sorted(spec.saved_conversation_tools),
+        'discovery_policy': spec.discovery_policy,
+        'discovery_policy_by_name': dict(spec.discovery_policy_by_name),
+        'search_hints': dict(spec.search_hints),
+        'timeout_ms_by_name': dict(spec.timeout_ms_by_name),
+        'result_recovery_by_name': dict(spec.result_recovery_by_name),
+        'environment_requirements_by_name': {
+            k: sorted(v) for k, v in spec.environment_requirements_by_name.items()
+        },
+        'script_safe': bool(spec.script_safe),
+        'pin_on_exposure': bool(spec.pin_on_exposure),
+        'category': spec.category,
+        'description': spec.description,
+        'stream_start_entries': [
+            {
+                'name': name,
+                'is_port': isinstance(port, StreamStartPort),
+                'key_argument': getattr(port, 'key_argument', '') if isinstance(port, StreamStartPort) else '',
+            }
+            for name, port in spec.stream_start_by_name.items()
+        ],
+    }
+
+
+def _register_tool_spec_unlocked(spec: ToolSpec, *, replace: bool) -> None:
+    from lib.tools.environment_capabilities import ENVIRONMENT_CAPABILITIES
+    decision = _bridge.call(
+        'registry_validate_spec_registration',
+        {
+            'spec': _spec_meta_for_rust(spec),
+            'existing_specs': [_spec_meta_for_rust(item) for item in _TOOL_SPECS],
+            'replace': bool(replace),
+            'env_capabilities': list(ENVIRONMENT_CAPABILITIES),
+            'timeout_min': TOOL_TIMEOUT_MS_MIN,
+            'timeout_max': TOOL_TIMEOUT_MS_MAX,
+        },
+        sanitize=True,
+    )
+    for msg in decision.get('warnings') or ():
+        logger.warning('%s', msg)
+    remove_keys = set(decision.get('remove_keys') or ())
+    if remove_keys:
+        for owner in [item for item in _TOOL_SPECS if item.key in remove_keys]:
             _TOOL_SPECS.remove(owner)
             _REGISTERED_KEYS.discard(owner.key)
             _unsync_all(owner, _dispatch_registry)
-
-    if spec.key in _REGISTERED_KEYS:
-        existing = next(
-            item for item in _TOOL_SPECS if item.key == spec.key)
-
-        # A plugin-controlled ``replace=True`` must not turn the spec key into
-        # an authority bypass. Specs define visibility and the write/
-        # idempotency partitions in addition to schemas, so replacing a core
-        # spec is just as dangerous as replacing its dispatch handler.
-        if spec.source == 'plugin':
-            if existing.source == 'builtin' or existing.host_owned:
-                logger.warning(
-                    '[ToolRegistry] plugin %r REFUSED spec key=%r — that key '
-                    'belongs to a built-in spec', spec.plugin_name or '?',
-                    spec.key)
-                return
-            if existing.plugin_name != spec.plugin_name and not spec.host_owned:
-                logger.warning(
-                    '[ToolRegistry] plugin %r REFUSED spec key=%r — already '
-                    'provided by plugin %r', spec.plugin_name or '?', spec.key,
-                    existing.plugin_name or '?')
-                return
-
-        # Preserve the same arrival-order-independent authority as handler
-        # registration: core can reclaim a key a plugin registered first.
-        if ((spec.source == 'builtin' or spec.host_owned)
-                and existing.source == 'plugin' and not existing.host_owned):
-            replace = True
-            logger.warning(
-                '[ToolRegistry] built-in spec key=%r reclaimed from plugin %r',
-                spec.key, existing.plugin_name or '?')
-
-        if replace:
-            for i, existing in enumerate(_TOOL_SPECS):
-                if existing.key == spec.key:
-                    _TOOL_SPECS[i] = spec
-                    logger.info('[ToolRegistry] replaced spec key=%s', spec.key)
-                    _sync_one(spec, _dispatch_registry)
-                    _unsync_removed(existing, spec, _dispatch_registry)
-                    return
-        logger.warning('[ToolRegistry] duplicate spec key=%s ignored '
-                       '(pass replace=True to override)', spec.key)
+    action = decision.get('action')
+    if action in ('refuse', 'ignore'):
         return
-    if spec.phase not in ('base', 'capability'):
-        logger.warning('[ToolRegistry] spec key=%s has unknown phase=%r; '
-                       'treating as capability', spec.key, spec.phase)
-    if (not spec.contextual_tools <= spec.provides
-            or spec.contextual_tools & spec.compatibility_tools):
-        raise ValueError('contextual tools must be distinct declared names')
-    if not spec.compatibility_tools <= spec.provides:
-        raise ValueError('compatibility_tools must be declared in provides')
-    if (not spec.discovery_policy_by_name.keys() <= spec.provides
-            or any(v not in ('eager', 'searchable')
-                   for v in spec.discovery_policy_by_name.values())):
-        raise ValueError('invalid per-tool discovery policy')
-    if spec.discovery_policy not in ('eager', 'searchable'):
-        raise ValueError(
-            f'ToolSpec {spec.key!r} discovery_policy must be eager or searchable')
+    if action == 'replace':
+        for i, existing in enumerate(_TOOL_SPECS):
+            if existing.key == spec.key:
+                _TOOL_SPECS[i] = spec
+                logger.info('[ToolRegistry] replaced spec key=%s', spec.key)
+                _sync_one(spec, _dispatch_registry)
+                _unsync_removed(existing, spec, _dispatch_registry)
+                return
     _TOOL_SPECS.append(spec)
     _REGISTERED_KEYS.add(spec.key)
-    # If the dispatch registry already exists (late registration, e.g. a plugin
-    # loaded after startup), sync this spec's handler immediately.  At import
-    # time _dispatch_registry is None and the executor's startup
-    # sync_spec_handlers() picks everything up.
     _sync_one(spec, _dispatch_registry)
 
 
@@ -830,26 +768,28 @@ def tool_declared_by_registry(tool_name: str) -> bool:
 
 
 def declared_effect_recovery(tool_name: str, *, default: str | None = 'reconcile') -> str | None:
-    """The registered effect-recovery class of a tool, outside any request catalog.
-
-    Mirrors the per-request contract compile: a native contract's own policy,
-    otherwise the owning spec's idempotent/write partitions. Names no spec
-    declares (dynamic MCP, custom tools) return ``default``.
-    """
+    """The registered effect-recovery class of a tool, outside any request catalog."""
     with _SPEC_LOCK:
-        for spec in _TOOL_SPECS:
-            if tool_name not in spec.provides:
-                continue
-            for contract in spec.contracts:
-                if getattr(contract, 'name', '') == tool_name:
-                    return contract.effect_recovery
-            if tool_name in spec.idempotent_tools:
-                return 'idempotent'
-            if (tool_name in spec.write_tools
-                    or spec.key == 'mcp' and tool_name not in spec.compatibility_tools):
-                return 'reconcile'
-            return 'read_only'
-    return default
+        specs_payload = [
+            {
+                'key': spec.key,
+                'provides': sorted(spec.provides),
+                'idempotent_tools': sorted(spec.idempotent_tools),
+                'write_tools': sorted(spec.write_tools),
+                'compatibility_tools': sorted(spec.compatibility_tools),
+                'contract_recoveries': {
+                    getattr(c, 'name', ''): c.effect_recovery
+                    for c in spec.contracts
+                    if getattr(c, 'name', '')
+                },
+            }
+            for spec in _TOOL_SPECS
+        ]
+    return _bridge.call(
+        'registry_declared_effect_recovery',
+        {'tool_name': tool_name, 'specs': specs_payload, 'default': default},
+        sanitize=True,
+    )
 
 
 def prepare_model_input_observers(task, wire_body):
@@ -1042,31 +982,18 @@ class ToolSpecSelectionError(ValueError):
 
 
 def _validate_spec_selection(cfg: dict, specs: list[ToolSpec]) -> None:
-    """Validate registry keys before builders or experimental routing execute.
-
-    Function names belong to schemas and may be grouped by a different key.
-    A spelling mistake must not silently remove requested task capabilities
-    or leave a requested denial unapplied. No alias grants are inferred.
-    """
-    keys = {spec.key for spec in specs}
-    for field_name in ('toolSpecAllowlist', 'toolSpecDenylist'):
-        if field_name not in cfg:
-            continue
-        values = cfg[field_name]
-        if values is None and field_name == 'toolSpecAllowlist':
-            continue
-        if not isinstance(values, list) or any(
-                not isinstance(value, str) or not value.strip() for value in values):
-            raise ToolSpecSelectionError(
-                f'{field_name} must be a list of nonblank registered ToolSpec keys.')
-        unknown = set(values) - keys
-        if unknown:
-            hints = sorted({f'{name} uses registry key {spec.key}'
-                for spec in specs for name in spec.provides if name in unknown})[:5]
-            suffix = (' ' + '; '.join(hints) + '.') if hints else ''
-            raise ToolSpecSelectionError(
-                f'{field_name} contains unknown ToolSpec keys. '
-                'Select registered tool groups, not function names.' + suffix)
+    """Validate registry keys before builders or experimental routing execute."""
+    try:
+        _bridge.call(
+            'registry_validate_spec_selection',
+            {
+                'cfg': {k: cfg[k] for k in ('toolSpecAllowlist', 'toolSpecDenylist') if k in cfg},
+                'specs': [{'key': s.key, 'provides': sorted(s.provides)} for s in specs],
+            },
+            sanitize=True,
+        )
+    except ValueError as exc:
+        raise ToolSpecSelectionError(str(exc)) from exc
 
 
 def assemble_tool_list(ctx: ToolContext) -> tuple[list[dict], bool]:
@@ -1148,184 +1075,81 @@ def assemble_tool_list(ctx: ToolContext) -> tuple[list[dict], bool]:
             return str(func.get('name') or '')
         return str(tool.get('name') or '')
 
-    # ToolContext is normally fresh, but seed from its current authority for
-    # compatibility with callers that prepopulate or deliberately reassemble
-    # one. Keep this index in lockstep with appends so a large MCP/plugin
-    # contribution never rescans the growing catalog once per tool.
     executable_tool_names = {
         name for tool in ctx.executable_tool_catalog
         if (name := _schema_name(tool))
     }
 
-    def _validated_contribution(
-            spec: ToolSpec, contributed: list[dict]) -> list[dict]:
-        valid: list[dict] = []
-        seen_here: set[str] = set()
+    def _apply_contribution(spec: ToolSpec, contributed: list[dict], exposed: bool) -> list[dict]:
+        native_docs = {}
+        for contract in spec.contracts:
+            cname = str(getattr(contract, 'name', ''))
+            if cname:
+                try:
+                    native_docs[cname] = contract.search_document()
+                except Exception as exc:
+                    logger.warning('[ToolRegistry] v2 contract compile failed for %s: %s', cname, exc)
+        orig_by_name: dict[str, dict] = {}
         for tool in contributed:
-            name = _schema_name(tool)
-            if not name:
-                logger.warning(
-                    '[ToolRegistry] spec key=%s returned a schema without a '
-                    'function name; dropping it', spec.key)
-                continue
-            if name in seen_here:
-                logger.warning(
-                    '[ToolRegistry] spec key=%s returned duplicate schema %r; '
-                    'dropping the duplicate', spec.key, name)
-                continue
-            seen_here.add(name)
-            owner_key = runtime_owner.get(name)
-            if owner_key and owner_key != spec.key:
-                logger.warning(
-                    '[ToolRegistry] spec key=%s tried to contribute tool %r '
-                    'owned by spec key=%s; dropping the conflicting schema',
-                    spec.key, name, owner_key)
-                continue
-            valid.append(tool)
-            runtime_owner[name] = spec.key
-        return valid
-
-    def _record_contribution(
-            spec: ToolSpec, contributed: list[dict], exposed: bool) -> None:
-        namespace = (spec.category or spec.key or 'general').strip().lower()
-        # Eager visibility is a discovery policy, not proof that a human chose
-        # this individual capability. Only explicit composer/plugin selection
-        # becomes a budget pin; otherwise every eager family collapses the
-        # priority tiers back into registry order.
-        pin = exposed and spec.pin_on_exposure
-        # Plugin enablement grants task availability, not eager schema pins.
-        # A plugin can declare pin_on_exposure for a genuinely direct surface.
-        authority = list(contributed)
-        if spec.key == 'mcp':
-            # MCP tools are task authority only; the family's declared
-            # ``searchable`` policy keeps every one of them off the direct
-            # surface (lib/tools/mcp_exposure.py).
-            authority = _validated_contribution(
-                spec,
-                list(ctx.cfg.get('_mcpAllowedToolCatalog', authority)),
-            )
-        mcp_read_only = ctx.cfg.get('_mcpToolReadOnlyByName') or {}
-        mcp_search_text = ctx.cfg.get('_mcpToolSearchTextByName') or {}
-        native_contracts = {
-            str(getattr(contract, 'name', '')): contract
-            for contract in spec.contracts
-            if str(getattr(contract, 'name', ''))
-        }
-        for tool in authority:
-            name = _schema_name(tool)
-            if not name:
-                continue
-            if execution_scope == 'selected_only' and not exposed:
-                continue
-            if name not in executable_tool_names:
-                ctx.executable_tool_catalog.append(tool)
-                executable_tool_names.add(name)
-            if name in spec.direct_wire_tools:
-                ctx.direct_wire_tool_names.add(name)
-            ctx.discovery_policy_by_name[name] = (
-                spec.discovery_policy_by_name.get(name, spec.discovery_policy)
-                if exposed else 'searchable')
-            ctx.script_safe_by_name[name] = bool(spec.script_safe)
-            # MCP tools scope by their owning server, not the shared 'mcp'
-            # bucket: a server-name filter or query (namespace='xuecheng')
-            # must reach exactly that server's tools. The name always carries
-            # the server id (mcp__<server>__<tool>), so it is the authority;
-            # fall back to the spec category for non-namespaced entries.
-            tool_namespace = namespace
-            if spec.key == 'mcp':
-                from lib.mcp.types import parse_namespaced_name
-                parsed = parse_namespaced_name(name)
-                if parsed and parsed[0]:
-                    tool_namespace = parsed[0].strip().lower() or namespace
-            ctx.tool_namespace_by_name[name] = tool_namespace
-            search_parts = [
-                spec.key, spec.category, spec.description,
-                str(spec.search_hints.get(name) or ''),
-            ]
-            if spec.key == 'mcp' and isinstance(mcp_search_text, Mapping):
-                search_parts.append(str(mcp_search_text.get(name) or ''))
-            ctx.search_text_by_name[name] = ' '.join(
-                part for part in search_parts if part)
-            try:
-                contract = native_contracts.get(name)
-                if contract is None:
-                    from lib.tools.contracts import adapt_legacy_tool_contract
-                    is_write = name in spec.write_tools
-                    is_idempotent = name in spec.idempotent_tools
-                    if spec.key == 'mcp' and name not in spec.compatibility_tools:
-                        # Dynamic names are absent from the static wrapper
-                        # partitions. Only matching live metadata proves read
-                        # recovery; unproven calls retain write reconciliation.
-                        is_write = not (
-                            isinstance(mcp_read_only, Mapping)
-                            and mcp_read_only.get(name) is True)
-                        is_idempotent = False
-                    contract = adapt_legacy_tool_contract(
-                        tool,
-                        namespace=namespace,
-                        search_metadata=tuple(
-                            part for part in search_parts if part),
-                        permission='write' if is_write else 'read',
-                        idempotency=(
-                            'idempotent' if is_idempotent else
-                            'non_idempotent' if is_write else
-                            'read_only'),
-                        ptc_eligible=name in spec.programmatic_tools,
-                        result_recovery=str(
-                            spec.result_recovery_by_name.get(
-                                name, 'artifact')),
-                    )
-                document = contract.search_document()
-                if spec.key == 'custom':
-                    document = (ctx.cfg.get('_customToolContracts') or {}).get(
-                        name, document)
-                ctx.tool_contract_documents_by_name[name] = document
-                ctx.search_text_by_name[name] = ' '.join(filter(None, (
-                    ctx.search_text_by_name[name],
-                    str(document.get('help') or ''),
-                    ' '.join(document.get('aliases') or ()),
-                )))
-            except Exception as exc:
-                logger.warning(
-                    '[ToolRegistry] v2 contract compile failed for %s: %s',
-                    name, exc)
-            if pin:
-                ctx.frontend_selected_tool_names.add(name)
-
-    def _without_saved_conversation_tools(
-            spec: ToolSpec, contributed: list[dict]) -> list[dict]:
-        # Applied before the catalog records anything, so neither routing,
-        # Tool Search nor an exact-name call can reach a withheld tool.
-        if not (ctx.no_saved_conversation and spec.saved_conversation_tools):
-            return contributed
-        return [tool for tool in contributed
-                if _schema_name(tool) not in spec.saved_conversation_tools]
-
-    def _without_environment_unavailable_tools(
-            spec: ToolSpec, contributed: list[dict]) -> list[dict]:
-        # Also applied before the catalog records anything: a tool this kernel
-        # cannot run joins neither the wire nor the executable catalog; a call
-        # to it receives the snapshot's actionable refusal instead.
-        if not spec.environment_requirements_by_name:
-            return contributed
+            n = _schema_name(tool)
+            if n:
+                orig_by_name.setdefault(n, tool)
+        mcp_allowed = list(ctx.cfg.get('_mcpAllowedToolCatalog', contributed)) if spec.key == 'mcp' else None
+        if mcp_allowed is not None:
+            for tool in mcp_allowed:
+                n = _schema_name(tool)
+                if n:
+                    orig_by_name.setdefault(n, tool)
+        plan = _bridge.call(
+            'registry_plan_spec_contribution',
+            {
+                'spec': _spec_meta_for_rust(spec),
+                'contributed': contributed,
+                'mcp_allowed_catalog': mcp_allowed,
+                'runtime_owner': runtime_owner,
+                'executable_tool_names': sorted(executable_tool_names),
+                'exposed': bool(exposed),
+                'execution_scope': execution_scope,
+                'no_saved_conversation': bool(ctx.no_saved_conversation),
+                'env_unavailable': sorted(environment.unavailable.keys()),
+                'mcp_read_only': dict(ctx.cfg.get('_mcpToolReadOnlyByName') or {}),
+                'mcp_search_text': dict(ctx.cfg.get('_mcpToolSearchTextByName') or {}),
+                'native_contract_docs': native_docs,
+                'custom_contracts': dict(ctx.cfg.get('_customToolContracts') or {}) if spec.key == 'custom' else {},
+            },
+            sanitize=True,
+        )
+        for msg in plan.get('warnings') or ():
+            logger.warning('%s', msg)
+        for msg in plan.get('contract_warnings') or ():
+            logger.warning('%s', msg)
+        for item in plan.get('env_withheld') or ():
+            logger.debug('[Task %s] %s withheld: environment lacks %s',
+                         ctx.tid, item['name'], ', '.join(item['missing']))
+        runtime_owner.clear()
+        runtime_owner.update(plan['runtime_owner'])
+        for tool in plan.get('append_catalog') or ():
+            n = _schema_name(tool)
+            orig = orig_by_name.get(n)
+            ctx.executable_tool_catalog.append(orig if orig is not None and orig == tool else tool)
+            executable_tool_names.add(n)
+        ctx.direct_wire_tool_names.update(plan.get('direct_wire_add') or ())
+        ctx.discovery_policy_by_name.update(plan.get('discovery_updates') or {})
+        ctx.script_safe_by_name.update(plan.get('script_safe_updates') or {})
+        ctx.tool_namespace_by_name.update(plan.get('namespace_updates') or {})
+        ctx.search_text_by_name.update(plan.get('search_text_updates') or {})
+        ctx.tool_contract_documents_by_name.update(plan.get('contract_doc_updates') or {})
+        ctx.frontend_selected_tool_names.update(plan.get('frontend_selected_add') or ())
         kept = []
-        for tool in contributed:
-            name = _schema_name(tool)
-            missing = environment.missing(
-                spec.environment_requirements_by_name.get(name, ()))
-            if missing:
-                logger.debug('[Task %s] %s withheld: environment lacks %s',
-                             ctx.tid, name, ', '.join(missing))
-                continue
-            kept.append(tool)
+        for tool in plan.get('contributed') or ():
+            n = _schema_name(tool)
+            orig = orig_by_name.get(n)
+            kept.append(orig if orig is not None and orig == tool else tool)
         return kept
 
     def _wire_visible(spec: ToolSpec, exposed: bool) -> bool:
         if not exposed:
             return False
-        # Routing narrows eager families only. Every discovery backend already
-        # defers a searchable family, and with Tool Search off there is no
-        # discovery path that could recover one routed away.
         if (selected_native is None or spec.key in selected_native
                 or spec.source == 'plugin'
                 or spec.discovery_policy == 'searchable'
@@ -1336,52 +1160,26 @@ def assemble_tool_list(ctx: ToolContext) -> tuple[list[dict], bool]:
                      ctx.tid, spec.key)
         return False
 
-    # ── Base phase ──
-    for spec in specs:
-        if spec.phase != 'base' or not _enabled(spec):
-            continue
-        exposed = bool(
-            spec.exposure_gate(ctx) if spec.exposure_gate else True)
-        ctx.current_count = len(ctx.executable_tool_catalog)
-        try:
-            contributed = spec.build(ctx) or []
-        except Exception as e:
-            from lib.agent_core.tool_errors import MCPDeclarationError
-            if isinstance(e, MCPDeclarationError):
-                raise
-            logger.error('[ToolRegistry] spec %s build failed: %s',
-                         spec.key, e, exc_info=True)
-            contributed = []
-        contributed = _without_environment_unavailable_tools(
-            spec, _without_saved_conversation_tools(
-                spec, _validated_contribution(spec, contributed)))
-        _record_contribution(spec, contributed, exposed)
-        if _wire_visible(spec, exposed):
-            tool_list.extend(contributed)
+    def _run_phase(phase_name: str) -> None:
+        for spec in specs:
+            if spec.phase != phase_name or not _enabled(spec):
+                continue
+            exposed = bool(spec.exposure_gate(ctx) if spec.exposure_gate else True)
+            ctx.current_count = len(ctx.executable_tool_catalog)
+            try:
+                contributed = spec.build(ctx) or []
+            except Exception as e:
+                from lib.agent_core.tool_errors import MCPDeclarationError
+                if isinstance(e, MCPDeclarationError):
+                    raise
+                logger.error('[ToolRegistry] spec %s build failed: %s',
+                             spec.key, e, exc_info=True)
+                contributed = []
+            contributed = _apply_contribution(spec, contributed, exposed)
+            if _wire_visible(spec, exposed):
+                tool_list.extend(contributed)
 
+    _run_phase('base')
     ctx.has_base_tools = len(ctx.executable_tool_catalog) > 0
-
-    # ── Capability phase ──
-    for spec in specs:
-        if spec.phase != 'capability' or not _enabled(spec):
-            continue
-        exposed = bool(
-            spec.exposure_gate(ctx) if spec.exposure_gate else True)
-        ctx.current_count = len(ctx.executable_tool_catalog)
-        try:
-            contributed = spec.build(ctx) or []
-        except Exception as e:
-            from lib.agent_core.tool_errors import MCPDeclarationError
-            if isinstance(e, MCPDeclarationError):
-                raise
-            logger.error('[ToolRegistry] spec %s build failed: %s',
-                         spec.key, e, exc_info=True)
-            contributed = []
-        contributed = _without_environment_unavailable_tools(
-            spec, _without_saved_conversation_tools(
-                spec, _validated_contribution(spec, contributed)))
-        _record_contribution(spec, contributed, exposed)
-        if _wire_visible(spec, exposed):
-            tool_list.extend(contributed)
-
+    _run_phase('capability')
     return tool_list, ctx.has_base_tools

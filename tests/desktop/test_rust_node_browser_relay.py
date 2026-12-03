@@ -236,8 +236,7 @@ def test_the_local_link_uses_the_launchers_process_capability(live_server, tmp_p
         assert not saved.get('attachments') and not any((saved.get('host_attachments') or {}).values())
     finally:
         _stop(proc)
-        with db.command_queue_lock:
-            db._agents.clear()
+        db.clear_agents()
 
 
 def test_a_local_server_without_the_capability_is_a_usage_error(tmp_path):

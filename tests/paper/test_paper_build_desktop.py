@@ -60,7 +60,9 @@ def test_agent_build_crosses_the_real_poll_loop_and_preserves_immutable_location
     unique = {command['id']: command['type'] for command in device.commands}
     assert list(unique.values()) == ['paper_resolve', 'paper_build']
     assert all(str(device.root) not in json.dumps(command) for command in device.commands)
-    assert bridge._streams == {} and bridge.command_queue == {}
+    assert not any(bridge.stream_snapshot(command['id']) or
+                   bridge.command_snapshot(command['id'])
+                   for command in device.commands)
     with scheduler.cache.lease(7, receipt['document_id'], receipt['build_id']) as build:
         import fitz
         with fitz.open(build.directory / 'document.pdf') as pdf:
@@ -116,8 +118,7 @@ def test_detaching_the_last_viewer_cancels_device_process_and_releases_transport
     from tests.channels.conftest import RecordClient
     from tests.support.tofu_node import node_command
 
-    for name in ('command_queue', '_streams', '_agents'):
-        monkeypatch.setattr(bridge, name, {})
+    bridge.reset_state()
     device_policy.invalidate()
     monkeypatch.setattr(device_policy, '_default_client', RecordClient())
     device_policy.set_ceiling(7, 'device', {'exec': True}, expected_revision=0)
@@ -215,7 +216,7 @@ def test_detaching_the_last_viewer_cancels_device_process_and_releases_transport
         else:
             raise AssertionError(f'Device compiler {pid} survived preview cancellation')
         assert any(command['type'] == 'paper_build_cancel' for command in commands)
-        assert not bridge._streams
+        assert not any(bridge.stream_snapshot(command['id']) for command in commands)
         assert not scheduler.cache.latest(7, accepted['document_id'])
     finally:
         if proc.poll() is None:

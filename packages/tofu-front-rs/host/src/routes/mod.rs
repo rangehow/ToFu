@@ -1009,9 +1009,7 @@ impl NativeRoutes {
         principal: Option<&AuthContext>,
         request_id: &str,
     ) -> Option<Response<BoxBody>> {
-        if let Some(response) =
-            pages::handle(self, method, path, headers, request_id).await
-        {
+        if let Some(response) = pages::handle(self, method, path, headers, request_id).await {
             return Some(response);
         }
         if let Some(response) =
@@ -1435,8 +1433,10 @@ impl NativeRoutes {
         {
             return Some(response);
         }
-        if let Some(response) =
-            update::handle(self, method, path, query, headers, &body, principal, request_id).await
+        if let Some(response) = update::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }
@@ -1445,8 +1445,10 @@ impl NativeRoutes {
         {
             return Some(response);
         }
-        if let Some(response) =
-            non_v4::handle(self, method, path, query, headers, &body, principal, request_id).await
+        if let Some(response) = non_v4::handle(
+            self, method, path, query, headers, &body, principal, request_id,
+        )
+        .await
         {
             return Some(response);
         }

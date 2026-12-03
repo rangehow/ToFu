@@ -16,12 +16,16 @@ use tokio::sync::oneshot;
 
 use crate::composition::{compose, BootReport};
 use crate::config::ServerConfig;
+use crate::instance_lock::InstanceLock;
 use crate::lifecycle::LifecycleState;
 use crate::logging::{LogLevel, Logger};
 use crate::ServerError;
 
 /// Compose and serve until SIGINT/SIGTERM.
 pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), ServerError> {
+    // The launcher contract: one serving process per data root, named in the
+    // same `.server.lock` the manager, stop script and legacy entrypoint read.
+    let instance_lock = InstanceLock::acquire(&config.data_dir)?;
     let composition =
         compose(config)?.with_log_file(logger.file_path().map(|path| path.to_path_buf()));
     let listener = TcpListener::bind(composition.listen)
@@ -39,6 +43,14 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     logger.info(
         "server.listening",
         &[("address", format!("http://{local}"))],
+    );
+    logger.info(
+        "server.instance_lock",
+        &[
+            ("path", instance_lock.path().display().to_string()),
+            ("owner", instance_lock.owner().to_owned()),
+            ("skipped", instance_lock.skipped().to_string()),
+        ],
     );
     logger.info(
         "server.composition",

@@ -481,10 +481,7 @@ async fn load_simple_request_rounds(
         }
         if ev_type == "messages_snapshot" {
             round_counter += 1;
-            let payload_obj = obj
-                .get("payload")
-                .and_then(Value::as_object)
-                .unwrap_or(obj);
+            let payload_obj = obj.get("payload").and_then(Value::as_object).unwrap_or(obj);
             let rnum = payload_obj
                 .get("roundNum")
                 .and_then(Value::as_i64)
@@ -786,7 +783,8 @@ pub async fn handle(
                             Ok(Some(rounds)) => rounds
                                 .into_iter()
                                 .find(|(rn, tk, _)| {
-                                    Some(*rn) == want_round && (want_turn.is_empty() || tk == want_turn)
+                                    Some(*rn) == want_round
+                                        && (want_turn.is_empty() || tk == want_turn)
                                 })
                                 .map(|(_, _, rp)| canonical_sha256_digest(&round_projection(&rp))),
                             _ => None,

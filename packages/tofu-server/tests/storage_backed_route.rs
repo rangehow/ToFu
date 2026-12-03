@@ -1,0 +1,300 @@
+//! Black-box proof that the production entrypoint serves one storage-backed
+//! native route through the real storage.v2 client, with no Python child and no
+//! `server.py` process anywhere in the tree.
+//!
+//! The fake authority answers the exact frame protocol (`tofu_db::protocol`);
+//! the test asserts the route's request actually reached it, so a hard-coded
+//! HTTP response could not satisfy the check.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tofu_db::protocol::{read_frame, write_frame, Message, Response};
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+struct FakeAuthority {
+    port: u16,
+    seen: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+fn fake_authority() -> FakeAuthority {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake authority");
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let shared = Arc::clone(&seen);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || serve(stream, shared));
+        }
+    });
+    FakeAuthority { port, seen }
+}
+
+fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut writer = stream;
+    let Ok(Message::Hello(hello)) = read_frame(&mut reader) else {
+        return;
+    };
+    let ack = Message::Response(Response {
+        correlation_id: hello.correlation_id,
+        schema_id: hello.schema_ids[0],
+        payload: Vec::new(),
+        status: 0,
+        error_code: None,
+        error_message: None,
+        retryable: false,
+    });
+    if write_frame(&mut writer, &ack).is_err() {
+        return;
+    }
+    loop {
+        let Ok(Message::Request(request)) = read_frame(&mut reader) else {
+            return;
+        };
+        let payload: Value = serde_json::from_slice(&request.payload).unwrap_or(Value::Null);
+        seen.lock()
+            .unwrap()
+            .push((request.operation.clone(), payload));
+        let answer = match request.operation.as_str() {
+            "credential.exists" => json!({"exists": false}),
+            "credential.validate" => Value::Null,
+            "credential.touch" => json!({"ok": true}),
+            other => json!({"ok": true, "operation": other}),
+        };
+        let response = Message::Response(Response {
+            correlation_id: request.correlation_id,
+            schema_id: request.schema_id,
+            payload: serde_json::to_vec(&answer).unwrap(),
+            status: 0,
+            error_code: None,
+            error_message: None,
+            retryable: false,
+        });
+        if write_frame(&mut writer, &response).is_err() {
+            return;
+        }
+    }
+}
+
+struct RunningServer {
+    child: Child,
+    address: SocketAddr,
+    data_dir: PathBuf,
+    stderr: Arc<Mutex<String>>,
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_tofu-server")
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "tofu-server-storage-route-{}-{name}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(path.join("data")).expect("create data dir");
+    std::fs::write(path.join("index.html"), "<!doctype html><title>t</title>")
+        .expect("write index");
+    path
+}
+
+fn start_server(name: &str, authority_port: u16) -> RunningServer {
+    let root = scratch(name);
+    let connection = root.join("storage-connection.json");
+    std::fs::write(
+        &connection,
+        format!(r#"{{"host":"127.0.0.1","port":{authority_port},"token":"{TOKEN}","tenantId":1}}"#),
+    )
+    .expect("write connection document");
+    let data_dir = root.join("data");
+    let mut child = Command::new(binary())
+        .arg("serve")
+        .env_remove("TOFU_FRONT_UPSTREAM")
+        .env_remove("TOFU_PUSH_SECRET")
+        .env_remove("TOFU_TLS")
+        .env_remove("TLS_CERTFILE")
+        .env_remove("TLS_KEYFILE")
+        .env("TOFU_FRONT_LISTEN", "127.0.0.1:0")
+        .env("TOFU_FRONT_STATIC", root.join("static"))
+        .env("TOFU_FRONT_INDEX", root.join("index.html"))
+        .env("TOFU_DATA_DIR", &data_dir)
+        .env("TOFU_STORAGE_CONNECTION_FILE", &connection)
+        .env("TOFUDB_OWNER_ID", "1")
+        .env("HOME", &root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tofu-server");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_text = Arc::new(Mutex::new(String::new()));
+    {
+        let stderr_text = Arc::clone(&stderr_text);
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(mut sink) = stderr_text.lock() {
+                    sink.push_str(&line);
+                }
+                line.clear();
+            }
+        });
+    }
+    let (sender, receiver) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let address = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(remaining) {
+            Ok(line) => {
+                if let Some(raw) = line.strip_prefix("tofu-server listening on http://") {
+                    break raw.parse::<SocketAddr>().expect("listener address");
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let diagnostics = stderr_text.lock().map(|t| t.clone()).unwrap_or_default();
+                panic!("server did not report a listener; stderr:\n{diagnostics}");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let diagnostics = stderr_text.lock().map(|t| t.clone()).unwrap_or_default();
+                panic!("server exited before listening; stderr:\n{diagnostics}");
+            }
+        }
+    };
+    RunningServer {
+        child,
+        address,
+        data_dir,
+        stderr: stderr_text,
+    }
+}
+
+fn get(address: SocketAddr, path: &str) -> String {
+    let mut stream =
+        TcpStream::connect_timeout(&address, Duration::from_secs(5)).expect("connect server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+fn process_children(pid: u32) -> Vec<(u32, String)> {
+    let mut children = Vec::new();
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return children;
+    };
+    for entry in entries.flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path().join("children")) else {
+            continue;
+        };
+        for raw in text.split_whitespace() {
+            let Ok(child_pid) = raw.parse::<u32>() else {
+                continue;
+            };
+            let cmdline = std::fs::read_to_string(format!("/proc/{child_pid}/cmdline"))
+                .unwrap_or_default()
+                .replace('\0', " ");
+            children.push((child_pid, cmdline.trim().to_owned()));
+        }
+    }
+    children.sort();
+    children.dedup();
+    children
+}
+
+#[test]
+fn serves_a_storage_backed_native_route_without_python_or_server_py() {
+    let authority = fake_authority();
+    let server = start_server("route", authority.port);
+    let address = server.address;
+
+    let health = get(address, "/api/health");
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+
+    // `/api/v4/auth/mode` is public and its body is built from a real
+    // `credential.exists` storage.v2 round trip.
+    let mode = get(address, "/api/v4/auth/mode");
+    assert!(
+        mode.starts_with("HTTP/1.1 200"),
+        "storage route failed:\n{mode}"
+    );
+    assert!(
+        mode.contains("\"has_any_key\":false"),
+        "the storage answer is rendered:\n{mode}"
+    );
+    let seen = authority.seen.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(operation, payload)| operation == "credential.exists"
+                && payload.get("owner_user_id").and_then(Value::as_u64) == Some(1)),
+        "the native route did not reach the storage authority: {seen:?}"
+    );
+
+    // The instance lock is the one the manager and stop script already read.
+    let lock_path = server.data_dir.join(".server.lock");
+    let lock = std::fs::read_to_string(&lock_path)
+        .unwrap_or_else(|error| panic!("missing {}: {error}", lock_path.display()));
+    assert!(
+        lock.trim().starts_with(&format!("{}@", server.child.id())),
+        "unexpected lock owner: {lock:?}"
+    );
+
+    // No Python fallback: no child process, no libpython mapping, and no
+    // `server.py` argv anywhere in this process tree.
+    let pid = server.child.id();
+    let children = process_children(pid);
+    assert!(
+        children.is_empty(),
+        "tofu-server spawned children: {children:?}"
+    );
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(!maps.contains("libpython"), "libpython is mapped");
+    let own_cmdline = std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+        .unwrap_or_default()
+        .replace('\0', " ");
+    assert!(
+        !own_cmdline.contains("server.py"),
+        "the serving process still runs server.py: {own_cmdline}"
+    );
+    let stderr = server.stderr.lock().map(|t| t.clone()).unwrap_or_default();
+    assert!(
+        stderr.contains("storage.mode=native-client") || stderr.contains("native-client"),
+        "boot report does not name the native storage client:\n{stderr}"
+    );
+}

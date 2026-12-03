@@ -116,7 +116,10 @@ fn dir_is_populated(path: &std::path::Path) -> bool {
 }
 
 /// Mirror `runtime_path_policy.py:resolve_runtime_base` + `lib/runtime/runtime_paths.py:data_root`.
-pub(crate) fn data_dir() -> PathBuf {
+/// The one runtime data root: `TOFU_DATA_DIR`, then the populated in-tree
+/// `data/`, then the XDG per-user root. Shared with the composition binary so
+/// the instance lock, auth-mode document and storage connection agree.
+pub fn data_dir() -> PathBuf {
     if let Ok(explicit) = std::env::var("TOFU_DATA_DIR") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {

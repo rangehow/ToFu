@@ -50,7 +50,7 @@ def _render_environment(tmp_path: Path, *, bundle_present: bool) -> str:
         (fonts / "fonts.conf").touch()
     text = _renderer_module().render_config(
         project_root=project,
-        python_executable=Path(sys.executable),
+        server_binary=Path(sys.executable),
         user_name=pwd.getpwuid(os.getuid()).pw_name,
         home_directory=home,
         port=15000,

@@ -88,7 +88,10 @@ async fn request_gate_refuses_before_native_routing() {
     )
     .await;
     assert!(health.starts_with("HTTP/1.1 200"), "{health}");
-    assert!(health.contains("\"service\":\"tofu-front-host\""), "{health}");
+    assert!(
+        health.contains("\"service\":\"tofu-front-host\""),
+        "{health}"
+    );
 
     let unknown = request(
         address,

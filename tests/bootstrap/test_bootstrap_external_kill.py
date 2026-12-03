@@ -61,9 +61,12 @@ def test_signalled_server_stop_never_enters_dependency_repair(
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(('127.0.0.1', 0))
         port = s.getsockname()[1]
-    (tmp_path / 'server.py').write_text(
-        f'import os, signal\nos.kill(os.getpid(), signal.{stop_signal})\n'
+    server = tmp_path / 'target' / 'release' / 'tofu-server'
+    server.parent.mkdir(parents=True)
+    server.write_text(
+        f'#!/usr/bin/env python3\nimport os, signal\nos.kill(os.getpid(), signal.{stop_signal})\n'
     )
+    server.chmod(0o755)
     (tmp_path / '.env').write_text(f'BIND_HOST=127.0.0.1\nPORT={port}\n')
     env = {k: v for k, v in os.environ.items() if k not in ('PORT', 'BIND_HOST')}
     res = subprocess.run(

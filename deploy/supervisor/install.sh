@@ -17,6 +17,7 @@ RENDERER="${SCRIPT_DIR}/render_config.py"
 PORT="${PORT:-15000}"
 BIND_HOST="${BIND_HOST:-0.0.0.0}"
 PYTHON_OVERRIDE="${TOFU_SUPERVISOR_PYTHON:-}"
+SERVER_BINARY_OVERRIDE="${TOFU_SERVER_BINARY:-}"
 RUN_USER="${TOFU_SUPERVISOR_USER:-}"
 RUN_HOME="${TOFU_SUPERVISOR_HOME:-}"
 CONFIG_DIRECTORY="${TOFU_SUPERVISOR_CONF_DIR:-}"
@@ -35,7 +36,8 @@ and log path are resolved on this host; no repository file is rewritten.
 Options:
   --port N             listener port (default: PORT or 15000)
   --bind-host ADDRESS  literal bind address (default: BIND_HOST or 0.0.0.0)
-  --python PATH        installed Tofu Python (default: .tofu_env.json/.venv)
+  --python PATH        Python used to run the renderer/installer helpers
+  --server-binary PATH compiled tofu-server (default: checkout target/ or PATH)
   --user NAME          non-root service account (default: sudo/project owner)
   --home PATH          service account home (default: operating-system record)
   --config-dir PATH    supervisord include directory (otherwise auto-detected)
@@ -73,6 +75,8 @@ while [[ $# -gt 0 ]]; do
     --bind-host=*) BIND_HOST="${1#*=}"; shift ;;
     --python) option_value "$1" "$#" "${2-}"; PYTHON_OVERRIDE="$2"; shift 2 ;;
     --python=*) PYTHON_OVERRIDE="${1#*=}"; shift ;;
+    --server-binary) option_value "$1" "$#" "${2-}"; SERVER_BINARY_OVERRIDE="$2"; shift 2 ;;
+    --server-binary=*) SERVER_BINARY_OVERRIDE="${1#*=}"; shift ;;
     --user) option_value "$1" "$#" "${2-}"; RUN_USER="$2"; shift 2 ;;
     --user=*) RUN_USER="${1#*=}"; shift ;;
     --home) option_value "$1" "$#" "${2-}"; RUN_HOME="$2"; shift 2 ;;
@@ -146,6 +150,31 @@ PY
 
 PYTHON_EXECUTABLE="$(resolve_runtime_python)"
 
+resolve_server_binary() {
+  if [[ -n "$SERVER_BINARY_OVERRIDE" ]]; then
+    [[ -x "$SERVER_BINARY_OVERRIDE" ]] || die \
+      "--server-binary is not executable: ${SERVER_BINARY_OVERRIDE}"
+    printf '%s\n' "$SERVER_BINARY_OVERRIDE"
+    return 0
+  fi
+  local candidate
+  for candidate in \
+    "${PROJECT_ROOT}/target/release/tofu-server" \
+    "${PROJECT_ROOT}/target/debug/tofu-server" \
+    "${PROJECT_ROOT}/packages/tofu-server/target/release/tofu-server" \
+    "${PROJECT_ROOT}/packages/tofu-server/target/debug/tofu-server" \
+    "$(command -v tofu-server 2>/dev/null || true)"
+  do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  die "tofu-server binary not found; build it with: cargo build --release --manifest-path packages/tofu-server/Cargo.toml (or pass --server-binary PATH)"
+}
+
+SERVER_BINARY="$(resolve_server_binary)"
+
 if [[ -z "$RUN_USER" ]]; then
   if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
     RUN_USER="$SUDO_USER"
@@ -175,7 +204,7 @@ fi
 RENDER_ARGUMENTS=(
   "$PYTHON_EXECUTABLE" "$RENDERER"
   --project-root "$PROJECT_ROOT"
-  --python "$PYTHON_EXECUTABLE"
+  --server-binary "$SERVER_BINARY"
   --user "$RUN_USER"
   --home "$RUN_HOME"
   --port "$PORT"
@@ -214,8 +243,8 @@ _can_priv() {
 if ! _can_priv; then
   echo "Root or passwordless sudo is required to install and activate a system supervisord program." >&2
   echo "Re-run interactively with sudo while preserving the target account explicitly:" >&2
-  printf '  sudo bash %q --user %q --home %q --python %q --port %q\n' \
-    "$0" "$RUN_USER" "$RUN_HOME" "$PYTHON_EXECUTABLE" "$PORT" >&2
+  printf '  sudo bash %q --user %q --home %q --server-binary %q --port %q\n' \
+    "$0" "$RUN_USER" "$RUN_HOME" "$SERVER_BINARY" "$PORT" >&2
   exit 77
 fi
 
@@ -233,8 +262,8 @@ _as_target() {
 
 _as_target test -r "${PROJECT_ROOT}/server.py" \
   || die "${RUN_USER} cannot read ${PROJECT_ROOT}/server.py"
-_as_target test -x "$PYTHON_EXECUTABLE" \
-  || die "${RUN_USER} cannot execute ${PYTHON_EXECUTABLE}"
+_as_target test -x "$SERVER_BINARY" \
+  || die "${RUN_USER} cannot execute ${SERVER_BINARY}"
 _as_target mkdir -p "${PROJECT_ROOT}/logs" \
   || die "${RUN_USER} cannot create ${PROJECT_ROOT}/logs"
 _as_target test -w "${PROJECT_ROOT}/logs" \

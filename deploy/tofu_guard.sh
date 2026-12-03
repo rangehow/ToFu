@@ -473,7 +473,7 @@ check_once() {
     return 0   # no socket visible, but HTTP answers — alive; never phantom-relaunch
   fi
   # (b2) boot-in-progress via the instance lock (pt_aa3cd224b3b346e7): no
-  # listener and no HTTP, but a LIVE server.py holds data/.server.lock —
+  # listener and no HTTP, but a LIVE serving process holds data/.server.lock —
   # the boot is in progress. A memory-pressured boot took ~17 min on
   # 2026-07-28 (5.7x BOOT_GRACE): racing it launched 4 duplicate relaunches
   # that all died on the lock and polluted the crash-storm counter. Yield
@@ -510,15 +510,15 @@ check_once() {
       if [ -n "${il_age}" ] && [ "${il_age}" -gt 600 ]; then
         log "[guard] WARNING: instance lock held ${il_age}s by pid ${il_pid} with no listener — boot unusually slow or wedged; still yielding (operator's call)"
       else
-        log "[guard] instance lock held by live server.py pid ${il_pid} (boot in progress) — standing down"
+        log "[guard] instance lock held by live server pid ${il_pid} (boot in progress) — standing down"
       fi
       return 0
     fi
     log "[guard] instance lock held but recorded pid ${il_pid:-none} is dead/gone — STALE, proceeding"
   fi
-  # (d) mid-boot: a young server.py process exists but has not bound yet.
+  # (d) mid-boot: a young serving process exists but has not bound yet.
   local spid etimes
-  spid="$(pgrep -f 'python server\.py' | head -n1)"
+  spid="$(pgrep -f 'python server\.py|tofu-server serve' | head -n1)"
   if [ -n "${spid}" ]; then
     etimes="$(ps -o etimes= -p "${spid}" 2>/dev/null | tr -d ' ')"
     if [ -n "${etimes}" ] && [ "${etimes}" -lt "${BOOT_GRACE}" ]; then

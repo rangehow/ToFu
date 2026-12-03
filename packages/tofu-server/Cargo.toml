@@ -24,9 +24,15 @@ tofu-front-host = { path = "../tofu-front-rs/host" }
 tofu-front-push = { path = "../tofu-front-rs/push" }
 tofu-storage-client = { path = "../tofu-storage-client" }
 tofu-execution-host = { path = "../tofu-execution-host" }
+fs2 = "0.4"
 http = "1"
 serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+
+[dev-dependencies]
+# The black-box storage-backed route test speaks the same storage.v2 framing
+# as the real authority. Test-only: the server never links the engine.
+tofu-db = { path = "../tofu-db", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

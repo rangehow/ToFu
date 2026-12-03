@@ -18,8 +18,17 @@ owned by `packages/tofu-front-rs/host/src/routes/`.
 
 - The server is always `standalone`: a named `TOFU_FRONT_UPSTREAM` is a typed
   configuration error, unclaimed paths return `404`, and no code may proxy to or
-  spawn `server.py`/any Python process. `tests/server_binary.rs` enforces the
-  child-process and `libpython` absence.
+  spawn `server.py`/any Python process. `tests/server_binary.rs` and
+  `tests/storage_backed_route.rs` enforce the child-process, `libpython` and
+  `server.py`-argv absence.
+- `serve` acquires `<data root>/.server.lock` before binding, because
+  `tofu-manager`, `serverctl`, `stop.sh` and the legacy shim all identify the
+  worker through that document. `TOFU_SKIP_LOCK=1` is the only bypass.
+- Launchers speak `PORT` + `BIND_HOST`; `TOFU_FRONT_LISTEN` is the explicit
+  override. A TLS request is refused, never downgraded to plaintext.
+- `TOFU_STORAGE_CONNECTION_FILE` wins; otherwise
+  `<data root>/native-storage-connection.json` is used when present. Both are
+  the same selected authority; nothing opens a fallback store.
 - `src/execution.rs` is the resident task-execution boundary. The default port
   is unavailable and the `RequestGate` (installed into `FrontHost`) refuses the
   start/steer/abort surface with `503 execution_host_unavailable`. Keep the

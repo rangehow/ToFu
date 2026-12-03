@@ -114,7 +114,8 @@ pub(crate) fn retired_api_major_response(
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::UPGRADE_REQUIRED;
-    resp.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(len));
+    resp.headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(len));
     resp.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/problem+json; charset=utf-8"),
@@ -215,14 +216,17 @@ fn browser_transport_profile() -> &'static str {
     }
 }
 
-fn compute_push_session(
-    headers: &HeaderMap,
-) -> (String, Option<String>) {
+fn compute_push_session(headers: &HeaderMap) -> (String, Option<String>) {
     let cookies = parse_cookies(headers);
     let existing_nonce = cookies
         .get(PUSH_SESSION_COOKIE)
         .map(|s| s.trim())
-        .filter(|s| s.len() >= 16 && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        .filter(|s| {
+            s.len() >= 16
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
         .map(str::to_owned);
     let minted = if existing_nonce.is_none() {
         Some(random_hex(24).unwrap_or_else(|_| "00000000000000000000000000000000".to_owned()))
@@ -444,8 +448,7 @@ fn replace_stylesheet_link(html: &str, stem: &str, replacement: &str) -> String 
 }
 
 fn strip_opensource_experiments_tab(mut html: String) -> String {
-    let opensource = std::env::var("TOFU_OPENSOURCE_BUILD")
-        .unwrap_or_else(|_| "1".to_owned());
+    let opensource = std::env::var("TOFU_OPENSOURCE_BUILD").unwrap_or_else(|_| "1".to_owned());
     if !matches!(
         opensource.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
@@ -455,11 +458,11 @@ fn strip_opensource_experiments_tab(mut html: String) -> String {
     // Strip `<button class="settings-tab" data-tab="experiments" ...>...</button>\n?`
     let needle = "<button class=\"settings-tab\" data-tab=\"experiments\"";
     if let Some(btn_pos) = html.find(needle) {
-        let line_start = html[..btn_pos]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        if html[line_start..btn_pos].bytes().all(|b| b == b' ' || b == b'\t') {
+        let line_start = html[..btn_pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        if html[line_start..btn_pos]
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t')
+        {
             if let Some(close_rel) = html[btn_pos..].find("</button>") {
                 let mut end = btn_pos + close_rel + "</button>".len();
                 if html.as_bytes().get(end) == Some(&b'\n') {
@@ -473,7 +476,10 @@ fn strip_opensource_experiments_tab(mut html: String) -> String {
     let marker = "<!-- SETTINGS_PANEL:experiments -->";
     if let Some(mpos) = html.find(marker) {
         let line_start = html[..mpos].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        if html[line_start..mpos].bytes().all(|b| b == b' ' || b == b'\t') {
+        if html[line_start..mpos]
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t')
+        {
             let mut end = mpos + marker.len();
             while matches!(html.as_bytes().get(end), Some(b' ' | b'\t')) {
                 end += 1;
@@ -487,11 +493,7 @@ fn strip_opensource_experiments_tab(mut html: String) -> String {
     html
 }
 
-fn inject_named_markers(
-    mut html: String,
-    prefix: &str,
-    dir: &Path,
-) -> String {
+fn inject_named_markers(mut html: String, prefix: &str, dir: &Path) -> String {
     let mut search_from = 0;
     while let Some(rel_start) = html[search_from..].find("<!--") {
         let start = search_from + rel_start;
@@ -608,7 +610,8 @@ fn html_page_response(
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(len));
+    resp.headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(len));
     resp.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),

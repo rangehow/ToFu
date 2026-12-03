@@ -339,10 +339,12 @@ async fn request_http_hyper(
         }
         let mut out_bytes = Vec::new();
         let mut body_stream = resp.into_body();
-        while let Some(frame_res) =
-            tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), body_stream.frame())
-                .await
-                .map_err(|_| OutboundError::timeout("Response body read timed out"))?
+        while let Some(frame_res) = tokio::time::timeout(
+            Duration::from_secs(timeout_secs.max(1)),
+            body_stream.frame(),
+        )
+        .await
+        .map_err(|_| OutboundError::timeout("Response body read timed out"))?
         {
             let frame =
                 frame_res.map_err(|e| OutboundError::network(format!("Body read failed: {e}")))?;
@@ -533,10 +535,12 @@ pub(crate) async fn stream_post_lines(
         let status = resp.status().as_u16();
         let mut body_stream = resp.into_body();
         let mut pending = Vec::<u8>::new();
-        while let Some(frame_res) =
-            tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), body_stream.frame())
-                .await
-                .map_err(|_| OutboundError::timeout("Upstream stream timed out"))?
+        while let Some(frame_res) = tokio::time::timeout(
+            Duration::from_secs(timeout_secs.max(1)),
+            body_stream.frame(),
+        )
+        .await
+        .map_err(|_| OutboundError::timeout("Upstream stream timed out"))?
         {
             let frame =
                 frame_res.map_err(|e| OutboundError::network(format!("Stream read error: {e}")))?;
@@ -663,7 +667,11 @@ async fn resolve_secret_plaintext(
         "secret_reference".to_owned(),
         Value::String(secret_ref.to_owned()),
     );
-    let Value::Object(row) = routes.query("model_routing.secret.get", payload).await.ok()? else {
+    let Value::Object(row) = routes
+        .query("model_routing.secret.get", payload)
+        .await
+        .ok()?
+    else {
         return None;
     };
     let ciphertext = str_field(&row, "ciphertext");
@@ -774,8 +782,10 @@ pub(crate) async fn resolve_owner_provider_target(
             obj.get("capabilities")
                 .and_then(Value::as_array)
                 .is_some_and(|arr| {
-                    arr.iter()
-                        .any(|c| c.as_str().is_some_and(|s| s.eq_ignore_ascii_case(capability)))
+                    arr.iter().any(|c| {
+                        c.as_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(capability))
+                    })
                 })
                 || obj
                     .get("capabilities")

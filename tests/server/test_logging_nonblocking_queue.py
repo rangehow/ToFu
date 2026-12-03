@@ -37,7 +37,8 @@ import threading
 import time
 import pytest
 
-from server import _BoundedQueueHandler, _BoundedQueueListener, _QuietPollFilter
+from lib.server.server_logging import (
+    _BoundedQueueHandler, _BoundedQueueListener, _QuietPollFilter)
 
 pytestmark = pytest.mark.unit
 

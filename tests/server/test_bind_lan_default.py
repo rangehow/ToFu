@@ -40,16 +40,14 @@ def _src(rel):
 
 
 class TestBindLanDefault:
-    def test_server_py_argparse_default_is_all_interfaces(self):
+    def test_server_entrypoint_and_rust_config_default_to_all_interfaces(self):
         src = _src('server.py')
-        m = re.search(
-            r"add_argument\('--host',\s*default=os\.environ\.get\('BIND_HOST',\s*'([^']+)'\)\)",
-            src)
-        assert m, 'server.py --host argparse default not found (drift?)'
-        assert m.group(1) == '0.0.0.0', (
-            f"server.py --host default drifted back to {m.group(1)!r} — "
-            "the agent LAN flow needs all-interfaces by default; loopback "
-            "is the explicit opt-in now")
+        assert "DEFAULT_HOST = '0.0.0.0'" in src, (
+            'server.py shim must keep the all-interfaces launcher default')
+        rust = _src('packages/tofu-server/src/config.rs')
+        assert 'pub const DEFAULT_BIND_HOST: &str = "0.0.0.0";' in rust, (
+            'tofu-server production default drifted away from all interfaces; '
+            'loopback is the explicit opt-in for a laptop app')
 
     def test_restart_script_defaults_to_all_interfaces(self):
         src = _src('restart_15000.sh')
@@ -77,7 +75,7 @@ class TestBindLanDefault:
         home.mkdir()
         rendered = renderer.render_config(
             project_root=Path(REPO),
-            python_executable=Path(sys.executable),
+            server_binary=Path(sys.executable),
             user_name=pwd.getpwuid(os.getuid()).pw_name,
             home_directory=home,
             port=15000,

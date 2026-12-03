@@ -3,12 +3,14 @@
 //! Usage:
 //! - `tofu-server serve` (default): compose, bind and serve native routes.
 //! - `tofu-server check`: compose, print the truthful composition JSON, exit.
-//! - `--listen ADDR`: override `TOFU_FRONT_LISTEN` (ephemeral `:0` is valid).
+//! - `--listen ADDR`: override `TOFU_FRONT_LISTEN` or `BIND_HOST` + `PORT`
+//!   (ephemeral `:0` is valid).
 //! - `--log-level debug|info|warn|error`: logging detail only.
 //! - `--log-file PATH`: append the same structured lines to a file.
 //!
 //! There is no proxy/standalone flag: the binary is always standalone. A named
-//! `TOFU_FRONT_UPSTREAM` exits `2` with a typed configuration error.
+//! `TOFU_FRONT_UPSTREAM` exits `2` with a typed configuration error, and a TLS
+//! request is refused rather than downgraded to plaintext.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,7 +30,8 @@ Commands:
   check                 Compose, print the composition JSON, exit
 
 Options:
-  --listen ADDR         Listener address (default: TOFU_FRONT_LISTEN or 127.0.0.1:15010)
+  --listen ADDR         Listener address (default: TOFU_FRONT_LISTEN, else
+                        BIND_HOST:PORT, else 0.0.0.0:15000)
   --log-level LEVEL     debug|info|warn|error (default: info)
   --log-file PATH       Append structured log lines to PATH
   -h, --help            Print this help

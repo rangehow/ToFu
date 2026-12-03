@@ -35,7 +35,8 @@
 #    TOFU_SUPERVISOR_PROJECTS  ':'-separated ABSOLUTE project paths to allow.
 #    TOFU_SUPERVISOR_PORT      default 15001
 #    TOFU_SUPERVISOR_HOST      default 127.0.0.1
-#    TOFU_SUPERVISOR_PYTHON    interpreter used to launch server.py
+#    TOFU_SUPERVISOR_PYTHON    interpreter for resident storage/execution
+#                              services (the HTTP worker is tofu-server)
 #    TOFU_SUPERVISOR_OWNER_PID optional ephemeral owner; unset for durable use
 #    TOFU_MANAGER_BINARY       Optional explicit path to a compiled Rust
 #                              tofu-manager binary. Unset auto-discovers

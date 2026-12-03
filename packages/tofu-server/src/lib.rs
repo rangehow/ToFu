@@ -8,18 +8,21 @@
 //!   `tofu-front-host` (routes are reused, never reimplemented);
 //! - the loopback storage.v2 client from `tofu-storage-client` (one shared
 //!   session pool) and `tofu-front-push`'s wake hub;
-//! - process lifecycle state ([`lifecycle`]) and a manager boundary
-//!   ([`manager`]) that names the external `tofu-manager` supervisor as the
-//!   restart owner instead of pretending to replace it;
+//! - process lifecycle state ([`lifecycle`]), the launcher's instance lock
+//!   ([`instance_lock`]), and a manager boundary ([`manager`]) that names the
+//!   external `tofu-manager` supervisor as the restart owner instead of
+//!   pretending to replace it;
 //! - a resident native execution owner ([`native_execution`],
 //!   `tofu-execution-host`) for `native-turn` start/abort over the
 //!   `tofu-core-rs` agent loop; unsupported execution operations stay typed
 //!   `501`s and never spawn Python.
 //!
 //! The server runs `standalone`: a named `TOFU_FRONT_UPSTREAM` is a typed
-//! configuration error, unclaimed paths are `404`, and nothing proxies to or
-//! spawns Python. Entry points: [`compose`], [`server::run_serve`],
-//! [`server::run_check`].
+//! configuration error, unclaimed paths are `404`, a TLS request is refused,
+//! and nothing proxies to or spawns Python. It is the production entrypoint
+//! behind `tofu-manager`, `tofu serve`, the `server.py` exec shim, the
+//! supervisord template and the Docker image. Entry points: [`compose`],
+//! [`server::run_serve`], [`server::run_check`].
 //!
 //! Known gaps are recorded in `docs/ARCHITECTURE.md`, "Rust-only server
 //! composition": scheduler/background/external-event execution, multi-owner
@@ -30,6 +33,7 @@ pub mod composition;
 pub mod config;
 pub mod engine;
 pub mod execution;
+pub mod instance_lock;
 pub mod lifecycle;
 pub mod logging;
 pub mod manager;
@@ -47,6 +51,7 @@ pub use execution::{
     ExecutionCapability, ExecutionError, ExecutionGate, ExecutionOwner, ExecutionPort,
     ExecutionReceipt, ExecutionRequest, UnavailableExecution,
 };
+pub use instance_lock::{InstanceLock, LockError};
 pub use lifecycle::{Lifecycle, LifecycleState};
 pub use logging::{LogLevel, Logger};
 pub use manager::{ExternalSupervisor, ManagerError, ManagerKind, ManagerPort, ManagerStatus};
@@ -59,6 +64,8 @@ pub use storage::{OpenedStorage, StorageError, StorageMode};
 pub enum ServerError {
     Config(ConfigError),
     Storage(StorageError),
+    /// Another live process owns this data root.
+    Lock(LockError),
     /// The retained front host rejected its explicit configuration.
     Host(String),
     /// The listener could not bind.
@@ -72,6 +79,7 @@ impl std::fmt::Display for ServerError {
         match self {
             Self::Config(error) => write!(formatter, "configuration: {error}"),
             Self::Storage(error) => write!(formatter, "{error}"),
+            Self::Lock(error) => write!(formatter, "{error}"),
             Self::Host(detail) => write!(formatter, "front host composition: {detail}"),
             Self::Bind(error) => write!(formatter, "listener bind failed: {error}"),
             Self::Serve(detail) => write!(formatter, "serve loop failed: {detail}"),
@@ -84,9 +92,16 @@ impl std::error::Error for ServerError {
         match self {
             Self::Config(error) => Some(error),
             Self::Storage(error) => Some(error),
+            Self::Lock(error) => Some(error),
             Self::Bind(error) => Some(error),
             Self::Host(_) | Self::Serve(_) => None,
         }
+    }
+}
+
+impl From<LockError> for ServerError {
+    fn from(error: LockError) -> Self {
+        Self::Lock(error)
     }
 }
 

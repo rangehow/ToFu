@@ -570,12 +570,7 @@ pub(crate) async fn handle(
                 };
                 match execution.abort_task(owner_id, &task_id) {
                     Ok(data) => {
-                        return Some(v4_json_response(
-                            method,
-                            StatusCode::OK,
-                            &data,
-                            request_id,
-                        ))
+                        return Some(v4_json_response(method, StatusCode::OK, &data, request_id))
                     }
                     Err(error) if error.status == StatusCode::NOT_FOUND => {}
                     Err(error) => {
@@ -622,7 +617,10 @@ pub(crate) async fn handle(
                     let mut ev = Map::new();
                     ev.insert("task_id".to_owned(), Value::String(task_id.clone()));
                     ev.insert("owner_user_id".to_owned(), Value::from(owner_id));
-                    ev.insert("event_type".to_owned(), Value::String("tool_result".to_owned()));
+                    ev.insert(
+                        "event_type".to_owned(),
+                        Value::String("tool_result".to_owned()),
+                    );
                     ev.insert("payload".to_owned(), Value::Object(body_obj));
                     let _ = routes.command("event.append", ev, None).await;
                     wake_task_stream(&task_id);
@@ -2425,7 +2423,9 @@ async fn handle_task_trace(
 
     let durable = read_persisted_task_trace(routes, task_id, owner).await;
     let is_active_worker = has_active_worker_for_task(routes, owner, task_id).await;
-    if durable.is_none() && !is_active_worker && !persisted_task_accessible(routes, task_id, owner).await
+    if durable.is_none()
+        && !is_active_worker
+        && !persisted_task_accessible(routes, task_id, owner).await
     {
         return Some(v4_not_found(method, "Task not found", path, request_id));
     }
@@ -2494,10 +2494,7 @@ async fn handle_task_trace(
             let mut spans = Vec::new();
             for (idx, row) in rows.iter().take(TRACE_MAX_SPANS).enumerate() {
                 let Some(obj) = row.as_object() else { continue };
-                let payload_obj = obj
-                    .get("payload")
-                    .and_then(Value::as_object)
-                    .unwrap_or(obj);
+                let payload_obj = obj.get("payload").and_then(Value::as_object).unwrap_or(obj);
                 let ev_type = payload_obj
                     .get("type")
                     .or_else(|| obj.get("event_type"))
@@ -4057,7 +4054,9 @@ async fn handle_task_stream(
     // Fast path for terminal tasks with small replay windows: emit directly without spawning.
     if !is_active {
         if let Some((ref record, updated_at_ms)) = owned {
-            let bounds = read_event_bounds(routes, task_id).await.unwrap_or((0, 0, 0));
+            let bounds = read_event_bounds(routes, task_id)
+                .await
+                .unwrap_or((0, 0, 0));
             if let Ok(snapshot) =
                 DurableSnapshot::from_record(task_id, owner, record, updated_at_ms, bounds)
             {
@@ -4172,8 +4171,8 @@ async fn handle_task_stream(
                         .get("type")
                         .and_then(Value::as_str)
                         .is_some_and(|t| TERMINAL_EVENT_TYPES.contains(&t));
-                    let line = serde_json::to_string(&Value::Object(ev))
-                        .unwrap_or_else(|_| "{}".into());
+                    let line =
+                        serde_json::to_string(&Value::Object(ev)).unwrap_or_else(|_| "{}".into());
                     if tx
                         .send(Bytes::from(format!("id: {seq}\ndata: {line}\n\n")))
                         .await
@@ -4238,7 +4237,11 @@ async fn handle_task_stream(
             }
 
             if last_heartbeat.elapsed() >= heartbeat_interval {
-                if tx.send(Bytes::from_static(b": heartbeat\n\n")).await.is_err() {
+                if tx
+                    .send(Bytes::from_static(b": heartbeat\n\n"))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 last_heartbeat = tokio::time::Instant::now();
@@ -4282,7 +4285,10 @@ async fn handle_task_abort(
                 let mut ev = Map::new();
                 ev.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
                 ev.insert("event_type".to_owned(), Value::String("aborted".to_owned()));
-                ev.insert("payload".to_owned(), json!({"type": "aborted", "status": "aborted"}));
+                ev.insert(
+                    "payload".to_owned(),
+                    json!({"type": "aborted", "status": "aborted"}),
+                );
                 let _ = routes.command("event.append", ev, None).await;
                 wake_task_stream(task_id);
                 return Some(v4_json_response(

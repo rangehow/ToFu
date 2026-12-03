@@ -115,8 +115,9 @@ if [[ "$host" != "$(hostname)" ]]; then
     exit 1
 fi
 
-# Defensive: confirm the PID actually points at our server.py.
-# Without this we could kill an unrelated process if the PID was reused.
+# Defensive: confirm the PID actually points at our serving process
+# (`tofu-server`, or a pre-cutover `server.py` shim). Without this we could
+# kill an unrelated process if the PID was reused.
 if ! kill -0 "$pid" 2>/dev/null; then
     echo "PID $pid is not running (stale lock). Removing $LOCK."
     rm -f "$LOCK"
@@ -124,8 +125,8 @@ if ! kill -0 "$pid" 2>/dev/null; then
 fi
 
 cmdline="$(ps -p "$pid" -o args= 2>/dev/null || true)"
-if ! echo "$cmdline" | grep -q 'server\.py'; then
-    echo "PID $pid does not look like server.py:" >&2
+if ! echo "$cmdline" | grep -Eq 'tofu-server|server\.py'; then
+    echo "PID $pid does not look like the Tofu server (tofu-server/server.py):" >&2
     echo "  $cmdline" >&2
     echo "Refusing to kill — likely a stale lock with PID reuse." >&2
     exit 1

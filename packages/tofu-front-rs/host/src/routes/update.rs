@@ -53,11 +53,14 @@ fn inspect_git_status(repo: &Path, current_version: &str) -> Value {
     let head = run_git(repo, &["rev-parse", "--short=12", "HEAD"]).unwrap_or_default();
     let branch = run_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
     let is_git = !head.is_empty();
-    let dirty_out = run_git(repo, &["status", "--porcelain", "--untracked-files=no"])
-        .unwrap_or_default();
+    let dirty_out =
+        run_git(repo, &["status", "--porcelain", "--untracked-files=no"]).unwrap_or_default();
     let dirty = !dirty_out.trim().is_empty();
-    let upstream = run_git(repo, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
-        .unwrap_or_default();
+    let upstream = run_git(
+        repo,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    )
+    .unwrap_or_default();
     let behind_count: i64 = if !upstream.is_empty() {
         run_git(repo, &["rev-list", "--count", &format!("HEAD..{upstream}")])
             .and_then(|s| s.parse::<i64>().ok())

@@ -77,8 +77,9 @@ class RejectOptionalSearch(importlib.abc.MetaPathFinder):
             raise ImportError("optional search must not participate in readiness")
 
 sys.meta_path.insert(0, RejectOptionalSearch())
-import server
-server._validate_imports()
+from lib.server import server_assembly
+server_assembly._boot = lambda *args, **kwargs: None
+server_assembly._validate_imports()
 assert "tofu_search" not in sys.modules
 assert "lib.search.search_bridge" not in sys.modules
 print("OPTIONAL-SEARCH-DORMANT")

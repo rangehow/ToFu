@@ -53,7 +53,9 @@ RUN uv build --wheel --out-dir /wheelhouse \
 FROM python-dependencies AS engine-builder
 COPY . .
 RUN cargo build --release --locked --features embedded-mimalloc \
-      --manifest-path packages/tofu-db/Cargo.toml
+      --manifest-path packages/tofu-db/Cargo.toml \
+    && cargo build --release --locked \
+      --manifest-path packages/tofu-server/Cargo.toml
 
 FROM ${PYTHON_IMAGE} AS runtime-base
 ARG TOFU_UID=10001
@@ -72,6 +74,9 @@ COPY --from=engine-builder --chown=tofu:tofu \
 COPY --from=engine-builder --chown=tofu:tofu \
     /build/packages/tofu-db/target/release/libtofu_db.so \
     /app/packages/tofu-db/target/release/libtofu_db.so
+COPY --from=engine-builder --chown=tofu:tofu \
+    /build/packages/tofu-server/target/release/tofu-server \
+    /app/packages/tofu-server/target/release/tofu-server
 RUN mkdir -p /app/data/backups /app/logs /app/uploads \
     && chown -R tofu:tofu /app/data /app/logs /app/uploads
 ENV PORT=15000 \
@@ -85,7 +90,7 @@ EXPOSE 15000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -fsS http://localhost:15000/health/live || exit 1
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["python", "server.py"]
+CMD ["/app/packages/tofu-server/target/release/tofu-server", "serve"]
 
 # API target: no compiler, PostgreSQL server, Playwright package, or browser.
 FROM runtime-base AS api

@@ -61,19 +61,11 @@ impl TaskExecutionFailure {
 pub trait TaskExecutionPort: Send + Sync {
     /// Start one task from the parsed `/api/v4/tasks/start` body. The port
     /// returns the v4 `data` payload.
-    fn start_task(
-        &self,
-        owner_user_id: i64,
-        body: &Value,
-    ) -> Result<Value, TaskExecutionFailure>;
+    fn start_task(&self, owner_user_id: i64, body: &Value) -> Result<Value, TaskExecutionFailure>;
 
     /// Abort one task. A `404` lets the route fall back to the durable task
     /// row path; any other error is rendered directly.
-    fn abort_task(
-        &self,
-        owner_user_id: i64,
-        task_id: &str,
-    ) -> Result<Value, TaskExecutionFailure>;
+    fn abort_task(&self, owner_user_id: i64, task_id: &str) -> Result<Value, TaskExecutionFailure>;
 }
 
 /// Shared handle stored in `NativeRoutes`.

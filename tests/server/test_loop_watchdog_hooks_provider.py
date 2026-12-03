@@ -24,7 +24,6 @@ from pathlib import Path
 
 import pytest
 
-import server
 from lib.server import server_assembly, server_fault_watchdog
 from lib.server.server_loop_watchdog_hooks import (
     HOOK_NAMES,
@@ -121,24 +120,24 @@ def test_incomplete_provider_is_rejected_at_the_composition_boundary(monkeypatch
     assert '_fault_dump_limits' in str(excinfo.value)
 
 
-def test_boot_handoff_reaches_the_executing_module_not_a_module_name(
-        monkeypatch):
-    """Phase 5/9's log-aggregate handoff survives a launcher-owned __main__.
+def test_boot_handoff_reaches_the_executing_module_not_a_module_name():
+    """The log-aggregate handoff is injected, not resolved by module name.
 
-    ``server.py`` injects the late-bound callable through
-    ``server_assembly.inject_runtime``. Resolving the module by name
-    (``sys.modules['server']``/``['__main__']``) aborted Storage recovery with
-    the same ``AttributeError`` under the launcher, where neither name resolves
-    to the executing module.
+    ``server.py`` is retired; the Rust server never imports this module. The
+    assembly owner still keeps the late-bound callable contract for any
+    remaining Python readiness probe, so verify it through ``inject_runtime``
+    without requiring a ``server`` module in ``sys.modules``.
     """
     calls: list[str] = []
-    monkeypatch.setattr(
-        server,
-        '_start_log_aggregate_runtime_after_recovery',
-        lambda: calls.append('recovered'),
+    server_assembly.inject_runtime(
+        boot=lambda _message: None,
+        server_log=logging.getLogger('test-boot-handoff'),
+        deployment_configuration=None,
+        tofu_do_mlock=False,
+        project_root=None,
+        boot_started_at=0.0,
+        start_log_aggregate_runtime_after_recovery=lambda: calls.append('recovered'),
     )
-    _launcher_main(monkeypatch)
-    monkeypatch.delitem(sys.modules, 'server', raising=False)
 
     server_assembly._start_log_aggregate_runtime_after_recovery()
 

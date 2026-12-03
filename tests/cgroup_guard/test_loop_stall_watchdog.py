@@ -30,7 +30,6 @@ import time
 
 import pytest
 
-import server
 from lib.logging_pkg.log_policy import STREAM_POLICIES
 from lib.server import server_fault_watchdog as faults
 from serverctl_pkg.local_placement import workspace_namespace
@@ -46,59 +45,59 @@ DEAD_PIDS = (4194401, 4194402, 4194403)
 
 def test_plain_import_does_not_arm_or_write_crash_sinks():
     """Tools/tests importing helpers must have zero faulthandler file side effects."""
-    assert server._fault_log is None
-    assert server._fault_shm_log is None
+    assert getattr(faults, '_fault_log', None) is None
+    assert getattr(faults, '_fault_shm_log', None) is None
 
 
 class TestLoopStallDecide:
     def test_disabled_when_threshold_zero(self):
         # threshold<=0 means the watchdog is off — never dump regardless of age.
-        assert server._loop_stall_decide(999.0, 0.0, False) == (False, False)
-        assert server._loop_stall_decide(999.0, -1.0, True) == (False, True)
+        assert faults._loop_stall_decide(999.0, 0.0, False) == (False, False)
+        assert faults._loop_stall_decide(999.0, -1.0, True) == (False, True)
 
     def test_healthy_rearms(self):
         # age within threshold → not a stall, and re-arm (already_dumped→False).
-        assert server._loop_stall_decide(1.0, 5.0, False) == (False, False)
-        assert server._loop_stall_decide(1.0, 5.0, True) == (False, False)
+        assert faults._loop_stall_decide(1.0, 5.0, False) == (False, False)
+        assert faults._loop_stall_decide(1.0, 5.0, True) == (False, False)
 
     def test_stall_first_dump(self):
         # age beyond threshold, not yet dumped → dump once and latch.
-        assert server._loop_stall_decide(6.0, 5.0, False) == (True, True)
+        assert faults._loop_stall_decide(6.0, 5.0, False) == (True, True)
 
     def test_stall_decide_one_dump_per_episode(self):
         # A contiguous stall must emit exactly ONE dump: first poll dumps,
         # subsequent polls while still stalled do NOT re-dump.
-        should, latched = server._loop_stall_decide(6.0, 5.0, False)
+        should, latched = faults._loop_stall_decide(6.0, 5.0, False)
         assert should is True and latched is True
         # still stalled, deeper
-        should2, latched2 = server._loop_stall_decide(10.0, 5.0, latched)
+        should2, latched2 = faults._loop_stall_decide(10.0, 5.0, latched)
         assert should2 is False and latched2 is True
         # recovery re-arms so the NEXT episode dumps again
-        should3, latched3 = server._loop_stall_decide(0.5, 5.0, latched2)
+        should3, latched3 = faults._loop_stall_decide(0.5, 5.0, latched2)
         assert should3 is False and latched3 is False
-        should4, _ = server._loop_stall_decide(6.0, 5.0, latched3)
+        should4, _ = faults._loop_stall_decide(6.0, 5.0, latched3)
         assert should4 is True
 
 
 class TestParseFaultDumpPid:
     def test_valid(self):
-        assert server._parse_fault_dump_pid('tofu_faulthandler_1234.log') == 1234
+        assert faults._parse_fault_dump_pid('tofu_faulthandler_1234.log') == 1234
 
     def test_non_numeric_and_foreign(self):
-        assert server._parse_fault_dump_pid('tofu_faulthandler_abc.log') is None
-        assert server._parse_fault_dump_pid('unrelated.log') is None
-        assert server._parse_fault_dump_pid('tofu_faulthandler_.log') is None
+        assert faults._parse_fault_dump_pid('tofu_faulthandler_abc.log') is None
+        assert faults._parse_fault_dump_pid('unrelated.log') is None
+        assert faults._parse_fault_dump_pid('tofu_faulthandler_.log') is None
 
     def test_pid_parse_is_scoped_to_one_prefix_and_strictly_decimal(self):
         prefix = 'tofu_faulthandler_0123456789ab_'
-        assert server._parse_fault_dump_pid(prefix + '845.log', prefix) == 845
-        assert server._parse_fault_dump_pid(
+        assert faults._parse_fault_dump_pid(prefix + '845.log', prefix) == 845
+        assert faults._parse_fault_dump_pid(
             'tofu_faulthandler_ba9876543210_845.log', prefix) is None
-        assert server._parse_fault_dump_pid(prefix + '845.log') is None
+        assert faults._parse_fault_dump_pid(prefix + '845.log') is None
         # int() accepts all of these; none of them is a pid this family wrote.
         # A digit-only namespace would otherwise read as one huge dead pid.
         for core in ('1_234', '+12', ' 12', '123456789012_845'):
-            assert server._parse_fault_dump_pid(
+            assert faults._parse_fault_dump_pid(
                 'tofu_faulthandler_%s.log' % core) is None
 
 
@@ -116,7 +115,7 @@ class TestPruneStaleFaultDumps:
         def fake_alive(pid):
             return pid in (4242, 777)  # 999999 is dead
 
-        removed = server._prune_stale_fault_dumps(
+        removed = faults._prune_stale_fault_dumps(
             directory=str(tmp_path),
             keep_basename='tofu_faulthandler_777.log',
             pid_alive=fake_alive, name_prefix=UNSCOPED)
@@ -148,7 +147,7 @@ class TestPruneStaleFaultDumps:
             for path in (dead, live):
                 path.write_text('x')
 
-            removed = server._prune_stale_fault_dumps(
+            removed = faults._prune_stale_fault_dumps(
                 directory=str(tmp_path), name_prefix=UNSCOPED)
 
             assert removed == 1
@@ -159,7 +158,7 @@ class TestPruneStaleFaultDumps:
 
     def test_prune_no_matches_is_zero(self, tmp_path):
         (tmp_path / 'readme.txt').write_text('x')
-        removed = server._prune_stale_fault_dumps(
+        removed = faults._prune_stale_fault_dumps(
             directory=str(tmp_path), keep_basename='', pid_alive=lambda _p: False,
             name_prefix=UNSCOPED)
         assert removed == 0
@@ -176,7 +175,7 @@ class TestBoundedFaultDumps:
         os.utime(newest, ns=(2, 2))
         os.utime(live, ns=(3, 3))
 
-        removed = server._prune_fault_dump_budget(
+        removed = faults._prune_fault_dump_budget(
             str(tmp_path), name_prefix=UNSCOPED, pid_alive=lambda pid: pid == 103,
             max_dead_files=1, max_dead_bytes=32)
 
@@ -190,11 +189,11 @@ class TestBoundedFaultDumps:
         with open(path, 'w+', buffering=1) as sink:
             sink.write('x' * 33)
             fd = sink.fileno()
-            assert server._trim_fault_sink_if_oversize(
+            assert faults._trim_fault_sink_if_oversize(
                 sink, 32, header='retained\n') is True
             assert sink.fileno() == fd
             assert path.read_text() == 'retained\n'
-            assert server._trim_fault_sink_if_oversize(sink, 32) is False
+            assert faults._trim_fault_sink_if_oversize(sink, 32) is False
 
 
 class TestInstanceScopedFaultDumps:
@@ -305,13 +304,13 @@ class TestInstanceScopedFaultDumps:
 
 class TestPidAlive:
     def test_self_is_alive(self):
-        assert server._pid_alive(os.getpid()) is True
+        assert faults._pid_alive(os.getpid()) is True
 
     def test_bogus_pids(self):
-        assert server._pid_alive(0) is False
-        assert server._pid_alive(-5) is False
+        assert faults._pid_alive(0) is False
+        assert faults._pid_alive(-5) is False
         # An almost-certainly-dead high pid.
-        assert server._pid_alive(4000000000) is False
+        assert faults._pid_alive(4000000000) is False
 
 
 class TestStallPressureContext:
@@ -321,7 +320,7 @@ class TestStallPressureContext:
     rest host-quiet. With the reading inline, the classification is free)."""
 
     def test_real_loadavg_present(self):
-        out = server._stall_pressure_context()
+        out = faults._stall_pressure_context()
         assert 'load1=' in out  # /proc/loadavg is always readable on Linux
 
     def test_cgroup_part_when_pressure_readable(self, monkeypatch):
@@ -329,12 +328,12 @@ class TestStallPressureContext:
         monkeypatch.setattr(cg, 'pressure',
                             lambda: {'limit': 1, 'usage': 1, 'pct': 91.42,
                                      'swap': None})
-        assert 'cgmem=91.4%' in server._stall_pressure_context()
+        assert 'cgmem=91.4%' in faults._stall_pressure_context()
 
     def test_cgroup_part_absent_when_unreadable(self, monkeypatch):
         import lib.cgroup_guard as cg
         monkeypatch.setattr(cg, 'pressure', lambda: None)
-        out = server._stall_pressure_context()
+        out = faults._stall_pressure_context()
         assert 'cgmem' not in out and 'load1=' in out
 
     def test_stall_line_carries_pressure_suffix(self):

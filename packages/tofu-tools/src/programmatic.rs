@@ -218,6 +218,82 @@ pub fn split_batch_limits(remaining: usize, call_ids: &[String]) -> Map<String, 
     limits
 }
 
+/// Open the transient per-program result lane.
+pub fn budget_new(max_bytes: i64) -> Value {
+    let max_bytes = max_bytes.max(0);
+    json!({
+        "maxBytes": max_bytes,
+        "rawBytes": 0,
+        "outputBytes": 0,
+        "remainingBytes": max_bytes,
+        "truncatedResults": 0,
+    })
+}
+
+/// Compute per-call delivery limits for one ordered child batch.
+pub fn budget_begin(state: &Value, call_ids: &[Value]) -> Value {
+    let remaining = state
+        .get("remainingBytes")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0) as usize;
+    let ordered: Vec<String> = call_ids
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_owned))
+        .collect();
+    json!({
+        "limits": split_batch_limits(remaining, &ordered),
+    })
+}
+
+/// Commit one finished batch's totals to the lane.
+pub fn budget_commit(state: &Value, deliveries: &[Value]) -> Value {
+    let remaining = state
+        .get("remainingBytes")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let raw_bytes = state.get("rawBytes").and_then(Value::as_i64).unwrap_or(0);
+    let output_bytes = state
+        .get("outputBytes")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let truncated = state
+        .get("truncatedResults")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let mut raw_delta = 0i64;
+    let mut output_delta = 0i64;
+    let mut truncated_delta = 0i64;
+    for delivery in deliveries {
+        raw_delta += delivery
+            .get("rawBytes")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        output_delta += delivery
+            .get("outputBytes")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        if delivery
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            truncated_delta += 1;
+        }
+    }
+    let consumed = remaining.min(output_delta.max(0));
+    json!({
+        "maxBytes": state.get("maxBytes").cloned().unwrap_or(json!(0)),
+        "rawBytes": raw_bytes + raw_delta,
+        "outputBytes": output_bytes + consumed,
+        "remainingBytes": remaining - consumed,
+        "truncatedResults": truncated + truncated_delta,
+    })
+}
+
 // ── Program Contract ─────────────────────────────────────────────────────
 
 pub fn catalog_search_arguments(args: &[Value]) -> ToolsResult<Vec<Value>> {
@@ -461,6 +537,29 @@ mod tests {
         let (out, trunc) = truncate_utf8("你好世界", 7);
         assert_eq!(out, "你好");
         assert!(trunc);
+    }
+
+    #[test]
+    fn program_budget_splits_and_commits_exact_consumption() {
+        let state = budget_new(7);
+        assert_eq!(state["remainingBytes"], 7);
+        let begin = budget_begin(&state, &[json!("x"), json!("x"), json!("y")]);
+        assert_eq!(begin["limits"]["x"], 4);
+        assert_eq!(begin["limits"]["y"], 3);
+        let committed = budget_commit(
+            &state,
+            &[
+                json!({"rawBytes": 10, "outputBytes": 4, "truncated": true}),
+                json!({"rawBytes": 5, "outputBytes": 3, "truncated": false}),
+            ],
+        );
+        assert_eq!(committed["rawBytes"], 15);
+        assert_eq!(committed["outputBytes"], 7);
+        assert_eq!(committed["remainingBytes"], 0);
+        assert_eq!(committed["truncatedResults"], 1);
+        let again = budget_commit(&committed, &[json!({"outputBytes": 9})]);
+        assert_eq!(again["remainingBytes"], 0);
+        assert_eq!(again["outputBytes"], 7);
     }
 
     #[test]

@@ -520,6 +520,50 @@ pub fn validate_custom_tool_spec(
     }))
 }
 
+/// Validate and normalize a request's complete custom-tool list.
+///
+/// The transport computes `total_bytes` with Python's JSON spelling so the
+/// admission limit keeps its exact meaning; this owner applies the aggregate
+/// count/size/duplicate rules and each tool's individual contract.
+pub fn validate_custom_tool_specs(
+    raw_tools: &[Value],
+    max_tools: i64,
+    total_bytes: i64,
+    max_total_schema_bytes: i64,
+    builtins: &HashSet<String>,
+    allow_sandbox: bool,
+) -> ToolsResult<Value> {
+    if raw_tools.is_empty() {
+        return Err(ToolsError::custom_tool_error(
+            "tools must be a non-empty list",
+        ));
+    }
+    if max_tools > 0 && raw_tools.len() as i64 > max_tools {
+        return Err(ToolsError::custom_tool_error(format!(
+            "too many custom tools ({} > {max_tools})",
+            raw_tools.len()
+        )));
+    }
+    if total_bytes > max_total_schema_bytes {
+        return Err(ToolsError::custom_tool_error(format!(
+            "custom tool schemas too large ({total_bytes} bytes > {max_total_schema_bytes})"
+        )));
+    }
+    let mut parsed = Vec::with_capacity(raw_tools.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for (idx, raw) in raw_tools.iter().enumerate() {
+        let spec = validate_custom_tool_spec(raw, idx, builtins, allow_sandbox)?;
+        let name = spec["name"].as_str().unwrap_or("").to_string();
+        if !seen.insert(name.clone()) {
+            return Err(ToolsError::custom_tool_error(format!(
+                "duplicate custom tool name {name:?}"
+            )));
+        }
+        parsed.push(spec);
+    }
+    Ok(json!({"tools": parsed}))
+}
+
 // ── Plugin Allow-list Parser (`registry/_plugins.py`) ────────────────────
 
 fn plugin_sep_re() -> &'static Regex {

@@ -3478,3 +3478,42 @@ defenses).
 `test_read_files_batch_ranges.py`, `test_workspace_lease*.py` and
 `test_rust_vertical_cutover*.py`; remaining Python in the four modules is
 transport/OS/durable-state glue named above.
+
+## Phase 5 leaf: tools bridge retirement (Wave 29)
+
+**Problem:** after the registry/gateway/artifact cutover, `lib/tools` still held
+small duplicated policy owners beside their Rust equivalents: contract
+declaration tables, the retained-agent schemas, Hope queue validation/refusal,
+program-result budget arithmetic, the private compiled-JavaScript cache, the
+interruption-observation rule, and the capability-search vocabulary. Each was
+cold-path logic whose Rust owner already existed or could be added without
+moving Python object models or live subprocess ownership.
+
+**Decision:** those owners now live in `packages/tofu-tools`:
+`contracts::contract_tables`, `retained_agents`, `hope_queue`, the
+`programmatic` budget operations, `javascript_cache`, `effect_interruption`,
+`validate_custom_tool_specs`, and `discovery::capability_search_concepts`.
+Python keeps transport/OS glue only: file reads, `Popen`/threads, Wasmtime
+objects, tokenizer callbacks, task-dict identity, and the pinned-helper CLI
+argument/file walk. The Hope helper is still a frozen stdlib-shaped script, but
+its policy decisions cross the same JSON-lines bridge as the rest of the tool
+surface; the launcher bakes the repo root into the pinned launch.
+
+**Alternatives rejected:** keeping a second Python table/validator (drift and
+two admission truths), moving live subprocesses or Wasmtime handles into the
+daemon (breaks caller-owned descriptors and exception locality), and replacing
+the pinned helper with an unfrozen import of `lib` (a later checkout could
+change the guard under a running shell).
+
+**Verification:** `cargo test --locked --offline` in `packages/tofu-tools`
+(56 passed after the cache addition; see the lane commits for each increment),
+`tests/tools/test_custom_tool_isolation.py` (60 passed),
+`tests/tools/test_hope_queue_policy.py` and
+`tests/project_mod/test_hope_queue_command_guard.py` (19 passed),
+`tests/tools/test_javascript_compiled_module.py` (7 passed),
+`tests/tools/test_canonical_tool_result_pipeline.py` (25 passed),
+`tests/tools/test_tool_inventory.py` plus
+`test_tool_registry_write_partition_ssot.py` (68 passed), retained-agent and
+provider-schema suites (54 passed), and the interruption-receipt suite (18
+unit cases passed before its storage fixture required the compiled
+`tofu-sql-authority` binary, which this checkout does not provide).

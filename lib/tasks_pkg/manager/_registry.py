@@ -221,44 +221,32 @@ def _create_chat_task(
             'userId': owner_user_id,
         },
     )
+    initial = _rust_bridge.call(
+        'manager.build_initial_task_fields',
+        {
+            'conv_id': conv_id,
+            'owner_user_id': owner_user_id,
+            'tenant_id': principal.tenant_id or '',
+            'config': {
+                key: config[key]
+                for key in (
+                    'assistantMsgId', '_turnId', '_attemptId', '_turnActor',
+                    '_turnKind', 'checkpointImages',
+                )
+                if key in config
+            },
+            'last_user_query': last_user_query,
+            'msg_count': len(messages or []),
+            'require_durable_cancellation': bool(require_durable_cancellation),
+            't_created_monotonic': time.monotonic(),
+        },
+        sanitize=True)
+    task.update(initial['task_fields'])
     task.update({
-        'convId': conv_id, 'messages': messages, 'config': config,
-        '_userId': owner_user_id,
-        '_tenant_id': principal.tenant_id or '',
-        '_profileScope': str(owner_user_id),
+        'messages': messages, 'config': config,
         '_automationStartContext': automation_context,
-        '_assistantMsgId': (config or {}).get('assistantMsgId') or '',
-        # Conversation lifecycle identity. Executor task ids remain plumbing;
-        # public state is addressed only by this stable turn / attempt pair.
-        '_turnId': (config or {}).get('_turnId') or '',
-        '_attemptId': (config or {}).get('_attemptId') or '',
-        '_turnActor': (config or {}).get('_turnActor') or 'assistant',
-        '_turnKind': (config or {}).get('_turnKind') or 'reply',
-        # Keep TaskRuntime's lifecycle truth: registration/binding is pending;
-        # the physical agent worker owns the transition to running.
-        'status': 'pending',
-        'content': '', 'thinking': '', 'error': None,
-        'aborted': False, 'toolRounds': [],
         'content_lock': threading.Lock(),
-
-        # MCP image originals are persisted immediately; only bounded refs are
-        # retained here and projected with the authoritative assistant Turn.
-        '_mcpImages': list((config or {}).get('checkpointImages') or []),
-        '_mcpImageBytes': sum(
-            max(0, int(float(item.get('sizeKB') or 0) * 1024))
-            for item in ((config or {}).get('checkpointImages') or [])
-            if isinstance(item, dict)
-        ),
         '_mcpMediaLock': threading.Lock(),
-        '_contentEpoch': 0,
-        'finishReason': None, 'usage': None, 'toolSummary': None,
-        'phase': None,                # current phase for polling fallback
-        # Monotonic creation anchor (route thread) for run_task's queue-wait
-        #   line; a duration never subtracts wall-clock readings.
-        '_t_created_monotonic': time.monotonic(),
-        'lastUserQuery': last_user_query,
-        '_initial_msg_count': len(messages or []),  # cross-talk detection
-        '_premature_retry_count_phase': 0,
         # '_force_rotate_pair' is set transiently by analyse_stream_result
         # and consumed (cleared) by stream_llm_response on the next call.
     })
@@ -343,10 +331,22 @@ def _create_chat_task(
             _offering = (_route_group.candidates[0].offering
                          if _selection.model is None else {})
             _offering_model = _offering.get('model') or {}
-            task['model'] = (
-                _selection.model.model_id if _selection.model is not None
-                else _offering_model.get('model_id') or _offering.get('pending_model_id')
-                or _selection.provider_offering.offering_id)
+            task['model'] = str(_rust_bridge.call(
+                'manager.resolve_routed_model_id',
+                {
+                    'selection_model_id': (
+                        _selection.model.model_id
+                        if _selection.model is not None else ''),
+                    'first_candidate_offering': {
+                        'model': {'model_id': _offering_model.get('model_id')},
+                        'pending_model_id': _offering.get('pending_model_id'),
+                    },
+                    'provider_offering_id': (
+                        _selection.provider_offering.offering_id
+                        if _selection.provider_offering is not None else ''),
+                },
+                sanitize=True,
+            ))
             task['config']['model'] = task['model']
             from lib.agent_core.execution_session import (
                 bind_model_route,

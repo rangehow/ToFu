@@ -246,7 +246,7 @@ pub fn gateway_tool_schemas(
         out.push(search_tools_schema());
     }
     if inc_exec || include_program_action {
-        out.push(execute_schema(include_program_action));
+        out.push(execute_tools_schema(include_program_action));
     }
     out
 }
@@ -1867,5 +1867,33 @@ mod tests {
         assert_eq!(res["isolations"].as_array().unwrap().len(), 2);
         // MFJS error check should pass cleanly on projected parameters
         assert_eq!(wire_tool_schema_error(&out[0], true), "");
+    }
+
+    #[test]
+    fn gateway_schemas_use_the_stable_execute_tools_name() {
+        let names = |tools: Vec<Value>| -> Vec<String> {
+            tools
+                .iter()
+                .map(|tool| {
+                    tool["function"]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(
+            names(gateway_tool_schemas(true, Some(true), false)),
+            vec!["search_tools", "execute_tools"]
+        );
+        assert_eq!(
+            names(gateway_tool_schemas(true, Some(false), false)),
+            vec!["search_tools"]
+        );
+        assert_eq!(
+            names(gateway_tool_schemas(false, None, true)),
+            vec!["execute_tools"]
+        );
+        assert_eq!(execute_schema(false)["function"]["name"], "execute");
     }
 }

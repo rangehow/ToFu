@@ -1602,6 +1602,109 @@ pub fn classified_to_value(c: &ClassifiedHttpError) -> Value {
     })
 }
 
+/// Format a floating-point value using Python's `{val:g}` specifier (6 sig digits).
+pub fn format_python_g(v: f64) -> String {
+    if v.is_nan() {
+        return "nan".to_owned();
+    }
+    if v.is_infinite() {
+        return if v.is_sign_negative() {
+            "-inf".to_owned()
+        } else {
+            "inf".to_owned()
+        };
+    }
+    if v == 0.0 {
+        return if v.is_sign_negative() {
+            "-0".to_owned()
+        } else {
+            "0".to_owned()
+        };
+    }
+    let neg = v.is_sign_negative();
+    let sign = if neg { "-" } else { "" };
+    let sci = format!("{:.5e}", v.abs());
+    let Some((mant, exp_str)) = sci.split_once('e') else {
+        return format!("{v}");
+    };
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let digits_all: String = mant.chars().filter(|&c| c != '.').collect();
+    let trimmed = digits_all.trim_end_matches('0');
+    let digits = if trimmed.is_empty() { "0" } else { trimmed };
+
+    if !(-4..6).contains(&exp) {
+        let exp_sign = if exp < 0 { '-' } else { '+' };
+        let exp_abs = exp.unsigned_abs();
+        if digits.len() == 1 {
+            format!("{sign}{digits}e{exp_sign}{exp_abs:02}")
+        } else {
+            format!(
+                "{sign}{}.{}e{exp_sign}{exp_abs:02}",
+                &digits[..1],
+                &digits[1..]
+            )
+        }
+    } else if exp < 0 {
+        let zeros = "0".repeat((-exp - 1) as usize);
+        format!("{sign}0.{zeros}{digits}")
+    } else {
+        let int_digits = (exp + 1) as usize;
+        if digits.len() <= int_digits {
+            let zeros = "0".repeat(int_digits - digits.len());
+            format!("{sign}{digits}{zeros}")
+        } else {
+            format!("{sign}{}.{}", &digits[..int_digits], &digits[int_digits..])
+        }
+    }
+}
+
+/// Build the sanitized base URL, error kind, and message for `RequestTransportError`.
+pub fn format_transport_message(
+    failure_stage: &str,
+    reason: &str,
+    base_url: &str,
+    timeout_seconds: Option<f64>,
+    request_bytes: Option<i64>,
+) -> Value {
+    let sanitized_url = sanitize_transport_base_url(base_url);
+    let error_kind = if reason == "timeout" {
+        "timeout"
+    } else {
+        "network"
+    };
+    let label = match failure_stage {
+        "upload" => "Request upload",
+        "read" => "Response read",
+        "pool" => "Local connection pool wait",
+        "tls" => "TLS handshake",
+        "connection" => "Transport connection",
+        _ => "Request transport",
+    };
+    let mut message = String::from(label);
+    message.push_str(if reason == "timeout" {
+        " timed out"
+    } else {
+        " failed"
+    });
+    if let Some(ts) = timeout_seconds {
+        message.push_str(&format!(" (timeout budget: {}s)", format_python_g(ts)));
+    }
+    if let Some(bytes) = request_bytes {
+        message.push_str(&format!("; request body: {bytes} bytes"));
+    }
+    if !sanitized_url.is_empty() {
+        message.push_str(&format!("; endpoint: {sanitized_url}"));
+    }
+    if reason != "timeout" {
+        message.push_str(&format!("; reason: {reason}"));
+    }
+    json!({
+        "base_url": sanitized_url,
+        "error_kind": error_kind,
+        "message": message,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

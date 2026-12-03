@@ -1889,6 +1889,23 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> RpcResult
         }
         "manager.fold_recovery_rows" => crate::wave4_manager::rpc_fold_recovery_rows(payload),
 
+        // Wave 24: durable registry/event/delivery planners.
+        "manager.plan_readopt" => Ok(crate::manager_events::plan_readopt(payload)),
+        "manager.plan_withheld_event" => Ok(crate::manager_events::plan_withheld_event(payload)),
+        "manager.plan_terminal_event_outcome" => {
+            Ok(crate::manager_events::plan_terminal_event_outcome(payload))
+        }
+        "manager.plan_heavy_task_release" => {
+            Ok(crate::manager_events::plan_heavy_task_release(payload))
+        }
+        "manager.plan_terminal_tool_release" => {
+            Ok(crate::manager_events::plan_terminal_tool_release(payload))
+        }
+        "manager.plan_delivery_submit" => Ok(crate::manager_events::plan_delivery_submit(payload)),
+        "manager.plan_delivery_run" => Ok(crate::manager_events::plan_delivery_run(payload)),
+        "event_log.plan_prune_page" => Ok(crate::manager_events::plan_prune_page(payload)),
+        "event_log.plan_retention_next" => Ok(crate::manager_events::plan_retention_next(payload)),
+
         other => Err(RpcError::value_error(format!(
             "unknown tofu-tasks-handlers operation: {other}"
         ))),

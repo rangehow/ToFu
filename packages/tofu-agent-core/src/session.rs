@@ -434,6 +434,50 @@ pub fn execution_outcome_for_task(
     "completed"
 }
 
+/// Cancel overdue non-terminal sessions in-place and return cancelled session kinds.
+pub fn reconcile_overdue_sessions(
+    sessions: &mut HashMap<u64, SessionState>,
+    handles: &[u64],
+    now_monotonic: f64,
+) -> Value {
+    let mut cancelled_kinds = Vec::new();
+    for &h in handles {
+        let Some(s) = sessions.get_mut(&h) else {
+            continue;
+        };
+        let Some(deadline) = s.deadline_monotonic else {
+            continue;
+        };
+        if deadline > now_monotonic || s.terminal_receipt.is_some() {
+            continue;
+        }
+        if s.request_cancel("execution_deadline_exceeded") {
+            cancelled_kinds.push(s.kind.clone());
+        }
+    }
+    json!({
+        "overdue": cancelled_kinds.len(),
+        "cancelled_kinds": cancelled_kinds,
+    })
+}
+
+/// Collect bounded active execution session snapshots in one call.
+pub fn active_session_snapshots(
+    sessions: &HashMap<u64, SessionState>,
+    handles: &[u64],
+    limit: i64,
+    now_monotonic: f64,
+) -> Value {
+    let bounded_limit = limit.clamp(1, 1024) as usize;
+    let mut out = Vec::with_capacity(handles.len().min(bounded_limit));
+    for &h in handles.iter().take(bounded_limit) {
+        if let Some(s) = sessions.get(&h) {
+            out.push(s.snapshot(now_monotonic));
+        }
+    }
+    Value::Array(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

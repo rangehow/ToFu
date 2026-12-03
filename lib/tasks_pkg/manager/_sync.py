@@ -33,6 +33,7 @@ from lib.tasks_pkg.manager._persist import (
     terminal_state_log_summary,
 )
 from lib.tasks_pkg.manager.runtime import chat_task_runtime
+from lib.tasks_pkg.segments import _rust_bridge
 from lib.tasks_pkg.segments._types import LIVE_ROUND_STATUSES
 
 
@@ -118,20 +119,40 @@ def checkpoint_task_partial(task: dict, force: bool = False, *, sampled: bool = 
     event/interaction/terminal barriers retain their own owner.
     """
     content, thinking, content_epoch = snapshot_task_text(task)
-    if (
-        not content
-        and not thinking
-        and not force
-        and not _has_inflight_round(task)
-    ):
+    todo_state = None
+    if task.get("_todoState"):
+        from lib.tools.todo import public_todo_state
+        todo_state = public_todo_state(task["_todoState"])
+    from lib.tasks_pkg.event_delivery import delivery_lane_for
+    lane = delivery_lane_for(task)
+    plan = _rust_bridge.call(
+        "manager.plan_partial_checkpoint",
+        {
+            "has_content": bool(content),
+            "has_thinking": bool(thinking),
+            "force": bool(force),
+            "has_inflight_round": _has_inflight_round(task),
+            "sampled": bool(sampled),
+            "is_conversation_attempt": is_conversation_attempt(task),
+            "content_epoch": content_epoch,
+            "turn_id": task.get("_turnId") or "",
+            "attempt_id": task.get("_attemptId") or "",
+            "model": task.get("model"),
+            "preset": task.get("preset"),
+            "thinking_depth": task.get("thinkingDepth"),
+            "todo_state": todo_state,
+            "has_lane": lane is not None,
+        },
+        sanitize=True,
+    )
+    if plan["action"] == "skip_empty":
         return None
 
     task_id = str(task.get("id") or "")
     conversation_id = str(task.get("convId") or "")
     merged_tool_rounds = _merge_tool_rounds(task)
     refresh_segment_mirror(task, merged_tool_rounds)
-
-    if sampled and is_conversation_attempt(task):
+    if plan["action"] == "mirror_only":
         return None
 
     checkpoint_owned = True
@@ -142,22 +163,7 @@ def checkpoint_task_partial(task: dict, force: bool = False, *, sampled: bool = 
             # Settled rounds keep their text: each checkpoint encodes live rows.
             else json_array_text(merged_tool_rounds)
         )
-        metadata = {"contentEpoch": content_epoch}
-        if is_conversation_attempt(task):
-            metadata.update(
-                {
-                    "turnId": task.get("_turnId") or "",
-                    "attemptId": task.get("_attemptId") or "",
-                }
-            )
-        for key in ("model", "preset", "thinkingDepth"):
-            if task.get(key):
-                metadata[key] = task[key]
-        if task.get("_todoState"):
-            from lib.tools.todo import public_todo_state
-
-            metadata["todoState"] = public_todo_state(task["_todoState"])
-
+        metadata = dict(plan["metadata"])
         segments_json = _task_result_segments_json(task)
         error_json = (
             _error_to_json(task["error"])
@@ -170,9 +176,7 @@ def checkpoint_task_partial(task: dict, force: bool = False, *, sampled: bool = 
             meta_json=json.dumps(metadata, ensure_ascii=False),
             segments_json=segments_json,
         )
-        from lib.tasks_pkg.event_delivery import delivery_lane_for
-        lane = delivery_lane_for(task)
-        if lane is not None and force and not sampled:
+        if plan["delivery_mode"] == "fenced_lane":
             # Recovery boundaries keep their durability fence. Only sampled
             # checkpoints may lag execution.
             from lib.tasks_pkg.event_delivery import flush_task_events
@@ -197,7 +201,7 @@ def checkpoint_task_partial(task: dict, force: bool = False, *, sampled: bool = 
         logger.debug(
             "[Checkpoint %s] %s executor state: content=%d thinking=%d",
             task_log_tag(task_id),
-            "Queued" if lane is not None and not (force and not sampled) else "Saved",
+            plan["log_verb"],
             len(content),
             len(thinking),
         )

@@ -93,7 +93,7 @@ class QuotaWatch:
         self._deliveries: dict[tuple[str, int, int], dict] = {}
 
     def _ensure_handle_locked(self) -> int:
-        gen = _bridge.daemon_generation()
+        gen = _bridge.live_generation()
         if self._handle is None or self._gen != gen:
             res = _bridge.call('quota_watch_create', {
                 'has_scheduler': self._schedule is not None,

@@ -89,6 +89,78 @@ Distributed mode uses explicit
 external PostgreSQL authority, while Redis carries only ephemeral leases and
 wake hints. `lib/process_roles.py` is the single lifecycle ownership table.
 
+### Rust-only server composition (`tofu-server`)
+
+**Problem:** the HTTP surface is claimed by `packages/tofu-front-rs/host` and
+the domain owners are Rust crates, but the production entrypoint is still
+`server.py` plus `routes/`. A Rust front that silently proxies to Python cannot
+be used to judge cutover readiness, and a Rust binary that quietly spawns a
+Python worker is the same hidden fallback in a different place.
+
+**Decision:** `packages/tofu-server` is the standalone composition crate
+(`#![forbid(unsafe_code)]`, own workspace/lockfile, binary `tofu-server`). It
+builds one process from the existing owners:
+
+```text
+tofu-server
+  ├─ tofu-front-host      HTTP transport, auth gate, native routes, conversation SSE
+  ├─ tofu-storage-client  one loopback storage.v2 client shared by auth/SSE/routes
+  ├─ tofu-front-push      in-process PushHub for native wake hints
+  ├─ lifecycle            starting → ready → draining → stopped (monotonic)
+  ├─ manager port         explicit external-supervisor boundary
+  ├─ engine port          tofu-core-rs evidence-only boundary
+  └─ execution port       explicit fail-closed resident-execution boundary
+```
+
+`tofu-server serve` binds `TOFU_FRONT_LISTEN` (ephemeral `:0` is valid) and runs
+the front host in `standalone` mode. `tofu-server check` composes the same graph
+without binding and prints the boot report JSON. A named
+`TOFU_FRONT_UPSTREAM` is a typed configuration error: the binary never proxies
+to the retained application, and an unclaimed path is a local `404` (RFC 7807
+on `/api/v4/*`) rather than a gateway request. With
+`TOFU_STORAGE_CONNECTION_FILE` present, the one storage client backs credential
+validation, conversation SSE and native routes; without it, health/static still
+serve and every storage route fails closed with `503 database_unavailable`. No
+fallback store, proxy or child process is opened.
+
+Resident task/agent execution is **not** silently emulated. `ExecutionPort` is
+the explicit boundary; its default `UnavailableExecution` reports
+`execution_host_unavailable` and the host request gate refuses the known
+start/steer/abort surface after authentication and before native routing.
+`tofu-core-rs` remains an evidence-only prototype, so the resident Python
+execution host stays the owner and the refusal says so. `/api/push` keeps only
+the in-process wake hub: the WS socket door needs the Python
+`tofu.push-bridge/v1`, so a configured `TOFU_PUSH_SECRET` is refused instead of
+being ignored. Restart/rollback remains with the external `tofu-manager`
+supervisor; the process reports `restartSupported: false` instead of acquiring
+manager duties it does not implement.
+
+**Alternatives considered:** proxying unclaimed paths to `server.py` keeps
+behavior but preserves the Python backend and makes the composition untestable
+as Rust-only; spawning the Python execution host from `tofu-server` hides the
+same fallback behind a child process; treating `tofu-core-rs` as production
+execution would claim a capability the evidence crate explicitly does not have.
+All three are rejected: the binary reports and refuses the gap.
+
+**Explicit gaps (not claimed by this entrypoint):**
+
+- resident multi-round task/agent execution, live steers, background commands,
+  scheduler/timer triggers and channel outbox delivery (Python execution host);
+- the WS `/api/push` socket door and its Python publish bridge;
+- manager-owned restart commit points, rollback, known-good retention and
+  resident-process replacement (`tofu-manager`);
+- starting the durable storage authority itself: `TOFU_STORAGE_CONNECTION_FILE`
+  must point at a live loopback authority (the composition never opens a
+  fallback store or spawns one);
+- TLS termination and the production process-selection decision (`server.py`
+  remains the live entrypoint until these gates pass).
+
+**Verification:** `cd packages/tofu-server && cargo test --locked --offline`
+(unit tests plus black-box tests that start the binary on an ephemeral port,
+assert a native endpoint, local `404`, typed `503 execution_host_unavailable`,
+an empty `/proc/<pid>/task/*/children`, and no `libpython` mapping), and
+`cargo clippy --locked --offline --all-targets -- -D warnings`.
+
 ## Multi-agent execution and scaling boundaries
 
 **Problem:** a Coordinator can dispatch independent conversations, and each

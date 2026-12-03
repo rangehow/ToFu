@@ -64,6 +64,15 @@ pub fn retry_reason_keys_map() -> BTreeMap<String, String> {
         .collect()
 }
 
+pub fn constants_json() -> Value {
+    json!({
+        "gateway_retry_token": GATEWAY_RETRY_TOKEN,
+        "route_unavailable_reason_prefix": ROUTE_UNAVAILABLE_REASON_PREFIX,
+        "retry_reason_keys": retry_reason_keys_map(),
+        "cooldown_wait_reason_tokens": COOLDOWN_WAIT_REASON_TOKENS,
+    })
+}
+
 pub fn cooldown_wait_label(causes: &BTreeSet<String>) -> (&'static str, i64) {
     if causes.contains("quota") {
         return ("Subscription quota reached", 429);

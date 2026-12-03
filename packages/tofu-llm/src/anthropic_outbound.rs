@@ -338,9 +338,16 @@ pub fn build_assistant_blocks(
     replay_unsigned_reasoning: bool,
     wire_ids: &Map<String, Value>,
     parsed_inputs: Option<&[Value]>,
+    skip_appended_arg_parse: bool,
 ) -> Result<Value, RpcError> {
     let Some(msg_obj) = msg.as_object() else {
-        return Ok(json!({"blocks": [], "omitted_native_count": 0, "warnings": []}));
+        return Ok(json!({
+            "blocks": [],
+            "omitted_native_count": 0,
+            "warnings": [],
+            "replayed_call_ids": [],
+            "appended_tool_call_indices": [],
+        }));
     };
     let tool_calls = msg_obj
         .get("tool_calls")
@@ -353,6 +360,9 @@ pub fn build_assistant_blocks(
             if !pre.is_null() {
                 return Ok(pre.clone());
             }
+        }
+        if skip_appended_arg_parse {
+            return Ok(Value::Object(Map::new()));
         }
         let default_args = Value::String("{}".to_owned());
         let raw = args_val.unwrap_or(&default_args);
@@ -383,17 +393,19 @@ pub fn build_assistant_blocks(
             .collect();
         let omitted_native_count = total_dict_count.saturating_sub(blocks.len());
 
-        let replayed_call_ids: HashSet<Value> = blocks
-            .iter()
-            .filter_map(Value::as_object)
-            .filter(|b| {
-                matches!(
-                    b.get("type").and_then(Value::as_str),
-                    Some("tool_use" | "server_tool_use")
-                )
-            })
-            .map(|b| b.get("id").cloned().unwrap_or(Value::Null))
-            .collect();
+        let mut replayed_call_ids: HashSet<Value> = HashSet::new();
+        let mut replayed_list: Vec<Value> = Vec::new();
+        for b in blocks.iter().filter_map(Value::as_object) {
+            if matches!(
+                b.get("type").and_then(Value::as_str),
+                Some("tool_use" | "server_tool_use")
+            ) {
+                let id_val = b.get("id").cloned().unwrap_or(Value::Null);
+                if replayed_call_ids.insert(id_val.clone()) {
+                    replayed_list.push(id_val);
+                }
+            }
+        }
 
         for block in &mut blocks {
             if let Some(obj) = block.as_object_mut() {
@@ -407,6 +419,7 @@ pub fn build_assistant_blocks(
             }
         }
 
+        let mut appended_tool_call_indices: Vec<usize> = Vec::new();
         for (tc_idx, tc) in tool_calls.iter().enumerate() {
             let Some(tc_obj) = tc.as_object() else {
                 continue;
@@ -422,6 +435,7 @@ pub fn build_assistant_blocks(
                 .cloned()
                 .unwrap_or_else(|| Value::String(String::new()));
             let input = resolve_input(tc_idx, fn_obj.and_then(|f| f.get("arguments")))?;
+            appended_tool_call_indices.push(tc_idx);
             blocks.push(json!({
                 "type": "tool_use",
                 "id": wire_id_for(wire_ids, raw_id),
@@ -442,6 +456,8 @@ pub fn build_assistant_blocks(
             "blocks": blocks,
             "omitted_native_count": omitted_native_count,
             "warnings": [],
+            "replayed_call_ids": replayed_list,
+            "appended_tool_call_indices": appended_tool_call_indices,
         }));
     }
 
@@ -485,6 +501,7 @@ pub fn build_assistant_blocks(
     let (content_blocks, warnings) = convert_content_blocks(&content_val);
     blocks.extend(content_blocks);
 
+    let mut appended_tool_call_indices: Vec<usize> = Vec::new();
     for (tc_idx, tc) in tool_calls.iter().enumerate() {
         let tc_obj = tc.as_object();
         let fn_obj = tc_obj
@@ -499,6 +516,7 @@ pub fn build_assistant_blocks(
             .cloned()
             .unwrap_or_else(|| Value::String(String::new()));
         let input = resolve_input(tc_idx, fn_obj.and_then(|f| f.get("arguments")))?;
+        appended_tool_call_indices.push(tc_idx);
         blocks.push(json!({
             "type": "tool_use",
             "id": wire_id_for(wire_ids, raw_id),
@@ -520,6 +538,8 @@ pub fn build_assistant_blocks(
         "blocks": blocks,
         "omitted_native_count": 0,
         "warnings": warnings,
+        "replayed_call_ids": [],
+        "appended_tool_call_indices": appended_tool_call_indices,
     }))
 }
 
@@ -710,4 +730,215 @@ pub fn build_anthropic_envelope(body: &Value, stops: Option<&Value>) -> Result<V
     }
 
     Ok(Value::Object(out))
+}
+
+/// Resumed conversion report over `source_messages[start..]` for Anthropic
+/// (`lib/llm/anthropic_outbound/_to_anthropic.py::_resumed_report`).
+pub fn anthropic_out_resumed_report(
+    source_messages: &[Value],
+    start: usize,
+    resumed_omitted: usize,
+    resumed_losses: &[(String, usize)],
+    replay_unsigned_reasoning: bool,
+) -> Result<Value, RpcError> {
+    let mut omitted = resumed_omitted;
+    let mut losses: Vec<(String, usize)> = resumed_losses.to_vec();
+    let mut omitted_by_row: Vec<usize> = Vec::new();
+    let mut losses_by_row: Vec<Vec<(String, usize)>> = Vec::new();
+    let empty_types: HashSet<String> = HashSet::new();
+
+    let limit = conversion::REPORT_COUNT_LIMIT.max(0) as usize;
+    for msg in source_messages.iter().skip(start) {
+        if let Some(mobj) = msg.as_object() {
+            if conversion::reasoning_omitted(mobj, "anthropic", false, replay_unsigned_reasoning) {
+                omitted = (omitted + 1).min(limit);
+            }
+        }
+        omitted_by_row.push(omitted);
+    }
+
+    for msg in source_messages.iter().skip(start) {
+        if let Some(mobj) = msg.as_object() {
+            let codes = conversion::message_losses(mobj, "anthropic", false, &empty_types)?;
+            for code in codes {
+                if let Some((_, count)) = losses.iter_mut().find(|(k, _)| *k == code) {
+                    *count = (*count + 1).min(limit);
+                } else {
+                    losses.push((code, 1));
+                }
+            }
+        }
+        losses_by_row.push(losses.clone());
+    }
+
+    let mut report = Map::new();
+    if omitted > 0 {
+        report.insert("optional_reasoning_omitted".to_owned(), json!(omitted));
+    }
+    for (k, v) in &losses {
+        report.insert(k.clone(), json!(*v));
+    }
+
+    let losses_by_row_json: Vec<Value> = losses_by_row
+        .into_iter()
+        .map(|row| Value::Array(row.into_iter().map(|(k, v)| json!([k, v])).collect()))
+        .collect();
+
+    Ok(json!({
+        "report": Value::Object(report),
+        "omitted_by_row": omitted_by_row,
+        "losses_by_row": losses_by_row_json,
+    }))
+}
+
+/// Convert an unsettled slice of canonical OpenAI messages into Anthropic
+/// `system_blocks` + `messages` (batching consecutive `tool` rows into a
+/// single `user` turn, preserving open-batch continuity, and collecting
+/// lineage emissions & warnings).
+#[allow(clippy::too_many_arguments)]
+pub fn anthropic_out_convert_unsettled_slice(
+    messages: &[Value],
+    start_index: usize,
+    initial_system_len: usize,
+    initial_message_len: usize,
+    initial_open_batch: Option<&[Value]>,
+    replay_unsigned_reasoning: bool,
+    wire_ids: &Map<String, Value>,
+) -> Result<Value, RpcError> {
+    let mut system_blocks: Vec<Value> = Vec::new();
+    let mut out_messages: Vec<Value> = Vec::new();
+    let mut open_batch: Option<Vec<Value>> = initial_open_batch.map(|b| b.to_vec());
+    let mut lineage_emits: Vec<Value> = Vec::new();
+    let mut mime_warnings: Vec<(String, String)> = Vec::new();
+    let mut omitted_native_counts: Vec<usize> = Vec::new();
+    let mut ghost_assistant_count: usize = 0;
+    let mut empty_user_count: usize = 0;
+
+    let flush_open_batch = |batch_opt: &mut Option<Vec<Value>>, msgs: &mut Vec<Value>| {
+        if let Some(batch) = batch_opt.take() {
+            msgs.push(json!({"role": "user", "content": batch}));
+        }
+    };
+
+    let mut cur_sys_offset = initial_system_len;
+    let cur_msg_offset = initial_message_len;
+
+    for (rel_idx, msg) in messages.iter().enumerate() {
+        let source_index = start_index + rel_idx;
+        let Some(msg_obj) = msg.as_object() else {
+            continue;
+        };
+        let role = msg_obj.get("role").and_then(Value::as_str).unwrap_or("");
+        match role {
+            "system" | "developer" => {
+                let content_val = msg_obj
+                    .get("content")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .unwrap_or_else(|| Value::String(String::new()));
+                let (blocks, warns) = convert_content_blocks(&content_val);
+                mime_warnings.extend(warns);
+                let block_len = blocks.len();
+                lineage_emits.push(json!({
+                    "source_index": source_index,
+                    "region": "system",
+                    "part_offset": cur_sys_offset,
+                    "blocks": blocks,
+                }));
+                cur_sys_offset += block_len;
+                system_blocks.extend(blocks);
+            }
+            "tool" => {
+                let raw_id = msg_obj
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let wid = wire_id_for(wire_ids, raw_id);
+                let (block, warns) = tool_result_block(msg, &wid);
+                mime_warnings.extend(warns);
+                match &mut open_batch {
+                    Some(batch) => batch.push(block),
+                    None => open_batch = Some(vec![block]),
+                }
+            }
+            "assistant" => {
+                flush_open_batch(&mut open_batch, &mut out_messages);
+                let res =
+                    build_assistant_blocks(msg, replay_unsigned_reasoning, wire_ids, None, false)?;
+                if let Some(omitted) = res.get("omitted_native_count").and_then(Value::as_u64) {
+                    if omitted > 0 {
+                        omitted_native_counts.push(omitted as usize);
+                    }
+                }
+                if let Some(warns) = res.get("warnings").and_then(Value::as_array) {
+                    for w in warns {
+                        if let Some(pair) = w.as_array() {
+                            if pair.len() == 2 {
+                                if let (Some(a), Some(b)) = (pair[0].as_str(), pair[1].as_str()) {
+                                    mime_warnings.push((a.to_owned(), b.to_owned()));
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut blocks = res
+                    .get("blocks")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if blocks.is_empty() {
+                    ghost_assistant_count += 1;
+                    blocks.push(json!({"type": "text", "text": "[empty response]"}));
+                }
+                let msg_pos = cur_msg_offset + out_messages.len();
+                lineage_emits.push(json!({
+                    "source_index": source_index,
+                    "region": "messages",
+                    "message_index": msg_pos,
+                    "blocks": blocks,
+                }));
+                out_messages.push(json!({"role": "assistant", "content": blocks}));
+            }
+            "user" => {
+                flush_open_batch(&mut open_batch, &mut out_messages);
+                let content_val = msg_obj
+                    .get("content")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .unwrap_or_else(|| Value::String(String::new()));
+                let (mut blocks, warns) = convert_content_blocks(&content_val);
+                mime_warnings.extend(warns);
+                if blocks.is_empty() {
+                    empty_user_count += 1;
+                    blocks.push(json!({"type": "text", "text": "[empty message]"}));
+                }
+                let msg_pos = cur_msg_offset + out_messages.len();
+                lineage_emits.push(json!({
+                    "source_index": source_index,
+                    "region": "messages",
+                    "message_index": msg_pos,
+                    "blocks": blocks,
+                }));
+                out_messages.push(json!({"role": "user", "content": blocks}));
+            }
+            _ => {}
+        }
+    }
+    flush_open_batch(&mut open_batch, &mut out_messages);
+    let _ = cur_msg_offset;
+
+    let mime_warnings_json: Vec<Value> = mime_warnings
+        .into_iter()
+        .map(|(a, b)| json!([a, b]))
+        .collect();
+
+    Ok(json!({
+        "system_blocks": system_blocks,
+        "messages": out_messages,
+        "lineage_emits": lineage_emits,
+        "mime_warnings": mime_warnings_json,
+        "omitted_native_counts": omitted_native_counts,
+        "ghost_assistant_count": ghost_assistant_count,
+        "empty_user_count": empty_user_count,
+    }))
 }

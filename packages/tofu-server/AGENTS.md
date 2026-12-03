@@ -1,0 +1,49 @@
+# `tofu-server` — Rust-only composition
+
+## Scope
+
+One process that mounts the existing Rust owners without a Python backend:
+HTTP transport/auth/native routes/SSE from `tofu-front-host`, one loopback
+storage.v2 client from `tofu-storage-client`, the in-process push wake hub from
+`tofu-front-push`, monotonic process lifecycle, and explicit manager/engine/
+execution ports. Entry points: `compose` (`src/composition.rs`),
+`run_serve`/`run_check` (`src/server.rs`). The binary is
+`src/bin/tofu_server.rs`.
+
+`docs/ARCHITECTURE.md`, "Rust-only server composition (`tofu-server`)", owns the
+decision and the gap list. Do not duplicate route tables here; routes remain
+owned by `packages/tofu-front-rs/host/src/routes/`.
+
+## Boundaries
+
+- The server is always `standalone`: a named `TOFU_FRONT_UPSTREAM` is a typed
+  configuration error, unclaimed paths return `404`, and no code may proxy to or
+  spawn `server.py`/any Python process. `tests/server_binary.rs` enforces the
+  child-process and `libpython` absence.
+- `src/execution.rs` is the resident task-execution boundary. The default port
+  is unavailable and the `RequestGate` (installed into `FrontHost`) refuses the
+  start/steer/abort surface with `503 execution_host_unavailable`. Keep the
+  surface limited to endpoints that start or steer resident work; storage-only
+  mutations and Rust-native domain execution must pass through.
+- `src/storage.rs` opens exactly one authority client when
+  `TOFU_STORAGE_CONNECTION_FILE` is set. Without it, `UnconfiguredStorage`
+  returns `database_unavailable` for every route and
+  `UnconfiguredCredentials` never synthesizes an identity. Never open a
+  fallback store or switch backends.
+- `src/manager.rs` reports the external `tofu-manager` supervisor; in-process
+  restart/rollback is not implemented and must not be implied.
+- `TOFU_PUSH_SECRET` is refused because the WS `/api/push` door requires the
+  Python publish bridge; only the in-process `PushHub` wake path is composed.
+
+## Verification
+
+```sh
+cd packages/tofu-server
+cargo test --locked --offline
+cargo clippy --locked --offline --all-targets -- -D warnings
+cargo fmt --check
+```
+
+The black-box suite starts `tofu-server serve` on `127.0.0.1:0`, parses the
+printed listener, exercises `/api/health`, local `404`s, the typed execution
+`503`, and inspects `/proc` for children/Python mappings.

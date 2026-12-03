@@ -477,6 +477,514 @@ pub fn shared_contention_info(entries: &[GateEntry], now: f64, cfg: &ContentionC
     })
 }
 
+// ── Stateful ContentionStore (backs LLMDispatcher._contention_strikes) ──
+
+#[derive(Clone, Debug, Default)]
+pub struct ContentionStore {
+    pub gates: BTreeMap<GateKey, GateState>,
+}
+
+impl ContentionStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) -> Vec<GateKey> {
+        let opened: Vec<GateKey> = self.gates.keys().cloned().collect();
+        self.gates.clear();
+        opened
+    }
+
+    pub fn get(&self, gate: &GateKey) -> Option<&GateState> {
+        self.gates.get(gate)
+    }
+
+    pub fn set(&mut self, gate: GateKey, state: GateState) {
+        self.gates.insert(gate, state);
+    }
+
+    pub fn del(&mut self, gate: &GateKey) -> bool {
+        self.gates.remove(gate).is_some()
+    }
+
+    pub fn len(&self) -> usize {
+        self.gates.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.gates.is_empty()
+    }
+
+    pub fn keys(&self) -> Vec<GateKey> {
+        self.gates.keys().cloned().collect()
+    }
+
+    pub fn has_recent_pressure(&self, now_monotonic: f64, window_s: f64) -> bool {
+        self.gates
+            .values()
+            .any(|s| now_monotonic - s.last_strike_at < window_s)
+    }
+
+    pub fn expire(&mut self, now: f64, cfg: &ContentionConfig) -> Vec<GateKey> {
+        let taken = std::mem::take(&mut self.gates);
+        let (next, opened) = expire_gates(taken, now, cfg);
+        self.gates = next;
+        opened
+    }
+
+    pub fn rejecting_past_window(
+        &mut self,
+        provider: &str,
+        credential: &str,
+        model: &str,
+        now: f64,
+        cfg: &ContentionConfig,
+    ) -> Value {
+        let opened = self.expire(now, cfg);
+        let past = rejecting_past_window(&self.gates, provider, credential, model, now, cfg);
+        json!({
+            "past_window": past,
+            "opened_gates": opened,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn note(
+        &mut self,
+        provider: &str,
+        credential: &str,
+        model: &str,
+        per_credential: bool,
+        retry_after_s: Option<f64>,
+        now: f64,
+        cfg: &ContentionConfig,
+    ) -> Value {
+        let mut opened = self.expire(now, cfg);
+        let [lane, project] = slot_gates(provider, credential, model);
+        let gate = if per_credential { lane } else { project };
+        let cap = cfg.max_gates.max(1);
+
+        let (strikes, mut next_probe_at, rejecting_since, is_new) = match self.gates.get(&gate) {
+            None => {
+                if self.gates.len() >= cap {
+                    if let Some(oldest) = self
+                        .gates
+                        .iter()
+                        .min_by(|a, b| a.1.last_strike_at.total_cmp(&b.1.last_strike_at))
+                        .map(|(k, _)| k.clone())
+                    {
+                        self.gates.remove(&oldest);
+                        opened.push(oldest);
+                    }
+                }
+                (1i64, now + cfg.base_retry_s, Some(now), true)
+            }
+            Some(prev) => {
+                let next_strikes = prev.strikes + 1;
+                let spacing = probe_spacing_s_with_config(next_strikes, cfg);
+                let npa = (now + spacing).max(prev.next_probe_at);
+                let rs = prev.rejecting_since.unwrap_or(now);
+                (next_strikes, npa, Some(rs), false)
+            }
+        };
+
+        let mut held_until = None;
+        if let Some(ra) = retry_after_s {
+            if ra.is_finite() {
+                next_probe_at = next_probe_at.max(now + ra);
+                held_until = Some(now + ra);
+            }
+        }
+
+        let next_probe_delay = (next_probe_at - now).max(cfg.base_retry_s);
+        let retry_delay = next_probe_delay.min(cfg.max_wait_slice_s);
+        let state = GateState {
+            strikes,
+            last_strike_at: now,
+            next_probe_at,
+            rejecting_since,
+            held_until,
+        };
+        self.gates.insert(gate.clone(), state.clone());
+
+        let spacing_changed = strikes > 1
+            && probe_spacing_s_with_config(strikes, cfg)
+                != probe_spacing_s_with_config(strikes - 1, cfg);
+        let info_level = strikes <= 3 || spacing_changed || strikes % 100 == 0;
+
+        json!({
+            "gate": gate,
+            "state": state,
+            "is_new": is_new,
+            "opened_gates": opened,
+            "retry_delay": retry_delay,
+            "next_probe_delay": next_probe_delay,
+            "strikes": strikes,
+            "info_level": info_level,
+        })
+    }
+
+    pub fn reserve_probe(
+        &mut self,
+        provider: &str,
+        credential: &str,
+        model: &str,
+        now: f64,
+        cfg: &ContentionConfig,
+    ) -> Value {
+        let opened = self.expire(now, cfg);
+        let gates: Vec<(GateKey, GateState)> =
+            armed_gates(&self.gates, provider, credential, model)
+                .into_iter()
+                .map(|(k, s)| (k, s.clone()))
+                .collect();
+        if gates.is_empty() {
+            return json!({
+                "delay_s": 0.0,
+                "admitted": true,
+                "gates": [],
+                "wait_s": 0.0,
+                "opened_gates": opened,
+                "updated": [],
+            });
+        }
+        let keys: Vec<GateKey> = gates.iter().map(|(k, _)| k.clone()).collect();
+        let max_next_probe = gates
+            .iter()
+            .map(|(_, s)| s.next_probe_at)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let delay_s = (max_next_probe - now).max(0.0);
+        let max_held = gates
+            .iter()
+            .filter_map(|(_, s)| s.held_until.filter(|&h| h > now))
+            .fold(None::<f64>, |acc, h| Some(acc.map_or(h, |a| a.max(h))));
+        let wait_s = max_held.map(|h| h - now).unwrap_or(0.0);
+
+        if delay_s > cfg.max_wait_slice_s {
+            return json!({
+                "delay_s": cfg.max_wait_slice_s,
+                "admitted": false,
+                "gates": keys,
+                "wait_s": wait_s,
+                "opened_gates": opened,
+                "updated": [],
+            });
+        }
+
+        let probe_at = now + delay_s;
+        let mut updated = Vec::new();
+        for (gate, mut st) in gates {
+            st.next_probe_at = probe_at + probe_spacing_s_with_config(st.strikes, cfg);
+            self.gates.insert(gate.clone(), st.clone());
+            updated.push(GateEntry { gate, state: st });
+        }
+        json!({
+            "delay_s": delay_s,
+            "admitted": true,
+            "gates": keys,
+            "wait_s": wait_s,
+            "opened_gates": opened,
+            "updated": updated,
+        })
+    }
+
+    pub fn reserve_probe_now(
+        &mut self,
+        provider: &str,
+        credential: &str,
+        model: &str,
+        now: f64,
+        cfg: &ContentionConfig,
+    ) -> Value {
+        let opened = self.expire(now, cfg);
+        let gates: Vec<(GateKey, GateState)> =
+            armed_gates(&self.gates, provider, credential, model)
+                .into_iter()
+                .map(|(k, s)| (k, s.clone()))
+                .collect();
+        if gates.is_empty() {
+            return json!({
+                "delay_s": 0.0,
+                "admitted": true,
+                "opened_gates": opened,
+                "updated": [],
+            });
+        }
+        let max_next_probe = gates
+            .iter()
+            .map(|(_, s)| s.next_probe_at)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let delay_s = (max_next_probe - now).max(0.0);
+        if delay_s > 0.0 {
+            return json!({
+                "delay_s": delay_s,
+                "admitted": false,
+                "opened_gates": opened,
+                "updated": [],
+            });
+        }
+        let mut updated = Vec::new();
+        for (gate, mut st) in gates {
+            st.next_probe_at = now + probe_spacing_s_with_config(st.strikes, cfg);
+            self.gates.insert(gate.clone(), st.clone());
+            updated.push(GateEntry { gate, state: st });
+        }
+        json!({
+            "delay_s": 0.0,
+            "admitted": true,
+            "opened_gates": opened,
+            "updated": updated,
+        })
+    }
+
+    pub fn note_success(
+        &mut self,
+        provider: &str,
+        credential: &str,
+        model: &str,
+        admitted_at: f64,
+        now: f64,
+        cfg: &ContentionConfig,
+    ) -> Value {
+        let mut opened = self.expire(now, cfg);
+        let mut recovered_logs = Vec::new();
+        let armed: Vec<(GateKey, GateState)> =
+            armed_gates(&self.gates, provider, credential, model)
+                .into_iter()
+                .map(|(k, s)| (k, s.clone()))
+                .collect();
+        for (gate, state) in armed {
+            if admitted_at <= state.last_strike_at {
+                continue;
+            }
+            self.gates.remove(&gate);
+            opened.push(gate.clone());
+            recovered_logs.push(json!({
+                "gate": gate,
+                "elapsed_s": now - state.last_strike_at,
+                "strikes": state.strikes,
+            }));
+        }
+        json!({
+            "any_opened": !recovered_logs.is_empty(),
+            "opened_gates": opened,
+            "recovered": recovered_logs,
+        })
+    }
+
+    pub fn info(&mut self, now: f64, cfg: &ContentionConfig) -> Value {
+        let opened = self.expire(now, cfg);
+        let rows: Vec<Value> = self
+            .gates
+            .iter()
+            .map(|((provider_id, credential, model), state)| {
+                let next_in = ((state.next_probe_at - now).max(0.0) * 1000.0).round() / 1000.0;
+                let rej_for = state
+                    .rejecting_since
+                    .map(|rs| ((now - rs) * 1000.0).round() / 1000.0);
+                json!({
+                    "provider_id": provider_id,
+                    "credential": credential,
+                    "scope": if credential.is_empty() { "project" } else { "credential" },
+                    "model": model,
+                    "strikes": state.strikes,
+                    "probe_spacing_s": probe_spacing_s_with_config(state.strikes, cfg),
+                    "next_probe_in_s": next_in,
+                    "rejecting_for_s": rej_for,
+                })
+            })
+            .collect();
+        json!({
+            "rows": rows,
+            "opened_gates": opened,
+        })
+    }
+}
+
+// ── Contention admission & wait planners (`_api_contention.py`) ──
+
+/// Validate shared-contention admission decision (`mode = "wait"` or `"immediate"`).
+pub fn validate_decision(
+    mode: &str,
+    delay_s: Option<f64>,
+    admitted: bool,
+    wait_s: Option<f64>,
+) -> Result<Value, String> {
+    let d = match delay_s {
+        Some(v) if v.is_finite() && v >= 0.0 => v,
+        _ => {
+            return Err(if mode == "immediate" {
+                format!("invalid immediate shared-contention delay: {delay_s:?}")
+            } else {
+                format!("invalid shared-contention delay: {delay_s:?}")
+            });
+        }
+    };
+    if mode == "immediate" {
+        if admitted {
+            if d > 0.0 {
+                return Err("immediate shared-contention admission cannot wait".to_owned());
+            }
+            return Ok(json!({"defer": false, "delay_s": 0.0}));
+        }
+        if d <= 0.0 {
+            return Err("deferred shared-contention admission needs a positive delay".to_owned());
+        }
+        return Ok(json!({"defer": true, "delay_s": d}));
+    }
+    let w = match wait_s.unwrap_or(0.0) {
+        v if v.is_finite() && v >= 0.0 => v,
+        bad => return Err(format!("invalid provider wait: {bad:?}")),
+    };
+    Ok(json!({
+        "delay_s": d,
+        "admitted": admitted,
+        "wait_s": w,
+        "block_s": if w > 0.0 { w } else { d },
+    }))
+}
+
+/// Resolve the active provider-named hold and plan its wait-scope fields.
+pub fn plan_provider_hold(
+    now: f64,
+    state_provider_retry_at: f64,
+    state_provider_wait_cause: Option<&serde_json::Map<String, Value>>,
+    dispatcher_hold: Option<&Value>,
+    announce: bool,
+) -> Value {
+    let hold: Option<Value> =
+        if state_provider_retry_at.is_finite() && state_provider_retry_at > now {
+            let str_or = |key: &str, default: &str| {
+                state_provider_wait_cause
+                    .and_then(|c| c.get(key))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default)
+                    .to_owned()
+            };
+            Some(json!({
+                "until": state_provider_retry_at,
+                "providerNamed": true,
+                "reason": str_or("reason", "quota"),
+                "model": str_or("model", ""),
+                "provider": str_or("provider", ""),
+                "action": str_or("action", ""),
+                "action_hint": str_or("action_hint", ""),
+            }))
+        } else {
+            dispatcher_hold.filter(|v| v.is_object()).cloned()
+        };
+
+    let Some(hold_val) = hold else {
+        return json!({
+            "active": false,
+            "hold": Value::Null,
+            "seconds": 0.0,
+            "cause": Value::Null,
+            "announce": false,
+        });
+    };
+
+    let provider_named = hold_val
+        .get("providerNamed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let until = hold_val.get("until").and_then(Value::as_f64).unwrap_or(0.0);
+    let seconds = until - now;
+    if !provider_named || !seconds.is_finite() || seconds <= 0.0 {
+        return json!({
+            "active": false,
+            "hold": hold_val,
+            "seconds": 0.0,
+            "cause": Value::Null,
+            "announce": false,
+        });
+    }
+
+    let get_s = |key: &str, default: &str| {
+        hold_val
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default)
+            .to_owned()
+    };
+    let cause = json!({
+        "reason": get_s("reason", "quota"),
+        "model": get_s("model", ""),
+        "provider": get_s("provider", ""),
+        "action": get_s("action", ""),
+        "action_hint": get_s("action_hint", ""),
+    });
+    json!({
+        "active": true,
+        "hold": hold_val,
+        "seconds": seconds,
+        "cause": cause,
+        "announce": announce,
+    })
+}
+
+/// Plan `_quota_wait_scope` sleep duration, wait cause, and dedup announcement signature.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_quota_wait_scope(
+    sleep_seconds: f64,
+    reset_at: Option<f64>,
+    now: f64,
+    model: &str,
+    provider: &str,
+    reason: &str,
+    action: &str,
+    provider_named: bool,
+    previous_announced: Option<&Value>,
+) -> Value {
+    let seconds = match reset_at {
+        Some(ra) if ra.is_finite() => sleep_seconds.min((ra - now).max(0.0)),
+        _ => sleep_seconds,
+    };
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return json!({
+            "active": false,
+            "seconds": 0.0,
+            "cause": Value::Null,
+            "signature": Value::Null,
+            "announce": false,
+        });
+    }
+    let cause = json!({
+        "model": model,
+        "provider": provider,
+        "reason": reason,
+        "action": if provider_named { "" } else { action },
+        "provider_named": provider_named,
+        "dispatch_recovery": true,
+        "provider_reset_at": reset_at,
+    });
+    let signature = json!([model, provider, reason, reset_at]);
+    let announce = previous_announced != Some(&signature);
+    json!({
+        "active": true,
+        "seconds": seconds,
+        "cause": cause,
+        "signature": signature,
+        "announce": announce,
+    })
+}
+
+/// Plan `_note_paced_send_refused` signal stripping and RPM limit classification.
+pub fn plan_paced_refusal(
+    error_message: &str,
+    is_subscription_quota: bool,
+    is_subscription_quota_text: bool,
+) -> Value {
+    let strip_account_hold = is_subscription_quota || is_subscription_quota_text;
+    let request_limit = crate::quota_watch::minute_limit(error_message) == Some("rpm");
+    json!({
+        "strip_account_hold": strip_account_hold,
+        "request_limit": request_limit,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

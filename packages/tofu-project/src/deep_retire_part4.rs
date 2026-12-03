@@ -3033,17 +3033,18 @@ pub fn rc_credential_markers(credential_env: &Map<String, Value>) -> Value {
             }
         }
     }
-    let mut pairs: Vec<(String, String)> = markers
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    let (pairs, b64_pairs) = crate::run_cmd_core::credential_pairs(&markers);
     let markers_obj: Map<String, Value> = markers
         .into_iter()
         .map(|(k, v)| (k, Value::String(v)))
         .collect();
     let text_pairs: Vec<Value> = pairs.into_iter().map(|(v, m)| json!([v, m])).collect();
-    json!({"markers": Value::Object(markers_obj), "text_pairs": text_pairs})
+    let b64_pairs: Vec<Value> = b64_pairs.into_iter().map(|(v, m)| json!([v, m])).collect();
+    json!({
+        "markers": Value::Object(markers_obj),
+        "text_pairs": text_pairs,
+        "b64_pairs": b64_pairs,
+    })
 }
 
 pub fn rc_filter_snapshot_targets(

@@ -2,7 +2,7 @@
 
 use base64::Engine;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::context_core;
 use crate::copy_plan;
@@ -720,6 +720,91 @@ pub fn dispatch_op_part2(
             let pairs = parse_byte_pairs(payload, "pairs_b64")?;
             let (h, t) = run_cmd_core::redact_cut_bytes(&head, &tail, &pairs);
             Ok(json!([encode_b64(&h), encode_b64(&t)]))
+        })()),
+        "rc_capture_new" => Some((|| {
+            let limit = opt_usize(payload, "limit", 25_000);
+            let pairs = parse_byte_pairs(payload, "pairs_b64")?;
+            // Cap retained handles at 4096 so a long-lived daemon stays bounded.
+            if state.captures.len() >= 4096 {
+                if let Some(&oldest) = state.captures.keys().min() {
+                    state.captures.remove(&oldest);
+                }
+            }
+            state.next_capture_handle += 1;
+            let handle = state.next_capture_handle;
+            state
+                .captures
+                .insert(handle, run_cmd_core::BoundedCapture::new(limit, pairs));
+            Ok(json!(handle))
+        })()),
+        "rc_capture_append" => Some((|| {
+            let handle = payload
+                .get("handle")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| ProjectError::value("missing capture handle"))?;
+            let chunk = decode_b64(opt_str(payload, "chunk_b64").unwrap_or(""))?;
+            let capture = state
+                .captures
+                .get_mut(&handle)
+                .ok_or_else(|| ProjectError::value("unknown capture handle"))?;
+            capture.append(&chunk);
+            Ok(Value::Null)
+        })()),
+        "rc_capture_render" => Some((|| {
+            let handle = payload
+                .get("handle")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| ProjectError::value("missing capture handle"))?;
+            let capture = state
+                .captures
+                .get(&handle)
+                .ok_or_else(|| ProjectError::value("unknown capture handle"))?;
+            Ok(Value::String(encode_b64(&capture.render())))
+        })()),
+        "rc_capture_free" => Some((|| {
+            let handle = payload
+                .get("handle")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| ProjectError::value("missing capture handle"))?;
+            state.captures.remove(&handle);
+            Ok(Value::Null)
+        })()),
+        "rc_credential_pairs" => Some((|| {
+            let markers: HashMap<String, String> =
+                map_strings(payload, "markers").into_iter().collect();
+            let (text_pairs, b64_pairs) = run_cmd_core::credential_pairs(&markers);
+            Ok(json!({
+                "text_pairs": text_pairs
+                    .into_iter()
+                    .map(|(value, marker)| json!([value, marker]))
+                    .collect::<Vec<_>>(),
+                "b64_pairs": b64_pairs
+                    .into_iter()
+                    .map(|(value, marker)| json!([value, marker]))
+                    .collect::<Vec<_>>(),
+            }))
+        })()),
+        "runcmd_split_group_warnings" => Some((|| {
+            let result = opt_str(payload, "result").unwrap_or("");
+            let (body, warnings) = run_cmd_core::split_group_warnings(result);
+            Ok(json!([body, warnings]))
+        })()),
+        "rc_format_retirement_incomplete" => Some((|| {
+            let pgid = opt_i64(payload, "pgid", 0);
+            Ok(Value::String(run_cmd_core::format_retirement_incomplete(
+                pgid,
+            )))
+        })()),
+        "rc_network_probe_execution_source" => Some((|| {
+            let command = opt_str(payload, "command").unwrap_or("");
+            let original = opt_str(payload, "original");
+            let planned = req_str(payload, "planned")?;
+            Ok(
+                match run_cmd_core::network_probe_execution_source(command, original, planned) {
+                    Some(source) => Value::String(source),
+                    None => Value::Null,
+                },
+            )
         })()),
         "runcmd_format_output" => Some((|| {
             let command = opt_str(payload, "command").unwrap_or("");

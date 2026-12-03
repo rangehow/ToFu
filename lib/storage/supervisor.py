@@ -255,20 +255,43 @@ class _LivenessStreak:
     ``threshold`` consecutive failures spanning ``budget`` seconds. The streak
     also owns the monitor's one outstanding probe (``_LivenessProbe``), so a
     late answer ends the streak exactly like a prompt one.
+
+    The accounting state machine lives in the Rust storage-ops owner
+    (``storage.supervisor.liveness_streak``); this class keeps the Python
+    thread/probe handles and exposes the same surface its monitors use.
     """
 
     def __init__(self, threshold: int, budget_seconds: float) -> None:
         self.threshold = threshold
         self.budget_seconds = budget_seconds
-        self.failures = 0
-        self.since: float | None = None
+        self._state = _ops_call('storage.supervisor.liveness_streak', {
+            'action': 'init', 'threshold': threshold,
+            'budget_seconds': budget_seconds,
+        })['state']
         self.probe: _LivenessProbe | None = None
         # True while the last answer came after the probe deadline: the
         # per-probe failure warnings then give way to the slow-answer report.
-        self.slow = False
-        self._last_report = {'unresponsive': 0.0, 'slow': 0.0, 'blocked': 0.0}
         # None: this monitor alone watches its engine and always reports.
         self.reporter: _EpisodeReporterLease | None = None
+
+    def _apply(self, action: str, **payload: object) -> dict:
+        result = _ops_call('storage.supervisor.liveness_streak', {
+            'action': action, 'state': self._state, **payload})
+        self._state = result['state']
+        return result
+
+    @property
+    def failures(self) -> int:
+        return int(self._state['failures'])
+
+    @property
+    def since(self) -> float | None:
+        value = self._state.get('since')
+        return None if value is None else float(value)
+
+    @property
+    def slow(self) -> bool:
+        return bool(self._state['slow'])
 
     def log(self, level: int, message: str, *args: object) -> None:
         """Log an episode line; DEBUG unless this process reports the episode."""
@@ -278,30 +301,27 @@ class _LivenessStreak:
 
     def served(self, *, late: bool = False) -> int:
         """Record a served probe; return the failure count it ended."""
-        ended = self.failures
-        self.failures = 0
-        self.since = None
-        self.slow = late
-        return ended
+        return int(self._apply('served', late=late)['ended'])
 
     def failed(self, now: float) -> None:
-        self.failures += 1
-        if self.since is None:
-            self.since = now
+        self._apply('failed', now=now)
+
+    def _evaluate(self, now: float) -> dict:
+        return _ops_call('storage.supervisor.liveness_streak', {
+            'action': 'evaluate', 'state': self._state, 'now': now})
 
     def unresponsive_for(self, now: float) -> float:
-        return 0.0 if self.since is None else now - self.since
+        return float(self._evaluate(now)['unresponsive_for'])
 
     def expired(self, now: float) -> bool:
-        return (self.failures >= self.threshold
-                and self.unresponsive_for(now) >= self.budget_seconds)
+        return bool(self._evaluate(now)['expired'])
 
     def report_due(self, kind: str, now: float) -> bool:
         """Rate-limit repeated warnings of one kind to one per report interval."""
-        if now - self._last_report[kind] < _LIVENESS_REPORT_INTERVAL_SECONDS:
-            return False
-        self._last_report[kind] = now
-        return True
+        return bool(self._apply(
+            'report_due', kind=kind, now=now,
+            interval=_LIVENESS_REPORT_INTERVAL_SECONDS)['due'])
+
 
 
 class _EpisodeReporterLease:
@@ -839,7 +859,12 @@ def _resolve_tofudb_embedded_engine() -> tuple[str, str]:
 
 
 class _StartupDeadline:
-    """A renewable stall deadline inside one immutable hard boot budget."""
+    """A renewable stall deadline inside one immutable hard boot budget.
+
+    The deadline state machine lives in the Rust storage-ops owner
+    (``storage.supervisor.startup_deadline``); this class is the thin
+    Python-facing handle used by the startup envelope reader.
+    """
 
     def __init__(
         self,
@@ -848,51 +873,38 @@ class _StartupDeadline:
         stall_timeout: float,
         hard_timeout: float,
     ) -> None:
-        self._stall_timeout = max(0.001, float(stall_timeout))
-        self._hard_deadline = started_at + max(
-            self._stall_timeout, float(hard_timeout))
-        self._stall_deadline = started_at + self._stall_timeout
-        self._phase = ''
-        self._completed_bytes = 0
-        self._total_bytes = 0
+        self._state = _ops_call('storage.supervisor.startup_deadline', {
+            'action': 'init',
+            'started_at': started_at,
+            'stall_timeout': stall_timeout,
+            'hard_timeout': hard_timeout,
+        })
 
     def remaining(self, now: float) -> float:
-        return max(
-            0.0,
-            min(self._stall_deadline, self._hard_deadline) - now,
-        )
+        return float(_ops_call('storage.supervisor.startup_deadline', {
+            'action': 'remaining', 'state': self._state, 'now': now}))
 
     def observe(self, progress: StartupProgress, *, now: float) -> bool:
         """Record monotonic work; return whether the stall deadline renewed."""
-        phase_changed = progress.phase != self._phase
-        if not phase_changed:
-            if progress.total_bytes != self._total_bytes:
-                raise ValueError(
-                    'storage startup progress total changed within one phase')
-            if progress.completed_bytes < self._completed_bytes:
-                raise ValueError('storage startup progress moved backwards')
-        advanced = bool(
-            phase_changed
-            or progress.completed_bytes > self._completed_bytes
-            or progress.heartbeat
-        )
-        self._phase = progress.phase
-        self._completed_bytes = progress.completed_bytes
-        self._total_bytes = progress.total_bytes
-        if advanced:
-            self._stall_deadline = now + self._stall_timeout
-        return advanced
+        result = _ops_call('storage.supervisor.startup_deadline', {
+            'action': 'observe',
+            'state': self._state,
+            'progress': {
+                'phase': progress.phase,
+                'completed_bytes': progress.completed_bytes,
+                'total_bytes': progress.total_bytes,
+                'heartbeat': progress.heartbeat,
+            },
+            'now': now,
+        })
+        self._state = result['state']
+        return bool(result['advanced'])
 
     def timeout_error(self, *, now: float) -> RuntimeError:
-        detail = (
-            f' phase={self._phase} '
-            f'progress={self._completed_bytes}/{self._total_bytes}'
-            if self._phase else '')
-        if now >= self._hard_deadline:
-            return RuntimeError(
-                'storage sidecar startup exceeded its hard timeout' + detail)
-        return RuntimeError(
-            'storage sidecar startup stalled without progress' + detail)
+        result = _ops_call('storage.supervisor.startup_deadline', {
+            'action': 'timeout_error', 'state': self._state, 'now': now})
+        return RuntimeError(str(result['message']))
+
 
 
 class StorageSupervisor:
@@ -1671,15 +1683,15 @@ class StorageSupervisor:
         The boot gate (``runtime_guards.load_deployment_configuration``)
         validates this knob for the configured path; the supervisor reads the
         same env value directly so fixtures with a test backend override do
-        not need a full deployment configuration. Validation is identical and
-        fail-closed.
+        not need a full deployment configuration. The knob validation is the
+        Rust storage-ops owner's (``storage.supervisor.configured_transport``),
+        so the supervisor and every other reader share one fail-closed rule.
         """
         transport = (
             os.environ.get('TOFUDB_TRANSPORT', '').strip().lower() or 'auto')
-        if transport not in {'auto', 'daemon', 'embedded'}:
-            raise RuntimeError(
-                'TOFUDB_TRANSPORT must be auto, daemon or embedded')
-        return transport
+        return str(_ops_call(
+            'storage.supervisor.configured_transport',
+            {'transport': transport}))
 
     def _resolve_transport(self) -> str:
         """Resolve the effective native transport for this launch.
@@ -1695,36 +1707,46 @@ class StorageSupervisor:
         unobservable volume resolves to embedded, matching the engine's
         always-safe Unknown→Strict tiering (never a correctness risk, only
         a possible latency one).
+
+        All branching after the filesystem evidence is collected is the Rust
+        storage-ops owner's (``storage.supervisor.resolve_transport``).
         """
         transport = self._configured_transport()
-        if os.environ.get('TOFU_DB_FASTPATH_DIR', '').strip():
-            if transport == 'embedded':
-                raise RuntimeError('native fastpath requires daemon transport for snapshot replication')
-            return 'daemon'
-        if os.environ.get('TOFU_DB_FASTPATH_SYNC_INTERVAL_MS', '').strip():
-            raise RuntimeError('TOFU_DB_FASTPATH_SYNC_INTERVAL_MS requires TOFU_DB_FASTPATH_DIR')
-        if transport != 'auto':
-            return transport
-        if self._project_root is not None:
-            data_dir = self._project_root / 'data'
-        else:
-            from lib.runtime.runtime_paths import data_root
+        fastpath_dir = os.environ.get('TOFU_DB_FASTPATH_DIR', '').strip()
+        sync_interval = os.environ.get(
+            'TOFU_DB_FASTPATH_SYNC_INTERVAL_MS', '').strip()
+        fastpath_marker = False
+        classification = ''
+        embedded_library: bool | None = None
+        if transport == 'auto' and not fastpath_dir and not sync_interval:
+            if self._project_root is not None:
+                data_dir = self._project_root / 'data'
+            else:
+                from lib.runtime.runtime_paths import data_root
 
-            data_dir = Path(data_root()).resolve()
-        if os.path.lexists(data_dir / 'tofudb-authority' / 'FASTPATH'):
-            # A relocated authority replicates its shadow from the daemon.
-            return 'daemon'
-        from lib.storage.volume_class import NETWORK, volume_class
+                data_dir = Path(data_root()).resolve()
+            fastpath_marker = os.path.lexists(
+                data_dir / 'tofudb-authority' / 'FASTPATH')
+            if not fastpath_marker:
+                from lib.storage.volume_class import NETWORK, volume_class
 
-        classification = volume_class(data_dir)
-        resolved = 'daemon' if classification == NETWORK else 'embedded'
-        if resolved == 'embedded':
-            binary = Path(self._resolve_native_daemon_binary())
-            if not (binary.parent / 'libtofu_db.so').is_file():
-                resolved = 'daemon'
-        logger.info(
-            'Native storage transport auto-resolved to %s '
-            '(authority volume class: %s)', resolved, classification)
+                classification = volume_class(data_dir)
+                if classification != NETWORK:
+                    binary = Path(self._resolve_native_daemon_binary())
+                    embedded_library = (
+                        binary.parent / 'libtofu_db.so').is_file()
+        resolved = str(_ops_call('storage.supervisor.resolve_transport', {
+            'transport': transport,
+            'fastpath_dir': fastpath_dir,
+            'sync_interval': sync_interval,
+            'fastpath_marker': fastpath_marker,
+            'volume_class': classification,
+            'embedded_library': embedded_library,
+        })['transport'])
+        if transport == 'auto' and classification:
+            logger.info(
+                'Native storage transport auto-resolved to %s '
+                '(authority volume class: %s)', resolved, classification)
         return resolved
 
     def _start_embedded(

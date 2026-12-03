@@ -4,6 +4,7 @@ pub mod boundary;
 pub mod capabilities;
 pub mod connection_file;
 pub mod fastpath;
+pub mod lifecycle;
 pub mod manifest;
 pub mod mcp_declarations;
 pub mod misc;
@@ -130,6 +131,12 @@ pub fn dispatch(_state: &mut RpcState, op: &str, payload: &Value) -> RpcResult<V
         // supervisor_ops (supervisor, admitted_engine, native_launch)
         "storage.supervisor.classify_stderr" => supervisor_ops::op_classify_stderr(payload),
         "storage.supervisor.liveness_config" => supervisor_ops::op_liveness_config(payload),
+        "storage.supervisor.startup_deadline" => lifecycle::op_startup_deadline(payload),
+        "storage.supervisor.liveness_streak" => lifecycle::op_liveness_streak(payload),
+        "storage.supervisor.configured_transport" => {
+            lifecycle::op_configured_transport(payload)
+        }
+        "storage.supervisor.resolve_transport" => lifecycle::op_resolve_transport(payload),
         "storage.supervisor.engine_kernel_wait" => supervisor_ops::op_engine_kernel_wait(payload),
         "storage.supervisor.native_crash_hint" => supervisor_ops::op_native_crash_hint(payload),
         "storage.supervisor.kernel_wait_evidence" => {

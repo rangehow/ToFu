@@ -15,6 +15,7 @@ import uuid
 import lib as _lib
 from lib.log import get_logger
 from lib.llm.diagnostic_timing import current_timing, timed_call, timing_stage
+from lib.llm.nonstream_budget import budgeted_nonstream_chat
 
 logger = get_logger(__name__)
 
@@ -153,6 +154,7 @@ def _prepare_request_body_for_transport(body, *, provider_id, log_prefix,
     return repair_state, required_headers
 
 
+@budgeted_nonstream_chat
 def chat(messages, model=None, *, max_tokens=4096, temperature=0,
          thinking_enabled=None, preset='low', effort=None, extra=None,
          thinking_depth=None,

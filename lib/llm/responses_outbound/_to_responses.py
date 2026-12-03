@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from lib.conversation_sync.settled_rows import is_settled, memo_get, memo_put, settle
 from lib.llm._rust_bridge import RustRpcError, call as _rust_call
 from lib.llm.conversion import (
     ProtocolConversionError, checked_conversion, conversion_report,
@@ -37,6 +38,8 @@ RESPONSES_PROFILES: dict = {
         'parallel_tool_calls': True,
     },
 }
+
+_MAX_TOOL_NAME = 64
 
 _REPLAY_RESPONSE_ITEM_TYPES = frozenset({
     'reasoning', 'program', 'program_output',
@@ -112,10 +115,34 @@ def _enable_programmatic_tools(tools: list[dict], *,
                                eligible: set[str] | None = None) -> list[dict]:
     if eligible is None:
         eligible = _programmatic_eligible_names()
-    return _call_responses_out("responses_out_enable_programmatic_tools", {
-        "tools": list(tools),
-        "eligible": sorted(eligible),
-    })
+    from lib.tools.programmatic import programmatic_output_schema
+    converted: list[dict] = []
+    enabled = 0
+    for tool in tools:
+        copied = dict(tool)
+        if copied.get('type') == 'function' and copied.get('name') in eligible:
+            copied['allowed_callers'] = ['direct', 'programmatic']
+            copied['output_schema'] = programmatic_output_schema()
+            enabled += 1
+        converted.append(copied)
+    if enabled:
+        converted.append({'type': 'programmatic_tool_calling'})
+    return converted
+
+
+def _truncate_name(name: str, reverse: dict) -> str:
+    if len(name) <= _MAX_TOOL_NAME:
+        return name
+    for alias, original in reverse.items():
+        if original == name:
+            return alias
+    allocated = tool_name_reverse({'tools': [{'type': 'function', 'function': {
+        'name': name}}]})
+    alias = next(iter(allocated))
+    if alias in reverse and reverse[alias] != name:
+        raise ProtocolConversionError('tool_name_collision')
+    reverse.update(allocated)
+    return alias
 
 
 def openai_body_to_responses_checked(body: dict, *, profile: str = 'default',
@@ -321,14 +348,35 @@ def _custom_execute_tools(source, converted):
     })
 
 
+_RESPONSES_TOOL_KEY = ('responses-outbound', 'function-tool')
+
+
 def _convert_tools(tools: list, reverse: dict) -> list:
-    """Function-tool envelope projection and budgeted name allocation (Rust)."""
-    result = _call_responses_out("responses_out_convert_tools", {
-        "tools": list(tools),
-        "reverse": dict(reverse),
-    })
-    reverse.update(result["reverse"])
-    return result["tools"]
+    converted: list = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        if tool.get('type') != 'function':
+            converted.append(tool)
+            continue
+        func = tool.get('function') or {}
+        name = _truncate_name(func.get('name', ''), reverse)
+        settled = is_settled(tool)
+        cached = memo_get(tool, _RESPONSES_TOOL_KEY) if settled else None
+        if cached is not None and cached[0] == name:
+            converted.append(cached[1])
+            continue
+        t: dict = {'type': 'function', 'name': name}
+        if func.get('description'):
+            t['description'] = func['description']
+        if 'parameters' in func:
+            t['parameters'] = func['parameters']
+        t['strict'] = func.get('strict', False)
+        if settled:
+            t = settle(t)
+            memo_put(tool, _RESPONSES_TOOL_KEY, (name, t))
+        converted.append(t)
+    return converted
 
 
 def _convert_tool_choice(choice, reverse: dict, *, custom_execute=False):

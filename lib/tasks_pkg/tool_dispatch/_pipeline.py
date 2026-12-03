@@ -332,17 +332,23 @@ def _repair_current_tool_call_identity(
     remains a fresh action; receipts describe it but never replay it.
     """
     tc, fn_name, tc_id, fn_args, rn, round_entry, parse_error = item
+    _historical = tc_id in historical_used_ids
+    _will_mint = _historical or tc_id in claimed_ids
     _identity = _rust_call('dispatch.plan_call_id_repair', {
         'fn_name': fn_name,
-        'fn_args': fn_args,
+        # Signature/receipt facts are only consumed by the historical branch;
+        # a fresh occurrence must never serialize a large write payload.
+        'fn_args': fn_args if _historical else {},
         'tc_id': tc_id,
         'round_num': round_num,
         'tid': tid,
-        'historical_used_ids': sorted(historical_used_ids),
-        'used_ids': sorted(used_ids),
-        'claimed_ids': sorted(claimed_ids),
-        'receipts': receipts,
-        'random_hexes': [uuid.uuid4().hex[:8] for _ in range(4)],
+        'historical_used_ids': [tc_id] if _historical else [],
+        'used_ids': sorted(used_ids) if _will_mint else [],
+        'claimed_ids': sorted(claimed_ids) if _will_mint else [],
+        'receipt': receipts.get(tc_id) if _historical else None,
+        'random_hexes': (
+            [uuid.uuid4().hex[:8] for _ in range(4)]
+            if _will_mint else []),
     })
     _pop_settled_id = _identity.get('pop_settled_id')
     if _pop_settled_id is not None:
@@ -971,39 +977,42 @@ def _settle_tool_result(
         tool_content = clamp_tool_result_text(
             fn_name, tool_content, tc_id=tc_id, conv_id=_conv_id_hc)
 
-    # Sync the budgeted/offloaded form back into the dedup cache.
-    # The cache entry was populated with the PRE-budget content (the
-    # parallel-phase writer / the streaming prefetch injector), while
-    # budgeting above only rewrote the local message copy. Left unsynced, the
-    # full result (e.g. a 680 KB web_search dump) stays pinned in the live task
-    # and is replayed verbatim on a later dedup hit, re-flooding context with
-    # content the offloader had already spilled to disk. Rewrite content[0]
-    # to the budgeted string, preserving the rest of
-    # the entry (is_search / source / display / engine_breakdown / vertical)
-    # so the rich UI-replay path is unchanged. Producer sidecars in slots 8–9
-    # are consumed here: the cache then owns the final internal envelope and
-    # must not retain a second preview/omission representation.
+    # Producer cache-entry sync eligibility & [:6] tail trim. The decision is
+    # the Rust cache-sync planner's; this lane owns the expected-entry write.
+    _producer_cached_chars = None
+    _producer_has_projection = False
+    _producer_has_metadata = False
     if (captured_result.execution_status == 'ok'
-            and isinstance(tool_content, str) and fn_name in idempotent_tools):
-        _cached_entry = _producer_cache_entry
-        if (_cached_entry is not None
-                and isinstance(_cached_entry, (tuple, list))
-                and len(_cached_entry) >= 1
-                and isinstance(_cached_entry[0], str)):
-            _cached_projection = _cache_entry_projection_items(_cached_entry)
-            _cached_producer_metadata = _cache_entry_producer_metadata(
-                _cached_entry)
-            if (len(_cached_entry[0]) > len(tool_content)
-                    or _cached_projection is not None
-                    or _cached_producer_metadata is not None):
-                _cache_tail = tuple(_cached_entry)[1:]
-                if (_cached_projection is not None
-                        or _cached_producer_metadata is not None):
-                    _cache_tail = _cache_tail[:6]
-                _store_tool_result_cache_entry(
-                    task, _sync_key, (tool_content, *_cache_tail),
-                    generation=getattr(_cached_entry, 'generation', None),
-                    expected_entry=_cached_entry)
+            and isinstance(tool_content, str)
+            and fn_name in idempotent_tools
+            and isinstance(_producer_cache_entry, (tuple, list))
+            and len(_producer_cache_entry) >= 1
+            and isinstance(_producer_cache_entry[0], str)):
+        _producer_cached_chars = len(_producer_cache_entry[0])
+        _producer_has_projection = (
+            _cache_entry_projection_items(_producer_cache_entry) is not None)
+        _producer_has_metadata = (
+            _cache_entry_producer_metadata(_producer_cache_entry) is not None)
+    _cache_sync = _rust_call('dispatch.plan_cache_sync', {
+        'execution_status': str(captured_result.execution_status or 'ok'),
+        'tool_content_is_str': isinstance(tool_content, str),
+        'is_idempotent': fn_name in idempotent_tools,
+        'producer_cached_chars': _producer_cached_chars,
+        'producer_has_projection': _producer_has_projection,
+        'producer_has_metadata': _producer_has_metadata,
+        'budgeted_content_chars': (
+            len(tool_content) if isinstance(tool_content, str) else 0),
+    })
+    if (_cache_sync.get('sync_cache_entry')
+            and _sync_key is not None
+            and _producer_cache_entry is not None):
+        _cache_tail = tuple(_producer_cache_entry)[1:]
+        if _cache_sync.get('cache_trim_tail_to_6'):
+            _cache_tail = _cache_tail[:6]
+        _store_tool_result_cache_entry(
+            task, _sync_key, (tool_content, *_cache_tail),
+            generation=getattr(_producer_cache_entry, 'generation', None),
+            expected_entry=_producer_cache_entry)
 
     # The canonical V2 envelope is server-owned evidence. Keep it only through
     # the current round's aggregate-budget pass, and place the sparse projection
@@ -1037,26 +1046,23 @@ def _settle_tool_result(
         tc_content_str = json.dumps(tool_content, ensure_ascii=False)
     _tc_tokens = _safe_count_tokens(
         tc_content_str, model=task.get('model', '') if task else '')
-    _producer_cached_chars = None
-    _producer_has_projection = False
-    _producer_has_metadata = False
-    if (captured_result.execution_status == 'ok'
-            and isinstance(tool_content, str)
-            and fn_name in idempotent_tools
-            and isinstance(_producer_cache_entry, (tuple, list))
-            and len(_producer_cache_entry) >= 1
-            and isinstance(_producer_cache_entry[0], str)):
-        _producer_cached_chars = len(_producer_cache_entry[0])
-        _producer_has_projection = (
-            _cache_entry_projection_items(_producer_cache_entry) is not None)
-        _producer_has_metadata = (
-            _cache_entry_producer_metadata(_producer_cache_entry) is not None)
+    _settlement_row = None
+    if isinstance(round_entry, dict):
+        _settlement_row = {
+            key: round_entry.get(key)
+            for key in (
+                'status', 'tStart', 'tEnd', 'inspectorRef',
+                'toolModelContent', 'rawToolTokens', 'compactionLayer',
+                'compactedFromChars', 'compactedToChars',
+            )
+            if key in round_entry
+        }
     _settlement = _rust_call('dispatch.plan_tool_settlement', {
         'fn_name': fn_name,
         'tc_id': tc_id,
         'fn_args': fn_args,
         'rn': rn,
-        'round_entry': round_entry if isinstance(round_entry, dict) else None,
+        'round_entry': _settlement_row,
         'round_entry_truthy': bool(round_entry),
         'execution_status': str(captured_result.execution_status or 'ok'),
         'terminal_status': terminal_status,
@@ -1065,10 +1071,6 @@ def _settle_tool_result(
         'l0_pre_chars': _l0_pre_chars,
         'uses_v2_result_contract': _uses_v2_result_contract,
         'tool_result_evidence': tool_result_evidence,
-        'producer_cached_chars': _producer_cached_chars,
-        'producer_has_projection': _producer_has_projection,
-        'producer_has_metadata': _producer_has_metadata,
-        'budgeted_content_chars': len(tc_content_str),
         'tc_tokens': _tc_tokens,
         'now_ms': task_execution_time_ms(task),
         'transient_runtime': bool(task.get('_transientRuntime')),
@@ -1077,18 +1079,6 @@ def _settle_tool_result(
     _round_patches = _settlement.get('round_patches') or {}
     if _round_patches and isinstance(round_entry, dict):
         round_entry.update(_round_patches)
-
-    # Sync the budgeted/offloaded form back into the dedup cache. The Rust
-    # planner decides whether the retained producer entry is stale or carries
-    # sidecars; the tail-preserving rewrite itself stays at the cache owner.
-    if _settlement.get('sync_cache_entry') and _producer_cache_entry is not None:
-        _cache_tail = tuple(_producer_cache_entry)[1:]
-        if _settlement.get('cache_trim_tail_to_6'):
-            _cache_tail = _cache_tail[:6]
-        _store_tool_result_cache_entry(
-            task, _sync_key, (tool_content, *_cache_tail),
-            generation=getattr(_producer_cache_entry, 'generation', None),
-            expected_entry=_producer_cache_entry)
 
     # ``spawn_agents`` can finish an entire fast wave before its returned
     # handle reaches this round. Completion callbacks then had nowhere to
@@ -1122,7 +1112,8 @@ def _settle_tool_result(
         _evt = build_event(
             EventType.TOOL_COMPLETE,
             **dict(_settlement.get('tool_complete_event') or {}))
-        if ((round_entry or {}).get('toolModelContent') is not None
+        if (isinstance(round_entry, dict)
+                and round_entry.get('toolModelContent') is not None
                 and not task.get('_transientRuntime')):
             _evt['toolModelContent'] = round_entry['toolModelContent']
         _rejection = tool_rejection_descriptor(round_entry)
@@ -1320,7 +1311,10 @@ def _apply_round_aggregate_budget(
             'entry_round_num': parsed_call[4] if parsed_call is not None else 0,
             'existing_content': _existing_content,
             'new_content': new_content,
-            'new_internal_content': new_internal_content,
+            # The plan only derives the artifact pointer from this value; the
+            # origin registration below owns the full envelope, so keep the
+            # bridge payload free of a potentially huge duplicate.
+            'new_internal_content': '',
             'original_chars': original_chars_by_call_id.get(tool_call_id, 0),
             'tool_tokens': _tool_tokens,
             'tool_result_evidence': tool_result_evidence,
@@ -1684,7 +1678,8 @@ def _approval_stops_tool_call(
                     'tid': tid,
                     'verdict': verdict,
                 }) if verdict is not None else None
-            if (_verdict_plan or {}).get('decision') == 'approve':
+            _verdict = _verdict_plan or {}
+            if _verdict.get('decision') == 'approve':
                 from lib.tasks_pkg.tool_dispatch._approval import (
                     mint_approval_receipt)
                 if mint_approval_receipt(
@@ -1692,19 +1687,19 @@ def _approval_stops_tool_call(
                         authority='agent_adjudicator'):
                     if round_entry is not None:
                         round_entry['approvalDelegate'] = dict(
-                            _verdict_plan['approval_delegate'])
-                    logger.info('%s', _verdict_plan['log_approved'])
+                            _verdict['approval_delegate'])
+                    logger.info('%s', _verdict['log_approved'])
                     return False
                 # Receipt binding failed — do not honor the verdict blindly;
                 # fall through to the human gate.
-                logger.warning('%s', _verdict_plan['log_bind_failed'])
-            elif (_verdict_plan or {}).get('decision') == 'deny':
-                reject_content = str(_verdict_plan['reject_content'])
+                logger.warning('%s', _verdict['log_bind_failed'])
+            elif _verdict.get('decision') == 'deny':
+                reject_content = str(_verdict['reject_content'])
                 stamp_tool_rejection(
                     round_entry,
-                    _verdict_plan['rejection_descriptor'],
+                    _verdict['rejection_descriptor'],
                     reason=reject_content,
-                    retryable=bool(_verdict_plan['retryable']),
+                    retryable=bool(_verdict['retryable']),
                 )
                 tool_results[tc_id] = (reject_content, False)
                 settle(
@@ -2232,6 +2227,7 @@ def _settle_parse_rejection(
             round_entry['status'] = 'rejected'
             _event = build_event(
                 EventType.TOOL_RESULT,
+                results=[_err_meta],
                 **dict(_parse_plan['event_fields'] or {}))
             if _rejected:
                 stamp_tool_rejection(_event, _rejected)
@@ -2309,6 +2305,7 @@ def _pre_hook_stops_tool_call(
             try:
                 _block_event = build_event(
                     EventType.TOOL_RESULT,
+                    results=[_block_meta],
                     **dict(_hook_plan['event_fields'] or {}))
                 stamp_tool_rejection(_block_event, _hook_rejection)
                 append_event(task, _block_event)

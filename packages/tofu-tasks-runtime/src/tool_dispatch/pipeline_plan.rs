@@ -182,6 +182,47 @@ fn git_approval_hint(content: &str, has_git_diag: bool) -> String {
 
 // ── 1. `_pipeline.py`: Settlement, Approval, Aggregate Budget, Replay, Authority, Repair, Screenshots ──
 
+pub fn plan_cache_sync(payload: &Value) -> Value {
+    let execution_status = payload
+        .get("execution_status")
+        .and_then(Value::as_str)
+        .unwrap_or("ok");
+    let tool_content_is_str = payload
+        .get("tool_content_is_str")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let idempotent = payload
+        .get("is_idempotent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut sync_cache_entry = false;
+    let mut cache_trim_tail_to_6 = false;
+    if execution_status == "ok" && tool_content_is_str && idempotent {
+        if let Some(cached_len) = payload.get("producer_cached_chars").and_then(Value::as_i64) {
+            let has_proj = payload
+                .get("producer_has_projection")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_meta = payload
+                .get("producer_has_metadata")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let budgeted_chars = payload
+                .get("budgeted_content_chars")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if cached_len > budgeted_chars || has_proj || has_meta {
+                sync_cache_entry = true;
+                cache_trim_tail_to_6 = has_proj || has_meta;
+            }
+        }
+    }
+    json!({
+        "sync_cache_entry": sync_cache_entry,
+        "cache_trim_tail_to_6": cache_trim_tail_to_6,
+    })
+}
+
 /// Full pure logic of `_settle_tool_result`.
 pub fn plan_tool_settlement(payload: &Value) -> Value {
     let empty_map = Map::new();
@@ -257,10 +298,6 @@ pub fn plan_tool_settlement(payload: &Value) -> Value {
         });
     }
 
-    let execution_status = payload
-        .get("execution_status")
-        .and_then(Value::as_str)
-        .unwrap_or("ok");
     let terminal_status = payload
         .get("terminal_status")
         .and_then(Value::as_str)
@@ -299,32 +336,13 @@ pub fn plan_tool_settlement(payload: &Value) -> Value {
     }
 
     // Producer cache-entry sync eligibility & [:6] tail trim
-    let idempotent = payload
-        .get("is_idempotent")
-        .and_then(Value::as_bool)
+    let cache_sync = plan_cache_sync(payload);
+    let sync_cache_entry = cache_sync["sync_cache_entry"]
+        .as_bool()
         .unwrap_or(false);
-    let mut sync_cache_entry = false;
-    let mut cache_trim_tail_to_6 = false;
-    if execution_status == "ok" && tool_content_is_str && idempotent {
-        if let Some(cached_len) = payload.get("producer_cached_chars").and_then(Value::as_i64) {
-            let has_proj = payload
-                .get("producer_has_projection")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let has_meta = payload
-                .get("producer_has_metadata")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let budgeted_chars = payload
-                .get("budgeted_content_chars")
-                .and_then(Value::as_i64)
-                .unwrap_or(final_content_chars);
-            if cached_len > budgeted_chars || has_proj || has_meta {
-                sync_cache_entry = true;
-                cache_trim_tail_to_6 = has_proj || has_meta;
-            }
-        }
-    }
+    let cache_trim_tail_to_6 = cache_sync["cache_trim_tail_to_6"]
+        .as_bool()
+        .unwrap_or(false);
 
     // L0 withholding predicate + compaction metadata
     let uses_v2 = payload
@@ -1109,6 +1127,7 @@ pub fn plan_call_id_repair(payload: &Value) -> Value {
     let mut used_ids = str_set(payload.get("used_ids"));
     let claimed_ids = str_set(payload.get("claimed_ids"));
     let receipts = payload.get("receipts").and_then(Value::as_object);
+    let direct_receipt = payload.get("receipt").and_then(Value::as_object);
     let random_hexes: Vec<String> = payload
         .get("random_hexes")
         .and_then(Value::as_array)
@@ -1155,9 +1174,11 @@ pub fn plan_call_id_repair(payload: &Value) -> Value {
 
     if historical_used.contains(&tc_id) {
         let call_signature = call_id_signature(fn_name, &fn_args);
-        let receipt = receipts
-            .and_then(|r| r.get(&tc_id))
-            .and_then(Value::as_object);
+        let receipt = direct_receipt.or_else(|| {
+            receipts
+                .and_then(|r| r.get(&tc_id))
+                .and_then(Value::as_object)
+        });
         let exact_reemit = receipt.is_some_and(|r| {
             r.get("signature").and_then(Value::as_str) == Some(call_signature.as_str())
                 && r.get("name").and_then(Value::as_str) == Some(fn_name)
@@ -2685,6 +2706,7 @@ pub fn mutation_paths_clean(payload: &Value) -> Value {
 pub fn dispatch_pipeline_plan(op: &str, payload: &Value) -> Result<Value, RpcError> {
     match op {
         "dispatch.plan_tool_settlement" => Ok(plan_tool_settlement(payload)),
+        "dispatch.plan_cache_sync" => Ok(plan_cache_sync(payload)),
         "dispatch.eval_approval_policy" => Ok(eval_approval_policy(payload)),
         "dispatch.plan_approval_rejection" => Ok(plan_approval_rejection(payload)),
         "dispatch.plan_aggregate_budget_updates" => Ok(plan_aggregate_budget_updates(payload)),
@@ -2916,6 +2938,26 @@ mod tests {
         assert!(empty["round_patches"].get("toolContent").is_none());
         assert!(empty["round_patches"].get("compactionLayer").is_none());
         assert_eq!(empty["round_patches"]["tEnd"], json!(700));
+
+        let sync = plan_cache_sync(&json!({
+            "execution_status": "ok",
+            "tool_content_is_str": true,
+            "is_idempotent": true,
+            "producer_cached_chars": 900,
+            "budgeted_content_chars": 120,
+            "producer_has_projection": true,
+        }));
+        assert_eq!(sync["sync_cache_entry"], json!(true));
+        assert_eq!(sync["cache_trim_tail_to_6"], json!(true));
+
+        let no_sync = plan_cache_sync(&json!({
+            "execution_status": "error",
+            "tool_content_is_str": true,
+            "is_idempotent": true,
+            "producer_cached_chars": 900,
+            "budgeted_content_chars": 120,
+        }));
+        assert_eq!(no_sync["sync_cache_entry"], json!(false));
     }
 
     #[test]

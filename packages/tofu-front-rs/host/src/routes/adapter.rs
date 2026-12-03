@@ -119,9 +119,6 @@ pub(crate) async fn handle(
         let Some(owner_user_id) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
         };
-        if routes.has_recent_desktop_poll() {
-            return None;
-        }
         let mut payload = Map::new();
         payload.insert(
             "namespace".to_owned(),
@@ -143,7 +140,7 @@ pub(crate) async fn handle(
                 .cloned()
                 .unwrap_or_default(),
             Ok(Value::Null) => Vec::new(),
-            Ok(_) | Err(_) => return None,
+            Ok(_) | Err(_) => Vec::new(),
         };
 
         let has_egress_node = rows.iter().any(|row| {

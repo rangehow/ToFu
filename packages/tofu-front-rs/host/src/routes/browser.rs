@@ -431,9 +431,6 @@ pub(crate) async fn handle(
         if require_owner_id(principal).is_none() {
             return Some(v4_unauthorized(method, path, request_id));
         }
-        if routes.has_recent_browser_poll() {
-            return None;
-        }
         if let Some(cid) = query_param(query, "clientId") {
             if !cid.is_empty() {
                 return Some(v4_bad_request(
@@ -463,9 +460,6 @@ pub(crate) async fn handle(
         }
         if require_owner_id(principal).is_none() {
             return Some(v4_unauthorized(method, path, request_id));
-        }
-        if routes.has_recent_browser_poll() {
-            return None;
         }
         if let Some(cid) = query_param(query, "clientId") {
             if !cid.is_empty() {
@@ -504,9 +498,6 @@ pub(crate) async fn handle(
         if require_owner_id(principal).is_none() {
             return Some(v4_unauthorized(method, path, request_id));
         }
-        if routes.has_recent_browser_poll() {
-            return None;
-        }
         return Some(v4_conditional_read_response(
             method,
             headers,
@@ -520,9 +511,6 @@ pub(crate) async fn handle(
         }
         if require_owner_id(principal).is_none() {
             return Some(v4_unauthorized(method, path, request_id));
-        }
-        if routes.has_recent_browser_poll() {
-            return None;
         }
         return Some(v4_conditional_read_response(
             method,

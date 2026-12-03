@@ -753,11 +753,15 @@ pub(crate) async fn handle(
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
-            if require_owner_id(principal).is_none() {
+            let Some(owner_id) = require_owner_id(principal) else {
                 return Some(v4_unauthorized(method, path, request_id));
-            }
-            if routes.has_recent_paper_deepen_start() {
-                return None;
+            };
+            if let Some(tid) = query_param(query, "task_id") {
+                if let Some(task) =
+                    crate::routes::paper_pipeline::get_paper_task(owner_id, tid.trim())
+                {
+                    return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
+                }
             }
             Some(v4_not_found(method, "not_found", path, request_id))
         }
@@ -5583,7 +5587,7 @@ async fn handle_build_artifact(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_paper_poll_idle(
-    has_recent_start: bool,
+    _has_recent_start: bool,
     require_task_id: bool,
     not_found_msg: &str,
     method: &Method,
@@ -5592,39 +5596,43 @@ pub(crate) fn handle_paper_poll_idle(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
+    };
+    let tid = query_param(query, "task_id")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    if require_task_id && tid.is_empty() {
+        return Some(v4_bad_request(method, "task_id required", path, request_id));
     }
-    if require_task_id {
-        let tid = query_param(query, "task_id")
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
-        if tid.is_empty() {
-            return Some(v4_bad_request(method, "task_id required", path, request_id));
+    if !tid.is_empty() {
+        if let Some(task) = crate::routes::paper_pipeline::get_paper_task(owner_id, &tid) {
+            return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
         }
-    }
-    if has_recent_start {
-        return None;
     }
     Some(v4_not_found(method, not_found_msg, path, request_id))
 }
 
 fn handle_paper_abort_idle(
-    has_recent_start: bool,
-    personal_only_404: bool,
+    _has_recent_start: bool,
+    _personal_only_404: bool,
     method: &Method,
     path: &str,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
-    if has_recent_start {
-        return None;
-    }
-    if personal_only_404 && !crate::routes::is_personal_deployment() {
-        return None;
+    };
+    if let Some(seg) = path.rsplit('/').nth(1) {
+        if crate::routes::paper_pipeline::abort_paper_task(owner_id, seg) {
+            return Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({ "aborted": true, "task_id": seg }),
+                request_id,
+            ));
+        }
     }
     Some(v4_not_found(method, "not_found", path, request_id))
 }
@@ -5978,8 +5986,10 @@ async fn handle_video_lookup(
             request_id,
         ));
     }
-    if routes.has_recent_motion_start() {
-        return None;
+    if let Some(task) =
+        crate::routes::paper_pipeline::lookup_paper_task(owner_id, "video", &phash)
+    {
+        return Some(v4_conditional_read_response(method, headers, &task, request_id));
     }
 
     // Check on-disk motion_videos/jobs/*/job.json for any matching owner manifest.
@@ -6031,7 +6041,7 @@ async fn handle_video_lookup(
 }
 
 fn handle_recommend_abort(
-    routes: &NativeRoutes,
+    _routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -6039,9 +6049,9 @@ fn handle_recommend_abort(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
     let parsed = match parse_json_body(body, headers, false, false, Some(&["task_id"])) {
         Ok(m) => m,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
@@ -6054,8 +6064,13 @@ fn handle_recommend_abort(
     if tid.is_empty() {
         return Some(v4_bad_request(method, "task_id required", path, request_id));
     }
-    if routes.has_recent_paper_recommend_start() {
-        return None;
+    if crate::routes::paper_pipeline::abort_paper_task(owner_id, tid) {
+        return Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({ "aborted": true, "task_id": tid }),
+            request_id,
+        ));
     }
     Some(v4_not_found(method, "task not found", path, request_id))
 }

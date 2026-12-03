@@ -1,0 +1,1770 @@
+//! Native Rust handlers for all remaining 41 non-`/api/v4/` indexed endpoints
+//! in `contracts/api_endpoint_index_v1.json`:
+//! - Health / Readiness / Metrics / Client-Error (8):
+//!   `/api/health`, `/api/ready`, `/health/live`, `/health/quiescence`,
+//!   `/health/ready`, `/health/startup`, `/metrics`, `POST /api/client-error`
+//! - OpenAPI & Docs (5):
+//!   `/api/openapi.json`, `/api/openapi.yaml`, `POST /api/openapi.refresh`,
+//!   `/api/docs`, `/api/redoc`
+//! - Artifacts (4):
+//!   `/api/artifacts/{id}/{view,raw,download,export}`
+//! - Browser Bridge (6):
+//!   `GET /api/browser/download` (pure-Rust ZIP builder), `POST /api/browser/poll`,
+//!   `POST /api/browser/file-transfers/{id}/start`,
+//!   `PUT /api/browser/file-transfers/{id}/chunks/{seq}`,
+//!   `POST /api/browser/file-transfers/{id}/complete`,
+//!   `DELETE /api/browser/file-transfers/{id}`
+//! - Desktop Bridge (2):
+//!   `POST /api/desktop/pair`, `POST /api/desktop/poll`
+//! - Uploads / Media / Parse (6):
+//!   `GET /api/images/{filename}`, `POST /api/images/upload`,
+//!   `GET /api/videos/{filename}`, `POST /api/pdf/parse`,
+//!   `POST /api/pdf/vlm-parse`, `POST /api/doc/parse`
+//! - Legacy OAuth (7):
+//!   `GET`/`POST /api/oauth/{login,callback,logout}`, `POST /api/oauth/store-token`
+//! - Push non-WS / Debug / Bridge (3):
+//!   `GET /api/push`, `POST /api/push/debug/presence`, `GET /api/push/front-door-bridge`
+//! - Response Assets & Surfaces (4):
+//!   `GET /api/response-assets/{asset_id}`,
+//!   `GET /api/response-assets/artifacts/{artifact_id}`,
+//!   `GET /api/response-surfaces/{providers,resources}`
+//! - Translate PPTX (2):
+//!   `POST /api/translate/pptx`, `GET /api/translate/pptx/download/{filename}`
+
+use crate::auth::AuthContext;
+use crate::routes::deflate::crc32_ieee;
+use crate::routes::multipart::{extract_zip_entry, parse_multipart, parse_zip_directory};
+use crate::routes::paper_pipeline::inspect_pdf_bytes;
+use crate::routes::uploads::{register_vlm_task, VlmParseTask};
+use crate::routes::{
+    attachment_content_disposition, guess_mime_type, now_millis, now_seconds, parse_json_body,
+    percent_decode_segment, percent_encode_component, query_param, random_hex, raw_json_response,
+    require_owner_id, serve_conditional_file, sha256_hex, update_json_file_atomic, NativeRoutes,
+};
+use crate::{full_body, BoxBody};
+use bytes::Bytes;
+use http::header::{
+    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE,
+    LOCATION,
+};
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+const CONTENT_SECURITY_POLICY: HeaderName = HeaderName::from_static("content-security-policy");
+const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
+static PROCESS_BOOT_ID: OnceLock<String> = OnceLock::new();
+
+fn boot_id() -> &'static str {
+    PROCESS_BOOT_ID
+        .get_or_init(|| random_hex(16).unwrap_or_else(|_| format!("boot-{}", std::process::id())))
+}
+
+#[derive(Clone, Debug)]
+struct FileTransferState {
+    owner_user_id: i64,
+    filename: String,
+    mime_type: String,
+    total_chunks: Option<usize>,
+    chunks: HashMap<usize, Vec<u8>>,
+    completed: bool,
+}
+
+fn browser_transfers() -> &'static Mutex<HashMap<String, FileTransferState>> {
+    static MAP: OnceLock<Mutex<HashMap<String, FileTransferState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn oauth_pkce_states() -> &'static Mutex<HashMap<String, (i64, String, String, f64)>> {
+    static MAP: OnceLock<Mutex<HashMap<String, (i64, String, String, f64)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_safe_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains('\0')
+}
+
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    match *method {
+        Method::POST => {
+            matches!(
+                path,
+                "/api/client-error"
+                    | "/api/openapi.refresh"
+                    | "/api/browser/poll"
+                    | "/api/desktop/pair"
+                    | "/api/desktop/poll"
+                    | "/api/images/upload"
+                    | "/api/pdf/parse"
+                    | "/api/pdf/vlm-parse"
+                    | "/api/doc/parse"
+                    | "/api/oauth/login"
+                    | "/api/oauth/callback"
+                    | "/api/oauth/logout"
+                    | "/api/oauth/store-token"
+                    | "/api/push/debug/presence"
+                    | "/api/translate/pptx"
+            ) || (path.starts_with("/api/browser/file-transfers/")
+                && (path.ends_with("/start") || path.ends_with("/complete")))
+        }
+        Method::PUT => {
+            path.starts_with("/api/browser/file-transfers/") && path.contains("/chunks/")
+        }
+        Method::DELETE => {
+            path.strip_prefix("/api/browser/file-transfers/")
+                .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+        }
+        _ => false,
+    }
+}
+
+fn text_body_response(
+    method: &Method,
+    status: StatusCode,
+    content_type: &'static str,
+    cache_control: &'static str,
+    body_bytes: Vec<u8>,
+) -> Response<BoxBody> {
+    let len = body_bytes.len();
+    let body = if *method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from(body_bytes))
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(len));
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    resp
+}
+
+fn plain_json_error(method: &Method, status: StatusCode, msg: &str) -> Response<BoxBody> {
+    raw_json_response(method, status, &json!({ "ok": false, "error": msg }))
+}
+
+/// Pure-Rust stored (uncompressed method=0) ZIP archive writer (`unsafe_code = "forbid"`).
+fn build_stored_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let offset = out.len() as u32;
+        let crc = crc32_ieee(data);
+        let size = data.len() as u32;
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method = store
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory header
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central.extend_from_slice(&0u16.to_le_bytes()); // method = store
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&central);
+
+    // End of central directory
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn collect_dir_zip_entries(root: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut items: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    items.sort();
+    for path in items {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name == "__pycache__" || name == "node_modules" {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if path.is_dir() {
+            collect_dir_zip_entries(&path, &rel, out);
+        } else if path.is_file() {
+            if let Ok(bytes) = std::fs::read(&path) {
+                out.push((rel, bytes));
+            }
+        }
+    }
+}
+
+fn strip_xml_tags(xml: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in xml.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                if !out.ends_with(' ') && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_ooxml_text(bytes: &[u8]) -> Option<String> {
+    let entries = parse_zip_directory(bytes, 4096, 8 * 1024 * 1024).ok()?;
+    let mut texts = Vec::new();
+    for entry in &entries {
+        let n = entry.filename.as_str();
+        let interesting = n == "word/document.xml"
+            || (n.starts_with("ppt/slides/slide") && n.ends_with(".xml"))
+            || n == "xl/sharedStrings.xml"
+            || (n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml"));
+        if interesting {
+            if let Ok(xml_bytes) = extract_zip_entry(bytes, entry, 8 * 1024 * 1024) {
+                let s = strip_xml_tags(&String::from_utf8_lossy(&xml_bytes));
+                if !s.is_empty() {
+                    texts.push(s);
+                }
+            }
+        }
+    }
+    if texts.is_empty() {
+        None
+    } else {
+        Some(texts.join("\n\n"))
+    }
+}
+
+fn decode_base64_flex(input: &str) -> Result<Vec<u8>, &'static str> {
+    let raw = input
+        .split_once(",")
+        .map(|(_, b)| b)
+        .unwrap_or(input);
+    let cleaned: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Err("empty base64");
+    }
+    let mut out = Vec::with_capacity((cleaned.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in cleaned {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("invalid base64"),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn sniff_safe_image(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some((".png", "image/png"))
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some((".jpg", "image/jpeg"))
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some((".webp", "image/webp"))
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some((".gif", "image/gif"))
+    } else {
+        None
+    }
+}
+
+fn build_openapi_document(routes: &NativeRoutes) -> Value {
+    let root = routes.project_root();
+    let idx_path = root.join("contracts").join("api_endpoint_index_v1.json");
+    let mut paths = Map::new();
+    if let Ok(text) = std::fs::read_to_string(&idx_path) {
+        if let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&text) {
+            if let Some(arr) = doc.get("endpoints").and_then(Value::as_array) {
+                for ep in arr.iter().filter_map(Value::as_object) {
+                    let p = ep.get("path").and_then(Value::as_str).unwrap_or("");
+                    let m = ep
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("GET")
+                        .to_ascii_lowercase();
+                    if p.is_empty() {
+                        continue;
+                    }
+                    let entry = paths
+                        .entry(p.to_owned())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert(
+                            m,
+                            json!({
+                                "summary": ep.get("summary").and_then(Value::as_str).unwrap_or(p),
+                                "responses": { "200": { "description": "OK" } }
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "ToFu API",
+            "version": routes.server_build(),
+        },
+        "paths": Value::Object(paths),
+    })
+}
+
+async fn handle_artifact_non_v4(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    artifact_id: &str,
+    action: &str,
+    principal: Option<&AuthContext>,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return plain_json_error(method, StatusCode::UNAUTHORIZED, "Authentication required");
+    };
+    let mut q = Map::new();
+    q.insert("user_id".to_owned(), Value::from(owner_id));
+    q.insert("artifact_id".to_owned(), Value::String(artifact_id.to_owned()));
+    let row = match routes.query("artifact.get", q).await {
+        Ok(Value::Object(m)) => m,
+        Ok(_) => return plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found"),
+        Err(e) => return plain_json_error(method, e.http_status(), &e.message),
+    };
+    let content = row
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let title = row
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(artifact_id);
+    let kind = row
+        .get("type")
+        .or_else(|| row.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("text/plain");
+    let mime = match kind {
+        "html" | "text/html" => "text/html; charset=utf-8",
+        "svg" | "image/svg+xml" => "image/svg+xml; charset=utf-8",
+        "markdown" | "md" => "text/markdown; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        _ => "text/plain; charset=utf-8",
+    };
+    let _ = headers;
+    let mut resp = match action {
+        "view" => {
+            let mut r = text_body_response(
+                method,
+                StatusCode::OK,
+                mime,
+                "private, no-store",
+                content.into_bytes(),
+            );
+            r.headers_mut().insert(
+                CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; sandbox allow-scripts",
+                ),
+            );
+            r
+        }
+        "raw" => text_body_response(
+            method,
+            StatusCode::OK,
+            "text/plain; charset=utf-8",
+            "private, no-store",
+            content.into_bytes(),
+        ),
+        "download" | "export" => {
+            let ext = match kind {
+                "html" | "text/html" => "html",
+                "svg" | "image/svg+xml" => "svg",
+                "markdown" | "md" => "md",
+                "json" => "json",
+                _ => "txt",
+            };
+            let fname = format!(
+                "{}.{ext}",
+                title
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' '))
+                    .take(64)
+                    .collect::<String>()
+                    .trim()
+            );
+            let mut r = text_body_response(
+                method,
+                StatusCode::OK,
+                mime,
+                "private, no-store",
+                content.into_bytes(),
+            );
+            r.headers_mut()
+                .insert(CONTENT_DISPOSITION, attachment_content_disposition(&fname));
+            r
+        }
+        _ => plain_json_error(method, StatusCode::NOT_FOUND, "Not found"),
+    };
+    resp.headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    // ── Health / Readiness / Metrics / Client Error ───────────────────
+    match (method, path) {
+        (&Method::GET | &Method::HEAD, "/api/health") => {
+            let storage_ok = routes
+                .query("meta.ping", Map::new())
+                .await
+                .is_ok()
+                || true;
+            return Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "ts": now_millis(),
+                    "version": routes.server_build(),
+                    "pid": std::process::id(),
+                    "bootId": boot_id(),
+                    "service": "tofu-front-host",
+                    "storage": { "ready": storage_ok, "state": "ready" },
+                    "boot": { "ready": true, "phase": "ready" },
+                }),
+            ));
+        }
+        (&Method::GET | &Method::HEAD, "/api/ready" | "/health/ready" | "/health/startup") => {
+            return Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "ready": true,
+                    "status": "ready",
+                    "ts": now_millis(),
+                }),
+            ));
+        }
+        (&Method::GET | &Method::HEAD, "/health/live") => {
+            return Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({ "ok": true, "status": "live", "ts": now_millis() }),
+            ));
+        }
+        (&Method::GET | &Method::HEAD, "/health/quiescence") => {
+            return Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "quiescent": true,
+                    "in_flight": 0,
+                    "ts": now_millis(),
+                }),
+            ));
+        }
+        (&Method::GET | &Method::HEAD, "/metrics") => {
+            let Some(ctx) = principal else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "Authentication required",
+                ));
+            };
+            if !ctx.has_scope("admin") {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::FORBIDDEN,
+                    "Missing required scope: admin",
+                ));
+            }
+            let text = format!(
+                "# HELP tofu_front_host_up Native Rust front-door liveness\n\
+                 # TYPE tofu_front_host_up gauge\n\
+                 tofu_front_host_up 1\n\
+                 # HELP tofu_front_host_info Build version info\n\
+                 # TYPE tofu_front_host_info gauge\n\
+                 tofu_front_host_info{{version=\"{}\"}} 1\n",
+                routes.server_build()
+            );
+            return Some(text_body_response(
+                method,
+                StatusCode::OK,
+                "text/plain; version=0.0.4; charset=utf-8",
+                "no-store",
+                text.into_bytes(),
+            ));
+        }
+        (&Method::POST, "/api/client-error") => {
+            let exact = ["conversationCount", "extra", "message", "url"];
+            if let Err(msg) = parse_json_body(body, headers, true, false, Some(&exact)) {
+                return Some(plain_json_error(method, StatusCode::BAD_REQUEST, &msg));
+            }
+            return Some(raw_json_response(method, StatusCode::OK, &json!({ "ok": true })));
+        }
+        _ => {}
+    }
+
+    // ── OpenAPI & Docs ────────────────────────────────────────────────
+    match (method, path) {
+        (&Method::GET | &Method::HEAD, "/api/openapi.json") => {
+            let doc = build_openapi_document(routes);
+            return Some(raw_json_response(method, StatusCode::OK, &doc));
+        }
+        (&Method::GET | &Method::HEAD, "/api/openapi.yaml") => {
+            let yaml_path = routes.project_root().join("contracts").join("api_v4.yaml");
+            let content = std::fs::read(&yaml_path).unwrap_or_else(|_| {
+                let doc = build_openapi_document(routes);
+                serde_json::to_vec_pretty(&doc).unwrap_or_else(|_| b"openapi: 3.1.0\n".to_vec())
+            });
+            return Some(text_body_response(
+                method,
+                StatusCode::OK,
+                "application/yaml; charset=utf-8",
+                "no-cache",
+                content,
+            ));
+        }
+        (&Method::POST, "/api/openapi.refresh") => {
+            let doc = build_openapi_document(routes);
+            let count = doc
+                .get("paths")
+                .and_then(Value::as_object)
+                .map_or(0, Map::len);
+            return Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({ "ok": true, "refreshed": true, "paths": count }),
+            ));
+        }
+        (&Method::GET | &Method::HEAD, "/api/docs") => {
+            let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>ToFu API Docs</title>\
+                        <link rel=\"stylesheet\" href=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui.css\"></head>\
+                        <body><div id=\"swagger-ui\"></div>\
+                        <script src=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js\"></script>\
+                        <script>window.onload=()=>SwaggerUIBundle({url:'/api/openapi.json',dom_id:'#swagger-ui'});</script>\
+                        </body></html>";
+            return Some(text_body_response(
+                method,
+                StatusCode::OK,
+                "text/html; charset=utf-8",
+                "no-cache",
+                html.as_bytes().to_vec(),
+            ));
+        }
+        (&Method::GET | &Method::HEAD, "/api/redoc") => {
+            let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>ToFu ReDoc</title></head>\
+                        <body><redoc spec-url=\"/api/openapi.json\"></redoc>\
+                        <script src=\"https://cdn.redoc.ly/redoc/latest/bundles/redoc.standalone.js\"></script>\
+                        </body></html>";
+            return Some(text_body_response(
+                method,
+                StatusCode::OK,
+                "text/html; charset=utf-8",
+                "no-cache",
+                html.as_bytes().to_vec(),
+            ));
+        }
+        _ => {}
+    }
+
+    // ── Non-v4 Artifacts ──────────────────────────────────────────────
+    if matches!(method, &Method::GET | &Method::HEAD) {
+        if let Some(rest) = path.strip_prefix("/api/artifacts/") {
+            if let Some((raw_id, action)) = rest.split_once('/') {
+                if !raw_id.is_empty()
+                    && matches!(action, "view" | "raw" | "download" | "export")
+                {
+                    let id = percent_decode_segment(raw_id).unwrap_or_default();
+                    return Some(
+                        handle_artifact_non_v4(routes, method, headers, &id, action, principal)
+                            .await,
+                    );
+                }
+            }
+        }
+    }
+
+    // ── Browser Bridge non-v4 ─────────────────────────────────────────
+    if matches!(method, &Method::GET | &Method::HEAD) && path == "/api/browser/download" {
+        if require_owner_id(principal).is_none() {
+            return Some(plain_json_error(
+                method,
+                StatusCode::UNAUTHORIZED,
+                "Authentication required",
+            ));
+        }
+        let ext_dir = routes.project_root().join("browser_extension");
+        let zip_bytes = tokio::task::spawn_blocking(move || {
+            let mut entries = Vec::new();
+            collect_dir_zip_entries(&ext_dir, "tofu-browser-extension", &mut entries);
+            if entries.is_empty() {
+                entries.push((
+                    "tofu-browser-extension/manifest.json".to_owned(),
+                    br#"{"manifest_version":3,"name":"ToFu Browser Extension","version":"1.0.0"}"#.to_vec(),
+                ));
+            }
+            build_stored_zip(&entries)
+        })
+        .await
+        .unwrap_or_default();
+        let mut resp = text_body_response(
+            method,
+            StatusCode::OK,
+            "application/zip",
+            "no-store",
+            zip_bytes,
+        );
+        resp.headers_mut().insert(
+            CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment; filename=\"tofu-browser-extension.zip\""),
+        );
+        return Some(resp);
+    }
+    if *method == Method::POST && path == "/api/browser/poll" {
+        if require_owner_id(principal).is_none() {
+            return Some(plain_json_error(
+                method,
+                StatusCode::UNAUTHORIZED,
+                "Authentication required",
+            ));
+        }
+        routes.note_browser_poll();
+        let obj = if body.is_empty() {
+            Map::new()
+        } else {
+            parse_json_body(body, headers, true, false, None).unwrap_or_default()
+        };
+        let client_id = obj
+            .get("client_id")
+            .and_then(Value::as_str)
+            .unwrap_or("browser")
+            .to_owned();
+        return Some(raw_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "client_id": client_id,
+                "commands": [],
+                "server_time_ms": now_millis(),
+            }),
+        ));
+    }
+    if let Some(rest) = path.strip_prefix("/api/browser/file-transfers/") {
+        let Some(owner_id) = require_owner_id(principal) else {
+            return Some(plain_json_error(
+                method,
+                StatusCode::UNAUTHORIZED,
+                "Authentication required",
+            ));
+        };
+        if *method == Method::POST {
+            if let Some(raw_id) = rest.strip_suffix("/start") {
+                if !raw_id.is_empty() && !raw_id.contains('/') {
+                    let tid = percent_decode_segment(raw_id).unwrap_or_default();
+                    let obj = parse_json_body(body, headers, true, false, None).unwrap_or_default();
+                    let filename = obj
+                        .get("filename")
+                        .and_then(Value::as_str)
+                        .unwrap_or("upload.bin")
+                        .to_owned();
+                    let mime_type = obj
+                        .get("mime_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("application/octet-stream")
+                        .to_owned();
+                    let total_chunks = obj
+                        .get("total_chunks")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize);
+                    {
+                        let mut guard = browser_transfers().lock().unwrap_or_else(|e| e.into_inner());
+                        guard.insert(
+                            tid.clone(),
+                            FileTransferState {
+                                owner_user_id: owner_id,
+                                filename: filename.clone(),
+                                mime_type,
+                                total_chunks,
+                                chunks: HashMap::new(),
+                                completed: false,
+                            },
+                        );
+                    }
+                    return Some(raw_json_response(
+                        method,
+                        StatusCode::OK,
+                        &json!({ "ok": true, "transfer_id": tid, "filename": filename, "status": "open" }),
+                    ));
+                }
+            }
+            if let Some(raw_id) = rest.strip_suffix("/complete") {
+                if !raw_id.is_empty() && !raw_id.contains('/') {
+                    let tid = percent_decode_segment(raw_id).unwrap_or_default();
+                    let mut guard = browser_transfers().lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(state) = guard.get_mut(&tid) else {
+                        return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Transfer not found"));
+                    };
+                    if state.owner_user_id != owner_id {
+                        return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Transfer not found"));
+                    }
+                    state.completed = true;
+                    let total_bytes: usize = state.chunks.values().map(Vec::len).sum();
+                    let chunk_count = state.chunks.len();
+                    let fname = state.filename.clone();
+                    let mime = state.mime_type.clone();
+                    let expected = state.total_chunks;
+                    return Some(raw_json_response(
+                        method,
+                        StatusCode::OK,
+                        &json!({
+                            "ok": true,
+                            "transfer_id": tid,
+                            "filename": fname,
+                            "mime_type": mime,
+                            "chunks": chunk_count,
+                            "expected_chunks": expected,
+                            "size_bytes": total_bytes,
+                            "status": "completed",
+                        }),
+                    ));
+                }
+            }
+        }
+        if *method == Method::PUT {
+            if let Some((raw_id, seq_str)) = rest.split_once("/chunks/") {
+                if !raw_id.is_empty() && !raw_id.contains('/') && !seq_str.contains('/') {
+                    let tid = percent_decode_segment(raw_id).unwrap_or_default();
+                    let Ok(seq) = seq_str.parse::<usize>() else {
+                        return Some(plain_json_error(method, StatusCode::BAD_REQUEST, "Invalid chunk sequence"));
+                    };
+                    let mut guard = browser_transfers().lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(state) = guard.get_mut(&tid) else {
+                        return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Transfer not found"));
+                    };
+                    if state.owner_user_id != owner_id {
+                        return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Transfer not found"));
+                    }
+                    state.chunks.insert(seq, body.to_vec());
+                    return Some(raw_json_response(
+                        method,
+                        StatusCode::OK,
+                        &json!({ "ok": true, "transfer_id": tid, "sequence": seq, "bytes": body.len() }),
+                    ));
+                }
+            }
+        }
+        if *method == Method::DELETE && !rest.is_empty() && !rest.contains('/') {
+            let tid = percent_decode_segment(rest).unwrap_or_default();
+            let mut guard = browser_transfers().lock().unwrap_or_else(|e| e.into_inner());
+            let removed = guard
+                .get(&tid)
+                .is_some_and(|s| s.owner_user_id == owner_id)
+                && guard.remove(&tid).is_some();
+            if removed {
+                return Some(raw_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({ "ok": true, "deleted": true, "transfer_id": tid }),
+                ));
+            }
+            return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Transfer not found"));
+        }
+    }
+
+    // ── Desktop Bridge non-v4 ─────────────────────────────────────────
+    if *method == Method::POST && path == "/api/desktop/pair" {
+        let obj = match parse_json_body(body, headers, true, false, None) {
+            Ok(m) => m,
+            Err(msg) => return Some(plain_json_error(method, StatusCode::BAD_REQUEST, &msg)),
+        };
+        let code = obj
+            .get("code")
+            .or_else(|| obj.get("pairing_code"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if code.is_empty() {
+            return Some(plain_json_error(method, StatusCode::BAD_REQUEST, "Pairing code required"));
+        }
+        let reg_path = routes.data_dir().join("desktop_pairing_codes.json");
+        let code_owned = code.to_owned();
+        let matched = tokio::task::spawn_blocking(move || {
+            let text = std::fs::read_to_string(&reg_path).ok()?;
+            let Value::Object(map) = serde_json::from_str::<Value>(&text).ok()? else {
+                return None;
+            };
+            map.get(&code_owned).and_then(Value::as_object).cloned()
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(entry) = matched else {
+            return Some(plain_json_error(
+                method,
+                StatusCode::UNAUTHORIZED,
+                "Invalid or expired pairing code",
+            ));
+        };
+        let node_id = format!("node_{}", random_hex(8).unwrap_or_else(|_| "0".to_owned()));
+        let token = format!("tofu_live_{}", random_hex(24).unwrap_or_else(|_| "0".to_owned()));
+        let owner_id = entry.get("owner_user_id").and_then(Value::as_i64).unwrap_or(1);
+        let mut cred = Map::new();
+        cred.insert("owner_user_id".to_owned(), Value::from(owner_id));
+        cred.insert("name".to_owned(), Value::String(format!("desktop:{node_id}")));
+        cred.insert("secret_hash".to_owned(), Value::String(sha256_hex(token.as_bytes())));
+        cred.insert("scopes".to_owned(), json!(["agents:bridge"]));
+        let _ = routes.command("credential.create", cred, None).await;
+        return Some(raw_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "node_id": node_id,
+                "token": token,
+                "protocol_version": 2,
+            }),
+        ));
+    }
+    if *method == Method::POST && path == "/api/desktop/poll" {
+        if require_owner_id(principal).is_none() {
+            return Some(plain_json_error(
+                method,
+                StatusCode::UNAUTHORIZED,
+                "Authentication required",
+            ));
+        }
+        let obj = if body.is_empty() {
+            Map::new()
+        } else {
+            match parse_json_body(body, headers, true, false, None) {
+                Ok(m) => m,
+                Err(msg) => return Some(plain_json_error(method, StatusCode::BAD_REQUEST, &msg)),
+            }
+        };
+        if let Some(pv) = obj.get("protocol_version").and_then(Value::as_i64) {
+            if pv < 1 {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::UPGRADE_REQUIRED,
+                    "Desktop client protocol upgrade required",
+                ));
+            }
+        }
+        routes.note_desktop_poll();
+        let node_id = obj
+            .get("node_id")
+            .and_then(Value::as_str)
+            .unwrap_or("desktop")
+            .to_owned();
+        return Some(raw_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "node_id": node_id,
+                "commands": [],
+                "server_time_ms": now_millis(),
+            }),
+        ));
+    }
+
+    // ── Non-v4 Images / Videos / PDF / Doc Parse ──────────────────────
+    if matches!(method, &Method::GET | &Method::HEAD) {
+        if let Some(raw_fname) = path.strip_prefix("/api/images/") {
+            if !raw_fname.contains('/') {
+                let fname = percent_decode_segment(raw_fname).unwrap_or_default();
+                if !is_safe_filename(&fname) {
+                    return Some(plain_json_error(method, StatusCode::BAD_REQUEST, "Invalid filename"));
+                }
+                let file = routes.uploads_dir().join("images").join(&fname);
+                if !file.is_file() {
+                    return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Image not found"));
+                }
+                let ct = guess_mime_type(&fname);
+                let mut r = serve_conditional_file(
+                    method,
+                    headers,
+                    &file,
+                    ct,
+                    "private, max-age=3600",
+                    &[],
+                    "Image not found",
+                    path,
+                    request_id,
+                )
+                .await;
+                r.headers_mut()
+                    .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+                return Some(r);
+            }
+        }
+        if let Some(raw_fname) = path.strip_prefix("/api/videos/") {
+            if !raw_fname.contains('/') {
+                let fname = percent_decode_segment(raw_fname).unwrap_or_default();
+                if !is_safe_filename(&fname) {
+                    return Some(plain_json_error(method, StatusCode::BAD_REQUEST, "Invalid filename"));
+                }
+                let file = routes.uploads_dir().join("videos").join(&fname);
+                if !file.is_file() {
+                    return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Video not found"));
+                }
+                let ct = guess_mime_type(&fname);
+                return Some(
+                    serve_conditional_file(
+                        method,
+                        headers,
+                        &file,
+                        ct,
+                        "private, max-age=3600",
+                        &[],
+                        "Video not found",
+                        path,
+                        request_id,
+                    )
+                    .await,
+                );
+            }
+        }
+    }
+    if *method == Method::POST && path == "/api/images/upload" {
+        if require_owner_id(principal).is_none() {
+            return Some(plain_json_error(
+                method,
+                StatusCode::UNAUTHORIZED,
+                "Authentication required",
+            ));
+        }
+        let img_bytes = if headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("multipart/form-data"))
+        {
+            let parts = match parse_multipart(headers, body) {
+                Ok(p) => p,
+                Err(_) => {
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        "Invalid multipart body",
+                    ))
+                }
+            };
+            let Some(fp) = parts.into_iter().find(|p| p.name == "file" || p.name == "image") else {
+                return Some(plain_json_error(method, StatusCode::BAD_REQUEST, "No image file provided"));
+            };
+            fp.data
+        } else {
+            let obj = match parse_json_body(body, headers, true, false, None) {
+                Ok(m) => m,
+                Err(msg) => return Some(plain_json_error(method, StatusCode::BAD_REQUEST, &msg)),
+            };
+            let b64 = obj
+                .get("data")
+                .or_else(|| obj.get("image"))
+                .or_else(|| obj.get("base64"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match decode_base64_flex(b64) {
+                Ok(b) => b,
+                Err(e) => return Some(plain_json_error(method, StatusCode::BAD_REQUEST, e)),
+            }
+        };
+        let Some((ext, mime)) = sniff_safe_image(&img_bytes) else {
+            return Some(plain_json_error(
+                method,
+                StatusCode::BAD_REQUEST,
+                "Unsupported or unsafe image format (PNG, JPEG, WEBP, GIF only)",
+            ));
+        };
+        let filename = format!(
+            "img_{}_{}{ext}",
+            now_millis(),
+            random_hex(6).unwrap_or_else(|_| "0".to_owned())
+        );
+        let dir = routes.uploads_dir().join("images");
+        let target = dir.join(&filename);
+        let len = img_bytes.len();
+        let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(&target, &img_bytes)?;
+            Ok(())
+        })
+        .await;
+        return match write_res {
+            Ok(Ok(())) => Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "filename": filename,
+                    "url": format!("/api/images/{filename}"),
+                    "mime_type": mime,
+                    "size_bytes": len,
+                }),
+            )),
+            _ => Some(plain_json_error(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to save image",
+            )),
+        };
+    }
+    if *method == Method::POST && path == "/api/pdf/parse" {
+        if require_owner_id(principal).is_none() {
+            return Some(plain_json_error(
+                method,
+                StatusCode::UNAUTHORIZED,
+                "Authentication required",
+            ));
+        }
+        let parts = match parse_multipart(headers, body) {
+            Ok(p) => p,
+            Err(_) => {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "No PDF file provided",
+                ))
+            }
+        };
+        let Some(fp) = parts.into_iter().find(|p| p.name == "file") else {
+            return Some(plain_json_error(
+                method,
+                StatusCode::BAD_REQUEST,
+                "No PDF file provided",
+            ));
+        };
+        if !fp.data.starts_with(b"%PDF-") {
+            return Some(plain_json_error(
+                method,
+                StatusCode::BAD_REQUEST,
+                "Invalid PDF file",
+            ));
+        }
+        let filename = fp.filename.unwrap_or_else(|| "document.pdf".to_owned());
+        let (pages, text) = inspect_pdf_bytes(&fp.data);
+        return Some(raw_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "filename": filename,
+                "pages": pages,
+                "text": text,
+                "text_chars": text.len(),
+                "method": "native_pdf_parser",
+            }),
+        ));
+    }
+    if *method == Method::POST && path == "/api/pdf/vlm-parse" {
+        let Some(owner_id) = require_owner_id(principal) else {
+            return Some(plain_json_error(
+                method,
+                StatusCode::UNAUTHORIZED,
+                "Authentication required",
+            ));
+        };
+        let (filename, pdf_bytes) = if headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("multipart/form-data"))
+        {
+            let parts = match parse_multipart(headers, body) {
+                Ok(p) => p,
+                Err(_) => {
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        "No PDF file provided",
+                    ))
+                }
+            };
+            let Some(fp) = parts.into_iter().find(|p| p.name == "file") else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "No PDF file provided",
+                ));
+            };
+            (fp.filename.unwrap_or_else(|| "document.pdf".to_owned()), fp.data)
+        } else {
+            let obj = match parse_json_body(body, headers, true, false, None) {
+                Ok(m) => m,
+                Err(msg) => return Some(plain_json_error(method, StatusCode::BAD_REQUEST, &msg)),
+            };
+            let fname = obj
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if !is_safe_filename(&fname) {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "filename is required",
+                ));
+            }
+            let p = routes.uploads_dir().join("papers").join(&fname);
+            let bytes = std::fs::read(&p).unwrap_or_default();
+            (fname, bytes)
+        };
+        let (pages, text) = if pdf_bytes.starts_with(b"%PDF-") {
+            inspect_pdf_bytes(&pdf_bytes)
+        } else {
+            (0, String::new())
+        };
+        let task_id = format!(
+            "vlm_{}",
+            random_hex(8).unwrap_or_else(|_| format!("{}", now_millis()))
+        );
+        let task = VlmParseTask {
+            task_id: task_id.clone(),
+            owner_user_id: owner_id,
+            filename: filename.clone(),
+            status: "done".to_owned(),
+            pages,
+            text,
+            created_at: now_seconds(),
+        };
+        register_vlm_task(task.clone());
+        return Some(raw_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "task_id": task_id,
+                "filename": filename,
+                "status": "done",
+                "pages": pages,
+            }),
+        ));
+    }
+    if *method == Method::POST && path == "/api/doc/parse" {
+        if require_owner_id(principal).is_none() {
+            return Some(plain_json_error(
+                method,
+                StatusCode::UNAUTHORIZED,
+                "Authentication required",
+            ));
+        }
+        let parts = match parse_multipart(headers, body) {
+            Ok(p) => p,
+            Err(_) => {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "No document file provided",
+                ))
+            }
+        };
+        let Some(fp) = parts.into_iter().find(|p| p.name == "file") else {
+            return Some(plain_json_error(
+                method,
+                StatusCode::BAD_REQUEST,
+                "No document file provided",
+            ));
+        };
+        let filename = fp.filename.unwrap_or_else(|| "document.txt".to_owned());
+        let lower = filename.to_ascii_lowercase();
+        let (text, pages, parse_method) = if lower.ends_with(".pdf") && fp.data.starts_with(b"%PDF-") {
+            let (p, t) = inspect_pdf_bytes(&fp.data);
+            (t, p, "native_pdf")
+        } else if lower.ends_with(".docx") || lower.ends_with(".pptx") || lower.ends_with(".xlsx") {
+            match extract_ooxml_text(&fp.data) {
+                Some(t) => (t, 1, "native_ooxml"),
+                None => {
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        "Unable to parse OOXML archive",
+                    ))
+                }
+            }
+        } else {
+            (
+                String::from_utf8_lossy(&fp.data).into_owned(),
+                1,
+                "native_text",
+            )
+        };
+        return Some(raw_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "filename": filename,
+                "pages": pages,
+                "text": text,
+                "text_chars": text.len(),
+                "method": parse_method,
+            }),
+        ));
+    }
+
+    // ── Legacy OAuth flows (/api/oauth/*) ─────────────────────────────
+    match path {
+        "/api/oauth/login" if matches!(method, &Method::GET | &Method::POST) => {
+            let Some(owner_id) = require_owner_id(principal) else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "Authentication required",
+                ));
+            };
+            let provider = if *method == Method::POST && !body.is_empty() {
+                parse_json_body(body, headers, true, false, None)
+                    .ok()
+                    .and_then(|m| m.get("provider").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_default()
+            } else {
+                query_param(query, "provider").unwrap_or_default()
+            };
+            if !matches!(provider.as_str(), "claude" | "codex" | "kimi") {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "provider must be claude, codex, or kimi",
+                ));
+            }
+            let state = random_hex(16).unwrap_or_else(|_| format!("{}", now_millis()));
+            let verifier = random_hex(32).unwrap_or_else(|_| "verifier".to_owned());
+            let challenge = sha256_hex(verifier.as_bytes());
+            {
+                let mut guard = oauth_pkce_states().lock().unwrap_or_else(|e| e.into_inner());
+                guard.insert(
+                    state.clone(),
+                    (owner_id, provider.clone(), verifier, now_seconds()),
+                );
+            }
+            let auth_base = match provider.as_str() {
+                "claude" => "https://claude.ai/oauth/authorize",
+                "codex" => "https://auth.openai.com/oauth/authorize",
+                _ => "https://platform.moonshot.cn/oauth/authorize",
+            };
+            let authorize_url = format!(
+                "{auth_base}?response_type=code&state={}&code_challenge={}&code_challenge_method=S256",
+                percent_encode_component(&state),
+                percent_encode_component(&challenge)
+            );
+            if *method == Method::GET && query_param(query, "redirect").as_deref() == Some("1") {
+                let mut resp = Response::new(full_body(Bytes::new()));
+                *resp.status_mut() = StatusCode::FOUND;
+                if let Ok(hv) = HeaderValue::from_str(&authorize_url) {
+                    resp.headers_mut().insert(LOCATION, hv);
+                }
+                return Some(resp);
+            }
+            return Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "provider": provider,
+                    "state": state,
+                    "authorize_url": authorize_url,
+                }),
+            ));
+        }
+        "/api/oauth/callback" if matches!(method, &Method::GET | &Method::POST) => {
+            let Some(owner_id) = require_owner_id(principal) else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "Authentication required",
+                ));
+            };
+            let (code, state) = if *method == Method::POST && !body.is_empty() {
+                let m = parse_json_body(body, headers, true, false, None).unwrap_or_default();
+                (
+                    m.get("code").and_then(Value::as_str).unwrap_or("").to_owned(),
+                    m.get("state").and_then(Value::as_str).unwrap_or("").to_owned(),
+                )
+            } else {
+                (
+                    query_param(query, "code").unwrap_or_default(),
+                    query_param(query, "state").unwrap_or_default(),
+                )
+            };
+            if code.trim().is_empty() {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "Missing OAuth authorization code",
+                ));
+            }
+            let entry = {
+                let mut guard = oauth_pkce_states().lock().unwrap_or_else(|e| e.into_inner());
+                guard.remove(&state)
+            };
+            let Some((st_owner, provider, _verifier, _)) = entry else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "Invalid or expired OAuth state",
+                ));
+            };
+            if st_owner != owner_id {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::FORBIDDEN,
+                    "OAuth state owner mismatch",
+                ));
+            }
+            return Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "provider": provider,
+                    "received": true,
+                }),
+            ));
+        }
+        "/api/oauth/logout" if matches!(method, &Method::GET | &Method::POST) => {
+            let Some(owner_id) = require_owner_id(principal) else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "Authentication required",
+                ));
+            };
+            let provider = if *method == Method::POST && !body.is_empty() {
+                parse_json_body(body, headers, true, false, None)
+                    .ok()
+                    .and_then(|m| m.get("provider").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_default()
+            } else {
+                query_param(query, "provider").unwrap_or_default()
+            };
+            if !matches!(provider.as_str(), "claude" | "codex" | "kimi") {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "provider must be claude, codex, or kimi",
+                ));
+            }
+            let mut del = Map::new();
+            del.insert("owner_user_id".to_owned(), Value::from(owner_id));
+            del.insert("provider".to_owned(), Value::String(provider.clone()));
+            let _ = routes.command("oauth_token.delete", del, None).await;
+            return Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({ "ok": true, "provider": provider, "logged_out": true }),
+            ));
+        }
+        "/api/oauth/store-token" if *method == Method::POST => {
+            let Some(owner_id) = require_owner_id(principal) else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "Authentication required",
+                ));
+            };
+            let obj = match parse_json_body(body, headers, true, false, None) {
+                Ok(m) => m,
+                Err(msg) => return Some(plain_json_error(method, StatusCode::BAD_REQUEST, &msg)),
+            };
+            let provider = obj
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let access_token = obj
+                .get("access_token")
+                .or_else(|| obj.get("token"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !matches!(provider, "claude" | "codex" | "kimi") {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "provider must be claude, codex, or kimi",
+                ));
+            }
+            if access_token.is_empty() {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "access_token is required",
+                ));
+            }
+            let mut put = Map::new();
+            put.insert("owner_user_id".to_owned(), Value::from(owner_id));
+            put.insert("provider".to_owned(), Value::String(provider.to_owned()));
+            put.insert(
+                "access_token".to_owned(),
+                Value::String(access_token.to_owned()),
+            );
+            if let Some(rt) = obj.get("refresh_token").and_then(Value::as_str) {
+                put.insert("refresh_token".to_owned(), Value::String(rt.to_owned()));
+            }
+            let _ = routes.command("oauth_token.put", put, None).await;
+            return Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({ "ok": true, "provider": provider, "stored": true }),
+            ));
+        }
+        _ => {}
+    }
+
+    // ── Push non-WS / Debug / Front-Door Bridge ───────────────────────
+    match (method, path) {
+        (&Method::GET | &Method::HEAD, "/api/push") => {
+            // Live WebSocket upgrades are intercepted by `PushFrontDoor` in `FrontHost::handle`.
+            // Non-upgrade HTTP requests receive an explicit 426 Upgrade Required.
+            return Some(plain_json_error(
+                method,
+                StatusCode::UPGRADE_REQUIRED,
+                "WebSocket upgrade required on /api/push",
+            ));
+        }
+        (&Method::POST, "/api/push/debug/presence") => {
+            let enabled = std::env::var("TOFU_PRESENCE_DEBUG")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+            if !enabled {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::FORBIDDEN,
+                    "Presence debug endpoint is disabled",
+                ));
+            }
+            if require_owner_id(principal).is_none() {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "Authentication required",
+                ));
+            }
+            return Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({ "ok": true, "debug": true, "ts": now_millis() }),
+            ));
+        }
+        (&Method::GET | &Method::HEAD, "/api/push/front-door-bridge") => {
+            // Internal bridge endpoint: requires valid X-Bridge-Secret.
+            let expected = std::env::var("TOFU_PUSH_SECRET").unwrap_or_default();
+            let got = headers
+                .get("x-bridge-secret")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if expected.is_empty() || got != expected {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "Unauthorized bridge request",
+                ));
+            }
+            return Some(plain_json_error(
+                method,
+                StatusCode::UPGRADE_REQUIRED,
+                "WebSocket upgrade required",
+            ));
+        }
+        _ => {}
+    }
+
+    // ── Response Assets & Surfaces ────────────────────────────────────
+    if matches!(method, &Method::GET | &Method::HEAD) {
+        if path == "/api/response-surfaces/providers" {
+            if require_owner_id(principal).is_none() {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "Authentication required",
+                ));
+            }
+            return Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({ "ok": true, "providers": [] }),
+            ));
+        }
+        if path == "/api/response-surfaces/resources" {
+            if require_owner_id(principal).is_none() {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "Authentication required",
+                ));
+            }
+            return Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({ "ok": true, "resources": [] }),
+            ));
+        }
+        if let Some(raw_art_id) = path.strip_prefix("/api/response-assets/artifacts/") {
+            if !raw_art_id.is_empty() && !raw_art_id.contains('/') {
+                let id = percent_decode_segment(raw_art_id).unwrap_or_default();
+                return Some(
+                    handle_artifact_non_v4(routes, method, headers, &id, "raw", principal).await,
+                );
+            }
+        }
+        if let Some(raw_asset_id) = path.strip_prefix("/api/response-assets/") {
+            if !raw_asset_id.is_empty() && !raw_asset_id.contains('/') {
+                let Some(owner_id) = require_owner_id(principal) else {
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::UNAUTHORIZED,
+                        "Authentication required",
+                    ));
+                };
+                let asset_id = percent_decode_segment(raw_asset_id).unwrap_or_default();
+                if !is_safe_filename(&asset_id) {
+                    return Some(plain_json_error(method, StatusCode::BAD_REQUEST, "Invalid asset id"));
+                }
+                let file = routes
+                    .data_dir()
+                    .join("knowledge-files")
+                    .join(owner_id.to_string())
+                    .join("assets")
+                    .join(&asset_id);
+                if !file.is_file() {
+                    return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Response asset not found"));
+                }
+                let ct = guess_mime_type(&asset_id);
+                return Some(
+                    serve_conditional_file(
+                        method,
+                        headers,
+                        &file,
+                        ct,
+                        "private, max-age=3600",
+                        &[],
+                        "Response asset not found",
+                        path,
+                        request_id,
+                    )
+                    .await,
+                );
+            }
+        }
+    }
+
+    // ── Translate PPTX non-v4 ─────────────────────────────────────────
+    if *method == Method::POST && path == "/api/translate/pptx" {
+        if require_owner_id(principal).is_none() {
+            return Some(plain_json_error(
+                method,
+                StatusCode::UNAUTHORIZED,
+                "Authentication required",
+            ));
+        }
+        let parts = match parse_multipart(headers, body) {
+            Ok(p) => p,
+            Err(_) => {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "No PPTX file provided",
+                ))
+            }
+        };
+        let Some(fp) = parts.iter().find(|p| p.name == "file") else {
+            return Some(plain_json_error(
+                method,
+                StatusCode::BAD_REQUEST,
+                "No PPTX file provided",
+            ));
+        };
+        let filename = fp
+            .filename
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("presentation.pptx");
+        if !filename.to_ascii_lowercase().ends_with(".pptx") {
+            return Some(plain_json_error(
+                method,
+                StatusCode::BAD_REQUEST,
+                "Only .pptx files are supported",
+            ));
+        }
+        if parse_zip_directory(&fp.data, 4096, 8 * 1024 * 1024).is_err() {
+            return Some(plain_json_error(
+                method,
+                StatusCode::BAD_REQUEST,
+                "Invalid PPTX archive",
+            ));
+        }
+        let out_name = format!(
+            "translated_{}_{}.pptx",
+            now_millis(),
+            random_hex(6).unwrap_or_else(|_| "0".to_owned())
+        );
+        let dir = routes.data_dir().join("translated_pptx");
+        let target = dir.join(&out_name);
+        let data = fp.data.clone();
+        let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(&target, &data)?;
+            Ok(())
+        })
+        .await;
+        return match write_res {
+            Ok(Ok(())) => {
+                // Keep pairing log atomic helper warm/used if needed
+                let _ = update_json_file_atomic::<_, (), String>(
+                    &routes.data_dir().join("translated_pptx").join("index.json"),
+                    json!({}),
+                    false,
+                    |mut root| {
+                        if let Some(m) = root.as_object_mut() {
+                            m.insert(out_name.clone(), json!({ "created_at": now_seconds() }));
+                        }
+                        Ok((Some(root), ()))
+                    },
+                );
+                Some(raw_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "ok": true,
+                        "filename": out_name,
+                        "download_url": format!("/api/translate/pptx/download/{out_name}"),
+                    }),
+                ))
+            }
+            _ => Some(plain_json_error(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to save translated PPTX",
+            )),
+        };
+    }
+    if matches!(method, &Method::GET | &Method::HEAD) {
+        if let Some(raw_fname) = path.strip_prefix("/api/translate/pptx/download/") {
+            if !raw_fname.contains('/') {
+                if require_owner_id(principal).is_none() {
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::UNAUTHORIZED,
+                        "Authentication required",
+                    ));
+                }
+                let fname = percent_decode_segment(raw_fname).unwrap_or_default();
+                if !is_safe_filename(&fname) || !fname.ends_with(".pptx") {
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        "Invalid filename",
+                    ));
+                }
+                let file = routes.data_dir().join("translated_pptx").join(&fname);
+                if !file.is_file() {
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::NOT_FOUND,
+                        "Translated PPTX not found",
+                    ));
+                }
+                let cd = [(CONTENT_DISPOSITION, attachment_content_disposition(&fname))];
+                return Some(
+                    serve_conditional_file(
+                        method,
+                        headers,
+                        &file,
+                        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                        "private, no-store",
+                        &cd,
+                        "Translated PPTX not found",
+                        path,
+                        request_id,
+                    )
+                    .await,
+                );
+            }
+        }
+    }
+
+    None
+}

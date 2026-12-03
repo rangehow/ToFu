@@ -141,37 +141,12 @@ _CACHE_PROBE_ROUND: dict = {}
 
 
 def _cache_probe_stable_ttls(body):
-    """Collect every ``cache_control`` marker's ttl + a coarse location, so the
-    analyzer can tell a stable-block ttl flip (1h↔absent) from a body change.
+    """``{loc, ttl}`` for every ``cache_control`` marker, in wire order.
 
-    Returns a list of ``{loc, ttl}`` in wire order. ``ttl`` is ``''`` for a
-    bare ``{'type':'ephemeral'}`` marker (5-minute default). Best-effort.
+    Pure-Rust projection owned by ``sse_cache_probe_stable_ttls``; the analyzer
+    compares rounds to tell a stable-block ttl flip from a body change.
     """
-    out = []
-
-    def _scan(container, loc):
-        if isinstance(container, dict):
-            cc = container.get('cache_control')
-            if isinstance(cc, dict):
-                out.append({'loc': loc, 'ttl': cc.get('ttl', '')})
-            content = container.get('content')
-            if isinstance(content, list):
-                for j, blk in enumerate(content):
-                    _scan(blk, f'{loc}.content[{j}]')
-        # else: str content carries no marker
-
-    # Anthropic path: system + tools live at the top level; messages below.
-    sysblk = body.get('system')
-    if isinstance(sysblk, list):
-        for i, blk in enumerate(sysblk):
-            _scan(blk, f'system[{i}]')
-    tools = body.get('tools')
-    if isinstance(tools, list):
-        for i, t in enumerate(tools):
-            _scan(t, f'tools[{i}]')
-    for i, m in enumerate(body.get('messages') or []):
-        _scan(m, f'messages[{i}]')
-    return out
+    return _rust_call("sse_cache_probe_stable_ttls", {"body": body})
 
 
 def _maybe_dump_cache_probe(body, task_id, log_prefix='', routing=None):
@@ -307,39 +282,33 @@ def activate_native_orchestration_fallback(
     shape statuses and unmistakable PTC/Multi-agent field names qualify. A bad
     model, prompt, token limit, or unrelated schema therefore keeps its normal
     error classification instead of being hidden by a local retry.
+
+    The classification is pure-Rust ``sse_native_orchestration_fallback``;
+    ``catalog_has_spawn_agents`` stays Python because it binds the local Swarm
+    execution authority.
     """
-    if status_code not in (400, 404, 422):
-        return False
-    lower = str(error_text or '').casefold()
-    changed: list[str] = []
-
-    ptc_signals = (
-        'programmatic_tool_calling', 'programmatic tool calling',
-        'allowed_callers',
-    )
-    if (plan.programmatic_backend == 'native_openai'
-            and any(signal in lower for signal in ptc_signals)
-            and bool(canonical_body.get('_programmatic_eligible_tools'))):
-        canonical_body['_force_local_programmatic'] = True
-        changed.append('PTC')
-
-    multi_agent_signals = (
-        'multi_agent', 'multi-agent', 'max_concurrent_subagents',
-        'responses_multi_agent',
-    )
-    if (plan.multi_agent_backend == 'native_openai'
-            and any(signal in lower for signal in multi_agent_signals)):
+    has_spawn_agents = False
+    if status_code in (400, 404, 422) and plan.multi_agent_backend == 'native_openai':
         from lib.swarm.routing import catalog_has_spawn_agents
-        authority = canonical_body.get('_executable_tool_catalog')
-        if catalog_has_spawn_agents(authority):
-            canonical_body['_force_local_multi_agent'] = True
-            changed.append('Multi-agent')
-
-    if not changed:
+        has_spawn_agents = catalog_has_spawn_agents(
+            canonical_body.get('_executable_tool_catalog'))
+    decision = _rust_call("sse_native_orchestration_fallback", {
+        "status_code": int(status_code),
+        "error_text": str(error_text or ''),
+        "programmatic_backend": str(plan.programmatic_backend or ''),
+        "multi_agent_backend": str(plan.multi_agent_backend or ''),
+        "has_programmatic_eligible_tools": bool(
+            canonical_body.get('_programmatic_eligible_tools')),
+        "has_spawn_agents": bool(has_spawn_agents),
+    })
+    if not decision.get("activated"):
         return False
-    logger.warning(
-        'Native %s rejected by provider (HTTP %d); retrying with local '
-        'orchestration', ' + '.join(changed), status_code)
+    if decision.get("force_local_programmatic"):
+        canonical_body['_force_local_programmatic'] = True
+    if decision.get("force_local_multi_agent"):
+        canonical_body['_force_local_multi_agent'] = True
+    logger.warning('%s', decision.get("warning") or
+                   'native orchestration rejected; retrying locally')
     return True
 
 
@@ -403,15 +372,18 @@ def activate_subscription_transient_retry(
     rides the transport's existing attempt loop (same route, same body) —
     it is NOT a model switch and consumes no fallback budget.
     """
-    if status_code != 404 or not oauth:
-        return False
     absorbed = int(canonical_body.get('_subscription_404_absorbed') or 0)
-    if absorbed >= SUBSCRIPTION_404_MAX_RETRIES:
+    decision = _rust_call("sse_subscription_404_retry", {
+        "status_code": int(status_code),
+        "oauth": str(oauth or ''),
+        "absorbed": absorbed,
+    })
+    if not decision.get("retry"):
         return False
-    canonical_body['_subscription_404_absorbed'] = absorbed + 1
-    logger.warning('Subscription upstream returned a transient 404 '
-                   '(absorb %d/%d); retrying the same route',
-                   absorbed + 1, SUBSCRIPTION_404_MAX_RETRIES)
+    canonical_body['_subscription_404_absorbed'] = int(
+        decision.get("next_absorbed") or (absorbed + 1))
+    logger.warning('%s', decision.get("warning") or
+                   'Subscription upstream returned a transient 404; retrying the same route')
     return True
 
 

@@ -29,6 +29,7 @@ from lib.conversation_sync.settled_rows import (
     memo_get, memo_put, rows_memo, settle, settled_prefix, settled_run_length,
     store_settled_prefix,
 )
+from lib.llm._rust_bridge import call as _rust_call
 from lib.utils import sha256_holding_gil, update_holding_gil
 
 _PROVIDER_PREFIX_FIELDS = frozenset({
@@ -505,25 +506,12 @@ def wire_tool_names(tools) -> set[str]:
 
     Responses Tool Search nests deferred functions inside ``namespace.tools``;
     treating only the namespace's own name as callable would falsely report a
-    successfully searched function as hallucinated.
+    successfully searched function as hallucinated. The traversal is owned by
+    pure-Rust ``wire_tool_names``; non-object entries never reach it.
     """
-    names: set[str] = set()
-    for tool in tools or ():
-        if not isinstance(tool, dict):
-            continue
-        if tool.get('type') == 'namespace':
-            names.update(wire_tool_names(tool.get('tools') or ()))
-            continue
-        func = tool.get('function')
-        if isinstance(func, dict) and func.get('name'):
-            names.add(str(func['name']))
-        elif tool.get('type') == 'function' and tool.get('name'):
-            names.add(str(tool['name']))
-        elif (tool.get('name') and tool.get('type') not in (
-                'tool_search', 'programmatic_tool_calling')):
-            # Anthropic-native function schema.
-            names.add(str(tool['name']))
-    return names
+    return set(_rust_call("wire_tool_names", {
+        "tools": [tool for tool in tools or () if isinstance(tool, dict)],
+    }))
 
 
 def _seal_context_lineage(body, wire, payload):

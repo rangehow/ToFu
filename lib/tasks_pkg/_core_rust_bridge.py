@@ -363,6 +363,9 @@ def _raise_rpc_error(resp: dict[str, Any], op: str) -> None:
     if error_type == 'WorkspaceBindingError':
         from lib.tasks_pkg.workspace_delivery import WorkspaceBindingError
         raise WorkspaceBindingError(message)
+    if error_type == 'StorageError':
+        from lib.storage.errors import StorageError
+        raise StorageError(str(resp.get('code') or 'database_unavailable'), message)
     if error_type == 'UnknownWorkspaceRootError':
         from lib.project_mod.config import UnknownWorkspaceRootError
         raise UnknownWorkspaceRootError(message)

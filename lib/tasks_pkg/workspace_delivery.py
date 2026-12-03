@@ -164,31 +164,33 @@ def _checkout(path: str, *, cancel=None) -> tuple[str, str] | None:
         return None
     result = _checkout_git(
         git_dir, ['rev-parse', '--is-bare-repository', '--git-common-dir'], cancel)
-    if result.returncode:
-        detail = (result.stderr or result.stdout).strip()[:800]
-        raise WorkspaceBindingError(
-            f'Cannot identify workspace repository at {root}: {detail}')
-    values = result.stdout.strip().splitlines()
-    if len(values) != 2 or not all(values):
-        raise WorkspaceBindingError('Incomplete workspace repository identity')
-    common = _local_path(os.path.join(GIT_METADATA_CWD, values[1]))
-    if values[0] != 'false' or Path(common).name != '.git':
-        raise WorkspaceBindingError('Unsupported canonical Git directory layout')
-    if common != str(expected_common):
-        raise WorkspaceBindingError('Workspace repository identity changed during inspection')
+    parsed = _bridge.call('runtime_and_workspace.workspace_parse_checkout_output', {
+        'phase': 'rev_parse',
+        'root': root,
+        'returncode': result.returncode,
+        'stdout': result.stdout or '',
+        'stderr': result.stderr or '',
+    })
+    common = _local_path(os.path.join(GIT_METADATA_CWD, parsed['raw_common_dir']))
+    _bridge.call('runtime_and_workspace.workspace_parse_checkout_output', {
+        'phase': 'verify_common',
+        'is_bare': parsed['is_bare'],
+        'common': common,
+        'expected_common': str(expected_common),
+    })
     # Git parses includes and worktree configuration. Forcing --work-tree would
     # silently replace core.worktree and even turn a bare repository into one.
     configured = _checkout_git(git_dir, ['config', '--path', '--get', 'core.worktree'], cancel)
-    if configured.returncode == 0:
-        paths = configured.stdout.splitlines()
-        if len(paths) != 1 or not paths[0] or configured.stderr.strip():
-            raise WorkspaceBindingError('Incomplete configured workspace identity')
-        root = _local_path(os.path.join(git_dir, paths[0]))
+    parsed_config = _bridge.call('runtime_and_workspace.workspace_parse_checkout_output', {
+        'phase': 'core_worktree',
+        'returncode': configured.returncode,
+        'stdout': configured.stdout or '',
+        'stderr': configured.stderr or '',
+    })
+    if parsed_config['configured_worktree'] is not None:
+        root = _local_path(os.path.join(git_dir, parsed_config['configured_worktree']))
         if not Path(root).is_dir():
             raise WorkspaceBindingError('Configured Git workspace is unavailable')
-    elif configured.returncode != 1 or configured.stdout or configured.stderr:
-        detail = (configured.stderr or configured.stdout).strip()[:800]
-        raise WorkspaceBindingError(f'Cannot read configured Git workspace identity: {detail}')
     return root, str(Path(common).parent)
 
 
@@ -257,18 +259,22 @@ def isolated_workspace_refusal(project_path: str, *, cancel=None, progress=None,
         source = _checkout(local, cancel=cancel)
     except WorkspaceBindingError as error:
         return _rust_isolation_refusal('unsupported_git_layout', project_path, str(error))
-    if source is None:
-        return _rust_isolation_refusal('concurrent_repository', project_path)
-    toplevel, canonical = source
-    if toplevel != canonical:
-        return _rust_isolation_refusal('linked_worktree', project_path, canonical)
-    if local != toplevel:
-        return _rust_isolation_refusal('inside_other_repository', project_path, toplevel)
-    if not _has_commit(toplevel, cancel=cancel):
-        return _rust_isolation_refusal('no_commits', project_path, toplevel)
+    has_commit = (source is not None and source[0] == source[1]
+                  and local == source[0]
+                  and _has_commit(source[0], cancel=cancel))
+    refusal = _bridge.call('runtime_and_workspace.workspace_select_isolated_refusal', {
+        'project_path': str(project_path),
+        'local': local,
+        'source': list(source) if source is not None else None,
+        'has_commit': has_commit,
+    })
+    if refusal is not None:
+        return IsolationRefusal(
+            refusal['reason'], refusal['remedy'], refusal['remedy_zh'],
+            code=refusal['code'])
     from lib.project_mod.managed_repository import delivery_commits
     if (preparation.state == 'user_repository' and identity is not None
-            and delivery_commits(toplevel) is not None):
+            and delivery_commits(source[0]) is not None):
         _ISOLATABLE_USER_REPOSITORIES[local] = identity
     return None
 
@@ -389,14 +395,23 @@ def _binding(path: str, task: dict, source: tuple[str, str] | None, *,
     from lib.integration_state_repository import find_workspace
     from lib.observability import measure_task_startup
 
+    forbidden_root = False
     if source:
         relative = Path(_local_path(path)).relative_to(source[0])
-        if relative.parts and relative.parts[0] in FORBIDDEN_CHECKPOINT_ROOTS:
-            return None
-    if not source or _read_only(path, task):
+        forbidden_root = bool(relative.parts
+                              and relative.parts[0] in FORBIDDEN_CHECKPOINT_ROOTS)
+    path_is_readonly = bool(source) and not forbidden_root and _read_only(path, task)
+    gate = _bridge.call('runtime_and_workspace.workspace_validate_binding', {
+        'phase': 'pre_lookup',
+        'in_forbidden_root': forbidden_root,
+        'has_source': source is not None,
+        'path_is_readonly': path_is_readonly,
+        'canonical_is_readonly': (bool(source) and not forbidden_root
+                                  and not path_is_readonly
+                                  and _read_only(source[1], task)),
+    })
+    if gate['skip']:
         return None
-    if _read_only(source[1], task):
-        raise WorkspaceBindingError('Writable sub-root requires isolation from readonly canonical checkout')
     # create_workspace registers its clean task-created checkout before tools
     # receive it. Otherwise only explicit existing registration is authority;
     # a linked cwd, even with task-stamped writes, cannot claim a dirty peer.
@@ -406,9 +421,13 @@ def _binding(path: str, task: dict, source: tuple[str, str] | None, *,
         registered = _start_storage(task, lookup, start=create, label='workspace lookup',
                                     effect_free=True)
     if registered is None:
-        if source[0] != source[1]:
-            raise WorkspaceBindingError('Linked workspace was not registered')
-        if not create:
+        gate = _bridge.call('runtime_and_workspace.workspace_validate_binding', {
+            'phase': 'unregistered',
+            'source_toplevel': source[0],
+            'source_canonical': source[1],
+            'create': create,
+        })
+        if not gate['should_create']:
             return None
         from lib.project_mod.workspace_policy import resolve_workspace_mode
         from lib.project_dispatch.admission import requires_isolated_workspace
@@ -446,11 +465,14 @@ def _binding(path: str, task: dict, source: tuple[str, str] | None, *,
                 if create and registered.get('managed') and not os.path.lexists(workspace)
                 else None)
     actual = _checkout(workspace, cancel=cancel)
-    if (not actual or actual[0] != workspace or actual[1] != source[1]
-            or actual[0] == actual[1]):
-        raise WorkspaceBindingError('Registered workspace is missing or mismatched')
-    if source[0] != source[1] and source[0] != actual[0]:
-        raise WorkspaceBindingError('Task already owns a different linked workspace')
+    _bridge.call('runtime_and_workspace.workspace_validate_binding', {
+        'phase': 'actual',
+        'workspace': workspace,
+        'source_toplevel': source[0],
+        'source_canonical': source[1],
+        'actual': list(actual) if actual is not None else None,
+        'workspace_is_readonly': False,
+    })
     # Every binding, not only creation: a retried start or a later policy
     # refresh must still find the canonical folder's shared data in place.
     from lib.project_mod.managed_repository import link_shared_paths
@@ -720,41 +742,51 @@ def route_project_tool_args(task: dict, name: str, arguments: dict) -> dict:
                      'workspacePath': binding['root']}]
     if not rows:
         return arguments
-    forbidden = sorted(FORBIDDEN_CHECKPOINT_ROOTS)
-
-    def mapped(value):
+    config = task.get('config') or {}
+    primary = config.get('canonicalProjectPath')
+    runtime_roots = config.get('workspaceRuntimeRoots') or []
+    raw_paths = []
+    if 'path' in arguments:
+        raw_paths.append(arguments['path'])
+    for key in ('reads', 'edits', 'searches'):
+        if isinstance(arguments.get(key), list):
+            for item in arguments[key]:
+                if isinstance(item, dict) and 'path' in item:
+                    raw_paths.append(item['path'])
+    resolved_paths = {}
+    runtime_relative_paths = {}
+    namespaced = False
+    for value in raw_paths:
         if not isinstance(value, str):
-            return value
-        if value.startswith('file://'):
-            value = value[7:]
-        if not value.startswith(('/', '~')):
-            primary = (task.get('config') or {}).get('canonicalProjectPath')
-            if primary and ':' not in value:
-                candidate = _local_path(os.path.join(primary, value))
-                if any(Path(candidate).is_relative_to(root) for root in (task.get('config') or {}).get('workspaceRuntimeRoots') or []):
-                    return candidate
-            if ':' in value:
-                policy = ensure_execution_roots(task)
-                roots = policy['roots'] if policy is not None else {}
-                return _bridge.call('runtime_and_workspace.map_namespaced_workspace_path', {
-                    'value': value,
-                    'roots': roots,
-                    'rows': rows,
-                    'forbidden_roots': forbidden,
-                })
-            return value
-        return _bridge.call('runtime_and_workspace.map_absolute_workspace_path', {
-            'value': value,
-            'resolved_target': _local_path(value),
-            'rows': rows,
-            'forbidden_roots': forbidden,
-        })
+            continue
+        value = value[7:] if value.startswith('file://') else value
+        if value.startswith(('/', '~')):
+            resolved_paths[value] = _local_path(value)
+        elif primary and ':' not in value:
+            candidate = _local_path(os.path.join(primary, value))
+            if any(Path(candidate).is_relative_to(root) for root in runtime_roots):
+                runtime_relative_paths[value] = candidate
+        elif ':' in value:
+            namespaced = True
+    roots = {}
+    if namespaced:
+        policy = ensure_execution_roots(task)
+        roots = policy['roots'] if policy is not None else {}
+    mapped = iter(_bridge.call('runtime_and_workspace.workspace_route_project_tool_args', {
+        'mode': 'paths',
+        'values': raw_paths,
+        'rows': rows,
+        'forbidden_roots': sorted(FORBIDDEN_CHECKPOINT_ROOTS),
+        'roots': roots,
+        'resolved_paths': resolved_paths,
+        'runtime_relative_paths': runtime_relative_paths,
+    }))
     result = dict(arguments)
     if 'path' in result:
-        result['path'] = mapped(result['path'])
+        result['path'] = next(mapped)
     for key in ('reads', 'edits', 'searches'):
         if isinstance(result.get(key), list):
-            result[key] = [dict(item, path=mapped(item.get('path'))) if
+            result[key] = [dict(item, path=next(mapped)) if
                 isinstance(item, dict) and 'path' in item else item for item in result[key]]
     return result
 
@@ -1043,13 +1075,10 @@ def command_workspace_refusal(task: dict, command: str, cwd: str) -> str:
     def forbidden(path):
         return bool(workspace_target_refusal(task, path))
     def refusal(path):
-        return (f'Error [workspace-isolation]: command writes {_local_path(path)}, a '
-                'canonical or peer checkout or READ-ONLY reference, not a writable '
-                'task-owned worktree. Run it from the start directory (the bound '
-                'worktree) with relative targets, and name a file in another '
-                'writable root by its absolute path instead of cd-ing into a '
-                'checkout; command was not started. To start a new lane, run '
-                '`python3 scripts/lane.py new <branch>` from the shared checkout.')
+        return str(_bridge.call('runtime_and_workspace.workspace_fold_command_refusal', {
+            'mode': 'refusal',
+            'local_path': _local_path(path),
+        }))
     def judge(source, start, inherited=None):
         for scope in git_command_scopes(source, start, environment=os.environ, strict=False):
             if scope.classification == 'readonly':
@@ -1102,8 +1131,10 @@ def command_workspace_refusal(task: dict, command: str, cwd: str) -> str:
     except WorkspaceBindingError as error:
         # An unidentifiable target is refused before the command starts: a
         # known no-effect refusal, never an unknown effect.
-        return (f'Error [workspace-isolation]: cannot identify the workspace of a command target '
-                f'({error}); command was not started.')
+        return str(_bridge.call('runtime_and_workspace.workspace_fold_command_refusal', {
+            'mode': 'binding_error',
+            'error': str(error),
+        }))
 
 
 def rebind_project_tool_arguments(task: dict, arguments: dict) -> dict:
@@ -1161,22 +1192,26 @@ def prepare_worker_command_runtime(task: dict, command: str = '') -> None:
         return
     owned_rows = (task.get('_workspaceDelivery') or {}).get('repositories') or []
     rows = execution_repositories(task)
-    inherited = bool(rows and not owned_rows)
+    config = task.get('config') or {}
+    is_child = False
+    source = selected = None
     if not rows:
         from lib.tasks_pkg.invocation import is_child_invocation
-        config = task.get('config') or {}
-        if is_child_invocation(task) and config.get('canonicalProjectPath'):
+        is_child = is_child_invocation(task)
+        if is_child and config.get('canonicalProjectPath'):
             source = _checkout(config['canonicalProjectPath'])
             selected = _checkout(config.get('projectPath') or '')
-            if source and selected and source[1] == selected[1] and source[0] != selected[0]:
-                inherited = True
-                rows = [{'canonicalRoot': source[0], 'workspacePath': selected[0]}]
+    plan = _bridge.call('runtime_and_workspace.workspace_filter_worker_runtime_rows', {
+        'owned_rows': owned_rows,
+        'execution_rows': rows,
+        'is_child': is_child,
+        'source_checkout': list(source) if source else None,
+        'selected_checkout': list(selected) if selected else None,
+        'prepared_paths': task.get('_workspaceRuntimePrepared') or [],
+    })
+    inherited = bool(plan['inherited'])
     prior_setup = False
-    for row in rows:
-        if row['workspacePath'] in (task.get('_workspaceRuntimePrepared') or []):
-            continue
-        if row.get('runtimePrepared'):
-            continue
+    for row in plan['rows']:
         prior_setup = _prepare_repository_runtime(task, row, inherited, prior_setup) or prior_setup
 
 

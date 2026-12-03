@@ -1,9 +1,15 @@
 # Monorepo and release boundaries
 
 This repository is the only source authority for the Tofu application and its
-first-party Python and Rust artifacts. Source location, installable package, and runtime
-process are separate boundaries: sharing one Git repository does not make an
-optional capability part of the core wheel or force it into another process.
+first-party Rust artifacts plus checked-in generated client bindings. Source
+location, installable package, and runtime process are separate boundaries:
+sharing one Git repository does not make an optional capability part of the
+core binary or force it into another process.
+
+> **Status (2026-12-04): Rust-only.** The Python package catalog below is
+> historical. Live crates are the Cargo workspace members plus the standalone
+> `packages/*/Cargo.toml` manifests; `packages/*/AGENTS.md` names each crate's
+> owner and verification path.
 
 ## Rust migration quality
 

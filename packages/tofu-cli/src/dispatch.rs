@@ -126,15 +126,6 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         description: "Resource Fabric 2.0 placement & node graph CLI",
         in_process_via_tofu: false,
     },
-    BinarySpec {
-        binary: "tofu-xtask",
-        subcommand: Some("xtask"),
-        package: "packages/tofu-xtask",
-        package_dirs: &["packages/tofu-xtask"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-xtask/Cargo.toml",
-        description: "Contract & schema code generator",
-        in_process_via_tofu: false,
-    },
 ];
 
 /// Look up a dispatched (out-of-process) subcommand by name.
@@ -475,7 +466,6 @@ mod tests {
             "channel-stdio-link",
             "agent-runtime",
             "fabric",
-            "xtask",
         ] {
             assert!(
                 find_dispatched_subcommand(name).is_some(),

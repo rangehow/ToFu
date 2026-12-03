@@ -16,7 +16,7 @@
 //! - `tofu repair ...` — native Rust replacement for `bootstrap_pkg/{runtime_checks,runtime_repair}.py`
 //! - `tofu status-page ...` — native Rust replacement for `bootstrap_pkg/status_page.py`
 //! - `tofu version [--json]` — root `VERSION` + Rust binary inventory
-//! - `tofu <serve|engine|db|sql-authority|node|mcp-host|channel-stdio-link|agent-runtime|fabric|xtask> ...`
+//! - `tofu <serve|engine|db|sql-authority|node|mcp-host|channel-stdio-link|agent-runtime|fabric> ...`
 //!   — deterministic sibling -> repo target -> `PATH` discovery + Unix `exec`
 
 pub mod approval;
@@ -233,8 +233,7 @@ Dispatched Rust subsystem binaries:
   mcp-host             tofu-mcp-host            (Rust MCP client host)
   channel-stdio-link   tofu-channel-stdio-link  (Rust stdio channel bridge)
   agent-runtime        tofu-agent-runtime       (External agent runtime adapter)
-  fabric               tofu-fabric              (Resource Fabric 2.0 CLI)
-  xtask                tofu-xtask               (Contract & schema generator)"
+  fabric               tofu-fabric              (Resource Fabric 2.0 CLI)"
     );
 }
 

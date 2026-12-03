@@ -1,5 +1,12 @@
 # Rust rewrite: evidence and target architecture
 
+> **Completion (2026-12-04).** The phased rewrite is complete: every tracked
+> `.py`/`.pyi`/`.pyc` file and the Python test/build tooling were removed, and
+> the production server, execution host, storage authorities, manager and CLI
+> are Rust binaries. The inventories and per-phase tables below record the
+> migration history; they are not a current Python dependency map.
+
+
 Status: the owner decided on 2026-11-18 to rewrite Tofu fully in Rust, reached
 incrementally behind the contracts (A2 below), each phase shippable and
 parity-gated by the existing tests. Phase 0's `api_v1` projections are current

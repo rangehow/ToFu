@@ -7,10 +7,10 @@ use serde_json::{Map, Value};
 use std::sync::OnceLock;
 
 pub const PAPER_BUILD_SCHEMA_STR: &str =
-    include_str!("../../../tofu-overleaf-mcp/tofu_overleaf_mcp/paper_build.generated.json");
+    include_str!("../../../../contracts/generated/paper_build_v1.json");
 
 pub const FILE_RECEIPTS_SCHEMA_STR: &str =
-    include_str!("../../../tofu-overleaf-mcp/tofu_overleaf_mcp/file_receipts.generated.json");
+    include_str!("../../../../contracts/generated/file_receipts_v1.json");
 
 pub fn export_err(code: &str) -> RpcError {
     RpcError::custom("ExportError", code)
@@ -24,7 +24,7 @@ pub fn paper_build_schema() -> &'static Value {
     static SCHEMA: OnceLock<Value> = OnceLock::new();
     SCHEMA.get_or_init(|| {
         serde_json::from_str(PAPER_BUILD_SCHEMA_STR)
-            .expect("embedded paper_build.generated.json must be valid JSON")
+            .expect("embedded paper_build_v1.json must be valid JSON")
     })
 }
 
@@ -32,7 +32,7 @@ pub fn file_receipts_schema() -> &'static Value {
     static SCHEMA: OnceLock<Value> = OnceLock::new();
     SCHEMA.get_or_init(|| {
         serde_json::from_str(FILE_RECEIPTS_SCHEMA_STR)
-            .expect("embedded file_receipts.generated.json must be valid JSON")
+            .expect("embedded file_receipts_v1.json must be valid JSON")
     })
 }
 

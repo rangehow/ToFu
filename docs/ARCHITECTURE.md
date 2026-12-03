@@ -4,6 +4,12 @@ This document is the system map. It names dependency direction and ownership;
 domain contracts hold field-level behavior. Start at [the documentation map](README.md)
 and follow one domain owner before editing.
 
+> **Status (2026-12-04): Rust-only.** Every Python module named below is
+> retired. The runtime is the Rust crates under `packages/`: `tofu-server`,
+> `tofu-front-host`, `tofu-execution-host`, `tofu-core-rs`, `tofu-db`,
+> `tofu-sql-authority`, `tofu-manager` and `tofu-cli`. The invariants below
+> remain in force; their Python enforcement points are historical.
+
 ## Non-negotiable invariants
 
 1. Authentication and authorization are decided at one middleware boundary,

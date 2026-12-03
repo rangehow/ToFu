@@ -6,6 +6,21 @@ not remain beside current contracts. The machine-readable navigation inventory
 is [`catalog.json`](catalog.json). Documentation changes have no automatic
 catalog, length, link, prose, or generated-index gate.
 
+## Runtime status (2026-12-04)
+
+The Python application tree, its tests, packaging metadata and build tooling
+were removed; `git ls-files '*.py' '*.pyi' '*.pyc'` is empty. The serving
+process is `tofu-server`, the HTTP/SSE/WS front door is `tofu-front-host`, the
+resident task owner is `tofu-execution-host`, the durable authorities are
+`tofu-db` (native TofuDB) and `tofu-sql-authority` (SQL sidecar), and the
+operator surface is the `tofu` CLI with `tofu-manager` as lifecycle supervisor.
+
+The domain map below is the Python-era map. It remains as design history for
+the contracts the Rust owners implement; paths it names (`lib/`, `routes/`,
+`tests/`, `scripts/*.py`) no longer exist. For live code and ownership, read
+`packages/*/Cargo.toml`, `packages/*/AGENTS.md`, and
+[`MONOREPO.md`](MONOREPO.md).
+
 ## First reads for a model
 
 1. Read [`ARCHITECTURE.md`](ARCHITECTURE.md) for process and dependency

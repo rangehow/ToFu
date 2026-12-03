@@ -648,7 +648,6 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
         "tofu-channel-stdio-link",
         "tofu-node",
         "tofu-db",
-        "tofu-xtask",
         "tofu-agent-runtime",
         "tofu-fabric",
     ] {
@@ -762,9 +761,14 @@ fn dispatch_fails_closed_when_missing_and_execs_when_present() {
     let scratch = TempDir::new("dispatch");
     init_fake_project(scratch.path());
 
-    // Missing `tofu-xtask` in isolated PATH and temp project -> fail closed (exit 127).
-    let missing = Command::new(tofu_bin())
-        .args(["xtask", "--help"])
+    // Run an isolated copy so sibling binaries built beside the test executable
+    // cannot satisfy the dispatch lookup.
+    let isolated_tofu = scratch.path().join("tofu");
+    fs::copy(tofu_bin(), &isolated_tofu).unwrap();
+
+    // Missing `tofu-fabric` in isolated PATH and temp project -> fail closed (exit 127).
+    let missing = Command::new(&isolated_tofu)
+        .args(["fabric", "status"])
         .current_dir(scratch.path())
         .env("TOFU_PROJECT_PATH", scratch.path())
         .env("PATH", "")
@@ -772,19 +776,19 @@ fn dispatch_fails_closed_when_missing_and_execs_when_present() {
         .unwrap();
     assert_eq!(missing.status.code(), Some(127));
     let stderr = String::from_utf8_lossy(&missing.stderr);
-    assert!(stderr.contains("tofu xtask"), "{stderr}");
-    assert!(stderr.contains("tofu-xtask"), "{stderr}");
-    assert!(stderr.contains("packages/tofu-xtask"), "{stderr}");
+    assert!(stderr.contains("tofu fabric"), "{stderr}");
+    assert!(stderr.contains("tofu-fabric"), "{stderr}");
+    assert!(stderr.contains("packages/tofu-resource-fabric"), "{stderr}");
 
-    // Place a mock `tofu-xtask` executable under `<project>/target/release/tofu-xtask`.
+    // Place a mock `tofu-fabric` executable under `<project>/target/release/tofu-fabric`.
     let release_dir = scratch.path().join("target/release");
     fs::create_dir_all(&release_dir).unwrap();
-    let fake_bin = release_dir.join("tofu-xtask");
+    let fake_bin = release_dir.join("tofu-fabric");
     fs::write(&fake_bin, "#!/bin/sh\nprintf 'exec-ok:%s\\n' \"$*\"\n").unwrap();
     fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let dispatched = Command::new(tofu_bin())
-        .args(["xtask", "alpha", "--beta"])
+    let dispatched = Command::new(&isolated_tofu)
+        .args(["fabric", "alpha", "--beta"])
         .current_dir(scratch.path())
         .env("TOFU_PROJECT_PATH", scratch.path())
         .env("PATH", "")

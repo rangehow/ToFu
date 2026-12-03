@@ -3,24 +3,21 @@
 # ═══════════════════════════════════════════════════════════════
 #
 #  The Python tree and its test/build tooling are retired. Every
-#  target below drives the Cargo workspace or the Rust xtask.
+#  target below drives the Cargo workspace or the Node frontend build.
 #
 #  Usage:
 #    make test          — cargo test --workspace
 #    make lint          — cargo fmt --check (clippy is opt-in below)
 #    make clippy        — cargo clippy --workspace --all-targets
-#    make contracts     — regenerate contract artifacts via tofu-xtask
-#    make contracts-check — verify generated artifacts
 #    make healthcheck   — Rust `tofu healthcheck`
 #    make stop          — Rust `tofu ctl stop`
 #    make ci            — fmt check + test
 # ═══════════════════════════════════════════════════════════════
 
 CARGO ?= cargo
-XTASK = $(CARGO) run --quiet --release --locked --manifest-path packages/tofu-xtask/Cargo.toml --
 TOFU ?= $(CARGO) run --quiet --locked -p tofu-cli --bin tofu --
 
-.PHONY: help test test-full test-unit test-api test-api-core test-chaos test-slow test-visual test-e2e test-frontend test-all test-coverage lint clippy fmt contracts contracts-check healthcheck stop ci smoke
+.PHONY: help test test-full test-unit test-api test-api-core test-chaos test-slow test-visual test-e2e test-frontend test-all test-coverage lint clippy fmt healthcheck stop ci smoke
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -52,12 +49,6 @@ fmt: ## Check Rust formatting
 
 clippy: ## Run clippy over the workspace
 	$(CARGO) clippy --workspace --all-targets --locked --offline
-
-contracts: ## Regenerate contract artifacts from the Rust xtask
-	$(XTASK) contracts
-
-contracts-check: ## Reject generated contract drift
-	$(XTASK) contracts --check
 
 healthcheck: ## Run the Rust healthcheck
 	$(TOFU) healthcheck

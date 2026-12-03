@@ -384,48 +384,23 @@ const OUTPUT_PATTERNS: &[(&str, &[&str])] = &[
     ),
 ];
 
-const CONFLICT_GENERATORS: &[(&str, &[&str])] = &[
-    (
-        "tofudb_contract",
-        &[
-            "scripts/gen_tofudb_ir_contract.py",
-            "scripts/tofudb_contract_codegen",
-            "packages/tofu-xtask",
-        ],
-    ),
-    (
-        "storage_v2",
-        &["scripts/gen_storage_v2_contract.py", "packages/tofu-xtask"],
-    ),
-    ("vite", &["scripts/gen_vite_conflict_outputs.mjs"]),
-];
+const CONFLICT_GENERATORS: &[(&str, &[&str])] =
+    &[("vite", &["scripts/gen_vite_conflict_outputs.mjs"])];
 
-const CONFLICT_INPUT_ROOTS: &[(&str, &[&str])] = &[
-    (
-        "tofudb_contract",
-        &["contracts", "packages/tofu-db/Cargo.toml"],
-    ),
-    (
-        "storage_v2",
-        &["contracts/storage_v2.json", "packages/tofu-db/Cargo.toml"],
-    ),
-    (
-        "vite",
-        &[
-            "frontend",
-            "scripts",
-            "contracts",
-            "static/vendor",
-            "lib/http_transport/generated_frontend_vendor.py",
-            "lib/tasks_pkg/context_composer/registry.py",
-            "index.html",
-            "vite.config.mjs",
-            "package.json",
-            "package-lock.json",
-            "tsconfig.json",
-        ],
-    ),
-];
+const CONFLICT_INPUT_ROOTS: &[(&str, &[&str])] = &[(
+    "vite",
+    &[
+        "frontend",
+        "scripts",
+        "contracts",
+        "static/vendor",
+        "index.html",
+        "vite.config.mjs",
+        "package.json",
+        "package-lock.json",
+        "tsconfig.json",
+    ],
+)];
 
 const CONFLICT_OUTPUT_PATTERNS: &[(&str, &[&str])] = &[
     (

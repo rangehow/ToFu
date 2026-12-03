@@ -2,17 +2,11 @@
 
 ## Scope
 
-`clients/python/` and `clients/typescript/` are public consumers of the native
-API contract. They must remain usable without importing the server application.
+`clients/typescript/` is the public consumer of the native API contract. It
+must remain usable without importing the server application.
 
 ## Owners
 
-- Python: `tofu_sdk/__init__.py` is the export facade; `_client.py` and
-  `async_client.py` assemble the public clients. `_protocol.py` owns wire
-  projection and validation; `_sync_transport.py` / `_async_transport.py` own
-  requests and lifetimes. `_sse.py` frames bytes, `_sse_events.py` assembles
-  events, and `_streaming.py` releases responses. Resource methods live in
-  `_tasks.py`, `_agents.py`, `_accounts.py`, and `_async_resources.py`.
 - TypeScript: `src/index.ts` exports the facade. `client.ts` assembles clients;
   `protocol.ts`, `transport.ts`, `streaming.ts` / `sse-framer.ts`, and
   `tasks.ts` / `agents.ts` / `accounts.ts` own the corresponding boundaries.

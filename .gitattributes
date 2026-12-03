@@ -43,7 +43,6 @@ static/settings.css linguist-generated=true -diff
 *.generated.js   linguist-generated=true -diff
 *.generated.ts   linguist-generated=true -diff
 *.generated.json linguist-generated=true -diff
-clients/python/tofu_sdk/api_v4_generated.py linguist-generated=true -diff
 lib/generated_api_v1_model_routing.py linguist-generated=true -diff
 lib/generated_api_v4_constants.py linguist-generated=true -diff
 lib/generated_api_v4.py linguist-generated=true -diff

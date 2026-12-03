@@ -140,11 +140,11 @@ verification.
 - Repo-root local trees that are untracked on purpose (gitignored): `promo/`
   (marketing HTML/PNGs) and `codex/` (a local vendored Codex CLI checkout used
   for comparison/evaluation). Neither is a runtime dependency of tracked code:
-  `lib/oauth/codex*` and `lib/skills/paths.py` spawn a `codex` binary and scan
+  `packages/tofu-agent-runtime/` spawns a `codex` binary and scans
   `.codex/skills` by name only. Do not track or delete these trees.
-- Generated Python modules follow the package-local `generated_*.py` (or
-  `*_generated.py` where the name predates the convention) prefix, never loose
-  hand-mixed names in a package root. See CONTRIBUTING.md “Generated files”.
+- Generated Rust modules follow the package-local `generated_*.rs` (or
+  `*_generated.rs` where the name predates the convention) prefix, never loose
+  hand-mixed names in a crate root.
 - Batch independent read-only inspections with the live tools' documented
   batching or parallel-call interface. Tool schemas, not repository examples,
   define the available names, arguments, and execution semantics. Return only
@@ -181,20 +181,24 @@ verification.
 
 # High-value entry points
 
-- Application assembly: `lib/app/app_assembly.py`
-- HTTP blueprints: `routes/__init__.py`
+- Server composition: `packages/tofu-server/`
+- HTTP/SSE/WS front door: `packages/tofu-front-rs/host/`
+- Resident task execution: `packages/tofu-execution-host/`
+- Agent execution core: `packages/tofu-core-rs/`
 - Conversation protocol: `contracts/conversation_sync_v3.yaml`
 - API and event contracts: `docs/contracts/API_CONTRACT.md`,
   `docs/contracts/EVENTS.md`
-- Durable state: `lib/storage/` and `lib/storage_authority_sql/`
-- Task execution: `lib/tasks_pkg/` and `lib/agent_core/`
+- Durable state: `packages/tofu-db/` (native TofuDB) and
+  `packages/tofu-sql-authority/` (SQL sidecar)
+- Lifecycle manager and operator CLI: `packages/tofu-manager/` and
+  `packages/tofu-cli/`
 - Browser source: `frontend/src/`
 - Architecture: `docs/ARCHITECTURE.md`
 
 # Registering models
 
 - Adding or changing a model must follow `docs/MODEL_REGISTRATION.md` and the
-  shared `lib/model_routing/registration.py` admission boundary. Use maintained
+  shared `packages/tofu-model-routing/` admission boundary. Use maintained
   exact catalog rules first; if facts are missing, search official creator and
   provider documentation and submit evidence, release date, prices/units,
   context, capabilities, and explicit reasoning support/efforts/default/off
@@ -207,15 +211,13 @@ verification.
 When the user pastes a conversation ID (e.g. `mt18xr3wfs0rbq`, copied via the
 sidebar copy-ID button / any `data-conv-id` attribute), the FIRST step is:
 
-    python3 debug/inspect_conversation.py <conv_id>
+    tofu inspect-conversation <conv_id>
 
-Do NOT hand-query sqlite or guess table names. The script is read-only and
+Do NOT hand-query sqlite or guess table names. The command is read-only and
 reports in one pass the stores referencing the ID, full metadata, the
 transcript (projected exactly like the server renders it), compaction
-summaries/receipts, and matching `logs/app.log` / `logs/access.log` lines.
-Flags: `--full`, `--raw`, `--json`, `--context`, `--logs N` / `--no-logs`,
-`--log-match REGEX`, `--db PATH`, `--user-id N`, `--api-url ORIGIN` /
-`--api-token-env NAME`, `--logs-dir PATH`, `--tools`, `--no-anomalies`.
+summaries/receipts, and matching log lines. Run
+`tofu inspect-conversation --help` for its diagnostic limits and flags.
 
 Storage has one selected authority: native TofuDB or the SQL Sidecar;
 `TOFU_STORAGE_MODE` is retired. Preserve the configured native backend; never
@@ -229,8 +231,8 @@ in `docs/STORAGE.md`.
 
 Runtime facts that shortcut diagnosis:
 
-- Tasks run in two processes: the API host (`server.py`) and the resident
-  execution host (`serverctl_pkg/execution_host.py`). Process-local state
+- Tasks run in two processes: the API host (`tofu-server`) and the resident
+  execution host (`tofu-execution-host`). Process-local state
   (steers, background-command registries, idle checks, swarm sessions) does
   not cross them; an API route that must reach it uses the private execution
   control (`lib/tasks_pkg/command_control_runtime.py`). Locate a task's
@@ -239,7 +241,7 @@ Runtime facts that shortcut diagnosis:
 - Logs name a shell command by `cmd_bytes`/`cmd_sha256` and its `conv=`/
   `call=` ids, never its text (docs/LOGGING.md, "Commands are logged by
   identity"): grep the call id, and read the text in the transcript
-  (`debug/inspect_conversation.py --tools` prints each round's `call=`).
+  (`tofu inspect-conversation --tools` prints each round's `call=`).
 - Restart and lifecycle outcomes are recorded only in
   `logs/server-manager.log`; a browser-initiated restart cannot report them.
 - A merged fix is live only after the owning process restarts; storage also

@@ -363,7 +363,6 @@ __pycache__/
 !/scripts/frontend_budget.py
 !/scripts/release_open.sh
 !/scripts/release_open_gates.sh
-!/scripts/release_harness_db.sh
 # scripts/check_helm_render.py is the CI semantic gate for the rendered chart.
 !/scripts/check_helm_render.py
 !/scripts/check_developer_runtime_artifacts.py

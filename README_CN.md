@@ -273,7 +273,6 @@ handle；`agents.stream` 只提交一次，网络断开后从最后一个绝对�
 | 存储内核 | [`packages/tofu-engine`](packages/tofu-engine/README.md) | `#![forbid(unsafe_code)]` COW B+Tree、`TWB1` 单次 `fdatasync` WAL、Leader-Follower Group Commit、每块/每帧随机 Nonce AES-256-GCM、`ReadOnlyShadowVfs` 离线校验与 12 种子 72 次断电崩溃 DST |
 | 混合记忆索引 | [`packages/tofu-harness-index`](packages/tofu-harness-index/README.md) | 构建在 COW-KV 之上的 Unicode/CJK Okapi BM25 + 纯 Rust HNSW 稠密向量 ANN + RRF，随分支 O(1) 隔离与事务合并 |
 | Agent Harness DB | [`packages/tofu-harness-db`](packages/tofu-harness-db/README.md) | BLAKE3 执行 DAG、O(1) 可写分支、结构 Diff 与三路语义 Merge、认证 O(delta) 上下文续读、幂等工具副作用账本、`recover_frontier()`、Checkpoint 时间旅行分叉、HTTP/JSON/SSE 服务、CLI 与 C-ABI |
-| Python SDK | [`packages/tofu-harness-py`](packages/tofu-harness-py/README.md) | 释放 GIL 的 PyO3（`abi3-py310`）原生扩展、`AsyncHarnessDB`、LangGraph `TofuHarnessSaver` 与 Agent SDK `TofuAgentSession` |
 | TypeScript / Node SDK | [`packages/tofu-harness-ts`](packages/tofu-harness-ts/README.md) | 零运行时依赖 `@tofu/harness-db`（Node 20+/22+），含托管 Rust 服务拉起与作用域隔离 SSE 订阅 |
 
 同耐久档位（`Durability::Strict`）`--release` 实测结果与全部诚实负例（含单写线程 HDD `0.81×`、冷开 P99、2k 小库混合查询 P50、50k 无哈希初始批量写入）均公开于 [`benchmarks/harness_db_bench/RESULTS.md`](benchmarks/harness_db_bench/RESULTS.md)（50k 步认证续读 `0.020 ms` / 相对 SQLite **3,559×**、JSONL **7,440×**；256 分支 `1.17 MB` / 节省 **470×–617×** 空间与 `0.121 ms` 结构 Diff；8 线程并发写入吞吐 **5.02×** / P99 低 **56.3×**；真实 `SIGKILL` 零丢帧 `2.92 ms` 前沿恢复与 100% 工具收据复用）。完整架构演进与对照边界见 [`docs/TOFUDB_HARNESS_DATABASE.md`](docs/TOFUDB_HARNESS_DATABASE.md)。

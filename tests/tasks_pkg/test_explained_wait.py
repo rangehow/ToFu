@@ -144,23 +144,29 @@ def test_device_wait_is_explained_only_while_the_claimed_device_is_connected():
     from lib.desktop import bridge
     from lib.tasks_pkg.explained_wait import DEVICE_WAIT_KEY, device_wait, explained_wait
 
+    bridge.reset_state()
     task = {'id': 'conv-device'}
     cmd = {'id': 'cmd-1', 'user_id': '1', 'claimed_agent_id': 'dev-1'}
     now = time.time()
     with device_wait(task, cmd):
         assert task[DEVICE_WAIT_KEY] == {'cmd-1': cmd}
         assert explained_wait(task, now) == '', 'an unclaimed command has no live owner'
-        bridge.command_queue['cmd-1'] = cmd
+        bridge.register_agent('dev-1', {'name': 'dev'}, user_id='1')
+        bridge.enqueue_desktop_command('desktop_system_info', {},
+                                       target_agent_id='dev-1', user_id='1',
+                                       cmd_id='cmd-1')
+        bridge.take_pending_commands(agent_id='dev-1', user_id='1')
+        bridge.clear_agents()
         try:
             assert explained_wait(task, now) == '', 'a device that never polled owns nothing'
-            bridge._agents['dev-1'] = {'agent_id': 'dev-1', 'user_id': '1', 'last_seen': now,
-                                       'active_command_ids': {'cmd-1'}}
+            bridge.register_agent('dev-1', {'name': 'dev',
+                                            'active_command_ids': ['cmd-1']},
+                                  user_id='1')
             assert explained_wait(task, now) == 'device'
             assert explained_wait(task, now + bridge._CONNECTED_WINDOW_S + 1) == '', \
                 'a disconnected device stops explaining the silence'
         finally:
-            bridge.command_queue.pop('cmd-1', None)
-            bridge._agents.pop('dev-1', None)
+            bridge.reset_state()
     assert task[DEVICE_WAIT_KEY] == {}
     assert explained_wait(task, now) == ''
 

@@ -14,7 +14,7 @@ the same thing; the tool field keeps the name `device`.
 | Node protocol: pairing links, permission tiers, node listing, attachment migration | `lib/desktop_wire/node_protocol.py`, `contracts/desktop_node_v1.schema.json` |
 | Bridge credential resolution | `lib/bridge_auth.py`, `routes/_bridge_caller.py` |
 | Poll HTTP adapter | `routes/desktop.py` |
-| Device registry, command queue, streams | `lib/desktop/bridge.py` |
+| Device registry, command queue, claims, streams and TTLs | `packages/tofu-desktop/` (Rust `DesktopEngine` + `tofu-desktop-cli jsonl`); `lib/desktop/bridge.py` is the thin RPC facade |
 | Bridge owner across the API/execution split | `lib/desktop/bridge_relay.py` over `lib/runtime/loopback_relay.py` |
 | Node ID and attachments per host (shared home directories) | `lib/desktop_agent/host_identity.py`, `lib/desktop_agent/config.py::node_identity` |
 | Node status/listing/removal, pairing, distribution API | `routes/api_v1/desktop.py` |
@@ -276,7 +276,8 @@ GUI, egress and Codex-login tiers are enforced twice from the one command-tier
 map in `contracts/desktop_node_v1.schema.json` (`x-command-tiers`,
 `x-command-param-tiers`): the server refuses to enqueue a command whose tier
 the target node did not declare in its latest poll frame (a node declaring
-nothing is read-only; `lib/desktop/bridge.py::_tier_enqueue_error`), and the
+nothing is read-only; the `desktop.device.permission_refusal` op behind
+`lib/desktop/bridge.py::_tier_enqueue_error`), and the
 device refuses it again before execution (`lib/desktop_agent/_dispatch.py`).
 The frame re-declares the live tiers on every poll, so a tray toggle takes
 effect at both ends on the next command. Server-side admission never
@@ -511,10 +512,11 @@ presenting it as current.
 Problem: the managed composition runs an `api` host that terminates node polls
 (`routes/desktop.py`) and a resident `execution` host that runs desktop tools,
 the environment device listing, `await_device`, desktop egress and the task
-liveness judge. The registry, queue and streams of `lib/desktop/bridge.py` are
-process-local, so the execution host saw no nodes: desktop tools were not even
-offered (`is_desktop_agent_connected` was false there) while Settings showed
-the node online.
+liveness judge. The registry, queue and streams live in the `tofu-desktop`
+Rust `DesktopEngine` reached through the API process's
+`tofu-desktop-cli jsonl` daemon, so the execution host saw no nodes: desktop
+tools were not even offered (`is_desktop_agent_connected` was false there)
+while Settings showed the node online.
 
 Decision: as for the [browser bridge](browser_automation.md#bridge-owner-across-the-apiexecution-split),
 the API host stays the single owner. At background-service start it publishes
@@ -526,8 +528,9 @@ public verbs of `lib/desktop/bridge.py` forward there: `list_agents`,
 `command_active` (liveness judge), `send_desktop_command`,
 `enqueue_desktop_command`, `consume_desktop_command`,
 `release_desktop_command` and `get_frames`. Addressing and tier admission run
-in the owner against the node's own frame. Poll-side verbs (register, take,
-resolve, revoke) are never relayed. Role `all` keeps the in-process owner.
+in the owner against the node's own frame; the owner's Rust daemon remains the
+single state authority. Poll-side verbs (register, take, resolve, revoke) are
+never relayed. Role `all` keeps the in-process owner.
 Caller EOF cancels the owner-side wait like a local Stop; the caller keeps its
 task's device-wait publication. An unreachable owner is a command error (and
 `resolve_device_target` names it); presence predicates read it as no reachable
@@ -588,7 +591,7 @@ selection.
 | Change | Start here | Verify |
 |---|---|---|
 | Poll/auth/identity | `lib/bridge_auth.py`, `routes/desktop.py` | credential and missing-frame tests |
-| Routing/stream settlement | `lib/desktop/bridge.py` | cross-owner/device, TTL, async wake |
+| Routing/stream settlement | `packages/tofu-desktop/` state authority; `lib/desktop/bridge.py` RPC facade | crate unit tests, cross-owner/device, TTL, async wake |
 | Device command | agent `_dispatch.py` + focused implementation | permission and wire parity |
 | Remote project operation | server project handler + agent `_project.py` | root, freshness, streaming |
 | Egress host/route | both server and agent egress owners | allow-list, failover, redaction |

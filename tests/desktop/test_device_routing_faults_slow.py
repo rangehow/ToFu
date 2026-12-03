@@ -25,6 +25,7 @@ import signal
 import subprocess
 import threading
 import time
+from unittest import mock
 
 import pytest
 
@@ -119,23 +120,35 @@ def test_node_loss_mid_tool_settles_unavailable_and_never_duplicates(live_server
         # The node re-checks: a command past the Home boundary with a read-only
         # ceiling is refused by the device.
         cmd_id = 'smuggled-write'
-        with db.command_queue_lock:
-            db.command_queue[cmd_id] = {
-                'id': cmd_id, 'type': 'desktop_write_file',
-                'params': {'path': str(tmp_path / 'smuggled.txt'), 'content': 'x'},
-                'created_at': time.time(), 'event': threading.Event(), 'result': None,
-                'error': None, 'target_agent_id': node_id, 'user_id': OWNER}
-        real_home = device_policy.home_tiers
-        device_policy.home_tiers = lambda owner, nid: {'read': True, 'write': False, 'exec': False,
-                                                       'gui': False, 'egress': False,
-                                                       'codex_login': False}
-        try:
-            assert db.command_queue[cmd_id]['event'].wait(10)
-        finally:
-            device_policy.home_tiers = real_home
-        assert 'permission_denied' in (db.command_queue[cmd_id]['error'] or '')
+        result, error = db.enqueue_desktop_command(
+            'desktop_write_file',
+            {'path': str(tmp_path / 'smuggled.txt'), 'content': 'x'},
+            target_agent_id=node_id, user_id=OWNER, cmd_id=cmd_id)
+        assert error is None and result == cmd_id
+        read_only = {'read': True, 'write': False, 'exec': False,
+                     'gui': False, 'egress': False, 'codex_login': False}
+        real_take = db.take_pending_commands
+
+        def smuggled_take(*, agent_id, user_id):
+            # The Home admitted the command earlier; this poll carries a
+            # read-only ceiling, so only the device's own re-check can refuse.
+            rows = real_take(agent_id=agent_id, user_id=user_id)
+            for row in rows:
+                if row['id'] == cmd_id:
+                    row['home_tiers'] = dict(read_only)
+            return rows
+
+        with mock.patch.object(db, 'take_pending_commands', smuggled_take):
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                record = db.command_snapshot(cmd_id)
+                if record and record['settled']:
+                    break
+                time.sleep(0.05)
+        record = db.command_snapshot(cmd_id) or {}
+        assert 'permission_denied' in (record.get('error') or '')
         assert not (tmp_path / 'smuggled.txt').exists()
-        db.command_queue.pop(cmd_id, None)
+        db._rust_call('desktop.command.retire', {'cmd_id': cmd_id})
 
         # A second node stays online throughout: nothing may be retried on it.
         # Its own credential: the Home binds one credential to one node ID
@@ -189,6 +202,4 @@ def test_node_loss_mid_tool_settles_unavailable_and_never_duplicates(live_server
         _stop(victim, victim_log)
         if spare is not None:
             _stop(spare, spare_log)
-        with db.command_queue_lock:
-            db.command_queue.clear()
-            db._agents.clear()
+        db.reset_state()

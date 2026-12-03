@@ -49,9 +49,7 @@ def home(monkeypatch):
     monkeypatch.setattr(bridge, 'POLL_WAIT_TIMEOUT', 0)
 
     def clear():
-        with bridge.command_queue_lock:
-            bridge.command_queue.clear()
-            bridge._agents.clear()
+        bridge.reset_state()
         with node_registry._LOCK:
             node_registry._PRESENCE.clear()
         for owner in (OWNER, OTHER):
@@ -378,7 +376,7 @@ def test_a_restarted_node_settles_its_predecessors_claimed_commands(flask_client
         'desktop_list_files', {}, target_agent_id='node-boot', user_id=str(OWNER))))
     worker.start()
     deadline = threading.Event()
-    while not bridge.command_queue and not deadline.wait(0.01):
+    while bridge.pending_commands_count() == 0 and not deadline.wait(0.01):
         pass
     claimed = bridge.take_pending_commands(agent_id='node-boot', user_id=str(OWNER))
     assert len(claimed) == 1

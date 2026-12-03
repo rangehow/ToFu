@@ -23,21 +23,17 @@ def _run_async(coro):
 
 
 @pytest.fixture(autouse=True)
-def _clean_bridge(monkeypatch):
-    monkeypatch.setattr(db, '_last_poll', [0.0])
-    with db.command_queue_lock:
-        db.command_queue.clear()
-        db._agents.clear()
-        db._streams.clear()
-    with db._async_waiters_lock:
-        db._async_waiters.clear()
+def _clean_bridge():
+    db.reset_state()
     yield
-    with db.command_queue_lock:
-        db.command_queue.clear()
-        db._agents.clear()
-        db._streams.clear()
-    with db._async_waiters_lock:
-        db._async_waiters.clear()
+    db.reset_state()
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    state = {'now': time.time()}
+    monkeypatch.setattr(db.time, 'time', lambda: state['now'])
+    return state
 
 
 def _register(agent_id, *, owner=OWNER, name='device', **capabilities):
@@ -51,21 +47,10 @@ def _plant(
     cmd_id='cmd-1', *, target=None, owner=OWNER,
     cmd_type='desktop_list_files',
 ):
-    command = {
-        'id': cmd_id,
-        'type': cmd_type,
-        'params': {'path': '~'},
-        'created_at': time.time(),
-        'event': threading.Event(),
-        'result': None,
-        'error': None,
-        'user_id': owner,
-    }
-    if target:
-        command['target_agent_id'] = target
-    with db.command_queue_lock:
-        db.command_queue[cmd_id] = command
-    return command
+    result, error = db.enqueue_desktop_command(
+        cmd_type, {'path': '~'}, target_agent_id=target, user_id=owner, cmd_id=cmd_id)
+    assert error is None and result == cmd_id
+    return cmd_id
 
 
 def _drain(agent_id, *, owner=OWNER, timeout=0.2):
@@ -97,10 +82,9 @@ class TestAgentRegistry:
         db.register_agent('agent-A', {'name': 'mac'}, user_id=OWNER)
         assert db.online_agents()[0]['version'] == '2.0'
 
-    def test_stale_device_is_not_online(self):
+    def test_stale_device_is_not_online(self, clock):
         _register('agent-A')
-        with db.command_queue_lock:
-            db._agents['agent-A']['last_seen'] = time.time() - 3600
+        clock['now'] += 3600
         assert db.online_agents() == []
         assert db.list_agents(user_id=OWNER)[0]['online'] is False
 
@@ -128,7 +112,7 @@ class TestCommandRouting:
                            'egress': True, 'codex_login': True},
             'target_agent_id': 'agent-A',
         }]
-        assert command['claimed_agent_id'] == 'agent-A'
+        assert db.command_snapshot(command)['claimed_agent_id'] == 'agent-A'
 
     def test_cross_owner_device_cannot_receive_command(self):
         _register('agent-A', owner='101')
@@ -172,28 +156,28 @@ class TestSettlementAuthority:
         _register('agent-B')
         command = _plant(target='agent-A')
         _drain('agent-A')
-        result = [{'id': command['id'], 'result': {'ok': True}, 'error': None}]
+        result = [{'id': command, 'result': {'ok': True}, 'error': None}]
         assert db.resolve_results(
             result, agent_id='agent-B', user_id=OWNER) == 0
-        assert not command['event'].is_set()
+        assert not db.command_snapshot(command)['settled']
         assert db.resolve_results(
             result, agent_id='agent-A', user_id=OWNER) == 1
-        assert command['event'].is_set()
+        assert db.command_snapshot(command)['settled']
 
     def test_only_claiming_owner_and_device_can_append_stream_frames(self):
         _register('agent-A', owner='101')
         command = _plant(target='agent-A', owner='101')
         _drain('agent-A', owner='101')
         frames = [{
-            'cmd_id': command['id'], 'seq': 1, 'stream': 'stdout',
+            'cmd_id': command, 'seq': 1, 'stream': 'stdout',
             'data': 'hello', 'done': True,
         }]
         assert db.resolve_streams(
             frames, agent_id='agent-A', user_id='202') == 0
-        assert db.get_command_stream(command['id']) is None
+        assert db.get_command_stream(command) is None
         assert db.resolve_streams(
             frames, agent_id='agent-A', user_id='101') == 1
-        assert db.get_command_stream(command['id'])['stdout'] == 'hello'
+        assert db.get_command_stream(command)['stdout'] == 'hello'
 
     def test_blocking_roundtrip_uses_claimed_device(self):
         _register('agent-A')
@@ -353,6 +337,9 @@ def test_explicit_timeout_keeps_claimed_command_until_late_owned_settlement(monk
     thread.start()
     try:
         command = _drain('agent-A', timeout=1)[0]
+        deadline = time.monotonic() + 2
+        while db.command_waiter_count(command['id']) == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
         clock[0] += 6
         thread.join(timeout=2)
         assert not thread.is_alive()
@@ -373,9 +360,10 @@ def test_repeated_owned_result_cannot_replace_first_settlement():
     _register('agent-A')
     command = _plant(target='agent-A')
     assert len(_drain('agent-A')) == 1
-    first = [{'id': command['id'], 'result': {'version': 'first'}}]
-    repeat = [{'id': command['id'], 'result': {'version': 'repeat'}, 'error': 'late'}]
+    first = [{'id': command, 'result': {'version': 'first'}}]
+    repeat = [{'id': command, 'result': {'version': 'repeat'}, 'error': 'late'}]
     assert db.resolve_results(first, agent_id='agent-A', user_id=OWNER) == 1
     assert db.resolve_results(repeat, agent_id='agent-A', user_id=OWNER) == 0
-    assert command['result'] == {'version': 'first'}
-    assert command['error'] is None
+    snapshot = db.command_snapshot(command)
+    assert snapshot['result'] == {'version': 'first'}
+    assert snapshot['error'] in (None, '')

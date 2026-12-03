@@ -22,8 +22,7 @@ from tests.support.tofu_node import node_command
 def desktop_paper_device(tmp_path, monkeypatch, request):
     options = getattr(request, 'param', {})
     owner = str(options.get('owner_user_id', 7))
-    for name in ('command_queue', '_streams', '_agents'):
-        monkeypatch.setattr(bridge, name, {})
+    bridge.reset_state()
     device_policy.invalidate()
     monkeypatch.setattr(device_policy, '_default_client', RecordClient())
     device_policy.set_ceiling(

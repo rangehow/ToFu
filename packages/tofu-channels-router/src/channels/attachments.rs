@@ -473,6 +473,141 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 .unwrap_or("");
             Ok(json!({ "scheme": scheme_of(reference) }))
         }
+        "channels.attachments.snapshot_error" => {
+            let kind = payload.get("kind").and_then(Value::as_str).unwrap_or("");
+            let path = payload.get("path").and_then(Value::as_str).unwrap_or("");
+            let where_str = payload.get("where").and_then(Value::as_str).unwrap_or("");
+            let msg = payload.get("message").and_then(Value::as_str).unwrap_or("");
+            let roots: Vec<String> = payload
+                .get("roots")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                .unwrap_or_default();
+            match kind {
+                "permission" => Err(RpcError::channel(
+                    "attachment_outside_workspace",
+                    format!("{path} is outside {where_str}; attach a file inside one of its roots ({})", roots.join(", ")),
+                )),
+                "os_symlink" => Err(RpcError::channel(
+                    "attachment_symlink",
+                    format!("{path} is, or passes through, a symbolic link; attach the real file inside {where_str}"),
+                )),
+                "os_not_found" => Err(RpcError::channel(
+                    "attachment_not_found",
+                    format!("{path} does not exist in {where_str}"),
+                )),
+                "os_other" => Err(RpcError::channel(
+                    "attachment_unreadable",
+                    format!("{path} cannot be read ({msg})"),
+                )),
+                "value" => {
+                    if msg == "Invalid project path" {
+                        Err(RpcError::channel(
+                            "attachment_path_invalid",
+                            format!("{path}: a path may not contain \"..\" or NUL; give the file's path inside {where_str}"),
+                        ))
+                    } else if msg.contains("regular file") {
+                        Err(RpcError::channel(
+                            "attachment_not_a_file",
+                            format!("{path} is not a non-empty regular file"),
+                        ))
+                    } else {
+                        Err(RpcError::channel(
+                            "attachment_changed",
+                            format!("{path} changed while it was read; try again"),
+                        ))
+                    }
+                }
+                _ => Err(RpcError::channel("attachment_unreadable", msg)),
+            }
+        }
+        "channels.attachments.check_size" => {
+            let size = payload.get("size").and_then(Value::as_i64).unwrap_or(0);
+            let name = payload.get("name").and_then(Value::as_str).unwrap_or("");
+            if size >= size_below_bytes() {
+                let mib = (size as f64) / (1024.0 * 1024.0);
+                return Err(RpcError::channel(
+                    "attachment_too_large",
+                    format!("{name} is {mib:.1} MiB; {}", limits_text()),
+                ));
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "channels.attachments.validate_entries" => {
+            let Some(entries) = payload.get("entries").and_then(Value::as_array) else {
+                return Err(RpcError::channel(
+                    "invalid_attachments",
+                    "attachments must be a non-empty list of {path} or {path, project} objects",
+                ));
+            };
+            if entries.is_empty() || !entries.iter().all(Value::is_object) {
+                return Err(RpcError::channel(
+                    "invalid_attachments",
+                    "attachments must be a non-empty list of {path} or {path, project} objects",
+                ));
+            }
+            let mut parsed = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let obj = entry.as_object().expect("checked object");
+                let has_path = obj.contains_key("path");
+                let valid = (obj.len() == 1 && has_path)
+                    || (obj.len() == 2 && has_path && (obj.contains_key("project") || obj.contains_key("worker")));
+                if !valid {
+                    return Err(RpcError::channel(
+                        "invalid_attachments",
+                        "Each attachment is {path}, {path, project} or {path, worker}",
+                    ));
+                }
+                if obj.contains_key("project") {
+                    let p = obj.get("project").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                    let r = obj.get("path").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                    if p.is_empty() || r.is_empty() {
+                        return Err(RpcError::channel(
+                            "invalid_attachments",
+                            "A project attachment is {path, project} with both non-empty",
+                        ));
+                    }
+                    parsed.push(json!({ "mode": "project", "project": p, "path": obj["path"] }));
+                } else if obj.contains_key("worker") {
+                    let w = obj.get("worker").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                    let r = obj.get("path").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                    if w.is_empty() || r.is_empty() {
+                        return Err(RpcError::channel(
+                            "invalid_attachments",
+                            "A Worker attachment is {path, worker} with both non-empty",
+                        ));
+                    }
+                    parsed.push(json!({ "mode": "worker", "worker": w, "path": obj["path"] }));
+                } else {
+                    parsed.push(json!({ "mode": "path", "path": obj["path"] }));
+                }
+            }
+            Ok(json!({ "entries": parsed }))
+        }
+        "channels.attachments.image_filename" => {
+            let art = payload.get("artifact").and_then(Value::as_str).unwrap_or("");
+            let mime = payload.get("mime").and_then(Value::as_str).unwrap_or("");
+            let suffix = match mime {
+                "image/png" => "png",
+                "image/jpeg" => "jpg",
+                "image/gif" => "gif",
+                "image/bmp" => "bmp",
+                other => other.rsplit('/').next().unwrap_or(""),
+            };
+            let prefix: String = art.chars().take(8).collect();
+            Ok(json!({ "name": format!("image-{prefix}.{suffix}") }))
+        }
+        "channels.attachments.error_suffix" => {
+            let supported = crate::channels::contracts::protocol_contract()
+                .pointer("/x-attachmentSources/supportedPath")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Ok(json!({
+                "suffix": format!(
+                    "A file of one of the owner's registered projects is attached as {{\"path\": <its path in the project>, \"project\": <the project root, as get_router_projects lists it>}}. {supported}"
+                )
+            }))
+        }
         _ => Err(RpcError::unknown_op(op)),
     }
 }

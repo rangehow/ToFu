@@ -1,13 +1,4 @@
-"""Owner Artificial Analysis API key resolution.
-
-Single authority for the three key sources every AA consumer (the
-model-intelligence routes and the scheduled auto-update pass) must honour in
-order: the encrypted owner-scoped settings secret, the retired personal
-``server_config.json`` key (single-user installs only), and the
-``TOFU_AA_API_KEY`` environment variable.  This module never returns plaintext
-beyond the caller that already owns the boundary; responses surface only the
-redacted source/hint produced here.
-"""
+"""Owner Artificial Analysis API key resolution."""
 
 from __future__ import annotations
 

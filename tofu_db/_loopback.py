@@ -22,18 +22,36 @@ import urllib.parse
 import urllib.request
 import urllib.response
 
+from . import _ops_rust_bridge as _ops_bridge
+
 
 _ALLOCATION_ERRORS = {errno.EADDRINUSE, errno.EADDRNOTAVAIL}
 _log = logging.getLogger('tofu.transport.loopback')
 
 
+def _retry_eligible(mode: str, **fields):
+    res = _ops_bridge.call('tofu_db.loopback_retry_eligible', {
+        'mode': mode,
+        'platform': sys.platform,
+        'alloc_errnos': [errno.EADDRINUSE, errno.EADDRNOTAVAIL],
+        **fields,
+    })
+    return bool(res['eligible']), res['recovery_source_host']
+
+
 def _remaining(timeout, started):
     if timeout is socket._GLOBAL_DEFAULT_TIMEOUT or timeout is None:
         return timeout
-    remaining = timeout - (time.monotonic() - started)
-    if remaining <= 0:
-        raise TimeoutError('loopback connection deadline expired')
-    return remaining
+    try:
+        res = _ops_bridge.call('tofu_db.loopback_remaining_timeout', {
+            'timeout': float(timeout),
+            'elapsed': float(time.monotonic() - started),
+        })
+    except _ops_bridge.RustRpcError as exc:
+        if exc.error_type == 'TimeoutError':
+            raise TimeoutError(exc.message) from None
+        raise
+    return res['remaining']
 
 
 def _connect_cancellable(address, timeout, cancellation, *, source_address=None):
@@ -104,14 +122,19 @@ def create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, *,
     try:
         connection = connect(address, timeout=timeout, **options)
     except OSError as error:
-        if (error.errno not in _ALLOCATION_ERRORS or address[0] != '127.0.0.1'
-                or source_address is not None or sys.platform != 'linux'):
+        eligible, recovery_host = _retry_eligible(
+            'connect',
+            errno=error.errno,
+            host=str(address[0]),
+            has_source_address=source_address is not None,
+        )
+        if not eligible:
             raise
         # A different local source has an independent tuple pool. The target
         # remains exactly the admitted endpoint; no Hello/RPC has been sent.
         connection = connect(
             address, timeout=_remaining(timeout, started),
-            source_address=('127.0.0.2', 0),
+            source_address=(recovery_host, 0),
         )
     try:
         connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -126,15 +149,20 @@ def urlopen(request, *, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, context=None):
     started = time.monotonic()
     original_url = request.full_url if isinstance(request, urllib.request.Request) else request
     original_target = urllib.parse.urlsplit(original_url)
-    if (isinstance(request, urllib.request.Request)
-            and request.get_method() not in {'GET', 'HEAD'}
-            and original_target.hostname == '127.0.0.1'
-            and original_target.scheme in {'http', 'https'}
-            and original_target.username is None and original_target.password is None):
-        # Mutating control calls own connect separately from dispatch. A urllib
-        # redirect/connect error after a successful POST must never replay it.
-        return _local_response(request, original_url, original_target, started,
-                               timeout, context, source_address=None)
+    if isinstance(request, urllib.request.Request):
+        direct_ok, _ = _retry_eligible(
+            'urlopen_direct',
+            method=request.get_method(),
+            host=original_target.hostname or '',
+            scheme=original_target.scheme or '',
+            has_credentials=(original_target.username is not None
+                             or original_target.password is not None),
+        )
+        if direct_ok:
+            # Mutating control calls own connect separately from dispatch. A urllib
+            # redirect/connect error after a successful POST must never replay it.
+            return _local_response(request, original_url, original_target, started,
+                                   timeout, context, source_address=None)
     options = {'timeout': timeout}
     if context is not None:
         options['context'] = context
@@ -144,14 +172,18 @@ def urlopen(request, *, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, context=None):
         reason = error.reason if isinstance(error, urllib.error.URLError) else error
         url = request.full_url if isinstance(request, urllib.request.Request) else request
         target = urllib.parse.urlsplit(url)
-        if (getattr(reason, 'errno', None) not in _ALLOCATION_ERRORS
-                or target.hostname != '127.0.0.1'
-                or target.scheme not in ('http', 'https')
-                or target.username is not None or target.password is not None
-                or sys.platform != 'linux'):
+        retry_ok, recovery_host = _retry_eligible(
+            'urlopen_retry',
+            errno=getattr(reason, 'errno', None),
+            host=target.hostname or '',
+            scheme=target.scheme or '',
+            has_credentials=(target.username is not None
+                             or target.password is not None),
+        )
+        if not retry_ok:
             raise
     return _local_response(request, url, target, started, timeout, context,
-                           source_address=('127.0.0.2', 0))
+                           source_address=(recovery_host, 0))
 
 
 def _local_response(request, url, target, started, timeout, context, *, source_address):
@@ -173,10 +205,11 @@ def _local_response(request, url, target, started, timeout, context, *, source_a
             try:
                 connection.connect()
             except OSError as error:
-                if error.errno not in _ALLOCATION_ERRORS or sys.platform != 'linux':
+                retry_ok, recovery_host = _retry_eligible('local_connect', errno=error.errno)
+                if not retry_ok:
                     raise
                 connection.close()
-                options['source_address'] = ('127.0.0.2', 0)
+                options['source_address'] = (recovery_host, 0)
                 options['timeout'] = _remaining(timeout, started)
                 connection = connection_type(target.hostname, target.port, **options)
                 connection.connect()
@@ -209,13 +242,12 @@ def bind_ephemeral_loopback(sock):
         if error.errno != errno.EADDRINUSE or sys.platform != 'linux':
             raise
     try:
-        low, high = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
-        if not 1024 <= low <= high <= 65535:
-            raise ValueError('invalid ephemeral port range')
-    except (OSError, ValueError):
-        low, high = 32768, 65535
-    candidates = list(range(1024, low)) + list(range(high + 1, 65536))
-    for port in random.SystemRandom().sample(candidates, min(128, len(candidates))):
+        raw_range = Path('/proc/sys/net/ipv4/ip_local_port_range').read_text()
+    except OSError:
+        raw_range = None
+    spec = _ops_bridge.call('tofu_db.parse_ephemeral_port_range', {'text': raw_range})
+    candidates = [port for lo, hi in spec['ranges'] for port in range(lo, hi)]
+    for port in random.SystemRandom().sample(candidates, min(spec['sample_budget'], len(candidates))):
         try:
             sock.bind(('127.0.0.1', port))
         except OSError as error:
@@ -234,12 +266,16 @@ def listen_backlog_capacity() -> int:
     Unavailable/invalid observations retain the platform fallback; this is a
     backlog sizing hint, never an application request-admission quota.
     """
-    fallback = max(1, int(socket.SOMAXCONN))
-    if sys.platform != 'linux':
-        return fallback
-    try:
-        with Path('/proc/sys/net/core/somaxconn').open('r') as source:
-            value = int(source.read(32).strip())
-        return value if 1 <= value <= 2**31 - 1 else fallback
-    except (OSError, ValueError):
-        return fallback
+    raw_value = None
+    if sys.platform == 'linux':
+        try:
+            with Path('/proc/sys/net/core/somaxconn').open('r') as source:
+                raw_value = source.read(32)
+        except OSError:
+            raw_value = None
+    res = _ops_bridge.call('tofu_db.parse_somaxconn', {
+        'text': raw_value,
+        'fallback': int(socket.SOMAXCONN),
+        'platform': sys.platform,
+    })
+    return int(res['capacity'])

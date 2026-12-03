@@ -1,26 +1,10 @@
-"""Pricing state revision: one monotonic stamp for every runtime price input.
-
-Responsibility: count each change to the live inputs that cost arithmetic
-reads — the published exchange/default rates (``_refresh``), the provider
-override registry (``_provider``) and the global model / legacy tier tables
-(``_tables``) — so a pure cost memo (``lib.cost.compute_api_rounds_cost``) can
-prove that a settled round's cached cost is still current without pricing it
-again. Readers take no lock.
-
-Protocol: a writer publishes its new data first and bumps afterwards; a
-reader reads the revision before reading any data and stores its result
-under that revision. A reader that races a writer therefore stores the old
-revision and recomputes on its next call; it can never keep a stale price.
-Pricing rows are replaced, never edited in place; ``RevisionedTable`` stamps
-every top-level write of a shared table, including test patches. The peak
-schedule is time, not state: cost memos also key on the multiplier in force.
-
-Dependencies: standard library only.
-"""
+"""Pricing state revision: one monotonic stamp for every runtime price input (Rust-backed)."""
 
 from __future__ import annotations
 
 import threading
+
+from lib.error_envelope import _rust_bridge as _bridge
 
 _revision_lock = threading.Lock()
 _revision = 0
@@ -35,7 +19,7 @@ def bump_pricing_revision() -> int:
     """Record that pricing inputs changed (call after publishing them)."""
     global _revision
     with _revision_lock:
-        _revision += 1
+        _revision = int(_bridge.call('pr_revision_bump', {'floor': _revision}))
         return _revision
 
 

@@ -1,0 +1,26 @@
+//! Pure-Rust 17-domain core utilities engine for ToFu (zero CPython / `libpython`).
+
+#![forbid(unsafe_code)]
+
+pub mod artifacts;
+pub mod compat;
+pub mod cost_experiments;
+pub mod database_panel;
+pub mod design_sys;
+pub mod durable_worker;
+pub mod error;
+pub mod error_envelope;
+pub mod experiments;
+pub mod feishu;
+pub mod file_history;
+pub mod key_stats;
+pub mod llm_sanitize;
+pub mod model_catalog;
+pub mod pricing;
+pub mod repo_map;
+pub mod rpc;
+pub mod self_update;
+pub mod video_analysis;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const PROTOCOL_VERSION: u32 = 1;

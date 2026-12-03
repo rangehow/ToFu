@@ -10,7 +10,9 @@ use crate::contract::{
     RpcError, CODE_EXEC_TASK_TYPES, CREATOR_GRANT_KEY, OWNER_PAUSE_KEY, ROLE_CREATE_TASK_TYPES,
     SCHEDULABLE_TASK_TYPES,
 };
-use crate::cron::{cron_matches_fields, describe_cron, next_cron_run_naive};
+use crate::cron::{
+    cron_matches_fields, describe_cron, next_cron_run_naive, scheduled_occurrence_parts,
+};
 use crate::proactive::{
     derive_scheduled_condition_kind, parse_naive_iso, validate_condition_regex,
 };
@@ -778,11 +780,20 @@ pub fn evaluate_due_tasks(
                 other => other.to_string(),
             })
             .unwrap_or_default();
+        let schedule = task.get("schedule").and_then(Value::as_str).unwrap_or("");
+        let occ = scheduled_occurrence_parts(
+            schedule,
+            now.year(),
+            now.month(),
+            now.day(),
+            now.hour(),
+            now.minute(),
+        )
+        .ok();
         if startup_task_ids.iter().any(|id| id == &task_id) {
-            actions.push(json!({"index": index, "kind": "startup_claim"}));
+            actions.push(json!({"index": index, "kind": "startup_claim", "occurrence": occ}));
             continue;
         }
-        let schedule = task.get("schedule").and_then(Value::as_str).unwrap_or("");
         if let Some(raw_once) = schedule.strip_prefix("once:") {
             let Some(target) = parse_naive_iso(raw_once.trim()) else {
                 actions.push(json!({
@@ -801,7 +812,7 @@ pub fn evaluate_due_tasks(
                 if task.get(col).is_some_and(json_truthy) {
                     continue;
                 }
-                actions.push(json!({"index": index, "kind": "once_due"}));
+                actions.push(json!({"index": index, "kind": "once_due", "occurrence": occ}));
             }
             continue;
         }
@@ -813,7 +824,9 @@ pub fn evaluate_due_tasks(
             now.month() as i32,
             now.weekday().num_days_from_monday() as i32,
         ) {
-            Ok(true) => actions.push(json!({"index": index, "kind": "cron_due"})),
+            Ok(true) => {
+                actions.push(json!({"index": index, "kind": "cron_due", "occurrence": occ}))
+            }
             Ok(false) => {}
             Err(err) => actions.push(json!({
                 "index": index,
@@ -959,6 +972,302 @@ pub fn watchdog_review_command_id(owner: i64, task_id: &str, occurrence: &str) -
     let mut hasher = Sha256::new();
     hasher.update(identity.as_bytes());
     format!("router-watchdog-review:{:x}", hasher.finalize())
+}
+
+/// Build the `scheduler.task.ensure` command tuple for `_ensure_keyed_task`.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_ensure_keyed_task(
+    owner_user_id: i64,
+    system_key: &str,
+    name: &str,
+    schedule: &str,
+    command: &str,
+    task_type: &str,
+    description: &str,
+    max_runtime: i64,
+    enabled: bool,
+    reconcile_enabled: bool,
+    now_iso: &str,
+    cmd_suffix: &str,
+) -> Value {
+    json!({
+        "operation": "scheduler.task.ensure",
+        "payload": {
+            "system_key": system_key,
+            "task_id": format!("system-{owner_user_id}-{system_key}"),
+            "user_id": owner_user_id,
+            "name": name,
+            "schedule": schedule,
+            "task_type": task_type,
+            "command": command,
+            "description": description,
+            "enabled": enabled,
+            "reconcile_enabled": reconcile_enabled,
+            "notify_on_failure": true,
+            "notify_on_success": false,
+            "max_runtime": max_runtime,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+            "tools_config": {},
+            "condition_kind": "llm",
+        },
+        "command_id": format!("scheduler.ensure:{system_key}:{cmd_suffix}"),
+    })
+}
+
+/// Validate `lookup` and build the `scheduler.task.settle_execution` command.
+pub fn finalize_settle_execution(
+    user_id: i64,
+    execution_task_id: &Value,
+    status: &str,
+    now: &str,
+    lookup: &Value,
+    cmd_suffix: &str,
+) -> Result<Value, String> {
+    if validate_execution_lookup(lookup)? {
+        return Ok(json!({"short_circuit": true, "result": {"changed": 0}}));
+    }
+    let exec_str = match execution_task_id {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    Ok(json!({
+        "short_circuit": false,
+        "operation": "scheduler.task.settle_execution",
+        "payload": {
+            "user_id": user_id,
+            "execution_task_id": execution_task_id,
+            "status": status,
+            "now": now,
+        },
+        "command_id": format!("scheduler.settle:{user_id}:{exec_str}:{cmd_suffix}"),
+    }))
+}
+
+/// Combine `run_result_request`, `execution_log_entry`, and log preview in one RPC.
+pub fn prepare_run_record(
+    task: &Value,
+    success: bool,
+    result: &str,
+    now_text: &str,
+) -> Result<Value, RpcError> {
+    let (operation, payload, command_id) = run_result_request(task, success, result, now_text)?;
+    let log_entry = execution_log_entry(task, success, result, now_text)?;
+    let preview: String = result.chars().take(200).collect();
+    Ok(json!({
+        "operation": operation,
+        "payload": payload,
+        "command_id": command_id,
+        "log_entry": log_entry,
+        "preview": preview,
+    }))
+}
+
+/// Filter in-memory execution log entries by owner (and optional task_id) with
+/// exact Python `visible[-limit:]` slicing semantics.
+pub fn filter_execution_log(
+    entries: &[Value],
+    user_id: i64,
+    task_id: Option<&str>,
+    limit: i64,
+) -> Vec<Value> {
+    let visible: Vec<Value> = entries
+        .iter()
+        .filter(|entry| {
+            let entry_uid = match entry.get("user_id") {
+                Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+                Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+                Some(Value::Bool(b)) => i64::from(*b),
+                _ => 0,
+            };
+            if entry_uid != user_id {
+                return false;
+            }
+            if let Some(tid) = task_id {
+                return entry.get("task_id").and_then(Value::as_str) == Some(tid);
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    let len = visible.len();
+    if limit <= 0 {
+        // Match Python: visible[-0:] == visible[:] when limit == 0;
+        // for negative limit, Python visible[-(-k):] == visible[k:].
+        let skip = (-limit) as usize;
+        return visible.into_iter().skip(skip).collect();
+    }
+    let keep = limit as usize;
+    if keep >= len {
+        visible
+    } else {
+        visible.into_iter().skip(len - keep).collect()
+    }
+}
+
+/// Build the `PrincipalContext` specification for a task process.
+pub fn task_principal_spec(
+    task: &Value,
+    system_scope: Option<&str>,
+    process_tenant_id: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let owner = task_owner_user_id_from_value(task)?;
+    let tenant = process_tenant_id.cloned().unwrap_or(Value::Null);
+    if let Some(scope) = system_scope {
+        Ok(json!({
+            "kind": "system",
+            "subject_id": format!("scheduler.{scope}"),
+            "owner_user_id": owner,
+            "tenant_id": tenant,
+            "scopes": [scope],
+        }))
+    } else {
+        Ok(json!({
+            "kind": "user",
+            "subject_id": format!("scheduled-user:{owner}"),
+            "owner_user_id": owner,
+            "tenant_id": tenant,
+            "scopes": ["agents:scheduler"],
+        }))
+    }
+}
+
+/// Pure preflight routing & policy check for `ScheduledTaskManager._execute_task`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_task_execution(
+    task_type: &str,
+    task_id: &str,
+    task_name: &str,
+    allow_code_exec: bool,
+    backups_enabled: bool,
+    optimizer_enabled: bool,
+    grant_workspace: Option<&str>,
+    workspace_exists: bool,
+    service_task_types: &[String],
+) -> Value {
+    if task_type == "storage_backup" && !backups_enabled {
+        return json!({
+            "action": "return",
+            "ok": false,
+            "text": "Blocked: application-managed database backups are unavailable on this deployment.",
+            "log_level": "warning",
+            "log_message": format!(
+                "[Scheduler] Blocked application-managed database maintenance task type={task_type} id={task_id} on this deployment"
+            ),
+        });
+    }
+    if CODE_EXEC_TASK_TYPES.contains(&task_type) {
+        if !allow_code_exec {
+            return json!({
+                "action": "return",
+                "ok": false,
+                "text": "Blocked: code execution disabled on this deployment.",
+                "log_level": "warning",
+                "log_message": format!(
+                    "[Scheduler] Blocked {task_type} task \"{task_name}\" — SCHEDULER_ALLOW_CODE_EXEC is off"
+                ),
+            });
+        }
+        if let Some(cwd) = grant_workspace {
+            if !workspace_exists {
+                return json!({
+                    "action": "return",
+                    "ok": false,
+                    "text": format!(
+                        "The creator's workspace {cwd} no longer exists; nothing ran. The owner or the creator's lead can delete this task, or an agent holding code execution can schedule it again from its own project."
+                    ),
+                });
+            }
+        }
+        let error_text = if task_type == "command" {
+            "Command execution error (see logs)"
+        } else {
+            "Python execution error (see logs)"
+        };
+        return json!({
+            "action": "code_exec",
+            "cwd": grant_workspace,
+            "error_text": error_text,
+        });
+    }
+    if task_type == "optimizer" && !optimizer_enabled {
+        return json!({
+            "action": "return",
+            "ok": true,
+            "text": "skipped (optimizer disabled in Settings)",
+            "log_level": "info",
+            "log_message": "[Scheduler] Optimizer task skipped — OPTIMIZER_ENABLED=False",
+        });
+    }
+    match task_type {
+        "prompt"
+        | "storage_backup"
+        | "storage_reclaim"
+        | "provider_probe_daily"
+        | "model_intelligence_daily"
+        | "daily_report_backfill"
+        | "reserve_reclaim"
+        | "optimizer" => json!({"action": task_type}),
+        _ if service_task_types.iter().any(|s| s == task_type) => json!({"action": "service"}),
+        _ => json!({
+            "action": "return",
+            "ok": false,
+            "text": format!("Unknown task type: {task_type}"),
+        }),
+    }
+}
+
+/// Evaluate `run_task_now` detect eligibility and build manual occurrence token.
+pub fn plan_run_task_now(task: &Value, detect_only: bool, now_iso: &str) -> Value {
+    let detect = task.get("task_type").and_then(Value::as_str) == Some("provider_probe_daily");
+    let sys_key = task.get("system_key").and_then(Value::as_str).unwrap_or("");
+    if detect_only && (!detect || sys_key != "daily-provider-probe") {
+        return json!({"found": false});
+    }
+    json!({
+        "found": true,
+        "detect": detect,
+        "occurrence": format!("manual:{now_iso}"),
+    })
+}
+
+/// Parse and clamp `ScheduledTaskManager.stop(timeout=...)`.
+pub fn parse_stop_timeout(raw: Option<&Value>) -> (f64, bool) {
+    let parsed = match raw {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        Some(Value::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
+    };
+    match parsed {
+        Some(v) if v.is_finite() => (v.max(0.0), false),
+        _ => (2.0, true),
+    }
+}
+
+/// Ordered list of built-in bootstrap method keys for `start_scheduler_worker`.
+pub fn bootstrap_plan(has_owner: bool, backups_enabled: bool) -> Vec<&'static str> {
+    if !has_owner {
+        return Vec::new();
+    }
+    let mut keys = vec![
+        "daily_report",
+        "provider_probe",
+        "model_intelligence",
+        "optimizer",
+    ];
+    if backups_enabled {
+        keys.push("storage_backup");
+        keys.push("storage_reclaim");
+    }
+    keys.extend([
+        "reserve_reclaim",
+        "proactive_digest",
+        "proactive_quiet_release",
+        "router_portfolio_review",
+        "router_health_checks",
+    ]);
+    keys
 }
 
 #[cfg(test)]

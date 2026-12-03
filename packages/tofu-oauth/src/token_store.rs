@@ -1,0 +1,126 @@
+//! Pure-Rust token-store validation, singleflight merge evaluation, and payload shaping.
+
+use chrono::{DateTime, Utc};
+use serde_json::{json, Map, Value};
+
+use crate::error::OAuthError;
+use crate::json_util::{safe_expiry_f64, sha256_hex};
+
+/// Validate an OAuth provider name for token-store path construction.
+pub fn token_store_validate_provider(provider: Option<&str>) -> Result<String, OAuthError> {
+    let Some(p) = provider else {
+        return Err(OAuthError::value_error("unsupported OAuth provider: None"));
+    };
+    if matches!(p, "claude" | "codex" | "kimi") {
+        return Ok(p.to_owned());
+    }
+    Err(OAuthError::value_error(format!(
+        "unsupported OAuth provider: {p:?}"
+    )))
+}
+
+/// Deterministic 16-hex singleflight key for `(provider, refresh_tok)`.
+pub fn token_store_sf_key(provider: &str, refresh_tok: &str) -> String {
+    let digest = sha256_hex(format!("{provider}:{refresh_tok}").as_bytes());
+    digest[..16].to_owned()
+}
+
+/// Evaluate singleflight state after reloading the persisted token under the lock.
+pub fn token_store_eval_singleflight(
+    current: Option<&Map<String, Value>>,
+    refresh_tok: &str,
+    now: f64,
+    require_current: bool,
+) -> Value {
+    let cur_rt = current
+        .and_then(|c| c.get("refresh_token"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if require_current && cur_rt.is_empty() {
+        return json!({"action": "cancel"});
+    }
+    if !cur_rt.is_empty() && cur_rt != refresh_tok {
+        let expires_at = safe_expiry_f64(current.and_then(|c| c.get("expire")));
+        if expires_at.is_finite() && expires_at > now + 60.0 {
+            return json!({"action": "reuse"});
+        }
+        return json!({"action": "advance", "refresh_tok": cur_rt});
+    }
+    json!({"action": "refresh", "refresh_tok": refresh_tok})
+}
+
+/// Validate a token object before persistence and attach UTC `_saved_at`.
+pub fn token_store_prepare_save(token_data: Option<&Value>, now: f64) -> Value {
+    let Some(obj) = token_data.and_then(Value::as_object) else {
+        return json!({"ok": false, "reason": "non_object"});
+    };
+    if matches!(
+        obj.get("credential_source").and_then(Value::as_str),
+        Some("local_codex" | "desktop_codex")
+    ) {
+        return json!({"ok": false, "reason": "borrowed"});
+    }
+    let mut payload = obj.clone();
+    let secs = if now.is_finite() && now >= 0.0 {
+        now as i64
+    } else {
+        0
+    };
+    let ts = DateTime::<Utc>::from_timestamp(secs, 0)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned());
+    payload.insert("_saved_at".to_owned(), Value::String(ts));
+    json!({"ok": true, "payload": Value::Object(payload)})
+}
+
+/// Merge a resolved shared-login snapshot with its persisted reference metadata.
+pub fn token_store_merge_shared_snapshot(snapshot: &Value, reference: &Value) -> Value {
+    let mut out = snapshot.as_object().cloned().unwrap_or_default();
+    let source = if reference.get("kind").and_then(Value::as_str) == Some("desktop") {
+        "desktop_codex"
+    } else {
+        "local_codex"
+    };
+    let snap_acct = out
+        .get("account_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let ref_acct = reference
+        .get("account_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    out.insert("codex_shared_reference".to_owned(), reference.clone());
+    out.insert(
+        "credential_source".to_owned(),
+        Value::String(source.to_owned()),
+    );
+    out.insert(
+        "account_id".to_owned(),
+        Value::String(snap_acct.unwrap_or(ref_acct)),
+    );
+    Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_providers_and_rejects_borrowed_save() {
+        assert!(token_store_validate_provider(Some("codex")).is_ok());
+        assert!(token_store_validate_provider(Some("../codex")).is_err());
+        let res =
+            token_store_prepare_save(Some(&json!({"credential_source": "local_codex"})), 100.0);
+        assert_eq!(res["ok"], json!(false));
+        assert_eq!(res["reason"], json!("borrowed"));
+    }
+
+    #[test]
+    fn singleflight_reuses_fresh_replacement() {
+        let cur = json!({"refresh_token": "rt2", "expire": 2000.0});
+        let res = token_store_eval_singleflight(cur.as_object(), "rt1", 1000.0, true);
+        assert_eq!(res["action"], json!("reuse"));
+    }
+}

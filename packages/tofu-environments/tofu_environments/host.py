@@ -1,47 +1,43 @@
-"""Optional Tofu entry point. Public SDK modules never import the host.
-
-configure(service) supports trusted application composition. The default
-service uses the selected durable storage and lazily resolves provider entry
-points; no worker, credential lookup or network request runs at import.
-"""
+"""Optional Tofu entry point. Public SDK modules never import the host."""
 from __future__ import annotations
-from importlib.metadata import entry_points
-from threading import RLock
 from contextlib import ExitStack
+from importlib.metadata import entry_points
 import json
-from .contracts import Actor, EnvironmentError, seal
+from threading import RLock
+from .contracts import Actor, EnvironmentError, seal, _rpc
+from .jobs import JobService
 from .repository import HostRepository, MANIFEST
 from .service import EnvironmentService
-from .jobs import JobService
 
 _SERVICE = None
 _JOB_SERVICE = None
 _PROVIDER_CONTEXT = {}
 _LOCK = RLock()
 
+
 def configure(service):
     global _SERVICE
     with _LOCK: _SERVICE = service
+
 
 def configure_jobs(service):
     """Trusted embedding injection; never callable through model arguments."""
     global _JOB_SERVICE
     with _LOCK: _JOB_SERVICE = service
 
-def configure_provider_context(**context):
-    """Trusted application setup only; never exposed as a model tool.
 
-    Credential sources accept Actor and audience and enforce their own binding.
-    No token or callback is accepted from request/model configuration.
-    """
+def configure_provider_context(**context):
+    """Trusted application setup only; never exposed as a model tool."""
     with _LOCK:
         _PROVIDER_CONTEXT.clear()
         _PROVIDER_CONTEXT.update(context)
+
 
 def configured_compute_providers():
     """Return explicitly configured provider IDs without loading providers."""
     with _LOCK:
         return tuple(_PROVIDER_CONTEXT.get('compute_provider_ids') or ())
+
 
 def read_compute_catalog(actor, provider, *, cancelled=lambda: False):
     """Request-owned read port; the host retains composition and teardown."""
@@ -60,16 +56,11 @@ def read_compute_catalog(actor, provider, *, cancelled=lambda: False):
             raise InterruptedError('Resource read cancelled')
         return result
 
-def _capacity_defaults(observation):
-    """Volume-bounded context and the runner's fixed output maximum.
 
-    Host memory never sizes these (root docs/RESOURCE_CONTROL.md, "Hardware
-    never limits work"); a missing volume observation stays lean.
-    """
-    disk = max(1, observation.disk_free_mb or 4) * 1048576
-    return {"output_limit": 67108864,
-            "context_byte_limit": max(1, disk // 4),
-            "context_file_limit": max(1, min(1000000, disk // 8192))}
+def _capacity_defaults(observation):
+    """Volume-bounded context and the runner's fixed output maximum."""
+    return _rpc('environments.host_capacity_defaults', {'disk_free_mb': observation.disk_free_mb})
+
 
 def _default_service(task, *, jobs=False, lifecycle=None, cancelled=None):
     from lib.storage import get_storage_client
@@ -98,50 +89,34 @@ def _default_service(task, *, jobs=False, lifecycle=None, cancelled=None):
         try:
             return found[0].load()(actor, context)
         except ImportError as exc:
-            # Providers import their code lazily; name the distribution and the missing module.
             dist = getattr(found[0], "dist", None)
             source = f"{dist.name} {dist.version}" if dist is not None else found[0].value
             raise EnvironmentError("provider_unavailable",
                 f"Provider {provider_id} from {source} cannot load: {type(exc).__name__}: {exc}") from exc
     return (JobService if jobs else EnvironmentService)(repository, resolve)
 
-def _schemas(context):
+
+def _schemas(context, *, prefix=None):
     """Only configured provider families contribute executable schemas."""
-    if context.owner_user_id <= 0:
-        return []
-    from .schemas import tool_schemas
     with _LOCK:
         env_ready = _SERVICE is not None or bool(_PROVIDER_CONTEXT.get('environment_provider_ids'))
         jobs_ready = _JOB_SERVICE is not None or bool(_PROVIDER_CONTEXT.get('compute_provider_ids'))
-    rows = []
-    for row in tool_schemas():
-        name = row['function']['name']
-        if name == 'environment_providers':
-            rows.append(row)
-        elif name.startswith('environment_') and env_ready:
-            rows.append(row)
-        elif name.startswith('compute_') and jobs_ready:
-            if name == 'compute_collect' and not getattr(context, 'project_ready', False):
-                continue
-            rows.append(row)
-    return rows
+    return _rpc('environments.host_filter_schemas', {
+        'owner_user_id': context.owner_user_id, 'env_ready': env_ready, 'jobs_ready': jobs_ready,
+        'project_ready': bool(getattr(context, 'project_ready', False)), 'prefix': prefix,
+    })
 
 
 def _environment_schemas(context):
-    return [row for row in _schemas(context)
-            if row['function']['name'].startswith('environment_')]
+    return _schemas(context, prefix='environment_')
 
 
 def _compute_schemas(context):
-    return [row for row in _schemas(context)
-            if row['function']['name'].startswith('compute_')]
+    return _schemas(context, prefix='compute_')
+
 
 def _collect_into_project(service, actor, operation_id):
-    """Host-owned fresh destination; model arguments never select filesystem paths.
-
-    Successful artifacts are durable user results, retained under the explicit
-    project. Failed private staging is removed; no cache/global resident state.
-    """
+    """Host-owned fresh destination; model arguments never select filesystem paths."""
     from pathlib import Path
     import shutil
     import tempfile
@@ -155,13 +130,13 @@ def _collect_into_project(service, actor, operation_id):
         shutil.rmtree(destination)
         raise
 
+
 def _handler(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, project_path, project_enabled, all_tools=None):
     from lib.identity import require_user_id
     owner = require_user_id(task.get('_userId'), context='environment tool')
     actor = Actor(owner, str(task.get('_tenantId') or ''), project_path if project_enabled else '')
     with _LOCK:
-        service = _SERVICE
-        job_service = _JOB_SERVICE
+        service, job_service = _SERVICE, _JOB_SERVICE
     lifecycle = ExitStack()
     try:
         if fn_name.startswith('compute_'):
@@ -173,7 +148,6 @@ def _handler(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, project_pa
             elif fn_name in {'compute_submit', 'compute_cancel'}:
                 from lib.tasks_pkg.tool_dispatch._approval import consume_approval_receipt
                 approved = consume_approval_receipt(task, fn_name, tc_id, fn_args)
-                # The displayed preview must itself match the approved digest.
                 if seal(fn_args['plan']) != fn_args['plan_hash']:
                     raise EnvironmentError('approval_scope_changed', 'Compute preview does not match plan seal')
                 action = job_service.cancel if fn_name == 'compute_cancel' else job_service.submit
@@ -207,26 +181,24 @@ def _handler(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, project_pa
         lifecycle.close()
     return tc_id, content, False
 
+
+def _register_family(register_tool_spec, kind, schemas_fn):
+    from lib.tools.registry import ToolSpec
+    spec = _rpc('environments.host_tool_specs', {'kind': kind})
+    register_tool_spec(ToolSpec(
+        spec['name'], schemas_fn, provides=frozenset(spec['provides']), handler=_handler,
+        category=spec['category'], description=spec['description'], gate=spec['gate'],
+        write_tools=frozenset(spec['write_tools']), confirmation_tools=frozenset(spec['confirmation_tools']),
+        auto_approval_tools=frozenset(spec['auto_approval_tools']),
+        cacheable_tools=frozenset(spec['cacheable_tools']),
+        discovery_policy=spec['discovery_policy'], timeout_ms_by_name=spec['timeout_ms_by_name']))
+
+
 def register(register_tool_spec):
     """Explicit legacy native environment adapter; MCP is the platform entry."""
-    from lib.tools.registry import ToolSpec
-    names = frozenset({'environment_providers', 'environment_catalog', 'environment_plan', 'environment_apply', 'environment_status'})
-    register_tool_spec(ToolSpec('environments', _environment_schemas, provides=names,
-        handler=_handler, category='environments', description='Optional configured image/workspace provisioning',
-        gate='config.plugins: environments; trusted provider configuration',
-        write_tools=frozenset({'environment_apply'}), confirmation_tools=frozenset({'environment_apply'}),
-        auto_approval_tools=frozenset({'environment_apply'}), cacheable_tools=frozenset(),
-        discovery_policy='searchable', timeout_ms_by_name={'environment_providers':10000, 'environment_catalog':90000, 'environment_plan':900000, 'environment_apply':3600000, 'environment_status':180000}))
+    _register_family(register_tool_spec, 'environments', _environment_schemas)
 
 
 def register_compute(register_tool_spec):
     """Explicit legacy native compute adapter, independent of environments."""
-    from lib.tools.registry import ToolSpec
-    names = frozenset({'compute_catalog', 'compute_plan', 'compute_submit', 'compute_status', 'compute_cancel', 'compute_collect'})
-    writes = frozenset({'compute_submit', 'compute_cancel'})
-    register_tool_spec(ToolSpec('compute', _compute_schemas, provides=names,
-        handler=_handler, category='compute', description='Optional configured remote batch compute',
-        gate='config.plugins: compute; trusted provider configuration',
-        write_tools=writes, confirmation_tools=writes, auto_approval_tools=writes,
-        cacheable_tools=frozenset(), discovery_policy='searchable',
-        timeout_ms_by_name={'compute_catalog':90000, 'compute_plan':180000, 'compute_submit':900000, 'compute_status':180000, 'compute_cancel':180000, 'compute_collect':900000}))
+    _register_family(register_tool_spec, 'compute', _compute_schemas)

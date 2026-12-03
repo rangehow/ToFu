@@ -3,12 +3,13 @@ import argparse
 import json
 import sys
 
+from lib.billing import _rust_bridge
+
 from .portable import PortableChatError, validate_package
 
 
 def _literal(text):
-    # Do not emit terminal escapes or bidirectional formatting controls.
-    return ''.join(c if c in '\n\t' or c.isprintable() else ascii(c)[1:-1] for c in text)
+    return _rust_bridge.call('convref_portable_cli_literal', {'text': text})
 
 
 def main(argv=None):
@@ -35,14 +36,7 @@ def main(argv=None):
             match = next((c for c in package.chats if c.conversation_id == args.chat_id), None)
             if match is None:
                 raise PortableChatError('conversation_not_in_package')
-            chat = json.loads(match.document)
-            print(_literal(chat['title']))
-            if chat['projectLabel']:
-                print('Project: ' + _literal(chat['projectLabel']))
-            for message in chat['messages']:
-                print(f"\n{message['role']}:\n" + _literal(message['text']))
-                for digest in message['originals']:
-                    print(f'Original SHA-256: {digest}')
+            print(_rust_bridge.call('convref_portable_cli_read', {'chat': json.loads(match.document)}))
         else:
             original = dict(package.originals).get(args.digest)
             if original is None:

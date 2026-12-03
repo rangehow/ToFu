@@ -1,141 +1,85 @@
-"""lib/file_reader/_docs.py — PDF, Office, and plain-text extraction.
+"""lib/file_reader/_docs.py — PDF, Office, and plain-text extraction (Rust-backed)."""
 
-Non-image readers dispatched to by ``read_local_file``:
-  - ``_read_pdf``    → ``lib.pdf_parser.extract_pdf_text`` (lazy import).
-  - ``_read_office`` → ``lib.doc_parser.extract_document_text`` (lazy import).
-  - ``_read_text``   → direct read with encoding detection + binary guard,
-    rendered by ``render_text_bytes`` (also used for already-pinned bytes).
-
-The ``lib.pdf_parser`` / ``lib.doc_parser`` imports stay LAZY (inside the
-functions) — both are façade packages and importing them eagerly would drag
-heavy optional deps into every ``import lib.file_reader``.
-"""
-
+import base64
 import io
 import os
 
 from lib.log import get_logger
-
-from ._router import (
-    IMAGE_EXTENSIONS,
-    OFFICE_EXTENSIONS,
-)
+from lib.server_boot._tail_bridge import call as _tail_call
 
 logger = get_logger(__name__)
 
-# A BOM states the encoding; it must be honored before the binary guard sees
-# the NUL bytes that UTF-16/32 text naturally contains. UTF-32LE precedes
-# UTF-16LE because its BOM starts with the shorter one.
-_BOM_ENCODINGS = (
-    (b'\x00\x00\xfe\xff', 'utf-32'),
-    (b'\xff\xfe\x00\x00', 'utf-32'),
-    (b'\xef\xbb\xbf', 'utf-8-sig'),
-    (b'\xfe\xff', 'utf-16'),
-    (b'\xff\xfe', 'utf-16'),
-)
-
 
 def _bom_encoding(data: bytes) -> str:
-    for bom, encoding in _BOM_ENCODINGS:
-        if data.startswith(bom):
-            return encoding
-    return ''
+    return str(_tail_call('file_reader.bom_encoding', {'head_b64': base64.b64encode(data[:4]).decode('ascii')}))
 
 
 def _read_pdf(path: str, file_size: int) -> str:
-    """Read a PDF file and extract text."""
-
     try:
         with open(path, 'rb') as f:
             pdf_bytes = f.read()
-    except Exception as e:
-        logger.error('[FileReader] Failed to read PDF %s: %s', path, e, exc_info=True)
-        return f'Error: Failed to read PDF: {e}'
-
+    except Exception as exc:
+        logger.error('[FileReader] Failed to read PDF %s: %s', path, exc, exc_info=True)
+        return f'Error: Failed to read PDF: {exc}'
     try:
         from lib.pdf_parser.text import extract_pdf_text
         text = extract_pdf_text(pdf_bytes)
-        if not text:
-            return f'Error: PDF appears to be scanned/image-only — no text could be extracted from: {os.path.basename(path)}'
-
-        filename = os.path.basename(path)
-        logger.info('[FileReader] PDF extracted: %s → %s chars', filename, f'{len(text):,}')
-        return (f'PDF: {filename} ({file_size:,} bytes)\n\n'
-                f'{text}')
-    except Exception as e:
-        logger.error('[FileReader] PDF parsing failed for %s: %s', path, e, exc_info=True)
-        return f'Error: PDF parsing failed: {e}'
+        hdr = _tail_call('file_reader.format_doc_header', {
+            'kind': 'pdf', 'filename': os.path.basename(path), 'file_size': file_size, 'has_text': bool(text),
+        })
+        return hdr['error'] or f"{hdr['header']}\n\n{text}"
+    except Exception as exc:
+        logger.error('[FileReader] PDF parsing failed for %s: %s', path, exc, exc_info=True)
+        return f'Error: PDF parsing failed: {exc}'
 
 
 def _read_office(path: str, filename: str, file_size: int) -> str:
-    """Read an Office document and extract text."""
-
     try:
         with open(path, 'rb') as f:
             file_bytes = f.read()
-    except Exception as e:
-        logger.error('[FileReader] Failed to read document %s: %s', path, e, exc_info=True)
-        return f'Error: Failed to read document: {e}'
-
+    except Exception as exc:
+        logger.error('[FileReader] Failed to read document %s: %s', path, exc, exc_info=True)
+        return f'Error: Failed to read document: {exc}'
     try:
         from lib.doc_parser import extract_document_text
         result = extract_document_text(file_bytes, filename)
         text = result.get('text', '')
-        if not text or result.get('textLength') == 0:
-            return f'Error: No text could be extracted from: {filename}'
-
-        method = result.get('method', '?')
-        warnings = result.get('warnings', [])
-        header = f'Document: {filename} ({file_size:,} bytes, method={method})'
-        if warnings:
-            header += f'\nWarnings: {"; ".join(warnings)}'
-
-        logger.info('[FileReader] Document extracted: %s → %s chars (method=%s)',
-                    filename, f'{len(text):,}', method)
-        return f'{header}\n\n{text}'
-    except Exception as e:
-        logger.error('[FileReader] Document parsing failed for %s: %s', path, e, exc_info=True)
-        return f'Error: Document parsing failed: {e}'
+        hdr = _tail_call('file_reader.format_doc_header', {
+            'kind': 'office', 'filename': filename, 'file_size': file_size,
+            'has_text': bool(text) and result.get('textLength') != 0,
+            'method': result.get('method', '?'), 'warnings': result.get('warnings', []),
+        })
+        return hdr['error'] or f"{hdr['header']}\n\n{text}"
+    except Exception as exc:
+        logger.error('[FileReader] Document parsing failed for %s: %s', path, exc, exc_info=True)
+        return f'Error: Document parsing failed: {exc}'
 
 
 def video_reader_hint(head: bytes, filename: str) -> str:
     """Name inspect_video for binary bytes that are a video or audio file, else ''."""
-    from lib.video_analysis import (
-        AUDIO_EXTS, VIDEO_EXTS, sniff_audio_container, sniff_video_container,
-    )
+    from lib.video_analysis import AUDIO_EXTS, VIDEO_EXTS, sniff_audio_container, sniff_video_container
     ext = os.path.splitext(filename)[1].lower()
-    if ext not in AUDIO_EXTS and (ext in VIDEO_EXTS or sniff_video_container(head)):
-        return (' It is a video: watch it with inspect_video on the same path '
-                '(timestamped key frames, probe facts and transcript).')
-    if ext in AUDIO_EXTS or sniff_audio_container(head):
-        return (' It is an audio file: listen to it with inspect_video on the same '
-                'path (probe facts and transcript).')
-    return ''
+    in_audio, in_video = ext in AUDIO_EXTS, ext in VIDEO_EXTS
+    return str(_tail_call('file_reader.video_reader_hint', {
+        'ext': ext, 'in_audio_exts': in_audio, 'in_video_exts': in_video,
+        'sniff_video': (not in_audio and not in_video) and bool(sniff_video_container(head)),
+        'sniff_audio': (not in_audio) and bool(sniff_audio_container(head)),
+    }))
+
+
+def _check_head(head: bytes) -> dict:
+    return _tail_call('file_reader.check_binary_head', {'head_b64': base64.b64encode(head[:8192]).decode('ascii')})
 
 
 def _binary_refusal(head: bytes, filename: str, file_size: int) -> str:
-    """The binary-file error when the first 8KB look binary, else ''.
-
-    The project reader's rule: a NUL byte, or more than 30% control bytes.
-    Compressed media and archives spread their bytes over the whole range,
-    so only the NUL test recognizes them.
-    """
-    if _bom_encoding(head):
+    if not _check_head(head)['is_binary']:
         return ''
-    if head:
-        non_text = sum(1 for b in head if b < 8 or (b > 13 and b < 32 and b != 27))
-        if b'\x00' in head or non_text > len(head) * 0.3:
-            return (f'Error: File appears to be binary: {filename} ({file_size:,} bytes). '
-                    f'Cannot read as text.{video_reader_hint(head, filename)} '
-                    f'Supported binary formats: '
-                    f'images ({", ".join(sorted(IMAGE_EXTENSIONS))}), '
-                    f'PDF (.pdf), Office ({", ".join(sorted(OFFICE_EXTENSIONS))})')
-    return ''
+    return str(_tail_call('file_reader.format_binary_refusal', {
+        'filename': filename, 'file_size': file_size, 'video_hint': video_reader_hint(head, filename),
+    }))
 
 
 def _read_text(path: str, filename: str, file_size: int) -> str:
-    """Read a text file with encoding detection."""
-    # Quick binary check — read first 8KB to detect binary
     try:
         with open(path, 'rb') as f:
             refusal = _binary_refusal(f.read(8192), filename, file_size)
@@ -143,45 +87,30 @@ def _read_text(path: str, filename: str, file_size: int) -> str:
                 return refusal
             f.seek(0)
             data = f.read()
-    except Exception as e:
-        logger.error('[FileReader] Failed to read %s: %s', path, e, exc_info=True)
-        return f'Error: Failed to read file: {e}'
+    except Exception as exc:
+        logger.error('[FileReader] Failed to read %s: %s', path, exc, exc_info=True)
+        return f'Error: Failed to read file: {exc}'
     return render_text_bytes(data, filename, file_size)
 
 
 def render_text_bytes(data: bytes, filename: str, file_size: int) -> str:
-    """Render file bytes exactly as ``_read_text`` renders the file.
-
-    Callers holding descriptor-pinned bytes render what they observed instead
-    of reopening a path that may have changed since.
-    """
-    refusal = _binary_refusal(data[:8192], filename, file_size)
-    if refusal:
-        return refusal
-
-    # Read as text with encoding detection
-    text = None
-    candidates = ('utf-8', 'utf-8-sig', 'gbk', 'gb18030', 'latin-1')
-    bom_encoding = _bom_encoding(data)
-    if bom_encoding:
-        candidates = (bom_encoding,) + candidates
-    # TextIOWrapper keeps open(path, encoding=...) semantics, including
-    # universal-newline translation.
-    for encoding in candidates:
+    """Render file bytes exactly as ``_read_text`` renders the file."""
+    head = data[:8192]
+    chk = _check_head(head)
+    if chk['is_binary']:
+        return str(_tail_call('file_reader.format_binary_refusal', {
+            'filename': filename, 'file_size': file_size, 'video_hint': video_reader_hint(head, filename),
+        }))
+    text: str | None = None
+    for encoding in chk['candidates']:
         try:
             text = io.TextIOWrapper(io.BytesIO(data), encoding=encoding).read()
             break
-        except (UnicodeDecodeError, LookupError) as _e_audit:
-            logger.debug('[file_reader] _read_text caught %s: %s', type(_e_audit).__name__, _e_audit)
+        except (UnicodeDecodeError, LookupError):
             continue
-
     if text is None:
-        # Last resort
         text = io.TextIOWrapper(io.BytesIO(data), encoding='utf-8', errors='replace').read()
-
-    ext = os.path.splitext(filename)[1].lower()
-    logger.info('[FileReader] Text file read: %s (%s, %s chars)',
-                filename, ext, f'{len(text):,}')
-
-    header = f'File: {filename} ({file_size:,} bytes)'
-    return f'{header}\n\n{text}'
+    hdr = _tail_call('file_reader.format_doc_header', {
+        'kind': 'text', 'filename': filename, 'file_size': file_size, 'has_text': True,
+    })
+    return f"{hdr['header']}\n\n{text}"

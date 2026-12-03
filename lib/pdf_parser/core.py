@@ -2,6 +2,7 @@
 
 import sys
 
+from lib.billing import _rust_bridge
 from lib.log import get_logger
 from lib.pdf_parser import _common as _pdf_common
 from lib.pdf_parser._common import PYMUPDF_LOCK
@@ -9,7 +10,6 @@ from lib.pdf_parser.admission import CLASSIC_PDF_ADMISSION
 
 logger = get_logger(__name__)
 
-# Import pymupdf from _common (guarded there) — callers check HAS_PYMUPDF
 try:
     import pymupdf
 except ImportError:
@@ -18,6 +18,7 @@ except ImportError:
     except ImportError:
         pymupdf = None  # type: ignore[assignment]
         logger.debug('pymupdf not available in core — guarded by HAS_PYMUPDF')
+
 from lib.pdf_parser.images import detect_and_clip_figures
 from lib.pdf_parser.policy import (
     bounded_pdf_image_count,
@@ -41,36 +42,8 @@ def _parse_pdf_without_admission(pdf_bytes: bytes, *,
                                  text_mode: str = 'rich',
                                  max_pages: int = 0,
 ) -> dict:
-    """Full PDF parsing: text extraction + figure/table image extraction.
-
-    Args:
-        text_mode: Passed to ``extract_pdf_text(mode=...)``. One of
-            ``'rich'`` (pymupdf4llm, default), ``'structured'`` (docling,
-            opt-in heavy dep), or ``'fast'`` (raw get_text).
-        progress_callback: Optional ``Callable[[str, int, int], None]`` invoked
-            as ``(stage, done, total)`` where ``stage`` is ``'text'`` during
-            text extraction and ``'images'`` during figure clipping. Exceptions
-            from the callback are swallowed (logged at DEBUG).
-        max_text_chars: Zero requests complete text; positive values select
-            the explicit caller output cut. max_pages: zero traverses all pages;
-            positive values select the caller's requested prefix.
-        max_images: None captures all detected figures; zero disables images;
-            positive values select the caller's explicit image prefix.
-
-    Returns dict with keys:
-        text, images, totalPages, textLength, isScanned, method, extractor,
-        warnings
-
-        ``extractor`` is the per-document winner reported by
-        ``extract_pdf_text_with_meta`` (``'pymupdf4llm'`` /
-        ``'pymupdf4llm-partial'`` / ``'pymupdf-raw'`` / ``'docling'`` /
-        ``'error'``) — the value ``parser_version`` stamping is keyed on.
-        ``method`` is the legacy label derived from it.
-    """
-    # Defensive normalize — accept None / unknown modes gracefully.
     if text_mode not in ('rich', 'structured', 'fast'):
-        logger.debug('[PDF] parse_pdf: unknown text_mode=%r, coercing to rich',
-                     text_mode)
+        logger.debug('[PDF] parse_pdf: unknown text_mode=%r, coercing to rich', text_mode)
         text_mode = 'rich'
 
     budget = resolve_classic_pdf_budget()
@@ -80,100 +53,57 @@ def _parse_pdf_without_admission(pdf_bytes: bytes, *,
     image_width = bounded_pdf_image_width(max_image_width)
     text_pages_done = 0
 
-    # ── Text (opens/closes its own doc internally) ──
     def _text_cb(done, total):
         nonlocal text_pages_done
         try:
             text_pages_done = max(text_pages_done, int(done))
         except (TypeError, ValueError, OverflowError):
             pass
-        if progress_callback is None:
-            return
-        try:
-            progress_callback('text', done, total)
-        except Exception as e:
-            logger.debug('[PDF] progress_callback raised (ignored): %s', e)
+        if progress_callback is not None:
+            try:
+                progress_callback('text', done, total)
+            except Exception as e:
+                logger.debug('[PDF] progress_callback raised (ignored): %s', e)
 
     text, extractor = _extract_pdf_text_with_meta_without_admission(
-        pdf_bytes,
-        max_chars,
-        progress_callback=_text_cb,
-        mode=text_mode,
-        max_pages=page_limit,
+        pdf_bytes, max_chars, progress_callback=_text_cb, mode=text_mode, max_pages=page_limit,
     )
     text = text or ''
-    # Resolve lazily: importing the PDF domain must not import pymupdf4llm
-    # (its module body disables MuPDF quad corrections process-wide).
     pymupdf4llm_ok, pymupdf4llm_reason = _pdf_common.pymupdf4llm_status()
 
     with PYMUPDF_LOCK:
         doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
         try:
             total_pages = len(doc)
-            pages_to_process = min(total_pages, page_limit or total_pages)
-            processed_pages = min(
-                total_pages,
-                pages_to_process,
-                max(1, text_pages_done or pages_to_process),
-            )
-            truncated = (
-                total_pages > pages_to_process
-                or text_pages_done < pages_to_process
-                or len(text) >= max_chars
-                or 'resource budget]' in text[-256:]
-                or '…truncated at' in text[-256:]
-            )
-            avg_chars = len(text) / max(processed_pages, 1)
-            is_scanned = (avg_chars < 50)
-            # Method label = the strategy that ACTUALLY produced the text
-            # (per-document truth from extract_pdf_text_with_meta — a
-            # pymupdf4llm attempt that fell back to raw is tagged raw).
-            method = {'pymupdf4llm': 'pymupdf4llm',
-                      'pymupdf4llm-partial': 'pymupdf4llm',
-                      'docling': 'docling',
-                      'pymupdf-raw': 'pymupdf_raw'}.get(
-                          extractor,
-                          'pymupdf4llm' if pymupdf4llm_ok else 'pymupdf_raw')
-
-            warnings = []
-            if is_scanned:
-                warnings.append('PDF appears scanned / image-only; text may be incomplete.')
-            if not pymupdf4llm_ok:
-                if pymupdf4llm_reason.startswith('version'):
-                    warnings.append('pymupdf4llm unavailable (version/ABI '
-                                    'mismatch); tables/headers not preserved.')
-                else:
-                    warnings.append('pymupdf4llm not installed; '
-                                    'tables/headers not preserved.')
-            elif extractor == 'pymupdf4llm-partial':
-                warnings.append('Some PDF pages required raw-text fallback; '
-                                'most Markdown structure was preserved.')
-            if truncated:
-                warnings.append(
-                    'PDF extraction reached its page or text resource budget; '
-                    'the returned text is an explicit bounded prefix.')
-
-            # ── Images (figures & tables) ──
+            meta = _rust_bridge.call('pdf_core_compute_metadata', {
+                'total_pages': total_pages,
+                'page_limit': page_limit,
+                'text_pages_done': text_pages_done,
+                'text_len': len(text),
+                'text_tail': text[-256:],
+                'max_chars': None if max_chars == sys.maxsize else max_chars,
+                'extractor': extractor,
+                'pymupdf4llm_ok': bool(pymupdf4llm_ok),
+                'pymupdf4llm_reason': pymupdf4llm_reason,
+                'image_limit': image_limit,
+                'image_width': image_width,
+            })
+            pages_to_process = int(meta['pages_to_process'])
             images = []
             if image_limit is None or image_limit > 0:
-                pages_to_render = pages_to_process
-                for pi in range(pages_to_render):
+                for pi in range(pages_to_process):
                     if image_limit is not None and len(images) >= image_limit:
                         break
-                    page = doc[pi]
-                    page_imgs = detect_and_clip_figures(
-                        page, pi, total_pages,
-                        max_image_width=image_width,
-                        min_dim=min_img_dim,
-                        min_bytes=min_img_bytes,
-                    )
-                    for img in page_imgs:
+                    for img in detect_and_clip_figures(
+                        doc[pi], pi, total_pages,
+                        max_image_width=image_width, min_dim=min_img_dim, min_bytes=min_img_bytes,
+                    ):
                         if image_limit is not None and len(images) >= image_limit:
                             break
                         images.append(img)
                     if progress_callback is not None:
                         try:
-                            progress_callback('images', pi + 1, pages_to_render)
+                            progress_callback('images', pi + 1, pages_to_process)
                         except Exception as e:
                             logger.debug('[PDF] progress_callback raised (ignored): %s', e)
         finally:
@@ -183,19 +113,14 @@ def _parse_pdf_without_admission(pdf_bytes: bytes, *,
         'text': text,
         'images': images,
         'totalPages': total_pages,
-        'processedPages': processed_pages,
+        'processedPages': meta['processed_pages'],
         'textLength': len(text),
-        'truncated': truncated,
-        'isScanned': is_scanned,
-        'method': method,
+        'truncated': meta['truncated'],
+        'isScanned': meta['is_scanned'],
+        'method': meta['method'],
         'extractor': extractor,
-        'warnings': warnings,
-        'limits': {
-            'maxPages': page_limit,
-            'maxTextChars': 0 if max_chars == sys.maxsize else max_chars,
-            'maxImages': image_limit,
-            'maxImageWidth': image_width,
-        },
+        'warnings': meta['warnings'],
+        'limits': meta['limits'],
     }
 
 
@@ -213,15 +138,9 @@ def parse_pdf(pdf_bytes: bytes, *,
     lease = CLASSIC_PDF_ADMISSION.reserve()
     try:
         return _parse_pdf_without_admission(
-            pdf_bytes,
-            max_text_chars=max_text_chars,
-            max_image_width=max_image_width,
-            max_images=max_images,
-            min_img_dim=min_img_dim,
-            min_img_bytes=min_img_bytes,
-            progress_callback=progress_callback,
-            text_mode=text_mode,
-            max_pages=max_pages,
+            pdf_bytes, max_text_chars=max_text_chars, max_image_width=max_image_width,
+            max_images=max_images, min_img_dim=min_img_dim, min_img_bytes=min_img_bytes,
+            progress_callback=progress_callback, text_mode=text_mode, max_pages=max_pages,
         )
     finally:
         lease.release()

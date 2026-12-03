@@ -1,32 +1,18 @@
-"""lib/conv_config/_flow.py — orchestration flow token parsing.
-
-Splits the toolbar ``activeFlow`` token into the ``flowBuiltin`` / ``flowId``
-pair that ``lib.orchestration.chat_flow_runner.resolve_chat_flow_entry`` reads.
-Unknown builtins (for example ``builtin:unknown``) tombstone to no
-selection so a legacy conversation degrades to a normal chat.
-"""
+"""Orchestration flow token parsing (Rust-backed)."""
 
 from __future__ import annotations
 
 from typing import Any
 
 from lib.orchestration.chat_flow_selection import CHAT_FLOW_BUILTINS
+from lib.server_boot._tail_bridge import call as _tail_call
 
 
 def _parse_active_flow(value: Any) -> tuple[str, str]:
-    """Split the toolbar ``activeFlow`` token into ``(flow_builtin, flow_id)``.
-
-    The frontend Mode dropdown stores ONE string:
-      * ``''`` / non-string        → no flow selected → ('', '')
-      * ``'builtin:<name>'``       → a canonical flow → (name, '')
-      * any other non-empty string → a stored orchestration id → ('', id)
-
-    These map directly onto the ``flowBuiltin`` / ``flowId`` fields that
-    ``lib.orchestration.chat_flow_runner.resolve_chat_flow_entry`` reads.
-    """
-    if not isinstance(value, str) or not value:
-        return '', ''
-    if value.startswith('builtin:'):
-        name = value[len('builtin:'):]
-        return (name, '') if name in CHAT_FLOW_BUILTINS else ('', '')
-    return '', value
+    res = _tail_call(
+        'conv_config.parse_active_flow',
+        {'value': value, 'builtins': sorted(CHAT_FLOW_BUILTINS)},
+        sanitize=True,
+        strict=False,
+    )
+    return str(res[0]), str(res[1])

@@ -1,22 +1,11 @@
-"""Dependency-free section identity shared by composition and wire provenance.
-
-A block's bytes can ride a standalone ``<system-reminder>`` envelope or an
-amalgamated same-authority wrapper on-wire; only the body varies, so reuse
-and policy-migration digests both hash the canonical section form below.
-Single source of truth: ``_render`` (fresh renders + reuse scan) and
-``_policy_prefix`` (migration digest evidence) must never drift apart.
-
-Section scans and span hashes are pure functions of immutable strings; inside
-a Turn invocation (``text_memo_scope``) they are memoized for the current and
-previous round (docs/HARNESS_PERFORMANCE.md, "Round floor II").
-"""
+"""Context section identity and Turn text memo backed by `tofu-core-utils`."""
 from __future__ import annotations
 
-import hashlib
-import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import NamedTuple
+
+from lib.error_envelope._rust_bridge import call as _rust_call
 
 
 class ContextSection(NamedTuple):
@@ -29,28 +18,11 @@ class ContextSection(NamedTuple):
     end: int
 
 
-_SECTION_PATTERN = re.compile(
-    r'<!-- tofu-context:([^:\n]+):start -->.*?'
-    r'<!-- tofu-context:\1:end -->', re.DOTALL)
-
-
-def block_content_hash(block_id: str, text: str) -> str:
-    """Shared identity for rendering, visible-history reuse and investigation."""
-    return hashlib.sha256(
-        _canonical_section(block_id, text).encode('utf-8')).hexdigest()[:16]
-
-
 _MISSING = object()
 
 
 class TextMemo:
-    """Pure results of immutable texts, kept for the current and previous round.
-
-    A key holds the ``str`` it was computed from, and ``str`` is immutable, so
-    a hit is the exact result. ``next_round`` keeps only what the last round
-    used: the memo is bounded by two rounds' texts, and its owner (one Turn
-    invocation, ``text_memo_scope``) discards it at exit.
-    """
+    """Pure results of immutable texts, kept for the current and previous round."""
 
     __slots__ = ('current', 'previous')
 
@@ -97,27 +69,27 @@ def memoized_text(key: tuple, compute):
     return compute() if memo is None else memo.get(key, compute)
 
 
+def _canonical_section(block_id: str, body: str) -> str:
+    return _rust_call('ls_canonical_section', {'block_id': block_id, 'body': body})
+
+
+def block_content_hash(block_id: str, text: str) -> str:
+    return _rust_call('ls_block_content_hash', {'block_id': block_id, 'text': text})
+
+
+def _strip_to_body(span: str) -> str:
+    return _rust_call('ls_strip_to_body', {'span': span})
+
+
 def _scan_sections(text: str) -> tuple:
-    rows = []
-    for match in _SECTION_PATTERN.finditer(text):
-        raw_id = match.group(1)
-        block_id = raw_id.strip()
-        rows.append((raw_id, block_id,
-                     block_content_hash(block_id, _strip_to_body(match.group(0))),
-                     match.start(), match.end()))
-    return tuple(rows)
+    return tuple(tuple(row) for row in _rust_call('ls_scan_sections', {'text': text}))
 
 
 def text_sections(text: str) -> tuple:
-    """``(raw_id, id, content_hash, start, end)`` of every marker span in ``text``.
-
-    ``raw_id`` is the span's id exactly as written; ``id`` is it stripped.
-    """
     return memoized_text(('sections', text), lambda: _scan_sections(text))
 
 
 def context_sections(content):
-    """Read actual spans in text parts, never cached side metadata or tool results."""
     parts = content if isinstance(content, list) else [content]
     for index, part in enumerate(parts):
         text = part.get('text') if isinstance(part, dict) else part
@@ -127,79 +99,7 @@ def context_sections(content):
             yield ContextSection(block_id, digest, index, start, end)
 
 
-def _canonical_section(block_id: str, body: str) -> str:
-    """The wrapper-independent identity of one block's rendered bytes.
-
-    Reuse compares this form on both sides: ``_managed_block_hashes`` strips
-    whatever ``<system-reminder>``/``[Context authority…]``/``[source: …]``
-    decoration a span carries on-wire down to this body-only section, and the
-    renderer hashes the same section for a freshly rendered block.  Only the
-    body varies; the reminder/authority/source lines are deterministic from
-    the block, so they carry no reuse signal.  This is what lets an amalgamated
-    block (no per-block reminder on-wire) still hash-match its next render.
-    """
-    return (f'<!-- tofu-context:{block_id}:start -->\n'
-            f'{body}\n'
-            f'<!-- tofu-context:{block_id}:end -->')
-
-
-def _strip_to_body(span: str) -> str:
-    """Reduce one on-wire ``tofu-context`` span to its body text.
-
-    Handles both the standalone ``<system-reminder>``-wrapped envelope and the
-    amalgamated section (``[source: …]`` line, no reminder).  Unknown shapes
-    return the raw span so a foreign/legacy span never collides by accident.
-    """
-    match = re.match(
-        r'<!-- tofu-context:[^:\n]+:start -->\n(.*?)\n'
-        r'<!-- tofu-context:[^:\n]+:end -->',
-        span.strip(), re.DOTALL)
-    if not match:
-        return span
-    inner = match.group(1)
-    reminder = re.match(
-        r'<system-reminder>\n\[Context authority: [^\]]+\]\n(.*)\n'
-        r'</system-reminder>', inner, re.DOTALL)
-    if reminder:
-        return reminder.group(1)
-    source_line = re.match(r'\[source: [^\]]+\]\n(.*)', inner, re.DOTALL)
-    if source_line:
-        return source_line.group(1)
-    return inner
-
-
 def remove_managed_section(message: dict, block_id: str) -> dict | None:
-    """Withdraw an owned section without mutating a shared source dictionary.
-
-    Legacy carriers may amalgamate sections or split their text across parts.
-    Retain complete sibling sections rather than looking for the removed
-    section's terminator: compaction may have damaged that delimiter. If a
-    sibling cannot be recovered, leave ownership intact rather than silently
-    stripping metadata and orphaning its text. New checklist carriers are
-    separate, so this mixed-carrier path is compatibility-only.
-    """
-    metadata = message.get('_contextBlocks') or []
-    siblings = [row for row in metadata if row.get('id') != block_id]
-    if not siblings:
-        return None
-    content = message.get('content')
-    parts = content if isinstance(content, list) else []
-    text = content if isinstance(content, str) else ''.join(
-        part['text'] for part in parts
-        if isinstance(part, dict) and isinstance(part.get('text'), str))
-    spans = []
-    for row in siblings:
-        sibling_id = re.escape(row['id'])
-        match = re.search(r'<!-- tofu-context:' + sibling_id + r':start -->.*?'
-                          r'<!-- tofu-context:' + sibling_id + r':end -->',
-                          text, re.DOTALL)
-        if match is None:
-            return message
-        spans.append((match.start(), match.group(0)))
-    kept_text = '\n'.join(span for _, span in sorted(spans))
-    kept_content = kept_text if isinstance(content, str) else [
-        {'type': 'text', 'text': kept_text},
-        *(part for part in parts if not (isinstance(part, dict)
-                                        and isinstance(part.get('text'), str))),
-    ]
-    return {**message, 'content': kept_content, '_contextBlocks': siblings}
+    return _rust_call('ls_remove_managed_section', {
+        'message': message, 'block_id': block_id,
+    })

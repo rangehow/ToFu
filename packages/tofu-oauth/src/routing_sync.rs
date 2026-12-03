@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
+use crate::cloaking::{codex_tier_models, managed_specs_json, OAUTH_PROVIDERS, OAUTH_SENTINEL_KEY};
 use crate::error::OAuthError;
 use crate::json_util::py_str_or_empty;
 
@@ -1927,6 +1928,297 @@ pub fn managed_oauth_status_projection(provider_id: &str, document: &Value) -> V
         "offering_ids": offering_ids,
         "model_ids": models.into_iter().collect::<Vec<_>>(),
     })
+}
+
+/// Build the managed OAuth provider projection (`lib/oauth/outbound._managed_oauth_entry`).
+pub fn build_managed_oauth_entry(
+    provider: &str,
+    plan_type: &str,
+    observed_models: Option<&[Value]>,
+    has_observed_models: bool,
+    baseline: &[Value],
+    template_recipes: &[Value],
+) -> Value {
+    let specs = managed_specs_json();
+    let Some(spec) = specs.get(provider).and_then(Value::as_object) else {
+        return json!({});
+    };
+
+    let (models, catalog_source): (Vec<Value>, &str) = if provider == "codex" {
+        if let Some(obs) = observed_models {
+            if !obs.is_empty() {
+                (obs.to_vec(), "remote_cache")
+            } else if !baseline.is_empty() {
+                (baseline.to_vec(), "remote_cache")
+            } else {
+                (
+                    codex_tier_models(plan_type)
+                        .into_iter()
+                        .map(|mid| {
+                            json!({
+                                "model_id": mid,
+                                "capabilities": ["text", "vision"],
+                                "catalog_visibility": if mid == "codex-auto-review" { "hide" } else { "list" },
+                            })
+                        })
+                        .collect(),
+                    "static_fallback",
+                )
+            }
+        } else if !baseline.is_empty() {
+            (baseline.to_vec(), "remote_cache")
+        } else {
+            (
+                codex_tier_models(plan_type)
+                    .into_iter()
+                    .map(|mid| {
+                        json!({
+                            "model_id": mid,
+                            "capabilities": ["text", "vision"],
+                            "catalog_visibility": if mid == "codex-auto-review" { "hide" } else { "list" },
+                        })
+                    })
+                    .collect(),
+                "static_fallback",
+            )
+        }
+    } else if provider == "kimi" {
+        let chosen = if !baseline.is_empty() {
+            baseline.to_vec()
+        } else {
+            template_recipes.to_vec()
+        };
+        (chosen, "template")
+    } else {
+        let chosen = if !baseline.is_empty() {
+            baseline.to_vec()
+        } else {
+            spec.get("models")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+        (chosen, "static")
+    };
+
+    let stream_only = spec
+        .get("stream_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let shaped_models: Vec<Value> = models
+        .into_iter()
+        .map(|m| {
+            let mut obj = m.as_object().cloned().unwrap_or_default();
+            obj.insert("stream_only".to_owned(), Value::Bool(stream_only));
+            Value::Object(obj)
+        })
+        .collect();
+
+    let mut out = Map::new();
+    out.insert(
+        "id".to_owned(),
+        spec.get("id").cloned().unwrap_or(json!("")),
+    );
+    out.insert(
+        "name".to_owned(),
+        spec.get("name").cloned().unwrap_or(json!("")),
+    );
+    out.insert(
+        "base_url".to_owned(),
+        spec.get("base_url").cloned().unwrap_or(json!("")),
+    );
+    out.insert("brand".to_owned(), json!("oauth"));
+    out.insert("enabled".to_owned(), Value::Bool(true));
+    out.insert("oauth".to_owned(), Value::String(provider.to_owned()));
+    out.insert("api_keys".to_owned(), json!([OAUTH_SENTINEL_KEY]));
+    out.insert(
+        "protocol".to_owned(),
+        spec.get("protocol").cloned().unwrap_or(json!("")),
+    );
+    if provider == "codex" && has_observed_models {
+        out.insert("responses_profile".to_owned(), json!("codex"));
+    }
+    out.insert(
+        "thinking_format".to_owned(),
+        spec.get("thinking_format").cloned().unwrap_or(json!("")),
+    );
+    out.insert(
+        "catalog_source".to_owned(),
+        Value::String(catalog_source.to_owned()),
+    );
+    out.insert("models".to_owned(), Value::Array(shaped_models));
+    Value::Object(out)
+}
+
+/// Evaluate skip guards and official directory missing model IDs for `_upsert_oauth_provider`.
+pub fn evaluate_oauth_upsert_preconditions(
+    document: &Value,
+    entry: &Value,
+    has_scoped_fingerprint: bool,
+) -> Value {
+    let entry_id = entry.get("id").and_then(Value::as_str).unwrap_or("");
+    let catalog_source = entry
+        .get("catalog_source")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let has_codex_accounts = document
+        .get("subscription_accounts")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|r| r.get("provider").and_then(Value::as_str) == Some("codex"))
+        });
+    if !has_scoped_fingerprint && entry_id == "oauth_codex" && has_codex_accounts {
+        return json!({"skip": true});
+    }
+    let has_codex_access = document
+        .get("provider_accesses")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|r| r.get("provider_id").and_then(Value::as_str) == Some("oauth_codex"))
+        });
+    if entry_id == "oauth_codex" && catalog_source == "static_fallback" && has_codex_access {
+        return json!({"skip": true});
+    }
+
+    let lookup = if entry_id == "oauth_kimi" {
+        Some(("kimi", "moonshot"))
+    } else if entry_id == "oauth_codex" && catalog_source == "remote_cache" {
+        Some(("openai", "openai"))
+    } else {
+        None
+    };
+
+    if let Some((template_key, creator_id)) = lookup {
+        let known: HashSet<&str> = document
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|r| r.get("creator_id").and_then(Value::as_str) == Some(creator_id))
+                    .filter_map(|r| r.get("model_id").and_then(Value::as_str))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let missing: Vec<String> = entry
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("model_id").and_then(Value::as_str))
+                    .filter(|mid| !known.contains(mid))
+                    .map(str::to_owned)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !missing.is_empty() {
+            return json!({
+                "skip": false,
+                "template_key": template_key,
+                "creator_id": creator_id,
+                "missing_ids": missing,
+            });
+        }
+    }
+    json!({"skip": false, "template_key": Value::Null, "creator_id": "", "missing_ids": []})
+}
+
+/// Plan provision/deprovision steps for `reconcile_oauth_providers`.
+pub fn plan_reconcile_oauth_providers(tokens: &Map<String, Value>) -> Value {
+    let mut desired: Vec<String> = Vec::new();
+    let mut actions: Vec<Value> = Vec::new();
+    for &provider in OAUTH_PROVIDERS {
+        let tok = tokens.get(provider).and_then(Value::as_object);
+        let has_access = tok
+            .and_then(|t| t.get("access_token"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if has_access {
+            desired.push(provider.to_owned());
+            let plan_type = tok
+                .and_then(|t| t.get("plan_type"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            actions.push(json!({"provider": provider, "op": "provision", "plan_type": plan_type}));
+        } else if provider == "codex"
+            && tok
+                .and_then(|t| t.get("codex_shared_reference"))
+                .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+        {
+            actions.push(json!({"provider": provider, "op": "skip"}));
+        } else {
+            actions.push(json!({"provider": provider, "op": "deprovision"}));
+        }
+    }
+    desired.sort();
+    json!({"desired": desired, "actions": actions})
+}
+
+/// Fallback status map when model-routing repository is unavailable.
+pub fn unavailable_oauth_statuses(providers: &[String]) -> Value {
+    let specs = managed_specs_json();
+    let mut out = Map::new();
+    for provider in providers {
+        let pid = specs
+            .get(provider)
+            .and_then(|s| s.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        out.insert(
+            provider.clone(),
+            json!({
+                "provider_ready": false,
+                "provider_id": pid,
+                "model_ids": [],
+                "model_count": 0,
+            }),
+        );
+    }
+    Value::Object(out)
+}
+
+/// Disable future automatic Codex registrations across all seen-history rows.
+pub fn disable_codex_seen_history(document: &Value) -> Value {
+    let mut doc = document.clone();
+    let mut changed = false;
+    if let Some(arr) = doc
+        .as_object_mut()
+        .and_then(|d| d.get_mut("codex_seen_history"))
+        .and_then(Value::as_array_mut)
+    {
+        for row in arr.iter_mut().filter_map(Value::as_object_mut) {
+            let was_complete = row.get("complete") != Some(&Value::Bool(false));
+            let had_pending = row
+                .get("pending_wire_model_ids")
+                .and_then(Value::as_array)
+                .is_none_or(|a| !a.is_empty());
+            if was_complete || had_pending {
+                changed = true;
+            }
+            row.insert("complete".to_owned(), Value::Bool(false));
+            row.insert("pending_wire_model_ids".to_owned(), json!([]));
+        }
+    }
+    json!({"document": doc, "changed": changed})
+}
+
+/// Filter fetched Codex catalog rows to slugs in `maintained & visible_wires`.
+pub fn filter_maintained_codex_rows(
+    rows: &[Value],
+    maintained: &HashSet<String>,
+    visible_wires: &HashSet<String>,
+) -> Vec<Value> {
+    rows.iter()
+        .filter(|r| {
+            r.get("slug")
+                .and_then(Value::as_str)
+                .is_some_and(|s| maintained.contains(s) && visible_wires.contains(s))
+        })
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]

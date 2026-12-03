@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::common::{format_commas, py_is_truthy, strict_int};
+use crate::common::{estimate_total_tokens, format_commas, py_is_truthy, strict_int};
 use crate::handoff::{apiform_tool_rounds, has_open_tool_batch};
 
 fn artifact_ref_re() -> &'static Regex {
@@ -338,6 +338,15 @@ pub fn pressure_first_change_index(before: &[Value], after: &[Value]) -> usize {
     min_len
 }
 
+pub fn pressure_first_change_with_prefix(before: &[Value], after: &[Value]) -> Value {
+    let index = pressure_first_change_index(before, after);
+    let stable_prefix = estimate_total_tokens(&before[..index]);
+    json!({
+        "index": index,
+        "stablePrefix": stable_prefix,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn pressure_accept_decision(
     total_tokens: i64,
@@ -404,6 +413,45 @@ pub fn pressure_build_evidence(
         ev.insert("paybackRounds".into(), json!(pb));
     }
     Value::Object(ev)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pressure_build_evidence_with_log(
+    round_num: i64,
+    mandatory: bool,
+    total_tokens: i64,
+    after: i64,
+    target_tokens: i64,
+    accepted: bool,
+    mode: &str,
+    first_change: usize,
+    stable_prefix: Option<i64>,
+    payback: Option<f64>,
+    conv_id: &str,
+) -> Value {
+    let ev = pressure_build_evidence(
+        round_num,
+        mandatory,
+        total_tokens,
+        after,
+        target_tokens,
+        accepted,
+        mode,
+        first_change,
+        stable_prefix,
+        payback,
+    );
+    let sp = stable_prefix.unwrap_or(0);
+    let rewrite = (after - sp).max(0);
+    let owner = if conv_id.is_empty() { "?" } else { conv_id };
+    let log_message = format!(
+        "[PressureL1] conv={owner} mode={mode} before={total_tokens} after={after} \
+         stable={sp} rewrite={rewrite} target={target_tokens}"
+    );
+    json!({
+        "evidence": ev,
+        "logMessage": log_message,
+    })
 }
 
 pub fn pressure_match_batch_envelopes(

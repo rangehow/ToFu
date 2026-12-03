@@ -1,209 +1,68 @@
-"""lib/artifacts/pdf_export.py — Server-side PDF rendering.
-
-Routes call ``render_artifact_pdf(artifact_id) -> bytes`` to get a PDF
-of an artifact ready to ship as ``application/pdf``.  Implementation
-strategy:
-
-  1. Markdown artifacts → ``markdown_it`` (already a project dep) →
-     wrapped in a self-contained HTML template with print-friendly CSS.
-  2. HTML artifacts → used as-is (after stripping <script> for safety,
-     since the PDF runs in our browser pool).
-  3. SVG artifacts → embedded in a minimal HTML wrapper.
-
-  4. The wrapped HTML is sent to a Playwright Chromium instance via the
-     existing ``tofu_search.fetch.playwright_pool`` worker.  We add a new task
-     kind ``'pdf_render'`` so we don't need a second pool / worker
-     thread.
-
-Failure modes:
-
-  * Playwright not installed / launch failed → raises ``PdfRenderError``;
-    the route returns 503.
-  * markdown_it not available → markdown fallback uses a minimal
-    plaintext-in-<pre> wrapper (still produces a PDF, just unstyled).
-"""
+"""Server-side PDF rendering via Playwright pool with Rust HTML/CSS assembly."""
 
 from __future__ import annotations
 
 from concurrent.futures import TimeoutError as FutureTimeout
-
-import re
 import time
 from typing import Any
 
+from lib.error_envelope._rust_bridge import call as _call, register_error_type
 from lib.log import get_logger
 from .markdown_view import render_markdown_html
 
 logger = get_logger(__name__)
+_PDF_RENDER_TIMEOUT_SECS = 30
 
 
 class PdfRenderError(RuntimeError):
     """Raised when PDF rendering fails (Playwright down, oversize, etc.)."""
 
 
-# ── Constants ─────────────────────────────────────────────────────────
-_PRINT_CSS = """
-  body {
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI',
-                 'Helvetica Neue', Arial, 'Noto Sans CJK SC', sans-serif;
-    color: #111;
-    line-height: 1.55;
-    max-width: 780px;
-    margin: 0 auto;
-    padding: 28px 32px;
-  }
-  h1, h2, h3, h4 { page-break-after: avoid; line-height: 1.25; }
-  h1 { font-size: 26px; margin-top: 0; border-bottom: 1px solid #ddd;
-       padding-bottom: 8px; }
-  h2 { font-size: 21px; margin-top: 28px; }
-  h3 { font-size: 17px; margin-top: 22px; }
-  p { margin: 0.7em 0; }
-  pre, code {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px;
-  }
-  pre {
-    background: #f5f5f5;
-    padding: 10px 12px;
-    border-radius: 4px;
-    overflow: auto;
-    page-break-inside: avoid;
-  }
-  code:not(pre code) {
-    background: #f0f0f0;
-    padding: 1px 4px;
-    border-radius: 3px;
-  }
-  table {
-    border-collapse: collapse;
-    margin: 14px 0;
-    page-break-inside: avoid;
-  }
-  table th, table td {
-    border: 1px solid #ccc;
-    padding: 6px 10px;
-  }
-  table th { background: #f5f5f5; }
-  blockquote {
-    border-left: 3px solid #ccc;
-    margin: 1em 0;
-    padding: 0.4em 1em;
-    color: #555;
-  }
-  img, svg { max-width: 100%; height: auto; }
-  a { color: #0366d6; text-decoration: none; }
-  a:hover { text-decoration: underline; }
-"""
+register_error_type('PdfRenderError', lambda _r, msg: PdfRenderError(msg))
 
 
 def _wrap_html(body: str, title: str = '') -> str:
-    """Wrap rendered HTML body in a self-contained doc with print CSS."""
-    safe_title = re.sub(r'<[^>]+>', '', title)[:200] or 'Artifact'
-    return (
-        '<!doctype html><html><head>'
-        '<meta charset="utf-8">'
-        f'<title>{safe_title}</title>'
-        f'<style>{_PRINT_CSS}</style>'
-        '</head><body>'
-        f'{body}'
-        '</body></html>'
-    )
+    return _call('art_pdf_wrap_html', {'body': body or '', 'title': title or ''})
 
 
 def _strip_scripts(html: str) -> str:
-    """Remove <script> blocks from raw HTML before sending to Chromium.
-
-    PDF rendering runs in our browser pool, so model-supplied JS would
-    execute in the same Chromium process used for web fetches.  We
-    deliberately strip rather than rely on CSP because the pool browser
-    is shared infrastructure.
-    """
-    if not html:
-        return ''
-    return re.sub(r'<script\b[^>]*>.*?</script>', '',
-                  html, flags=re.IGNORECASE | re.DOTALL)
+    return _call('art_pdf_strip_scripts', {'html': html or ''})
 
 
 def _build_print_html(artifact: dict[str, Any]) -> str:
-    """Translate any artifact to a self-contained print-ready HTML document."""
-    fmt = artifact.get('format')
-    content = artifact.get('content') or ''
-    title = artifact.get('title') or ''
-
-    if fmt == 'markdown':
-        body = render_markdown_html(content)
-        return _wrap_html(body, title)
-    if fmt == 'html':
-        # Already a full document?  Strip scripts and trust the structure.
-        if re.search(r'<html[\s>]', content, re.IGNORECASE):
-            return _strip_scripts(content)
-        return _wrap_html(_strip_scripts(content), title)
-    if fmt == 'svg':
-        return _wrap_html(content, title)
-    # Unknown format — preserve plaintext.
-    from html import escape as _escape
-    return _wrap_html('<pre>' + _escape(content) + '</pre>', title)
-
-
-# ── Playwright bridge ─────────────────────────────────────────────────
-
-# We register a ``pdf_render`` task kind on the existing playwright_pool
-# owner loop. Each render has an owned completion handle and isolated context;
-# timeout cancellation joins its physical cleanup before returning.
-
-_PDF_RENDER_TIMEOUT_SECS = 30
+    fmt, content = artifact.get('format') or '', artifact.get('content') or ''
+    key = 'rendered_markdown' if fmt == 'markdown' else 'content'
+    val = render_markdown_html(content) if fmt == 'markdown' else content
+    return _call('art_pdf_build_print_html', {'format': fmt, 'title': artifact.get('title') or '', key: val})
 
 
 def render_artifact_pdf(artifact_id: str) -> bytes:
-    """Return PDF bytes for the given artifact id.
-
-    Raises:
-        ArtifactNotFoundError: artifact doesn't exist.
-        PdfRenderError: Playwright not available or render failed.
-    """
-    from lib.artifacts import get_artifact  # late import (avoids cycles)
+    from lib.artifacts import get_artifact
     artifact = get_artifact(artifact_id)
-
-    t0 = time.monotonic()
-    print_html = _build_print_html(artifact)
-    logger.info(
-        '[ArtifactsPDF] render start id=%s format=%s wrapped_size=%d',
-        artifact_id[:8], artifact['format'], len(print_html),
-    )
-
+    t0, print_html = time.monotonic(), _build_print_html(artifact)
+    logger.info('[ArtifactsPDF] render start id=%s format=%s wrapped_size=%d', artifact_id[:8], artifact['format'], len(print_html))
     try:
         from lib.search.search_runtime import prepare_search_dependency_import
         prepare_search_dependency_import()
         from tofu_search import get_playwright_pool
-        _pw_pool = get_playwright_pool()
-    except Exception as e:
-        raise PdfRenderError(f'Playwright pool unavailable: {e}') from e
-
-    if not _pw_pool.ensure_ready():
-        raise PdfRenderError(
-            'Playwright thread not ready '
-            '(chromium binary missing or launch failed — see logs).'
-        )
-
-    payload = {'html': print_html, 'title': artifact.get('title') or ''}
-    call = _pw_pool.submit_task('pdf_render', payload)
+        pw_pool = get_playwright_pool()
+    except Exception as exc:
+        raise PdfRenderError(f'Playwright pool unavailable: {exc}') from exc
+    if not pw_pool.ensure_ready():
+        raise PdfRenderError('Playwright thread not ready (chromium binary missing or launch failed — see logs).')
+    call = pw_pool.submit_task('pdf_render', {'html': print_html, 'title': artifact.get('title') or ''})
     try:
         result = call.result(timeout=_PDF_RENDER_TIMEOUT_SECS + 5)
-    except FutureTimeout as error:
+    except FutureTimeout as exc:
         call.cancel_and_join()
         logger.warning('[ArtifactsPDF] render timeout id=%s', artifact_id[:8])
-        raise PdfRenderError('PDF render worker timed out') from error
-
-    if not isinstance(result, (bytes, bytearray)) or not result:
-        msg = 'PDF render returned empty result'
-        if isinstance(result, dict) and result.get('error'):
-            msg = f'PDF render failed: {result["error"]}'
-        logger.warning('[ArtifactsPDF] %s id=%s', msg, artifact_id[:8])
-        raise PdfRenderError(msg)
-
-    elapsed = time.monotonic() - t0
-    logger.info(
-        '[ArtifactsPDF] render ok id=%s bytes=%d elapsed=%.2fs',
-        artifact_id[:8], len(result), elapsed,
-    )
+        raise PdfRenderError('PDF render worker timed out') from exc
+    is_bytes = isinstance(result, (bytes, bytearray))
+    err_text = result.get('error') if isinstance(result, dict) else None
+    try:
+        _call('art_pdf_validate_result', {'is_bytes': is_bytes, 'byte_len': len(result) if is_bytes else 0, 'error': str(err_text) if err_text else None})
+    except PdfRenderError as exc:
+        logger.warning('[ArtifactsPDF] %s id=%s', exc, artifact_id[:8])
+        raise
+    logger.info('[ArtifactsPDF] render ok id=%s bytes=%d elapsed=%.2fs', artifact_id[:8], len(result), time.monotonic() - t0)
     return bytes(result)

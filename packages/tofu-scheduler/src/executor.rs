@@ -4,7 +4,8 @@
 use serde_json::{json, Map, Value};
 
 use crate::authority::{
-    attribution, json_truthy, owner_paused, read_grant, require_control, row_scope,
+    agent_task_id, attribution, encode_json_value, json_truthy, owner_paused, project_grant,
+    project_wake_task_id, read_grant, require_control, row_scope, ActorSummary,
 };
 use crate::contract::{
     RpcError, DELEGATED_MANAGE_ACTIONS, PROJECT_WAKE_TYPE, ROLE_CODE_TASK_TYPES,
@@ -856,6 +857,363 @@ pub fn validate_role_delegated_precheck(
         "scope": scope,
         "idempotency_key": key,
     }))
+}
+
+/// Combine role-create validation, grant assembly, task-id derivation, and
+/// `manager.create_task` kwargs in one RPC.
+pub fn prepare_role_create(
+    actor_owner: i64,
+    actor: &ActorSummary,
+    actor_code_execution: bool,
+    arguments: &Value,
+) -> Result<Value, RpcError> {
+    let plan = validate_role_create(&actor.role, actor_code_execution, arguments)?;
+    let name = str_or(plan.get("name"), "");
+    let schedule = str_or(plan.get("schedule"), "");
+    let purpose = str_or(plan.get("purpose"), "");
+    let key = str_or(plan.get("idempotency_key"), "");
+    let task_type = str_or(plan.get("task_type"), "");
+    let command = plan
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let max_runtime = plan
+        .get("max_runtime")
+        .and_then(Value::as_i64)
+        .unwrap_or(300);
+
+    if task_type == PROJECT_WAKE_TYPE {
+        let grant = project_grant(actor, &purpose, None)?;
+        let task_id = project_wake_task_id(actor_owner, &actor.conversation_id, &key);
+        let encoded_grant = encode_json_value(&grant);
+        Ok(json!({
+            "name": name,
+            "schedule": schedule,
+            "purpose": purpose,
+            "idempotency_key": key,
+            "task_type": task_type,
+            "command": command,
+            "grant": grant,
+            "task_id": task_id,
+            "create_args": [name, schedule, encoded_grant],
+            "create_kwargs": {
+                "task_type": PROJECT_WAKE_TYPE,
+                "description": purpose,
+                "target_conv_id": actor.coordinator_id,
+                "source_conv_id": actor.conversation_id,
+                "task_id": task_id,
+            },
+        }))
+    } else {
+        let workspace = if ROLE_CODE_TASK_TYPES.contains(&task_type.as_str()) {
+            actor.project_path.as_deref()
+        } else {
+            None
+        };
+        let grant = project_grant(actor, &purpose, workspace)?;
+        let task_id = agent_task_id(actor_owner, &actor.conversation_id, &key);
+        let cmd_str = command.clone().unwrap_or_default();
+        Ok(json!({
+            "name": name,
+            "schedule": schedule,
+            "purpose": purpose,
+            "idempotency_key": key,
+            "task_type": task_type,
+            "command": command,
+            "grant": grant,
+            "task_id": task_id,
+            "create_args": [name, schedule, cmd_str],
+            "create_kwargs": {
+                "task_type": task_type,
+                "description": purpose,
+                "max_runtime": max_runtime,
+                "source_conv_id": actor.conversation_id,
+                "creator_grant": grant,
+                "task_id": task_id,
+            },
+        }))
+    }
+}
+
+pub fn role_not_found_msg(task_id: &str) -> String {
+    format!("Task {task_id} not found; schedule_list shows the tasks and their IDs.")
+}
+
+/// Format role manage outcomes (`disable`, `enable`, `delete`, `run`, `update`).
+pub fn format_role_manage_outcome(
+    action: &str,
+    task_id: &str,
+    changed: bool,
+    run_success: Option<bool>,
+    run_result: &str,
+    update_keys: &[String],
+) -> Result<Value, RpcError> {
+    if action == "run" {
+        if run_success.is_none() {
+            return Err(RpcError::refused(
+                "scheduler_task_not_found",
+                role_not_found_msg(task_id),
+            ));
+        }
+        let preview = truncate_chars(run_result, 2000);
+        if run_success == Some(false) {
+            return Ok(json!({
+                "failed": true,
+                "audit_outcome": "failed",
+                "text": format!("Error: task {task_id} ran and failed: {preview}"),
+            }));
+        }
+        return Ok(json!({
+            "failed": false,
+            "audit_outcome": "applied",
+            "text": format!("Task {task_id} fired now: {preview}"),
+        }));
+    }
+    if !changed {
+        return Err(RpcError::refused(
+            "scheduler_task_not_found",
+            role_not_found_msg(task_id),
+        ));
+    }
+    let text = match action {
+        "enable" => format!("Task {task_id} resumed."),
+        "disable" => format!("Task {task_id} paused."),
+        "delete" => format!("Task {task_id} cancelled."),
+        "update" => format!("Task {task_id} updated: {}.", update_keys.join(", ")),
+        _ => format!("Task {task_id} updated."),
+    };
+    Ok(json!({
+        "failed": false,
+        "audit_outcome": "applied",
+        "text": text,
+    }))
+}
+
+/// Evaluate prior delegated action record and build target dict.
+pub fn role_delegated_check_prior(
+    task_id: &str,
+    scope: &str,
+    action: &str,
+    prior: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let target = json!({
+        "kind": "scheduled_task",
+        "taskId": task_id,
+        "taskScope": scope,
+        "action": action,
+    });
+    if let Some(p) = prior.filter(|v| v.is_object()) {
+        let status = str_or(p.get("status"), "");
+        if status != "completed" {
+            let code = p
+                .get("code")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("scheduler_delegation_replayed");
+            let detail = p
+                .get("detail")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("no detail");
+            return Err(RpcError::refused(
+                code,
+                format!("This idempotency_key already ended {status} ({detail})."),
+            ));
+        }
+        let pid = str_or(p.get("id"), "");
+        return Ok(json!({
+            "target": target,
+            "replayed": true,
+            "text": format!("Already done under the owner\u{2019}s delegation (record {pid}); nothing changed."),
+        }));
+    }
+    Ok(json!({
+        "target": target,
+        "replayed": false,
+    }))
+}
+
+/// Format completion/replay/not_found messages for `_delegated`.
+pub fn format_role_delegated_outcome(
+    kind: &str,
+    task_id: &str,
+    action: &str,
+    record_id: &str,
+) -> Result<String, RpcError> {
+    match kind {
+        "replayed" => Ok(format!(
+            "Already recorded under the owner\u{2019}s delegation (record {record_id}); nothing changed."
+        )),
+        "completed" => {
+            let verb = if action == "enable" {
+                "resumed"
+            } else {
+                "paused"
+            };
+            Ok(format!(
+                "Task {task_id} {verb} under the owner\u{2019}s delegation; audit record {record_id}."
+            ))
+        }
+        "not_found" => Err(RpcError::refused(
+            "scheduler_task_not_found",
+            role_not_found_msg(task_id),
+        )),
+        other => Err(RpcError::value(format!("unknown delegated outcome: {other}"))),
+    }
+}
+
+/// Format refusal code, audit detail, and model-visible error text for role tools.
+pub fn role_refusal_format(
+    explicit_code: Option<&str>,
+    is_value_error: bool,
+    message: &str,
+) -> Value {
+    let code = match explicit_code {
+        Some(c) if !c.is_empty() => c,
+        _ if is_value_error => "scheduler_invalid_argument",
+        _ => "scheduler_refused",
+    };
+    json!({
+        "code": code,
+        "detail": truncate_chars(message, 300),
+        "text": format!("Error: {message} Nothing changed. (code: {code})"),
+    })
+}
+
+/// Validate `_user_id` for owner scheduler tools and derive principal subject.
+pub fn validate_owner_tool(fn_args: &Value) -> Value {
+    let uid = match fn_args.get("_user_id") {
+        Some(Value::Number(n)) => n.as_i64().filter(|&v| v >= 1),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok().filter(|&v| v >= 1),
+        _ => None,
+    };
+    let Some(user_id) = uid else {
+        return json!({
+            "ok": false,
+            "error_text": "Error: Scheduler tools require an authenticated owner.",
+        });
+    };
+    json!({
+        "ok": true,
+        "user_id": user_id,
+        "subject_id": format!("scheduler-tool:user:{user_id}"),
+    })
+}
+
+/// Format owner `schedule_manage` responses (`run`, `enable`/`disable`/`delete`, `update`).
+pub fn format_owner_manage_result(
+    action: &str,
+    task_id: &str,
+    run_success: Option<bool>,
+    run_result: &str,
+    changed: bool,
+    update_keys: &[String],
+) -> String {
+    match action {
+        "run" => match run_success {
+            None => format!("Error: Task {task_id} not found"),
+            Some(ok) => {
+                let status = if ok { "OK" } else { "FAIL" };
+                format!(
+                    "[{status}] Task executed:\n{}",
+                    truncate_chars(run_result, 5000)
+                )
+            }
+        },
+        "enable" | "disable" | "delete" => {
+            if changed {
+                format!("Task {task_id} {action}d")
+            } else {
+                "Error: Task not found".to_owned()
+            }
+        }
+        "update" => {
+            if changed {
+                format!("Task {task_id} updated: {}", update_keys.join(", "))
+            } else {
+                "Error: Task not found".to_owned()
+            }
+        }
+        _ => format!("Error: Unknown scheduler tool: {action}"),
+    }
+}
+
+/// Validate `await_task` args and compute clamped `timeout` and `poll_interval`.
+pub fn prepare_await_action(fn_args: &Value, max_wait_s: i64) -> Value {
+    let action = fn_args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list");
+    if action == "list" {
+        return json!({"ok": true, "action": "list", "warnings": []});
+    }
+    let task_id = str_or(fn_args.get("task_id"), "");
+    if task_id.is_empty() {
+        return json!({
+            "ok": false,
+            "text": "Error: a task handle is required. Use poll() for a snapshot of accessible handles.",
+        });
+    }
+    if action == "status" {
+        return json!({
+            "ok": true,
+            "action": "status",
+            "task_id": task_id,
+            "unavailable": format!("Task {task_id} is unavailable; no terminal outcome is verified."),
+            "warnings": [],
+        });
+    }
+    if action == "wait" {
+        let mut warnings = Vec::new();
+        let (t_raw, w1) = match fn_args.get("timeout") {
+            Some(v) => coerce_int_arg("timeout", Some(v), 60),
+            None => (60, None),
+        };
+        if let Some(w) = w1 {
+            warnings.push(w);
+        }
+        let (p_raw, w2) = match fn_args.get("poll_interval") {
+            Some(v) => coerce_int_arg("poll_interval", Some(v), 5),
+            None => (5, None),
+        };
+        if let Some(w) = w2 {
+            warnings.push(w);
+        }
+        let timeout = t_raw.min(max_wait_s).max(0);
+        let poll_interval = p_raw.max(2);
+        return json!({
+            "ok": true,
+            "action": "wait",
+            "task_id": task_id,
+            "timeout": timeout,
+            "poll_interval": poll_interval,
+            "unavailable": format!("Task {task_id} is unavailable; no terminal outcome is verified."),
+            "warnings": warnings,
+        });
+    }
+    json!({
+        "ok": false,
+        "text": format!("Error: Unknown task polling action: {action}. Use list/wait/status."),
+    })
+}
+
+/// Format `await_task` non-terminal outcome text (`interrupted`, `timeout`).
+pub fn format_await_outcome(
+    kind: &str,
+    task_id: &str,
+    timeout: i64,
+    snapshot: &str,
+    poll_wait_cap_s: i64,
+) -> String {
+    match kind {
+        "interrupted" => format!(
+            "Wait ended early: new input is waiting for this turn and is delivered right after this tool call; no terminal outcome is verified.\n{snapshot}"
+        ),
+        "timeout" => format!(
+            "Wait bound reached after {timeout}s; no terminal outcome is verified.\n{snapshot}\nUse poll(id='{task_id}', wait_s={poll_wait_cap_s}) only when no useful work remains."
+        ),
+        _ => snapshot.to_owned(),
+    }
 }
 
 #[cfg(test)]

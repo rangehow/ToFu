@@ -1,0 +1,41 @@
+[package]
+name = "tofu-business-domains"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Standalone pure-Rust engine for ToFu PDF parser, billing, goal runs, tofu_agent, automations, conv_ref, and myday domains with CLI & persistent JSONL daemon (Phase 5)"
+publish = false
+
+# Standalone pure-Rust crate (never joins the root Cargo workspace).
+[workspace]
+
+[lib]
+name = "tofu_business_domains"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-business-domains-cli"
+path = "src/bin/tofu_business_domains_cli.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+fancy-regex = "0.17"
+hex = "0.4"
+hmac = "0.12"
+indexmap = "2"
+percent-encoding = "2"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+subtle = "2"
+url = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

@@ -11,6 +11,7 @@ use crate::cron;
 use crate::executor;
 use crate::manager;
 use crate::proactive::{self, Predicate};
+use crate::process_runner;
 use crate::timer;
 use crate::tool_defs;
 use crate::wake;
@@ -379,6 +380,9 @@ pub fn dispatch_op(op: &str, payload: &Value) -> Result<Value, RpcError> {
             payload.get("record").unwrap_or(&Value::Null),
             opt_str_option(payload, "creator_conversation_id"),
         )),
+        "authority.resolve_actor" => {
+            authority::resolve_actor(payload.get("facts").unwrap_or(payload))
+        }
 
         // ── Wake / Watchdog / Digest ──
         "wake.render_notice" => {
@@ -417,6 +421,18 @@ pub fn dispatch_op(op: &str, payload: &Value) -> Result<Value, RpcError> {
             );
             Ok(json!([action, result]))
         }
+        "wake.evaluate_worker_grant" => Ok(wake::evaluate_worker_grant(
+            opt_str_option(payload, "error_text"),
+            opt_bool(payload, "transient", false),
+            opt_bool(payload, "revoked", false),
+        )),
+        "wake.prepare_delivery" => wake::prepare_delivery(
+            req_i64(payload, "owner")?,
+            payload.get("task").unwrap_or(&Value::Null),
+            payload.get("grant").unwrap_or(&Value::Null),
+            req_str(payload, "occurrence")?,
+        )
+        .map_err(RpcError::value),
         "watchdog.review_notice" => {
             let counts = pairs_from_value(payload.get("counts"));
             Ok(json!(wake::watchdog_review_notice(
@@ -646,6 +662,80 @@ pub fn dispatch_op(op: &str, payload: &Value) -> Result<Value, RpcError> {
             req_str(payload, "now_text")?,
             payload.get("current").unwrap_or(&Value::Null),
         )),
+        "proactive.parse_streak_threshold" => {
+            let (val, err) = proactive::parse_streak_threshold(
+                opt_str_option(payload, "raw"),
+                opt_i64(payload, "default", 3),
+            );
+            Ok(json!({"value": val, "error": err}))
+        }
+        "proactive.reconcile_poll" => {
+            let pred = payload.get("predicate").and_then(|p| {
+                if p.is_null() {
+                    None
+                } else {
+                    Some(Predicate {
+                        matched: p.get("matched").and_then(Value::as_bool),
+                        exit_code: opt_i64(p, "exit_code", -1),
+                        error_note: opt_str(p, "error_note").to_owned(),
+                    })
+                }
+            });
+            let rows = payload
+                .get("poll_log_rows")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(proactive::reconcile_poll(
+                req_str(payload, "id_key")?,
+                req_str(payload, "id_val")?,
+                req_i64(payload, "user_id")?,
+                req_str(payload, "kind")?,
+                opt_i64(payload, "current_streak", 0),
+                rows,
+                pred.as_ref(),
+                payload.get("llm_ready").and_then(Value::as_bool),
+                opt_bool(payload, "llm_available", false),
+                opt_i64(payload, "promotion_threshold", 3),
+                opt_i64(payload, "fallback_threshold", 3),
+                opt_bool(payload, "allow_promotion", true),
+                opt_bool(payload, "allow_demotion", true),
+                req_str(payload, "now_iso")?,
+                opt_str_option(payload, "expected_status"),
+                opt_str_option(payload, "cmd_prefix").unwrap_or("scheduler.reconcile"),
+                opt_str(payload, "cmd_suffix"),
+            ))
+        }
+        "proactive.finalize_poll_llm_response" => Ok(proactive::finalize_poll_llm_response(
+            opt_str_option(payload, "content"),
+            payload.get("usage").unwrap_or(&Value::Null),
+            opt_str_option(payload, "key").unwrap_or("act"),
+        )),
+        "proactive.finalize_proactive_poll" => Ok(proactive::finalize_proactive_poll(
+            req_str(payload, "task_id")?,
+            req_i64(payload, "user_id")?,
+            req_str(payload, "kind")?,
+            payload.get("reconcile_outcome").filter(|v| !v.is_null()),
+            opt_bool(payload, "llm_should_act", false),
+            opt_str(payload, "llm_reason"),
+            opt_i64(payload, "tokens_used", 0),
+            opt_str(payload, "status_snapshot"),
+            req_str(payload, "now_iso")?,
+            opt_i64(payload, "current_poll_count", 0),
+        )),
+        "proactive.finalize_proactive_execution" => Ok(proactive::finalize_proactive_execution(
+            req_str(payload, "task_id")?,
+            req_i64(payload, "user_id")?,
+            opt_str_option(payload, "exec_task_id"),
+            opt_str(payload, "reason"),
+            opt_i64(payload, "tokens_used", 0),
+            opt_str(payload, "status_snapshot"),
+            opt_str_option(payload, "tier").unwrap_or("llm"),
+            opt_i64(payload, "predicate_matched", -1),
+            opt_i64(payload, "llm_agreed", -1),
+            req_str(payload, "now_iso")?,
+            opt_i64(payload, "current_exec_count", 0),
+        )),
 
         // ── Config & Turn Dispatch ──
         "config.capture_continuation_policy" => Ok(config::capture_continuation_policy(
@@ -681,6 +771,24 @@ pub fn dispatch_op(op: &str, payload: &Value) -> Result<Value, RpcError> {
         ),
         "dispatch.classify_outcome" => Ok(config::classify_turn_outcome(
             payload.get("outcome").unwrap_or(&Value::Null),
+        )),
+        "config.prepare_swarm_settings" => config::prepare_swarm_settings(
+            payload.get("settings").unwrap_or(&Value::Null),
+            payload.get("tools_config").unwrap_or(&Value::Null),
+            payload.get("overrides").unwrap_or(&Value::Null),
+        )
+        .map_err(RpcError::value),
+        "dispatch.build_create_turn_request" => Ok(config::build_create_turn_request(
+            req_str(payload, "command_id")?,
+            payload.get("projection").unwrap_or(&Value::Null),
+            payload.get("task_config").unwrap_or(&Value::Null),
+            req_str(payload, "kind")?,
+            opt_str_option(payload, "input_actor").unwrap_or("human"),
+            opt_str_option(payload, "input_kind").unwrap_or("input"),
+            payload.get("parent_turn_id"),
+            opt_bool(payload, "require_parent_is_lane_tail", false),
+            opt_bool(payload, "require_parent_not_stopped", false),
+            opt_str(payload, "inject_mode"),
         )),
 
         // ── Manager ──
@@ -866,6 +974,88 @@ pub fn dispatch_op(op: &str, payload: &Value) -> Result<Value, RpcError> {
             Ok(manager::builtin_task_spec(req_str(payload, "key")?).unwrap_or(Value::Null))
         }
         "manager.service_task_metadata" => Ok(manager::service_task_metadata()),
+        "manager.prepare_ensure_keyed_task" => Ok(manager::prepare_ensure_keyed_task(
+            req_i64(payload, "owner_user_id")?,
+            req_str(payload, "system_key")?,
+            opt_str(payload, "name"),
+            req_str(payload, "schedule")?,
+            opt_str(payload, "command"),
+            req_str(payload, "task_type")?,
+            opt_str(payload, "description"),
+            opt_i64(payload, "max_runtime", 300),
+            opt_bool(payload, "enabled", true),
+            opt_bool(payload, "reconcile_enabled", false),
+            req_str(payload, "now_iso")?,
+            opt_str(payload, "cmd_suffix"),
+        )),
+        "manager.finalize_settle_execution" => manager::finalize_settle_execution(
+            req_i64(payload, "user_id")?,
+            payload.get("execution_task_id").unwrap_or(&Value::Null),
+            req_str(payload, "status")?,
+            req_str(payload, "now")?,
+            payload.get("lookup").unwrap_or(&Value::Null),
+            opt_str(payload, "cmd_suffix"),
+        )
+        .map_err(RpcError::value),
+        "manager.prepare_run_record" => manager::prepare_run_record(
+            payload.get("task").unwrap_or(&Value::Null),
+            opt_bool(payload, "success", false),
+            opt_str(payload, "result"),
+            req_str(payload, "now_text")?,
+        ),
+        "manager.filter_execution_log" => {
+            let entries = payload
+                .get("entries")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(json!(manager::filter_execution_log(
+                entries,
+                req_i64(payload, "user_id")?,
+                opt_str_option(payload, "task_id"),
+                opt_i64(payload, "limit", 20),
+            )))
+        }
+        "manager.task_principal_spec" => manager::task_principal_spec(
+            payload.get("task").unwrap_or(&Value::Null),
+            opt_str_option(payload, "system_scope"),
+            payload.get("process_tenant_id"),
+        ),
+        "manager.plan_task_execution" => {
+            let service_types: Vec<String> = payload
+                .get("service_task_types")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(manager::plan_task_execution(
+                req_str(payload, "task_type")?,
+                opt_str(payload, "task_id"),
+                opt_str(payload, "task_name"),
+                opt_bool(payload, "allow_code_exec", true),
+                opt_bool(payload, "backups_enabled", true),
+                opt_bool(payload, "optimizer_enabled", true),
+                opt_str_option(payload, "grant_workspace"),
+                opt_bool(payload, "workspace_exists", true),
+                &service_types,
+            ))
+        }
+        "manager.plan_run_task_now" => Ok(manager::plan_run_task_now(
+            payload.get("task").unwrap_or(&Value::Null),
+            opt_bool(payload, "detect_only", false),
+            req_str(payload, "now_iso")?,
+        )),
+        "manager.parse_stop_timeout" => {
+            let (secs, invalid) = manager::parse_stop_timeout(payload.get("timeout"));
+            Ok(json!({"seconds": secs, "invalid": invalid}))
+        }
+        "manager.bootstrap_plan" => Ok(json!(manager::bootstrap_plan(
+            opt_bool(payload, "has_owner", false),
+            opt_bool(payload, "backups_enabled", false),
+        ))),
 
         // ── Tool Definitions ──
         "tool_defs.all" => Ok(tool_defs::all_tool_definitions()),
@@ -1063,6 +1253,100 @@ pub fn dispatch_op(op: &str, payload: &Value) -> Result<Value, RpcError> {
             req_str(payload, "action")?,
             payload.get("arguments").unwrap_or(&Value::Null),
         ),
+        "executor.prepare_role_create" => {
+            let actor = payload
+                .get("actor")
+                .ok_or_else(|| RpcError::value("missing actor"))?;
+            let summary = ActorSummary {
+                role: opt_str(actor, "role").to_owned(),
+                conversation_id: opt_str(actor, "conversation_id").to_owned(),
+                task_id: opt_str(actor, "task_id").to_owned(),
+                turn_id: opt_str_option(actor, "turn_id").map(str::to_owned),
+                attempt_id: opt_str_option(actor, "attempt_id").map(str::to_owned),
+                project_path: opt_str_option(actor, "project_path").map(str::to_owned),
+                coordinator_id: opt_str_option(actor, "coordinator_id").map(str::to_owned),
+                binding_revision: actor.get("binding_revision").and_then(Value::as_i64),
+                assignment_id: opt_str_option(actor, "assignment_id").map(str::to_owned),
+                request_attempt_id: opt_str_option(actor, "request_attempt_id").map(str::to_owned),
+            };
+            executor::prepare_role_create(
+                req_i64(payload, "actor_owner")?,
+                &summary,
+                opt_bool(payload, "actor_code_execution", false),
+                payload.get("arguments").unwrap_or(&Value::Null),
+            )
+        }
+        "executor.format_role_manage_outcome" => {
+            let update_keys: Vec<String> = payload
+                .get("update_keys")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            executor::format_role_manage_outcome(
+                req_str(payload, "action")?,
+                req_str(payload, "task_id")?,
+                opt_bool(payload, "changed", false),
+                payload.get("run_success").and_then(Value::as_bool),
+                opt_str(payload, "run_result"),
+                &update_keys,
+            )
+        }
+        "executor.role_delegated_check_prior" => executor::role_delegated_check_prior(
+            req_str(payload, "task_id")?,
+            req_str(payload, "scope")?,
+            req_str(payload, "action")?,
+            payload.get("prior").filter(|v| !v.is_null()),
+        ),
+        "executor.format_role_delegated_outcome" => {
+            Ok(json!(executor::format_role_delegated_outcome(
+                req_str(payload, "kind")?,
+                req_str(payload, "task_id")?,
+                opt_str(payload, "action"),
+                opt_str(payload, "record_id"),
+            )?))
+        }
+        "executor.role_refusal_format" => Ok(executor::role_refusal_format(
+            opt_str_option(payload, "explicit_code"),
+            opt_bool(payload, "is_value_error", false),
+            opt_str(payload, "message"),
+        )),
+        "executor.validate_owner_tool" => Ok(executor::validate_owner_tool(
+            payload.get("fn_args").unwrap_or(&Value::Null),
+        )),
+        "executor.format_owner_manage_result" => {
+            let update_keys: Vec<String> = payload
+                .get("update_keys")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!(executor::format_owner_manage_result(
+                req_str(payload, "action")?,
+                opt_str(payload, "task_id"),
+                payload.get("run_success").and_then(Value::as_bool),
+                opt_str(payload, "run_result"),
+                opt_bool(payload, "changed", false),
+                &update_keys,
+            )))
+        }
+        "executor.prepare_await_action" => Ok(executor::prepare_await_action(
+            payload.get("fn_args").unwrap_or(&Value::Null),
+            opt_i64(payload, "max_wait_s", 60),
+        )),
+        "executor.format_await_outcome" => Ok(json!(executor::format_await_outcome(
+            req_str(payload, "kind")?,
+            opt_str(payload, "task_id"),
+            opt_i64(payload, "timeout", 60),
+            opt_str(payload, "snapshot"),
+            opt_i64(payload, "poll_wait_cap_s", 60),
+        ))),
 
         // ── Timer ──
         "timer.poll_system_prompt" => Ok(json!(timer::timer_poll_system_prompt())),
@@ -1200,6 +1484,94 @@ pub fn dispatch_op(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 entries
             )))
         }
+        "timer.prepare_status_transition" => timer::prepare_status_transition(
+            req_str(payload, "timer_id")?,
+            req_i64(payload, "user_id")?,
+            req_str(payload, "kind")?,
+            req_str(payload, "now_iso")?,
+            opt_str(payload, "cmd_suffix"),
+            opt_str(payload, "decision"),
+            opt_str(payload, "reason"),
+        ),
+        "timer.prepare_poll_context" => Ok(timer::prepare_poll_context(
+            payload.get("timer").unwrap_or(&Value::Null),
+        )),
+        "timer.extract_poll_round" => Ok(timer::extract_poll_round(
+            opt_str_option(payload, "content"),
+            payload.get("usage").unwrap_or(&Value::Null),
+        )),
+        "timer.prepare_poll_tool_exec" => Ok(timer::prepare_poll_tool_exec(
+            req_str(payload, "timer_id")?,
+            req_i64(payload, "owner_user_id")?,
+            opt_str(payload, "browser_client_id"),
+            req_str(payload, "fn_name")?,
+            opt_str(payload, "fn_args_preview"),
+        )),
+        "timer.prepare_continuation_dispatch" => Ok(timer::prepare_continuation_dispatch(
+            payload.get("timer").unwrap_or(&Value::Null),
+            req_str(payload, "now_iso")?,
+        )),
+        "timer.resolve_continuation_dispatch" => Ok(timer::resolve_continuation_dispatch(
+            req_str(payload, "timer_id")?,
+            req_i64(payload, "user_id")?,
+            req_str(payload, "disposition")?,
+            opt_str(payload, "agentic_task_id"),
+            req_str(payload, "now_iso")?,
+        )),
+        "timer.plan_poll_step" => Ok(timer::plan_poll_step(
+            payload.get("timer").unwrap_or(&Value::Null),
+            payload.get("max_polls_override").and_then(Value::as_i64),
+        )),
+        "timer.format_poll_exception" => {
+            Ok(timer::format_poll_exception(opt_str(payload, "error")))
+        }
+        "timer.validate_manage_tool" => Ok(timer::validate_manage_tool(
+            payload.get("fn_args").unwrap_or(&Value::Null),
+        )),
+        "timer.format_manage_outcome" => Ok(json!(timer::format_manage_outcome(
+            req_str(payload, "action")?,
+            opt_str(payload, "timer_id"),
+            payload.get("data").unwrap_or(&Value::Null),
+        ))),
+
+        // ── Process Runner & Manual Detect ──
+        "process_runner.prepare_run" => process_runner::prepare_run(
+            opt_bool(payload, "is_principal", false),
+            opt_str(payload, "principal_kind"),
+            opt_str(payload, "principal_subject_id"),
+            payload.get("owner_user_id"),
+            payload.get("tenant_id"),
+            opt_bool(payload, "has_scopes", false),
+            opt_i64(payload, "max_runtime", 1),
+            opt_str(payload, "job_id"),
+            opt_str(payload, "job_type"),
+        ),
+        "process_runner.build_outcome" => process_runner::build_outcome(
+            req_str(payload, "kind")?,
+            payload.get("returncode").and_then(Value::as_i64),
+            opt_str(payload, "stdout"),
+            opt_str(payload, "stderr"),
+            opt_i64(payload, "timeout_seconds", 1),
+            payload
+                .get("elapsed_s")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            payload.get("finished_base").unwrap_or(&Value::Null),
+        ),
+        "manual_detect.validate_primary" => {
+            Ok(json!(process_runner::manual_detect_validate_primary(
+                opt_bool(payload, "is_admission", false),
+                opt_str(payload, "mode"),
+                payload.get("owner_user_id").and_then(Value::as_i64),
+                opt_i64(payload, "personal_user_id", 1),
+                opt_bool(payload, "has_tenant", false),
+            )))
+        }
+        "manual_detect.format_result" => Ok(process_runner::manual_detect_format_result(
+            payload.get("success").and_then(Value::as_bool),
+            opt_str(payload, "result"),
+            opt_i64(payload, "max_chars", 4096).max(0) as usize,
+        )),
 
         _ => Err(RpcError::value(format!(
             "unknown tofu-scheduler operation: '{op}'"

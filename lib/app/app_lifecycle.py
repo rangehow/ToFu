@@ -1,61 +1,67 @@
-"""Quart lifespan and request-child ownership; HTTP classes load only on demand."""
-
+"""Quart lifespan and request-child ownership backed by Rust transition policy."""
 from __future__ import annotations
 
 import asyncio
-import inspect
-from functools import lru_cache
-import time
 from collections.abc import Callable
+from functools import lru_cache
+import inspect
+import time
 from typing import Any
 
+from lib.server_boot._tail_bridge import call as _tail_call
 
 LifecycleHandler = Callable[[], Any]
+_TUPLE_FIELDS = ('startup_handlers', 'shutdown_handlers', 'startup_completed', 'shutdown_completed')
+
+
+def _apply_patch(state: dict[str, Any], patch: dict[str, Any]) -> None:
+    for k, v in patch.items():
+        if k in _TUPLE_FIELDS and isinstance(v, list):
+            state[k] = tuple(v)
+        elif k == 'shutdown_errors' and isinstance(v, list):
+            state[k] = tuple(tuple(pair) for pair in v)
+        else:
+            state[k] = v
+
+
+def _step(state: dict[str, Any], action: str, **extra: Any) -> dict[str, Any]:
+    snap = {
+        k: ([list(x) for x in v] if k == 'shutdown_errors' else list(v)) if isinstance(v, tuple) else v
+        for k, v in state.items() if k != 'loop'
+    }
+    res = _tail_call('app.lifecycle_transition', {'action': action, 'state': snap, **extra})
+    if res.get('patch'):
+        _apply_patch(state, res['patch'])
+    return res
+
+
+def _reg_payload(existing: list[str], handler: LifecycleHandler, name: str | None) -> dict[str, Any]:
+    return {
+        'existing': existing, 'name': name, 'module': getattr(handler, '__module__', ''),
+        'qualname': getattr(handler, '__qualname__', ''), 'repr': repr(handler),
+    }
 
 
 def _handler_name(handler: LifecycleHandler, name: str | None) -> str:
-    if name:
-        return name
-    module = getattr(handler, '__module__', '')
-    qualname = getattr(handler, '__qualname__', repr(handler))
-    return f'{module}.{qualname}'.lstrip('.')
+    return _tail_call('app.lifecycle_register_handler', _reg_payload([], handler, name))['resolved_name']
 
 
-def _add_handler(
-    app: Any,
-    phase: str,
-    handler: LifecycleHandler,
-    *,
-    name: str | None = None,
-) -> bool:
+def _add_handler(app: Any, phase: str, handler: LifecycleHandler, *, name: str | None = None) -> bool:
     register_app_lifecycle(app)
     handlers = app.extensions[f'tofu_{phase}_handlers']
-    resolved_name = _handler_name(handler, name)
-    if any(existing_name == resolved_name for existing_name, _ in handlers):
+    res = _tail_call('app.lifecycle_register_handler', _reg_payload([n for n, _ in handlers], handler, name))
+    if not res['added']:
         return False
-    handlers.append((resolved_name, handler))
-    app.extensions['tofu_lifecycle'][f'{phase}_handlers'] = tuple(
-        item_name for item_name, _ in handlers)
+    handlers.append((res['resolved_name'], handler))
+    app.extensions['tofu_lifecycle'][f'{phase}_handlers'] = tuple(res['names'])
     return True
 
 
-def add_startup_handler(
-    app: Any,
-    handler: LifecycleHandler,
-    *,
-    name: str | None = None,
-) -> bool:
-    """Register application-owned startup work on Quart's serving loop."""
+def add_startup_handler(app: Any, handler: LifecycleHandler, *, name: str | None = None) -> bool:
     return _add_handler(app, 'startup', handler, name=name)
 
 
-def add_shutdown_handler(
-    app: Any,
-    handler: LifecycleHandler,
-    *,
-    name: str | None = None,
-) -> bool:
-    """Register cleanup work run by Quart before its serving loop closes."""
+def add_shutdown_handler(app: Any, handler: LifecycleHandler, *, name: str | None = None) -> bool:
     return _add_handler(app, 'shutdown', handler, name=name)
 
 
@@ -66,114 +72,83 @@ async def _invoke(handler: LifecycleHandler) -> None:
 
 
 def register_app_lifecycle(app: Any) -> None:
-    """Install idempotent startup/shutdown hooks and expose lifecycle state."""
-    extensions = app.extensions
-    if extensions.get('tofu_lifecycle_registered'):
+    ext = app.extensions
+    if ext.get('tofu_lifecycle_registered'):
         return
-    state = {
-        'status': 'created',
-        'started_at': None,
-        'stopped_at': None,
-        'loop': None,
-        'current_handler': None,
-        'startup_handlers': (),
-        'shutdown_handlers': (),
-        'startup_completed': (),
-        'shutdown_completed': (),
-        'shutdown_errors': (),
-        'shutdown_ran': False,
-    }
-    extensions['tofu_lifecycle_registered'] = True
-    extensions['tofu_lifecycle'] = state
-    extensions['tofu_startup_handlers'] = []
-    extensions['tofu_shutdown_handlers'] = []
+    state: dict[str, Any] = {'loop': None}
+    _apply_patch(state, _tail_call('app.lifecycle_init_state', {}))
+    ext.update(tofu_lifecycle_registered=True, tofu_lifecycle=state,
+               tofu_startup_handlers=[], tofu_shutdown_handlers=[])
 
-    async def _run_shutdown_handlers(*, final_status: str) -> BaseException | None:
-        if state['shutdown_ran']:
+    async def _run_shutdown(*, final_status: str) -> BaseException | None:
+        handlers = tuple(ext['tofu_shutdown_handlers'])
+        begin = _step(state, 'shutdown_begin', handler_count=len(handlers))
+        if begin['skip']:
             return None
-        state['shutdown_ran'] = True
-        completed = []
-        errors = []
         first_error = None
-        state['status'] = 'stopping'
-        for name, handler in reversed(
-                tuple(extensions['tofu_shutdown_handlers'])):
+        for idx in begin['order']:
+            name, handler = handlers[idx]
             state['current_handler'] = name
             try:
                 await _invoke(handler)
-                completed.append(name)
-                state['shutdown_completed'] = tuple(completed)
+                _step(state, 'shutdown_step_ok', name=name)
             except BaseException as exc:
-                errors.append((name, repr(exc)))
-                state['shutdown_errors'] = tuple(errors)
-                if first_error is None:
-                    first_error = exc
-        state.update(status=final_status, stopped_at=time.time(), loop=None,
-                     current_handler=None)
+                _step(state, 'shutdown_step_fail', name=name, error_repr=repr(exc))
+                first_error = first_error or exc
+        _step(state, 'shutdown_finish', final_status=final_status, now=time.time())
+        state['loop'] = None
         return first_error
 
     @app.before_serving
     async def _tofu_startup() -> None:
-        if state['status'] == 'serving':
+        if _step(state, 'startup_begin', now=time.time())['skip']:
             return
-        completed = []
-        state.update(status='starting', started_at=time.time(), stopped_at=None,
-                     loop=asyncio.get_running_loop(), current_handler=None,
-                     startup_completed=(), shutdown_ran=False, shutdown_completed=(),
-                     shutdown_errors=())
+        state['loop'] = asyncio.get_running_loop()
         try:
-            for name, handler in tuple(extensions['tofu_startup_handlers']):
+            for name, handler in tuple(ext['tofu_startup_handlers']):
                 state['current_handler'] = name
                 await _invoke(handler)
-                completed.append(name)
-                state['startup_completed'] = tuple(completed)
+                _step(state, 'startup_step_ok', name=name)
         except BaseException:
-            state.update(status='startup_failed', current_handler=None)
-            # Quart does not invoke after_serving when startup itself fails.
-            # Roll back every registered owner now; all shutdown handlers are
-            # required to be idempotent and may safely observe partial start.
-            # Preserve the startup exception even if cleanup also fails.
-            await _run_shutdown_handlers(final_status='startup_failed')
+            _step(state, 'startup_fail')
+            await _run_shutdown(final_status='startup_failed')
             raise
-        state.update(status='serving', current_handler=None)
+        _step(state, 'startup_finish')
 
     @app.after_serving
     async def _tofu_shutdown() -> None:
-        first_error = await _run_shutdown_handlers(final_status='stopped')
-        if first_error is not None:
-            raise first_error
+        if (err := await _run_shutdown(final_status='stopped')) is not None:
+            raise err
 
 
-__all__ = [
-    'add_shutdown_handler',
-    'add_startup_handler',
-    'register_app_lifecycle',
-]
+__all__ = ['add_shutdown_handler', 'add_startup_handler', 'register_app_lifecycle']
 
 
 @lru_cache(maxsize=1)
 def owned_asgi_http_connection_class():
-    """Build the shared HTTP adapter without loading Quart for embedded callers."""
     from quart.asgi import ASGIHTTPConnection
 
     class PeerDisconnected(ConnectionResetError):
-        """A reset raised by the ASGI send port, rather than application work."""
+        pass
+
+    def _tag(o: Any) -> str:
+        if isinstance(o, PeerDisconnected):
+            return 'peer_disconnected'
+        if isinstance(o, asyncio.CancelledError):
+            return 'cancelled'
+        return 'error' if isinstance(o, BaseException) else 'ok'
 
     class OwnedHTTPConnection(ASGIHTTPConnection):
-        """A request always joins its receiver/handler, including parent cancellation."""
-
         async def handle_messages(self, request_value, receive):
             while True:
-                message = await receive()
-                if message['type'] == 'http.request':
+                msg = await receive()
+                if msg['type'] == 'http.request':
                     append_async = getattr(request_value.body, 'append_async', None)
-                    if append_async is None:
-                        request_value.body.append(message.get('body', b''))
-                    else:
-                        await append_async(message.get('body', b''))
-                    if not message.get('more_body', False):
+                    chunk = msg.get('body', b'')
+                    await append_async(chunk) if append_async is not None else request_value.body.append(chunk)
+                    if not msg.get('more_body', False):
                         request_value.body.set_complete()
-                elif message['type'] == 'http.disconnect':
+                elif msg['type'] == 'http.disconnect':
                     return
 
         async def __call__(self, receive, send):
@@ -183,58 +158,48 @@ def owned_asgi_http_connection_class():
                 except (ConnectionResetError, BrokenPipeError) as error:
                     raise PeerDisconnected(str(error)) from error
 
-            request_value = self._create_request_from_scope(send_to_peer)
-            configure_hint = getattr(getattr(request_value, "body", None), "configure_memory_hint", None)
-            if configure_hint is not None:
-                configure_hint(self.app.extensions.get("tofu_http_body_memory_hint", 64*1024))
-            if hasattr(getattr(request_value, "body", None), "transport_owned"):
-                request_value.body.transport_owned = True
-            owned_tasks = []
+            req = self._create_request_from_scope(send_to_peer)
+            body = getattr(req, 'body', None)
+            if (hint := getattr(body, 'configure_memory_hint', None)) is not None:
+                hint(self.app.extensions.get('tofu_http_body_memory_hint', 64 * 1024))
+            if hasattr(body, 'transport_owned'):
+                body.transport_owned = True
+            tasks: list[asyncio.Future] = []
 
-            def spawn(coroutine):
+            def spawn(coro):
                 try:
-                    task = asyncio.ensure_future(coroutine)
+                    task = asyncio.ensure_future(coro)
                 except BaseException:
-                    coroutine.close()
+                    coro.close()
                     raise
-                owned_tasks.append(task)
+                tasks.append(task)
                 return task
 
             try:
-                spawn(self.handle_messages(request_value, receive))
-                spawn(self.handle_request(request_value, send_to_peer))
-                _, pending = await asyncio.wait(
-                    owned_tasks, return_when=asyncio.FIRST_COMPLETED)
-                for task in pending:
-                    task.cancel()
-                outcomes = await asyncio.gather(*owned_tasks, return_exceptions=True)
-                for outcome in outcomes:
-                    if isinstance(outcome, PeerDisconnected):
-                        self.app.logger.debug('HTTP peer disconnected during response send')
-                    elif isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
-                        raise outcome
+                spawn(self.handle_messages(req, receive))
+                spawn(self.handle_request(req, send_to_peer))
+                _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for t in pending:
+                    t.cancel()
+                outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+                plan = _tail_call('app.asgi_classify_outcomes', {'outcomes': [_tag(o) for o in outcomes], 'cleanup': False})
+                for _ in range(plan['debug_count']):
+                    self.app.logger.debug('HTTP peer disconnected during response send')
+                if plan['reraise_index'] is not None:
+                    raise outcomes[plan['reraise_index']]
             finally:
-                unfinished = [task for task in owned_tasks if not task.done()]
-                for task in unfinished:
-                    task.cancel()
-                if unfinished:
+                if unfinished := [t for t in tasks if not t.done()]:
+                    for t in unfinished:
+                        t.cancel()
                     outcomes = await asyncio.gather(*unfinished, return_exceptions=True)
-                    for outcome in outcomes:
-                        if isinstance(outcome, PeerDisconnected):
-                            # Shutdown aborts transports before cancelling requests;
-                            # a final frame then finds the peer already gone.
-                            self.app.logger.debug('HTTP peer disconnected during response send')
-                        elif isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
-                            self.app.logger.error('HTTP child cleanup failed',
-                                exc_info=(type(outcome), outcome, outcome.__traceback__))
-
-                body = getattr(request_value, "body", None)
-                close_async = getattr(body, "close_async", None)
-                if close_async is not None:
+                    plan = _tail_call('app.asgi_classify_outcomes', {'outcomes': [_tag(o) for o in outcomes], 'cleanup': True})
+                    for _ in range(plan['debug_count']):
+                        self.app.logger.debug('HTTP peer disconnected during response send')
+                    for i in plan['error_indices']:
+                        self.app.logger.error('HTTP child cleanup failed', exc_info=(type(outcomes[i]), outcomes[i], outcomes[i].__traceback__))
+                if (close_async := getattr(body, 'close_async', None)) is not None:
                     await close_async()
-                else:
-                    close_body = getattr(body, "close", None)
-                    if close_body is not None:
-                        close_body()
+                elif (close_body := getattr(body, 'close', None)) is not None:
+                    close_body()
 
     return OwnedHTTPConnection

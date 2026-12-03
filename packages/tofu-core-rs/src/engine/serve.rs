@@ -36,10 +36,18 @@ use tofu_storage_client::{Cancellation, ClientConfig, StorageV2Client};
 use crate::wire::Protocol;
 
 use super::cancel::CancelToken;
-use super::ports::{DurableStore, EventSink, StoreError};
-use super::provider_routing::{RouteLookup, StorageProviderResolver};
+use super::context::{
+    estimate_tool_schemas_tokens, ArtifactOffloadPort, ContextBudgetConfig,
+    DEFAULT_MAX_INLINE_TOOL_CHARS,
+};
+use super::cost::TurnUsageTotals;
+use super::oauth::{OAuthTokenManager, RustlsOAuthRefreshTransport};
+use super::ports::{ApprovalDecision, ApprovalGatePort, DurableStore, EventSink, StoreError};
+use super::provider_adapters::ProviderVendor;
+use super::provider_routing::{RouteLookup, SecretKeySource, StorageProviderResolver};
 use super::provider_wire::{
-    HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
+    HttpStreamingTransport, ProviderCircuitBreaker, ResilientStreamingProvider, RetryBackoffConfig,
+    WireEndpointTarget,
 };
 use super::recovery::{
     parse_checkpoint_messages, retire_dead_source_attempt, verify_and_adopt_checkpoint,
@@ -48,11 +56,11 @@ use super::recovery::{
 };
 use super::redaction::SettlementRedactor;
 use super::resident::{
-    ActiveTurnRegistration, ActiveTurnRegistry, CommandControlServer, ResidentControlHandler,
-    RetainedSourceFingerprint, FORMAT as CONTROL_FORMAT,
+    ActiveTurnRegistration, ActiveTurnRegistry, CommandControlServer, PendingHumanGateRegistry,
+    ResidentControlHandler, RetainedSourceFingerprint, FORMAT as CONTROL_FORMAT,
 };
 use super::session::{
-    run, run_with_content, Ports, SessionConfig, SessionOutcome, AUTO_TURN_RETRY_MAX,
+    run_with_runtime, Ports, RuntimeOptions, SessionConfig, SessionOutcome, AUTO_TURN_RETRY_MAX,
 };
 use super::storage_v2::{
     claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,
@@ -62,9 +70,10 @@ use super::storage_v2::{
     StorageV2DurableStore, WorkerClaim,
 };
 use super::tools::{
-    McpHostClient, ProductionToolPort, SearchCliClient, SearchProviderKind, WebToolConfig,
+    DomainCliPool, McpHostClient, ProductionToolPort, PyHostClient, PyHostClientConfig,
+    SearchCliClient, SearchProviderKind, WebToolConfig, ARTIFACT_NAMESPACE,
 };
-use super::types::{Message, Role};
+use super::types::{Message, Role, ToolCall};
 
 /// Contract format for `tofu-manager` execution host state files (`--state-file`).
 pub const EXECUTION_SERVICE_FORMAT: &str = "tofu.execution-service/v1";
@@ -93,6 +102,10 @@ pub struct ServeConfig {
     pub mcp_host_bin: Option<PathBuf>,
     pub search_cli_bin: Option<PathBuf>,
     pub search_endpoint: Option<String>,
+    pub pyhost_bin: Option<PathBuf>,
+    pub pyhost_worker: Option<PathBuf>,
+    pub pyhost_python: Option<PathBuf>,
+    pub allow_plugins: Vec<String>,
     pub worker_id: Option<String>,
     pub service_id: Option<String>,
     pub manager_pid: Option<u32>,
@@ -805,6 +818,7 @@ struct ProjectionAccumulator {
     content: String,
     thinking: String,
     tool_rounds: Vec<Value>,
+    usage: TurnUsageTotals,
 }
 
 impl LiveProjection {
@@ -822,6 +836,7 @@ impl LiveProjection {
                 content: initial_content,
                 thinking: initial_thinking,
                 tool_rounds: initial_tool_rounds,
+                usage: TurnUsageTotals::default(),
             }),
         }
     }
@@ -860,14 +875,24 @@ impl StorageProjection for LiveProjection {
                     }));
                 }
             }
+            Some("round_usage") => {
+                let round_num = event.get("roundNum").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let model = event.get("model").and_then(Value::as_str).unwrap_or("");
+                let tag = event.get("tag").and_then(Value::as_str).unwrap_or("R1");
+                if let Some(raw_usage) = event.get("usage") {
+                    let _ = guard.usage.record_round(round_num, model, tag, raw_usage);
+                }
+            }
             _ => {}
         }
         let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
         let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
+        let usage_json = guard.usage.to_projection_json();
         let projection = json!({
             "content": guard.content,
             "thinking": guard.thinking,
             "toolRounds": guard.tool_rounds,
+            "usage": usage_json,
         })
         .as_object()
         .unwrap()
@@ -886,6 +911,7 @@ impl StorageProjection for LiveProjection {
             let mut settlement_map = Map::new();
             settlement_map.insert("outcome".into(), Value::from(status));
             settlement_map.insert("finishReason".into(), finish_reason);
+            settlement_map.insert("usage".into(), guard.usage.to_projection_json());
             if status == "interrupted" {
                 settlement_map.insert("cause".into(), json!("server_restart"));
                 settlement_map.insert(
@@ -935,9 +961,185 @@ impl SteerRequeue for NoopRequeue {
     }
 }
 
-struct NullSink;
-impl EventSink for NullSink {
-    fn publish(&self, _event: &Value) {}
+const CONVERSATION_WAKE_NAMESPACE: &str = "conversation_wake_v1";
+
+/// Publishes best-effort owner-scoped conversation wake notifications into
+/// `tofu-db` on milestone & terminal Turn events so SSE/push mirrors wake
+/// promptly without ever blocking or failing Turn settlement.
+struct ConversationWakeSink {
+    client: Arc<StorageV2Client>,
+    owner_user_id: u64,
+    conversation_id: String,
+    task_id: String,
+    attempt_id: String,
+    wake_seq: AtomicU64,
+}
+
+impl ConversationWakeSink {
+    fn new(
+        client: Arc<StorageV2Client>,
+        owner_user_id: u64,
+        conversation_id: impl Into<String>,
+        task_id: impl Into<String>,
+        attempt_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            client,
+            owner_user_id,
+            conversation_id: conversation_id.into(),
+            task_id: task_id.into(),
+            attempt_id: attempt_id.into(),
+            wake_seq: AtomicU64::new(1),
+        }
+    }
+}
+
+impl EventSink for ConversationWakeSink {
+    fn publish(&self, event: &Value) {
+        let Some(ev_type) = event.get("type").and_then(Value::as_str) else {
+            return;
+        };
+        if !matches!(
+            ev_type,
+            "done"
+                | "aborted"
+                | "error"
+                | "human_guidance_request"
+                | "approval_required"
+                | "compaction_done"
+                | "tool_complete"
+                | "round_usage"
+        ) {
+            return;
+        }
+        let seq = self.wake_seq.fetch_add(1, Ordering::Relaxed);
+        let now_ms = now_unix_ms();
+        let payload = json!({
+            "namespace": CONVERSATION_WAKE_NAMESPACE,
+            "key": self.conversation_id,
+            "value": {
+                "owner_user_id": self.owner_user_id,
+                "conversation_id": self.conversation_id,
+                "task_id": self.task_id,
+                "attempt_id": self.attempt_id,
+                "event_type": ev_type,
+                "seq": event.get("seq").cloned().unwrap_or(Value::Null),
+                "updated_at_ms": now_ms,
+            },
+        });
+        let cmd_id = format!("conv-wake:{}:{seq}", self.attempt_id);
+        let _ = self
+            .client
+            .command("record.put", payload.as_object(), Some(&cmd_id), None);
+    }
+}
+
+/// Offloads oversized tool outputs directly to owner-scoped `subagent_artifact_v1`
+/// records readable via `read_artifact`.
+struct StorageArtifactOffloader {
+    client: Arc<StorageV2Client>,
+    owner_user_id: u64,
+    conversation_id: String,
+    attempt_id: String,
+    seq: AtomicU64,
+}
+
+impl ArtifactOffloadPort for StorageArtifactOffloader {
+    fn offload_tool_result(
+        &self,
+        tool_call_id: &str,
+        tool_name: &str,
+        content: &str,
+    ) -> Result<String, String> {
+        let idx = self.seq.fetch_add(1, Ordering::Relaxed);
+        let artifact_key = format!("tool-{tool_name}-{tool_call_id}-{idx}");
+        let scope = if self.conversation_id.is_empty() {
+            "global"
+        } else {
+            &self.conversation_id
+        };
+        let storage_key = format!("{scope}:{artifact_key}");
+        let payload = json!({
+            "namespace": ARTIFACT_NAMESPACE,
+            "key": storage_key,
+            "value": {
+                "key": artifact_key,
+                "owner_user_id": self.owner_user_id,
+                "conversation_id": self.conversation_id,
+                "tool_name": tool_name,
+                "tool_call_id": tool_call_id,
+                "content": content,
+                "tags": ["tool_offload", tool_name],
+                "updated_at_ms": now_unix_ms(),
+            },
+        });
+        let cmd_id = format!("artifact-offload:{}:{idx}", self.attempt_id);
+        self.client
+            .command("record.put", payload.as_object(), Some(&cmd_id), None)
+            .map_err(|err| err.message)?;
+        Ok(artifact_key)
+    }
+}
+
+/// Interactive human-approval gate backed by `PendingHumanGateRegistry` and
+/// `ActiveTurnRegistry` (`command_control_v1` `guidance_answer`).
+struct ResidentApprovalGate {
+    require_tools: HashSet<String>,
+    owner_user_id: u64,
+    task_id: String,
+    registry: Arc<ActiveTurnRegistry>,
+    human_gates: Arc<PendingHumanGateRegistry>,
+}
+
+impl ApprovalGatePort for ResidentApprovalGate {
+    fn requires_approval(&self, call: &ToolCall) -> bool {
+        self.require_tools.contains("*") || self.require_tools.contains(&call.name)
+    }
+
+    fn await_approval(
+        &self,
+        guidance_id: &str,
+        call: &ToolCall,
+        cancel: &CancelToken,
+    ) -> ApprovalDecision {
+        let waiter = self.human_gates.open_gate(self.owner_user_id, guidance_id);
+        self.registry.set_status(&self.task_id, "waiting_human");
+        let answer = loop {
+            if cancel.is_cancelled() {
+                break None;
+            }
+            if let Some(direct) = self
+                .registry
+                .drain_guidance_answers(&self.task_id)
+                .into_iter()
+                .next()
+            {
+                break Some(direct);
+            }
+            if let Some(ans) = waiter.wait_timeout(Duration::from_millis(50)) {
+                break Some(ans);
+            }
+        };
+        self.registry.set_status(&self.task_id, "running");
+        match answer {
+            None => ApprovalDecision::Cancelled,
+            Some(resp) => {
+                let norm = resp.trim().to_ascii_lowercase();
+                if matches!(
+                    norm.as_str(),
+                    "approve" | "approved" | "yes" | "y" | "allow" | "ok" | "true"
+                ) {
+                    ApprovalDecision::Approved
+                } else {
+                    ApprovalDecision::Denied(format!(
+                        "human denied approval for tool {:?}: {}",
+                        call.name,
+                        resp.trim()
+                    ))
+                }
+            }
+        }
+    }
 }
 
 /// Bridges `StorageV2DurableStore` with live steers enqueued over
@@ -975,6 +1177,10 @@ impl DurableStore for ResidentDurableStore {
 
     fn save_checkpoint(&self, checkpoint: &Value) -> Result<(), StoreError> {
         self.inner.save_checkpoint(checkpoint)
+    }
+
+    fn save_compaction_archive(&self, archive: &Value) -> Result<(), StoreError> {
+        self.inner.save_compaction_archive(archive)
     }
 
     fn record_events(&self, events: &[Value]) -> Result<(), StoreError> {
@@ -1153,11 +1359,16 @@ struct ServeContext {
     provider_base_url: Option<String>,
     worker_id: String,
     registry: Arc<ActiveTurnRegistry>,
+    human_gates: Arc<PendingHumanGateRegistry>,
     transport: Arc<HttpStreamingTransport>,
+    circuit_breaker: Arc<ProviderCircuitBreaker>,
+    oauth_manager: Arc<OAuthTokenManager>,
     redactor: Arc<dyn SettlementRedactor>,
     mcp_client: Option<Arc<McpHostClient>>,
     web_config: WebToolConfig,
     search_cli: Option<Arc<SearchCliClient>>,
+    domain_cli: Arc<DomainCliPool>,
+    pyhost: Option<Arc<PyHostClient>>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -1393,12 +1604,23 @@ fn build_provider_from_config(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let vendor = attempt_config
+            .get("vendor")
+            .or_else(|| attempt_config.get("providerVendor"))
+            .and_then(Value::as_str)
+            .map(|v| ProviderVendor::detect(v, protocol_name, &base_url))
+            .unwrap_or_else(|| ProviderVendor::detect("", protocol_name, &base_url));
+        let default_headers: Vec<(String, String)> = vendor
+            .default_headers()
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
         let make_target = |m: &str| WireEndpointTarget {
             wire_model_id: m.to_owned(),
             base_url: base_url.clone(),
             api_key: api_key.clone(),
             protocol,
-            extra_headers: Vec::new(),
+            extra_headers: default_headers.clone(),
             inference_profile: None,
             max_tokens: default_max_tokens,
         };
@@ -1408,14 +1630,17 @@ fn build_provider_from_config(
         }
     } else {
         // Production storage-backed resolution from owner's `tofu.model-routing/v2`,
-        // retaining ALL ranked authorized endpoints for transient 429/5xx failover.
+        // supporting per-owner Fernet API keys, auto-refreshed OAuth tokens,
+        // vendor adaptations, and retaining ALL ranked authorized endpoints for
+        // circuit-breaker & transient 429/5xx failover.
         let config_dir = if ctx.data_root.join("config").is_dir() {
             ctx.data_root.join("config")
         } else {
             ctx.data_root.clone()
         };
         let resolver =
-            StorageProviderResolver::for_storage_client(Arc::clone(&ctx.client), config_dir);
+            StorageProviderResolver::for_storage_client(Arc::clone(&ctx.client), config_dir)
+                .with_oauth_manager(Arc::clone(&ctx.oauth_manager));
         let primary_lookup = build_lookup_from_config(ctx.owner_user_id, attempt_config, model);
         let resolved_list = resolver
             .resolve_all(&primary_lookup)
@@ -1427,16 +1652,12 @@ fn build_provider_from_config(
             .filter(|&n| n > 0);
         let primary_targets: Vec<WireEndpointTarget> = resolved_list
             .into_iter()
-            .map(|resolved| WireEndpointTarget {
-                wire_model_id: resolved.wire_model_id,
-                base_url: resolved.base_url,
-                api_key: resolved.api_key,
-                protocol: resolved.dialect.to_protocol(),
-                extra_headers: resolved.extra_headers,
-                inference_profile: resolved.inference_profile,
-                max_tokens: config_max
-                    .or(resolved.max_output_tokens)
-                    .unwrap_or(default_max_tokens),
+            .map(|resolved| {
+                let mut target = WireEndpointTarget::from_resolved(resolved, default_max_tokens);
+                if let Some(max_t) = config_max {
+                    target.max_tokens = max_t;
+                }
+                target
             })
             .collect();
         routes.insert(model.to_owned(), primary_targets);
@@ -1445,14 +1666,8 @@ fn build_provider_from_config(
             if let Ok(fb_list) = resolver.resolve_all(&fb_lookup) {
                 let fb_targets: Vec<WireEndpointTarget> = fb_list
                     .into_iter()
-                    .map(|fb_resolved| WireEndpointTarget {
-                        wire_model_id: fb_resolved.wire_model_id,
-                        base_url: fb_resolved.base_url,
-                        api_key: fb_resolved.api_key,
-                        protocol: fb_resolved.dialect.to_protocol(),
-                        extra_headers: fb_resolved.extra_headers,
-                        inference_profile: fb_resolved.inference_profile,
-                        max_tokens: fb_resolved.max_output_tokens.unwrap_or(default_max_tokens),
+                    .map(|fb_resolved| {
+                        WireEndpointTarget::from_resolved(fb_resolved, default_max_tokens)
                     })
                     .collect();
                 if !fb_targets.is_empty() {
@@ -1473,6 +1688,7 @@ fn build_provider_from_config(
         working_dir: ctx.data_root.to_string_lossy().into_owned(),
         trace_id: format!("resident-{attempt_id}"),
         sleep_fn: None,
+        circuit_breaker: Some(Arc::clone(&ctx.circuit_breaker)),
     })
 }
 
@@ -1941,15 +2157,107 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         turn_web_cfg.allow_private_ips = allow_private;
     }
 
+    let workspace_dir = attempt_config
+        .get("workspace")
+        .or_else(|| attempt_config.get("workingDir"))
+        .or_else(|| attempt_config.get("working_dir"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx.data_root.clone());
+
     let tools = ProductionToolPort::new(
-        ctx.data_root.clone(),
+        workspace_dir,
         ctx.owner_user_id,
         task_id,
         Some(Arc::clone(&ctx.registry)),
         ctx.mcp_client.clone(),
     )
     .with_storage(Arc::clone(&ctx.client), conversation_id)
-    .with_web(turn_web_cfg, ctx.search_cli.clone());
+    .with_web(turn_web_cfg, ctx.search_cli.clone())
+    .with_domain_cli(Arc::clone(&ctx.domain_cli))
+    .with_pyhost(ctx.pyhost.clone())
+    .with_human_gates(Arc::clone(&ctx.human_gates));
+
+    let offloader = StorageArtifactOffloader {
+        client: Arc::clone(&ctx.client),
+        owner_user_id: ctx.owner_user_id,
+        conversation_id: conversation_id.to_owned(),
+        attempt_id: attempt_id.to_owned(),
+        seq: AtomicU64::new(1),
+    };
+    let wake_sink = ConversationWakeSink::new(
+        Arc::clone(&ctx.client),
+        ctx.owner_user_id,
+        conversation_id,
+        task_id,
+        attempt_id,
+    );
+
+    let max_output_tokens = attempt_config
+        .get("maxTokens")
+        .or_else(|| attempt_config.get("max_tokens"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .unwrap_or(4096);
+    let max_inline_tool_chars = attempt_config
+        .get("maxInlineToolChars")
+        .or_else(|| attempt_config.get("max_inline_tool_chars"))
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(DEFAULT_MAX_INLINE_TOOL_CHARS);
+    let context_budget = attempt_config
+        .get("contextWindow")
+        .or_else(|| attempt_config.get("context_window"))
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0)
+        .map(|window| {
+            let mut cfg = ContextBudgetConfig::new(conversation_id, window, max_output_tokens);
+            cfg.tool_schema_tokens = estimate_tool_schemas_tokens(
+                attempt_config
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice),
+            );
+            cfg.max_inline_tool_chars = max_inline_tool_chars;
+            cfg
+        });
+
+    let approval_tools: HashSet<String> = attempt_config
+        .get("requireApprovalTools")
+        .or_else(|| attempt_config.get("require_approval_tools"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let approval_gate = (!approval_tools.is_empty()).then(|| ResidentApprovalGate {
+        require_tools: approval_tools,
+        owner_user_id: ctx.owner_user_id,
+        task_id: task_id.to_owned(),
+        registry: Arc::clone(&ctx.registry),
+        human_gates: Arc::clone(&ctx.human_gates),
+    });
+
+    let enable_streaming_tool_exec = attempt_config
+        .get("streamingToolExec")
+        .or_else(|| attempt_config.get("streaming_tool_exec"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let runtime_opts = RuntimeOptions {
+        context_budget,
+        artifact_offloader: Some(&offloader),
+        enable_tool_input_repair: true,
+        tool_schemas: Some(&tools.tool_schemas),
+        enable_streaming_tool_exec,
+        emit_round_usage: true,
+        approval_gate: approval_gate.as_ref().map(|g| g as &dyn ApprovalGatePort),
+    };
+
     let pause_cancel = cancel.clone();
     let pause = move |seconds: f64| {
         if seconds <= 0.0 || pause_cancel.is_cancelled() {
@@ -2058,7 +2366,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                                 resumed_accepted_model: Some(model),
                                 auto_turn_retry_max,
                             };
-                            Ok(run_with_content(
+                            Ok(run_with_runtime(
                                 &session_cfg,
                                 adopted.messages,
                                 adopted.committed_content,
@@ -2066,10 +2374,11 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                                     provider: &provider,
                                     tools: &tools,
                                     store: &store,
-                                    sink: &NullSink,
+                                    sink: &wake_sink,
                                     redactor: ctx.redactor.as_ref(),
                                     pause: &pause,
                                 },
+                                &runtime_opts,
                                 &cancel,
                             ))
                         }
@@ -2130,17 +2439,19 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                                     resumed_accepted_model: None,
                                     auto_turn_retry_max,
                                 };
-                                Ok(run(
+                                Ok(run_with_runtime(
                                     &session_cfg,
                                     messages,
+                                    String::new(),
                                     &Ports {
                                         provider: &provider,
                                         tools: &tools,
                                         store: &store,
-                                        sink: &NullSink,
+                                        sink: &wake_sink,
                                         redactor: ctx.redactor.as_ref(),
                                         pause: &pause,
                                     },
+                                    &runtime_opts,
                                     &cancel,
                                 ))
                             }
@@ -2319,6 +2630,12 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             .map_err(|err| format!("invalid --proxy-url {proxy_url:?}: {err:?}"))?;
     }
     let transport = Arc::new(transport);
+    let circuit_breaker = ProviderCircuitBreaker::new(3, Duration::from_secs(30));
+    let config_dir = if config.data_root.join("config").is_dir() {
+        config.data_root.join("config")
+    } else {
+        config.data_root.clone()
+    };
     let redactor = install_redactor(&authority.client, &config.data_root);
     let mcp_client = McpHostClient::discover_binary(config.mcp_host_bin.as_deref(), None)
         .map(McpHostClient::new);
@@ -2330,6 +2647,23 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         proxy_url: config.proxy_url.clone(),
         ..WebToolConfig::default()
     };
+    let oauth_transport = Arc::new(RustlsOAuthRefreshTransport {
+        web_config: web_config.clone(),
+    });
+    let oauth_manager = OAuthTokenManager::new(
+        Arc::new(Arc::clone(&authority.client)),
+        oauth_transport,
+        SecretKeySource::ConfigDir(config_dir),
+    );
+    let domain_cli = DomainCliPool::discover_default(Some(&config.data_root));
+    let pyhost = PyHostClientConfig::discover(
+        config.pyhost_bin.as_deref(),
+        config.pyhost_worker.as_deref(),
+        config.pyhost_python.as_deref(),
+        Some(config.data_root.clone()),
+        config.allow_plugins.clone(),
+    )
+    .map(PyHostClient::new);
 
     let registry = ActiveTurnRegistry::new();
     let handler = match compute_self_binary_fingerprint() {
@@ -2521,11 +2855,16 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         provider_base_url: config.provider_base_url.clone(),
         worker_id: worker_id.clone(),
         registry: Arc::clone(&registry),
+        human_gates: Arc::clone(&handler.human_gates),
         transport,
+        circuit_breaker,
+        oauth_manager,
         redactor,
         mcp_client: mcp_client.clone(),
         web_config,
         search_cli: search_cli.clone(),
+        domain_cli: Arc::clone(&domain_cli),
+        pyhost: pyhost.clone(),
         shutdown: Arc::clone(&shutdown),
     });
 
@@ -2664,6 +3003,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     }
     if let Some(ref scli) = search_cli {
         scli.close();
+    }
+    domain_cli.close();
+    if let Some(ref pyh) = pyhost {
+        pyh.close();
     }
     control_server.close();
 

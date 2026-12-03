@@ -1,271 +1,160 @@
-"""Versioned resource plans and bounded feedback; adapters own every counter.
-
-No provider calls, database access, timers or environment mutation happen here.
-Adapters are sampled outside the catalog lock; one apply lock serializes bind,
-resize and shutdown. Partial application remains visible and blocks dependents.
-"""
+"""Versioned resource plans and bounded feedback backed by Rust engine."""
 from __future__ import annotations
 
-from dataclasses import asdict
 import copy
-import math
+from dataclasses import asdict
 import threading
 import time
 import uuid
 
-from .contract import (
-    ResourceLease, ResourceOwner, ResourcePlan, ResourcePort, ResourceSample,
-    ResourceState, catalog_document,
-)
+from lib.server_boot._tail_bridge import call as _tail_call
+from .contract import ResourceLease, ResourceOwner, ResourcePlan, ResourcePort, ResourceSample, catalog_document
 
 
 class ResourceConflict(ValueError):
     pass
 
 
+def _call_rc(op: str, payload: dict, *, sanitize: bool = False):
+    try:
+        return _tail_call(op, payload, sanitize=sanitize, strict=not sanitize)
+    except RuntimeError as exc:
+        if getattr(exc, 'error_type', None) == 'ResourceConflict':
+            raise ResourceConflict(str(exc)) from None
+        raise
+
+
 class ResourceController:
     def __init__(self, *, clock=time.monotonic):
         self._clock = clock
-        document = catalog_document()
-        self._specs = {item['id']: item for item in document['resources']}
-        self._policy = document['control']
-        self._states: dict[str, ResourceState] = {}
+        doc = catalog_document()
+        self._data = _call_rc('resource_control.controller_init', {
+            'resources': doc['resources'], 'control': doc['control'], 'controller_id': uuid.uuid4().hex,
+        })
+        self._ports: dict[str, ResourcePort] = {}
         self._identities: dict[str, object] = {}
-        self._lock = threading.RLock()
-        self._apply_lock = threading.RLock()
-        self._revision = 0
-        self._id = uuid.uuid4().hex
-        self._closed = False
+        self._lock, self._apply_lock = threading.RLock(), threading.RLock()
 
     def catalog(self) -> dict:
         return copy.deepcopy(catalog_document())
 
     def bind(self, resource_id: str, port: ResourcePort, *, identity=None) -> None:
-        if resource_id not in self._specs:
+        if resource_id not in self._data['specs']:
             raise ValueError(f'undeclared resource: {resource_id}')
         with self._apply_lock:
             with self._lock:
-                if self._closed:
+                if self._data['closed'] or (identity is not None and self._identities.get(resource_id) is identity):
                     return
-                if identity is not None and self._identities.get(resource_id) is identity:
-                    return
-            sample = port.read()
-            if not 0 <= port.minimum <= sample.capacity <= port.maximum:
-                raise ValueError(f'invalid resource envelope: {resource_id}')
+            res = _call_rc('resource_control.controller_bind', {
+                'state': self._data, 'resource_id': resource_id, 'minimum': port.minimum,
+                'maximum': port.maximum, 'automatic': port.automatic, 'sample': asdict(port.read()),
+            })
             with self._lock:
-                self._states[resource_id] = ResourceState(
-                    port, sample.capacity, sample.capacity, sample=sample)
-                self._identities[resource_id] = identity
-                self._revision += 1
+                self._data, self._ports[resource_id], self._identities[resource_id] = res['state'], port, identity
 
     def bind_lazy(self, resource_id: str, identity, make_port) -> None:
-        """Serialize first-use owner initialization with policy application."""
         with self._apply_lock:
-            if self._closed or self.is_bound(resource_id, identity):
-                return
-            self.bind(resource_id, make_port(), identity=identity)
+            if not self._data['closed'] and not self.is_bound(resource_id, identity):
+                self.bind(resource_id, make_port(), identity=identity)
 
     def is_bound(self, resource_id: str, identity=None) -> bool:
         with self._lock:
-            return (not self._closed and resource_id in self._states
+            return (not self._data['closed'] and resource_id in self._ports
                     and (identity is None or self._identities.get(resource_id) is identity))
 
     def sample(self) -> dict[str, ResourceSample]:
         with self._apply_lock:
-            if self._closed:
+            if self._data['closed']:
                 return {}
-            samples = {}
-            for resource_id, state in tuple(self._states.items()):
+            reads = {}
+            for rid, port in tuple(self._ports.items()):
                 try:
-                    sample = state.port.read()
-                    if min(sample.capacity, sample.used, sample.waiting) < 0:
-                        raise ValueError('negative resource sample')
+                    reads[rid] = {'sample': asdict(port.read())}
                 except Exception as exc:
-                    with self._lock:
-                        state.status = 'unavailable'
-                        state.reason = type(exc).__name__
-                    continue
-                with self._lock:
-                    state.sample = sample
-                    state.effective = sample.capacity
-                    if state.status not in {'failed', 'blocked'}:
-                        state.status = ('draining' if sample.used > sample.capacity
-                                        else 'applied' if state.desired == sample.capacity
-                                        else 'pending')
-                samples[resource_id] = sample
-            return samples
+                    reads[rid] = {'error': type(exc).__name__}
+            res = _call_rc('resource_control.controller_apply_samples', {'state': self._data, 'reads': reads})
+            with self._lock:
+                self._data = res['state']
+            return {k: ResourceSample(**v) for k, v in res['samples'].items()}
 
     def snapshot(self) -> dict:
         self.sample()
         with self._lock:
-            return {'contract_version': 'tofu.resource-policy/v1',
-                    'revision': self._revision, 'closed': self._closed, 'active': not self._closed,
-                    'resources': {key: {
-                        'unit': self._specs[key]['unit'],
-                        'scope': self._specs[key]['scope'],
-                        'desired': state.desired, 'effective': state.effective,
-                        'minimum': state.port.minimum, 'maximum': state.port.maximum,
-                        'automatic': state.port.automatic, 'status': state.status,
-                        'reason': state.reason, **asdict(state.sample),
-                    } for key, state in self._states.items()}}
+            return _call_rc('resource_control.controller_snapshot', {'state': self._data})
 
     def capacity(self, resource_id: str, fallback: int) -> int:
         with self._lock:
-            state = self._states.get(resource_id)
-            return state.effective if state and not self._closed else fallback
+            return int(_call_rc('resource_control.controller_capacity', {
+                'state': self._data, 'resource_id': resource_id, 'fallback': fallback,
+            }))
 
-    def plan(self, changes: dict[str, int], *, revision: int | None = None,
-             reason: str = 'policy') -> ResourcePlan:
+    def plan(self, changes: dict[str, int], *, revision: int | None = None, reason: str = 'policy') -> ResourcePlan:
         with self._lock:
-            if self._closed or (revision is not None and revision != self._revision):
-                raise ResourceConflict('resource policy revision is no longer current')
-            for resource_id, target in changes.items():
-                state = self._states.get(resource_id)
-                if state is None:
-                    raise ValueError(f'resource is not active: {resource_id}')
-                ceiling = state.port.maximum
-                if state.sample.ceiling is not None:
-                    ceiling = min(ceiling, state.sample.ceiling)
-                if (isinstance(target, bool) or not isinstance(target, int)
-                        or not state.port.minimum <= target <= ceiling):
-                    raise ValueError(f'resource target outside capacity: {resource_id}')
-            return ResourcePlan(self._revision, tuple(sorted(changes.items())),
-                                reason, self._id)
+            res = _call_rc('resource_control.controller_plan', {
+                'state': self._data, 'changes': changes, 'revision': revision, 'reason': reason,
+            }, sanitize=True)
+            return ResourcePlan(res['revision'], tuple((k, v) for k, v in res['changes']), res['reason'], res['controller_id'])
 
     def apply(self, plan: ResourcePlan) -> dict:
         with self._apply_lock:
-            if plan.controller_id != self._id:
-                raise ResourceConflict('resource plan belongs to another controller')
-            self.plan(dict(plan.changes), revision=plan.revision, reason=plan.reason)
-            changes = dict(plan.changes)
-            # Stop new upstream work before shrinking dependencies; prepare
-            # dependencies before allowing upstream growth. Neither kills work.
-            def depth(key):
-                return 1 + max((depth(dep) for dep in self._specs[key]['dependencies']), default=0)
-            shrinking = sorted((k for k in changes if changes[k] < self._states[k].effective),
-                               key=depth, reverse=True)
-            growing = sorted((k for k in changes if k not in shrinking), key=depth)
-            failed = set()
+            begin = _call_rc('resource_control.controller_begin_apply', {
+                'state': self._data, 'plan': {
+                    'revision': plan.revision, 'changes': [[k, v] for k, v in plan.changes],
+                    'reason': plan.reason, 'controller_id': plan.controller_id,
+                },
+            })
             with self._lock:
-                self._revision += 1
-                for key, target in changes.items():
-                    self._states[key].desired = target
-                    self._states[key].status = 'pending'
-            for key in shrinking + growing:
-                state = self._states[key]
-                if key in growing and any(
-                        dep in failed or (dep in self._states and self._states[dep].status
-                                          in {'failed', 'blocked', 'unavailable'})
-                        for dep in self._specs[key]['dependencies']):
-                    state.status, state.reason = 'blocked', 'dependency_unavailable'
-                    failed.add(key)
-                    continue
-                try:
-                    state.port.resize(changes[key])
-                    acknowledged = state.port.read()
-                    if acknowledged.capacity != changes[key]:
-                        raise RuntimeError('resource owner did not acknowledge target')
-                except Exception as exc:
-                    with self._lock:
-                        state.status, state.reason = 'failed', type(exc).__name__
-                        state.backoff_until = self._clock() + self._policy['cooldown_seconds']
-                    failed.add(key)
-                    continue
+                self._data = begin['state']
+            failed: list[str] = []
+            for item in begin['order']:
+                key, target = item['key'], item['target']
+                chk = _call_rc('resource_control.controller_apply_step', {
+                    'state': self._data, 'phase': 'check', 'key': key, 'growing': item['growing'], 'failed': failed,
+                })
                 with self._lock:
-                    state.sample = acknowledged
-                    state.effective = acknowledged.capacity
-                    state.reason = plan.reason
-                    state.status = ('draining' if acknowledged.used > acknowledged.capacity
-                                    else 'applied')
-                    state.last_change = self._clock()
-                    state.healthy_samples = 0
+                    self._data = chk['state']
+                if chk['blocked']:
+                    failed.append(key)
+                    continue
+                ack, err = None, None
+                try:
+                    self._ports[key].resize(target)
+                    ack = asdict(self._ports[key].read())
+                except Exception as exc:
+                    err = type(exc).__name__
+                fin = _call_rc('resource_control.controller_apply_step', {
+                    'state': self._data, 'phase': 'finish', 'key': key, 'target': target,
+                    'reason': plan.reason, 'now': self._clock(), 'acknowledged': ack, 'error': err,
+                })
+                with self._lock:
+                    self._data = fin['state']
+                if fin['failed']:
+                    failed.append(key)
             return self.snapshot()
 
     def acquire(self, resource_id: str, owner: ResourceOwner, **kwargs) -> ResourceLease:
         if not isinstance(owner, ResourceOwner):
             raise ValueError('resource owner must be explicit')
         with self._lock:
-            if self._closed:
+            if self._data['closed']:
                 raise ResourceConflict('resource controller stopped')
-            port = self._states[resource_id].port
+            port = self._ports[resource_id]
         if port.acquire is None:
             raise ValueError('resource is acquired through its execution owner')
-        release = port.acquire(owner, **kwargs)
-        return ResourceLease(resource_id, owner, release)
+        return ResourceLease(resource_id, owner, port.acquire(owner, **kwargs))
 
     def tick(self) -> dict:
-        """Grow automatic owners on sustained demand; memory is never an input."""
         with self._apply_lock:
             samples = self.sample()
-            now = self._clock()
-            changes = {}
-            reasons = []
-            for key, sample in samples.items():
-                state = self._states[key]
-                previous = state.previous_sample
-                elapsed = now - state.previous_time
-                successful = max(0, sample.completed - sample.errors)
-                previous_successful = max(0, previous.completed - previous.errors) if previous else 0
-                completed = max(0, successful - previous_successful) if previous else 0
-                errors_increased = bool(previous and sample.errors > previous.errors)
-                if previous and elapsed > 0 and completed:
-                    rate = completed / elapsed
-                    state.completion_rate = (rate if not state.completion_rate
-                                             else state.completion_rate * .75 + rate * .25)
-                blocked = max(0, sample.blocked - previous.blocked) if previous else 0
-                state.previous_sample, state.previous_time = sample, now
-                if not state.port.automatic or state.status == 'unavailable':
-                    continue
-                if state.status in {'failed', 'blocked'}:
-                    ceiling = min(state.port.maximum, sample.ceiling or state.port.maximum)
-                    if (now >= state.backoff_until
-                            and state.port.minimum <= state.desired <= ceiling):
-                        changes[key] = state.desired
-                        reasons.append('resize_retry')
-                    continue
-                # An external provider constraint freezes upstream growth. It
-                # never rewrites credentials, quotas, task quality or budgets.
-                downstream_busy = any(
-                    dep in self._states and (self._states[dep].status in
-                    {'failed', 'blocked', 'unavailable'} or
-                    (dep in samples and (samples[dep].pressure or samples[dep].waiting)))
-                    for dep in self._specs[key]['dependencies'])
-                demand = sample.waiting > 0 or blocked > 0
-                if state.trial and now - state.trial[3] >= self._policy['evaluation_seconds']:
-                    before, baseline_rate, start_completed, started = state.trial
-                    trial_completed = successful - start_completed
-                    state.trial = None
-                    if (demand and trial_completed >= 4 and baseline_rate > 0
-                            and trial_completed / (now - started) <= baseline_rate):
-                        changes[key] = max(state.port.minimum, min(before, state.port.maximum,
-                                                                  sample.ceiling or state.port.maximum))
-                        state.backoff_until = now + self._policy['stagnation_backoff_seconds']
-                        reasons.append('no_completion_gain')
-                        continue
-                if (state.trial or now < state.backoff_until
-                        or errors_increased or sample.pressure or downstream_busy or not demand
-                        or now - state.last_change < self._policy['cooldown_seconds']):
-                    state.healthy_samples = 0
-                    continue
-                state.healthy_samples += 1
-                if state.healthy_samples < self._policy['healthy_samples_before_growth']:
-                    continue
-                ceiling = min(state.port.maximum, sample.ceiling or state.port.maximum)
-                increment = max(1, math.ceil(sample.capacity * self._policy['growth_fraction']))
-                target = min(ceiling, sample.capacity + increment)
-                if target > sample.capacity:
-                    state.trial = (sample.capacity, state.completion_rate, successful, now)
-                    changes[key] = target
-                    reasons.append('queued_work')
-            if changes:
-                return self.apply(self.plan(changes, reason=','.join(sorted(set(reasons)))))
-            return self.snapshot()
+            res = _call_rc('resource_control.controller_tick', {
+                'state': self._data, 'samples': {k: asdict(v) for k, v in samples.items()}, 'now': self._clock(),
+            })
+            with self._lock:
+                self._data = res['state']
+            return self.apply(self.plan(res['changes'], reason=res['reason'])) if res['changes'] else self.snapshot()
 
     def close(self) -> None:
         with self._apply_lock, self._lock:
-            self._closed = True
-            self._revision += 1
-            # Leases retain their original owner release callback. Stopping
-            # the sampler does not close pools or revoke productive work.
-            self._states.clear()
+            self._data = _call_rc('resource_control.controller_close', {'state': self._data})['state']
+            self._ports.clear()
             self._identities.clear()

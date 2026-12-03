@@ -113,12 +113,58 @@ pub fn proactive_cache_economics(
     warm_prefix_override: Option<i64>,
     route_cold_override: Option<bool>,
 ) -> Value {
+    proactive_cache_economics_full(
+        task,
+        tokens_before,
+        candidate_tokens,
+        rewrite_from_tokens,
+        actual_summary_cost,
+        None,
+        before_pricing,
+        before_rates,
+        after_pricing,
+        after_rates,
+        cache_read_override,
+        warm_prefix_override,
+        route_cold_override,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn proactive_cache_economics_full(
+    task: &Value,
+    tokens_before: i64,
+    candidate_tokens: i64,
+    rewrite_from_tokens: i64,
+    actual_summary_cost: Option<&Value>,
+    summary_usage_tokens: Option<i64>,
+    before_pricing: Option<&Value>,
+    before_rates: Option<&Value>,
+    after_pricing: Option<&Value>,
+    after_rates: Option<&Value>,
+    cache_read_override: Option<i64>,
+    warm_prefix_override: Option<i64>,
+    route_cold_override: Option<bool>,
+) -> Value {
     let (model, provider_id) = main_route(task);
 
-    let mut summary_usd = actual_summary_cost
+    let default_cost_val;
+    let effective_summary_cost: Option<&Value> = match actual_summary_cost {
+        Some(v) if !v.is_null() => Some(v),
+        _ => {
+            if summary_usage_tokens.unwrap_or(0) != 0 {
+                default_cost_val = json!({"costUsd": Value::Null, "reason": "usage_unavailable"});
+            } else {
+                default_cost_val = json!({"costUsd": 0.0, "known": true});
+            }
+            Some(&default_cost_val)
+        }
+    };
+
+    let mut summary_usd = effective_summary_cost
         .and_then(Value::as_object)
         .and_then(|m| nonneg_finite(m.get("costUsd")));
-    if let Some(asc) = actual_summary_cost.and_then(Value::as_object) {
+    if let Some(asc) = effective_summary_cost.and_then(Value::as_object) {
         let known_false = asc.get("known") == Some(&Value::Bool(false));
         let basis_bad = asc
             .get("costBasis")

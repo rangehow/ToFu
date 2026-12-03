@@ -59,7 +59,6 @@ FUNCTION_LINE_BUDGETS = _unique_budgets(
     ('lib/tasks_pkg/manager/_stream.py', 'stream_llm_response', 635),
     ('lib/tasks_pkg/tool_dispatch/_parse.py', 'parse_tool_calls', 601),
     ('packages/tofu-search/tofu_search/search/orchestrator.py', '_perform_web_search_impl', 627),
-    ('scripts/rootless_terminal_bench_21.py', '_classify_trial', 645),
     ('tests/storage/test_native_task_terminal.py', 'test_real_native_route_commits_application_terminal', 782),
     ('tests/tasks_pkg/test_native_application_installed.py', 'test_http_application_issues_native_root_without_task_sentinel', 615),
     ('tests/tofudb/test_tofudb_differential.py', '_turn_scripts', 1190),

@@ -51,64 +51,59 @@ def thread_page(owner: int, *, cursor: str = '', mode: str | None = None,
     records, following = store.thread_page(after=cursor, channel=channel)
     accounts: dict[str, dict[str, Any] | None] = {}
     items = []
-    for record in records:
-        name = ThreadKey.parse(record['key']).channel
-        if name not in accounts:
-            accounts[name] = store.account(name)
-        items.append(thread_view(record, accounts[name]))
+    for rec in records:
+        ch = ThreadKey.parse(rec['key']).channel
+        if ch not in accounts:
+            accounts[ch] = store.account(ch)
+        items.append(thread_view(rec, accounts[ch]))
     if mode:
-        items = [item for item in items if item['mode'] == mode]
+        items = [i for i in items if i['mode'] == mode]
     return {'items': items, 'nextCursor': following}
 
 
 def configure_thread(owner: int, thread: str, *, mode: Any = _UNSET, reply_policy: Any = _UNSET,
                      note: Any = _UNSET, store: ChannelStore | None = None) -> dict[str, Any]:
     store = _store(owner, store)
-    has_mode, has_rp, has_note = mode is not _UNSET, reply_policy is not _UNSET, note is not _UNSET
-    validated = _rust('channels.service.validate_configure_thread', {
-        'thread': thread, 'has_mode': has_mode, 'mode': None if not has_mode else mode,
-        'has_reply_policy': has_rp, 'reply_policy': None if not has_rp else reply_policy,
-        'has_note': has_note, 'note': None if not has_note else note,
+    hm, hr, hn = mode is not _UNSET, reply_policy is not _UNSET, note is not _UNSET
+    val = _rust('channels.service.validate_configure_thread', {
+        'thread': thread, 'has_mode': hm, 'mode': mode if hm else None,
+        'has_reply_policy': hr, 'reply_policy': reply_policy if hr else None,
+        'has_note': hn, 'note': note if hn else None,
     })
-    th = validated['thread']
+    th = val['thread']
     key = ThreadKey(th['channel'], th['kind'], th['external_id'])
     account = store.account(key.channel)
-    updated = store.update_thread(key, lambda value: _rust('channels.service.apply_configure_thread', {
-        'thread': str(key), 'current': value, 'account': account,
-        'has_mode': has_mode, 'mode': None if not has_mode else mode,
-        'has_reply_policy': has_rp, 'reply_policy': None if not has_rp else reply_policy,
-        'has_note': has_note, 'clean_note': validated['clean_note'], 'now_ms': now_ms(),
+    updated = store.update_thread(key, lambda v: _rust('channels.service.apply_configure_thread', {
+        'thread': str(key), 'current': v, 'account': account, 'has_mode': hm, 'mode': mode if hm else None,
+        'has_reply_policy': hr, 'reply_policy': reply_policy if hr else None,
+        'has_note': hn, 'clean_note': val['clean_note'], 'now_ms': now_ms(),
     })['record'])
     return thread_view(updated, account)
-
-
-def subscribe(owner: int, thread: str, conversation_id: str, *,
-              store: ChannelStore | None = None) -> dict[str, Any]:
-    store = _store(owner, store)
-    key = ThreadKey.parse(thread)
-    _require_owned_conversation(store.owner, conversation_id)
-    return thread_view(store.subscribe(key, conversation_id), store.account(key.channel))
-
-
-def unsubscribe(owner: int, thread: str, conversation_id: str, *,
-                store: ChannelStore | None = None) -> dict[str, Any]:
-    store = _store(owner, store)
-    key = ThreadKey.parse(thread)
-    return thread_view(store.unsubscribe(key, conversation_id), store.account(key.channel))
 
 
 def _require_owned_conversation(owner: int, conversation_id: str) -> None:
     from lib.conversations.repository import ConversationRepository
     if not isinstance(conversation_id, str) or not 1 <= len(conversation_id) <= 256:
         raise ChannelError('invalid_conversation', 'A conversation ID is required')
-    snapshot = ConversationRepository().get(conversation_id, user_id=owner, include_messages=False)
-    settings = (snapshot.metadata.get('settings') if snapshot else None) or {}
-    if snapshot is None or settings.get('archived') or settings.get('readOnly'):
+    snap = ConversationRepository().get(conversation_id, user_id=owner, include_messages=False)
+    settings = (snap.metadata.get('settings') if snap else None) or {}
+    if snap is None or settings.get('archived') or settings.get('readOnly'):
         raise ChannelError('conversation_unavailable', 'Subscriber must be an active conversation of this owner')
 
 
+def subscribe(owner: int, thread: str, conversation_id: str, *, store: ChannelStore | None = None) -> dict[str, Any]:
+    store, key = _store(owner, store), ThreadKey.parse(thread)
+    _require_owned_conversation(store.owner, conversation_id)
+    return thread_view(store.subscribe(key, conversation_id), store.account(key.channel))
+
+
+def unsubscribe(owner: int, thread: str, conversation_id: str, *, store: ChannelStore | None = None) -> dict[str, Any]:
+    store, key = _store(owner, store), ThreadKey.parse(thread)
+    return thread_view(store.unsubscribe(key, conversation_id), store.account(key.channel))
+
+
 def _titles(store: ChannelStore, items: list[OutboxItem]) -> dict[str, str]:
-    titles = {}
+    titles: dict[str, str] = {}
     for item in items:
         if item.thread not in titles:
             titles[item.thread] = (store.thread(ThreadKey.parse(item.thread)) or {}).get('title') or ''
@@ -133,14 +128,11 @@ def outbox_item_view(owner: int, item_id: str, *, store: ChannelStore | None = N
     return item.view(_titles(store, [item])[item.thread])
 
 
-def outbox_attachment(owner: int, item_id: str, index: int, *,
-                      store: ChannelStore | None = None) -> tuple[bytes, str]:
+def outbox_attachment(owner: int, item_id: str, index: int, *, store: ChannelStore | None = None) -> tuple[bytes, str]:
     store = _store(owner, store)
     item, _ = store.outbox_item(item_id)
     records = (item.extra.get('attachments') if item is not None else None) or []
-    if not 0 <= index < len(records) or records[index]['kind'] != 'image' \
-            or records[index].get('renditionOf') is not None:
-        raise ChannelError('not_found', 'No original image at that position of the outbox item')
+    _rust('channels.service.validate_outbox_attachment', {'records': records, 'index': index})
     from lib.channels.attachments import read_original
     return read_original(records[index], owner=store.owner), records[index]['type']
 
@@ -148,17 +140,14 @@ def outbox_attachment(owner: int, item_id: str, index: int, *,
 def decide_outbox(owner: int, item_id: str, decision: str, *, by: str = 'owner_settings',
                   turn_id: str = '', store: ChannelStore | None = None) -> dict[str, Any]:
     store = _store(owner, store)
-    if decision == 'approve':
-        item = outbox.approve(store.owner, item_id, by=by, turn_id=turn_id, store=store)
-    elif decision == 'discard':
-        item = outbox.discard(store.owner, item_id, by=by, turn_id=turn_id, store=store)
-    else:
+    fn = outbox.approve if decision == 'approve' else outbox.discard if decision == 'discard' else None
+    if fn is None:
         raise ChannelError('invalid_decision', 'decision must be approve or discard')
+    item = fn(store.owner, item_id, by=by, turn_id=turn_id, store=store)
     return item.view(_titles(store, [item])[item.thread])
 
 
-def audit_page(owner: int, *, channel: str, before: str = '',
-               store: ChannelStore | None = None) -> dict[str, Any]:
+def audit_page(owner: int, *, channel: str, before: str = '', store: ChannelStore | None = None) -> dict[str, Any]:
     store = _store(owner, store)
     _rust('channels.service.validate_channel', {'channel': channel})
     if not isinstance(before, str) or len(before) > 512:
@@ -168,6 +157,6 @@ def audit_page(owner: int, *, channel: str, before: str = '',
     return {'items': [item.view(titles[item.thread]) for item in items], 'nextBefore': following}
 
 
-__all__ = ['account_view', 'audit_page', 'configure_thread', 'create_command_chat',
-           'decide_outbox', 'outbox_attachment', 'outbox_item_view', 'outbox_page', 'subscribe',
-           'thread_page', 'thread_view', 'unsubscribe', 'update_account']
+__all__ = ['account_view', 'audit_page', 'configure_thread', 'create_command_chat', 'decide_outbox',
+           'outbox_attachment', 'outbox_item_view', 'outbox_page', 'subscribe', 'thread_page', 'thread_view',
+           'unsubscribe', 'update_account']

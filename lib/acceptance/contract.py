@@ -1,17 +1,11 @@
-"""Owner review wire authority; lazy schema validation and OpenAPI projection.
+"""Owner review wire authority; lazy schema validation and OpenAPI projection (Rust-backed)."""
 
-Entry points: contract, validate. This module never opens storage or a task.
-"""
 from functools import lru_cache
 import json
 from pathlib import Path
 
 from lib.error_envelope import BadRequest
-
-# A command definition is a caller's request body, so its violation is the
-# caller's fault. Views are built from durable records: a violation there is a
-# server fault and stays a builtin ValueError.
-_COMMAND_DEFINITIONS = frozenset({'ArtifactReviewCommand', 'TurnReviewCommand'})
+from lib.server_boot._tail_bridge import call as _tail_call
 
 
 @lru_cache(maxsize=1)
@@ -20,18 +14,12 @@ def contract() -> dict:
                        'contracts/artifact_review_v1.schema.json').read_text())
 
 
-@lru_cache(maxsize=32)
-def _validator(name):
-    from jsonschema import Draft202012Validator
-    schema = contract()
-    return Draft202012Validator({**schema, '$ref': f'#/$defs/{name}'})
-
-
 def validate(value, name='ArtifactReviewCommand'):
-    error = next(_validator(name).iter_errors(value), None)
-    if error:
-        message = 'Invalid owner review: ' + error.message[:300]
-        if name in _COMMAND_DEFINITIONS:
-            raise BadRequest(message)
-        raise ValueError(message)
+    res = _tail_call('acceptance.validate_schema', {
+        'schema': contract(), 'name': name, 'value': value,
+    }, sanitize=True, strict=False)
+    if not res['valid']:
+        if res['is_command']:
+            raise BadRequest(res['error_message'])
+        raise ValueError(res['error_message'])
     return value

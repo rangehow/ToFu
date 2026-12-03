@@ -1,43 +1,4 @@
-"""Core endpoint of one channel adapter session, and the in-process binding.
-
-Responsibility: what the core does at the protocol boundary for one
-(owner, channel) adapter session, adding no policy of its own:
-
-- ``open``: initialize (version negotiation among the core's N and N-1,
-  descriptor validation) and ``start`` from the checkpoint the core persisted;
-- ``events``: validate an ``EventBatch``, turn its message envelopes into
-  ``ChannelEvent`` (``codec``) and ingest them through the existing ingress
-  (echo, policy, CAS record, media, route, watermark: docs/CHANNELS.md
-  C1/C2/C7/C9), record its edits and recalls on the messages they change
-  (``ingress.apply_change``), in delivery order, then persist the batch's
-  checkpoint; a failed ingest raises to the adapter before the checkpoint
-  moves;
-- ``health``: validate a transition and record it typed (``health_log``) and,
-  unless a compatibility shim's legacy adapter already wrote it, as today's
-  account status; every ``connected`` the adapter reports owes a catch-up,
-  which the core runs (``catchup.CatchUp``: ``threads`` and ``history``, retried
-  at ``tick`` while owed, live events meanwhile leave watermarks alone);
-- ``sender()``: present the adapter to the existing outbox as its sender port,
-  one ``OutboundIntent`` per platform message, ``Receipt`` back into the
-  outbox's vocabulary (a deferral keeps the platform's time: its
-  ``retryAfterMs``, else the descriptor's documented window; while the
-  adapter reports ``rate_limited`` until ``resumeAtMs`` nothing is attempted);
-  ``download_media``: the media port for ingress; ``lookup_message``: its read
-  of one quoted message by ID (``message``, where the descriptor declares
-  ``history.message``; docs/CHANNEL_PROTOCOL.md P16).
-
-Every object crossing the boundary is validated against
-``contracts/channel_protocol_v1.schema.json`` on the core side, whatever the
-binding. ``InProcessLink`` is the in-process binding (the adapter object is
-called directly); ``lib.channels.protocol.stdio.stdio_link`` (and
-``AdapterHost.from_stdio``) is the out-of-process one, backed solely by the
-Rust ``tofu-channel-stdio-link`` binary.
-
-Entry points: ``AdapterHost`` (``from_stdio``, ``open``, ``events``, ``health``,
-``tick``, ``sender``, ``close``), ``InProcessLink``, ``AdapterLink``.
-Dependencies: ``contract``, ``codec``, ``catchup``, ``lib.channels.ingress``
-(resolved at call time unless injected), ``ChannelStore``, ``policy`` (robot thread).
-"""
+"""Core endpoint of one channel adapter session, and the in-process binding (single-path Rust checks)."""
 from __future__ import annotations
 
 import hashlib
@@ -51,35 +12,23 @@ from lib.channels._rust_bridge import call as _rust
 from lib.channels.model import ChannelEvent, ChannelMedia, ThreadKey
 from lib.channels.protocol.catchup import CatchUp
 from lib.channels.protocol.codec import (
-    change_from_envelope, event_from_envelope, legacy_from_health, legacy_from_receipt, quoted_from_protocol,
-    thread_ref,
+    change_from_envelope, event_from_envelope, legacy_from_health, quoted_from_protocol, thread_ref,
 )
-from lib.channels.protocol.contract import (
-    CORE_FEATURES, ERRORS, HEALTH_CODES, METHODS, SUPPORTED_VERSIONS, ProtocolError, validate,
-)
+from lib.channels.protocol.contract import CORE_FEATURES, ERRORS, METHODS, SUPPORTED_VERSIONS, ProtocolError, validate
 from lib.channels.store import ChannelStore
 from lib.log import get_logger
 
 logger = get_logger(__name__)
-
-# Optional methods and the descriptor capability that admits each (x-methods).
-_CAPABILITY_PATHS = {name: tuple(spec['capability'].split('.')) for name, spec in METHODS.items()
-                     if spec.get('capability')}
+_CAPABILITY_PATHS = {name: tuple(spec['capability'].split('.')) for name, spec in METHODS.items() if spec.get('capability')}
 
 
 class AdapterLink(Protocol):
-    """A binding: carries core-to-adapter requests and delivers adapter-to-core calls to ``host``."""
-
     def bind(self, host: 'AdapterHost') -> None: ...
-
     def request(self, method: str, params: dict[str, Any]) -> Any: ...
-
     def close(self, timeout: float) -> bool: ...
 
 
 class InProcessLink:
-    """The in-process binding: the adapter object is called with the same validated objects."""
-
     def __init__(self, adapter):
         self.adapter = adapter
 
@@ -93,14 +42,6 @@ class InProcessLink:
         return True
 
 
-def _valid_health(health: dict[str, Any]) -> dict[str, Any]:
-    validate('Health', health)
-    if HEALTH_CODES[health['code']]['state'] != health['state']:
-        raise ProtocolError(ERRORS['invalidParams'],
-                            f'Health code {health["code"]} belongs to {HEALTH_CODES[health["code"]]["state"]}')
-    return health
-
-
 def _sha256(path: str) -> str:
     digest = hashlib.sha256()
     with open(path, 'rb') as handle:
@@ -110,19 +51,12 @@ def _sha256(path: str) -> str:
 
 
 class AdapterHost:
-    """The core side of one adapter session (``CoreLink`` for the adapter)."""
-
     def __init__(self, owner: int, channel: str, link: AdapterLink, *, store: ChannelStore | None = None,
                  record_status: bool = True, ingest: Callable[..., Any] | None = None,
                  clock: Callable[[], float] = time.time):
         self.store = store or ChannelStore(owner)
-        self.owner = self.store.owner
-        self.channel = channel
-        self.link = link
-        # False for a compatibility shim whose legacy adapter writes the account status itself.
-        self.record_status = record_status
-        self._ingest = ingest
-        self._clock = clock
+        self.owner, self.channel, self.link = self.store.owner, channel, link
+        self.record_status, self._ingest, self._clock = record_status, ingest, clock
         self.descriptor: dict[str, Any] | None = None
         self.version: int | None = None
         self.adapter_info: dict[str, Any] = {}
@@ -132,37 +66,18 @@ class AdapterHost:
         link.bind(self)
 
     @classmethod
-    def from_stdio(
-        cls,
-        owner: int,
-        channel: str,
-        argv: Sequence[str],
-        *,
-        env: Mapping[str, str] | None = None,
-        cwd: str | os.PathLike[str] | None = None,
-        store: ChannelStore | None = None,
-        record_status: bool = True,
-        ingest: Callable[..., Any] | None = None,
-        clock: Callable[[], float] = time.time,
-    ) -> 'AdapterHost':
-        """Build a host over the stdio binding (requires the Rust ``tofu-channel-stdio-link`` binary)."""
+    def from_stdio(cls, owner: int, channel: str, argv: Sequence[str], *, env: Mapping[str, str] | None = None,
+                   cwd: str | os.PathLike[str] | None = None, store: ChannelStore | None = None,
+                   record_status: bool = True, ingest: Callable[..., Any] | None = None,
+                   clock: Callable[[], float] = time.time) -> 'AdapterHost':
         from lib.channels.protocol.stdio import stdio_link
-        return cls(
-            owner,
-            channel,
-            stdio_link(argv, env=env, cwd=cwd),
-            store=store,
-            record_status=record_status,
-            ingest=ingest,
-            clock=clock,
-        )
+        return cls(owner, channel, stdio_link(argv, env=env, cwd=cwd), store=store,
+                   record_status=record_status, ingest=ingest, clock=clock)
 
-    # ── lifecycle ────────────────────────────────────────────────────
     def open(self, account: dict[str, Any] | None = None) -> dict[str, Any]:
-        """initialize, then start from the persisted checkpoint; returns the adapter's descriptor."""
         params = validate('InitializeParams', {
-            'protocolVersions': list(SUPPORTED_VERSIONS), 'channel': self.channel, 'account': dict(account or {}),
-            'coreFeatures': list(CORE_FEATURES)})
+            'protocolVersions': list(SUPPORTED_VERSIONS), 'channel': self.channel,
+            'account': dict(account or {}), 'coreFeatures': list(CORE_FEATURES)})
         try:
             result = validate('InitializeResult', self.link.request('initialize', params))
             if result['protocolVersion'] not in SUPPORTED_VERSIONS:
@@ -187,49 +102,32 @@ class AdapterHost:
         if self.descriptor is not None:
             try:
                 self.call('shutdown', {})
-            except Exception as error:  # the binding may already be gone; closing proceeds
+            except Exception as error:
                 logger.info('[Channels] %s adapter shutdown request failed: %s', self.channel,
                             getattr(error, 'code', type(error).__name__))
         closed = self.link.close(timeout)
         return self.catch_up.join(timeout) and closed
 
     def tick(self) -> None:
-        """The supervisor's scheduler tick: an owed catch-up runs again (P3)."""
         self.catch_up.tick()
 
     def _now_ms(self) -> int:
         return int(self._clock() * 1000)
 
-    # ── core-to-adapter calls ────────────────────────────────────────
     def supports(self, method: str) -> bool:
         path = _CAPABILITY_PATHS.get(method)
         return bool(_rust('channels.host.supports', {
-            'descriptor': self.descriptor,
-            'capability_path': list(path) if path is not None else None,
+            'descriptor': self.descriptor, 'capability_path': list(path) if path is not None else None,
         })['supported'])
 
     def call(self, method: str, params: dict[str, Any]) -> Any:
-        spec = METHODS[method]
-        if spec['direction'] != 'core_to_adapter':
-            raise ProtocolError(ERRORS['methodNotFound'], f'{method} is not a core-to-adapter method')
-        if self.descriptor is None and method != 'initialize':
-            raise ProtocolError(ERRORS['notInitialized'], 'The adapter session is not initialized')
-        if not self.supports(method):
-            raise ProtocolError(ERRORS['capabilityMissing'], f'The adapter declared no {spec["capability"]}')
-        return validate(spec['result'], self.link.request(method, validate(spec['params'], params)))
+        spec = _rust('channels.host.check_call', {'method': method, 'descriptor': self.descriptor})
+        return validate(spec['result_def'], self.link.request(method, validate(spec['params_def'], params)))
 
-    # ── adapter-to-core calls (CoreLink) ─────────────────────────────
     def events(self, batch: dict[str, Any], *, advance_watermark: bool = True) -> dict[str, Any]:
-        """Ingest one ``EventBatch`` the adapter delivered.
-
-        While a catch-up is owed, live events leave watermarks where its replay
-        must start (C1); ``advance_watermark=False`` is a legacy adapter's own
-        catch-up state (the compatibility shim).
-        """
         return self.ingest_events(batch, advance_watermark=advance_watermark and not self.catch_up.owed)
 
     def ingest_events(self, batch: dict[str, Any], *, advance_watermark: bool) -> dict[str, Any]:
-        """Ingest one ``EventBatch`` (live or the catch-up's replay) and persist its checkpoint."""
         validate('EventBatch', batch)
         if self.descriptor is None:
             raise ProtocolError(ERRORS['notInitialized'], 'The adapter session is not initialized')
@@ -239,31 +137,28 @@ class AdapterHost:
         messages: list[ChannelEvent] = []
 
         def flush() -> None:
-            # Consecutive messages are one ingest (one delivery batch per target, C4).
             if messages:
-                outcomes.extend(result.outcome for result in ingest(
+                outcomes.extend(r.outcome for r in ingest(
                     self.owner, messages, store=self.store, media=self, lookup=self,
                     advance_watermark=advance_watermark))
                 messages.clear()
+
         for envelope in batch['events']:
             if envelope['type'] == 'message':
                 messages.append(event_from_envelope(self.channel, envelope, store=self.store))
                 continue
-            # An edit or recall applies after the messages before it, in delivery order.
             flush()
-            change = change_from_envelope(self.channel, envelope, store=self.store)
-            outcomes.append(ingress.apply_change(self.owner, change, store=self.store).outcome)
+            outcomes.append(ingress.apply_change(
+                self.owner, change_from_envelope(self.channel, envelope, store=self.store), store=self.store).outcome)
         flush()
         if batch.get('checkpoint') is not None:
-            checkpoint = batch['checkpoint']
-            self.store.update_account(self.channel, lambda account: {**account, 'protocolCheckpoint': checkpoint})
+            cp = batch['checkpoint']
+            self.store.update_account(self.channel, lambda a: {**a, 'protocolCheckpoint': cp})
         return validate('EventBatchAck', {'results': [
-            {'eventId': envelope['eventId'], 'outcome': outcome}
-            for envelope, outcome in zip(batch['events'], outcomes)]})
+            {'eventId': env['eventId'], 'outcome': out} for env, out in zip(batch['events'], outcomes)]})
 
     def health(self, health: dict[str, Any]) -> None:
-        """An adapter-reported transition; ``connected`` owes a catch-up, run off this thread (P3)."""
-        connected = _valid_health(health)['state'] == 'connected'
+        connected = _rust('channels.host.check_health', {'health': validate('Health', health)})['connected']
         if connected:
             self.catch_up.owe()
         self.record_health(health)
@@ -271,7 +166,7 @@ class AdapterHost:
             self.catch_up.start()
 
     def record_health(self, health: dict[str, Any]) -> None:
-        _valid_health(health)
+        _rust('channels.host.check_health', {'health': validate('Health', health)})
         with self._lock:
             self.health_log.append(dict(health))
         if self.record_status:
@@ -284,29 +179,20 @@ class AdapterHost:
         with self._lock:
             return dict(self.health_log[-1]) if self.health_log else None
 
-    # ── ports for the existing core ──────────────────────────────────
     def download_media(self, item: ChannelMedia, path: str) -> dict[str, Any]:
-        """``lib.channels.media.MediaPort``: the original behind ``item``'s locator."""
         if not self.supports('download'):
             return {'ok': False, 'detail': 'this channel cannot download media'}
-        result = self.call('download', {'locator': item.source, 'path': path})
-        return {'ok': result['ok'], 'contentType': result.get('contentType', ''),
-                'detail': result.get('detail', '')}
+        res = self.call('download', {'locator': item.source, 'path': path})
+        return {'ok': res['ok'], 'contentType': res.get('contentType', ''), 'detail': res.get('detail', '')}
 
     def lookup_message(self, thread: ThreadKey, message_id: str, seq: str):
-        """``lib.channels.quotes.MessageLookup``: one quoted message by its ID, through ``message``.
-
-        None where the adapter declares no ``history.message``; a session that is down cannot be asked.
-        """
         from lib.channels.quotes import LookupAnswer, LookupUnavailable
         if not self.supports('message'):
             return None
         state = (self.last_health or {}).get('state')
         if state is not None and state not in ('connected', 'degraded'):
             raise LookupUnavailable(f'The {self.channel} session is {state}')
-        query: dict[str, Any] = {'thread': thread_ref(thread), 'messageId': message_id}
-        if seq:
-            query['seq'] = seq
+        query: dict[str, Any] = {'thread': thread_ref(thread), 'messageId': message_id, **({'seq': seq} if seq else {})}
         result = self.call('message', query)
         if not result['found']:
             return LookupAnswer(False)
@@ -315,75 +201,53 @@ class AdapterHost:
         return LookupAnswer(True, quoted_from_protocol(result['message']))
 
     def identity_for(self, thread: ThreadKey) -> str:
-        """The outbound identity of a send (the fallback chain starts at bot only in the robot's chat, C6)."""
         identities = (self.descriptor or {}).get('identities') or {}
         is_robot = False
         if 'self' in identities and 'bot' in identities:
             from lib.channels.policy import robot_thread
             is_robot = robot_thread(self.store.account(self.channel)) == str(thread)
-        return _rust('channels.host.identity_for', {
-            'descriptor': self.descriptor, 'is_robot_thread': is_robot,
-        })['identity']
+        return _rust('channels.host.identity_for', {'descriptor': self.descriptor, 'is_robot_thread': is_robot})['identity']
 
     def sender(self) -> 'HostSender':
         return HostSender(self)
 
 
 class HostSender:
-    """``lib.channels.outbox.OutboxSender`` over the protocol: one intent per platform message."""
-
     def __init__(self, host: AdapterHost):
         self.host = host
 
-    def _intent(self, thread: ThreadKey, marker: str, part: dict[str, Any]) -> dict[str, Any]:
-        return {'intentId': marker, 'idempotencyKey': marker, 'thread': thread_ref(thread),
-                'identity': self.host.identity_for(thread), 'part': part}
-
     def _send(self, intent: dict[str, Any]) -> dict[str, Any]:
-        held = self._rate_limit_remaining_ms()
+        held = _rust('channels.host.rate_limit_remaining_ms', {
+            'last_health': self.host.last_health, 'now_ms': self.host._now_ms(),
+        })['remaining_ms']
         if held:
-            # Not attempted: the adapter reported the platform's rate limit until resumeAtMs (P4, P6).
             return {'ok': False, 'clientId': '', 'retryAfterMs': held,
                     'error': {'code': 'rate_limited', 'message': 'the platform rate limit holds sends'}}
         receipt = self.host.call('send', intent)
-        if receipt['intentId'] != intent['intentId']:
-            raise ProtocolError(ERRORS['invalidParams'], 'The receipt names another intent')
-        if (receipt['status'], receipt.get('code'), receipt.get('retryAfterMs')) == ('deferred', 'rate_limited', None):
-            window = self._documented_window_ms(intent['identity'])
-            if window is not None:
-                receipt = {**receipt, 'retryAfterMs': window}
-        return legacy_from_receipt(receipt)
+        return _rust('channels.host.finalize_receipt', {
+            'intent': intent, 'receipt': receipt, 'descriptor': self.host.descriptor,
+        })['result']
 
-    def _rate_limit_remaining_ms(self) -> int | None:
-        return _rust('channels.host.rate_limit_remaining_ms', {
-            'last_health': self.host.last_health, 'now_ms': self.host._now_ms(),
-        })['remaining_ms']
-
-    def _documented_window_ms(self, identity: str) -> int | None:
-        return _rust('channels.host.documented_window_ms', {
-            'descriptor': self.host.descriptor, 'identity': identity,
-        })['window_ms']
-
-    def send(self, thread: ThreadKey, text: str, *, marker: str,
-             reply_to_external_id: str | None) -> dict[str, Any]:
-        identity = (self.host.descriptor or {}).get('identities', {}).get(self.host.identity_for(thread)) or {}
-        fmt = (identity.get('formats') or ['markdown'])[0]
-        intent = self._intent(thread, marker, {'type': 'text', 'format': fmt, 'text': text})
-        if reply_to_external_id:
-            intent['replyTo'] = {'messageId': reply_to_external_id, 'seq': reply_to_external_id}
+    def send(self, thread: ThreadKey, text: str, *, marker: str, reply_to_external_id: str | None) -> dict[str, Any]:
+        intent = _rust('channels.host.build_text_intent', {
+            'thread': str(thread), 'marker': marker, 'text': text,
+            'identity': self.host.identity_for(thread), 'descriptor': self.host.descriptor,
+            'reply_to': reply_to_external_id or '',
+        })['intent']
         return self._send(intent)
 
     def send_attachment(self, thread: ThreadKey, path: str, *, kind: str, marker: str) -> dict[str, Any]:
         part = {'type': 'attachment', 'kind': kind, 'name': os.path.basename(path), 'path': path,
                 'sizeBytes': os.path.getsize(path), 'sha256': _sha256(path)}
-        return self._send(self._intent(thread, marker, part))
+        return self._send({'intentId': marker, 'idempotencyKey': marker, 'thread': thread_ref(thread),
+                           'identity': self.host.identity_for(thread), 'part': part})
 
     def _history(self, thread: ThreadKey, bound: dict[str, Any]) -> list[ChannelEvent]:
         if not self.host.supports('history'):
-            return []  # today's outbox then sends an unknown item again (docs/CHANNEL_PROTOCOL.md P4)
+            return []
         page = self.host.call('history', {'thread': thread_ref(thread), **bound})
-        return [event_from_envelope(self.host.channel, envelope, store=self.host.store)
-                for envelope in page['events'] if envelope['type'] == 'message']
+        return [event_from_envelope(self.host.channel, env, store=self.host.store)
+                for env in page['events'] if env['type'] == 'message']
 
     def history_since(self, thread: ThreadKey, since_ms: int) -> list[ChannelEvent]:
         return self._history(thread, {'sinceMs': int(since_ms)})

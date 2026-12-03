@@ -1,9 +1,4 @@
-"""Record worker drift; run repair only at the admitted search's owner boundary.
-
-The listener never launches work. Scoped duplicate/cooldown suppression retains
-only reconstructible attempt metadata, never credentials or executable rules.
-The search handler owns execution lifetime, cancellation and model accounting.
-"""
+"""Record worker drift; run repair only at the admitted search's owner boundary."""
 from __future__ import annotations
 
 import os
@@ -11,24 +6,28 @@ import threading
 import time
 
 from lib.log import audit_log, get_logger
+from lib.server_boot._tail_bridge import call as _tail_call
 from .runner import RepairExecution, run_doctor
 
 logger = get_logger(__name__)
-_ENV_OFF = ('0', 'false', 'no', 'off')
 _lock = threading.Lock()
 _last_attempt = {}
 _in_flight = set()
 
 
-def _doctor_enabled():
-    return os.environ.get('TOFU_SITE_DOCTOR', '1').strip().lower() not in _ENV_OFF
+def _trigger_cfg() -> dict:
+    return _tail_call('site_doctor.trigger_config', {
+        'enabled_raw': os.environ.get('TOFU_SITE_DOCTOR', '1'),
+        'cooldown_raw': os.environ.get('TOFU_SITE_DOCTOR_COOLDOWN_S', '10800'),
+    })
 
 
-def _cooldown_s():
-    try:
-        return int(os.environ.get('TOFU_SITE_DOCTOR_COOLDOWN_S', '10800'))
-    except ValueError:
-        return 10800
+def _doctor_enabled() -> bool:
+    return _trigger_cfg()['enabled']
+
+
+def _cooldown_s() -> int:
+    return _trigger_cfg()['cooldown_s']
 
 
 def on_site_drift(site, url, evidence):
@@ -47,15 +46,20 @@ def on_site_drift(site, url, evidence):
 
 def repair_observation(scope, browser, site, url, evidence):
     """Called synchronously by the completed, admitted search occurrence."""
-    if not _doctor_enabled():
+    cfg = _trigger_cfg()
+    if not cfg['enabled']:
         return
     from lib.agent_core.execution_budget import ExecutionBudget, model_budget_admission
+    from lib.browser.access import require_existing_write_access
     from lib.tasks_pkg.manager import make_task_abort_check
+
     parent_abort = make_task_abort_check(scope.task, nonblocking_storage=True)
+
     def abort():
         return (scope.task.get('_principalContext') != scope.principal_payload
                 or scope.task.get('_executionBudget') is not scope.budget
                 or parent_abort())
+
     if not isinstance(scope.budget, ExecutionBudget):
         scope.emit({'stage': 'site_repair', 'site': site,
                     'detail': 'Site repair requires the search execution account',
@@ -63,30 +67,35 @@ def repair_observation(scope, browser, site, url, evidence):
         return
     if abort():
         return
-    from lib.browser.access import require_existing_write_access
+
     def authorize():
-        require_existing_write_access(scope.repository.owner_id, url,
-                       client_id=scope.binding.client_id, profile=scope.binding.profile)
+        require_existing_write_access(
+            scope.repository.owner_id, url,
+            client_id=scope.binding.client_id, profile=scope.binding.profile)
+
     try:
         authorize()
     except PermissionError as error:
         scope.emit({'stage': 'site_repair', 'site': site,
-                    'detail': str(error),
-                    'result': {'pinned': False, 'detail': str(error)}})
+                    'detail': str(error), 'result': {'pinned': False, 'detail': str(error)}})
         return
+
     key = (scope.repository.owner_id, scope.principal_payload.get('tenant_id'),
            scope.binding.client_id, scope.binding.profile, site)
     with _lock:
         now = time.monotonic()
-        cooldown = _cooldown_s()
-        # Expired observations confer no admission rights and need no retention.
-        for old, stamp in tuple(_last_attempt.items()):
-            if now - stamp >= cooldown:
-                _last_attempt.pop(old, None)
-        if key in _in_flight or key in _last_attempt:
+        decision = _tail_call('site_doctor.trigger_admit', {
+            'now': now, 'cooldown_s': cfg['cooldown_s'], 'key': list(key),
+            'last_attempt': [[list(k), stamp] for k, stamp in _last_attempt.items()],
+            'in_flight': [list(k) for k in _in_flight],
+        })
+        for expired in decision['expired_keys']:
+            _last_attempt.pop(tuple(expired), None)
+        if not decision['admitted']:
             return
         _in_flight.add(key)
         _last_attempt[key] = now
+
     started = False
     try:
         admission = model_budget_admission(scope.task, cancelled=abort)

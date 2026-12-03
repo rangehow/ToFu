@@ -1,0 +1,38 @@
+[package]
+name = "tofu-lib-tail"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust standalone domain engine for the final 35 lib/* subpackages (agent_loop, task_replay, pdf_relayout, image_gen, doc_parser, agent_verdict, transcription, openapi, pdf_translate, context_limits, rate_limit, conv_config, agent_inbox, log_clean, api_keys, turn_verdict, byo, chat, site_doctor, site_packs, file_reader, text_lang, app, presence, cross_dc, mt_provider, tts, model_profiles, server_boot, resource_control, acceptance, proof, desktop_wire, site_knowledge, response_surfaces) with CLI & persistent JSONL daemon for Tofu (Phase 5 Wave 13F)"
+publish = false
+
+# Standalone pure-Rust crate (never joins the root Cargo workspace).
+[workspace]
+
+[lib]
+name = "tofu_lib_tail"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-lib-tail-cli"
+path = "src/bin/tofu_lib_tail_cli.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+hex = "0.4"
+indexmap = { version = "2", features = ["serde"] }
+percent-encoding = "2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+url = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

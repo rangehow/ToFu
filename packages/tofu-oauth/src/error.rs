@@ -79,6 +79,14 @@ impl OAuthError {
         Self::new("JsonStoreReadError", message)
     }
 
+    pub fn antigravity_error(message: impl Into<String>) -> Self {
+        Self::new("AntigravityError", message)
+    }
+
+    pub fn native_route_error(message: impl Into<String>) -> Self {
+        Self::new("NativeRouteError", message)
+    }
+
     pub fn with_kind(mut self, kind: impl Into<String>) -> Self {
         self.0.kind = Some(kind.into());
         self

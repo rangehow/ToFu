@@ -4,6 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
+use crate::crypto::py_json_dumps;
+use crate::rpc::RpcError;
+
 pub const PROGRAM_ROUND_BASE: i64 = 8_800_000;
 
 fn program_call_id(item: &Map<String, Value>) -> String {
@@ -636,4 +639,798 @@ pub fn next_program_round_num(rounds: &[Value]) -> i64 {
         cand += 1;
     }
     cand
+}
+
+fn is_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+    }
+}
+
+fn program_backend(run: &Map<String, Value>) -> String {
+    if let Some(declared) = run.get("backend").and_then(Value::as_str) {
+        if matches!(
+            declared,
+            "native_openai" | "local_javascript" | "local_toolscript"
+        ) {
+            return declared.to_string();
+        }
+    }
+    match run.get("source").and_then(Value::as_str) {
+        Some("execute_program" | "local_toolscript") => "local_toolscript".to_string(),
+        _ => "native_openai".to_string(),
+    }
+}
+
+fn insert_before_children(rounds: &mut Vec<Value>, parent: Value, child_ids: &[String]) -> usize {
+    let wanted: HashSet<&str> = child_ids.iter().map(String::as_str).collect();
+    for (idx, row) in rounds.iter().enumerate() {
+        if let Some(cid) = row
+            .as_object()
+            .and_then(|o| o.get("toolCallId"))
+            .and_then(Value::as_str)
+        {
+            if wanted.contains(cid) {
+                rounds.insert(idx, parent);
+                return idx;
+            }
+        }
+    }
+    rounds.push(parent);
+    rounds.len() - 1
+}
+
+fn dedup_append_strings(existing: &[String], extra: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(existing.len() + extra.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for s in existing.iter().chain(extra.iter()) {
+        if seen.insert(s.clone()) {
+            out.push(s.clone());
+        }
+    }
+    out
+}
+
+fn string_vec(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+struct ProjectResult {
+    parent_index: usize,
+    created: bool,
+    events: Vec<Value>,
+    execution: Value,
+    audit_outcome: Option<Value>,
+}
+
+fn project_program_run_inner(
+    rounds: &mut Vec<Value>,
+    run: &mut Map<String, Value>,
+    llm_round_param: Option<i64>,
+    terminal_param: Option<bool>,
+    progress: bool,
+    t_now: &Value,
+) -> Result<ProjectResult, RpcError> {
+    let call_id = run
+        .get("callId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if call_id.is_empty() {
+        return Err(RpcError::value("program run requires callId"));
+    }
+    if let Some(lr) = llm_round_param {
+        if run.get("llmRound").is_none_or(Value::is_null) {
+            run.insert("llmRound".into(), json!(lr));
+        }
+    }
+    let llm_round_val: Value = match llm_round_param {
+        Some(lr) => json!(lr),
+        None => run.get("llmRound").cloned().unwrap_or(Value::Null),
+    };
+    let source = run
+        .get("source")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("openai_ptc")
+        .to_string();
+    let backend = program_backend(run);
+
+    let children: Vec<&Map<String, Value>> = run
+        .get("childCalls")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_object).collect())
+        .unwrap_or_default();
+    let child_ids: Vec<String> = children
+        .iter()
+        .filter_map(|c| {
+            c.get("id")
+                .filter(|v| is_truthy(Some(*v)))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    let child_tools: Vec<String> = children
+        .iter()
+        .filter_map(|c| {
+            c.get("name")
+                .filter(|v| is_truthy(Some(*v)))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+
+    let run_status = run
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("running")
+        .to_string();
+    let execution = json!({
+        "lane": "programmatic",
+        "kind": "program_run",
+        "backend": backend,
+        "call_id": call_id,
+        "status": run_status,
+        "child_call_count": children.len(),
+        "round_index": llm_round_val,
+    });
+
+    let existing_idx = rounds.iter().position(|row| {
+        row.as_object().is_some_and(|o| {
+            is_truthy(o.get("_programSynthetic"))
+                && o.get("_programCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    == call_id
+        })
+    });
+
+    let mut events: Vec<Value> = Vec::new();
+    let created = existing_idx.is_none();
+    let parent_idx = if let Some(idx) = existing_idx {
+        idx
+    } else {
+        let rn = next_program_round_num(rounds);
+        let t_start = run
+            .get("tStart")
+            .filter(|v| is_truthy(Some(*v)))
+            .cloned()
+            .unwrap_or_else(|| t_now.clone());
+        let code = run
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let limits = run
+            .get("limits")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let parent = json!({
+            "roundNum": rn,
+            "llmRound": llm_round_val,
+            "status": "searching",
+            "attentionKind": "important",
+            "_programSynthetic": true,
+            "_programCallId": call_id,
+            "programCode": code,
+            "programStatus": "running",
+            "programSource": source,
+            "programBackend": backend,
+            "childCallIds": child_ids,
+            "childToolNames": child_tools,
+            "programLimits": Value::Object(limits),
+            "tStart": t_start,
+        });
+        insert_before_children(rounds, parent, &child_ids)
+    };
+
+    let parent = rounds[parent_idx].as_object_mut().unwrap();
+    if created {
+        events.push(json!({
+            "event_type": "PROGRAM_START",
+            "kwargs": {
+                "roundNum": parent.get("roundNum").cloned().unwrap_or(Value::Null),
+                "llmRound": llm_round_val,
+                "programCallId": call_id,
+                "code": parent.get("programCode").cloned().unwrap_or_else(|| Value::String(String::new())),
+                "childCallIds": child_ids,
+                "childToolNames": child_tools,
+                "limits": parent.get("programLimits").cloned().unwrap_or_else(|| Value::Object(Map::new())),
+                "status": "running",
+                "source": source,
+                "backend": backend,
+                "tStart": parent.get("tStart").cloned().unwrap_or(Value::Null),
+            }
+        }));
+    } else {
+        let prior_child_ids = string_vec(parent.get("childCallIds"));
+        let prior_child_tools = string_vec(parent.get("childToolNames"));
+        if !llm_round_val.is_null() && parent.get("llmRound").is_none_or(Value::is_null) {
+            parent.insert("llmRound".into(), llm_round_val.clone());
+        }
+        if let Some(code) = run.get("code").filter(|v| is_truthy(Some(*v))) {
+            if let Some(cs) = code.as_str() {
+                parent.insert("programCode".into(), Value::String(cs.to_string()));
+            }
+        }
+        parent.insert("programSource".into(), Value::String(source.clone()));
+        parent.insert("programBackend".into(), Value::String(backend.clone()));
+        if let Some(lim) = run
+            .get("limits")
+            .filter(|v| is_truthy(Some(*v)))
+            .and_then(Value::as_object)
+        {
+            parent.insert("programLimits".into(), Value::Object(lim.clone()));
+        }
+        if !child_ids.is_empty() {
+            let merged = dedup_append_strings(&prior_child_ids, &child_ids);
+            parent.insert("childCallIds".into(), json!(merged));
+        }
+        if !child_tools.is_empty() {
+            let merged = dedup_append_strings(&prior_child_tools, &child_tools);
+            parent.insert("childToolNames".into(), json!(merged));
+        }
+        let new_child_ids = string_vec(parent.get("childCallIds"));
+        let new_child_tools = string_vec(parent.get("childToolNames"));
+        let structure_changed =
+            prior_child_ids != new_child_ids || prior_child_tools != new_child_tools;
+        let terminal_truthy = terminal_param.unwrap_or(false);
+        if progress
+            && structure_changed
+            && !terminal_truthy
+            && run_status == "running"
+            && parent.get("programStatus").and_then(Value::as_str) == Some("running")
+        {
+            events.push(json!({
+                "event_type": "PROGRAM_PROGRESS",
+                "kwargs": {
+                    "roundNum": parent.get("roundNum").cloned().unwrap_or(Value::Null),
+                    "llmRound": parent.get("llmRound").cloned().unwrap_or(Value::Null),
+                    "programCallId": call_id,
+                    "childCallIds": new_child_ids,
+                    "childToolNames": new_child_tools,
+                    "status": "running",
+                    "source": source,
+                    "backend": backend,
+                }
+            }));
+        }
+        if terminal_truthy && structure_changed {
+            events.push(json!({
+                "event_type": "PROGRAM_START",
+                "kwargs": {
+                    "roundNum": parent.get("roundNum").cloned().unwrap_or(Value::Null),
+                    "llmRound": parent.get("llmRound").cloned().unwrap_or(Value::Null),
+                    "programCallId": call_id,
+                    "code": parent.get("programCode").and_then(Value::as_str).unwrap_or(""),
+                    "childCallIds": string_vec(parent.get("childCallIds")),
+                    "childToolNames": string_vec(parent.get("childToolNames")),
+                    "limits": parent.get("programLimits").cloned().unwrap_or_else(|| Value::Object(Map::new())),
+                    "status": "running",
+                    "source": source,
+                    "backend": backend,
+                    "tStart": parent.get("tStart").cloned().unwrap_or(Value::Null),
+                }
+            }));
+        }
+    }
+
+    if let Some(fp) = run.get("fingerprint").filter(|v| is_truthy(Some(*v))) {
+        parent.insert("programFingerprint".into(), fp.clone());
+    }
+    if let Some(stats) = run.get("stats").and_then(Value::as_object) {
+        parent.insert("programStats".into(), Value::Object(stats.clone()));
+    }
+
+    let resolved_terminal = terminal_param.unwrap_or(run_status != "running");
+    let mut audit_outcome = None;
+    if resolved_terminal {
+        let result = if run_status == "completed" {
+            run.get("result").cloned().unwrap_or(Value::Null)
+        } else if let Some(err) = run.get("error") {
+            err.clone()
+        } else {
+            run.get("result").cloned().unwrap_or(Value::Null)
+        };
+        let changed = parent.get("programStatus").and_then(Value::as_str)
+            != Some(run_status.as_str())
+            || parent.get("programResult").unwrap_or(&Value::Null) != &result;
+        parent.insert("programStatus".into(), Value::String(run_status.clone()));
+        parent.insert("programResult".into(), result.clone());
+        parent.insert(
+            "status".into(),
+            Value::String(if run_status == "completed" {
+                "done".into()
+            } else {
+                "error".into()
+            }),
+        );
+        if changed {
+            if !run.contains_key("tEnd") {
+                run.insert("tEnd".into(), t_now.clone());
+            }
+            let t_end = run.get("tEnd").cloned().unwrap_or(Value::Null);
+            parent.insert("tEnd".into(), t_end.clone());
+            events.push(json!({
+                "event_type": "PROGRAM_OUTPUT",
+                "kwargs": {
+                    "roundNum": parent.get("roundNum").cloned().unwrap_or(Value::Null),
+                    "llmRound": parent.get("llmRound").cloned().unwrap_or(Value::Null),
+                    "programCallId": call_id,
+                    "result": result,
+                    "status": run_status,
+                    "stats": run.get("stats").and_then(Value::as_object).cloned().map(Value::Object).unwrap_or_else(|| Value::Object(Map::new())),
+                    "childCallIds": string_vec(parent.get("childCallIds")),
+                    "childToolNames": string_vec(parent.get("childToolNames")),
+                    "source": source,
+                    "backend": backend,
+                    "tStart": parent.get("tStart").cloned().unwrap_or(Value::Null),
+                    "tEnd": t_end,
+                }
+            }));
+            audit_outcome = Some(json!({
+                "callId": call_id,
+                "backend": backend,
+                "status": run_status,
+            }));
+        }
+    }
+
+    Ok(ProjectResult {
+        parent_index: parent_idx,
+        created,
+        events,
+        execution,
+        audit_outcome,
+    })
+}
+
+pub fn program_project_run(payload: &Value) -> Result<Value, RpcError> {
+    let mut rounds = payload
+        .get("tool_rounds")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut run = payload
+        .get("run")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let llm_round = payload.get("llm_round").and_then(Value::as_i64);
+    let terminal = payload.get("terminal").and_then(Value::as_bool);
+    let progress = payload
+        .get("progress")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let t_now = payload.get("t_now").cloned().unwrap_or(Value::Null);
+
+    let res =
+        project_program_run_inner(&mut rounds, &mut run, llm_round, terminal, progress, &t_now)?;
+    let parent = rounds[res.parent_index].clone();
+    Ok(json!({
+        "run": Value::Object(run),
+        "tool_rounds": rounds,
+        "parent": parent,
+        "parent_index": res.parent_index,
+        "created": res.created,
+        "events": res.events,
+        "execution": res.execution,
+        "audit_outcome": res.audit_outcome,
+    }))
+}
+
+pub fn program_reconcile_items(payload: &Value) -> Result<Value, RpcError> {
+    let canon = canonicalize_ids(payload);
+    let mut runs = canon
+        .get("program_runs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let items = canon
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let tool_calls = canon
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let warnings = canon
+        .get("warnings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut rounds = payload
+        .get("tool_rounds")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let llm_round = payload
+        .get("llm_round")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let limits = payload
+        .get("limits")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let t_now = payload
+        .get("t_start")
+        .or_else(|| payload.get("t_now"))
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let programs: Vec<&Map<String, Value>> = items
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|o| o.get("type").and_then(Value::as_str) == Some("program"))
+        .collect();
+    let outputs: Vec<&Map<String, Value>> = items
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|o| o.get("type").and_then(Value::as_str) == Some("program_output"))
+        .collect();
+
+    if programs.is_empty() && outputs.is_empty() {
+        return Ok(json!({
+            "program_runs": runs,
+            "items": items,
+            "tool_calls": tool_calls,
+            "tool_rounds": rounds,
+            "events": [],
+            "executions": [],
+            "audits": [],
+            "warnings": warnings,
+            "touched": 0,
+        }));
+    }
+
+    let mut children_by_program: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for tc in &tool_calls {
+        let Some(tc_obj) = tc.as_object() else {
+            continue;
+        };
+        let Some(caller) = tc_obj.get("caller").and_then(Value::as_object) else {
+            continue;
+        };
+        if caller.get("type").and_then(Value::as_str) != Some("program") {
+            continue;
+        }
+        let parent_id = caller
+            .get("caller_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if parent_id.is_empty() {
+            continue;
+        }
+        let cid = tc_obj
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let name = tc_obj
+            .get("function")
+            .and_then(Value::as_object)
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        children_by_program
+            .entry(parent_id)
+            .or_default()
+            .push((cid, name));
+    }
+
+    type ProgramPair<'a> = (
+        Option<&'a Map<String, Value>>,
+        Option<&'a Map<String, Value>>,
+    );
+    let mut order: Vec<String> = Vec::new();
+    let mut by_id: HashMap<String, ProgramPair<'_>> = HashMap::new();
+    for item in programs.into_iter().chain(outputs) {
+        let cid = program_call_id(item);
+        if cid.is_empty() {
+            continue;
+        }
+        if !by_id.contains_key(&cid) {
+            order.push(cid.clone());
+        }
+        let entry = by_id.entry(cid).or_insert((None, None));
+        match item.get("type").and_then(Value::as_str) {
+            Some("program") => entry.0 = Some(item),
+            Some("program_output") => entry.1 = Some(item),
+            _ => {}
+        }
+    }
+
+    let mut all_events: Vec<Value> = Vec::new();
+    let mut all_executions: Vec<Value> = Vec::new();
+    let mut all_audits: Vec<Value> = Vec::new();
+    let mut touched = 0usize;
+
+    for call_id in order {
+        let (prog_opt, out_opt) = by_id.remove(&call_id).unwrap_or((None, None));
+        let children = children_by_program.remove(&call_id).unwrap_or_default();
+        let run = ensure_program_run(&mut runs, &call_id, Some(llm_round), "", &limits, &t_now);
+        if let Some(prog) = prog_opt {
+            if let Some(code) = prog.get("code").filter(|v| is_truthy(Some(*v))) {
+                if let Some(cs) = code.as_str() {
+                    run.insert("code".into(), Value::String(cs.to_string()));
+                }
+            }
+            if let Some(fp) = prog.get("fingerprint").filter(|v| is_truthy(Some(*v))) {
+                run.insert("fingerprint".into(), fp.clone());
+            }
+        }
+        for (cid, name) in &children {
+            upsert_child(run, cid, name, &t_now);
+        }
+        if let Some(out) = out_opt {
+            let st = out
+                .get("status")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("completed");
+            run.insert("status".into(), Value::String(st.to_string()));
+            run.insert(
+                "result".into(),
+                out.get("result").cloned().unwrap_or(Value::Null),
+            );
+        }
+        let pr = project_program_run_inner(
+            &mut rounds,
+            run,
+            Some(llm_round),
+            Some(out_opt.is_some()),
+            false,
+            &t_now,
+        )?;
+        all_events.extend(pr.events);
+        all_executions.push(pr.execution);
+        if let Some(audit) = pr.audit_outcome {
+            all_audits.push(audit);
+        }
+        touched += 1;
+    }
+
+    Ok(json!({
+        "program_runs": runs,
+        "items": items,
+        "tool_calls": tool_calls,
+        "tool_rounds": rounds,
+        "events": all_events,
+        "executions": all_executions,
+        "audits": all_audits,
+        "warnings": warnings,
+        "touched": touched,
+    }))
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: i64) -> (String, bool) {
+    let limit = max_bytes.max(0) as usize;
+    if value.len() <= limit {
+        return (value.to_string(), false);
+    }
+    if limit == 0 {
+        return (String::new(), true);
+    }
+    let mut end = limit;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    (value[..end].to_string(), true)
+}
+
+fn text_lane_content(content: &Value) -> Value {
+    if let Some(obj) = content.as_object() {
+        if is_truthy(obj.get("__screenshot__")) {
+            let fb = obj
+                .get("_text_fallback")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("[Image captured]");
+            return Value::String(fb.to_string());
+        }
+        if is_truthy(obj.get("__batch_images__")) {
+            let fb = obj
+                .get("_text_content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("[Images loaded]");
+            return Value::String(fb.to_string());
+        }
+    }
+    content.clone()
+}
+
+fn encode_programmatic_output_bytes(content: &Value, max_bytes: Option<i64>) -> (usize, bool) {
+    let degraded = text_lane_content(content);
+    let raw_text = match &degraded {
+        Value::String(s) => s.clone(),
+        Value::Null => py_json_dumps(&Value::String(String::new()), false, false, false),
+        other => py_json_dumps(other, false, false, false),
+    };
+    let (text, truncated) = match max_bytes {
+        Some(limit) => truncate_utf8_bytes(&raw_text, limit),
+        None => (raw_text, false),
+    };
+    (text.len(), truncated)
+}
+
+pub fn program_settle_call(payload: &Value) -> Value {
+    let mut runs = payload
+        .get("program_runs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let Some(caller) = payload.get("caller").and_then(Value::as_object) else {
+        return json!({ "program_runs": runs, "updated": false });
+    };
+    if caller.get("type").and_then(Value::as_str) != Some("program") {
+        return json!({ "program_runs": runs, "updated": false });
+    }
+    let parent_id = caller
+        .get("caller_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if parent_id.is_empty() {
+        return json!({ "program_runs": runs, "updated": false });
+    }
+    let call_id = payload.get("call_id").and_then(Value::as_str).unwrap_or("");
+    let name = payload
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let status = payload.get("status").and_then(Value::as_str).unwrap_or("");
+    let limits = payload
+        .get("limits")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let t_now = payload.get("t_now").cloned().unwrap_or(Value::Null);
+    let max_output_bytes = payload
+        .get("max_output_bytes")
+        .and_then(Value::as_i64)
+        .unwrap_or(1_048_576);
+    let has_content = payload
+        .get("has_content")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let run = ensure_program_run(&mut runs, parent_id, None, "", &limits, &t_now);
+    let prev_out_bytes = run.get("outputBytes").and_then(Value::as_i64).unwrap_or(0);
+    let prev_raw_bytes = run
+        .get("rawOutputBytes")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let prev_trunc = run
+        .get("outputTruncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let child = upsert_child(run, call_id, name, &t_now);
+    child.insert("status".into(), Value::String(status.to_string()));
+    child.insert("tEnd".into(), t_now);
+
+    if has_content && !child.contains_key("rawOutputBytes") {
+        let content = payload.get("content").unwrap_or(&Value::Null);
+        let (raw_bytes, _raw_trunc) = encode_programmatic_output_bytes(content, None);
+        let remaining = (max_output_bytes - prev_out_bytes).max(0);
+        let (output_bytes, truncated) = encode_programmatic_output_bytes(content, Some(remaining));
+        child.insert("rawOutputBytes".into(), json!(raw_bytes as i64));
+        child.insert("outputBytes".into(), json!(output_bytes as i64));
+        child.insert("outputTruncated".into(), Value::Bool(truncated));
+        run.insert(
+            "rawOutputBytes".into(),
+            json!(prev_raw_bytes + raw_bytes as i64),
+        );
+        run.insert(
+            "outputBytes".into(),
+            json!(prev_out_bytes + output_bytes as i64),
+        );
+        run.insert(
+            "outputTruncated".into(),
+            Value::Bool(prev_trunc || truncated),
+        );
+    }
+
+    json!({
+        "program_runs": runs,
+        "updated": true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_program_run_inserts_before_child_and_emits_lifecycle_events() {
+        let err = program_project_run(&json!({ "run": {}, "tool_rounds": [] }));
+        assert!(err.is_err());
+
+        let created = program_project_run(&json!({
+            "run": {
+                "callId": "prog-1",
+                "code": "x = 1",
+                "status": "running",
+                "childCalls": [{ "id": "c1", "name": "read_files" }]
+            },
+            "tool_rounds": [
+                { "roundNum": 1, "toolCallId": "other" },
+                { "roundNum": 2, "toolCallId": "c1" }
+            ],
+            "llm_round": 0,
+            "t_now": 100
+        }))
+        .unwrap();
+        assert_eq!(created["created"], true);
+        assert_eq!(created["parent_index"], 1);
+        assert_eq!(created["events"][0]["event_type"], "PROGRAM_START");
+
+        let finished = program_project_run(&json!({
+            "run": {
+                "callId": "prog-1",
+                "code": "x = 1",
+                "status": "completed",
+                "result": { "ok": true },
+                "childCalls": [{ "id": "c1", "name": "read_files" }]
+            },
+            "tool_rounds": created["tool_rounds"],
+            "llm_round": 0,
+            "t_now": 250
+        }))
+        .unwrap();
+        assert_eq!(finished["created"], false);
+        assert_eq!(finished["parent"]["status"], "done");
+        assert_eq!(finished["events"][0]["event_type"], "PROGRAM_OUTPUT");
+        assert_eq!(finished["audit_outcome"]["status"], "completed");
+    }
+
+    #[test]
+    fn settle_programmatic_call_enforces_cumulative_byte_budget() {
+        let r1 = program_settle_call(&json!({
+            "program_runs": [],
+            "caller": { "type": "program", "caller_id": "p1" },
+            "call_id": "c1",
+            "tool_name": "read_files",
+            "status": "done",
+            "has_content": true,
+            "content": "abcdef",
+            "max_output_bytes": 10,
+            "t_now": 10
+        }));
+        assert_eq!(r1["program_runs"][0]["outputBytes"], 6);
+        assert_eq!(r1["program_runs"][0]["outputTruncated"], false);
+
+        let r2 = program_settle_call(&json!({
+            "program_runs": r1["program_runs"],
+            "caller": { "type": "program", "caller_id": "p1" },
+            "call_id": "c2",
+            "tool_name": "read_files",
+            "status": "done",
+            "has_content": true,
+            "content": "12345678",
+            "max_output_bytes": 10,
+            "t_now": 20
+        }));
+        assert_eq!(r2["program_runs"][0]["rawOutputBytes"], 14);
+        assert_eq!(r2["program_runs"][0]["outputBytes"], 10);
+        assert_eq!(r2["program_runs"][0]["outputTruncated"], true);
+    }
 }

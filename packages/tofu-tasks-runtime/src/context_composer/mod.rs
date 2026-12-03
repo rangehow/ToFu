@@ -2,6 +2,7 @@
 
 pub mod allowance_checklist_injections;
 pub mod clock_policy_compact;
+pub mod providers_assembly;
 pub mod registry;
 pub mod render_and_inspect;
 pub mod sections;
@@ -63,6 +64,28 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
         | "context.format_project_path_change"
         | "context.programmatic_input_literal"
         | "context.scan_sections" => render_and_inspect::dispatch_render_and_inspect(op, payload),
+
+        "context.eval_provider_capabilities"
+        | "context.assemble_provider_blocks"
+        | "context.collect_deferred_capabilities"
+        | "context.extract_disclosed_tool_names"
+        | "context.format_owner_devices_env"
+        | "context.format_programmatic_inputs"
+        | "context.tail_transition"
+        | "context.resolve_context_policy"
+        | "context.plan_context_notes"
+        | "context.render_commit_and_finish"
+        | "context.checklist_reconcile"
+        | "context.allowance_commit_plan"
+        | "context.allowance_rerender_block"
+        | "context.allowance_forecast_decision"
+        | "context.inspect_lineage"
+        | "context.validate_presentations_and_lookup"
+        | "context.plan_working_facts_text"
+        | "context.plan_turn_requirements"
+        | "context.plan_injection_cleanup" => {
+            providers_assembly::dispatch_providers_assembly(op, payload)
+        }
 
         _ => Err(RpcError::value(format!("unknown context operation: {op}"))),
     }

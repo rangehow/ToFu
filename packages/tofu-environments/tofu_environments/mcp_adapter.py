@@ -1,19 +1,13 @@
-"""Actor-bound MCP adapter over the existing environment and job services.
-
-MCPBinding is created by trusted server bootstrap, never tool arguments. The
-binding supplies the repository, provider resolver, exact-write authorizer and
-cleanup. SDK services continue to own CAS, recovery, no-replay and outputs.
-"""
+"""Actor-bound MCP adapter over the existing environment and job services."""
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Callable
 import json
 from pathlib import Path
-from jsonschema import Draft202012Validator, ValidationError
-from .contracts import Actor, EnvironmentError, canonical, seal
-from .schemas import tool_schemas
+from typing import Callable
+from .contracts import Actor, EnvironmentError, canonical, _rpc, _rpc_json
 
 EXTERNAL_WRITES = frozenset({'environment_apply', 'compute_submit', 'compute_cancel'})
+
 
 @dataclass(frozen=True)
 class MCPBinding:
@@ -24,36 +18,22 @@ class MCPBinding:
     close: Callable[[], None] | None = None
 
     def schemas(self) -> list[dict]:
-        rows = []
-        for row in tool_schemas():
-            name = row['function']['name']
-            if name == 'environment_providers':
-                continue
-            if name.startswith('environment_') and self.environment_service is None:
-                continue
-            if name.startswith('compute_') and self.job_service is None:
-                continue
-            if name == 'compute_collect' and not self.actor.project_root:
-                continue
-            rows.append(row)
-        return rows
+        return _rpc('environments.mcp_filter_schemas', {
+            'has_env_service': self.environment_service is not None,
+            'has_job_service': self.job_service is not None,
+            'has_project_root': bool(self.actor.project_root),
+        })
 
     def invoke(self, name: str, arguments: dict) -> dict:
-        schemas = {r['function']['name']: r['function'] for r in self.schemas()}
-        if name not in schemas:
-            raise EnvironmentError('tool_unavailable', 'Operation is not configured for this MCP binding')
-        try:
-            canonical(arguments)
-            Draft202012Validator(schemas[name]['parameters']).validate(arguments)
-        except ValidationError as exc:
-            raise EnvironmentError('invalid_arguments', 'Arguments do not match the declared operation') from exc
-        args = json.loads(canonical(arguments))
-        service = self.job_service if name.startswith('compute_') else self.environment_service
-        if name in EXTERNAL_WRITES:
-            if seal(args['plan']) != args['plan_hash']:
-                raise EnvironmentError('approval_scope_changed', 'Preview does not match the sealed plan')
-            # The service independently checks the owned durable plan. The
-            # trusted policy must consume a one-use grant for these exact args.
+        plan = _rpc_json('environments.mcp_validate_invoke', {
+            'name': name, 'arguments': arguments,
+            'has_env_service': self.environment_service is not None,
+            'has_job_service': self.job_service is not None,
+            'has_project_root': bool(self.actor.project_root),
+        })
+        args = plan['args']
+        service = self.job_service if plan['service_kind'] == 'job' else self.environment_service
+        if plan['is_write']:
             approved = lambda actor, digest: (
                 actor == self.actor and digest == args['plan_hash']
                 and self.authorize is not None
@@ -81,5 +61,5 @@ class MCPBinding:
             result = service.collect(self.actor, args['operation_id'], destination)
         else:
             raise EnvironmentError('tool_unavailable', 'Operation is not configured')
-        canonical(result)  # Same bounded finite JSON receipt as the SDK.
+        canonical(result)
         return result

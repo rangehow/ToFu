@@ -1,20 +1,15 @@
-"""``pins.json``: every downloaded input, and ``resolve``, which refreshes it.
-
-Entry points: ``load_pins``, ``write_pins``, ``resolve_pins`` (network; the
-only code that reads "latest" publisher indexes). Each pinned SHA-256 is
-copied from the publisher's own checksum file, recorded next to it.
-Dependencies: stdlib, ``gpgv``.
-"""
+"""``pins.json``: every downloaded input, and ``resolve``, which refreshes it."""
 from __future__ import annotations
 
-import hashlib
-import json
+import base64
+import os
 from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
 
 from . import debs
+from .elf import _call_rust
 from .fetch import fetch_bytes, fetch_pinned
 
 PINS_FORMAT = 1
@@ -34,23 +29,17 @@ class PinsError(RuntimeError):
 
 
 def load_pins(path: Path) -> dict:
-    pins = json.loads(path.read_text(encoding='utf-8'))
-    if pins.get('format') != PINS_FORMAT:
-        raise PinsError(f'{path}: unsupported pins format {pins.get("format")!r}')
-    return pins
+    return _call_rust('android.load_pins', {'path': os.fspath(path)}, error_cls=PinsError)
 
 
 def write_pins(path: Path, pins: dict) -> None:
-    path.write_text(json.dumps(pins, indent=2, sort_keys=True, ensure_ascii=False) + '\n',
-                    encoding='utf-8')
+    _call_rust('android.write_pins', {'path': os.fspath(path), 'pins': pins}, error_cls=PinsError)
 
 
 def _checksum_line(text: str, filename: str) -> str:
-    for line in text.splitlines():
-        fields = line.split()
-        if len(fields) == 2 and fields[1].lstrip('*') == filename:
-            return fields[0].lower()
-    raise PinsError(f'{filename} is not listed in its checksum file')
+    return _call_rust(
+        'android.parse_checksum_line', {'text': text, 'filename': filename}, error_cls=PinsError
+    )
 
 
 def _verify_detached(data: bytes, signature: bytes, keyring: str) -> None:
@@ -66,48 +55,39 @@ def _verify_detached(data: bytes, signature: bytes, keyring: str) -> None:
 
 
 def resolve_ubuntu_base(version: str, keyring: str) -> dict:
-    series = '.'.join(version.split('.')[:2])
-    directory = f'{UBUNTU_BASE_RELEASES}/{series}/release'
-    filename = f'ubuntu-base-{version}-base-{APT_ARCHITECTURE}.tar.gz'
-    sums = fetch_bytes(f'{directory}/SHA256SUMS')
-    _verify_detached(sums, fetch_bytes(f'{directory}/SHA256SUMS.gpg'), keyring)
+    plan = _call_rust('android.plan_pin_assets', {
+        'kind': 'ubuntu_base', 'version': version,
+        'releases': UBUNTU_BASE_RELEASES, 'architecture': APT_ARCHITECTURE,
+    }, error_cls=PinsError)
+    sums = fetch_bytes(plan['checksums'])
+    _verify_detached(sums, fetch_bytes(plan['signature']), keyring)
     return {
-        'version': version,
-        'url': f'{directory}/{filename}',
-        'sha256': _checksum_line(sums.decode('utf-8'), filename),
-        'checksums': f'{directory}/SHA256SUMS',
-        'signature': f'{directory}/SHA256SUMS.gpg',
+        'version': plan['version'], 'url': plan['url'],
+        'sha256': _checksum_line(sums.decode('utf-8'), plan['filename']),
+        'checksums': plan['checksums'], 'signature': plan['signature'],
     }
 
 
 def resolve_pbs(release: str, version: str) -> dict:
-    sums_url = f'{PBS_RELEASES}/{release}/SHA256SUMS'
-    sums = fetch_bytes(sums_url).decode('utf-8')
-    assets = {}
-    for triple in TRIPLES:
-        filename = f'cpython-{version}+{release}-{triple}-install_only.tar.gz'
-        assets[triple] = {
-            'url': f'{PBS_RELEASES}/{release}/{filename.replace("+", "%2B")}',
-            'sha256': _checksum_line(sums, filename),
-        }
-    return {'release': release, 'version': version, 'checksums': sums_url, 'assets': assets}
+    sums = fetch_bytes(f'{PBS_RELEASES}/{release}/SHA256SUMS').decode('utf-8')
+    return _call_rust('android.plan_pin_assets', {
+        'kind': 'pbs', 'release': release, 'version': version,
+        'releases': PBS_RELEASES, 'triples': list(TRIPLES), 'sums_text': sums,
+    }, error_cls=PinsError)
 
 
 def resolve_uv(version: str) -> dict:
-    assets = {}
-    for triple in TRIPLES:
-        filename = f'uv-{triple}.tar.gz'
-        sums_url = f'{UV_RELEASES}/{version}/{filename}.sha256'
-        assets[triple] = {
-            'url': f'{UV_RELEASES}/{version}/{filename}',
-            'sha256': _checksum_line(fetch_bytes(sums_url).decode('utf-8'), filename),
-            'checksums': sums_url,
-        }
-    return {'version': version, 'assets': assets}
+    sums_by_triple = {
+        triple: fetch_bytes(f'{UV_RELEASES}/{version}/uv-{triple}.tar.gz.sha256').decode('utf-8')
+        for triple in TRIPLES
+    }
+    return _call_rust('android.plan_pin_assets', {
+        'kind': 'uv', 'version': version, 'releases': UV_RELEASES,
+        'sums_by_triple': sums_by_triple,
+    }, error_cls=PinsError)
 
 
 def load_indexes(keyring: str) -> tuple[dict[str, list[dict[str, str]]], dict]:
-    """Verified Packages indexes of every suite, fetched by hash."""
     indexes, record = {}, {}
     for suite in APT_SUITES:
         inrelease = fetch_bytes(f'{PORTS_ARCHIVE}/dists/{suite}/InRelease')
@@ -116,12 +96,12 @@ def load_indexes(keyring: str) -> tuple[dict[str, list[dict[str, str]]], dict]:
         sha256, size = debs.inrelease_sha256(inrelease)[path]
         data = fetch_bytes(f'{PORTS_ARCHIVE}/dists/{suite}/{APT_COMPONENT}/binary-{APT_ARCHITECTURE}/'
                            f'by-hash/SHA256/{sha256}')
-        if hashlib.sha256(data).hexdigest() != sha256 or len(data) != size:
-            raise PinsError(f'{suite} {path} does not match its InRelease entry')
+        record[suite] = _call_rust('android.plan_pin_assets', {
+            'kind': 'inrelease_record', 'inrelease_text': inrelease.decode('utf-8'),
+            'suite': suite, 'index_path': path, 'expected_sha256': sha256,
+            'expected_size': size, 'data_b64': base64.b64encode(data).decode('ascii'),
+        }, error_cls=PinsError)
         indexes[suite] = debs.load_packages_index(data)
-        (release,) = debs.parse_deb822(inrelease.decode('utf-8').split('\n\n', 1)[1]
-                                       .split('-----BEGIN PGP SIGNATURE-----', 1)[0])
-        record[suite] = {'date': release.get('Date', ''), 'packages_sha256': sha256}
     return indexes, record
 
 
@@ -129,32 +109,23 @@ def resolve_apt(requested: list[str], base_tarball: Path) -> dict:
     with tarfile.open(base_tarball) as base:
         status = base.extractfile('var/lib/dpkg/status').read().decode('utf-8')
         keyring_bytes = base.extractfile(BASE_KEYRING).read()
-    installed = debs.installed_from_status(status)
     with tempfile.NamedTemporaryFile(suffix='.gpg') as keyring:
         keyring.write(keyring_bytes)
         keyring.flush()
         indexes, suites = load_indexes(keyring.name)
-    candidates = debs.best_candidates(indexes, APT_ARCHITECTURE)
-    closure = debs.resolve_closure(requested, installed, candidates)
-    newer = sorted(name for name, version in installed.versions.items()
-                   if name in candidates and name not in {c.name for c in closure}
-                   and debs.compare_versions(candidates[name].version, version) > 0)
-    return {
-        'archive': PORTS_ARCHIVE,
-        'architecture': APT_ARCHITECTURE,
-        'component': APT_COMPONENT,
-        'suites': suites,
-        'requested': requested,
-        'packages': [{
-            'name': candidate.name,
-            'version': candidate.version,
-            'suite': candidate.suite,
-            'filename': candidate.stanza['Filename'],
-            'sha256': candidate.stanza['SHA256'],
-            'size': int(candidate.stanza['Size']),
-        } for candidate in closure],
-        'base_packages_with_updates': newer,
-    }
+    return _call_rust(
+        'android.resolve_apt_updates',
+        {
+            'requested': requested,
+            'status_text': status,
+            'indexes': indexes,
+            'suites': suites,
+            'archive': PORTS_ARCHIVE,
+            'architecture': APT_ARCHITECTURE,
+            'component': APT_COMPONENT,
+        },
+        error_cls=debs.ArchiveError,
+    )
 
 
 def resolve_pins(current: dict, cache: Path, keyring: str) -> dict:

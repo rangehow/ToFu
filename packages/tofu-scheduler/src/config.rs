@@ -115,6 +115,7 @@ pub fn assemble_task_config(
         "thinkingEnabled": thinking_enabled,
         "projectPaths": conversation.get("projectPaths").cloned().unwrap_or_else(|| json!([])),
         "readOnlyPaths": conversation.get("readOnlyPaths").cloned().unwrap_or_else(|| json!([])),
+        "disabledTools": conversation.get("disabledTools").cloned().unwrap_or_else(|| json!([])),
         "autoApply": conversation.get("autoApply").cloned().unwrap_or(Value::Bool(false)),
         "autopilot": false,
         "autopilotEnabled": false,
@@ -265,6 +266,66 @@ pub fn classify_turn_outcome(outcome: &Value) -> Value {
         "block_id": "",
         "position": Value::Null,
     })
+}
+
+/// Validate swarm overrides and produce sanitized conversation settings for `resolve_conv_config`.
+pub fn prepare_swarm_settings(
+    settings: &Value,
+    tools_config: &Value,
+    overrides: &Value,
+) -> Result<Value, String> {
+    validate_swarm_continuation_overrides(tools_config, overrides)?;
+    let desktop_enabled = settings.get("desktopEnabled").is_some_and(json_truthy);
+    let mut sanitized = settings.as_object().cloned().unwrap_or_default();
+    sanitized.insert("activeFlow".into(), json!(""));
+    sanitized.insert("autopilotEnabled".into(), Value::Bool(false));
+    sanitized.insert("desktopEnabled".into(), Value::Bool(false));
+    sanitized.insert("humanGuidanceEnabled".into(), Value::Bool(false));
+    sanitized.insert("schedulerEnabled".into(), Value::Bool(false));
+    Ok(json!({
+        "conv_settings": Value::Object(sanitized),
+        "conv_desktop_enabled": desktop_enabled,
+    }))
+}
+
+/// Build the `conversation_turn_commands.create_turn` request body.
+#[allow(clippy::too_many_arguments)]
+pub fn build_create_turn_request(
+    command_id: &str,
+    projection: &Value,
+    task_config: &Value,
+    kind: &str,
+    input_actor: &str,
+    input_kind: &str,
+    parent_turn_id: Option<&Value>,
+    require_parent_is_lane_tail: bool,
+    require_parent_not_stopped: bool,
+    inject_mode: &str,
+) -> Value {
+    let mut req = Map::new();
+    req.insert("commandId".into(), json!(command_id));
+    req.insert("inputTurn".into(), projection.clone());
+    req.insert("config".into(), task_config.clone());
+    req.insert("kind".into(), json!(kind));
+    req.insert("actor".into(), json!("assistant"));
+    req.insert("inputActor".into(), json!(input_actor));
+    req.insert("inputKind".into(), json!(input_kind));
+    req.insert(
+        "parentTurnId".into(),
+        parent_turn_id.cloned().unwrap_or(Value::Null),
+    );
+    req.insert(
+        "requireParentIsLaneTail".into(),
+        Value::Bool(require_parent_is_lane_tail),
+    );
+    req.insert(
+        "requireParentNotStopped".into(),
+        Value::Bool(require_parent_not_stopped),
+    );
+    if !inject_mode.is_empty() {
+        req.insert("injectMode".into(), json!(inject_mode));
+    }
+    Value::Object(req)
 }
 
 #[cfg(test)]

@@ -2303,15 +2303,15 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
                 payload.get("config").unwrap_or(&empty),
             ))
         }
-        "policy_and_modes.constants" => Ok(json!({
-            "plan_mode_extra_ban": PLAN_MODE_EXTRA_BAN,
-            "delegate_root_tools": DELEGATE_ROOT_TOOLS,
-            "coordinator_tools": COORDINATOR_TOOLS,
-            "coordinator_direct_tools": COORDINATOR_DIRECT_TOOLS,
-        })),
-        _ => Err(RpcError::value_error(format!(
-            "unknown policy_and_modes op: {op}"
-        ))),
+        "policy_and_modes.constants" => Ok(crate::deep_policy_modes::policy_constants()),
+        _ => {
+            if let Some(res) = crate::deep_policy_modes::dispatch(op, payload)? {
+                return Ok(res);
+            }
+            Err(RpcError::value_error(format!(
+                "unknown policy_and_modes op: {op}"
+            )))
+        }
     }
 }
 

@@ -1,46 +1,10 @@
-"""Shared wire constants for guarded task-result checkpoints.
+"""Shared wire constants for guarded task-result checkpoints."""
 
-The task manager and Storage Sidecar deploy independently during rolling
-upgrades.  This explicit response echo lets a new manager stop issuing legacy
-preflight reads only after the peer proves it owns the parent/owner/status
-fences atomically inside the checkpoint transaction.  The independent cache
-settings echo likewise lets cache accounting stop its legacy settings RMW only
-after the peer proves those two bounded facts joined the same transaction.
-
-Cache-prefix HWM candidates are positive integers; last-turn cache-read
-candidates are nonnegative integers. An observed zero replaces an older warm
-read. Omission means unobserved and must not publish a zero. Replays may repair
-an absent last-read setting, never replace any present valid value (even zero).
-The manager publishes last-read candidates only with terminal task snapshots;
-running checkpoints retain them in memory. Invocation teardown is not a
-second durability/settlement authority.
-
-A cache-baseline candidate is a JSON object of process-stable prompt-cache
-evidence whose canonical JSON stays within
-TASK_RESULT_CACHE_BASELINE_MAXIMUM_BYTES. It is an annex of the last-turn
-cache read: valid only beside a last-read candidate. Whenever the last read is
-written, the setting is replaced by the accompanying baseline, or removed when
-none accompanies it, so a stored baseline always describes the round of the
-stored last read. Peers that predate the annex keep it only in the row.
-
-A stored row retains the candidates its publishing checkpoint carried. A writer
-that rewrites an existing row without observing cache facts (the conversation
-worker exit receipt) omits all three fields: authorities refuse candidates without
-the cache-settings contract, and with it the rewrite would re-publish stale
-facts.
-"""
-
-TASK_RESULT_CHECKPOINT_GUARD_CONTRACT = (
-    "tofu.task-results.checkpoint.guard/v1"
-)
-TASK_RESULT_CACHE_SETTINGS_CONTRACT = (
-    "tofu.task-results.checkpoint.cache-settings/v1"
-)
+TASK_RESULT_CHECKPOINT_GUARD_CONTRACT = "tofu.task-results.checkpoint.guard/v1"
+TASK_RESULT_CACHE_SETTINGS_CONTRACT = "tofu.task-results.checkpoint.cache-settings/v1"
 
 TASK_CACHE_PREFIX_HWM_CANDIDATE_FIELD = "_cachePrefixHWMCandidate"
-TASK_LAST_TURN_CACHE_READ_CANDIDATE_FIELD = (
-    "_lastTurnCacheReadCandidate"
-)
+TASK_LAST_TURN_CACHE_READ_CANDIDATE_FIELD = "_lastTurnCacheReadCandidate"
 TASK_RESULT_CACHE_PREFIX_HWM_FIELD = "cache_prefix_hwm"
 TASK_RESULT_LAST_TURN_CACHE_READ_FIELD = "last_turn_cache_read"
 
@@ -52,7 +16,6 @@ TASK_CACHE_BASELINE_CANDIDATE_FIELD = "_cacheBaselineCandidate"
 TASK_RESULT_CACHE_BASELINE_FIELD = "cache_baseline"
 CONVERSATION_CACHE_BASELINE_SETTING = "cacheBaseline"
 TASK_RESULT_CACHE_BASELINE_MAXIMUM_BYTES = 4096
-
 
 __all__ = [
     "CONVERSATION_CACHE_BASELINE_SETTING",

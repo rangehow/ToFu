@@ -11,13 +11,12 @@ _FM_RE = re.compile(r'^---\s*\n(.*?)\n---\s*\n', re.DOTALL)
 
 
 def _copy_metadata_value(value):
-    """Thaw cached metadata containers before they enter public records."""
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     if isinstance(value, (list, tuple)):
         return [_copy_metadata_value(item) for item in value]
     if isinstance(value, Mapping):
-        return {key: _copy_metadata_value(item) for key, item in value.items()}
+        return {k: _copy_metadata_value(v) for k, v in value.items()}
     return value
 
 

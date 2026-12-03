@@ -519,6 +519,8 @@ class ParallelVerdictChannelWarningTest(unittest.TestCase):
 
         rust_specs = (
             ROOT / 'packages/tofu-orchestration/src/specs.rs').read_text()
+        rust_engine_runtime = (
+            ROOT / 'packages/tofu-orchestration/src/engine_runtime.rs').read_text()
         self.assertIn('def parallel_verdict_channel_warnings(', topology)
         self.assertNotIn('def _parallel_verdict_channel_warnings(', validator)
         self.assertIn('VERIFIER_ROLES = frozenset(', roles)
@@ -530,15 +532,12 @@ class ParallelVerdictChannelWarningTest(unittest.TestCase):
         )
         self.assertIn('flow_emits_for_role,', adapter)
         self.assertIn('from lib.orchestration._role_axes import VERIFIER_ROLES', engine)
-        self.assertIn('resolve_node_runtime_param', role_runtime)
-        self.assertIn("node, 'isolation'", role_runtime)
+        self.assertIn('engine.role_step_start', role_runtime)
+        self.assertIn('resolve_node_runtime_param(node, "isolation")', rust_engine_runtime)
         self.assertIn("resolve_node_runtime_param(node, 'tier')", agent_runner)
         self.assertNotIn("params.get('tier') or 'standard'", agent_runner)
-        self.assertIn(
-            'from lib.orchestration._runtime_params import '
-            'resolve_node_runtime_param',
-            subflow_runtime,
-        )
+        self.assertIn('engine.subflow_prepare', subflow_runtime)
+        self.assertIn('resolve_node_runtime_param(node, "emits")', rust_engine_runtime)
         sources = '\n'.join((
             roles, topology, engine, role_runtime, agent_runner, subflow_runtime,
             flow_projection, adapter,

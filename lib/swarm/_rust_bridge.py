@@ -1,16 +1,4 @@
-"""Persistent JSON-lines bridge to the pure-Rust `tofu-swarm-cli`.
-
-Discovery order (zero new environment variables):
-  1. Explicit `set_cli_bin(path)`.
-  2. `tofu-swarm-cli` on `PATH` (`shutil.which`).
-  3. Repo/package build outputs (`lib/swarm/_bin/`,
-     `packages/tofu-swarm/target/{release,debug}/`).
-  4. Automatic offline `cargo build --locked --offline --bin tofu-swarm-cli`
-     into a cached temp target directory when `cargo` and `Cargo.toml` exist.
-
-Fails closed with `RuntimeError` if no Rust binary is available; there is no
-pure-Python fallback engine.
-"""
+"""Persistent JSON-lines bridge to the pure-Rust `tofu-swarm-cli`."""
 
 from __future__ import annotations
 
@@ -20,6 +8,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX platforms
     fcntl = None  # type: ignore[assignment]
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -33,18 +22,30 @@ from typing import Any
 _PKG_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _PKG_DIR.parents[1]
 _RUST_DIR = _REPO_ROOT / "packages" / "tofu-swarm"
-_BIN_NAME = (
-    "tofu-swarm-cli.exe" if sys.platform == "win32" else "tofu-swarm-cli"
-)
+_BIN_NAME = "tofu-swarm-cli.exe" if sys.platform == "win32" else "tofu-swarm-cli"
 
 _lock = threading.Lock()
 _explicit_bin: str = ""
 _cached_auto_bin: str = ""
 _daemon_bin: str = ""
+_daemon_pid: int = 0
 _daemon_proc: subprocess.Popen | None = None
 _daemon_epoch = 0
-_next_req_id = 0
+_req_id_gen = itertools.count(1)
 _pending_drops: list[tuple[str, dict[str, Any], int]] = []
+
+
+def _reset_after_fork() -> None:
+    global _lock, _daemon_proc, _daemon_bin, _daemon_pid
+    _lock = threading.Lock()
+    _daemon_proc = None
+    _daemon_bin = ""
+    _daemon_pid = 0
+    _pending_drops.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def defer_drop(op_name: str, payload: dict[str, Any], epoch: int) -> None:
@@ -69,22 +70,22 @@ def _is_fresh(path: Path, sources_mtime: float) -> bool:
 
 def _rust_sources_mtime() -> float:
     latest = 0.0
-    for candidate in (_RUST_DIR / 'Cargo.toml', _RUST_DIR / 'Cargo.lock'):
+    for candidate in (_RUST_DIR / "Cargo.toml", _RUST_DIR / "Cargo.lock"):
         if candidate.is_file():
             latest = max(latest, candidate.stat().st_mtime)
-    src_dir = _RUST_DIR / 'src'
+    src_dir = _RUST_DIR / "src"
     if src_dir.is_dir():
-        for path in src_dir.rglob('*.rs'):
+        for path in src_dir.rglob("*.rs"):
             latest = max(latest, path.stat().st_mtime)
     return latest
 
 
 def _find_fresh_cached_binary(cache_dir: Path, sources_mtime: float) -> str:
-    for profile in ('release', 'debug'):
+    for profile in ("release", "debug"):
         candidate = cache_dir / profile / _BIN_NAME
         if _is_fresh(candidate, sources_mtime):
             return str(candidate)
-    return ''
+    return ""
 
 
 def set_cli_bin(path: str | os.PathLike[str] | None) -> None:
@@ -101,20 +102,20 @@ def _auto_build_cli() -> str:
     if _cached_auto_bin:
         if _is_fresh(Path(_cached_auto_bin), sources_mtime):
             return _cached_auto_bin
-        _cached_auto_bin = ''
-    cargo = shutil.which('cargo')
-    if not cargo or not (_RUST_DIR / 'Cargo.toml').is_file():
-        return ''
-    repo_hash = hashlib.sha256(str(_RUST_DIR).encode('utf-8')).hexdigest()[:12]
-    cache_dir = Path(tempfile.gettempdir()) / f'tofu-swarm-cli-rust-cache-{repo_hash}'
+        _cached_auto_bin = ""
+    cargo = shutil.which("cargo")
+    if not cargo or not (_RUST_DIR / "Cargo.toml").is_file():
+        return ""
+    repo_hash = hashlib.sha256(str(_RUST_DIR).encode("utf-8")).hexdigest()[:12]
+    cache_dir = Path(tempfile.gettempdir()) / f"tofu-swarm-cli-rust-cache-{repo_hash}"
     fresh = _find_fresh_cached_binary(cache_dir, sources_mtime)
     if fresh:
         _cached_auto_bin = fresh
         return _cached_auto_bin
     cache_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = cache_dir / '.tofu-swarm-cli-build.lock'
-    debug_candidate = cache_dir / 'debug' / _BIN_NAME
-    with lock_path.open('a+', encoding='utf-8') as lock_file:
+    lock_path = cache_dir / ".tofu-swarm-cli-build.lock"
+    debug_candidate = cache_dir / "debug" / _BIN_NAME
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
         if fcntl is not None:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
@@ -124,25 +125,15 @@ def _auto_build_cli() -> str:
                 return _cached_auto_bin
             proc = subprocess.run(
                 [
-                    cargo,
-                    'build',
-                    '--locked',
-                    '--offline',
-                    '--no-default-features',
-                    '--target-dir',
-                    str(cache_dir),
-                    '--bin',
-                    'tofu-swarm-cli',
+                    cargo, "build", "--locked", "--offline", "--no-default-features",
+                    "--target-dir", str(cache_dir), "--bin", "tofu-swarm-cli",
                 ],
-                cwd=str(_RUST_DIR),
-                capture_output=True,
-                text=True,
-                check=False,
+                cwd=str(_RUST_DIR), capture_output=True, text=True, check=False,
             )
             if proc.returncode == 0 and _is_exec(debug_candidate):
                 _cached_auto_bin = str(debug_candidate)
                 return _cached_auto_bin
-            return ''
+            return ""
         finally:
             if fcntl is not None:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
@@ -154,43 +145,39 @@ def resolve_cli_bin() -> str:
         p = Path(_explicit_bin).expanduser()
         if _is_exec(p):
             return str(p)
-        raise RuntimeError(
-            f'Explicit tofu-swarm-cli binary is not executable: {_explicit_bin!r}'
-        )
+        raise RuntimeError(f"Explicit tofu-swarm-cli binary is not executable: {_explicit_bin!r}")
     sources_mtime = _rust_sources_mtime()
-    on_path = shutil.which('tofu-swarm-cli')
+    on_path = shutil.which("tofu-swarm-cli")
     if on_path and _is_fresh(Path(on_path), sources_mtime):
         return on_path
-    bundled = _PKG_DIR / '_bin' / _BIN_NAME
+    bundled = _PKG_DIR / "_bin" / _BIN_NAME
     for candidate in (
         bundled,
-        _RUST_DIR / 'target' / 'release' / _BIN_NAME,
-        _RUST_DIR / 'target' / 'debug' / _BIN_NAME,
-        _REPO_ROOT / 'target' / 'release' / _BIN_NAME,
-        _REPO_ROOT / 'target' / 'debug' / _BIN_NAME,
+        _RUST_DIR / "target" / "release" / _BIN_NAME,
+        _RUST_DIR / "target" / "debug" / _BIN_NAME,
+        _REPO_ROOT / "target" / "release" / _BIN_NAME,
+        _REPO_ROOT / "target" / "debug" / _BIN_NAME,
     ):
         if _is_fresh(candidate, sources_mtime):
             return str(candidate)
     built = _auto_build_cli()
     if built:
         return built
-    if shutil.which('cargo') is None:
+    if shutil.which("cargo") is None:
         if on_path and _is_exec(Path(on_path)):
             return on_path
         if _is_exec(bundled):
             return str(bundled)
-    raise RuntimeError(
-        'Rust tofu-swarm-cli binary not found on PATH or in '
-        'packages/tofu-swarm/target'
-    )
+    raise RuntimeError("Rust tofu-swarm-cli binary not found on PATH or in packages/tofu-swarm/target")
 
 
 def _close_daemon_locked() -> None:
-    global _daemon_proc, _daemon_bin
-    proc = _daemon_proc
+    global _daemon_proc, _daemon_bin, _daemon_pid
+    proc, pid = _daemon_proc, _daemon_pid
     _daemon_proc = None
     _daemon_bin = ""
-    if proc is not None:
+    _daemon_pid = 0
+    if proc is not None and (not pid or pid == os.getpid()):
         try:
             if proc.stdin:
                 proc.stdin.close()
@@ -209,10 +196,12 @@ def _shutdown_daemon() -> None:
 
 
 def _ensure_daemon_locked() -> subprocess.Popen:
-    global _daemon_proc, _daemon_bin, _daemon_epoch
+    global _daemon_proc, _daemon_bin, _daemon_pid, _daemon_epoch
     binary = resolve_cli_bin()
+    pid = os.getpid()
     if (
         _daemon_proc is not None
+        and _daemon_pid == pid
         and _daemon_proc.poll() is None
         and _daemon_bin == binary
     ):
@@ -220,14 +209,11 @@ def _ensure_daemon_locked() -> subprocess.Popen:
     _close_daemon_locked()
     _daemon_proc = subprocess.Popen(
         [binary, "jsonl"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        encoding="utf-8",
-        bufsize=1,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, encoding="utf-8", bufsize=1,
     )
     _daemon_bin = binary
+    _daemon_pid = pid
     _daemon_epoch += 1
     return _daemon_proc
 
@@ -238,24 +224,32 @@ def daemon_epoch() -> int:
         return _daemon_epoch
 
 
-def _drain_drops_locked(proc: subprocess.Popen) -> None:
-    global _next_req_id
-    if not _pending_drops or proc.stdin is None or proc.stdout is None:
-        return
-    # Swap out pending drops atomically so GC during drain never loses items.
-    batch = _pending_drops[:]
-    del _pending_drops[:len(batch)]
-    for drop_op, drop_payload, drop_epoch in batch:
-        if drop_epoch != _daemon_epoch:
-            continue
-        _next_req_id += 1
+def _serialize_pending_drops() -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    while _pending_drops:
+        try:
+            drop_op, drop_payload, drop_epoch = _pending_drops.pop()
+        except IndexError:
+            break
         try:
             req = json.dumps(
-                {"id": _next_req_id, "op": drop_op, "payload": drop_payload},
-                ensure_ascii=False,
-                allow_nan=False,
+                {"id": next(_req_id_gen), "op": drop_op, "payload": drop_payload},
+                ensure_ascii=False, allow_nan=False,
             )
-            proc.stdin.write(req + "\n")
+            out.append((drop_epoch, req + "\n"))
+        except Exception:
+            continue
+    return out
+
+
+def _write_drops_locked(proc: subprocess.Popen, drops: list[tuple[int, str]]) -> None:
+    if not drops or proc.stdin is None or proc.stdout is None:
+        return
+    for drop_epoch, drop_wire in drops:
+        if drop_epoch != _daemon_epoch:
+            continue
+        try:
+            proc.stdin.write(drop_wire)
             proc.stdin.flush()
             proc.stdout.readline()
         except Exception:
@@ -264,22 +258,22 @@ def _drain_drops_locked(proc: subprocess.Popen) -> None:
 
 def call(op_name: str, payload: dict[str, Any]) -> Any:
     """Execute one Rust `tofu-swarm-cli jsonl` RPC operation."""
-    global _next_req_id
-    with _lock:
-        _next_req_id += 1
-        req_id = _next_req_id
-        line = json.dumps(
-            {"id": req_id, "op": op_name, "payload": payload},
-            ensure_ascii=False,
-            allow_nan=False,
-        )
-        line.encode("utf-8")
-        for attempt in range(2):
+    line = json.dumps(
+        {"id": next(_req_id_gen), "op": op_name, "payload": payload},
+        ensure_ascii=False, allow_nan=False,
+    )
+    line.encode("utf-8")
+    wire_line = line + "\n"
+    drops = _serialize_pending_drops()
+    for attempt in range(2):
+        with _lock:
             proc = _ensure_daemon_locked()
             assert proc.stdin is not None and proc.stdout is not None
             try:
-                _drain_drops_locked(proc)
-                proc.stdin.write(line + "\n")
+                if drops:
+                    _write_drops_locked(proc, drops)
+                    drops = []
+                proc.stdin.write(wire_line)
                 proc.stdin.flush()
                 raw = proc.stdout.readline()
             except (BrokenPipeError, OSError):
@@ -291,13 +285,11 @@ def call(op_name: str, payload: dict[str, Any]) -> Any:
                 _close_daemon_locked()
                 if attempt == 0:
                     continue
-                raise RuntimeError(
-                    f"tofu-swarm-cli exited while executing op={op_name}"
-                )
-            resp = json.loads(raw)
-            if not resp.get("ok"):
-                raise ValueError(resp.get("error") or f"Rust op {op_name} failed")
-            return resp.get("result")
+                raise RuntimeError(f"tofu-swarm-cli exited while executing op={op_name}")
+        resp = json.loads(raw)
+        if not resp.get("ok"):
+            raise ValueError(resp.get("error") or f"Rust op {op_name} failed")
+        return resp.get("result")
     raise RuntimeError(f"tofu-swarm-cli failed for op={op_name}")
 
 

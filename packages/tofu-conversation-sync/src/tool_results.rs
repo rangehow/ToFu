@@ -438,6 +438,33 @@ pub fn tool_result_from_turn(
     Ok(Value::Object(out))
 }
 
+/// Extract one exact historical tool result from an owner-scoped Turn,
+/// handling non-integer/boolean `round_index` values with exact staleness precedence.
+pub fn tool_result_from_turn_value(
+    turn: &Value,
+    conversation_id: &str,
+    turn_id: &str,
+    round_index: &Value,
+    projection_revision: i64,
+) -> Result<Value, ToolResultError> {
+    let current_revision = turn
+        .as_object()
+        .and_then(|t| t.get("projectionRevision"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let idx = match round_index {
+        Value::Number(n) if !n.is_f64() => n.as_i64(),
+        _ => None,
+    };
+    let Some(idx) = idx else {
+        if current_revision != projection_revision {
+            return Err(ToolResultError::Stale(current_revision));
+        }
+        return Err(ToolResultError::NotFound);
+    };
+    tool_result_from_turn(turn, conversation_id, turn_id, idx, projection_revision)
+}
+
 /// Inspect effect rows matching `operation_id` and return the deterministic
 /// pre-reconciliation verdict (`not_found`, `verdict`, or `inspect`).
 pub fn plan_effect_row_inspection(
@@ -445,6 +472,7 @@ pub fn plan_effect_row_inspection(
     operation_id: &str,
     expected_scope: &str,
     expected_task_id: Option<&str>,
+    schema_set: Option<&crate::schema_validation::CompiledSchemaSet>,
 ) -> Value {
     let empty = Vec::new();
     let arr = rows.as_array().unwrap_or(&empty);
@@ -478,13 +506,25 @@ pub fn plan_effect_row_inspection(
         return json!({"status": "verdict", "outcome": "unknown", "reason": "unsupported"});
     }
     let ref_obj = reference.unwrap();
+    let ref_val = Value::Object(ref_obj.clone());
+    if let Some(set) = schema_set {
+        if set
+            .decode("ProjectFileWriteReconciliation", &ref_val)
+            .is_err()
+        {
+            return json!({"status": "verdict", "outcome": "unknown", "reason": "evidence_conflict"});
+        }
+    }
     let row_task_id = row.get("taskId");
     let ref_task_id = ref_obj.get("taskId");
     let task_id_mismatch = row_task_id != ref_task_id
         || expected_task_id.is_some_and(|tid| row_task_id.and_then(Value::as_str) != Some(tid));
+    if schema_set.is_some() && task_id_mismatch {
+        return json!({"status": "verdict", "outcome": "unknown", "reason": "evidence_conflict"});
+    }
     json!({
         "status": "inspect",
-        "reference": Value::Object(ref_obj.clone()),
+        "reference": ref_val,
         "taskIdMismatch": task_id_mismatch,
     })
 }
@@ -525,6 +565,14 @@ mod tests {
         assert_eq!(
             tool_result_from_turn(&turns[0], "c1", "t1", 0, 1),
             Err(ToolResultError::Stale(2))
+        );
+        assert_eq!(
+            tool_result_from_turn_value(&turns[0], "c1", "t1", &Value::Bool(true), 1),
+            Err(ToolResultError::Stale(2))
+        );
+        assert_eq!(
+            tool_result_from_turn_value(&turns[0], "c1", "t1", &Value::Bool(true), 2),
+            Err(ToolResultError::NotFound)
         );
     }
 

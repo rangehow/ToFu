@@ -410,3 +410,117 @@ pub fn build_research_command_params(
     }
     params
 }
+
+pub fn prepare_research_inputs(fn_args: &Value, target_kind: &str) -> Value {
+    let operation = if target_kind == "auto" {
+        "research".to_owned()
+    } else {
+        format!("research_{target_kind}")
+    };
+    let url = val_to_str(fn_args.get("url")).trim().to_owned();
+    if url.is_empty() {
+        return json!({"ok": false, "error": "Error: url is required."});
+    }
+    let raw_mode = val_to_str(fn_args.get("mode")).trim().to_ascii_lowercase();
+    let mode = if raw_mode.is_empty() {
+        "both".to_owned()
+    } else {
+        raw_mode
+    };
+    if !matches!(mode.as_str(), "both" | "analysis" | "content") {
+        return json!({"ok": false, "error": "Error: mode must be both, analysis, or content."});
+    }
+    let raw_pag = val_to_str(fn_args.get("pagination"))
+        .trim()
+        .to_ascii_lowercase();
+    let pagination = if raw_pag.is_empty() {
+        "auto".to_owned()
+    } else {
+        raw_pag
+    };
+    if !matches!(pagination.as_str(), "auto" | "links" | "none") {
+        return json!({"ok": false, "error": "Error: pagination must be auto, links, or none."});
+    }
+    json!({
+        "ok": true,
+        "url": url,
+        "mode": mode,
+        "pagination": pagination,
+        "operation": operation,
+    })
+}
+
+pub fn finalize_research_evidence(
+    analysis: &Value,
+    content_receipt: &Value,
+    has_prior: bool,
+    elapsed_raw: Option<&Value>,
+) -> Value {
+    let mut updated = analysis.clone();
+    let evidence = content_receipt
+        .get("evidence")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let accepted_urls: std::collections::HashSet<String> = evidence
+        .iter()
+        .map(|row| val_to_str(row.get("url")))
+        .collect();
+    if let Some(net) = updated.get_mut("network").and_then(Value::as_object_mut) {
+        if let Some(cands) = net.get("candidates").and_then(Value::as_array) {
+            let filtered: Vec<Value> = cands
+                .iter()
+                .filter(|row| accepted_urls.contains(&val_to_str(row.get("url"))))
+                .cloned()
+                .collect();
+            net.insert("candidates".into(), Value::Array(filtered));
+        }
+    }
+    if let Some(first_strat) = evidence.first().and_then(|e| e.get("strategy")) {
+        if let Some(obj) = updated.as_object_mut() {
+            obj.insert("strategy".into(), first_strat.clone());
+        }
+    }
+    let outcome = content_observation_outcome(content_receipt, &updated, has_prior);
+    let elapsed_ms = bounded_int(elapsed_raw, 0, 0, 120_000);
+    json!({
+        "analysis": updated,
+        "outcome": outcome,
+        "elapsed_ms": elapsed_ms,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_prepare_and_finalize_research() {
+        let p = prepare_research_inputs(
+            &json!({"url": "https://a.test", "mode": "analysis"}),
+            "list",
+        );
+        assert_eq!(p["ok"], true);
+        assert_eq!(p["operation"], "research_list");
+        assert_eq!(
+            prepare_research_inputs(&json!({"url": ""}), "auto")["ok"],
+            false
+        );
+        let fin = finalize_research_evidence(
+            &json!({"strategy": "rendered_dom", "network": {"candidates": [{"url": "https://a.test/api"}, {"url": "https://b.test/x"}]}}),
+            &json!({"status": "ok", "content": "hi", "records": [], "evidence": [{"url": "https://a.test/api", "strategy": "captured_api"}], "coverage": {"missing_fields": [], "truncated": false}}),
+            false,
+            Some(&json!(500)),
+        );
+        assert_eq!(fin["analysis"]["strategy"], "captured_api");
+        assert_eq!(
+            fin["analysis"]["network"]["candidates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(fin["outcome"], "success");
+        assert_eq!(fin["elapsed_ms"], 500);
+    }
+}

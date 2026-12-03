@@ -17,11 +17,9 @@ class BrowserTimings:
 
     def record(self, *, queue_ms, total_ms, execution_ms=None, failed=False, phase='other'):
         row = _rust_bridge.call('metrics_normalize_sample', {
-            'queue_ms': float(queue_ms),
-            'total_ms': float(total_ms),
+            'queue_ms': float(queue_ms), 'total_ms': float(total_ms),
             'execution_ms': None if execution_ms is None else float(execution_ms),
-            'failed': bool(failed),
-            'phase': str(phase or 'other'),
+            'failed': bool(failed), 'phase': str(phase or 'other'),
         })
         with self._lock:
             if len(self.samples) >= 128:
@@ -31,11 +29,8 @@ class BrowserTimings:
 
     def summary(self):
         with self._lock:
-            rows = list(self.samples)
-            dropped = self.dropped
-        return _rust_bridge.call('metrics_summarize_timings', {
-            'samples': rows, 'dropped': int(dropped),
-        })
+            rows, dropped = list(self.samples), self.dropped
+        return _rust_bridge.call('metrics_summarize_timings', {'samples': rows, 'dropped': int(dropped)})
 
 
 @contextmanager

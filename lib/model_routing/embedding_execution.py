@@ -6,23 +6,16 @@ from dataclasses import dataclass
 
 from lib.agent_core.admission import controller
 from lib.agent_core.execution_session import (
-    ExecutionPhase,
-    ExecutionSession,
-    acquire_and_bind_admission,
-    bind_model_route,
+    ExecutionPhase, ExecutionSession, acquire_and_bind_admission, bind_model_route,
 )
 from lib.error_envelope import BadRequest
 from lib.http_transport.client import http_post
 from lib.ids import short_id
 from lib.log import get_logger
 from lib.model_routing import (
-    ModelRoutingRepository,
-    OPENAI_COMPATIBLE_PROTOCOLS,
-    OwnerBoundary,
-    dispose_routed_slot_group,
-    mint_capability_slot_group,
+    ModelRoutingRepository, OPENAI_COMPATIBLE_PROTOCOLS, OwnerBoundary,
+    dispose_routed_slot_group, mint_capability_slot_group,
 )
-
 
 logger = get_logger(__name__)
 
@@ -43,14 +36,9 @@ class EmbeddingUpstreamError(RuntimeError):
 
 def validate_embedding_inputs(inputs: list[str]) -> None:
     if len(inputs) > EMBEDDING_MAX_INPUT_ITEMS:
-        raise BadRequest(
-            f"input supports at most {EMBEDDING_MAX_INPUT_ITEMS} items",
-            field="input")
-    total_characters = sum(len(value) for value in inputs)
-    if total_characters > EMBEDDING_MAX_INPUT_CHARACTERS:
-        raise BadRequest(
-            "embedding input exceeds the total character budget",
-            field="input")
+        raise BadRequest(f"input supports at most {EMBEDDING_MAX_INPUT_ITEMS} items", field="input")
+    if sum(len(value) for value in inputs) > EMBEDDING_MAX_INPUT_CHARACTERS:
+        raise BadRequest("embedding input exceeds the total character budget", field="input")
 
 
 def execute_embeddings(
@@ -63,30 +51,19 @@ def execute_embeddings(
 ) -> dict:
     """Run one finite embedding request and settle every acquired resource."""
     validate_embedding_inputs(inputs)
-    route_group = None
-    route_bound = False
+    route_group, route_bound = None, False
     session = ExecutionSession(
-        execution_id=short_id("embedding-", 20),
-        kind="embedding",
-        owner_user_id=owner_user_id,
-        deadline_seconds=EMBEDDING_TIMEOUT_SECONDS,
+        execution_id=short_id("embedding-", 20), kind="embedding",
+        owner_user_id=owner_user_id, deadline_seconds=EMBEDDING_TIMEOUT_SECONDS,
     )
     try:
         resolved_model, route_group = mint_capability_slot_group(
-            ModelRoutingRepository(),
-            OwnerBoundary.create(owner_user_id, tenant_id),
-            "embedding",
-            prefer_model=model,
-            preferred_provider_id=preferred_provider_id,
-            required_protocols=OPENAI_COMPATIBLE_PROTOCOLS,
-            owner_tag=f"compat-embeddings:{owner_user_id}",
+            ModelRoutingRepository(), OwnerBoundary.create(owner_user_id, tenant_id),
+            "embedding", prefer_model=model, preferred_provider_id=preferred_provider_id,
+            required_protocols=OPENAI_COMPATIBLE_PROTOCOLS, owner_tag=f"compat-embeddings:{owner_user_id}",
         )
-        # bind_model_route owns rollback even when registration itself fails.
         route_bound = True
-        bind_model_route(
-            session,
-            lambda: dispose_routed_slot_group(route_group),
-        )
+        bind_model_route(session, lambda: dispose_routed_slot_group(route_group))
         acquire_and_bind_admission(session, controller)
         session.mark_dispatch_started()
 
@@ -94,46 +71,33 @@ def execute_embeddings(
         from lib.llm_dispatch.provider_pin import provider_pin
 
         with provider_pin(route_group.pin_id):
-            slot = get_dispatcher().pick_and_reserve(
-                capability="embedding",
-                prefer_model=resolved_model,
-                strict_model=True,
-            )
+            slot = get_dispatcher().pick_and_reserve(capability="embedding", prefer_model=resolved_model, strict_model=True)
             if slot is None:
-                raise EmbeddingUnavailableError(
-                    "no embedding deployment is currently available")
-            url = slot.base_url.rstrip("/") + "/embeddings"
+                raise EmbeddingUnavailableError("no embedding deployment is currently available")
             headers = dict(slot.extra_headers or {})
             if slot.api_key:
                 headers["Authorization"] = f"Bearer {slot.api_key}"
             try:
                 response = http_post(
-                    url,
+                    slot.base_url.rstrip("/") + "/embeddings",
                     json={"model": slot.model, "input": inputs},
-                    headers=headers,
-                    timeout=EMBEDDING_TIMEOUT_SECONDS,
+                    headers=headers, timeout=EMBEDDING_TIMEOUT_SECONDS,
                 )
             except Exception:
                 slot.record_error()
                 raise
             if not response.ok:
                 slot.record_error(is_rate_limit=response.status_code == 429)
-                raise EmbeddingUpstreamError(
-                    status_code=int(response.status_code),
-                    body_excerpt=str(response.text or "")[:500],
-                )
+                raise EmbeddingUpstreamError(status_code=int(response.status_code), body_excerpt=str(response.text or "")[:500])
             slot.record_success(latency_ms=0)
             payload = response.json()
             if not isinstance(payload, dict):
                 raise RuntimeError("embedding provider returned a non-object")
 
-        receipt = session.settle(ExecutionPhase.COMPLETED)
-        if not receipt.invariants_satisfied:
+        if not session.settle(ExecutionPhase.COMPLETED).invariants_satisfied:
             raise RuntimeError("embedding resource settlement failed")
         return payload
     except BaseException as exc:
-        # A route may fail before its route group exists; the session still
-        # produces one terminal receipt. Once bound, its release stack owns it.
         session.settle(ExecutionPhase.FAILED, cause=type(exc).__name__)
         if route_group is not None and not route_bound:
             dispose_routed_slot_group(route_group)
@@ -141,11 +105,6 @@ def execute_embeddings(
 
 
 __all__ = [
-    "EMBEDDING_MAX_INPUT_CHARACTERS",
-    "EMBEDDING_MAX_INPUT_ITEMS",
-    "EMBEDDING_TIMEOUT_SECONDS",
-    "EmbeddingUnavailableError",
-    "EmbeddingUpstreamError",
-    "execute_embeddings",
-    "validate_embedding_inputs",
+    "EMBEDDING_MAX_INPUT_CHARACTERS", "EMBEDDING_MAX_INPUT_ITEMS", "EMBEDDING_TIMEOUT_SECONDS",
+    "EmbeddingUnavailableError", "EmbeddingUpstreamError", "execute_embeddings", "validate_embedding_inputs",
 ]

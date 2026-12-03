@@ -1044,3 +1044,140 @@ pub fn unreferenced_secret_references(document: &Value, references: &[String]) -
         .cloned()
         .collect()
 }
+
+/// Validate a local-provider identifier with `local_provider_invalid` kind.
+pub fn validate_local_provider_id(
+    value: Option<&Value>,
+    field: &str,
+) -> Result<String, RoutingError> {
+    provider_identifier(value, field, "local_provider_invalid")
+}
+
+/// Check if another provider already claims any connection URL in `bundle`.
+pub fn managed_provider_url_claimed(document: &Value, provider_id: &str, bundle: &Value) -> bool {
+    let wanted: BTreeSet<String> = bundle
+        .get("connections")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|r| {
+                    py_text_or_empty(r.get("base_url"))
+                        .trim_end_matches('/')
+                        .to_owned()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if wanted.is_empty() {
+        return false;
+    }
+    for (existing_pid, urls_val) in connection_urls(document) {
+        if existing_pid != provider_id
+            && urls_val.as_array().is_some_and(|urls| {
+                urls.iter().any(|u| {
+                    u.as_str()
+                        .is_some_and(|s| wanted.contains(s.trim_end_matches('/')))
+                })
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Apply one managed-provider replacement candidate build + normalize in Rust.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_managed_provider_replacement(
+    document: &Value,
+    provider_id: &str,
+    refreshed: &Value,
+    revision: i64,
+    defaults: &crate::model_defaults::ModelDefaultsTable,
+    extra_thinking_formats: &[String],
+) -> Result<Value, RoutingError> {
+    let (mut candidate, removed_refs) = remove_provider_resources(document, provider_id);
+    if let (Some(cobj), Some(robj)) = (candidate.as_object_mut(), as_plain_object(refreshed)) {
+        for (collection, rows_val) in robj {
+            if let Some(rows) = rows_val.as_array() {
+                if let Some(target) = cobj.get_mut(collection).and_then(Value::as_array_mut) {
+                    target.extend(rows.iter().cloned());
+                }
+            }
+        }
+    }
+    let access_id = refreshed
+        .get("provider_accesses")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|r| r.get("provider_access_id"))
+        .and_then(Value::as_str);
+    reconcile_catalog_identities(&mut candidate, access_id)?;
+    let normalized = crate::domain::normalize_document(
+        &candidate,
+        Some(revision),
+        defaults,
+        extra_thinking_formats,
+    )?;
+    let changed = normalized != *document;
+    Ok(json!({
+        "candidate": normalized,
+        "changed": changed,
+        "removed_secret_references": removed_refs,
+    }))
+}
+
+/// Apply one managed-provider deletion candidate build + normalize in Rust.
+pub fn prepare_managed_provider_deletion(
+    document: &Value,
+    provider_id: &str,
+    revision: i64,
+    defaults: &crate::model_defaults::ModelDefaultsTable,
+    extra_thinking_formats: &[String],
+) -> Result<Value, RoutingError> {
+    let (candidate, removed_refs) = remove_provider_resources(document, provider_id);
+    let normalized = crate::domain::normalize_document(
+        &candidate,
+        Some(revision),
+        defaults,
+        extra_thinking_formats,
+    )?;
+    let changed = normalized != *document;
+    Ok(json!({
+        "candidate": normalized,
+        "changed": changed,
+        "removed_secret_references": removed_refs,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_provider_url_claimed_detects_other_provider_conflict() {
+        let doc = json!({
+            "provider_accesses": [{"provider_access_id": "pa1", "provider_id": "other"}],
+            "connections": [{"provider_access_id": "pa1", "base_url": "http://127.0.0.1:11434/v1/"}]
+        });
+        let bundle = json!({
+            "connections": [{"base_url": "http://127.0.0.1:11434/v1"}]
+        });
+        assert!(managed_provider_url_claimed(&doc, "local-ollama", &bundle));
+        assert!(!managed_provider_url_claimed(&doc, "other", &bundle));
+    }
+
+    #[test]
+    fn validate_local_provider_id_enforces_printable_bounds() {
+        assert_eq!(
+            validate_local_provider_id(Some(&json!(" ollama-local ")), "provider_id").unwrap(),
+            "ollama-local"
+        );
+        assert_eq!(
+            validate_local_provider_id(Some(&json!("bad\nid")), "provider_id")
+                .unwrap_err()
+                .kind,
+            "local_provider_invalid"
+        );
+    }
+}

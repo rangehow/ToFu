@@ -16,8 +16,7 @@ CONTROL_PARAM_SCHEMA = {**_TABLES['control_param_schema']}
 
 
 def _control_select_values(kind: str, key: str) -> frozenset[str]:
-    field = next(spec for spec in CONTROL_PARAM_SCHEMA[kind] if spec['key'] == key)
-    return frozenset(option['value'] for option in field['options'])
+    return frozenset(o['value'] for o in next(s for s in CONTROL_PARAM_SCHEMA[kind] if s['key'] == key)['options'])
 
 
 VALID_ARTIFACT_FORMATS = _control_select_values('artifact', 'format')
@@ -25,31 +24,17 @@ VALID_HUMAN_MODES = _control_select_values('human', 'mode')
 _CONTROL_INFRA_KEYS = frozenset({'io'})
 
 
-def control_param_schema(kind: str) -> list[dict]:
-    """Return the shared FieldSpec list for one control kind."""
-    return CONTROL_PARAM_SCHEMA.get(kind, [])
+def control_param_schema(kind: str) -> list[dict]: return CONTROL_PARAM_SCHEMA.get(kind, [])
 
 
 def resolve_control_param(node: dict, key: str, *, kind: str = ''):
-    """Resolve one non-empty control value against its authored default."""
-    return _rust_call('specs.resolve_control_param', {
-        'node': node, 'key': str(key), 'kind': str(kind or ''),
-    })
+    return _rust_call('specs.resolve_control_param', {'node': node, 'key': str(key), 'kind': str(kind or '')})
 
 
 def _validate_control_params(kind: str, where: str, params: dict,
-                             errors: list, warnings: list,
-                             path: str = '') -> None:
-    """Validate control params from the same FieldSpecs the Studio renders."""
+                             errors: list, warnings: list, path: str = '') -> None:
     validate_field_specs(
-        control_param_schema(kind),
-        where=where,
-        params=params,
-        owner_kind='control',
-        owner_name=kind,
-        infra_keys=_CONTROL_INFRA_KEYS,
-        errors=errors,
-        warnings=warnings,
-        max_text_length=MAX_OBJECTIVE_LEN,
-        path_prefix=f'{path}/params' if path else '',
+        control_param_schema(kind), where=where, params=params, owner_kind='control', owner_name=kind,
+        infra_keys=_CONTROL_INFRA_KEYS, errors=errors, warnings=warnings,
+        max_text_length=MAX_OBJECTIVE_LEN, path_prefix=f'{path}/params' if path else '',
     )

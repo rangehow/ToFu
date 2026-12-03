@@ -13,13 +13,20 @@ use crate::authorization::{
     apply_proposed_authorizations, build_cell_states, derive_cell_state,
     derive_proposed_authorizations, ProposedAuthorization,
 };
+use crate::bootstrap::{
+    bootstrap_filter_missing_legacy, bootstrap_merge_missing_legacy_plan,
+    bootstrap_parse_pending_provider, bootstrap_plan_credential_secret_repair,
+    bootstrap_plan_pending_provider, carried_parse_bundle, carried_prepare_import,
+};
 use crate::catalog::{
-    inherit_discovered_metadata, merge_missing_catalog_entities, reconcile_catalog_identities,
+    defer_incomplete_discovered_models, inherit_discovered_metadata,
+    merge_missing_catalog_entities, reconcile_catalog_identities,
 };
 use crate::codex_grants::{
     establish_codex_baseline, history_to_json, parse_history_json, parse_observations_json,
     plan_codex_grants, ModelIdentity,
 };
+use crate::controls::{reasoning_choices, reasoning_controls};
 use crate::display_names::{
     audit_models, canonical_display_name, display_name_issues, duplicate_display_names,
     is_derived_display_name, resolve_display_name, wire_identity_conflicts,
@@ -30,6 +37,7 @@ use crate::domain::{
 };
 use crate::envelope::{
     credential_secret_display_hint, decode_credential_envelope, decode_credential_secret,
+    validate_secret_put,
 };
 use crate::health::{classify_failure, target_for_failure, HealthTable, HealthTarget};
 use crate::inference::{
@@ -52,21 +60,30 @@ use crate::model_defaults::{
     apply_model_defaults, index_spelling_identities, spelling_identity, spelling_key,
     unique_spelling_row, ModelDefaultsTable,
 };
+use crate::native_route::{
+    capability_routes_for_authority, dispatch_classify_empty_primary, native_route_finalize,
+    native_route_prepare, native_route_strip_wire_tools, native_route_validate_template,
+    route_binding_sha256,
+};
 use crate::offering::{
     apply_inherited_model_fields_val, declared_context_window_val, discovery_context_budget_val,
     inherited_model_fields_val,
 };
 use crate::probe::{
-    apply_recommendations, manual_probe_bundle, provider_bundle, reconcile_probe_identities,
-    validate_probe_scope,
+    apply_recommendations, daily_probe_bundles, manual_probe_bundle, probe_plan_build,
+    probe_plan_prepare, provider_bundle, reconcile_probe_identities, validate_probe_scope,
 };
 use crate::providers::{
     build_discovered_provider_bundle, build_local_provider_bundle, connection_urls,
-    discovered_provider_id, listed_model_count, preserve_user_configuration,
-    remove_provider_resources, remove_provider_resources_in_place, retain_discovered_models,
-    unreferenced_secret_references,
+    discovered_provider_id, listed_model_count, managed_provider_url_claimed,
+    prepare_managed_provider_deletion, prepare_managed_provider_replacement,
+    preserve_user_configuration, remove_provider_resources, remove_provider_resources_in_place,
+    retain_discovered_models, unreferenced_secret_references, validate_local_provider_id,
 };
-use crate::registration::{model_registration_ready, valid_price, validate_registration_metadata};
+use crate::registration::{
+    model_registration_ready, prepare_registration_document, public_projection_document,
+    registration_missing_fields, valid_price, validate_registration_metadata,
+};
 use crate::revocation::{preserve_seen_history, record_explicit_revocations};
 use crate::selection::CompiledAuthority;
 use crate::snapshot::{finalize_route_snapshot, legacy_route_snapshot};
@@ -78,9 +95,9 @@ use crate::subscriptions::{
     retain_private_accounts, subscription_id_from_credit_provider,
 };
 use crate::template_supply::{
-    backfill_request_faces, find_template, missing_probe_recipes, probe_cell_connection_headers,
-    probe_plan, probe_transport_key, recipe_probe_entry, supersede_renamed_supply,
-    transplant_bundle, WireFaceKey,
+    apply_convergence_pass, backfill_request_faces, find_template, missing_probe_recipes,
+    probe_cell_connection_headers, probe_plan, probe_transport_key, recipe_probe_entry,
+    supersede_renamed_supply, transplant_bundle, ConvergencePlan, WireFaceKey,
 };
 use crate::traversal::{
     account_quota_rank_val, compile_candidates, compile_fallbacks, credential_authorization_val,
@@ -88,6 +105,10 @@ use crate::traversal::{
 };
 use crate::wire::{
     grant_allows_wire_val, grant_exclusions_by_model_val, grant_for_index, grant_key,
+};
+use crate::world_catalog::{
+    adopt_declared_name, assemble_world_catalog, converge_media_kinds, retired_model_keys,
+    wc_apply_sync_pass, wc_prepare_sync,
 };
 
 /// Structured domain/RPC error preserving `ModelRoutingError` fields across the bridge.
@@ -118,6 +139,16 @@ impl RoutingError {
             field: String::new(),
             candidates: Vec::new(),
             error_type: "ValueError",
+        }
+    }
+
+    pub fn native_route(kind: impl Into<String>) -> Self {
+        Self {
+            message: "Native routed execution refused".to_owned(),
+            kind: kind.into(),
+            field: String::new(),
+            candidates: Vec::new(),
+            error_type: "NativeRouteError",
         }
     }
 
@@ -172,6 +203,7 @@ pub struct RpcState {
     health_tables: HashMap<u64, HealthTable>,
     defaults_cache: HashMap<String, ModelDefaultsTable>,
     price_names_cache: HashMap<String, Map<String, Value>>,
+    media_facts_cache: HashMap<String, BTreeMap<(String, String), Value>>,
 }
 
 impl RpcState {
@@ -218,6 +250,32 @@ impl RpcState {
         }
         Map::new()
     }
+
+    fn get_media_facts(&self, payload: &Value) -> BTreeMap<(String, String), Value> {
+        if let Some(arr) = payload.get("media_facts").and_then(Value::as_array) {
+            return parse_media_facts_array(arr);
+        }
+        if let Some(digest) = payload.get("media_facts_digest").and_then(Value::as_str) {
+            if let Some(cached) = self.media_facts_cache.get(digest) {
+                return cached.clone();
+            }
+        }
+        BTreeMap::new()
+    }
+}
+
+fn parse_media_facts_array(arr: &[Value]) -> BTreeMap<(String, String), Value> {
+    let mut out = BTreeMap::new();
+    for entry in arr {
+        if let Some(tuple) = entry.as_array() {
+            if tuple.len() >= 3 {
+                let c = py_text_or_empty(tuple.first());
+                let m = py_text_or_empty(tuple.get(1));
+                out.insert((c, m), tuple[2].clone());
+            }
+        }
+    }
+    out
 }
 
 fn str_arg(payload: &Value, key: &str) -> String {
@@ -1943,6 +2001,514 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
                 "working": working,
                 "stats": Value::Object(stats),
             }))
+        }
+
+        "register_media_facts" => {
+            let entries = array_arg(payload, "media_facts");
+            let parsed = parse_media_facts_array(&entries);
+            let encoded = serde_json::to_string(&entries).unwrap_or_default();
+            let digest = sha256_hex(encoded.as_bytes());
+            state.media_facts_cache.insert(digest.clone(), parsed);
+            Ok(json!({ "digest": digest }))
+        }
+        "public_projection" => {
+            let doc = payload.get("document").unwrap_or(&Value::Null);
+            let defaults = state.get_or_parse_defaults(payload)?;
+            let extra = str_vec_arg(payload, "extra_thinking_formats");
+            let release_dates = map_arg(payload, "release_dates");
+            let official_pricing_rows = map_arg(payload, "official_pricing_rows");
+            let media_facts = state.get_media_facts(payload);
+            public_projection_document(
+                doc,
+                &defaults,
+                &extra,
+                &release_dates,
+                &official_pricing_rows,
+                &media_facts,
+            )
+        }
+        "reasoning_choices" => {
+            let profile = payload.get("profile").unwrap_or(&Value::Null);
+            let dialects = str_set_arg(payload, "registered_dialects");
+            let (support, disable, depths) = reasoning_choices(profile, &dialects);
+            Ok(json!([support, disable, depths]))
+        }
+        "reasoning_controls" => {
+            let doc = payload.get("document").unwrap_or(&Value::Null);
+            let defaults = state.get_or_parse_defaults(payload)?;
+            let extra = str_vec_arg(payload, "extra_thinking_formats");
+            let dialects = str_set_arg(payload, "registered_dialects");
+            let track = payload
+                .get("track_resolved")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let now = opt_f64_arg(payload, "now").unwrap_or(0.0);
+            let (rows, resolved) =
+                reasoning_controls(doc, &defaults, &extra, &dialects, track, now)?;
+            Ok(json!({ "rows": rows, "resolved_deployments": resolved }))
+        }
+        "registration_missing_fields" => {
+            let model = payload.get("model").unwrap_or(&Value::Null);
+            let defaults = state.get_or_parse_defaults(payload)?;
+            let pricing_ids = str_set_arg(payload, "pricing_model_ids");
+            let media_facts = state.get_media_facts(payload);
+            let dialects = str_set_arg(payload, "registered_dialects");
+            let missing = registration_missing_fields(
+                model,
+                &defaults,
+                &pricing_ids,
+                &media_facts,
+                &dialects,
+            );
+            Ok(Value::Array(
+                missing.into_iter().map(Value::String).collect(),
+            ))
+        }
+        "prepare_registration_document" => {
+            let doc = payload.get("document").unwrap_or(&Value::Null);
+            let prev = payload.get("previous").unwrap_or(&Value::Null);
+            let defaults = state.get_or_parse_defaults(payload)?;
+            let extra = str_vec_arg(payload, "extra_thinking_formats");
+            let release_dates = map_arg(payload, "release_dates");
+            let official_pricing_rows = map_arg(payload, "official_pricing_rows");
+            let pricing_ids = str_set_arg(payload, "pricing_model_ids");
+            let media_facts = state.get_media_facts(payload);
+            let dialects = str_set_arg(payload, "registered_dialects");
+            prepare_registration_document(
+                doc,
+                prev,
+                &defaults,
+                &extra,
+                &release_dates,
+                &official_pricing_rows,
+                &pricing_ids,
+                &media_facts,
+                &dialects,
+            )
+        }
+        "defer_incomplete_discovered_models" => {
+            let mut incoming = payload.get("incoming").cloned().unwrap_or(Value::Null);
+            let existing = array_arg(payload, "existing_models");
+            let defaults = state.get_or_parse_defaults(payload)?;
+            let extra = str_vec_arg(payload, "extra_thinking_formats");
+            let release_dates = map_arg(payload, "release_dates");
+            let official_pricing_rows = map_arg(payload, "official_pricing_rows");
+            let pricing_ids = str_set_arg(payload, "pricing_model_ids");
+            let media_facts = state.get_media_facts(payload);
+            let dialects = str_set_arg(payload, "registered_dialects");
+            defer_incomplete_discovered_models(
+                &mut incoming,
+                &existing,
+                &defaults,
+                &extra,
+                &release_dates,
+                &official_pricing_rows,
+                &pricing_ids,
+                &media_facts,
+                &dialects,
+            )?;
+            Ok(incoming)
+        }
+
+        "probe_plan_prepare" => {
+            let bundle = payload.get("bundle").unwrap_or(&Value::Null);
+            let manual = payload
+                .get("manual")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let indices: Vec<i64> = payload
+                .get("selected_credential_indices")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(as_exact_i64).collect())
+                .unwrap_or_default();
+            let model_ids: Option<Vec<String>> = payload
+                .get("selected_model_ids")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                });
+            probe_plan_prepare(bundle, manual, &indices, model_ids.as_deref())
+        }
+        "probe_plan_build" => {
+            let bundle = payload.get("bundle").unwrap_or(&Value::Null);
+            let manual = payload
+                .get("manual")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let decoded = map_arg(payload, "decoded_by_index");
+            probe_plan_build(bundle, manual, &decoded)
+        }
+        "daily_probe_bundles" => {
+            let doc = payload.get("document").unwrap_or(&Value::Null);
+            Ok(Value::Array(daily_probe_bundles(doc)))
+        }
+        "carried_parse_bundle" => {
+            let raw = str_arg(payload, "raw_text");
+            carried_parse_bundle(&raw)
+        }
+        "carried_prepare_import" => {
+            let bundle = payload.get("bundle").unwrap_or(&Value::Null);
+            let defaults = state.get_or_parse_defaults(payload)?;
+            let extra = str_vec_arg(payload, "extra_thinking_formats");
+            carried_prepare_import(bundle, &defaults, &extra)
+        }
+        "bootstrap_parse_pending_provider" => {
+            let raw = str_arg(payload, "raw_text");
+            bootstrap_parse_pending_provider(&raw)
+        }
+        "bootstrap_plan_pending_provider" => {
+            let pending = payload.get("pending").unwrap_or(&Value::Null);
+            let models = array_arg(payload, "filtered_models");
+            let raw_secret = str_arg(payload, "raw_secret");
+            bootstrap_plan_pending_provider(pending, &models, &raw_secret)
+        }
+        "bootstrap_merge_missing_legacy_plan" => {
+            let current_doc = payload.get("current_document").unwrap_or(&Value::Null);
+            let plan_doc = payload.get("plan_document").unwrap_or(&Value::Null);
+            let defaults = state.get_or_parse_defaults(payload)?;
+            let extra = str_vec_arg(payload, "extra_thinking_formats");
+            bootstrap_merge_missing_legacy_plan(current_doc, plan_doc, &defaults, &extra)
+        }
+        "bootstrap_filter_missing_legacy" => {
+            let current_doc = payload.get("current_document").unwrap_or(&Value::Null);
+            let server_config = payload.get("server_config").unwrap_or(&Value::Null);
+            let private_rows = array_arg(payload, "private_rows");
+            Ok(bootstrap_filter_missing_legacy(
+                current_doc,
+                server_config,
+                &private_rows,
+            ))
+        }
+        "bootstrap_plan_credential_secret_repair" => {
+            let doc = payload.get("document").unwrap_or(&Value::Null);
+            let resolved = map_arg(payload, "resolved_secrets");
+            Ok(bootstrap_plan_credential_secret_repair(doc, &resolved))
+        }
+
+        "route_binding_sha256" => {
+            let meta = map_arg(payload, "metadata");
+            Ok(Value::String(route_binding_sha256(&meta)))
+        }
+        "native_route_prepare" => {
+            let candidates = array_arg(payload, "candidates");
+            let owner_user_id = payload
+                .get("owner_user_id")
+                .and_then(as_exact_i64)
+                .unwrap_or(0);
+            let tenant_id = str_arg(payload, "tenant_id");
+            let revision = payload.get("revision").and_then(as_exact_i64).unwrap_or(0);
+            let resolver_present = payload
+                .get("resolver_present")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let expected = payload
+                .get("expected_route_identity")
+                .filter(|v| !v.is_null());
+            native_route_prepare(
+                &candidates,
+                owner_user_id,
+                &tenant_id,
+                revision,
+                resolver_present,
+                expected,
+            )
+        }
+        "native_route_finalize" => {
+            let candidate = payload.get("candidate").unwrap_or(&Value::Null);
+            let base_url = str_arg(payload, "base_url");
+            let headers = map_arg(payload, "headers");
+            let metadata = map_arg(payload, "metadata");
+            let secret = opt_str_arg(payload, "secret_plaintext");
+            let owner_user_id = payload
+                .get("owner_user_id")
+                .and_then(as_exact_i64)
+                .unwrap_or(0);
+            let tenant_id = str_arg(payload, "tenant_id");
+            let revision = payload.get("revision").and_then(as_exact_i64).unwrap_or(0);
+            let local_cidrs = str_vec_arg(payload, "local_cidrs");
+            let responses_replay = payload
+                .get("responses_reasoning_replay")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let preserve_parts = payload
+                .get("chat_preserve_text_parts")
+                .and_then(Value::as_bool);
+            native_route_finalize(
+                candidate,
+                &base_url,
+                &headers,
+                &metadata,
+                secret,
+                owner_user_id,
+                &tenant_id,
+                revision,
+                &local_cidrs,
+                responses_replay,
+                preserve_parts,
+            )
+        }
+        "native_route_validate_template" => {
+            let template = payload.get("template").unwrap_or(&Value::Null);
+            let wire_model = str_arg(payload, "wire_model");
+            let cap = payload
+                .get("max_output_tokens")
+                .and_then(as_exact_i64)
+                .unwrap_or(0);
+            native_route_validate_template(template, &wire_model, cap)
+        }
+        "native_route_strip_wire_tools" => {
+            let tools = payload.get("wire_tools").unwrap_or(&Value::Null);
+            native_route_strip_wire_tools(tools)
+        }
+        "compiler_capability_routes" => {
+            let handle = payload.get("handle").and_then(Value::as_u64).unwrap_or(0);
+            let authority = state
+                .compilers
+                .get(&handle)
+                .ok_or_else(|| RoutingError::value_error("invalid compiler handle"))?
+                .clone();
+            let capability = str_arg(payload, "capability");
+            let req_protocols = str_vec_arg(payload, "required_protocols");
+            let now = opt_f64_arg(payload, "now").unwrap_or(0.0);
+            Ok(Value::Array(capability_routes_for_authority(
+                &authority,
+                &capability,
+                &req_protocols,
+                now,
+            )?))
+        }
+        "compiler_capability_route_groups" => {
+            let handle = payload.get("handle").and_then(Value::as_u64).unwrap_or(0);
+            let authority = state
+                .compilers
+                .get(&handle)
+                .ok_or_else(|| RoutingError::value_error("invalid compiler handle"))?
+                .clone();
+            let reqs = map_arg(payload, "requirements");
+            let now = opt_f64_arg(payload, "now").unwrap_or(0.0);
+            let mut out = Map::new();
+            for (cap, protos_val) in reqs {
+                let protos: Vec<String> = protos_val
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let rows = capability_routes_for_authority(&authority, &cap, &protos, now)?;
+                out.insert(cap, Value::Array(rows));
+            }
+            Ok(Value::Object(out))
+        }
+        "dispatch_classify_empty_primary" => {
+            let rejections = map_arg(payload, "rejections");
+            Err(dispatch_classify_empty_primary(&rejections))
+        }
+
+        "validate_secret_put" => {
+            let plaintext = payload.get("plaintext").unwrap_or(&Value::Null);
+            let secret_ref = opt_str_arg(payload, "secret_reference");
+            let sub = payload
+                .get("subscription_account")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let (value, key_hint) = validate_secret_put(plaintext, secret_ref, sub)?;
+            Ok(json!({ "value": value, "key_hint": key_hint }))
+        }
+        "validate_local_provider_id" => {
+            let field = opt_str_arg(payload, "field").unwrap_or("provider_id");
+            let id = validate_local_provider_id(payload.get("value"), field)?;
+            Ok(Value::String(id))
+        }
+        "managed_provider_url_claimed" => {
+            let doc = payload.get("document").unwrap_or(&Value::Null);
+            let pid = str_arg(payload, "provider_id");
+            let bundle = payload.get("bundle").unwrap_or(&Value::Null);
+            Ok(Value::Bool(managed_provider_url_claimed(doc, &pid, bundle)))
+        }
+        "prepare_managed_provider_replacement" => {
+            let doc = payload.get("document").unwrap_or(&Value::Null);
+            let pid = str_arg(payload, "provider_id");
+            let refreshed = payload.get("refreshed").unwrap_or(&Value::Null);
+            let rev = payload.get("revision").and_then(as_exact_i64).unwrap_or(0);
+            let defaults = state.get_or_parse_defaults(payload)?;
+            let extra = str_vec_arg(payload, "extra_thinking_formats");
+            prepare_managed_provider_replacement(doc, &pid, refreshed, rev, &defaults, &extra)
+        }
+        "prepare_managed_provider_deletion" => {
+            let doc = payload.get("document").unwrap_or(&Value::Null);
+            let pid = str_arg(payload, "provider_id");
+            let rev = payload.get("revision").and_then(as_exact_i64).unwrap_or(0);
+            let defaults = state.get_or_parse_defaults(payload)?;
+            let extra = str_vec_arg(payload, "extra_thinking_formats");
+            prepare_managed_provider_deletion(doc, &pid, rev, &defaults, &extra)
+        }
+        "converge_media_kinds" => {
+            let mut doc = payload.get("document").cloned().unwrap_or(Value::Null);
+            let media_facts = state.get_media_facts(payload);
+            let converged = converge_media_kinds(&mut doc, &media_facts)?;
+            Ok(json!({ "document": doc, "converged": converged }))
+        }
+        "wc_adopt_declared_name" => {
+            let mut model = map_arg(payload, "model");
+            let tmpl = payload.get("template_row").and_then(as_plain_object);
+            let price_names = state.get_price_names(payload);
+            let changed = adopt_declared_name(&mut model, tmpl, &price_names);
+            Ok(json!({ "changed": changed, "model": Value::Object(model) }))
+        }
+        "wc_retired_model_keys" => {
+            let templates = array_arg(payload, "templates");
+            let keys: Vec<Value> = retired_model_keys(&templates)
+                .into_iter()
+                .map(Value::String)
+                .collect();
+            Ok(Value::Array(keys))
+        }
+        "wc_assemble_catalog" => {
+            let directory = array_arg(payload, "directory");
+            let media_directory = array_arg(payload, "media_directory");
+            let bundles = array_arg(payload, "compiled_bundles");
+            Ok(assemble_world_catalog(
+                &directory,
+                &media_directory,
+                &bundles,
+            ))
+        }
+        "wc_prepare_sync" => {
+            let current = payload.get("current").unwrap_or(&Value::Null);
+            let creators = array_arg(payload, "creators");
+            let models = array_arg(payload, "models");
+            let templates = array_arg(payload, "templates");
+            let defaults = state.get_or_parse_defaults(payload)?;
+            let extra = str_vec_arg(payload, "extra_thinking_formats");
+            let release_dates = map_arg(payload, "release_dates");
+            let official_pricing_rows = map_arg(payload, "official_pricing_rows");
+            let pricing_ids = str_set_arg(payload, "pricing_model_ids");
+            let media_facts = state.get_media_facts(payload);
+            let dialects = str_set_arg(payload, "registered_dialects");
+            wc_prepare_sync(
+                current,
+                &creators,
+                &models,
+                &templates,
+                &defaults,
+                &extra,
+                &release_dates,
+                &official_pricing_rows,
+                &pricing_ids,
+                &media_facts,
+                &dialects,
+            )
+        }
+        "wc_apply_sync_pass" => {
+            let working = payload.get("working").cloned().unwrap_or(Value::Null);
+            let creators = array_arg(payload, "creators");
+            let models = array_arg(payload, "models");
+            let templates = array_arg(payload, "templates");
+            let retired = str_set_arg(payload, "retired_keys");
+            let legacy_receipt = payload.get("legacy_receipt").filter(|v| !v.is_null());
+            let historical = map_arg(payload, "historical_contexts");
+            let mut generated: BTreeSet<(String, String)> = BTreeSet::new();
+            for item in array_arg(payload, "generated_contexts") {
+                if let Some(arr) = item.as_array() {
+                    if arr.len() == 2 {
+                        generated.insert((py_str(&arr[0]), py_str(&arr[1])));
+                    }
+                }
+            }
+            let official = array_arg(payload, "official_directory");
+            let cutover_id = str_arg(payload, "cutover_receipt_id");
+            let repair_pending = payload
+                .get("context_repair_pending")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let defaults = state.get_or_parse_defaults(payload)?;
+            let extra = str_vec_arg(payload, "extra_thinking_formats");
+            let price_names = state.get_price_names(payload);
+            let media_facts = state.get_media_facts(payload);
+            wc_apply_sync_pass(
+                working,
+                &creators,
+                &models,
+                &templates,
+                &retired,
+                legacy_receipt,
+                &historical,
+                &generated,
+                &official,
+                &cutover_id,
+                repair_pending,
+                &defaults,
+                &extra,
+                &price_names,
+                &media_facts,
+            )
+        }
+        "ts_apply_convergence_pass" => {
+            let previous = payload.get("previous").unwrap_or(&Value::Null);
+            let mut matched: Vec<(String, Map<String, Value>)> = Vec::new();
+            for item in array_arg(payload, "matched") {
+                if let Some(arr) = item.as_array() {
+                    if arr.len() >= 2 {
+                        if let Some(tmpl) = as_plain_object(&arr[1]) {
+                            matched.push((py_str(&arr[0]), tmpl.clone()));
+                        }
+                    }
+                }
+            }
+            let mut plans: Vec<ConvergencePlan> = Vec::new();
+            for item in array_arg(payload, "plans") {
+                if let Some(arr) = item.as_array() {
+                    if arr.len() >= 3 {
+                        if let Some(bundle) = as_plain_object(&arr[1]) {
+                            let mut cv: BTreeMap<(String, WireFaceKey), String> = BTreeMap::new();
+                            if let Some(entries) = arr[2].as_array() {
+                                for entry in entries {
+                                    if let Some(ea) = entry.as_array() {
+                                        if ea.len() >= 3 {
+                                            if let Some(fk) = parse_wire_face_key(&ea[1]) {
+                                                cv.insert((py_str(&ea[0]), fk), py_str(&ea[2]));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            plans.push((py_str(&arr[0]), bundle.clone(), cv));
+                        }
+                    }
+                }
+            }
+            let mut planned_creds: BTreeMap<String, Value> = BTreeMap::new();
+            for (k, v) in map_arg(payload, "planned_credentials") {
+                planned_creds.insert(k, v);
+            }
+            let dual_face_hosts = str_set_arg(payload, "dual_face_hosts");
+            let now = opt_f64_arg(payload, "now").unwrap_or(0.0);
+            let defaults = state.get_or_parse_defaults(payload)?;
+            let extra = str_vec_arg(payload, "extra_thinking_formats");
+            let release_dates = map_arg(payload, "release_dates");
+            let official_pricing_rows = map_arg(payload, "official_pricing_rows");
+            let pricing_ids = str_set_arg(payload, "pricing_model_ids");
+            let media_facts = state.get_media_facts(payload);
+            let dialects = str_set_arg(payload, "registered_dialects");
+            apply_convergence_pass(
+                previous,
+                &matched,
+                &plans,
+                &planned_creds,
+                &dual_face_hosts,
+                now,
+                &defaults,
+                &extra,
+                &release_dates,
+                &official_pricing_rows,
+                &pricing_ids,
+                &media_facts,
+                &dialects,
+            )
         }
 
         other => Err(RoutingError::value_error(format!(

@@ -1,13 +1,8 @@
-"""Low-latency wakeup broker for the durable conversation change log.
-
-Owner-generation LRU admission, committed-event coalescing, and cross-replica
-invalidation frame validation execute in `packages/tofu-conversation-sync`.
-"""
+"""Low-latency wakeup broker backed by Rust `BrokerState`."""
 
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Mapping
 import threading
 from typing import Any
@@ -23,20 +18,14 @@ _br = _rb.op("broker")
 _enc = _rb.encode_for_validation
 
 
-def _scope(user_id: Any, conversation_id: str) -> tuple[str, str]:
-    return str(user_id), str(conversation_id)
-
-
 class ConversationWakeSubscription:
     def __init__(
         self, broker: "ConversationWakeBroker", key: tuple[str, str], *,
         principal_key: str, stream_client_id: str, stream_generation: int, sub_id: int,
     ) -> None:
         self._broker, self._key, self._sub_id = broker, key, sub_id
-        self.conversation_id = key[1]
-        self.principal_key = principal_key
-        self.stream_client_id = stream_client_id
-        self.stream_generation = stream_generation
+        self.conversation_id, self.principal_key = key[1], principal_key
+        self.stream_client_id, self.stream_generation = stream_client_id, stream_generation
         self._loop = asyncio.get_running_loop()
         self._queue: asyncio.Queue[None] = asyncio.Queue(maxsize=1)
         self._state_lock = threading.Lock()
@@ -106,11 +95,11 @@ class ConversationWakeSubscription:
 
     def arm_body_start_deadline(self, timeout_seconds: float) -> None:
         handle = self._loop.call_later(max(0.01, float(timeout_seconds)), self.close, "body_start_timeout")
-        previous: asyncio.TimerHandle | None = None
         with self._state_lock:
             cancel_new = self._closed
+            previous = None if cancel_new else self._body_start_deadline
             if not cancel_new:
-                previous, self._body_start_deadline = self._body_start_deadline, handle
+                self._body_start_deadline = handle
         if previous is not None:
             previous.cancel()
         if cancel_new:
@@ -127,12 +116,12 @@ class ConversationWakeSubscription:
             if self._closed:
                 return False
             self._closed, self._close_reason = True, str(reason or "closed")
-            callbacks = tuple(self._close_callbacks)
+            callbacks, deadline = tuple(self._close_callbacks), self._body_start_deadline
             self._close_callbacks.clear()
-            deadline, self._body_start_deadline = self._body_start_deadline, None
+            self._body_start_deadline = None
         if deadline is not None:
             deadline.cancel()
-        self._broker._unsubscribe(self._key, self)
+        self._broker._unsubscribe(self)
         try:
             self._loop.call_soon_threadsafe(self._signal_close_on_loop)
         except RuntimeError:
@@ -145,25 +134,28 @@ class ConversationWakeSubscription:
 class ConversationWakeBroker:
     def __init__(self, *, owner_history_capacity: int | None = None) -> None:
         self._lock = threading.RLock()
-        self._subscriptions: dict[tuple[str, str], set[ConversationWakeSubscription]] = defaultdict(set)
-        self._principal_subscriptions: dict[str, OrderedDict[ConversationWakeSubscription, None]] = defaultdict(OrderedDict)
         self._by_id: dict[int, ConversationWakeSubscription] = {}
-        self._next_sub_id = self._tracker_id = 0
-        self._tracker_epoch = -1
+        self._next_sub_id = self._broker_id = 0
+        self._broker_epoch = -1
         self._owner_history_capacity = (
             max(1, int(owner_history_capacity))
             if owner_history_capacity is not None
             else max(128, resolve_resource_budget("TOFU_BROWSER_CLIENT_REGISTRY_CAPACITY", maximum=8192))
         )
-        self._latest_sequence: dict[tuple[str, str], int] = {}
         self._scope_listeners: tuple[Callable[[list[dict] | None], None], ...] = ()
 
-    def _ensure_tracker_locked(self) -> int:
+    def _ensure_broker_locked(self) -> int:
         epoch = _rb.daemon_epoch()
-        if self._tracker_epoch != epoch or not self._tracker_id:
-            self._tracker_id = int(_br("create_tracker", capacity=self._owner_history_capacity)["id"])
-            self._tracker_epoch = _rb.daemon_epoch()
-        return self._tracker_id
+        if self._broker_epoch != epoch or not self._broker_id:
+            resync = [
+                {"subId": sid, "userId": s._key[0], "conversationId": s._key[1],
+                 "principalKey": s.principal_key, "streamClientId": s.stream_client_id,
+                 "streamGeneration": int(s.stream_generation)}
+                for sid, s in self._by_id.items()
+            ]
+            self._broker_id = int(_br("create_broker", capacity=self._owner_history_capacity, resync=resync)["id"])
+            self._broker_epoch = _rb.daemon_epoch()
+        return self._broker_id
 
     def add_scope_listener(self, listener: Callable[[list[dict] | None], None]) -> None:
         with self._lock:
@@ -178,30 +170,26 @@ class ConversationWakeBroker:
         self, user_id: Any, conversation_id: str, *,
         principal_key: str = "", stream_client_id: str = "", stream_generation: int = 0,
     ) -> ConversationWakeSubscription:
-        key = _scope(user_id, conversation_id)
-        principal = principal_key or f"owner:{key[0]}"
+        uid, cid = str(user_id), str(conversation_id)
+        principal = principal_key or f"owner:{uid}"
         previous: ConversationWakeSubscription | None = None
-        stale = False
         with self._lock:
             self._next_sub_id += 1
             sub_id = self._next_sub_id
             subscription = ConversationWakeSubscription(
-                self, key, principal_key=principal, stream_client_id=stream_client_id,
-                stream_generation=stream_generation, sub_id=sub_id,
+                self, (uid, cid), principal_key=principal,
+                stream_client_id=stream_client_id, stream_generation=stream_generation, sub_id=sub_id,
             )
-            if stream_client_id:
-                res = _br(
-                    "register", id=self._ensure_tracker_locked(), principal_key=principal,
-                    conversation_id=str(conversation_id), stream_client_id=stream_client_id,
-                    stream_generation=int(stream_generation), subscription_id=sub_id,
-                )
-                stale = bool(res["stale"])
-                if res["superseded"] is not None:
-                    previous = self._by_id.get(int(res["superseded"]))
+            res = _br(
+                "broker_subscribe", id=self._ensure_broker_locked(), user_id=uid, conversation_id=cid,
+                principal_key=principal, stream_client_id=stream_client_id,
+                stream_generation=int(stream_generation), subscription_id=sub_id,
+            )
+            stale = bool(res["stale"])
+            if res["superseded"] is not None:
+                previous = self._by_id.get(int(res["superseded"]))
             if not stale:
                 self._by_id[sub_id] = subscription
-                self._subscriptions[key].add(subscription)
-                self._principal_subscriptions[principal][subscription] = None
         if stale:
             record_stream_admission("conversation-sync", "stale")
             subscription.close("stale_generation")
@@ -210,44 +198,21 @@ class ConversationWakeBroker:
             previous.close("superseded")
         return subscription
 
-    def _unsubscribe(self, key: tuple[str, str], subscription: ConversationWakeSubscription) -> None:
+    def _unsubscribe(self, subscription: ConversationWakeSubscription) -> None:
         with self._lock:
             self._by_id.pop(subscription._sub_id, None)
-            subscribers = self._subscriptions.get(key)
-            if subscribers:
-                subscribers.discard(subscription)
-                if not subscribers:
-                    self._subscriptions.pop(key, None)
-                    self._latest_sequence.pop(key, None)
-            p_subs = self._principal_subscriptions.get(subscription.principal_key)
-            if p_subs is not None:
-                p_subs.pop(subscription, None)
-                if not p_subs:
-                    self._principal_subscriptions.pop(subscription.principal_key, None)
-            if subscription.stream_client_id and self._tracker_id and self._tracker_epoch == _rb.daemon_epoch():
-                _br("unregister", id=self._tracker_id, principal_key=subscription.principal_key,
-                    conversation_id=key[1], stream_client_id=subscription.stream_client_id,
-                    subscription_id=subscription._sub_id)
+            if self._broker_id and self._broker_epoch == _rb.daemon_epoch():
+                _br("broker_unsubscribe", id=self._broker_id, subscription_id=subscription._sub_id)
 
     def snapshot(self) -> dict[str, int]:
         with self._lock:
-            subscriptions = tuple(s for scoped in self._subscriptions.values() for s in scoped)
-            history_len = (
-                int(_br("history_len", id=self._tracker_id))
-                if self._tracker_id and self._tracker_epoch == _rb.daemon_epoch() else 0
-            )
-            return {
-                "active": len(subscriptions), "scopes": len(self._subscriptions),
-                "principals": len(self._principal_subscriptions),
-                "owned": sum(1 for s in subscriptions if s.stream_client_id),
-                "legacy": sum(1 for s in subscriptions if not s.stream_client_id),
-                "ownerHistory": history_len, "ownerHistoryCapacity": self._owner_history_capacity,
-            }
+            return dict(_br("broker_snapshot", id=self._ensure_broker_locked()))
 
     def invalidate(self, scopes: list[dict] | None) -> None:
         with self._lock:
-            keys = self._subscriptions if scopes is None else {_scope(s["userId"], s["conversationId"]) for s in scopes}
-            subscribers = tuple(s for k in keys for s in self._subscriptions.get(k, ()))
+            ids = _br("broker_invalidate_targets", id=self._ensure_broker_locked(),
+                      scopes=None if scopes is None else [_enc(dict(s)) for s in scopes])
+            subscribers = tuple(self._by_id[i] for i in ids if i in self._by_id)
             listeners = self._scope_listeners
         for s in subscribers:
             s.wake()
@@ -258,15 +223,12 @@ class ConversationWakeBroker:
                 logger.warning("Conversation scope listener failed", exc_info=True)
 
     def wake(self, user_id: Any, conversation_id: str, sequence: int | None) -> None:
-        key = _scope(user_id, conversation_id)
         with self._lock:
-            subscribers = tuple(self._subscriptions.get(key, ()))
-            if not subscribers:
+            if not self._by_id:
                 return
-            if sequence is not None:
-                if sequence <= self._latest_sequence.get(key, -1):
-                    return
-                self._latest_sequence[key] = sequence
+            ids = _br("broker_wake_targets", id=self._ensure_broker_locked(),
+                      user_id=str(user_id), conversation_id=str(conversation_id), sequence=sequence)
+            subscribers = tuple(self._by_id[i] for i in ids if i in self._by_id)
         for s in subscribers:
             s.wake()
 

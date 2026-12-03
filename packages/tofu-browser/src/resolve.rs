@@ -314,9 +314,136 @@ pub fn format_action_receipt(
     })
 }
 
+pub fn extract_tab_snapshot(tabs: &Value, tab_id: i64) -> Value {
+    let Some(arr) = tabs.as_array() else {
+        return json!({"title": null, "url": null, "ids": null});
+    };
+    let target = tab_id.to_string();
+    let mut title: Option<Value> = None;
+    let mut url: Option<Value> = None;
+    let mut ids: Vec<Value> = Vec::new();
+    for t in arr {
+        if let Some(id_val) = t.get("id").filter(|v| !v.is_null()) {
+            ids.push(id_val.clone());
+            if title.is_none() && url.is_none() && val_to_str(Some(id_val)) == target {
+                if let Some(tv) = t.get("title").filter(|v| !v.is_null() && *v != &json!("")) {
+                    title = Some(tv.clone());
+                }
+                if let Some(uv) = t.get("url").filter(|v| !v.is_null() && *v != &json!("")) {
+                    url = Some(uv.clone());
+                }
+            }
+        }
+    }
+    json!({"title": title, "url": url, "ids": ids})
+}
+
+pub fn format_auto_wait(result: &Value, error: Option<&str>, timeout_ms: i64) -> String {
+    if let Some(err) = error.filter(|s| !s.is_empty()) {
+        return format!(" [pre-action wait failed: {err}]");
+    }
+    if let Some(m) = result.as_object() {
+        let ok = m.get("found").and_then(Value::as_bool).unwrap_or(false)
+            || m.get("success").and_then(Value::as_bool).unwrap_or(false);
+        if ok {
+            return String::new();
+        }
+    }
+    format!(" [element not present after {timeout_ms}ms wait — acted anyway]")
+}
+
+pub const WORK_TAB_TTL_S: f64 = 1800.0;
+
+#[derive(Default)]
+pub struct WorkTabCache {
+    entries: Vec<(Vec<String>, i64, f64)>,
+}
+
+impl WorkTabCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn prune_expired(&mut self, now: f64) {
+        while let Some((_, _, last_action_at)) = self.entries.first() {
+            if now - *last_action_at < WORK_TAB_TTL_S {
+                break;
+            }
+            self.entries.remove(0);
+        }
+    }
+
+    pub fn remember(&mut self, key: Vec<String>, tab_id: i64, now: f64, capacity: usize) {
+        self.prune_expired(now);
+        self.entries.retain(|(k, _, _)| k != &key);
+        self.entries.push((key, tab_id, now));
+        let cap = capacity.max(1);
+        while self.entries.len() > cap {
+            self.entries.remove(0);
+        }
+    }
+
+    pub fn forget(&mut self, key: &[String], tab_id: i64) {
+        self.entries
+            .retain(|(k, tid, _)| !(k.as_slice() == key && *tid == tab_id));
+    }
+
+    pub fn lookup(&mut self, key: &[String], now: f64, touch_action: bool) -> Option<i64> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|(k, _, _)| k.as_slice() == key)?;
+        let (k, tid, last_action_at) = self.entries[pos].clone();
+        if now - last_action_at >= WORK_TAB_TTL_S {
+            self.entries.remove(pos);
+            return None;
+        }
+        if touch_action {
+            self.entries.remove(pos);
+            self.entries.push((k, tid, now));
+        }
+        Some(tid)
+    }
+
+    pub fn clear(&mut self) -> usize {
+        let n = self.entries.len();
+        self.entries.clear();
+        n
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_work_tab_cache_lru_and_ttl() {
+        let mut c = WorkTabCache::new();
+        let k1 = vec!["101".into(), "d1".into()];
+        let k2 = vec!["101".into(), "d2".into()];
+        let k3 = vec!["202".into(), "d3".into()];
+        c.remember(k1.clone(), 1, 1.0, 2);
+        c.remember(k2.clone(), 2, 2.0, 2);
+        assert_eq!(c.lookup(&k1, 3.0, true), Some(1));
+        c.remember(k3.clone(), 3, 4.0, 2);
+        assert_eq!(c.lookup(&k1, 5.0, false), Some(1));
+        assert_eq!(c.lookup(&k2, 5.0, false), None);
+        assert_eq!(c.lookup(&k3, 5.0, false), Some(3));
+        assert_eq!(c.lookup(&k1, 5.0 + WORK_TAB_TTL_S, false), None);
+        assert_eq!(c.clear(), 1);
+    }
+
+    #[test]
+    fn test_snapshot_and_auto_wait() {
+        let snap = extract_tab_snapshot(
+            &json!([{"id": 1, "title": "A", "url": "https://a.test"}, {"id": 2, "title": "B", "url": "https://b.test"}]),
+            2,
+        );
+        assert_eq!(snap["title"], "B");
+        assert_eq!(snap["ids"].as_array().unwrap().len(), 2);
+        assert_eq!(format_auto_wait(&json!({"found": true}), None, 3000), "");
+        assert!(format_auto_wait(&json!({}), None, 3000).contains("3000ms"));
+    }
 
     #[test]
     fn test_score_and_rank_elements() {

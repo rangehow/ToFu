@@ -381,6 +381,80 @@ mod tests {
         assert!(res["usage"].get("_responses_items").is_some());
     }
 
+    fn parse_openai(data: &Value) -> Value {
+        nonstream_parse_and_normalize(&NonstreamParseInput {
+            raw_body: None,
+            parsed_data: Some(data),
+            status_code: 200,
+            protocol: "openai",
+            cloak_reverse: None,
+            tool_name_reverse: None,
+            reasoning_replay: false,
+            allowed_custom_names: &HashSet::new(),
+            model: "test-model",
+            max_tokens: 4096,
+            credential_present: true,
+            detected_token_limit: None,
+            now: 1000.0,
+        })
+    }
+
+    #[test]
+    fn test_nonstream_rejects_malformed_shapes() {
+        let cases = [
+            (
+                json!(["not", "an", "object"]),
+                "top-level JSON must be an object",
+            ),
+            (
+                json!({"choices": {"not": "an array"}}),
+                "choices must be an array",
+            ),
+            (json!({"choices": []}), "no choices"),
+            (
+                json!({"choices": [["not", "an", "object"]]}),
+                "choices[0] must be an object",
+            ),
+            (
+                json!({"choices": [{"message": []}]}),
+                "choices[0].message must be an object",
+            ),
+            (
+                json!({"choices": [{"message": {"content": {"not": "text"}}}]}),
+                "assistant content must be text or null",
+            ),
+            (
+                json!({"choices": [{"message": {
+                    "content": "", "tool_calls": "not-an-array",
+                }}]}),
+                "tool_calls must be an array",
+            ),
+        ];
+        for (payload, needle) in cases {
+            let res = parse_openai(&payload);
+            assert_eq!(res["ok"], false, "{payload}");
+            let message = res["message"].as_str().unwrap_or("");
+            assert!(message.contains(needle), "{message:?} missing {needle:?}");
+        }
+    }
+
+    #[test]
+    fn test_nonstream_singleton_tool_call_object() {
+        let data = json!({
+            "choices": [{"finish_reason": "tool_calls", "message": {
+                "content": "",
+                "tool_calls": {"id": "single", "function": {
+                    "name": "list_dir", "arguments": "{}"}},
+            }}],
+            "usage": {}
+        });
+        let res = parse_openai(&data);
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["usage"]["finish_reason"], "tool_calls");
+        assert_eq!(res["usage"]["_tool_calls"].as_array().unwrap().len(), 1);
+        assert_eq!(res["usage"]["_tool_calls"][0]["id"], "single");
+    }
+
     #[test]
     fn test_nonstream_error_envelope() {
         let data = json!({

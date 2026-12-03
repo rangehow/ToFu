@@ -1487,3 +1487,106 @@ pub fn responses_out_messages_to_input(
         "lineage_emits": lineage_emits,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_feature_gates_legacy_and_codex_profiles() {
+        let public = responses_out_feature_gates(&json!({
+            "body": {
+                "model": "gpt-5.6",
+                "_responses_feature_profile": "openai",
+                "tools": [],
+            },
+            "profile": "default",
+            "is_gpt_56": true,
+        }));
+        assert_eq!(public["legacy_public"], true);
+        assert_eq!(public["legacy_stateful"], true);
+        assert_eq!(public["replay_enabled"], true);
+        assert_eq!(public["cache_enabled"], true);
+        assert_eq!(public["compaction_enabled"], true);
+        assert_eq!(public["programmatic_enabled"], false);
+
+        let codex = responses_out_feature_gates(&json!({
+            "body": {"model": "gpt-5.1-codex", "tools": []},
+            "profile": "codex",
+            "is_gpt_56": false,
+        }));
+        assert_eq!(codex["legacy_public"], false);
+        assert_eq!(codex["legacy_stateful"], true);
+        assert_eq!(codex["replay_enabled"], true);
+        assert_eq!(codex["summary_enabled"], true);
+        assert_eq!(codex["cache_enabled"], true);
+        assert_eq!(codex["compaction_enabled"], false);
+        assert_eq!(codex["programmatic_enabled"], false);
+    }
+
+    #[test]
+    fn test_feature_gates_resolve_backend_narrowing() {
+        let gated = responses_out_feature_gates(&json!({
+            "body": {
+                "_responses_feature_profile": "openai",
+                "_programmatic_tool_calling": "on",
+                "_resolved_programmatic_backend": "local",
+                "_multi_agent_mode": "read_only",
+                "_resolved_multi_agent_backend": "local",
+                "tools": [],
+            },
+            "profile": "default",
+            "is_gpt_56": true,
+        }));
+        assert_eq!(gated["legacy_public"], true);
+        assert_eq!(gated["programmatic_enabled"], false);
+        assert_eq!(gated["multi_agent_enabled"], false);
+    }
+
+    #[test]
+    fn test_convert_tools_truncates_and_keeps_non_functions() {
+        let long = "x".repeat(80);
+        let mut reverse = Map::new();
+        let tools = vec![
+            json!({"type": "function", "function": {
+                "name": long, "description": "d",
+                "parameters": {"type": "object"}, "strict": true}}),
+            json!({"type": "tool_search", "name": "search"}),
+        ];
+        let out = convert_tools(&tools, &mut reverse).unwrap();
+        assert_eq!(out[0]["type"], "function");
+        assert!(out[0]["name"].as_str().unwrap().len() <= MAX_TOOL_NAME);
+        assert_eq!(out[0]["strict"], true);
+        assert_eq!(out[1], json!({"type": "tool_search", "name": "search"}));
+        assert_eq!(reverse.len(), 1);
+    }
+
+    #[test]
+    fn test_messages_to_input_lineage_and_tool_pairing() {
+        let messages = json!([
+            {"role": "system", "content": "rules"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "call-1", "type": "function",
+                "function": {"name": "read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call-1", "content": "result"},
+        ]);
+        let mut reverse = Map::new();
+        let res = responses_out_messages_to_input(
+            messages.as_array().unwrap(),
+            &mut reverse,
+            &Map::new(),
+            false,
+            false,
+            &HashSet::new(),
+            false,
+            "",
+        )
+        .unwrap();
+        let items = res["items"].as_array().unwrap();
+        assert_eq!(items[0]["role"], "developer");
+        assert_eq!(items[1]["type"], "function_call");
+        assert_eq!(items[2]["type"], "function_call_output");
+        assert_eq!(items[2]["call_id"], "call-1");
+        assert_eq!(res["lineage_emits"].as_array().unwrap().len(), 1);
+    }
+}

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lib.identity import require_user_id
+from lib.paper._rust_bridge import call as _rust_call, sanitize_json
 from lib.paper.contracts import (
     PAPER_FANIN_MAX_PAPERS,
     PAPER_FANIN_MAX_TEXT_CHARS,
@@ -68,26 +69,29 @@ class PaperLibraryEntry:
     @classmethod
     def from_projection(cls, value: Mapping[str, Any]) -> 'PaperLibraryEntry':
         """Decode the Sidecar's API-shaped read projection."""
-        parsed_text = str(value.get('parsedText') or '')
+        normalized = _rust_call(
+            'normalize_paper_artifact_projection',
+            {'kind': 'library_entry', 'value': sanitize_json(value)},
+        )
+        data = normalized if isinstance(normalized, dict) else {}
         return cls(
-            paper_id=str(value.get('id') or ''),
-            title=str(value.get('title') or ''),
-            pdf_url=str(value.get('pdfUrl') or ''),
-            pdf_filename=str(value.get('pdfFilename') or ''),
-            arxiv_id=str(value.get('arxivId') or ''),
-            paper_hash=str(value.get('paperHash') or ''),
-            parsed_text=parsed_text,
-            parsed_text_length=int(
-                value.get('parsedTextLength') or len(parsed_text)),
-            parser_version=str(value.get('parserVersion') or ''),
-            qa_history=_list(value.get('qaHistory')),
-            images=_list(value.get('images')),
-            babel_cache=_mapping(value.get('babelCache')),
-            page_count=int(value.get('pageCount') or 0),
-            folder_id=str(value.get('folderId') or ''),
-            created_at=int(value.get('createdAt') or 0),
-            updated_at=int(value.get('updatedAt') or 0),
-            has_report=bool(value.get('hasReport')),
+            paper_id=str(data.get('paper_id') or ''),
+            title=str(data.get('title') or ''),
+            pdf_url=str(data.get('pdf_url') or ''),
+            pdf_filename=str(data.get('pdf_filename') or ''),
+            arxiv_id=str(data.get('arxiv_id') or ''),
+            paper_hash=str(data.get('paper_hash') or ''),
+            parsed_text=str(data.get('parsed_text') or ''),
+            parsed_text_length=int(data.get('parsed_text_length') or 0),
+            parser_version=str(data.get('parser_version') or ''),
+            qa_history=_list(data.get('qa_history')),
+            images=_list(data.get('images')),
+            babel_cache=_mapping(data.get('babel_cache')),
+            page_count=int(data.get('page_count') or 0),
+            folder_id=str(data.get('folder_id') or ''),
+            created_at=int(data.get('created_at') or 0),
+            updated_at=int(data.get('updated_at') or 0),
+            has_report=bool(data.get('has_report')),
         )
 
     def to_projection(self) -> dict[str, Any]:

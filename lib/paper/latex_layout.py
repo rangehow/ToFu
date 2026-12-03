@@ -33,7 +33,6 @@ is used and ``end.bottom_source`` says so.
 from __future__ import annotations
 
 import argparse
-import bisect
 import gzip
 import json
 import os
@@ -227,8 +226,6 @@ def compile_project(workdir: str | os.PathLike, engine: str = 'pdflatex',
 
 # ── Page count / geometry / MediaBox (ported from overleaf-mcp, offline) ──
 
-_TEX_PT_TO_BP = 72.0 / 72.27
-_ONE_INCH_PT = 72.27
 _ASSUMED_LETTER_HEIGHT_PT = 792.0
 
 
@@ -237,8 +234,10 @@ def _pages_from_log_text(log_text: str | None) -> int | None:
 
 
 def _pages_from_pdf_bytes(data: bytes) -> int | None:
-    count = len(re.findall(rb"/Type\s*/Page(?![s])", data))
-    return count or None
+    if not data:
+        return None
+    return _rust_call(
+        'pages_from_pdf_bytes', {'text': data.decode('latin-1', 'replace')})
 
 
 def _parse_geometry_fields(log_text: str | None) -> dict[str, float]:
@@ -251,21 +250,15 @@ def _text_block_bottom_bp(fields: dict[str, float]) -> float | None:
     return _rust_call('text_block_bottom_bp', {'fields': sanitize_json(fields)})
 
 
-_MEDIABOX_RE = re.compile(
-    rb"/MediaBox\s*\[\s*([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s*\]")
-
 _FLATE_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\n?endstream", re.DOTALL)
 
 
 def _mediabox_height_in(chunk: bytes) -> float | None:
-    m = _MEDIABOX_RE.search(chunk)
-    if not m:
-        return None
-    try:
-        height = float(m.group(4)) - float(m.group(2))
-    except (ValueError, TypeError):
-        return None
-    return height if height > 0 else None
+    height = _rust_call(
+        'parse_mediabox_height_text',
+        {'text': chunk.decode('latin-1', 'replace')},
+    )
+    return float(height) if height is not None else None
 
 
 def _parse_mediabox_height(pdf_bytes: bytes) -> float | None:
@@ -273,22 +266,24 @@ def _parse_mediabox_height(pdf_bytes: bytes) -> float | None:
 
     Modern pdflatex defaults ``\\pdfobjcompresslevel > 0``, so page objects
     (and their MediaBox) sit inside FlateDecode object streams — raw-byte
-    search alone misses them. Raw first, then each zlib-decompressible
-    stream; fail-closed to None.
+    search alone misses them. Python only performs zlib inflation; the
+    MediaBox search/parse is the Rust layout planner.
     """
     height = _mediabox_height_in(pdf_bytes)
     if height is not None:
         return height
     import zlib
-    for m in _FLATE_STREAM_RE.finditer(pdf_bytes):
+    chunks = []
+    for match in _FLATE_STREAM_RE.finditer(pdf_bytes):
         try:
-            chunk = zlib.decompress(m.group(1))
+            chunk = zlib.decompress(match.group(1))
         except (zlib.error, ValueError):
             continue
-        height = _mediabox_height_in(chunk)
-        if height is not None:
-            return height
-    return None
+        chunks.append(chunk.decode('latin-1', 'replace'))
+    if not chunks:
+        return None
+    height = _rust_call('parse_mediabox_height_text', {'chunks': chunks})
+    return float(height) if height is not None else None
 
 
 def _read(path: Path | None, binary: bool = False):
@@ -358,7 +353,6 @@ def page_count(workdir: str | os.PathLike, root: str | None = None) -> dict:
 
 # ── SyncTeX offline engine (ported from overleaf-mcp layout.py) ────────
 
-_SP_TO_BP = (72.0 / 72.27) / 65536.0
 _BODY_BOTTOM_EPS_BP = 3.0
 
 
@@ -368,6 +362,26 @@ def _decode_tuple_map(raw_map: dict) -> dict[tuple[int, int], dict]:
         tag_s, ln_s = k.split(',', 1)
         out[(int(tag_s), int(ln_s))] = v
     return out
+
+
+def _synctex_payload(parsed: dict) -> dict:
+    """JSON-safe index form for the Rust SyncTeX query planners."""
+    return {
+        'inputs': {str(k): v for k, v in
+                   (parsed.get('inputs') or {}).items()},
+        'by_line': {f'{tag},{line}': v for (tag, line), v in
+                    (parsed.get('by_line') or {}).items()},
+        'hbox_last_by_line': {
+            f'{tag},{line}': v for (tag, line), v in
+            (parsed.get('hbox_last_by_line') or {}).items()},
+        'lines_by_tag': {str(k): v for k, v in
+                         (parsed.get('lines_by_tag') or {}).items()},
+        'page_bottoms': {str(k): v for k, v in
+                         (parsed.get('page_bottoms') or {}).items()},
+        'page_box_vs': {str(k): v for k, v in
+                        (parsed.get('page_box_vs') or {}).items()},
+        'max_page': int(parsed.get('max_page') or 0),
+    }
 
 
 def parse_synctex(raw: str | Iterable[str]) -> dict:
@@ -387,38 +401,24 @@ def parse_synctex(raw: str | Iterable[str]) -> dict:
 
 def _body_bottom_on_page(parsed: dict, page: int, text_bottom: float | None) -> float | None:
     """Deepest content baseline on ``page`` within the text body (footer excluded)."""
-    vs = parsed.get('page_box_vs', {}).get(page)
-    if not vs:
-        return parsed.get('page_bottoms', {}).get(page)
-    if text_bottom is None:
-        return max(vs)
-    body = [v for v in vs if v <= text_bottom + _BODY_BOTTOM_EPS_BP]
-    return max(body) if body else None
+    value = _rust_call(
+        'synctex_body_bottom',
+        {
+            'parsed': _synctex_payload(parsed),
+            'page': int(page),
+            'text_bottom': text_bottom,
+        },
+    )
+    return float(value) if value is not None else None
 
 
 def _synctex_tags_for_label(parsed: dict, label: str) -> list[int]:
     """Input tag(s) whose recorded path matches ``label`` (``/./``-normalised)."""
-    def norm(s: str) -> str:
-        return s.replace('/./', '/').lstrip('./')
-
-    target = norm(label)
-    tags = [t for t, p in parsed['inputs'].items() if norm(p) == target]
-    if not tags:
-        base = target.rsplit('/', 1)[-1]
-        tags = [t for t, p in parsed['inputs'].items()
-                if norm(p).rsplit('/', 1)[-1] == base]
-    return tags
-
-
-def _box_for_line(parsed: dict, tag: int, line: int) -> dict | None:
-    """Box representing a source line for heading/forward-sync purposes.
-
-    Prefers the LAST hbox record: a section heading directly after a
-    paragraph (no blank line) shares the paragraph's SyncTeX line tag, and
-    the heading's boxes come after the preceding paragraph's boxes.
-    """
-    return (parsed.get('hbox_last_by_line', {}).get((tag, line))
-            or parsed['by_line'].get((tag, line)))
+    tags = _rust_call(
+        'synctex_tags_for_label',
+        {'inputs': _synctex_payload(parsed)['inputs'], 'label': label or ''},
+    )
+    return [int(tag) for tag in tags or ()]
 
 
 def _page_for_line(parsed: dict, tags: list[int], line: int) -> int | None:
@@ -427,24 +427,15 @@ def _page_for_line(parsed: dict, tags: list[int], line: int) -> int | None:
     Ties prefer the LATER line (content following a heading) — mirrors
     SyncTeX forward-search. None only when the tag has no boxes at all.
     """
-    for t in tags:
-        rec = _box_for_line(parsed, t, line)
-        if rec:
-            return rec['page']
-    for t in tags:
-        boxed = parsed.get('lines_by_tag', {}).get(t)
-        if not boxed:
-            continue
-        i = bisect.bisect_left(boxed, line)
-        cands = []
-        if i < len(boxed):
-            cands.append(boxed[i])
-        if i > 0:
-            cands.append(boxed[i - 1])
-        if cands:
-            best = min(cands, key=lambda ln_: (abs(ln_ - line), -ln_))
-            return _box_for_line(parsed, t, best)['page']
-    return None
+    page = _rust_call(
+        'synctex_page_for_line',
+        {
+            'parsed': _synctex_payload(parsed),
+            'tags': [int(tag) for tag in tags or ()],
+            'line': int(line),
+        },
+    )
+    return int(page) if page is not None else None
 
 
 # ── Section scanning (ported from overleaf-mcp latex.py) ───────────────
@@ -543,14 +534,17 @@ def section_page_map(workdir: str | os.PathLike, file: str | None = None,
         if pdf_v is not None:
             v, bottom_source = pdf_v, 'pdf'
         if v is not None:
-            end = {'line': end_line, 'page': end_page, 'v': round(v, 3),
-                   'bottom_source': bottom_source}
-            if page_height:
-                end['fill_pct'] = round(100.0 * v / page_height, 1)
-                end['remaining_pt'] = round(page_height - v, 1)
-            if text_bottom:
-                end['text_area_remaining_pt'] = round(text_bottom - v, 1)
-                end['text_area_fill_pct'] = round(100.0 * v / text_bottom, 1)
+            end = _rust_call(
+                'finalize_section_page_map_end',
+                {
+                    'end_line': end_line,
+                    'end_page': end_page,
+                    'v': v,
+                    'bottom_source': bottom_source,
+                    'page_height': page_height,
+                    'text_bottom': text_bottom,
+                },
+            )
 
     return {
         'pages': pages,

@@ -1,0 +1,329 @@
+//! Bind the host's per-task control to the `tofu-core-rs` agent loop.
+//!
+//! [`CoreSessionLauncher`] is the only production driver. It asks an
+//! [`EnginePortsFactory`] for the already-composed provider, tool, durable
+//! store and redaction ports, wraps the store with the task's live steer lane,
+//! and runs one `engine::session` attempt. A scripted test uses the same path;
+//! there is no test-only execution branch and no subprocess fallback.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+use tofu_core_rs::engine::cancel::CancelToken;
+use tofu_core_rs::engine::ports::{
+    DurableStore, EventSink, ProviderPort, StoreError, ToolPort,
+};
+use tofu_core_rs::engine::redaction::SettlementRedactor;
+use tofu_core_rs::engine::session::{
+    run_with_runtime, Ports, RuntimeOptions, SessionConfig, SessionOutcome,
+};
+use tofu_core_rs::engine::settlement::TerminalKind;
+
+use crate::error::HostError;
+use crate::ops::StartRequest;
+use crate::task::{SessionReport, TaskControl, ToolCallReport};
+
+/// The already-composed engine side effects for one task.
+pub struct EnginePorts {
+    pub provider: Arc<dyn ProviderPort>,
+    pub tools: Arc<dyn ToolPort>,
+    pub store: Arc<dyn DurableStore>,
+    pub redactor: Arc<dyn SettlementRedactor>,
+}
+
+/// Builds the engine ports for one accepted task. Composition owns provider
+/// route resolution, tool policy and the durable store; the host never
+/// invents a second task/projection/event authority.
+pub trait EnginePortsFactory: Send + Sync {
+    fn ports(&self, task: &StartRequest) -> Result<EnginePorts, HostError>;
+}
+
+/// Execute one accepted task and return its settled report.
+pub trait SessionLauncher: Send + Sync {
+    fn launch(
+        &self,
+        task: &StartRequest,
+        control: Arc<TaskControl>,
+        cancel: CancelToken,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<SessionReport, HostError>;
+}
+
+/// Drives `tofu-core-rs::engine::session` for every accepted task.
+pub struct CoreSessionLauncher {
+    factory: Arc<dyn EnginePortsFactory>,
+}
+
+impl CoreSessionLauncher {
+    pub fn new(factory: Arc<dyn EnginePortsFactory>) -> Self {
+        Self { factory }
+    }
+}
+
+impl SessionLauncher for CoreSessionLauncher {
+    fn launch(
+        &self,
+        task: &StartRequest,
+        control: Arc<TaskControl>,
+        cancel: CancelToken,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<SessionReport, HostError> {
+        let ports = self.factory.ports(task)?;
+        let store = Arc::new(LiveSteerStore::new(
+            Arc::clone(&ports.store),
+            Arc::clone(&control),
+        ));
+        let pause_cancel = cancel.clone();
+        let pause = move |seconds: f64| {
+            if seconds <= 0.0 || pause_cancel.is_cancelled() {
+                return;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs_f64(seconds);
+            while std::time::Instant::now() < deadline && !pause_cancel.is_cancelled() {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            }
+        };
+        let config = SessionConfig {
+            task_id: task.identity.task_id.clone(),
+            attempt_id: task.identity.attempt_id.clone(),
+            turn_id: task.identity.turn_id.clone(),
+            owner_user_id: task.identity.owner_user_id,
+            primary_model: task.model.clone(),
+            fallback_model: task.fallback_model.clone(),
+            resumed_accepted_model: None,
+            auto_turn_retry_max: task.auto_turn_retry_max,
+        };
+        let runtime = RuntimeOptions {
+            context_budget: None,
+            artifact_offloader: None,
+            enable_tool_input_repair: true,
+            tool_schemas: None,
+            enable_streaming_tool_exec: false,
+            emit_round_usage: true,
+            approval_gate: None,
+        };
+        let outcome = run_with_runtime(
+            &config,
+            task.messages.clone(),
+            task.content.clone(),
+            &Ports {
+                provider: ports.provider.as_ref(),
+                tools: ports.tools.as_ref(),
+                store: store.as_ref(),
+                sink: sink.as_ref(),
+                redactor: ports.redactor.as_ref(),
+                pause: &pause,
+            },
+            &runtime,
+            &cancel,
+        );
+        Ok(report_from_outcome(task, &outcome, control.event_count()))
+    }
+}
+
+fn report_from_outcome(
+    task: &StartRequest,
+    outcome: &SessionOutcome,
+    published_events: usize,
+) -> SessionReport {
+    let terminal = match outcome.kind {
+        TerminalKind::Done => "done",
+        TerminalKind::Error => "error",
+        TerminalKind::Aborted => "aborted",
+    };
+    let error_detail = outcome
+        .settlement_error
+        .as_ref()
+        .map(|error| error.message.clone())
+        .or_else(|| {
+            outcome.pending_terminal.as_ref().and_then(|candidate| {
+                candidate
+                    .event
+                    .get("error")
+                    .and_then(|error| {
+                        error
+                            .get("message")
+                            .or_else(|| error.get("detail"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::to_owned)
+            })
+        });
+    SessionReport {
+        task_id: task.identity.task_id.clone(),
+        attempt_id: task.identity.attempt_id.clone(),
+        terminal,
+        terminal_committed: outcome.terminal_committed,
+        finish_reason: outcome.finish_reason.clone(),
+        content: outcome.content.clone(),
+        error_kind: outcome.error_kind.clone(),
+        error_detail,
+        requests: outcome.requests.len() as u32,
+        tools: outcome
+            .tools
+            .iter()
+            .map(|record| ToolCallReport {
+                round: record.round,
+                call_id: record.call.id.clone(),
+                name: record.call.name.clone(),
+                effect_state: record
+                    .effect
+                    .as_ref()
+                    .map(|effect| effect.state.as_str().to_owned()),
+                is_error: record.is_error,
+                result_chars: record.result.chars().count(),
+                result_preview: record.result.chars().take(300).collect(),
+            })
+            .collect(),
+        published_events,
+    }
+}
+
+/// Merge this process's live steer lane over the task's durable store. Storage
+/// records stay owned by the durable store; live records stay owned by the
+/// host and are confirmed/requeued without being written into storage by this
+/// adapter (the steer API's commit owner does that).
+struct LiveSteerStore {
+    inner: Arc<dyn DurableStore>,
+    control: Arc<TaskControl>,
+}
+
+impl LiveSteerStore {
+    fn new(inner: Arc<dyn DurableStore>, control: Arc<TaskControl>) -> Self {
+        Self { inner, control }
+    }
+
+    fn split<'a>(&self, steers: &'a [Value]) -> (Vec<Value>, Vec<&'a Value>) {
+        let live: HashSet<String> = self.control.live_block_ids().into_iter().collect();
+        let mut live_items = Vec::new();
+        let mut stored_items = Vec::new();
+        for steer in steers {
+            match steer.get("blockId").and_then(Value::as_str) {
+                Some(block) if live.contains(block) => live_items.push(steer.clone()),
+                _ => stored_items.push(steer),
+            }
+        }
+        (live_items, stored_items)
+    }
+}
+
+impl DurableStore for LiveSteerStore {
+    fn commit_tool_intent(&self, intent: &Value) -> Result<(), StoreError> {
+        self.inner.commit_tool_intent(intent)
+    }
+
+    fn commit_tool_settlement(&self, settlement: &Value) -> Result<(), StoreError> {
+        self.inner.commit_tool_settlement(settlement)
+    }
+
+    fn save_checkpoint(&self, checkpoint: &Value) -> Result<(), StoreError> {
+        self.inner.save_checkpoint(checkpoint)
+    }
+
+    fn save_compaction_archive(&self, archive: &Value) -> Result<(), StoreError> {
+        self.inner.save_compaction_archive(archive)
+    }
+
+    fn record_events(&self, events: &[Value]) -> Result<(), StoreError> {
+        self.inner.record_events(events)
+    }
+
+    fn settle_terminal(&self, terminal: &Value, projection: &Value) -> Result<(), StoreError> {
+        self.inner.settle_terminal(terminal, projection)
+    }
+
+    fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+        let mut records = self.inner.take_steers()?;
+        let mut seen: HashSet<String> = records
+            .iter()
+            .filter_map(|record| record.get("blockId").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        for record in self.control.live_records() {
+            if let Some(block) = record.get("blockId").and_then(Value::as_str) {
+                if seen.insert(block.to_owned()) {
+                    records.push(record);
+                }
+            }
+        }
+        Ok(records)
+    }
+
+    fn confirm_steers(&self, steers: &[Value]) -> Result<(), StoreError> {
+        let (live, stored) = self.split(steers);
+        if !live.is_empty() {
+            let ids: Vec<String> = live
+                .iter()
+                .filter_map(|s| s.get("blockId").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            self.control.confirm_steers(&ids);
+        }
+        if stored.is_empty() {
+            return Ok(());
+        }
+        let stored: Vec<Value> = stored.into_iter().cloned().collect();
+        self.inner.confirm_steers(&stored)
+    }
+
+    fn requeue_steers(&self, steers: &[Value]) -> Result<(), StoreError> {
+        let (live, stored) = self.split(steers);
+        if !live.is_empty() {
+            let ids: Vec<String> = live
+                .iter()
+                .filter_map(|s| s.get("blockId").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            self.control.requeue_steers(&ids);
+        }
+        if stored.is_empty() {
+            return Ok(());
+        }
+        let stored: Vec<Value> = stored.into_iter().cloned().collect();
+        self.inner.requeue_steers(&stored)
+    }
+}
+
+/// Publish one event to every composed sink in order.
+pub struct TeeSink {
+    sinks: Vec<Arc<dyn EventSink>>,
+}
+
+impl TeeSink {
+    pub fn new(sinks: Vec<Arc<dyn EventSink>>) -> Self {
+        Self { sinks }
+    }
+}
+
+impl EventSink for TeeSink {
+    fn publish(&self, event: &Value) {
+        for sink in &self.sinks {
+            sink.publish(event);
+        }
+    }
+}
+
+/// A sink that drops events. Useful when the terminal report is the only
+/// observer.
+pub struct NullEventSink;
+
+impl EventSink for NullEventSink {
+    fn publish(&self, _event: &Value) {}
+}
+
+/// Mirror every published event into the task's bounded status log.
+pub struct ControlEventSink {
+    control: Arc<TaskControl>,
+}
+
+impl ControlEventSink {
+    pub fn new(control: Arc<TaskControl>) -> Self {
+        Self { control }
+    }
+}
+
+impl EventSink for ControlEventSink {
+    fn publish(&self, event: &Value) {
+        self.control.record_event(event);
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "tofu-execution-host"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Resident Rust execution host: owner-scoped task start/steer/abort over the tofu-core-rs agent loop and the existing storage/task/event owners"
+publish = false
+
+# Standalone like the sibling execution crates: own lock and build authority.
+[workspace]
+
+[lib]
+name = "tofu_execution_host"
+path = "src/lib.rs"
+
+[dependencies]
+tofu-core-rs = { path = "../tofu-core-rs" }
+tofu-storage-client = { path = "../tofu-storage-client" }
+serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"

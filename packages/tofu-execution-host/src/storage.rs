@@ -1,0 +1,300 @@
+//! Production port factory used by `tofu-server` and other compositions.
+//!
+//! The factory binds the native host to the existing owners:
+//! - provider route: an explicit per-start route (and optional composition
+//!   default) through `tofu-core-rs`'s `ResilientStreamingProvider` and its
+//!   rustls transport;
+//! - tools: `ProductionToolPort` builtins, with storage-backed tools when a
+//!   storage client is composed — the Python pyhost is deliberately never
+//!   attached;
+//! - durable store: the engine's `StorageV2DurableStore` over the shared
+//!   storage.v2 client with the engine's `LiveProjection`, or `MemoryStore`
+//!   when the composition has no storage authority;
+//! - redaction: the storage client's credential redactor when storage is
+//!   present, exact-value redaction otherwise.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::Value;
+use tofu_core_rs::engine::memory_store::MemoryStore;
+use tofu_core_rs::engine::ports::{DurableStore, StoreError};
+use tofu_core_rs::engine::provider_adapters::ProviderVendor;
+use tofu_core_rs::engine::provider_routing::{ProviderDialect, StorageProviderResolver};
+use tofu_core_rs::engine::provider_wire::{
+    HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
+};
+use tofu_core_rs::engine::redaction::{ExactValueRedactor, SettlementRedactor};
+use tofu_core_rs::engine::serve::LiveProjection;
+use tofu_core_rs::engine::storage_v2::{
+    CheckpointArchive, SteerRequeue, StorageCredentialRedactor, StorageIdentity,
+    StorageV2DurableStore,
+};
+use tofu_core_rs::engine::tools::ProductionToolPort;
+use tofu_core_rs::wire::Protocol;
+use tofu_storage_client::StorageV2Client;
+
+use crate::engine::{EnginePorts, EnginePortsFactory};
+use crate::error::HostError;
+use crate::ops::StartRequest;
+
+/// Composition defaults for the native engine factory.
+#[derive(Clone, Default)]
+pub struct NativeEngineConfig {
+    pub data_root: PathBuf,
+    /// Shared storage.v2 authority. `None` runs the task on an in-memory store.
+    pub storage_client: Option<Arc<StorageV2Client>>,
+    pub default_provider_base_url: Option<String>,
+    pub default_provider_api_key: Option<String>,
+    pub default_protocol: Option<String>,
+}
+
+/// Production `EnginePortsFactory`.
+pub struct NativeEnginePortsFactory {
+    config: NativeEngineConfig,
+}
+
+impl NativeEnginePortsFactory {
+    pub fn new(config: NativeEngineConfig) -> Self {
+        Self { config }
+    }
+
+    fn provider(
+        &self,
+        task: &StartRequest,
+    ) -> Result<Arc<dyn tofu_core_rs::engine::ports::ProviderPort>, HostError> {
+        let provider = task
+            .context
+            .get("provider")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let base_url = provider
+            .get("baseUrl")
+            .or_else(|| provider.get("base_url"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.config.default_provider_base_url.clone())
+            .ok_or(HostError::ProviderNotConfigured)?;
+        let api_key = provider
+            .get("apiKey")
+            .or_else(|| provider.get("api_key"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| self.config.default_provider_api_key.clone())
+            .unwrap_or_default();
+        let protocol_name = provider
+            .get("protocol")
+            .and_then(Value::as_str)
+            .or(self.config.default_protocol.as_deref())
+            .unwrap_or("openai");
+        let protocol = ProviderDialect::parse(protocol_name)
+            .map(|dialect| dialect.to_protocol())
+            .or_else(|| Protocol::parse(protocol_name))
+            .ok_or_else(|| HostError::LaunchFailed {
+                detail: format!("unsupported provider protocol {protocol_name:?}"),
+            })?;
+        let vendor_id = provider
+            .get("vendor")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let vendor = ProviderVendor::detect(vendor_id, &base_url, &task.model);
+        let extra_headers: Vec<(String, String)> = vendor
+            .default_headers()
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        let max_tokens = provider
+            .get("maxTokens")
+            .or_else(|| provider.get("max_tokens"))
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0)
+            .unwrap_or(4096);
+        let target = WireEndpointTarget {
+            wire_model_id: task.model.clone(),
+            base_url: base_url.clone(),
+            api_key,
+            protocol,
+            extra_headers,
+            inference_profile: None,
+            max_tokens,
+        };
+        let mut routes = std::collections::HashMap::new();
+        routes.insert(task.model.clone(), vec![target]);
+        if let Some(fallback) = task
+            .fallback_model
+            .as_ref()
+            .filter(|model| !model.is_empty() && **model != task.model)
+        {
+            routes.insert(
+                fallback.clone(),
+                vec![WireEndpointTarget {
+                    wire_model_id: fallback.clone(),
+                    base_url,
+                    api_key: String::new(),
+                    protocol,
+                    extra_headers: Vec::new(),
+                    inference_profile: None,
+                    max_tokens,
+                }],
+            );
+        }
+        let transport = Arc::new(HttpStreamingTransport::new().map_err(|error| {
+            HostError::LaunchFailed {
+                detail: format!("provider transport: {error:?}"),
+            }
+        })?);
+        Ok(Arc::new(ResilientStreamingProvider {
+            routes,
+            transport,
+            retry: RetryBackoffConfig::default(),
+            temperature: provider.get("temperature").and_then(Value::as_f64),
+            tools: provider.get("tools").and_then(Value::as_array).cloned(),
+            reasoning: provider.get("reasoning").cloned(),
+            lineage: task.identity.conversation_id.clone(),
+            working_dir: self.workspace(task).to_string_lossy().into_owned(),
+            trace_id: format!("native-{}", task.identity.attempt_id),
+            sleep_fn: None,
+            circuit_breaker: None,
+        }))
+    }
+
+    fn workspace(&self, task: &StartRequest) -> PathBuf {
+        task.context
+            .get("workspace")
+            .or_else(|| task.context.get("workingDir"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.config.data_root.clone())
+    }
+
+    fn store(&self, task: &StartRequest) -> Result<Arc<dyn DurableStore>, HostError> {
+        let Some(client) = &self.config.storage_client else {
+            return Ok(Arc::new(MemoryStore::new()));
+        };
+        let identity = StorageIdentity {
+            owner_user_id: task.identity.owner_user_id,
+            conversation_id: task.identity.conversation_id.clone(),
+            task_id: task.identity.task_id.clone(),
+            turn_id: task.identity.turn_id.clone(),
+            attempt_id: task.identity.attempt_id.clone(),
+        };
+        let projection = Arc::new(LiveProjection::new(
+            task.base_revision,
+            1,
+            task.content.clone(),
+            String::new(),
+            Vec::new(),
+        ));
+        let store = StorageV2DurableStore::new(
+            Arc::clone(client),
+            identity,
+            CheckpointArchive {
+                archive_id: format!("ckpt-{}", task.identity.attempt_id),
+                created_at_ms: now_unix_ms(),
+            },
+            projection,
+            Arc::new(NoopSteerRequeue),
+        )
+        .map_err(|error| HostError::LaunchFailed {
+            detail: format!("storage store: {}: {}", error.code, error.message),
+        })?;
+        Ok(Arc::new(store))
+    }
+
+    fn redactor(&self) -> Arc<dyn SettlementRedactor> {
+        match &self.config.storage_client {
+            Some(client) => {
+                let config_dir = config_dir(&self.config.data_root);
+                Arc::new(StorageCredentialRedactor(
+                    StorageProviderResolver::install_storage_redactor(client, &config_dir),
+                ))
+            }
+            None => Arc::new(ExactValueRedactor::new(
+                std::iter::empty::<(&str, &str)>(),
+            )),
+        }
+    }
+}
+
+impl EnginePortsFactory for NativeEnginePortsFactory {
+    fn ports(&self, task: &StartRequest) -> Result<EnginePorts, HostError> {
+        let provider = self.provider(task)?;
+        let workspace = self.workspace(task);
+        let mut tools = ProductionToolPort::new(
+            workspace,
+            task.identity.owner_user_id,
+            task.identity.task_id.clone(),
+            None,
+            None,
+        );
+        if let Some(client) = &self.config.storage_client {
+            tools = tools.with_storage(
+                Arc::clone(client),
+                task.identity.conversation_id.clone(),
+            );
+        }
+        Ok(EnginePorts {
+            provider,
+            tools: Arc::new(tools),
+            store: self.store(task)?,
+            redactor: self.redactor(),
+        })
+    }
+}
+
+struct NoopSteerRequeue;
+
+impl SteerRequeue for NoopSteerRequeue {
+    fn confirm(&self, _identity: &StorageIdentity, _steers: &[Value]) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn requeue(
+        &self,
+        _identity: &StorageIdentity,
+        _committed_record: &Value,
+        _command_id: &str,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+fn config_dir(data_root: &Path) -> PathBuf {
+    if data_root.join("config").is_dir() {
+        data_root.join("config")
+    } else {
+        data_root.to_path_buf()
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// A factory over caller-supplied ports (scripted tests, specialized
+/// single-owner compositions).
+pub struct FnEnginePortsFactory {
+    factory: Box<dyn Fn(&StartRequest) -> Result<EnginePorts, HostError> + Send + Sync>,
+}
+
+impl FnEnginePortsFactory {
+    pub fn new(
+        factory: impl Fn(&StartRequest) -> Result<EnginePorts, HostError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            factory: Box::new(factory),
+        }
+    }
+}
+
+impl EnginePortsFactory for FnEnginePortsFactory {
+    fn ports(&self, task: &StartRequest) -> Result<EnginePorts, HostError> {
+        (self.factory)(task)
+    }
+}

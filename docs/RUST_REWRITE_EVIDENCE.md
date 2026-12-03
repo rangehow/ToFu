@@ -3505,5 +3505,7 @@ Rust (they belong to the Coordinator, scheduler and swarm owners).
 **Verification:** `cargo test --locked --offline --lib` in
 `packages/tofu-project` (78 passed, including new planner tests);
 `cargo clippy --locked --offline --lib --tests` clean;
-`tests/project_mod/test_project_dispatch_*.py` and the focused Coordinator /
-scope / scheduler suites named in the lane report.
+`tests/project_mod/test_project_dispatch_rust_contract.py` (every Python
+`pd_*` op has a Rust route, and a stale daemon names its rebuild);
+the 208-test admission/recovery/repository/wake joint suite and the scope /
+executor / restart suites pass against a freshly built daemon.

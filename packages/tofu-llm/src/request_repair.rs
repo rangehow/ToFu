@@ -695,6 +695,419 @@ impl WithdrawnThinkingStore {
     }
 }
 
+// ── Unified stateful RouteFactStore (omissions & headers) ────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteFactKind {
+    Omissions,
+    Headers,
+}
+
+pub struct RouteFactStore {
+    pub kind: RouteFactKind,
+    loaded: bool,
+    facts: Map<String, Value>,
+}
+
+impl RouteFactStore {
+    pub fn new(kind: RouteFactKind) -> Self {
+        Self {
+            kind,
+            loaded: false,
+            facts: Map::new(),
+        }
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    fn ttl_s(&self) -> f64 {
+        match self.kind {
+            RouteFactKind::Omissions => OMISSION_TTL_S,
+            RouteFactKind::Headers => HEADER_TTL_S,
+        }
+    }
+
+    fn max_routes(&self) -> usize {
+        match self.kind {
+            RouteFactKind::Omissions => MAX_OMISSION_ROUTES,
+            RouteFactKind::Headers => MAX_HEADER_ROUTES,
+        }
+    }
+
+    fn field_name(&self) -> &'static str {
+        match self.kind {
+            RouteFactKind::Omissions => "param",
+            RouteFactKind::Headers => "header",
+        }
+    }
+
+    fn valid_item(&self, item: &str) -> bool {
+        match self.kind {
+            RouteFactKind::Omissions => is_repairable_request_parameter(item),
+            RouteFactKind::Headers => !item.is_empty() && safe_generated_header_name(item) == item,
+        }
+    }
+
+    fn sanitize(&self, raw: Option<&Value>, now: f64) -> (Map<String, Value>, bool) {
+        match self.kind {
+            RouteFactKind::Omissions => sanitize_route_omissions(raw, now, self.max_routes()),
+            RouteFactKind::Headers => sanitize_route_headers(raw, now, self.max_routes()),
+        }
+    }
+
+    pub fn load_raw(&mut self, raw: Option<&Value>, now: f64) -> (usize, bool, Map<String, Value>) {
+        let (cleaned, changed) = self.sanitize(raw, now);
+        self.facts = cleaned.clone();
+        self.loaded = true;
+        (self.facts.len(), changed, cleaned)
+    }
+
+    pub fn reset(&mut self) {
+        self.loaded = false;
+        self.facts.clear();
+    }
+
+    pub fn keys_for(&self, route_key: &str, now: f64) -> Vec<String> {
+        if route_key.is_empty() {
+            return Vec::new();
+        }
+        let Some(route_facts) = self.facts.get(route_key).and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let ttl = self.ttl_s();
+        let mut keys: Vec<String> = route_facts
+            .iter()
+            .filter(|(_, fact)| {
+                fact.get("last_seen")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|ls| now - ls <= ttl)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    pub fn facts_for(&self, route_key: &str, now: f64) -> Map<String, Value> {
+        let mut out = Map::new();
+        let Some(route_facts) = self.facts.get(route_key).and_then(Value::as_object) else {
+            return out;
+        };
+        let ttl = self.ttl_s();
+        for (k, fact) in route_facts {
+            if fact
+                .get("last_seen")
+                .and_then(Value::as_f64)
+                .is_some_and(|ls| now - ls <= ttl)
+            {
+                out.insert(k.clone(), fact.clone());
+            }
+        }
+        out
+    }
+
+    pub fn learn(
+        &mut self,
+        route_key: &str,
+        item: &str,
+        error_code: Option<&Value>,
+        now: f64,
+    ) -> Value {
+        if !valid_route_key(route_key) || !self.valid_item(item) {
+            return json!({"learned": false, "is_new": false, "code": ""});
+        }
+        let code = valid_error_code(error_code);
+        let ttl = self.ttl_s();
+        let mut route_facts = self
+            .facts
+            .shift_remove(route_key)
+            .and_then(|v| match v {
+                Value::Object(m) => Some(m),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let previous = route_facts.get(item).cloned();
+        let is_new = match previous
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("last_seen"))
+            .and_then(Value::as_f64)
+        {
+            None => true,
+            Some(prev_ls) => now - prev_ls > ttl,
+        };
+        let updated = next_fact(previous.as_ref(), self.field_name(), item, &code, now, ttl);
+        route_facts.insert(item.to_owned(), updated);
+        if self.kind == RouteFactKind::Headers && route_facts.len() > MAX_HEADERS_PER_ROUTE {
+            let skip = route_facts.len() - MAX_HEADERS_PER_ROUTE;
+            let trimmed: Map<String, Value> = route_facts.into_iter().skip(skip).collect();
+            route_facts = trimmed;
+        }
+        self.facts
+            .insert(route_key.to_owned(), Value::Object(route_facts));
+        while self.facts.len() > self.max_routes() {
+            if let Some(first_key) = self.facts.keys().next().cloned() {
+                self.facts.shift_remove(&first_key);
+            } else {
+                break;
+            }
+        }
+        self.loaded = true;
+        json!({
+            "learned": true,
+            "is_new": is_new,
+            "code": code,
+        })
+    }
+
+    pub fn mutate_persisted(
+        &self,
+        existing_section: Option<&Value>,
+        route_key: &str,
+        item: &str,
+        error_code: &str,
+        now: f64,
+    ) -> Map<String, Value> {
+        let (mut persisted, _) = self.sanitize(existing_section, now);
+        let mut route_facts = persisted
+            .shift_remove(route_key)
+            .and_then(|v| match v {
+                Value::Object(m) => Some(m),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let previous = route_facts.get(item).cloned();
+        let updated = next_fact(
+            previous.as_ref(),
+            self.field_name(),
+            item,
+            error_code,
+            now,
+            self.ttl_s(),
+        );
+        route_facts.insert(item.to_owned(), updated);
+        if self.kind == RouteFactKind::Headers && route_facts.len() > MAX_HEADERS_PER_ROUTE {
+            let skip = route_facts.len() - MAX_HEADERS_PER_ROUTE;
+            let trimmed: Map<String, Value> = route_facts.into_iter().skip(skip).collect();
+            route_facts = trimmed;
+        }
+        persisted.insert(route_key.to_owned(), Value::Object(route_facts));
+        self.sanitize(Some(&Value::Object(persisted)), now).0
+    }
+
+    pub fn merge_stored(&mut self, stored_raw: Option<&Value>, now: f64) {
+        let (stored, _) = self.sanitize(stored_raw, now);
+        self.facts = merge_newest_facts(&self.facts, &stored, self.max_routes());
+        self.loaded = true;
+    }
+}
+
+pub fn repair_assign_required_headers(
+    existing_body_headers: Option<&Map<String, Value>>,
+    learned_headers: &[String],
+    state_headers: Option<&Map<String, Value>>,
+    generated_values: &Map<String, Value>,
+) -> Value {
+    let mut values = existing_body_headers.cloned().unwrap_or_default();
+    let mut state_updates = Map::new();
+    let mut requested: Vec<String> = learned_headers.to_vec();
+    if let Some(sh) = state_headers {
+        for k in sh.keys() {
+            if !requested.contains(k) {
+                requested.push(k.clone());
+            }
+        }
+    }
+    requested.sort();
+    requested.dedup();
+
+    let mut needs_uuid: Vec<String> = Vec::new();
+    for raw_header in requested {
+        let header = safe_generated_header_name(&raw_header);
+        if header.is_empty() {
+            continue;
+        }
+        let from_state = state_headers
+            .and_then(|s| s.get(&header))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let from_existing = values
+            .get(&header)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let from_gen = generated_values
+            .get(&header)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        if let Some(val) = from_state.or(from_existing).or(from_gen) {
+            let owned = val.to_owned();
+            values.insert(header.clone(), Value::String(owned.clone()));
+            if from_state.is_none() {
+                state_updates.insert(header, Value::String(owned));
+            }
+        } else {
+            needs_uuid.push(header);
+        }
+    }
+
+    json!({
+        "values": Value::Object(values),
+        "state_updates": Value::Object(state_updates),
+        "needs_uuid": needs_uuid,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn repair_apply_facts_plan(
+    body_subset: &Map<String, Value>,
+    provider_id: &str,
+    learned_omissions: &[String],
+    state_omitted: &[String],
+    learned_headers: &[String],
+    state_headers: Option<&Map<String, Value>>,
+    state_thinking_withdrawn: bool,
+    withdrawn_digests: &[String],
+    generated_values: &Map<String, Value>,
+) -> Value {
+    let route_key = request_fact_route_key(body_subset, provider_id);
+    let conv_key = conversation_key(body_subset);
+
+    let mut omitted: Vec<String> = learned_omissions.to_vec();
+    for p in state_omitted {
+        if !omitted.contains(p) {
+            omitted.push(p.clone());
+        }
+    }
+    omitted.sort();
+    omitted.dedup();
+
+    let mut working = body_subset.clone();
+    let mut removed: Vec<String> = Vec::new();
+    for param in &omitted {
+        if omit_request_parameter(&mut working, param) {
+            removed.push(param.clone());
+        }
+    }
+
+    let existing_hdrs = body_subset
+        .get("_required_request_headers")
+        .and_then(Value::as_object);
+    let header_res = repair_assign_required_headers(
+        existing_hdrs,
+        learned_headers,
+        state_headers,
+        generated_values,
+    );
+
+    let withdraw_mode = if state_thinking_withdrawn {
+        "all"
+    } else if !withdrawn_digests.is_empty() {
+        "digests"
+    } else {
+        "none"
+    };
+
+    json!({
+        "route_key": route_key,
+        "conversation_key": conv_key,
+        "body": Value::Object(working),
+        "removed": removed,
+        "headers": header_res,
+        "withdraw_mode": withdraw_mode,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn repair_rejected_plan(
+    error_kind: &str,
+    param: &str,
+    header: &str,
+    error_code: &str,
+    body_subset: &Map<String, Value>,
+    state_omitted: &HashSet<String>,
+    state_headers: &Map<String, Value>,
+    state_thinking_withdrawn: bool,
+    state_route_key: &str,
+    state_conversation_key: &str,
+    provider_id: &str,
+    generated_uuid: &str,
+) -> Value {
+    match error_kind {
+        "UnsupportedRequestParameterError" => {
+            if !is_repairable_request_parameter(param) || state_omitted.contains(param) {
+                return json!({"repaired": false, "reason": ""});
+            }
+            let mut working = body_subset.clone();
+            if !omit_request_parameter(&mut working, param) {
+                return json!({"repaired": false, "reason": ""});
+            }
+            let rk = if !state_route_key.is_empty() {
+                state_route_key.to_owned()
+            } else {
+                request_fact_route_key(body_subset, provider_id)
+            };
+            json!({
+                "repaired": true,
+                "reason": format!("request repair: omit unsupported parameter {param}"),
+                "body": Value::Object(working),
+                "param": param,
+                "route_key": rk,
+                "error_code": error_code,
+            })
+        }
+        "MissingRequestHeaderError" => {
+            let safe = safe_generated_header_name(header);
+            if safe.is_empty() || state_headers.contains_key(&safe) {
+                return json!({"repaired": false, "reason": ""});
+            }
+            let mut headers = body_subset
+                .get("_required_request_headers")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let val = headers
+                .get(&safe)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(generated_uuid)
+                .to_owned();
+            headers.insert(safe.clone(), Value::String(val.clone()));
+            let rk = if !state_route_key.is_empty() {
+                state_route_key.to_owned()
+            } else {
+                request_fact_route_key(body_subset, provider_id)
+            };
+            json!({
+                "repaired": true,
+                "reason": format!("request repair: add required header {safe}"),
+                "header": safe,
+                "header_value": val,
+                "required_headers": Value::Object(headers),
+                "route_key": rk,
+                "error_code": error_code,
+            })
+        }
+        "ThinkingBlockBindingError" => {
+            if state_thinking_withdrawn {
+                return json!({"repaired": false, "reason": ""});
+            }
+            let ck = if !state_conversation_key.is_empty() {
+                state_conversation_key.to_owned()
+            } else {
+                conversation_key(body_subset)
+            };
+            json!({
+                "repaired": true,
+                "reason": "request repair: withdraw bound thinking blocks",
+                "conversation_key": ck,
+            })
+        }
+        _ => json!({"repaired": false, "reason": ""}),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

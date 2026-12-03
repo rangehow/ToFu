@@ -5,24 +5,51 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{json, Map, Value};
 
-use crate::cache_settle::{self, CodexWaitRequest, GenericWaitRequest};
+use crate::cache_settle::{
+    self, CacheSettleStore, CodexWaitRequest, GenericWaitRequest, PlanBeforeSendInput,
+};
 use crate::catalog_sync;
 use crate::config;
-use crate::contention::{self, ContentionConfig, GateEntry};
+use crate::contention::{self, ContentionConfig, ContentionStore, GateEntry, GateKey, GateState};
+use crate::context_policy::{
+    self, PinnedProfileInput, ResolveNativeLocalityInput, ResolveNativeProfileInput,
+    TaskLocalInferenceInput, ValidateNativeScopeInput, VerifyIssuedGroupInput,
+    VerifyLegacyCompactionInput,
+};
 use crate::conv_affinity::{self, AffinityKey, ConvAffinityStore};
 use crate::discovery;
+use crate::dispatch_loop::{
+    self, BodyAdaptationPlanInput, DispatchMetadataInput, EmptyPickPlanInput, ExhaustionPlanInput,
+    LoopTopPlanInput, RaceErrorActionInput, SaturationPlanInput, StreamOnlySlotInput,
+};
 use crate::dispatch_policy::{self, QuotaWaitingSlotInput, StreamSettlementInput};
-use crate::dispatcher::{self, BenchmarkSlotInput, CandidateSlotView, SelectSlotRequest};
+use crate::dispatcher::{
+    self, BenchmarkSlotInput, BuildSlotSpecInput, CandidateSlotView, LoadedModelSlotInput,
+    QuotaHoldSlotInput, QuotaWaitRepickSlotInput, ResourceSlotInput, SelectSlotRequest,
+    SlotInfoInput, SummarizeSlotInput,
+};
+use crate::ephemeral::{self, EphemeralGroupHandleInput, EphemeralSlotSpecInput};
+use crate::failure_policy::{self, BillingStopEvidenceInput, FailurePlanRequest};
 use crate::model_policy;
 use crate::outage::{
-    self, CredentialSlotInfo, RouteAttemptTraceState, RouteSlotRef,
+    self, CredentialSlotInfo, OutageHoldStepInput, RouteAttemptTraceState, RouteSlotRef,
     MAX_ROUTE_SNAPSHOT_BYTES_DEFAULT,
 };
 use crate::provider_face;
+use crate::quota_recovery::{
+    QuotaRecoveryStore, QuotaSlotIdentity, ReconcileStopInput, WaitingCandidateInput,
+};
 use crate::quota_watch::{self, LaneRefInput, QuotaWatchEngine};
 use crate::retry_i18n::{self, RetryPhaseEventBudget};
-use crate::retry_state::{self, AccountSlotRef, BadRequestSlotRef, PermissionSlotRef};
-use crate::slot::{self, SlotErrorInput, SlotScoreInput, SlotSuccessInput, SlotTruncationInput};
+use crate::retry_state::{
+    self, AccountSlotRef, BadRequestSlotRef, EffectiveExclusionsInput, PermissionSlotRef,
+    StepResetInput,
+};
+use crate::slot::{
+    self, SlotErrorInput, SlotNormalizeInitInput, SlotScoreInput, SlotSuccessInput,
+    SlotTruncationInput,
+};
+use crate::slot_pool::{SlotPoolEntryInput, SlotPoolIndex};
 use crate::url;
 
 #[derive(Clone, Debug)]
@@ -57,9 +84,13 @@ impl RpcError {
 pub struct RpcState {
     next_handle: u64,
     pub conv_affinity: ConvAffinityStore,
+    pub cache_settle: CacheSettleStore,
     pub quota_watches: HashMap<u64, QuotaWatchEngine>,
     pub retry_budgets: HashMap<u64, RetryPhaseEventBudget>,
     pub route_traces: HashMap<u64, RouteAttemptTraceState>,
+    pub contention_stores: HashMap<u64, ContentionStore>,
+    pub quota_recoveries: HashMap<u64, QuotaRecoveryStore>,
+    pub slot_pools: HashMap<u64, SlotPoolIndex>,
 }
 
 impl RpcState {
@@ -140,6 +171,50 @@ fn parse_typed<T: serde::de::DeserializeOwned>(v: &Value, label: &str) -> Result
         .map_err(|e| RpcError::value_error(format!("invalid {label}: {e}")))
 }
 
+fn u64_vec(p: &Value, key: &str) -> Vec<u64> {
+    p.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default()
+}
+
+fn f64_map(p: &Value, key: &str) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = p.get(key).and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(f) = v.as_f64() {
+                out.insert(k.clone(), f);
+            }
+        }
+    }
+    out
+}
+
+fn parse_gate_key(v: &Value) -> Result<GateKey, RpcError> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| RpcError::value_error("gate must be a 3-element array"))?;
+    if arr.len() != 3 {
+        return Err(RpcError::value_error("gate must have 3 elements"));
+    }
+    Ok((
+        arr[0].as_str().unwrap_or("").to_owned(),
+        arr[1].as_str().unwrap_or("").to_owned(),
+        arr[2].as_str().unwrap_or("").to_owned(),
+    ))
+}
+
+fn parse_contention_config(payload: &Value) -> Result<ContentionConfig, RpcError> {
+    let mut cfg: ContentionConfig = match payload.get("config") {
+        Some(v) if !v.is_null() => parse_typed(v, "ContentionConfig")?,
+        _ => ContentionConfig::default(),
+    };
+    if let Some(mg) = payload.get("max_gates").and_then(Value::as_i64) {
+        cfg.max_gates = mg.max(1) as usize;
+    }
+    Ok(cfg)
+}
+
 pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Value, RpcError> {
     match op {
         "version" => Ok(json!({
@@ -149,8 +224,10 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             "capabilities": [
                 "url", "config", "discovery", "model_policy", "provider_face",
                 "retry_i18n", "outage", "cache_settle", "conv_affinity",
-                "quota_watch", "slot", "contention", "dispatcher",
-                "catalog_sync", "dispatch_policy", "retry_state"
+                "quota_watch", "slot", "slot_pool", "contention", "dispatcher",
+                "catalog_sync", "dispatch_policy", "dispatch_loop",
+                "failure_policy", "quota_recovery", "context_policy",
+                "ephemeral", "retry_state"
             ],
         })),
 
@@ -296,16 +373,37 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             } else {
                 config::default_non_chat_caps()
             };
-            let summary = config::reevaluate_pricing_tags(
+            let mut summary = config::reevaluate_pricing_tags(
                 &mut models,
                 &catalog_prices,
                 strip_unpriced,
                 rate,
                 &non_chat,
             );
+            let log_prefix = str_field(payload, "log_prefix");
+            if !log_prefix.is_empty() {
+                let added: BTreeMap<String, i64> = summary
+                    .get("added")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let removed: BTreeMap<String, i64> = summary
+                    .get("removed")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let changed = summary.get("changed").and_then(Value::as_i64).unwrap_or(0);
+                let total = summary.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let ls = config::format_pricing_log_summary(
+                    &added, &removed, changed, total, log_prefix,
+                );
+                if let Some(obj) = summary.as_object_mut() {
+                    obj.insert("log_summary".into(), json!(ls));
+                }
+            }
+            let log_summary = summary.get("log_summary").cloned().unwrap_or(Value::Null);
             Ok(json!({
                 "models": models,
                 "summary": summary,
+                "log_summary": log_summary,
             }))
         }
 
@@ -1164,7 +1262,15 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
         )))),
         "dispatcher_select_slot" => {
             let req: SelectSlotRequest = parse_typed(payload, "SelectSlotRequest")?;
-            Ok(dispatcher::select_slot(&req))
+            if let Some(handle) = payload.get("contention_handle").and_then(Value::as_u64) {
+                let store = state
+                    .contention_stores
+                    .get_mut(&handle)
+                    .ok_or_else(|| RpcError::value_error("unknown contention_store handle"))?;
+                Ok(dispatcher::select_slot_with_store(&req, store))
+            } else {
+                Ok(dispatcher::select_slot(&req))
+            }
         }
         "dispatcher_pick_top_n" => {
             let scope: Vec<CandidateSlotView> =
@@ -1425,6 +1531,1049 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             f64_field(payload, "window_s", quota_watch::WINDOW_S),
         ))),
 
+        // ── Failure Policy (`src/failure_policy.rs`) ──
+        "policy_billing_stop_evidence" => {
+            let inp: BillingStopEvidenceInput = parse_typed(payload, "BillingStopEvidenceInput")?;
+            Ok(failure_policy::billing_stop_evidence(&inp))
+        }
+        "policy_plan_failure" => {
+            let req: FailurePlanRequest = parse_typed(payload, "FailurePlanRequest")?;
+            Ok(failure_policy::plan_failure(&req))
+        }
+
+        // ── Dispatch Loop & Budget (`src/dispatch_loop.rs`) ──
+        "policy_plan_loop_top" => {
+            let inp: LoopTopPlanInput = parse_typed(payload, "LoopTopPlanInput")?;
+            Ok(dispatch_loop::policy_plan_loop_top(&inp))
+        }
+        "policy_plan_empty_pick" => {
+            let inp: EmptyPickPlanInput = parse_typed(payload, "EmptyPickPlanInput")?;
+            Ok(dispatch_loop::policy_plan_empty_pick(&inp))
+        }
+        "policy_filter_stream_only_models" => {
+            let initial = string_vec(payload, "initial_exclude_models");
+            let slots: Vec<StreamOnlySlotInput> =
+                parse_typed(payload.get("slots").unwrap_or(&json!([])), "slots")?;
+            Ok(dispatch_loop::policy_filter_stream_only_models(
+                &initial, &slots,
+            ))
+        }
+        "policy_build_dispatch_metadata" => {
+            let inp: DispatchMetadataInput = parse_typed(payload, "DispatchMetadataInput")?;
+            Ok(dispatch_loop::policy_build_dispatch_metadata(&inp))
+        }
+        "policy_plan_body_adaptation" => {
+            let inp: BodyAdaptationPlanInput = parse_typed(payload, "BodyAdaptationPlanInput")?;
+            Ok(dispatch_loop::policy_plan_body_adaptation(&inp))
+        }
+        "policy_race_error_action" => {
+            let inp: RaceErrorActionInput = parse_typed(payload, "RaceErrorActionInput")?;
+            Ok(dispatch_loop::policy_race_error_action(&inp))
+        }
+        "budget_plan_exhaustion" => {
+            let inp: ExhaustionPlanInput = parse_typed(payload, "ExhaustionPlanInput")?;
+            Ok(dispatch_loop::budget_plan_exhaustion(&inp))
+        }
+        "budget_plan_saturation" => {
+            let inp: SaturationPlanInput = parse_typed(payload, "SaturationPlanInput")?;
+            Ok(dispatch_loop::budget_plan_saturation(&inp))
+        }
+
+        // ── Quota Recovery Store (stateful, `src/quota_recovery.rs`) ──
+        "quota_recovery_create" => {
+            let handle = state.alloc_handle();
+            state
+                .quota_recoveries
+                .insert(handle, QuotaRecoveryStore::new());
+            Ok(json!({"handle": handle}))
+        }
+        "quota_recovery_drop" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            state.quota_recoveries.remove(&handle);
+            Ok(json!(true))
+        }
+        "quota_recovery_blocks" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let slot: QuotaSlotIdentity =
+                parse_typed(payload.get("slot").unwrap_or(&Value::Null), "slot")?;
+            let qr = state
+                .quota_recoveries
+                .get(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown quota_recovery handle"))?;
+            Ok(json!(qr.blocks(&slot)))
+        }
+        "quota_recovery_reject" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let slot: QuotaSlotIdentity =
+                parse_typed(payload.get("slot").unwrap_or(&Value::Null), "slot")?;
+            let billing = bool_field(payload, "billing", false);
+            let account_wide = bool_field(payload, "account_wide", false);
+            let subscription = bool_field(payload, "subscription", false);
+            let seconds = f64_field(payload, "seconds", 0.0);
+            let now = f64_field(payload, "now", 0.0);
+            let ttl = f64_field(payload, "health_cache_ttl_s", 300.0);
+            let receipt = opt_str_field(payload, "receipt").map(ToOwned::to_owned);
+            let qr = state
+                .quota_recoveries
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown quota_recovery handle"))?;
+            Ok(qr.reject(
+                &slot,
+                billing,
+                account_wide,
+                subscription,
+                seconds,
+                now,
+                ttl,
+                receipt,
+            ))
+        }
+        "quota_recovery_recorded" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let slot: QuotaSlotIdentity =
+                parse_typed(payload.get("slot").unwrap_or(&Value::Null), "slot")?;
+            let receipt = str_field(payload, "receipt");
+            let qr = state
+                .quota_recoveries
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown quota_recovery handle"))?;
+            Ok(qr.recorded(&slot, receipt))
+        }
+        "quota_recovery_reconcile" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let slot: QuotaSlotIdentity =
+                parse_typed(payload.get("slot").unwrap_or(&Value::Null), "slot")?;
+            let stops: Vec<ReconcileStopInput> =
+                parse_typed(payload.get("stops").unwrap_or(&json!([])), "stops")?;
+            let now = f64_field(payload, "now", 0.0);
+            let qr = state
+                .quota_recoveries
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown quota_recovery handle"))?;
+            Ok(qr.reconcile(&slot, &stops, now))
+        }
+        "quota_recovery_check_reserve" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let slot: QuotaSlotIdentity =
+                parse_typed(payload.get("slot").unwrap_or(&Value::Null), "slot")?;
+            let stops: Vec<ReconcileStopInput> =
+                parse_typed(payload.get("stops").unwrap_or(&json!([])), "stops")?;
+            let now = f64_field(payload, "now", 0.0);
+            let cooldown_until = f64_field(payload, "cooldown_until", 0.0);
+            let qr = state
+                .quota_recoveries
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown quota_recovery handle"))?;
+            Ok(qr.check_reserve(&slot, &stops, now, cooldown_until))
+        }
+        "quota_recovery_commit_probe" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let slot: QuotaSlotIdentity =
+                parse_typed(payload.get("slot").unwrap_or(&Value::Null), "slot")?;
+            let hold_ids = u64_vec(payload, "hold_ids");
+            let qr = state
+                .quota_recoveries
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown quota_recovery handle"))?;
+            Ok(qr.commit_probe(&slot, &hold_ids))
+        }
+        "quota_recovery_still_owns" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let slot: QuotaSlotIdentity =
+                parse_typed(payload.get("slot").unwrap_or(&Value::Null), "slot")?;
+            let hold_ids = u64_vec(payload, "hold_ids");
+            let qr = state
+                .quota_recoveries
+                .get(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown quota_recovery handle"))?;
+            Ok(json!(qr.still_owns(&slot, &hold_ids)))
+        }
+        "quota_recovery_waiting" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let candidates: Vec<WaitingCandidateInput> = parse_typed(
+                payload.get("candidates").unwrap_or(&json!([])),
+                "candidates",
+            )?;
+            let now = f64_field(payload, "now", 0.0);
+            let qr = state
+                .quota_recoveries
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown quota_recovery handle"))?;
+            Ok(qr.waiting(&candidates, now))
+        }
+        "quota_recovery_settle" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let hold_ids = u64_vec(payload, "hold_ids");
+            let served = bool_field(payload, "served", false);
+            let now = f64_field(payload, "now", 0.0);
+            let qr = state
+                .quota_recoveries
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown quota_recovery handle"))?;
+            Ok(qr.settle(&hold_ids, served, now))
+        }
+
+        // ── Slot Pool Index (stateful, `src/slot_pool.rs`) ──
+        "slot_pool_create" => {
+            let handle = state.alloc_handle();
+            state.slot_pools.insert(handle, SlotPoolIndex::new());
+            Ok(json!({"handle": handle}))
+        }
+        "slot_pool_drop" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            state.slot_pools.remove(&handle);
+            Ok(json!(true))
+        }
+        "slot_pool_replace" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let entries: Vec<SlotPoolEntryInput> =
+                parse_typed(payload.get("entries").unwrap_or(&json!([])), "entries")?;
+            let pool = state
+                .slot_pools
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown slot_pool handle"))?;
+            pool.replace(&entries);
+            Ok(json!(true))
+        }
+        "slot_pool_publish" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let entries: Vec<SlotPoolEntryInput> =
+                parse_typed(payload.get("entries").unwrap_or(&json!([])), "entries")?;
+            let pool = state
+                .slot_pools
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown slot_pool handle"))?;
+            pool.publish(&entries);
+            Ok(json!(true))
+        }
+        "slot_pool_withdraw" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let slot_ids = u64_vec(payload, "slot_ids");
+            let pool = state
+                .slot_pools
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown slot_pool handle"))?;
+            Ok(json!(pool.withdraw(&slot_ids)))
+        }
+        "slot_pool_scope" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let pin = opt_str_field(payload, "pin");
+            let pool = state
+                .slot_pools
+                .get(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown slot_pool handle"))?;
+            Ok(json!(pool.scope(pin)))
+        }
+        "slot_pool_by_provider" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let pid = str_field(payload, "provider_id");
+            let pool = state
+                .slot_pools
+                .get(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown slot_pool handle"))?;
+            Ok(json!(pool.by_provider(pid)))
+        }
+        "slot_pool_key_names" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let ns = str_field(payload, "namespace");
+            let pool = state
+                .slot_pools
+                .get(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown slot_pool handle"))?;
+            Ok(json!(pool.key_names(ns)))
+        }
+        "slot_pool_ordered_ids" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let pool = state
+                .slot_pools
+                .get(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown slot_pool handle"))?;
+            Ok(json!(pool.ordered_ids()))
+        }
+        "slot_pool_len" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let pool = state
+                .slot_pools
+                .get(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown slot_pool handle"))?;
+            Ok(json!(pool.len()))
+        }
+
+        // ── Context Policy (`src/context_policy.rs`) ──
+        "context_validate_native_scope" => {
+            let inp: ValidateNativeScopeInput = parse_typed(payload, "ValidateNativeScopeInput")?;
+            context_policy::validate_native_scope(&inp).map_err(RpcError::value_error)
+        }
+        "context_resolve_native_profile" => {
+            let inp: ResolveNativeProfileInput = parse_typed(payload, "ResolveNativeProfileInput")?;
+            Ok(context_policy::resolve_native_profile(&inp))
+        }
+        "context_resolve_native_locality" => {
+            let inp: ResolveNativeLocalityInput =
+                parse_typed(payload, "ResolveNativeLocalityInput")?;
+            let cidrs = cidrs_field(payload, "cidrs");
+            Ok(context_policy::resolve_native_locality(&inp, &cidrs))
+        }
+        "context_verify_issued_group_evidence" => {
+            let inp: VerifyIssuedGroupInput = parse_typed(payload, "VerifyIssuedGroupInput")?;
+            Ok(context_policy::verify_issued_group_evidence(&inp))
+        }
+        "context_verify_legacy_compaction_evidence" => {
+            let inp: VerifyLegacyCompactionInput =
+                parse_typed(payload, "VerifyLegacyCompactionInput")?;
+            Ok(context_policy::verify_legacy_compaction_evidence(&inp))
+        }
+        "context_pinned_profile" => {
+            let inp: PinnedProfileInput = parse_typed(payload, "PinnedProfileInput")?;
+            Ok(context_policy::pinned_context_profile(&inp))
+        }
+        "context_task_local_inference" => {
+            let inp: TaskLocalInferenceInput = parse_typed(payload, "TaskLocalInferenceInput")?;
+            let cidrs = cidrs_field(payload, "cidrs");
+            Ok(context_policy::task_local_inference(&inp, &cidrs))
+        }
+
+        // ── Ephemeral Slots (`src/ephemeral.rs`) ──
+        "ephemeral_plan_slot_spec" => {
+            let inp: EphemeralSlotSpecInput = parse_typed(payload, "EphemeralSlotSpecInput")?;
+            let cidrs = cidrs_field(payload, "cidrs");
+            ephemeral::ephemeral_plan_slot_spec(&inp, &cidrs).map_err(RpcError::value_error)
+        }
+        "ephemeral_plan_probe_target" => {
+            let cidrs = cidrs_field(payload, "cidrs");
+            ephemeral::ephemeral_plan_probe_target(
+                str_field(payload, "base_url"),
+                &cidrs,
+                bool_field(payload, "preflight_enabled", true),
+                bool_field(payload, "benchmark_mode", false),
+            )
+            .map_err(RpcError::value_error)
+        }
+        "ephemeral_summarize_groups" => {
+            let handles: Vec<EphemeralGroupHandleInput> =
+                parse_typed(payload.get("handles").unwrap_or(&json!([])), "handles")?;
+            Ok(ephemeral::ephemeral_summarize_groups(
+                str_field(payload, "mode"),
+                &handles,
+                f64_field(payload, "now", 0.0),
+            ))
+        }
+
+        // ── Stateful Contention Store & Planners (`src/contention.rs`) ──
+        "contention_store_create" => {
+            let handle = state.alloc_handle();
+            state
+                .contention_stores
+                .insert(handle, ContentionStore::new());
+            Ok(json!({"handle": handle}))
+        }
+        "contention_store_drop" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            state.contention_stores.remove(&handle);
+            Ok(json!(true))
+        }
+        "contention_store_clear" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let store = state
+                .contention_stores
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown contention_store handle"))?;
+            let opened = store.clear();
+            Ok(json!({"opened_gates": opened}))
+        }
+        "contention_store_get" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let gate = parse_gate_key(payload.get("gate").unwrap_or(&Value::Null))?;
+            let store = state
+                .contention_stores
+                .get(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown contention_store handle"))?;
+            Ok(match store.get(&gate) {
+                Some(st) => json!(st),
+                None => Value::Null,
+            })
+        }
+        "contention_store_set" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let gate = parse_gate_key(payload.get("gate").unwrap_or(&Value::Null))?;
+            let st: GateState = parse_typed(payload.get("state").unwrap_or(&Value::Null), "state")?;
+            let store = state
+                .contention_stores
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown contention_store handle"))?;
+            store.set(gate, st);
+            Ok(json!(true))
+        }
+        "contention_store_del" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let gate = parse_gate_key(payload.get("gate").unwrap_or(&Value::Null))?;
+            let store = state
+                .contention_stores
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown contention_store handle"))?;
+            Ok(json!(store.del(&gate)))
+        }
+        "contention_store_len" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let store = state
+                .contention_stores
+                .get(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown contention_store handle"))?;
+            Ok(json!(store.len()))
+        }
+        "contention_store_keys" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let store = state
+                .contention_stores
+                .get(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown contention_store handle"))?;
+            Ok(json!(store.keys()))
+        }
+        "contention_store_expire" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let cfg = parse_contention_config(payload)?;
+            let now = f64_field(payload, "now", 0.0);
+            let store = state
+                .contention_stores
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown contention_store handle"))?;
+            let opened = store.expire(now, &cfg);
+            Ok(json!({"opened_gates": opened}))
+        }
+        "contention_store_rejecting_past_window" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let cfg = parse_contention_config(payload)?;
+            let store = state
+                .contention_stores
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown contention_store handle"))?;
+            Ok(store.rejecting_past_window(
+                str_field(payload, "provider"),
+                str_field(payload, "credential"),
+                str_field(payload, "model"),
+                f64_field(payload, "now", 0.0),
+                &cfg,
+            ))
+        }
+        "contention_store_note" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let cfg = parse_contention_config(payload)?;
+            let store = state
+                .contention_stores
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown contention_store handle"))?;
+            Ok(store.note(
+                str_field(payload, "provider"),
+                str_field(payload, "credential"),
+                str_field(payload, "model"),
+                bool_field(payload, "per_credential", false),
+                opt_f64_field(payload, "retry_after_s"),
+                f64_field(payload, "now", 0.0),
+                &cfg,
+            ))
+        }
+        "contention_store_reserve_probe" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let cfg = parse_contention_config(payload)?;
+            let store = state
+                .contention_stores
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown contention_store handle"))?;
+            Ok(store.reserve_probe(
+                str_field(payload, "provider"),
+                str_field(payload, "credential"),
+                str_field(payload, "model"),
+                f64_field(payload, "now", 0.0),
+                &cfg,
+            ))
+        }
+        "contention_store_reserve_probe_now" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let cfg = parse_contention_config(payload)?;
+            let store = state
+                .contention_stores
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown contention_store handle"))?;
+            Ok(store.reserve_probe_now(
+                str_field(payload, "provider"),
+                str_field(payload, "credential"),
+                str_field(payload, "model"),
+                f64_field(payload, "now", 0.0),
+                &cfg,
+            ))
+        }
+        "contention_store_note_success" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let cfg = parse_contention_config(payload)?;
+            let store = state
+                .contention_stores
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown contention_store handle"))?;
+            Ok(store.note_success(
+                str_field(payload, "provider"),
+                str_field(payload, "credential"),
+                str_field(payload, "model"),
+                f64_field(payload, "admitted_at", 0.0),
+                f64_field(payload, "now", 0.0),
+                &cfg,
+            ))
+        }
+        "contention_store_info" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let cfg = parse_contention_config(payload)?;
+            let store = state
+                .contention_stores
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown contention_store handle"))?;
+            Ok(store.info(f64_field(payload, "now", 0.0), &cfg))
+        }
+        "contention_validate_decision" => contention::validate_decision(
+            str_field(payload, "mode"),
+            opt_f64_field(payload, "delay_s"),
+            bool_field(payload, "admitted", false),
+            opt_f64_field(payload, "wait_s"),
+        )
+        .map_err(RpcError::value_error),
+        "contention_plan_provider_hold" => Ok(contention::plan_provider_hold(
+            f64_field(payload, "now", 0.0),
+            f64_field(payload, "state_provider_retry_at", 0.0),
+            payload
+                .get("state_provider_wait_cause")
+                .and_then(Value::as_object),
+            payload.get("dispatcher_hold"),
+            bool_field(payload, "announce", true),
+        )),
+        "contention_plan_quota_wait_scope" => Ok(contention::plan_quota_wait_scope(
+            f64_field(payload, "sleep_seconds", 0.0),
+            opt_f64_field(payload, "reset_at"),
+            f64_field(payload, "now", 0.0),
+            str_field(payload, "model"),
+            str_field(payload, "provider"),
+            str_field(payload, "reason"),
+            str_field(payload, "action"),
+            bool_field(payload, "provider_named", false),
+            payload.get("previous_announced").filter(|v| !v.is_null()),
+        )),
+        "contention_plan_paced_refusal" => Ok(contention::plan_paced_refusal(
+            str_field(payload, "error_message"),
+            bool_field(payload, "is_subscription_quota", false),
+            bool_field(payload, "is_subscription_quota_text", false),
+        )),
+
+        // ── Extended Dispatcher Ops (`src/dispatcher.rs`) ──
+        "dispatcher_route_admission" => {
+            let scope: Vec<CandidateSlotView> =
+                parse_typed(payload.get("scope").unwrap_or(&json!([])), "scope")?;
+            let index: BTreeMap<String, String> = parse_typed(
+                payload.get("logical_index").unwrap_or(&json!({})),
+                "logical_index",
+            )?;
+            let direct = string_set(payload, "direct_models");
+            Ok(dispatcher::route_admission(
+                &scope,
+                str_field(payload, "prefer_model"),
+                str_field(payload, "capability"),
+                &index,
+                &direct,
+                f64_field(payload, "now", 0.0),
+                bool_field(payload, "picked_available", false),
+            ))
+        }
+        "dispatcher_pick_key_for_model" => {
+            let scope: Vec<CandidateSlotView> =
+                parse_typed(payload.get("scope").unwrap_or(&json!([])), "scope")?;
+            Ok(json!(dispatcher::pick_key_for_model(
+                &scope,
+                str_field(payload, "model"),
+            )))
+        }
+        "dispatcher_summarize_slots" => {
+            let slots: Vec<SummarizeSlotInput> =
+                parse_typed(payload.get("slots").unwrap_or(&json!([])), "slots")?;
+            Ok(json!(dispatcher::summarize_slots(
+                &slots,
+                opt_str_field(payload, "capability"),
+            )))
+        }
+        "dispatcher_format_slots_info" => {
+            let slots: Vec<SlotInfoInput> =
+                parse_typed(payload.get("slots").unwrap_or(&json!([])), "slots")?;
+            Ok(Value::Array(dispatcher::format_slots_info(&slots)))
+        }
+        "dispatcher_resource_snapshot" => {
+            let slots: Vec<ResourceSlotInput> =
+                parse_typed(payload.get("slots").unwrap_or(&json!([])), "slots")?;
+            let now_mono = f64_field(payload, "now_monotonic", 0.0);
+            let pressure_from_store =
+                match payload.get("contention_handle").and_then(Value::as_u64) {
+                    Some(handle) => {
+                        let store = state.contention_stores.get(&handle).ok_or_else(|| {
+                            RpcError::value_error("unknown contention_store handle")
+                        })?;
+                        Some(store.has_recent_pressure(now_mono, 15.0))
+                    }
+                    None => None,
+                };
+            let strike_times: Vec<f64> = payload
+                .get("last_strike_times")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_f64).collect())
+                .unwrap_or_default();
+            Ok(dispatcher::resource_snapshot(
+                &slots,
+                now_mono,
+                pressure_from_store,
+                &strike_times,
+            ))
+        }
+        "dispatcher_filter_quota_holds" => {
+            let slots: Vec<QuotaHoldSlotInput> =
+                parse_typed(payload.get("slots").unwrap_or(&json!([])), "slots")?;
+            Ok(dispatcher::filter_quota_holds(
+                &slots,
+                payload.get("owner_user_id").and_then(Value::as_i64),
+                f64_field(payload, "now", 0.0),
+            ))
+        }
+        "dispatcher_loaded_model_match" => {
+            let scope_slots: Vec<LoadedModelSlotInput> = parse_typed(
+                payload.get("scope_slots").unwrap_or(&json!([])),
+                "scope_slots",
+            )?;
+            let index: BTreeMap<String, String> = parse_typed(
+                payload.get("logical_index").unwrap_or(&json!({})),
+                "logical_index",
+            )?;
+            let direct = string_set(payload, "direct_models");
+            Ok(json!(dispatcher::loaded_model_match(
+                bool_field(payload, "initialized", false),
+                str_field(payload, "model"),
+                &scope_slots,
+                &index,
+                &direct,
+            )))
+        }
+        "dispatcher_build_slot_spec" => {
+            let inp: BuildSlotSpecInput = parse_typed(payload, "BuildSlotSpecInput")?;
+            Ok(dispatcher::build_slot_spec(&inp))
+        }
+        "dispatcher_quota_wait_repick" => {
+            let slots: Vec<QuotaWaitRepickSlotInput> =
+                parse_typed(payload.get("slots").unwrap_or(&json!([])), "slots")?;
+            Ok(dispatcher::quota_wait_repick(
+                &slots,
+                f64_field(payload, "wait_seconds", 0.0),
+                f64_field(payload, "now", 0.0),
+            ))
+        }
+
+        // ── Stateful Cache Settle Store (`src/cache_settle.rs`) ──
+        "cache_settle_plan_before_send" => {
+            let inp: PlanBeforeSendInput = parse_typed(payload, "PlanBeforeSendInput")?;
+            Ok(state.cache_settle.plan_before_send(&inp))
+        }
+        "cache_settle_record_end" => {
+            if str_field(payload, "kind") == "codex_send" {
+                state.cache_settle.record_codex_send(
+                    str_field(payload, "conv_id"),
+                    f64_field(payload, "now", 0.0),
+                );
+            } else {
+                state.cache_settle.record_end(
+                    str_field(payload, "conv_id"),
+                    f64_field(payload, "now", 0.0),
+                    bool_field(payload, "cold_write", false),
+                    str_field(payload, "cache_profile"),
+                    payload.get("pending_write").and_then(Value::as_bool),
+                    bool_field(payload, "enabled", true),
+                );
+            }
+            Ok(json!(true))
+        }
+        "cache_settle_observe_codex_store" => Ok(state.cache_settle.observe_codex_store(
+            str_field(payload, "conv_id"),
+            payload.get("input_tokens").and_then(Value::as_i64),
+            payload.get("cache_read").and_then(Value::as_i64),
+            payload.get("wire_bytes").filter(|v| !v.is_null()),
+            payload.get("wire_region").filter(|v| !v.is_null()),
+            payload.get("wire_routing").filter(|v| !v.is_null()),
+            f64_field(payload, "now", 0.0),
+        )),
+        "cache_settle_reset" => {
+            state.cache_settle.reset();
+            Ok(json!(true))
+        }
+        "cache_settle_health_get" => Ok(
+            match state.cache_settle.health_get(str_field(payload, "conv_id")) {
+                Some(m) => Value::Object(m.clone()),
+                None => Value::Null,
+            },
+        ),
+        "cache_settle_health_set" => {
+            let val = payload
+                .get("value")
+                .and_then(Value::as_object)
+                .cloned()
+                .ok_or_else(|| {
+                    RpcError::value_error("cache_settle_health_set requires object value")
+                })?;
+            state
+                .cache_settle
+                .health_set(str_field(payload, "conv_id").to_owned(), val);
+            Ok(json!(true))
+        }
+        "cache_settle_health_del" => Ok(json!(state
+            .cache_settle
+            .health_del(str_field(payload, "conv_id")))),
+        "cache_settle_health_keys" => Ok(json!(state.cache_settle.health_keys())),
+        "cache_settle_health_clear" => {
+            state.cache_settle.health_clear();
+            Ok(json!(true))
+        }
+
+        // ── Extended Catalog Sync / Auto-Discover / Local Health (`src/catalog_sync.rs`) ──
+        "catalog_build_synced_entries" => {
+            let rows = payload
+                .get("rows")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(catalog_sync::build_synced_entries(
+                str_field(payload, "access_id"),
+                str_field(payload, "connection_id"),
+                &string_set(payload, "known_ids"),
+                i64_field(payload, "priority_base", 0),
+                rows,
+            ))
+        }
+        "catalog_plan_display_name_adoptions" => {
+            let models = payload
+                .get("models")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(catalog_sync::plan_display_name_adoptions(
+                str_field(payload, "access_id"),
+                models,
+                payload.get("working").unwrap_or(&Value::Null),
+            ))
+        }
+        "catalog_partition_listed_models" => {
+            let raw = payload
+                .get("raw_models")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(catalog_sync::partition_listed_models(
+                raw,
+                &string_set(payload, "eligible_ids"),
+                i64_field(payload, "max_catalog_models", 200).max(0) as usize,
+            ))
+        }
+        "catalog_select_new_models" => {
+            let models = payload
+                .get("models")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let max_add = payload
+                .get("max_additions")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            Ok(catalog_sync::select_new_models(
+                models,
+                &string_set(payload, "known_ids"),
+                &string_set(payload, "dismissed_ids"),
+                max_add,
+            ))
+        }
+        "catalog_apply_state_update" => Ok(catalog_sync::apply_state_update(
+            payload.get("state").unwrap_or(&Value::Null),
+            str_field(payload, "access_id"),
+            &string_vec(payload, "withdrawn_ids"),
+            &string_vec(payload, "added_ids"),
+            bool_field(payload, "clear_dismissed_on_add", false),
+        )),
+        "catalog_plan_import_targets" => Ok(catalog_sync::plan_import_targets(
+            payload.get("document").unwrap_or(&Value::Null),
+            str_field(payload, "provider_id"),
+            &cidrs_field(payload, "cidrs"),
+        )),
+        "catalog_poll_step" => Ok(catalog_sync::catalog_poll_step(
+            bool_field(payload, "disabled", false),
+            bool_field(payload, "runtime_enabled", true),
+            f64_field(payload, "clock_now", 0.0),
+            opt_f64_field(payload, "next_sync_at"),
+            bool_field(payload, "force_sync", false),
+            f64_field(payload, "boot_delay", 600.0),
+            f64_field(payload, "sync_interval", 21600.0),
+        )),
+        "autodiscover_plan_poll" => Ok(catalog_sync::autodiscover_plan_poll(
+            bool_field(payload, "disabled", false),
+            bool_field(payload, "runtime_enabled", true),
+            f64_field(payload, "clock_now", 0.0),
+            opt_f64_field(payload, "next_sweep_at"),
+            bool_field(payload, "force_full_probe", false),
+            f64_field(payload, "boot_delay", 5.0),
+            f64_field(payload, "sweep_interval", 120.0),
+        )),
+        "autodiscover_record_poll_result" => Ok(catalog_sync::autodiscover_record_poll_result(
+            bool_field(payload, "authority_loaded", false),
+            bool_field(payload, "generation_matches", true),
+            f64_field(payload, "clock_now", 0.0),
+            opt_f64_field(payload, "next_sweep_at"),
+            &string_set(payload, "open_keys"),
+            &string_set(payload, "probed_keys"),
+            &string_set(payload, "added_keys"),
+            &string_set(payload, "empty_keys"),
+            &string_set(payload, "previous_empty"),
+            &f64_map(payload, "probe_due_at"),
+            &f64_map(payload, "next_probe_delay"),
+            f64_field(payload, "sweep_interval", 120.0),
+            f64_field(payload, "max_probe_interval", 900.0),
+        )),
+        "autodiscover_plan_candidates" => {
+            Ok(Value::Array(catalog_sync::autodiscover_plan_candidates(
+                str_field(payload, "ollama_host"),
+                &string_set(payload, "covered"),
+                &string_set(payload, "dismissed"),
+                bool_field(payload, "force_full", false),
+                &string_set(payload, "previous_open"),
+                &f64_map(payload, "probe_due_at"),
+                f64_field(payload, "clock_now", 0.0),
+            )))
+        }
+        "health_local_ephemeral_endpoints" => {
+            let slots = payload
+                .get("slots")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(Value::Array(
+                catalog_sync::health_local_ephemeral_endpoints(
+                    slots,
+                    &cidrs_field(payload, "cidrs"),
+                ),
+            ))
+        }
+        "health_local_parse_models_response" => {
+            Ok(catalog_sync::health_local_parse_models_response(
+                bool_field(payload, "status_ok", false),
+                i64_field(payload, "status_code", 0),
+                payload.get("body_json").filter(|v| !v.is_null()),
+                opt_str_field(payload, "json_error"),
+                str_field(payload, "effective_url"),
+            ))
+        }
+        "health_local_evaluate_check" => Ok(catalog_sync::health_local_evaluate_check(
+            str_field(payload, "provider_id"),
+            str_field(payload, "endpoint"),
+            i64_field(payload, "endpoints_count", 1).max(0) as usize,
+            &string_set(payload, "configured_model_ids"),
+            bool_field(payload, "check_ok", false),
+            str_field(payload, "check_status"),
+            str_field(payload, "effective_url"),
+            &string_set(payload, "served_models"),
+            i64_field(payload, "previous_streak", 0),
+            i64_field(payload, "resync_every", 10),
+        )),
+
+        // ── Extended Retry State (`src/retry_state.rs`) ──
+        "retry_state_step_reset" => {
+            let inp: StepResetInput = parse_typed(payload, "StepResetInput")?;
+            Ok(retry_state::step_reset(&inp))
+        }
+        "retry_state_effective_exclusions" => {
+            let inp: EffectiveExclusionsInput = parse_typed(payload, "EffectiveExclusionsInput")?;
+            Ok(retry_state::effective_exclusions(&inp))
+        }
+        "retry_state_note_429" => Ok(retry_state::note_429(
+            i64_field(payload, "count_429", 0),
+            bool_field(payload, "is_gateway", false),
+            bool_field(payload, "quota_hold", false),
+            opt_f64_field(payload, "gateway_streak_start"),
+            opt_f64_field(payload, "saturation_start"),
+            f64_field(payload, "now_monotonic", 0.0),
+        )),
+        "retry_state_note_generic" => Ok(retry_state::note_generic(
+            str_field(payload, "key_name"),
+            str_field(payload, "model"),
+            bool_field(payload, "is_timeout", false),
+            bool_field(payload, "strict_model", false),
+            bool_field(payload, "is_chat", false),
+            i64_field(payload, "hard_attempts", 0),
+        )),
+        "retry_state_wait_status" => Ok(retry_state::wait_status(
+            f64_field(payload, "started_at", 0.0),
+            f64_field(payload, "now_monotonic", 0.0),
+            str_field(payload, "cooldown_cause"),
+            f64_field(payload, "provider_wait_until", 0.0),
+            f64_field(payload, "provider_retry_at", 0.0),
+            str_field(payload, "provider_wait_action"),
+        )),
+        "retry_state_relax_avoid" => Ok(retry_state::relax_avoid(
+            &pair_vec(payload, "initial_avoid"),
+            &pair_vec(payload, "exclude_pairs"),
+        )),
+
+        // ── Extended Slot (`src/slot.rs`) ──
+        "slot_normalize_init" => {
+            let inp: SlotNormalizeInitInput = parse_typed(payload, "SlotNormalizeInitInput")?;
+            slot::normalize_init(&inp).map_err(RpcError::value_error)
+        }
+        "slot_metrics_snapshot" => {
+            let rpm_window: Vec<f64> = payload
+                .get("rpm_window")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_f64).collect())
+                .unwrap_or_default();
+            let window_5h: Vec<f64> = payload
+                .get("window_5h")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_f64).collect())
+                .unwrap_or_default();
+            Ok(slot::metrics_snapshot(
+                f64_field(payload, "now", 0.0),
+                &rpm_window,
+                &window_5h,
+                f64_field(payload, "rpm_limit", 60.0),
+                i64_field(payload, "total_requests", 0),
+                i64_field(payload, "total_errors", 0),
+            ))
+        }
+
+        // ── Extended Outage & Hygiene (`src/outage.rs`) ──
+        "outage_credential_health_targets" => {
+            let slots: Vec<CredentialSlotInfo> =
+                parse_typed(payload.get("slots").unwrap_or(&json!([])), "slots")?;
+            let owner = payload.get("owner").and_then(Value::as_i64);
+            Ok(Value::Array(outage::credential_health_targets(
+                &slots, owner,
+            )))
+        }
+        "outage_hold_step" => {
+            let inp: OutageHoldStepInput = parse_typed(payload, "OutageHoldStepInput")?;
+            Ok(outage::outage_hold_step(&inp))
+        }
+        "hygiene_plan_premature_close" => Ok(outage::hygiene_plan_premature_close(
+            bool_field(payload, "has_usage_dict", true),
+            str_field(payload, "stream_state"),
+            str_field(payload, "usage_stream_state"),
+            bool_field(payload, "missing_done", false),
+            payload.get("elapsed_ms").unwrap_or(&json!(0)),
+            payload.get("chunks_received").unwrap_or(&json!(0)),
+            str_field(payload, "trace_id"),
+        )),
+
+        // ── Extended Discovery (`src/discovery.rs`) ──
+        "discovery_parse_http_page" => Ok(discovery::parse_http_page(
+            str_field(payload, "models_url"),
+            bool_field(payload, "status_ok", false),
+            i64_field(payload, "status_code", 0),
+            str_field(payload, "text_preview"),
+            payload.get("body_json").filter(|v| !v.is_null()),
+            opt_str_field(payload, "json_error"),
+            bool_field(payload, "quiet_not_found", false),
+        )),
+        "discovery_plan_next_page" => Ok(discovery::plan_next_page(
+            str_field(payload, "protocol"),
+            str_field(payload, "models_url"),
+            bool_field(payload, "has_more", false),
+            payload.get("last_id").unwrap_or(&Value::Null),
+            &string_vec(payload, "seen_cursors"),
+            i64_field(payload, "accumulated_count", 0).max(0) as usize,
+            i64_field(payload, "page_index", 0).max(0) as usize,
+        )),
+        "discovery_finalize_models" => {
+            let models = payload
+                .get("models")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(discovery::finalize_models(
+                models,
+                &string_vec(payload, "kind_order"),
+                &string_vec(payload, "model_kinds"),
+            ))
+        }
+        "discovery_balance_plan" => Ok(discovery::balance_plan(
+            str_field(payload, "base_url"),
+            str_field(payload, "api_key"),
+        )),
+        "discovery_build_probe_result" => {
+            let models = payload
+                .get("models")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            Ok(discovery::build_probe_result(
+                str_field(payload, "base_url"),
+                str_field(payload, "effective_base"),
+                str_field(payload, "brand"),
+                str_field(payload, "name"),
+                bool_field(payload, "is_local", false),
+                bool_field(payload, "force_local", false),
+                models,
+                str_field(payload, "balance_url"),
+            ))
+        }
+
+        // ── Extended Small Modules ──
+        "policy_attempt_start" => Ok(dispatch_policy::policy_attempt_start(
+            i64_field(payload, "ordinal", 0),
+            str_field(payload, "span_id"),
+            str_field(payload, "model"),
+            str_field(payload, "provider_id"),
+            str_field(payload, "routing_provider_id"),
+            str_field(payload, "key_hint"),
+        )),
+        "policy_attempt_complete" => {
+            let fields = payload
+                .get("fields")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            Ok(dispatch_policy::policy_attempt_complete(
+                &fields,
+                i64_field(payload, "duration_ms", 0),
+                bool_field(payload, "has_error", false),
+                str_field(payload, "error_type_name"),
+                str_field(payload, "envelope_kind"),
+                payload.get("status_code").and_then(Value::as_i64),
+                bool_field(payload, "is_verified_complete", false),
+                str_field(payload, "finish_reason"),
+                str_field(payload, "stream_state"),
+            ))
+        }
+        "model_policy_validate_dialect_key" => Ok(model_policy::validate_dialect_key(
+            payload.get("key").unwrap_or(&Value::Null),
+            &string_vec(payload, "existing_keys"),
+            bool_field(payload, "replace", false),
+        )),
+        "retry_i18n_constants" => Ok(retry_i18n::constants_json()),
+        "quota_watch_observe_event" => {
+            let handle = i64_field(payload, "handle", 0) as u64;
+            let watch = state
+                .quota_watches
+                .get_mut(&handle)
+                .ok_or_else(|| RpcError::value_error("unknown quota_watch handle"))?;
+            Ok(watch.observe_event(
+                str_field(payload, "event_kind"),
+                str_field(payload, "provider_id"),
+                str_field(payload, "credential"),
+                str_field(payload, "api_key_or_tail"),
+                str_field(payload, "model"),
+                str_field(payload, "message"),
+                payload.get("owner").and_then(Value::as_i64),
+                f64_field(payload, "queue_wait_ms", 0.0),
+                opt_f64_field(payload, "ttft_ms"),
+                opt_f64_field(payload, "retry_after_s"),
+                f64_field(payload, "now", 0.0),
+                str_field(payload, "reporter"),
+                f64_field(payload, "window_s", quota_watch::WINDOW_S),
+            ))
+        }
+
         _ => Err(RpcError::value_error(format!("unknown operation: {op}"))),
     }
 }
@@ -1459,5 +2608,515 @@ mod tests {
             json!(true)
         );
         dispatch_op(&mut st, "retry_budget_drop", &json!({"handle": h})).unwrap();
+    }
+
+    #[test]
+    fn rpc_stateful_contention_store_and_dispatcher_select_with_handle() {
+        let mut st = RpcState::new();
+        let h = dispatch_op(&mut st, "contention_store_create", &json!({})).unwrap()["handle"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            dispatch_op(&mut st, "contention_store_len", &json!({"handle": h})).unwrap(),
+            json!(0)
+        );
+        let noted = dispatch_op(
+            &mut st,
+            "contention_store_note",
+            &json!({
+                "handle": h,
+                "provider": "p1",
+                "credential": "c1",
+                "model": "m1",
+                "per_credential": true,
+                "now": 100.0
+            }),
+        )
+        .unwrap();
+        assert_eq!(noted["strikes"], json!(1));
+        assert_eq!(
+            dispatch_op(&mut st, "contention_store_len", &json!({"handle": h})).unwrap(),
+            json!(1)
+        );
+        let keys = dispatch_op(&mut st, "contention_store_keys", &json!({"handle": h})).unwrap();
+        assert_eq!(keys, json!([["p1", "c1", "m1"]]));
+
+        let got = dispatch_op(
+            &mut st,
+            "contention_store_get",
+            &json!({"handle": h, "gate": ["p1", "c1", "m1"]}),
+        )
+        .unwrap();
+        assert_eq!(got["strikes"], json!(1));
+
+        // dispatcher_select_slot using contention_handle prefers non-contended slot
+        let sel = dispatch_op(
+            &mut st,
+            "dispatcher_select_slot",
+            &json!({
+                "contention_handle": h,
+                "capability": "text",
+                "selection_now": 100.1,
+                "scope": [
+                    {
+                        "index": 0, "key_name": "c1", "model": "m1", "logical_model": "m1",
+                        "provider_id": "p1", "quota_lane": ["p1", "c1", "m1"],
+                        "affinity_key": "c1", "capabilities": ["text"],
+                        "is_available": true, "quota_blocked": false, "key_admitted": true,
+                        "score": 100.0
+                    },
+                    {
+                        "index": 1, "key_name": "c2", "model": "m1", "logical_model": "m1",
+                        "provider_id": "p1", "quota_lane": ["p1", "c2", "m1"],
+                        "affinity_key": "c2", "capabilities": ["text"],
+                        "is_available": true, "quota_blocked": false, "key_admitted": true,
+                        "score": 500.0
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(sel["chosen_index"], json!(1));
+
+        // resource_snapshot reads recent pressure from contention_handle
+        let snap = dispatch_op(
+            &mut st,
+            "dispatcher_resource_snapshot",
+            &json!({
+                "contention_handle": h,
+                "now_monotonic": 105.0,
+                "slots": [{"inflight": 2, "total_requests": 10, "total_errors": 1}]
+            }),
+        )
+        .unwrap();
+        assert_eq!(snap["pressure"], json!(true));
+        assert_eq!(snap["used"], json!(2));
+        assert_eq!(snap["completed"], json!(8));
+
+        // reserve_probe, reserve_probe_now, note_success, info, set, del, clear, drop
+        let rp = dispatch_op(
+            &mut st,
+            "contention_store_reserve_probe",
+            &json!({"handle": h, "provider": "p1", "credential": "c1", "model": "m1", "now": 100.1}),
+        )
+        .unwrap();
+        assert_eq!(rp["admitted"], json!(true));
+
+        let rpn = dispatch_op(
+            &mut st,
+            "contention_store_reserve_probe_now",
+            &json!({"handle": h, "provider": "p1", "credential": "c1", "model": "m1", "now": 100.2}),
+        )
+        .unwrap();
+        assert_eq!(rpn["admitted"], json!(false));
+
+        let info = dispatch_op(
+            &mut st,
+            "contention_store_info",
+            &json!({"handle": h, "now": 100.2}),
+        )
+        .unwrap();
+        assert_eq!(info["rows"].as_array().unwrap().len(), 1);
+
+        let succ = dispatch_op(
+            &mut st,
+            "contention_store_note_success",
+            &json!({
+                "handle": h, "provider": "p1", "credential": "c1", "model": "m1",
+                "admitted_at": 100.5, "now": 101.0
+            }),
+        )
+        .unwrap();
+        assert_eq!(succ["any_opened"], json!(true));
+
+        dispatch_op(
+            &mut st,
+            "contention_store_set",
+            &json!({
+                "handle": h,
+                "gate": ["p1", "", "m2"],
+                "state": {"strikes": 3, "last_strike_at": 50.0, "next_probe_at": 55.0}
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "contention_store_del",
+                &json!({"handle": h, "gate": ["p1", "", "m2"]})
+            )
+            .unwrap(),
+            json!(true)
+        );
+        dispatch_op(&mut st, "contention_store_clear", &json!({"handle": h})).unwrap();
+        dispatch_op(&mut st, "contention_store_drop", &json!({"handle": h})).unwrap();
+    }
+
+    #[test]
+    fn rpc_quota_recovery_and_slot_pool_handles() {
+        let mut st = RpcState::new();
+        let qh = dispatch_op(&mut st, "quota_recovery_create", &json!({})).unwrap()["handle"]
+            .as_u64()
+            .unwrap();
+        let slot = json!({
+            "owner_user_id": 1, "tenant_id": "t",
+            "key_stats_provider_id": "u1:p1", "key_stats_key_name": "k1",
+            "model": "gpt-5"
+        });
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "quota_recovery_blocks",
+                &json!({"handle": qh, "slot": slot})
+            )
+            .unwrap(),
+            json!(false)
+        );
+        let rej = dispatch_op(
+            &mut st,
+            "quota_recovery_reject",
+            &json!({
+                "handle": qh, "slot": slot, "billing": true, "account_wide": false,
+                "subscription": false, "seconds": 30.0, "now": 1000.0, "receipt": "r1"
+            }),
+        )
+        .unwrap();
+        assert_eq!(rej["evidence"]["receipt"], json!("r1"));
+        dispatch_op(
+            &mut st,
+            "quota_recovery_recorded",
+            &json!({"handle": qh, "slot": slot, "receipt": "r1"}),
+        )
+        .unwrap();
+        let stops = json!([{"model": "gpt-5", "receipt": "r1", "retry_at": 1030.0, "step": 0, "provider_named": true}]);
+        let chk = dispatch_op(
+            &mut st,
+            "quota_recovery_check_reserve",
+            &json!({"handle": qh, "slot": slot, "stops": stops, "now": 1035.0, "cooldown_until": 0.0}),
+        )
+        .unwrap();
+        assert_eq!(chk["eligible"], json!(true));
+        let hids = chk["hold_ids"].clone();
+        let com = dispatch_op(
+            &mut st,
+            "quota_recovery_commit_probe",
+            &json!({"handle": qh, "slot": slot, "hold_ids": hids}),
+        )
+        .unwrap();
+        assert_eq!(com["committed"], json!(true));
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "quota_recovery_still_owns",
+                &json!({"handle": qh, "slot": slot, "hold_ids": hids})
+            )
+            .unwrap(),
+            json!(true)
+        );
+        dispatch_op(
+            &mut st,
+            "quota_recovery_settle",
+            &json!({"handle": qh, "hold_ids": hids, "served": true, "now": 1036.0}),
+        )
+        .unwrap();
+        dispatch_op(&mut st, "quota_recovery_drop", &json!({"handle": qh})).unwrap();
+
+        let ph = dispatch_op(&mut st, "slot_pool_create", &json!({})).unwrap()["handle"]
+            .as_u64()
+            .unwrap();
+        dispatch_op(
+            &mut st,
+            "slot_pool_replace",
+            &json!({
+                "handle": ph,
+                "entries": [
+                    {"slot_id": 100, "provider_id": "p1", "request_scoped": false, "key_stats_namespace": "ns", "key_stats_key_name": "k1"}
+                ]
+            }),
+        )
+        .unwrap();
+        dispatch_op(
+            &mut st,
+            "slot_pool_publish",
+            &json!({
+                "handle": ph,
+                "entries": [
+                    {"slot_id": 200, "provider_id": "req:1", "request_scoped": true, "key_stats_namespace": "ns", "key_stats_key_name": "k2"}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            dispatch_op(&mut st, "slot_pool_len", &json!({"handle": ph})).unwrap(),
+            json!(2)
+        );
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "slot_pool_scope",
+                &json!({"handle": ph, "pin": null})
+            )
+            .unwrap(),
+            json!([100])
+        );
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "slot_pool_by_provider",
+                &json!({"handle": ph, "provider_id": "req:1"})
+            )
+            .unwrap(),
+            json!([200])
+        );
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "slot_pool_key_names",
+                &json!({"handle": ph, "namespace": "ns"})
+            )
+            .unwrap(),
+            json!(["k1", "k2"])
+        );
+        assert_eq!(
+            dispatch_op(&mut st, "slot_pool_ordered_ids", &json!({"handle": ph})).unwrap(),
+            json!([100, 200])
+        );
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "slot_pool_withdraw",
+                &json!({"handle": ph, "slot_ids": [200]})
+            )
+            .unwrap(),
+            json!([200])
+        );
+        dispatch_op(&mut st, "slot_pool_drop", &json!({"handle": ph})).unwrap();
+    }
+
+    #[test]
+    fn rpc_cache_settle_store_and_planners_roundtrip() {
+        let mut st = RpcState::new();
+        dispatch_op(&mut st, "cache_settle_reset", &json!({})).unwrap();
+        dispatch_op(
+            &mut st,
+            "cache_settle_record_end",
+            &json!({"conv_id": "c1", "now": 100.0, "cold_write": false, "cache_profile": "", "enabled": true}),
+        )
+        .unwrap();
+        let plan = dispatch_op(
+            &mut st,
+            "cache_settle_plan_before_send",
+            &json!({"enabled": true, "conv_id": "c1", "est_tokens": 50000, "now": 100.5, "window_ms": 1500.0}),
+        )
+        .unwrap();
+        assert!((plan["wait_s"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+        let obs = dispatch_op(
+            &mut st,
+            "cache_settle_observe_codex_store",
+            &json!({"conv_id": "c1", "input_tokens": 4000, "cache_read": 0, "now": 101.0}),
+        )
+        .unwrap();
+        assert_eq!(obs["result"]["status"], json!("cold"));
+        assert_eq!(
+            dispatch_op(&mut st, "cache_settle_health_keys", &json!({})).unwrap(),
+            json!(["c1"])
+        );
+        dispatch_op(
+            &mut st,
+            "cache_settle_health_set",
+            &json!({"conv_id": "c2", "value": {"call": 5}}),
+        )
+        .unwrap();
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "cache_settle_health_get",
+                &json!({"conv_id": "c2"})
+            )
+            .unwrap()["call"],
+            json!(5)
+        );
+        assert_eq!(
+            dispatch_op(
+                &mut st,
+                "cache_settle_health_del",
+                &json!({"conv_id": "c2"})
+            )
+            .unwrap(),
+            json!(true)
+        );
+        dispatch_op(&mut st, "cache_settle_health_clear", &json!({})).unwrap();
+        assert_eq!(
+            dispatch_op(&mut st, "cache_settle_health_keys", &json!({})).unwrap(),
+            json!([])
+        );
+    }
+
+    #[test]
+    fn rpc_catalog_discovery_slot_retry_outage_small_ops() {
+        let mut st = RpcState::new();
+
+        // failure_policy + dispatch_loop + budget
+        let fp = dispatch_op(
+            &mut st,
+            "policy_plan_failure",
+            &json!({"slot": {"key_name": "k1", "model": "m1"}, "error": {"kind": "aborted"}}),
+        )
+        .unwrap();
+        assert_eq!(fp["outcome"], json!("raise_error"));
+
+        let meta = dispatch_op(
+            &mut st,
+            "policy_build_dispatch_metadata",
+            &json!({"mode": "race", "key_name": "k1", "model": "m1", "api_key": "sk-1234", "latency_ema": 250.6}),
+        )
+        .unwrap();
+        assert_eq!(meta["key_tail"], json!("1234"));
+        assert_eq!(meta["latency_ms"], json!(251));
+
+        // slot_normalize_init & slot_metrics_snapshot
+        let sinit = dispatch_op(
+            &mut st,
+            "slot_normalize_init",
+            &json!({"protocol": "openai_responses", "model": "gpt-5", "context_window": 128000, "thinking_format": "", "rpm_limit": 60.0}),
+        )
+        .unwrap();
+        assert_eq!(sinit["protocol"], json!("responses"));
+        assert_eq!(sinit["logical_model"], json!("gpt-5"));
+
+        let smet = dispatch_op(
+            &mut st,
+            "slot_metrics_snapshot",
+            &json!({"now": 200.0, "rpm_window": [100.0, 180.0, 195.0], "window_5h": [180.0], "rpm_limit": 10.0, "total_requests": 4, "total_errors": 1}),
+        )
+        .unwrap();
+        assert_eq!(smet["current_rpm_usage"], json!(2.0));
+        assert_eq!(smet["success_rate"], json!(0.75));
+
+        // retry_state & outage & hygiene
+        let rs = dispatch_op(
+            &mut st,
+            "retry_state_note_generic",
+            &json!({"key_name": "k1", "model": "m1", "is_timeout": false, "strict_model": false, "is_chat": true, "hard_attempts": 1}),
+        )
+        .unwrap();
+        assert_eq!(rs["add_model_durable"], json!("m1"));
+        assert_eq!(rs["hard_attempts"], json!(2));
+
+        let hyg = dispatch_op(
+            &mut st,
+            "hygiene_plan_premature_close",
+            &json!({"stream_state": "premature_close", "elapsed_ms": 500, "chunks_received": 3}),
+        )
+        .unwrap();
+        assert_eq!(hyg["cool"], json!(true));
+
+        // discovery + catalog_sync + autodiscover + health_local
+        let page = dispatch_op(
+            &mut st,
+            "discovery_plan_next_page",
+            &json!({"protocol": "anthropic", "models_url": "https://api.anthropic.com/v1/models", "has_more": true, "last_id": "m_1", "seen_cursors": [], "accumulated_count": 10, "page_index": 0}),
+        )
+        .unwrap();
+        assert_eq!(page["action"], json!("fetch"));
+        assert_eq!(
+            page["page_url"],
+            json!("https://api.anthropic.com/v1/models?after_id=m_1")
+        );
+
+        let bal = dispatch_op(
+            &mut st,
+            "discovery_balance_plan",
+            &json!({"base_url": "https://api.example.com/v1", "api_key": "sk-test"}),
+        )
+        .unwrap();
+        assert_eq!(bal["origin"], json!("https://api.example.com"));
+        assert_eq!(bal["urls"].as_array().unwrap().len(), 5);
+
+        let poll = dispatch_op(
+            &mut st,
+            "catalog_poll_step",
+            &json!({"disabled": false, "runtime_enabled": true, "clock_now": 100.0, "force_sync": true}),
+        )
+        .unwrap();
+        assert_eq!(poll["action"], json!("sweep"));
+
+        let hl = dispatch_op(
+            &mut st,
+            "health_local_evaluate_check",
+            &json!({
+                "provider_id": "auto_ollama_11434", "endpoint": "http://127.0.0.1:11434/v1",
+                "endpoints_count": 1, "configured_model_ids": ["llama3"],
+                "check_ok": true, "effective_url": "http://127.0.0.1:11434/v1",
+                "served_models": ["llama3", "qwen3"], "previous_streak": 0, "resync_every": 10
+            }),
+        )
+        .unwrap();
+        assert_eq!(hl["should_resync"], json!(true));
+        assert_eq!(hl["added"], json!(["qwen3"]));
+
+        // small modules: attempt_start/complete, dialect key, retry_i18n_constants, config log_summary, quota_watch_observe_event
+        let astart = dispatch_op(
+            &mut st,
+            "policy_attempt_start",
+            &json!({"ordinal": 0, "span_id": "provider:abc", "model": "gpt-5", "provider_id": "openai", "key_hint": "h1"}),
+        )
+        .unwrap();
+        let acomp = dispatch_op(
+            &mut st,
+            "policy_attempt_complete",
+            &json!({"fields": astart["fields"], "duration_ms": 120, "has_error": false, "is_verified_complete": true, "finish_reason": "stop", "stream_state": "provider_finished"}),
+        )
+        .unwrap();
+        assert_eq!(acomp["status"], json!("succeeded"));
+
+        let dk = dispatch_op(
+            &mut st,
+            "model_policy_validate_dialect_key",
+            &json!({"key": "enable_thinking", "existing_keys": [], "replace": false}),
+        )
+        .unwrap();
+        assert_eq!(dk["reason"], json!("builtin_collision"));
+
+        let rc = dispatch_op(&mut st, "retry_i18n_constants", &json!({})).unwrap();
+        assert_eq!(rc["gateway_retry_token"], json!("Upstream error"));
+
+        let cfg = dispatch_op(
+            &mut st,
+            "config_reevaluate_pricing_tags",
+            &json!({
+                "models": [{"model_id": "m1", "capabilities": ["text"], "input_price": 0.1, "output_price": 0.2}],
+                "log_prefix": "openrouter-enrich"
+            }),
+        )
+        .unwrap();
+        assert!(cfg["log_summary"]
+            .as_str()
+            .unwrap()
+            .contains("[PricingTags] openrouter-enrich re-evaluated 1/1 models:"));
+
+        let qwh = dispatch_op(
+            &mut st,
+            "quota_watch_create",
+            &json!({"has_scheduler": false}),
+        )
+        .unwrap()["handle"]
+            .as_u64()
+            .unwrap();
+        let qwo = dispatch_op(
+            &mut st,
+            "quota_watch_observe_event",
+            &json!({
+                "handle": qwh, "event_kind": "rejection", "provider_id": "p1",
+                "credential": "c1", "api_key_or_tail": "", "model": "m1",
+                "message": "App:**4861在模型:m1每分钟请求次数超过限制",
+                "owner": 7, "queue_wait_ms": 200.0, "now": 1000.0, "reporter": "rep1"
+            }),
+        )
+        .unwrap();
+        assert_eq!(qwo["observed"], json!(true));
+        assert_eq!(qwo["limit"], json!("rpm"));
+        dispatch_op(&mut st, "quota_watch_drop", &json!({"handle": qwh})).unwrap();
     }
 }

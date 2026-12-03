@@ -313,6 +313,43 @@ pub fn measured_speed_evidence(samples: &[(String, f64)]) -> Value {
     Value::Object(out)
 }
 
+/// Validate a pluggable body-dialect key against built-in `THINKING_FORMATS` and existing plugins.
+pub fn validate_dialect_key(key: &Value, existing_keys: &[String], replace: bool) -> Value {
+    let Some(s) = key.as_str() else {
+        return json!({
+            "ok": false,
+            "reason": "invalid_key",
+            "is_builtin": false,
+        });
+    };
+    if crate::slot::is_builtin_thinking_format(s) {
+        return json!({
+            "ok": false,
+            "reason": "builtin_collision",
+            "is_builtin": true,
+        });
+    }
+    if s.is_empty() {
+        return json!({
+            "ok": false,
+            "reason": "invalid_key",
+            "is_builtin": false,
+        });
+    }
+    if !replace && existing_keys.iter().any(|k| k == s) {
+        return json!({
+            "ok": false,
+            "reason": "duplicate",
+            "is_builtin": false,
+        });
+    }
+    json!({
+        "ok": true,
+        "reason": "ok",
+        "is_builtin": false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

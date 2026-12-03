@@ -834,6 +834,285 @@ pub fn summarize_probe_models(models: &[Value]) -> Value {
     })
 }
 
+pub const BALANCE_PROBE_TIMEOUT_S: i64 = 5;
+
+fn url_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                out.push('%');
+                let hi = other >> 4;
+                let lo = other & 0x0f;
+                out.push(
+                    char::from_digit(hi as u32, 16)
+                        .unwrap()
+                        .to_ascii_uppercase(),
+                );
+                out.push(
+                    char::from_digit(lo as u32, 16)
+                        .unwrap()
+                        .to_ascii_uppercase(),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Validate one HTTP page from `/models` (`discovery/_discover.py::_fetch_models_json`).
+pub fn parse_http_page(
+    models_url: &str,
+    status_ok: bool,
+    status_code: i64,
+    text_preview: &str,
+    body_json: Option<&Value>,
+    json_error: Option<&str>,
+    quiet_not_found: bool,
+) -> Value {
+    if !status_ok {
+        let level = if quiet_not_found && status_code == 404 {
+            "debug"
+        } else {
+            "warning"
+        };
+        let preview: String = text_preview.chars().take(500).collect();
+        return json!({
+            "ok": false,
+            "err": format!("http-{status_code}"),
+            "log_level": level,
+            "log_message": format!("[Discovery] GET {models_url} returned HTTP {status_code}: {preview}"),
+        });
+    }
+    if let Some(err) = json_error.filter(|s| !s.is_empty()) {
+        return json!({
+            "ok": false,
+            "err": "bad-json",
+            "log_level": "warning",
+            "log_message": format!("[Discovery] Invalid JSON response from {models_url}: {err}"),
+        });
+    }
+    let Some(body) = body_json else {
+        return json!({
+            "ok": false,
+            "err": "bad-json",
+            "log_level": "warning",
+            "log_message": format!("[Discovery] Unexpected format from {models_url}: data is NoneType, not list"),
+        });
+    };
+    let Some(obj) = body.as_object() else {
+        let tname = match body {
+            Value::Null => "NoneType",
+            Value::Bool(_) => "bool",
+            Value::Number(_) => "number",
+            Value::String(_) => "str",
+            Value::Array(_) => "list",
+            Value::Object(_) => "dict",
+        };
+        return json!({
+            "ok": false,
+            "err": "bad-json",
+            "log_level": "warning",
+            "log_message": format!("[Discovery] Unexpected format from {models_url}: data is {tname}, not list"),
+        });
+    };
+    let Some(data_arr) = obj.get("data").and_then(Value::as_array) else {
+        let tname = match obj.get("data") {
+            None | Some(Value::Null) => "NoneType",
+            Some(Value::Bool(_)) => "bool",
+            Some(Value::Number(_)) => "number",
+            Some(Value::String(_)) => "str",
+            Some(Value::Array(_)) => "list",
+            Some(Value::Object(_)) => "dict",
+        };
+        return json!({
+            "ok": false,
+            "err": "bad-json",
+            "log_level": "warning",
+            "log_message": format!("[Discovery] Unexpected format from {models_url}: data is {tname}, not list"),
+        });
+    };
+    let routine_level = if quiet_not_found { "debug" } else { "info" };
+    json!({
+        "ok": true,
+        "err": Value::Null,
+        "data": data_arr,
+        "has_more": obj.get("has_more").and_then(Value::as_bool).unwrap_or(false),
+        "last_id": obj.get("last_id").cloned().unwrap_or(Value::Null),
+        "log_level": routine_level,
+        "log_message": format!("[Discovery] Received {} models from API", data_arr.len()),
+    })
+}
+
+/// Plan Anthropic `/models` cursor pagination (`discovery/_discover.py`).
+pub fn plan_next_page(
+    protocol: &str,
+    models_url: &str,
+    has_more: bool,
+    last_id: &Value,
+    seen_cursors: &[String],
+    accumulated_count: usize,
+    page_index: usize,
+) -> Value {
+    if accumulated_count > 2000 {
+        return json!({"action": "abort"});
+    }
+    if protocol != "anthropic" || !has_more {
+        return json!({"action": "done"});
+    }
+    if page_index >= 9 {
+        return json!({"action": "abort"});
+    }
+    let Some(cursor) = last_id.as_str() else {
+        return json!({"action": "abort"});
+    };
+    if cursor.is_empty() || cursor.chars().count() > 256 || seen_cursors.iter().any(|c| c == cursor)
+    {
+        return json!({"action": "abort"});
+    }
+    let sep = if models_url.contains('?') { '&' } else { '?' };
+    let encoded = url_encode_query_component(cursor);
+    json!({
+        "action": "fetch",
+        "cursor": cursor,
+        "page_url": format!("{models_url}{sep}after_id={encoded}"),
+    })
+}
+
+/// Sort discovered models by `(kind_order, model_id)` and compute summary counts & log text.
+pub fn finalize_models(models: &[Value], kind_order: &[String], model_kinds: &[String]) -> Value {
+    let rank_of = |kind: &str| -> usize {
+        kind_order
+            .iter()
+            .position(|k| k == kind)
+            .unwrap_or(kind_order.len())
+    };
+    let mut pairs: Vec<(usize, String, Value, String)> = models
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let kind = model_kinds.get(i).cloned().unwrap_or_default();
+            let mid = m
+                .get("model_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            (rank_of(&kind), mid, m.clone(), kind)
+        })
+        .collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut sorted_models = Vec::with_capacity(pairs.len());
+    let mut n_cheap = 0usize;
+    let mut per_kind: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, _, m, kind) in pairs {
+        if m.get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|c| c.as_str() == Some("cheap")))
+        {
+            n_cheap += 1;
+        }
+        *per_kind.entry(kind).or_insert(0) += 1;
+        sorted_models.push(m);
+    }
+
+    let mut kind_items: Vec<(usize, String, usize)> = per_kind
+        .iter()
+        .map(|(k, &c)| (rank_of(k), k.clone(), c))
+        .collect();
+    kind_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let breakdown = kind_items
+        .iter()
+        .map(|(_, k, c)| format!("{k}={c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let log_message = format!(
+        "[Discovery] {} usable models ({} cheap) by kind: {}",
+        sorted_models.len(),
+        n_cheap,
+        breakdown
+    );
+    json!({
+        "models": sorted_models,
+        "n_cheap": n_cheap,
+        "per_kind": per_kind,
+        "log_message": log_message,
+    })
+}
+
+/// Build the origin, headers, timeout, and probe URLs for `_probe_balance_url`.
+pub fn balance_plan(base_url: &str, api_key: &str) -> Value {
+    let origin = crate::url::origin_of(base_url.trim_end_matches('/'));
+    let urls: Vec<String> = BALANCE_PROBE_PATHS
+        .iter()
+        .map(|p| format!("{origin}{p}"))
+        .collect();
+    json!({
+        "origin": origin,
+        "urls": urls,
+        "headers": {
+            "Authorization": format!("Bearer {api_key}"),
+            "User-Agent": "Tofu/1.0",
+        },
+        "timeout": BALANCE_PROBE_TIMEOUT_S,
+    })
+}
+
+/// Assemble the final `probe_provider` result dict (`discovery/_probe.py`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_probe_result(
+    base_url: &str,
+    effective_base: &str,
+    brand: &str,
+    name: &str,
+    is_local: bool,
+    force_local: bool,
+    models: &[Value],
+    balance_url: &str,
+) -> Value {
+    let mut final_brand = brand.to_owned();
+    let mut final_name = name.to_owned();
+    if force_local && final_brand != "local" {
+        final_brand = "local".to_owned();
+        if !final_name.to_ascii_lowercase().starts_with("local") {
+            final_name = format!("Local {final_name}");
+        }
+    }
+    let final_base = if !effective_base.is_empty() {
+        effective_base
+    } else {
+        base_url
+    };
+    if models.is_empty() {
+        return json!({
+            "ok": false,
+            "error": format!("在 {final_base} 未发现任何模型。请检查 API 地址和密钥是否正确。"),
+            "brand": final_brand,
+            "name": final_name,
+            "base_url": final_base,
+            "is_local": is_local,
+        });
+    }
+    let thinking_format = detect_thinking_format(models, &final_brand);
+    let summary = summarize_probe_models(models);
+    json!({
+        "ok": true,
+        "brand": final_brand,
+        "name": final_name,
+        "base_url": final_base,
+        "is_local": is_local,
+        "models": models,
+        "balance_url": balance_url,
+        "thinking_format": thinking_format,
+        "summary": summary,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -22,6 +22,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX platforms
     fcntl = None  # type: ignore[assignment]
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -42,15 +43,20 @@ _REPO_ROOT = _PKG_DIR.parent.parent
 _RUST_DIR = _REPO_ROOT / 'packages' / 'tofu-paper'
 _BIN_NAME = 'tofu-paper-cli.exe' if sys.platform == 'win32' else 'tofu-paper-cli'
 
+_JSON_DUMPS = json.dumps
+_JSON_LOADS = json.loads
+_SUBPROCESS_POPEN = subprocess.Popen
+
 _lock = threading.Lock()
 _explicit_bin: str = ''
 _initial_path_bin: str = shutil.which('tofu-paper-cli') or ''
 _cached_auto_bin: str = ''
 _daemon_bin: str = ''
+_daemon_mtime: float = 0.0
 _daemon_pid: int = 0
 _daemon_gen: int = 0
 _daemon_proc: subprocess.Popen | None = None
-_next_req_id = 0
+_req_counter = itertools.count(1)
 
 
 def daemon_generation() -> int:
@@ -199,12 +205,14 @@ def resolve_cli_bin() -> str:
 
 
 def _close_daemon_locked() -> None:
-    global _daemon_proc, _daemon_bin, _daemon_pid
+    global _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid
     proc = _daemon_proc
+    pid = _daemon_pid
     _daemon_proc = None
     _daemon_bin = ''
+    _daemon_mtime = 0.0
     _daemon_pid = 0
-    if proc is not None:
+    if proc is not None and pid == os.getpid():
         try:
             if proc.stdin:
                 proc.stdin.close()
@@ -217,6 +225,20 @@ def _close_daemon_locked() -> None:
                 logger.debug('[PaperRustBridge] daemon kill failed: %s', kill_exc)
 
 
+def _reset_after_fork() -> None:
+    """Discard inherited parent lock and daemon pipes in forked child processes."""
+    global _lock, _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid
+    _lock = threading.Lock()
+    _daemon_proc = None
+    _daemon_bin = ''
+    _daemon_mtime = 0.0
+    _daemon_pid = 0
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 @atexit.register
 def _shutdown_daemon() -> None:
     with _lock:
@@ -224,22 +246,28 @@ def _shutdown_daemon() -> None:
 
 
 def _ensure_daemon_locked() -> subprocess.Popen:
-    global _daemon_proc, _daemon_bin, _daemon_pid, _daemon_gen
+    global _daemon_proc, _daemon_bin, _daemon_mtime, _daemon_pid, _daemon_gen
     pid = os.getpid()
     binary = resolve_cli_bin()
+    try:
+        bin_mtime = Path(binary).stat().st_mtime
+    except OSError:
+        bin_mtime = 0.0
     if (
         _daemon_proc is not None
         and _daemon_pid == pid
         and _daemon_proc.poll() is None
         and _daemon_bin == binary
+        and _daemon_mtime == bin_mtime
     ):
         return _daemon_proc
     if _daemon_proc is not None and _daemon_pid != pid:
         _daemon_proc = None
         _daemon_bin = ''
+        _daemon_mtime = 0.0
         _daemon_pid = 0
     _close_daemon_locked()
-    _daemon_proc = subprocess.Popen(
+    _daemon_proc = _SUBPROCESS_POPEN(
         [binary, 'jsonl'],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -249,6 +277,7 @@ def _ensure_daemon_locked() -> subprocess.Popen:
         bufsize=1,
     )
     _daemon_bin = binary
+    _daemon_mtime = bin_mtime
     _daemon_pid = pid
     _daemon_gen += 1
     return _daemon_proc
@@ -317,25 +346,30 @@ def _dispatch(
     sanitize: bool = False,
     strict: bool = False,
 ) -> Any:
-    """Internal RPC dispatch hook (allows test spies across bound call imports)."""
-    global _next_req_id
+    """Internal RPC dispatch hook (allows test spies across bound call imports).
+
+    GC-safe locking discipline: `_lock` is held strictly around pipe I/O and
+    daemon lifecycle only — never across `sanitize_json`, `json.dumps`,
+    `json.loads`, or exception construction.
+    """
     body = sanitize_json(payload) if sanitize and payload is not None else (payload or {})
-    with _lock:
-        _next_req_id += 1
-        req_id = _next_req_id
-        frame = {'id': req_id, 'op': op, 'payload': body}
-        try:
-            line = json.dumps(frame, ensure_ascii=False, allow_nan=False)
-            line.encode('utf-8')
-        except (TypeError, ValueError, UnicodeEncodeError):
-            if strict:
-                raise
-            line = json.dumps(sanitize_json(frame), ensure_ascii=False, allow_nan=False)
-        for attempt in range(2):
+    req_id = next(_req_counter)
+    frame = {'id': req_id, 'op': op, 'payload': body}
+    try:
+        line = _JSON_DUMPS(frame, ensure_ascii=False, allow_nan=False)
+        line.encode('utf-8')
+    except (TypeError, ValueError, UnicodeEncodeError):
+        if strict:
+            raise
+        line = _JSON_DUMPS(sanitize_json(frame), ensure_ascii=False, allow_nan=False)
+    payload_line = line + '\n'
+    raw = ''
+    for attempt in range(2):
+        with _lock:
             proc = _ensure_daemon_locked()
             assert proc.stdin is not None and proc.stdout is not None
             try:
-                proc.stdin.write(line + '\n')
+                proc.stdin.write(payload_line)
                 proc.stdin.flush()
                 raw = proc.stdout.readline()
             except (BrokenPipeError, OSError):
@@ -348,11 +382,13 @@ def _dispatch(
                 if attempt == 0:
                     continue
                 raise RuntimeError(f'tofu-paper-cli exited while executing op={op}')
-            resp = json.loads(raw)
-            if not resp.get('ok'):
-                _raise_rpc_error(resp, op)
-            return resp.get('result')
-    raise RuntimeError(f'tofu-paper-cli failed for op={op}')
+            break
+    if not raw:
+        raise RuntimeError(f'tofu-paper-cli failed for op={op}')
+    resp = _JSON_LOADS(raw)
+    if not resp.get('ok'):
+        _raise_rpc_error(resp, op)
+    return resp.get('result')
 
 
 def call(

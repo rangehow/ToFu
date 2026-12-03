@@ -5,9 +5,12 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{json, Map, Value};
 
 use crate::archive_policy::{
-    build_worker_wire_frame, encode_bounded_frame, validate_archive_inspect_params,
-    validate_archive_manifest_and_inventory, validate_archive_self_check,
-    validate_executable_self_check, validate_pin_identity, validate_worker_envelope,
+    build_worker_wire_frame, compute_gzip_limit, encode_bounded_frame, resolve_library_extension,
+    token_count_check_status, token_count_resolve_encoding, validate_archive_inspect_params,
+    validate_archive_manifest_and_inventory, validate_archive_member_entry,
+    validate_archive_self_check, validate_duplicate_request, validate_executable_self_check,
+    validate_host_target, validate_library_manifest, validate_library_params,
+    validate_pin_identity, validate_worker_envelope,
 };
 use crate::budget::{charge_cuts_bytes, validate_pending_actor_tools, BudgetSnapshotInput};
 use crate::budget_ops::{
@@ -17,14 +20,18 @@ use crate::budget_ops::{
     validate_restore_replay_snapshot, validate_restore_shared_account,
     validate_restore_spent_prefix, validate_restore_tool_account,
 };
+use crate::budget_state::{parse_active_tasks, BudgetState};
 use crate::clock_delivery::{
     canonicalize_terminal_payload, clock_at_monotonic_ms, clock_now_ms, compute_clock_stamps,
     resolve_principal_key, terminal_persistence_identity, validate_terminal_identity,
+    TerminalDeliveryState,
 };
+use crate::direct_stream;
 use crate::events::{
-    assert_registered_event_types, check_build_event, check_build_push_frame, is_registered,
-    is_registered_phase, registry, require_registered_event, validate_custom_schema_tags,
-    validate_event_tags, validate_event_value, validate_push_frame_tags, validate_push_frame_value,
+    assert_registered_event_types, bootstrap_sets, check_build_event, check_build_push_frame,
+    evaluate_violation, extract_types_and_assert, is_registered, is_registered_phase, registry,
+    require_registered_event, validate_custom_schema_tags, validate_event_tags,
+    validate_event_value, validate_push_frame_tags, validate_push_frame_value,
 };
 use crate::fair_lane::FairLaneState;
 use crate::frontier::{
@@ -32,9 +39,10 @@ use crate::frontier::{
     validate_recovery_transition, validate_shared_account, validate_snapshot,
 };
 use crate::limits::{
-    count_tool_calls, evaluate_local_limit_reason, execution_deadline_unix_ms, narrow_limits_maps,
-    validate_execution_limits, with_run_deadline,
+    count_tool_calls, evaluate_admit_tool, evaluate_local_limit_reason, execution_deadline_unix_ms,
+    narrow_limits_maps, validate_execution_limits, with_run_deadline,
 };
+use crate::native_controllers;
 use crate::native_protocol::{
     approval_proof, checkpoint_state_digest, reconciled_tool_observations, valid_ack_budget,
     validate_approval_request_frame, validate_budget, validate_checkpoint_account_identity,
@@ -46,10 +54,11 @@ use crate::native_protocol::{
 };
 use crate::policy::{
     apply_headless_personal_defaults, apply_profile, get_profile, list_profiles,
-    personal_capabilities_json, resolve_personal_flag, resolve_profile_name,
+    personal_capabilities_json, profiles_load_from_dir, resolve_personal_flag,
+    resolve_profile_name,
 };
 use crate::progress::{
-    compute_nonretryable_failure_signature, counted_result_evidence, tool_calls_signature,
+    counted_result_evidence, evaluate_nonretryable_failure_signature, tool_calls_signature,
     tool_result_evidence, visible_result_evidence, ProgressLedgerState,
 };
 use crate::push::{
@@ -57,33 +66,47 @@ use crate::push::{
     require_owner_user_id, resolve_push_budget, resolve_push_event_queue_capacity,
     strip_internal_frame_keys,
 };
+use crate::push_bus::{select_push_bus_backend, PushBusState};
+use crate::push_front_door::FrontDoorState;
+use crate::push_hub::PushHubState;
 use crate::run_contract::{
     apply_storage_free_runtime_policy, build_agent_config, project_agent_event_evidence,
-    project_agent_evidence, project_agent_result, resolve_tool_selection,
+    project_agent_evidence, project_agent_result, resolve_tool_selection, run_contract_constants,
 };
 use crate::runtime_helpers::{
-    build_direct_stream_error_sse, build_poll_extras, build_retention_stats, evaluate_stall_reap,
-    validate_checkpoint_disposition, validate_checkpoint_frame, validate_client_init,
-    validate_positive_user_id, validate_progress_observation, validate_progress_request_frame,
-    validate_round_request_frame, validate_round_settlement_frame, validate_terminal_frame,
-    AdmissionLedger, AdmissionLedgerMap,
+    abort_signal_evaluate_sweep, abort_signal_plan_plant, build_direct_stream_error_sse,
+    build_poll_extras, build_retention_stats, evaluate_stall_reap, validate_checkpoint_disposition,
+    validate_checkpoint_frame, validate_client_init, validate_positive_user_id,
+    validate_progress_observation, validate_progress_request_frame, validate_round_request_frame,
+    validate_round_settlement_frame, validate_terminal_frame, AdmissionLedger, AdmissionLedgerMap,
 };
-use crate::session::{execution_outcome_for_task, ExecutionPhase, SessionState};
+use crate::session::{
+    active_session_snapshots, execution_outcome_for_task, reconcile_overdue_sessions,
+    ExecutionPhase, SessionState,
+};
 use crate::task_runtime::{
     aggregate_runtime_stats, bounded_runtime_limit, build_terminal_event,
     compute_event_window_update, epoch_ms, is_terminal_reclaimable, persistence_failure_detail,
     resolve_retention_budget, resolve_terminal_status, retained_since, select_capacity_victims,
-    select_ttl_expired, validate_custom_fields,
+    select_ttl_expired, validate_custom_fields, TaskRuntimeIndex,
 };
+use crate::worker_pool::{worker_input_plan_write, worker_pump_classify_frame, WorkerPoolState};
 use crate::{CoreError, VERSION};
 
-/// Stateful per-daemon session/lane/admission store (handles dropped via `*_drop`).
+/// Stateful per-daemon session/lane/admission/budget/runtime/push store (handles dropped via `*_drop`).
 #[derive(Debug, Default)]
 pub struct RpcState {
     next_handle: u64,
     sessions: HashMap<u64, SessionState>,
     fair_lanes: HashMap<u64, FairLaneState>,
     admissions: AdmissionLedgerMap,
+    budgets: HashMap<u64, BudgetState>,
+    task_runtimes: HashMap<u64, TaskRuntimeIndex>,
+    push_hubs: HashMap<u64, PushHubState>,
+    front_doors: HashMap<u64, FrontDoorState>,
+    push_buses: HashMap<u64, PushBusState>,
+    worker_pools: HashMap<u64, WorkerPoolState>,
+    terminal_deliveries: HashMap<u64, TerminalDeliveryState>,
 }
 
 impl RpcState {
@@ -93,6 +116,13 @@ impl RpcState {
             sessions: HashMap::new(),
             fair_lanes: HashMap::new(),
             admissions: HashMap::new(),
+            budgets: HashMap::new(),
+            task_runtimes: HashMap::new(),
+            push_hubs: HashMap::new(),
+            front_doors: HashMap::new(),
+            push_buses: HashMap::new(),
+            worker_pools: HashMap::new(),
+            terminal_deliveries: HashMap::new(),
         }
     }
 
@@ -387,13 +417,7 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             Ok(json!(counted_result_evidence(&counts)))
         }
         "progress_nonretryable_failure_signature" => {
-            let sig = compute_nonretryable_failure_signature(
-                str_field(p, "code"),
-                p.get("fn_name"),
-                p.get("arguments").unwrap_or(&Value::Null),
-                opt_str_field(p, "batch_field"),
-                p.get("payload"),
-            );
+            let sig = evaluate_nonretryable_failure_signature(p);
             Ok(sig.map(Value::String).unwrap_or(Value::Null))
         }
         "progress_ledger_from_snapshot" => {
@@ -520,27 +544,27 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             Ok(Value::from(rem))
         }
         "budget_consumption" => {
-            let b = BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))?;
+            let b = resolve_budget_snapshot(state, p)?;
             let (t, c) = b.consumption();
             Ok(json!({ "tokens": t, "tool_calls": c, "complete": b.actuals_complete() }))
         }
         "budget_is_live_descendant" => {
-            let b = BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))?;
+            let b = resolve_budget_snapshot(state, p)?;
             Ok(Value::Bool(b.is_live_descendant(str_field(p, "child_id"))))
         }
         "budget_reason" => {
-            let b = BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))?;
+            let b = resolve_budget_snapshot(state, p)?;
             let r = b.reason(u64_field(p, "pending_tools", 0), f64_field(p, "now_s", 0.0));
             Ok(r.map(|s| Value::String(s.to_owned()))
                 .unwrap_or(Value::Null))
         }
         "budget_validate_child_parent" => {
-            let b = BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))?;
+            let b = resolve_budget_snapshot(state, p)?;
             b.validate_child_parent(str_field(p, "parent_id"), f64_field(p, "now_s", 0.0))?;
             Ok(Value::Bool(true))
         }
         "budget_allowance_snapshot" => {
-            let b = BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))?;
+            let b = resolve_budget_snapshot(state, p)?;
             b.allowance_snapshot(
                 str_field(p, "task_id"),
                 p.get("task_limits").unwrap_or(&Value::Null),
@@ -551,7 +575,7 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             )
         }
         "budget_evaluate_reserve_model" => {
-            let b = BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))?;
+            let b = resolve_budget_snapshot(state, p)?;
             b.evaluate_reserve_model(
                 str_field(p, "task_id"),
                 str_field(p, "task_status"),
@@ -568,7 +592,7 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             )
         }
         "budget_validate_model_dispatch" => {
-            let b = BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))?;
+            let b = resolve_budget_snapshot(state, p)?;
             b.validate_model_dispatch(
                 str_field(p, "task_id"),
                 str_field(p, "task_status"),
@@ -582,25 +606,38 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             Ok(Value::Bool(true))
         }
         "budget_evaluate_reserve_tool" => {
-            let b = BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))?;
+            let b = resolve_budget_snapshot(state, p)?;
             let r =
                 b.evaluate_reserve_tool(opt_str_field(p, "control_id"), f64_field(p, "now_s", 0.0));
             Ok(r.map(|s| Value::String(s.to_owned()))
                 .unwrap_or(Value::Null))
         }
         "budget_continuity_snapshot" => {
-            let b = BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))?;
-            Ok(b.continuity_snapshot())
+            if p.contains_key("handle") {
+                let bs = get_budget(state, p)?;
+                let active_opt = parse_active_tasks(p.get("active_tasks"));
+                let mut snap = bs
+                    .to_snapshot_input(active_opt.as_ref())
+                    .continuity_snapshot();
+                if let Some(obj) = snap.as_object_mut() {
+                    let attempts: Vec<Value> = bs.tool_attempts.values().cloned().collect();
+                    obj.insert("pending_tool_attempts".into(), Value::Array(attempts));
+                }
+                Ok(snap)
+            } else {
+                let b = BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))?;
+                Ok(b.continuity_snapshot())
+            }
         }
         "budget_build_replay_snapshot" => {
-            let b = BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))?;
+            let b = resolve_budget_snapshot(state, p)?;
             b.build_replay_snapshot(
                 i64_field(p, "owner", 0),
                 bool_field(p, "participant_known", true),
             )
         }
         "budget_build_shared_account" => {
-            let b = BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))?;
+            let b = resolve_budget_snapshot(state, p)?;
             b.build_shared_account(
                 i64_field(p, "owner", 0),
                 u64_field(p, "task_usage_tokens", 0),
@@ -608,7 +645,7 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             )
         }
         "budget_build_actor_account" => {
-            let b = BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))?;
+            let b = resolve_budget_snapshot(state, p)?;
             b.build_actor_account(
                 i64_field(p, "owner", 0),
                 str_field(p, "actor_task_id"),
@@ -617,17 +654,29 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             )
         }
         "budget_build_frontier" => {
-            let b = BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))?;
-            b.build_frontier(
-                u64_field(p, "version", 0),
-                str_field(p, "reason"),
-                i64_field(p, "owner", 0),
-                bool_field(p, "root_known", true),
-                p.get("pending_actors").and_then(Value::as_object),
-                opt_str_field(p, "replayed_source_root"),
-                p.get("replayed_source_version").and_then(Value::as_u64),
-                p.get("actor_rebinding"),
-            )
+            if p.contains_key("handle") {
+                let bs = get_budget(state, p)?;
+                let active_opt = parse_active_tasks(p.get("active_tasks"));
+                let active = active_opt.as_ref().unwrap_or(&bs.active_cache);
+                bs.capture_frontier_explicit(
+                    active,
+                    p.get("version").unwrap_or(&Value::Null),
+                    p.get("reason").unwrap_or(&Value::Null),
+                    p.get("actor_rebinding"),
+                )
+            } else {
+                let b = BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))?;
+                b.build_frontier(
+                    u64_field(p, "version", 0),
+                    str_field(p, "reason"),
+                    i64_field(p, "owner", 0),
+                    bool_field(p, "root_known", true),
+                    p.get("pending_actors").and_then(Value::as_object),
+                    opt_str_field(p, "replayed_source_root"),
+                    p.get("replayed_source_version").and_then(Value::as_u64),
+                    p.get("actor_rebinding"),
+                )
+            }
         }
         "budget_validate_pending_actor_tools" => validate_pending_actor_tools(
             p.get("state").unwrap_or(&Value::Null),
@@ -1280,45 +1329,67 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             Ok(Value::Bool(true))
         }
         "fair_lane_submit" => {
+            let threads = u64_field(p, "resident_threads", 0) as usize;
             let lane = get_fair_lane_mut(state, p)?;
-            lane.submit(
+            let res = lane.submit(
                 str_field(p, "job_id"),
                 str_field(p, "owner_key"),
                 bool_field(p, "front_of_owner_queue", false),
                 f64_field(p, "queued_at", 0.0),
-            )
+            )?;
+            Ok(lane.attach_publish_and_desired(res, threads))
         }
         "fair_lane_rollback" => {
+            let threads = u64_field(p, "resident_threads", 0) as usize;
             let lane = get_fair_lane_mut(state, p)?;
-            Ok(lane.rollback_submit(str_field(p, "job_id")))
+            let res = lane.rollback_submit(str_field(p, "job_id"));
+            Ok(lane.attach_publish_and_desired(res, threads))
         }
         "fair_lane_cancel" => {
+            let threads = u64_field(p, "resident_threads", 0) as usize;
             let lane = get_fair_lane_mut(state, p)?;
-            Ok(lane.cancel_task(str_field(p, "job_id")))
+            let res = lane.cancel_task(str_field(p, "job_id"));
+            Ok(lane.attach_publish_and_desired(res, threads))
         }
         "fair_lane_forget_cancelled" => {
+            let threads = u64_field(p, "resident_threads", 0) as usize;
             let lane = get_fair_lane_mut(state, p)?;
-            Ok(lane.forget_cancelled(str_field(p, "job_id")))
+            let res = lane.forget_cancelled(str_field(p, "job_id"));
+            Ok(lane.attach_publish_and_desired(res, threads))
         }
         "fair_lane_pop_next" => {
             let lane = get_fair_lane_mut(state, p)?;
             Ok(lane.pop_next())
         }
-        "fair_lane_mark_started" => {
+        "fair_lane_worker_poll" => {
+            let threads = u64_field(p, "resident_threads", 0) as usize;
+            let after_timeout = bool_field(p, "after_timeout", false);
             let lane = get_fair_lane_mut(state, p)?;
-            Ok(lane.mark_started(str_field(p, "job_id"), bool_field(p, "accepted", false)))
+            Ok(lane.worker_poll(threads, after_timeout))
+        }
+        "fair_lane_mark_started" => {
+            let threads = u64_field(p, "resident_threads", 0) as usize;
+            let lane = get_fair_lane_mut(state, p)?;
+            let res = lane.mark_started(str_field(p, "job_id"), bool_field(p, "accepted", false));
+            Ok(lane.attach_publish_and_desired(res, threads))
         }
         "fair_lane_mark_finished" => {
+            let threads = u64_field(p, "resident_threads", 0) as usize;
             let lane = get_fair_lane_mut(state, p)?;
-            Ok(lane.mark_finished(str_field(p, "job_id")))
+            let res = lane.mark_finished(str_field(p, "job_id"));
+            Ok(lane.attach_publish_and_desired(res, threads))
         }
         "fair_lane_record_retirement" => {
+            let threads = u64_field(p, "resident_threads", 0) as usize;
             let lane = get_fair_lane_mut(state, p)?;
-            Ok(lane.record_retirement())
+            let res = lane.record_retirement();
+            Ok(lane.attach_publish_and_desired(res, threads))
         }
         "fair_lane_shutdown" => {
+            let threads = u64_field(p, "resident_threads", 0) as usize;
             let lane = get_fair_lane_mut(state, p)?;
-            Ok(lane.shutdown(bool_field(p, "cancel_pending", false)))
+            let res = lane.shutdown(bool_field(p, "cancel_pending", false));
+            Ok(lane.attach_publish_and_desired(res, threads))
         }
         "fair_lane_state" => {
             let lane = get_fair_lane(state, p)?;
@@ -1564,6 +1635,575 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             str_field(p, "method_name"),
         )?)),
 
+        // ── Native protocol controllers (Group 1) ────────────────────
+        "native_approval_step_begin" => native_controllers::approval_step_begin(p),
+        "native_approval_step_finish" => native_controllers::approval_step_finish(p),
+        "native_approval_consume" => native_controllers::approval_consume(p),
+        "native_progress_step_begin" => native_controllers::progress_step_begin(p),
+        "native_progress_step_finish" => native_controllers::progress_step_finish(p),
+        "native_checkpoint_step_begin" => native_controllers::checkpoint_step_begin(p),
+        "native_checkpoint_validate_capture" => native_controllers::checkpoint_validate_capture(p),
+        "native_checkpoint_validate_load" => native_controllers::checkpoint_validate_load(p),
+        "native_checkpoint_step_finish" => native_controllers::checkpoint_step_finish(p),
+        "native_round_step_begin" => native_controllers::round_step_begin(p),
+        "native_round_validate_prep" => native_controllers::round_validate_prep(p),
+        "native_round_finish_reserve" => native_controllers::round_finish_reserve(p),
+        "native_round_settlement_begin" => native_controllers::round_settlement_begin(p),
+        "native_round_settlement_finish" => native_controllers::round_settlement_finish(p),
+        "native_text_step" => native_controllers::text_step(p),
+        "native_terminal_step_begin" => native_controllers::terminal_step_begin(p),
+        "native_terminal_step_finish" => native_controllers::terminal_step_finish(p),
+        "native_terminal_resolve_reference" => native_controllers::terminal_resolve_reference(p),
+        "native_terminal_confirm" => native_controllers::terminal_confirm(p),
+        "native_client_classify_frame" => native_controllers::client_classify_frame(p),
+        "native_client_validate_terminal_exit" => {
+            native_controllers::client_validate_terminal_exit(p)
+        }
+        "native_client_shutdown_plan" => native_controllers::client_shutdown_plan(p),
+        "native_model_step_begin" => native_controllers::model_step_begin(p),
+        "native_model_step_finish" => native_controllers::model_step_finish(p),
+        "native_model_check_checkpoint_capture" => {
+            native_controllers::model_check_checkpoint_capture(
+                bool_field(p, "has_pending", false),
+                bool_field(p, "has_failure", false),
+            )
+        }
+        "native_model_check_checkpoint_restore" => {
+            native_controllers::model_check_checkpoint_restore(
+                bool_field(p, "has_pending", false),
+                bool_field(p, "has_failure", false),
+                u64_field(p, "next_ordinal", 1),
+                p.get("state").unwrap_or(&Value::Null),
+            )
+        }
+        "native_tool_prepare_result_frame" => native_controllers::tool_prepare_result_frame(p),
+
+        // ── Stateful BudgetState handle ops (Group 2) ────────────────
+        "budget_new" => {
+            let b = BudgetState::new(p)?;
+            let limits = Value::Object(b.limits.clone());
+            let handle = state.alloc_handle();
+            state.budgets.insert(handle, b);
+            Ok(json!({ "handle": handle, "limits": limits }))
+        }
+        "budget_drop" => {
+            state.budgets.remove(&u64_field(p, "handle", 0));
+            Ok(Value::Bool(true))
+        }
+        "budget_inspect_debug" => Ok(get_budget(state, p)?.inspect_debug()),
+        "budget_set_debug" => {
+            let patch = p.get("patch").and_then(Value::as_object).unwrap_or(p);
+            get_budget_mut(state, p)?.set_debug(patch);
+            Ok(Value::Bool(true))
+        }
+        "budget_bind_frontier_observer" => get_budget_mut(state, p)?.bind_frontier_observer(p),
+        "budget_begin_publish_frontier" => get_budget_mut(state, p)?.begin_publish_frontier(p),
+        "budget_end_publish_frontier" => {
+            Ok(get_budget_mut(state, p)?.end_publish_frontier(bool_field(p, "failed", false)))
+        }
+        "budget_capture_replay_snapshot" => get_budget(state, p)?.capture_replay_snapshot(p),
+        "budget_restore_replay_snapshot" => get_budget_mut(state, p)?.restore_replay_snapshot(p),
+        "budget_restore_spent_prefix" => get_budget_mut(state, p)?.restore_spent_prefix(p),
+        "budget_narrow_limits" => get_budget_mut(state, p)?.narrow_limits(p),
+        "budget_bind_attempt_observer" => get_budget_mut(state, p)?.bind_attempt_observer(p),
+        "budget_restore_model_account" => get_budget_mut(state, p)?.restore_model_account(p),
+        "budget_restore_tool_account" => get_budget_mut(state, p)?.restore_tool_account(p),
+        "budget_restore_invoice" => get_budget_mut(state, p)?.restore_invoice(p),
+        "budget_restore_shared_account" => get_budget_mut(state, p)?.restore_shared_account(p),
+        "budget_capture_shared_account" => get_budget(state, p)?.capture_shared_account(p),
+        "budget_capture_actor_account" => get_budget(state, p)?.capture_actor_account(p),
+        "budget_validate_pending_tool_checkpoint" => {
+            get_budget(state, p)?.validate_pending_tool_checkpoint(p)
+        }
+        "budget_reconcile_pending_tools" => get_budget_mut(state, p)?.reconcile_pending_tools(p),
+        "budget_refuse_pending_tool_recovery" => {
+            get_budget_mut(state, p)?.refuse_pending_tool_recovery(p)
+        }
+        "budget_validate_restored_shared_account" => {
+            get_budget(state, p)?.validate_restored_shared_account(p)
+        }
+        "budget_attach_begin" => get_budget_mut(state, p)?.attach_begin(p),
+        "budget_attach_commit" => get_budget_mut(state, p)?.attach_commit(p),
+        "budget_attach_void" => Ok(get_budget_mut(state, p)?.attach_void(p)),
+        "budget_close_child" => Ok(get_budget_mut(state, p)?.close_child(p)),
+        "budget_participant_actuals_complete" => {
+            let b = get_budget(state, p)?;
+            Ok(Value::Bool(b.participant_actuals_complete(
+                str_field(p, "task_id"),
+                bool_field(p, "task_is_active_entry", false),
+                bool_field(p, "task_actuals_complete", true),
+            )))
+        }
+        "budget_validate_child_invoice_receiver" => {
+            get_budget(state, p)?.validate_child_invoice_receiver(p)
+        }
+        "budget_owned_execution_root" => get_budget(state, p)?.owned_execution_root(p),
+        "budget_settled_child_invoice_tokens" => {
+            get_budget(state, p)?.settled_child_invoice_tokens(p)
+        }
+        "budget_validate_child_model_parent" => {
+            get_budget(state, p)?.validate_child_model_parent(p)
+        }
+        "budget_authorizes_model_owner" => {
+            let b = get_budget(state, p)?;
+            let active_opt = parse_active_tasks(p.get("active_tasks"));
+            let active = active_opt.as_ref().unwrap_or(&b.active_cache);
+            let task_uid =
+                p.get("task_user_id")
+                    .and_then(|v| if v.is_boolean() { None } else { v.as_i64() });
+            let owner = p
+                .get("owner")
+                .and_then(|v| if v.is_boolean() { None } else { v.as_i64() });
+            Ok(Value::Bool(b.authorizes_model_owner(
+                active,
+                str_field(p, "task_id"),
+                task_uid,
+                owner,
+            )))
+        }
+        "budget_tool_calls_for_control" => {
+            let b = get_budget(state, p)?;
+            Ok(Value::from(b.tool_calls_for_control(
+                str_field(p, "control_id"),
+                u64_field(p, "task_tools_admitted", 0),
+            )))
+        }
+        "budget_reserve_tool_begin" => Ok(get_budget_mut(state, p)?.reserve_tool_begin(p)),
+        "budget_reserve_tool_commit" => Ok(get_budget_mut(state, p)?.reserve_tool_commit(p)),
+        "budget_begin_tool_attempt" => get_budget_mut(state, p)?.begin_tool_attempt(p),
+        "budget_commit_tool_attempt" => get_budget_mut(state, p)?.commit_tool_attempt(p),
+        "budget_finish_tool_attempt" => Ok(get_budget_mut(state, p)?.finish_tool_attempt(p)),
+        "budget_retry_tool_completions" => Ok(get_budget_mut(state, p)?.retry_tool_completions(p)),
+        "budget_reserve_model" => get_budget_mut(state, p)?.reserve_model(p),
+        "budget_mark_model_dispatched_check" => {
+            get_budget(state, p)?.mark_model_dispatched_check(p)
+        }
+        "budget_mark_model_dispatched_commit" => {
+            Ok(get_budget_mut(state, p)?.mark_model_dispatched_commit(u64_field(p, "ordinal", 0)))
+        }
+        "budget_settle_model" => Ok(get_budget_mut(state, p)?.settle_model(p)),
+        "budget_restore_pending_frontier" => get_budget_mut(state, p)?.restore_pending_frontier(p),
+        "budget_prepare_actor_prefix" => get_budget(state, p)?.prepare_actor_prefix(p),
+        "budget_rebind_actor_prefix" => get_budget_mut(state, p)?.rebind_actor_prefix(p),
+        "budget_validate_actor_recipients" => get_budget(state, p)?.validate_actor_recipients(p),
+        "budget_rebind_all_begin" => get_budget_mut(state, p)?.rebind_all_begin(p),
+        "budget_rebind_all_commit" => {
+            Ok(get_budget_mut(state, p)?.rebind_all_commit(bool_field(p, "failed", false)))
+        }
+        "budget_verify_recovered_actor_account" => {
+            get_budget(state, p)?.verify_recovered_actor_account(p)
+        }
+        "budget_recovered_actor_source" => get_budget(state, p)?.recovered_actor_source(p),
+        "budget_recovered_actor_prefix_tokens" => {
+            let tok = get_budget(state, p)?.recovered_actor_prefix_tokens(p)?;
+            Ok(tok.map(Value::from).unwrap_or(Value::Null))
+        }
+        "budget_pending_actor_tools" => get_budget(state, p)?.pending_actor_tools(p),
+        "budget_reconcile_actor_tools" => get_budget_mut(state, p)?.reconcile_actor_tools(p),
+        "budget_refuse_recovered_actor_tools" => {
+            get_budget_mut(state, p)?.refuse_recovered_actor_tools(p)
+        }
+
+        // ── Stateful TaskRuntimeIndex handle ops (Group 3) ───────────
+        "task_runtime_new" => {
+            let rt = TaskRuntimeIndex::new(p);
+            let mut cfg = rt.config_json();
+            let handle = state.alloc_handle();
+            state.task_runtimes.insert(handle, rt);
+            if let Some(obj) = cfg.as_object_mut() {
+                obj.insert("handle".into(), Value::from(handle));
+            }
+            Ok(cfg)
+        }
+        "task_runtime_drop" => {
+            state.task_runtimes.remove(&u64_field(p, "handle", 0));
+            Ok(Value::Bool(true))
+        }
+        "task_runtime_prepare_create" => Ok(get_task_runtime_mut(state, p)?.prepare_create(p)),
+        "task_runtime_prepare_adopt" => Ok(get_task_runtime_mut(state, p)?.prepare_adopt(p)),
+        "task_runtime_plan_append" => get_task_runtime(state, p)?.plan_append(p),
+        "task_runtime_classify_before_push_error" => {
+            Ok(TaskRuntimeIndex::classify_before_push_error(p))
+        }
+        "task_runtime_plan_finish_begin" => Ok(get_task_runtime(state, p)?.plan_finish_begin(p)),
+        "task_runtime_plan_finish_commit" => get_task_runtime(state, p)?.plan_finish_commit(p),
+        "task_runtime_plan_mark_running" => get_task_runtime(state, p)?.plan_mark_running(p),
+        "task_runtime_plan_update_fields" => get_task_runtime(state, p)?.plan_update_fields(p),
+        "task_runtime_plan_abort_owned" => get_task_runtime(state, p)?.plan_abort_owned(p),
+        "task_runtime_plan_remove_owned" => get_task_runtime_mut(state, p)?.plan_remove_owned(p),
+        "task_runtime_plan_poll" => Ok(get_task_runtime(state, p)?.plan_poll(p)),
+        "task_runtime_cleanup_stale" => Ok(get_task_runtime_mut(state, p)?.cleanup_stale(p)),
+
+        // ── Stateful PushHub, FrontDoor, PushBus ops (Group 4) ───────
+        "push_hub_new" => {
+            let handle = state.alloc_handle();
+            state.push_hubs.insert(handle, PushHubState::new());
+            Ok(json!({ "handle": handle }))
+        }
+        "push_hub_drop" => {
+            state.push_hubs.remove(&u64_field(p, "handle", 0));
+            Ok(Value::Bool(true))
+        }
+        "push_hub_set_draining" => {
+            Ok(get_push_hub_mut(state, p)?.set_draining(bool_field(p, "draining", false)))
+        }
+        "push_hub_register" => get_push_hub_mut(state, p)?.register(
+            u64_field(p, "client_id", 0),
+            p.get("user_id").unwrap_or(&Value::Null),
+        ),
+        "push_hub_unregister" => {
+            Ok(get_push_hub_mut(state, p)?.unregister(u64_field(p, "client_id", 0)))
+        }
+        "push_hub_subscribe" => get_push_hub_mut(state, p)?.subscribe(
+            u64_field(p, "client_id", 0),
+            p.get("user_id").unwrap_or(&Value::Null),
+            str_field(p, "channel"),
+            opt_str_field(p, "task_id").unwrap_or("*"),
+        ),
+        "push_hub_unsubscribe" => Ok(get_push_hub_mut(state, p)?.unsubscribe(
+            u64_field(p, "client_id", 0),
+            str_field(p, "channel"),
+            opt_str_field(p, "task_id").unwrap_or("*"),
+        )),
+        "push_hub_has_subscriber" => Ok(Value::Bool(get_push_hub(state, p)?.has_subscriber(
+            str_field(p, "channel"),
+            p.get("user_id").unwrap_or(&Value::Null),
+        )?)),
+        "push_hub_live_subscriptions" => Ok(get_push_hub(state, p)?.live_subscriptions()),
+        "push_hub_plan_delivery" => {
+            Ok(get_push_hub(state, p)?.plan_delivery(p.get("frame").unwrap_or(&Value::Null)))
+        }
+        "push_hub_build_health" => Ok(get_push_hub(state, p)?.build_health(p)),
+        "push_hub_subscriptions_snapshot" => Ok(get_push_hub(state, p)?.subscriptions_snapshot()),
+
+        "front_door_new" => {
+            let cap = u64_field(p, "capacity", 16384) as usize;
+            let handle = state.alloc_handle();
+            state.front_doors.insert(handle, FrontDoorState::new(cap));
+            Ok(json!({ "handle": handle }))
+        }
+        "front_door_drop" => {
+            state.front_doors.remove(&u64_field(p, "handle", 0));
+            Ok(Value::Bool(true))
+        }
+        "front_door_handle_op" => {
+            let op_map = p
+                .get("op")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let outbox_len = u64_field(p, "outbox_len", 0) as usize;
+            Ok(get_front_door_mut(state, p)?.handle_op(&op_map, outbox_len))
+        }
+        "front_door_forward_frame" => Ok(get_front_door_mut(state, p)?.forward_frame(
+            str_field(p, "channel"),
+            str_field(p, "task_id"),
+            str_field(p, "user_id"),
+            opt_str_field(p, "latest_key"),
+            u64_field(p, "outbox_len", 0) as usize,
+        )),
+        "front_door_forward_rpc" => Ok(get_front_door_mut(state, p)?.forward_rpc(
+            i64_field(p, "socket_id", 0),
+            str_field(p, "encoded_text"),
+            u64_field(p, "outbox_len", 0) as usize,
+        )),
+        "front_door_update_build_id" => Ok(get_front_door_mut(state, p)?.update_build_id(
+            str_field(p, "build_id"),
+            u64_field(p, "outbox_len", 0) as usize,
+        )),
+        "front_door_disconnect" => {
+            Ok(get_front_door_mut(state, p)?.disconnect(bool_field(p, "clear", false)))
+        }
+
+        "push_bus_new" => {
+            let bus = PushBusState::new(
+                bool_field(p, "available", false),
+                f64_field(p, "retry_min", 0.5),
+                f64_field(p, "retry_max", 30.0),
+            );
+            let handle = state.alloc_handle();
+            state.push_buses.insert(handle, bus);
+            Ok(json!({ "handle": handle }))
+        }
+        "push_bus_drop" => {
+            state.push_buses.remove(&u64_field(p, "handle", 0));
+            Ok(Value::Bool(true))
+        }
+        "push_bus_mark_failed" => Ok(get_push_bus_mut(state, p)?.mark_failed(
+            str_field(p, "operation"),
+            str_field(p, "error_str"),
+            f64_field(p, "now", 0.0),
+            f64_field(p, "jitter_factor", 1.0),
+        )),
+        "push_bus_can_dial" => Ok(Value::Bool(
+            get_push_bus(state, p)?
+                .can_dial(bool_field(p, "stopped", false), f64_field(p, "now", 0.0)),
+        )),
+        "push_bus_mark_connected" => Ok(get_push_bus_mut(state, p)?.mark_connected()),
+        "push_bus_mark_subscribed" => {
+            Ok(Value::Bool(get_push_bus_mut(state, p)?.mark_subscribed()))
+        }
+        "push_bus_mark_unsubscribed" => Ok(Value::Bool(
+            get_push_bus_mut(state, p)?.mark_unsubscribed(bool_field(p, "clear_available", false)),
+        )),
+        "push_bus_health" => Ok(get_push_bus(state, p)?
+            .health(bool_field(p, "has_client", false), f64_field(p, "now", 0.0))),
+        "push_bus_wait_seconds" => Ok(json!(
+            get_push_bus(state, p)?.wait_seconds(f64_field(p, "now", 0.0))
+        )),
+        "push_bus_get_retry_delay" => Ok(json!(get_push_bus(state, p)?.get_retry_delay())),
+        "push_bus_set_retry_delay" => {
+            get_push_bus_mut(state, p)?.set_retry_delay(
+                f64_field(p, "delay", 0.5),
+                p.get("next_retry_at").and_then(Value::as_f64),
+            );
+            Ok(Value::Bool(true))
+        }
+        "push_bus_select_backend" => Ok(Value::String(
+            select_push_bus_backend(opt_str_field(p, "raw_env")).to_owned(),
+        )),
+
+        // ── Direct stream ops (Group 5) ──────────────────────────────
+        "direct_stream_prepare_config" => direct_stream::prepare_config(p),
+        "direct_stream_format_chunk" => Ok(Value::String(direct_stream::format_chunk(p))),
+        "direct_stream_format_final" => direct_stream::format_final(p),
+        "direct_stream_classify_error" => Ok(direct_stream::classify_error(p)),
+        "direct_stream_on_restart" => Ok(direct_stream::on_restart(
+            bool_field(p, "consumer_attached", true),
+            bool_field(p, "emitted_delta", false),
+            str_field(p, "reason"),
+        )),
+
+        // ── Worker pool & Group 6 extensions ─────────────────────────
+        "worker_input_plan_write" => worker_input_plan_write(p),
+        "worker_pump_classify_frame" => worker_pump_classify_frame(p),
+        "worker_pool_new" => {
+            let pool = WorkerPoolState::new(p.get("idle_workers").unwrap_or(&Value::Null))?;
+            let handle = state.alloc_handle();
+            state.worker_pools.insert(handle, pool);
+            Ok(json!({ "handle": handle }))
+        }
+        "worker_pool_drop" => {
+            state.worker_pools.remove(&u64_field(p, "handle", 0));
+            Ok(Value::Bool(true))
+        }
+        "worker_pool_acquire_plan" => get_worker_pool_mut(state, p)?.acquire_plan(p),
+        "worker_pool_release_plan" => get_worker_pool_mut(state, p)?.release_plan(p),
+
+        "events_evaluate_violation" => evaluate_violation(
+            str_field(p, "event_type_repr"),
+            &parse_string_vec(p.get("violations")),
+            opt_str_field(p, "env_mode"),
+            bool_field(p, "is_pytest", false),
+            bool_field(p, "already_warned", false),
+        ),
+        "events_extract_types_and_assert" => {
+            extract_types_and_assert(
+                p.get("events").unwrap_or(&Value::Null),
+                str_field(p, "consumer"),
+            )?;
+            Ok(Value::Bool(true))
+        }
+        "events_bootstrap_sets" => Ok(bootstrap_sets()),
+
+        "session_reconcile_overdue" => {
+            let handles = parse_u64_vec(p.get("handles"));
+            Ok(reconcile_overdue_sessions(
+                &mut state.sessions,
+                &handles,
+                f64_field(p, "now_monotonic", 0.0),
+            ))
+        }
+        "session_active_snapshots" => {
+            let handles = parse_u64_vec(p.get("handles"));
+            Ok(active_session_snapshots(
+                &state.sessions,
+                &handles,
+                i64_field(p, "limit", 256),
+                f64_field(p, "now_monotonic", 0.0),
+            ))
+        }
+
+        "archive_compute_gzip_limit" => Ok(Value::from(compute_gzip_limit(
+            u64_field(p, "max_unpacked", 0),
+            u64_field(p, "max_metadata", 0),
+            u64_field(p, "max_members", 0),
+            u64_field(p, "blocksize", 512),
+            u64_field(p, "recordsize", 10240),
+        ))),
+        "archive_validate_member_entry" => {
+            let total_after = validate_archive_member_entry(
+                str_field(p, "name"),
+                bool_field(p, "is_file", false),
+                bool_field(p, "is_sparse", false),
+                bool_field(p, "already_seen", false),
+                i64_field(p, "size", -1),
+                u64_field(p, "records_count", 0) as usize,
+                u64_field(p, "max_members", 0) as usize,
+                u64_field(p, "total_before", 0),
+                u64_field(p, "max_unpacked", 0),
+                bool_field(p, "is_image_member", false),
+                u64_field(p, "binary_bytes", 0),
+                bool_field(p, "retain", false),
+                u64_field(p, "max_metadata", 0),
+            )?;
+            Ok(json!({ "total_after": total_after }))
+        }
+        "archive_validate_library_params" => {
+            validate_library_params(
+                p.get("archive_sha256"),
+                p.get("application_version").unwrap_or(&Value::Null),
+                p.get("binary_bytes").unwrap_or(&Value::Null),
+                u64_field(p, "max_unpacked", 0),
+            )?;
+            Ok(Value::Bool(true))
+        }
+        "archive_validate_library_manifest" => {
+            validate_library_manifest(
+                &parse_string_vec(p.get("manifest_files")),
+                str_field(p, "contract_member"),
+                opt_str_field(p, "target_arch"),
+                str_field(p, "host_os"),
+                str_field(p, "host_machine"),
+            )?;
+            Ok(Value::Bool(true))
+        }
+        "archive_validate_host_target" => {
+            validate_host_target(
+                opt_str_field(p, "target_arch"),
+                str_field(p, "host_os"),
+                str_field(p, "host_machine"),
+            )?;
+            Ok(Value::Bool(true))
+        }
+        "archive_validate_duplicate_request" => {
+            validate_duplicate_request(
+                str_field(p, "stage"),
+                bool_field(p, "closed", false),
+                p.get("binary_bytes").unwrap_or(&Value::Null),
+                p.get("image_size").and_then(Value::as_u64),
+            )?;
+            Ok(Value::Bool(true))
+        }
+        "archive_resolve_library_extension" => {
+            let declared = p
+                .get("declared_contracts")
+                .map(|v| parse_string_vec(Some(v)));
+            resolve_library_extension(
+                str_field(p, "extension_name"),
+                bool_field(p, "closed", false),
+                declared.as_deref(),
+                opt_str_field(p, "contract_member"),
+            )?;
+            Ok(Value::Bool(true))
+        }
+        "token_count_resolve_encoding" => {
+            let spec = p
+                .get("encodings_spec")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            token_count_resolve_encoding(p.get("encoding").unwrap_or(&Value::Null), &spec)
+        }
+        "token_count_check_status" => {
+            let spec = p
+                .get("status_spec")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            Ok(token_count_check_status(u64_field(p, "status", 0), &spec))
+        }
+
+        "run_contract_constants" => Ok(run_contract_constants()),
+
+        "abort_signal_plan_plant" => Ok(abort_signal_plan_plant(
+            str_field(p, "kind"),
+            str_field(p, "task_id"),
+            i64_field(p, "user_id", 0),
+            bool_field(p, "distributed", false),
+        )),
+        "abort_signal_evaluate_sweep" => {
+            let entries = p
+                .get("entries")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            Ok(abort_signal_evaluate_sweep(
+                str_field(p, "kind"),
+                &entries,
+                f64_field(p, "now", 0.0),
+            ))
+        }
+
+        "terminal_delivery_new" => {
+            let td = TerminalDeliveryState::new(
+                str_field(p, "task_id"),
+                p.get("owner_user_id").unwrap_or(&Value::Null),
+                bool_field(p, "validate_bind", false),
+                bool_field(p, "receiver_callable", true),
+                bool_field(p, "already_bound", false),
+                bool_field(p, "has_preparer", false),
+                bool_field(p, "preparer_callable", true),
+            )?;
+            let handle = state.alloc_handle();
+            state.terminal_deliveries.insert(handle, td);
+            Ok(json!({ "handle": handle }))
+        }
+        "terminal_delivery_drop" => {
+            state.terminal_deliveries.remove(&u64_field(p, "handle", 0));
+            Ok(Value::Bool(true))
+        }
+        "terminal_delivery_begin_prepare" => {
+            let actual_uid = p
+                .get("actual_owner_user_id")
+                .filter(|v| !v.is_boolean())
+                .and_then(Value::as_i64);
+            get_terminal_delivery_mut(state, p)?.begin_prepare(
+                opt_str_field(p, "actual_task_id"),
+                actual_uid,
+                str_field(p, "status"),
+                str_field(p, "content"),
+                i64_field(p, "content_epoch", 0),
+                bool_field(p, "has_preparer", false),
+            )
+        }
+        "terminal_delivery_finish_prepare" => get_terminal_delivery_mut(state, p)?.finish_prepare(
+            bool_field(p, "succeeded", false),
+            p.get("value"),
+            p.get("identity"),
+        ),
+        "terminal_delivery_begin_deliver" => {
+            let actual_uid = p
+                .get("actual_owner_user_id")
+                .filter(|v| !v.is_boolean())
+                .and_then(Value::as_i64);
+            get_terminal_delivery_mut(state, p)?.begin_deliver(
+                opt_str_field(p, "actual_task_id"),
+                actual_uid,
+                str_field(p, "status"),
+            )
+        }
+        "terminal_delivery_finish_deliver" => get_terminal_delivery_mut(state, p)?.finish_deliver(
+            bool_field(p, "acknowledged", false),
+            bool_field(p, "failed", false),
+        ),
+
+        "limits_evaluate_admit_tool" => Ok(evaluate_admit_tool(
+            p.get("limits").unwrap_or(&Value::Null),
+            opt_str_field(p, "budget_reason"),
+            u64_field(p, "usage_total_tokens", 0),
+            u64_field(p, "control_tool_calls", 0),
+            u64_field(p, "admitted", 0),
+            f64_field(p, "now_s", 0.0),
+        )),
+
+        "profiles_load_from_dir" => Ok(profiles_load_from_dir(
+            str_field(p, "profiles_dir"),
+            opt_str_field(p, "mode").unwrap_or("list"),
+            opt_str_field(p, "name"),
+            p.get("cfg").and_then(Value::as_object),
+        )),
+
         other => Err(CoreError::value(format!(
             "unknown tofu-agent-core op: {other}"
         ))),
@@ -1636,6 +2276,146 @@ fn get_admission_mut<'a>(
         .ok_or_else(|| CoreError::runtime(format!("unknown Admission handle: {handle}")))
 }
 
+fn get_budget<'a>(
+    state: &'a RpcState,
+    p: &Map<String, Value>,
+) -> Result<&'a BudgetState, CoreError> {
+    let handle = u64_field(p, "handle", 0);
+    state
+        .budgets
+        .get(&handle)
+        .ok_or_else(|| CoreError::runtime(format!("unknown BudgetState handle: {handle}")))
+}
+
+fn get_budget_mut<'a>(
+    state: &'a mut RpcState,
+    p: &Map<String, Value>,
+) -> Result<&'a mut BudgetState, CoreError> {
+    let handle = u64_field(p, "handle", 0);
+    state
+        .budgets
+        .get_mut(&handle)
+        .ok_or_else(|| CoreError::runtime(format!("unknown BudgetState handle: {handle}")))
+}
+
+fn resolve_budget_snapshot(
+    state: &RpcState,
+    p: &Map<String, Value>,
+) -> Result<BudgetSnapshotInput, CoreError> {
+    if p.contains_key("handle") {
+        let bs = get_budget(state, p)?;
+        let active_opt = parse_active_tasks(p.get("active_tasks"));
+        Ok(bs.to_snapshot_input(active_opt.as_ref()))
+    } else {
+        BudgetSnapshotInput::from_json(p.get("budget").unwrap_or(&Value::Null))
+    }
+}
+
+fn get_task_runtime<'a>(
+    state: &'a RpcState,
+    p: &Map<String, Value>,
+) -> Result<&'a TaskRuntimeIndex, CoreError> {
+    let handle = u64_field(p, "handle", 0);
+    state
+        .task_runtimes
+        .get(&handle)
+        .ok_or_else(|| CoreError::runtime(format!("unknown TaskRuntime handle: {handle}")))
+}
+
+fn get_task_runtime_mut<'a>(
+    state: &'a mut RpcState,
+    p: &Map<String, Value>,
+) -> Result<&'a mut TaskRuntimeIndex, CoreError> {
+    let handle = u64_field(p, "handle", 0);
+    state
+        .task_runtimes
+        .get_mut(&handle)
+        .ok_or_else(|| CoreError::runtime(format!("unknown TaskRuntime handle: {handle}")))
+}
+
+fn get_push_hub<'a>(
+    state: &'a RpcState,
+    p: &Map<String, Value>,
+) -> Result<&'a PushHubState, CoreError> {
+    let handle = u64_field(p, "handle", 0);
+    state
+        .push_hubs
+        .get(&handle)
+        .ok_or_else(|| CoreError::runtime(format!("unknown PushHub handle: {handle}")))
+}
+
+fn get_push_hub_mut<'a>(
+    state: &'a mut RpcState,
+    p: &Map<String, Value>,
+) -> Result<&'a mut PushHubState, CoreError> {
+    let handle = u64_field(p, "handle", 0);
+    state
+        .push_hubs
+        .get_mut(&handle)
+        .ok_or_else(|| CoreError::runtime(format!("unknown PushHub handle: {handle}")))
+}
+
+fn get_front_door_mut<'a>(
+    state: &'a mut RpcState,
+    p: &Map<String, Value>,
+) -> Result<&'a mut FrontDoorState, CoreError> {
+    let handle = u64_field(p, "handle", 0);
+    state
+        .front_doors
+        .get_mut(&handle)
+        .ok_or_else(|| CoreError::runtime(format!("unknown FrontDoor handle: {handle}")))
+}
+
+fn get_push_bus<'a>(
+    state: &'a RpcState,
+    p: &Map<String, Value>,
+) -> Result<&'a PushBusState, CoreError> {
+    let handle = u64_field(p, "handle", 0);
+    state
+        .push_buses
+        .get(&handle)
+        .ok_or_else(|| CoreError::runtime(format!("unknown PushBus handle: {handle}")))
+}
+
+fn get_push_bus_mut<'a>(
+    state: &'a mut RpcState,
+    p: &Map<String, Value>,
+) -> Result<&'a mut PushBusState, CoreError> {
+    let handle = u64_field(p, "handle", 0);
+    state
+        .push_buses
+        .get_mut(&handle)
+        .ok_or_else(|| CoreError::runtime(format!("unknown PushBus handle: {handle}")))
+}
+
+fn get_worker_pool_mut<'a>(
+    state: &'a mut RpcState,
+    p: &Map<String, Value>,
+) -> Result<&'a mut WorkerPoolState, CoreError> {
+    let handle = u64_field(p, "handle", 0);
+    state
+        .worker_pools
+        .get_mut(&handle)
+        .ok_or_else(|| CoreError::runtime(format!("unknown WorkerPool handle: {handle}")))
+}
+
+fn get_terminal_delivery_mut<'a>(
+    state: &'a mut RpcState,
+    p: &Map<String, Value>,
+) -> Result<&'a mut TerminalDeliveryState, CoreError> {
+    let handle = u64_field(p, "handle", 0);
+    state
+        .terminal_deliveries
+        .get_mut(&handle)
+        .ok_or_else(|| CoreError::runtime(format!("unknown TerminalDelivery handle: {handle}")))
+}
+
+fn parse_u64_vec(val: Option<&Value>) -> Vec<u64> {
+    val.and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default()
+}
+
 fn parse_eviction_candidates(val: Option<&Value>) -> Vec<(String, bool, f64)> {
     val.and_then(Value::as_array)
         .map(|a| {
@@ -1689,5 +2469,380 @@ mod tests {
         assert_eq!(adv["changed"], json!(true));
         dispatch_op(&mut st, "session_drop", &json!({ "handle": handle })).unwrap();
         assert!(dispatch_op(&mut st, "session_state", &json!({ "handle": handle })).is_err());
+    }
+
+    #[test]
+    fn rpc_stateful_budget_task_runtime_push_worker_and_terminal_delivery() {
+        let mut st = RpcState::new();
+
+        // BudgetState lifecycle
+        let b = dispatch_op(
+            &mut st,
+            "budget_new",
+            &json!({
+                "root_id": "root-rpc",
+                "limits": {"max_tokens": 500, "max_tool_calls": 3, "deadline": null},
+                "root_user_id": 42,
+                "root_status": "running",
+            }),
+        )
+        .unwrap();
+        let bh = b["handle"].as_u64().unwrap();
+        let cons = dispatch_op(&mut st, "budget_consumption", &json!({ "handle": bh })).unwrap();
+        assert_eq!(cons["tokens"], json!(0));
+        let res = dispatch_op(
+            &mut st,
+            "budget_reserve_model",
+            &json!({
+                "handle": bh,
+                "task_id": "root-rpc",
+                "task_status": "running",
+                "input_tokens": 20,
+                "max_output_tokens": 50,
+                "minimum_output_tokens": 1,
+                "now_s": 1.0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["action"], json!("admit"));
+        let settled = dispatch_op(
+            &mut st,
+            "budget_settle_model",
+            &json!({
+                "handle": bh,
+                "ordinal": res["ordinal"],
+                "observed_tokens": 35,
+                "usage_complete": true,
+                "usage_is_none": false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(settled["new_task_actual"], json!(35));
+        dispatch_op(&mut st, "budget_drop", &json!({ "handle": bh })).unwrap();
+
+        // TaskRuntimeIndex lifecycle
+        let rt = dispatch_op(
+            &mut st,
+            "task_runtime_new",
+            &json!({
+                "kind": "chat",
+                "ttl": 60.0,
+                "max_tasks": 10,
+                "policy_task_capacity": 64,
+                "policy_event_capacity": 512,
+                "policy_replay_byte_capacity": 1048576,
+                "policy_event_max_bytes": 1048576,
+            }),
+        )
+        .unwrap();
+        let rth = rt["handle"].as_u64().unwrap();
+        let created = dispatch_op(
+            &mut st,
+            "task_runtime_prepare_create",
+            &json!({
+                "handle": rth,
+                "task_id": "t-1",
+                "owner_user_id": 7,
+                "request_id": "req-1",
+                "now": 100.0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(created["task_fields"]["status"], json!("pending"));
+        let fin = dispatch_op(
+            &mut st,
+            "task_runtime_plan_finish_begin",
+            &json!({
+                "handle": rth,
+                "task_exists": true,
+                "status": "running",
+                "abort_requested": false,
+                "has_envelope": false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(fin["claim"], json!(true));
+        assert_eq!(fin["requested_outcome"], json!("completed"));
+        dispatch_op(&mut st, "task_runtime_drop", &json!({ "handle": rth })).unwrap();
+
+        // PushHub + FrontDoor + PushBus
+        let ph = dispatch_op(&mut st, "push_hub_new", &json!({})).unwrap()["handle"]
+            .as_u64()
+            .unwrap();
+        dispatch_op(
+            &mut st,
+            "push_hub_register",
+            &json!({ "handle": ph, "client_id": 1, "user_id": 9 }),
+        )
+        .unwrap();
+        dispatch_op(
+            &mut st,
+            "push_hub_subscribe",
+            &json!({ "handle": ph, "client_id": 1, "user_id": 9, "channel": "chat", "task_id": "t1" }),
+        )
+        .unwrap();
+        let deliv = dispatch_op(
+            &mut st,
+            "push_hub_plan_delivery",
+            &json!({ "handle": ph, "frame": { "channel": "chat", "taskId": "t1", "_ownerUserId": "9" } }),
+        )
+        .unwrap();
+        assert_eq!(deliv["target_client_ids"], json!([1]));
+        dispatch_op(&mut st, "push_hub_drop", &json!({ "handle": ph })).unwrap();
+
+        let fdh = dispatch_op(&mut st, "front_door_new", &json!({ "capacity": 8 })).unwrap()
+            ["handle"]
+            .as_u64()
+            .unwrap();
+        let fd_op = dispatch_op(
+            &mut st,
+            "front_door_handle_op",
+            &json!({ "handle": fdh, "op": { "op": "heartbeat" }, "outbox_len": 0 }),
+        )
+        .unwrap();
+        assert_eq!(fd_op["action"], json!("heartbeat"));
+        dispatch_op(&mut st, "front_door_drop", &json!({ "handle": fdh })).unwrap();
+
+        let pbh = dispatch_op(&mut st, "push_bus_new", &json!({ "available": false })).unwrap()
+            ["handle"]
+            .as_u64()
+            .unwrap();
+        let pb_fail = dispatch_op(
+            &mut st,
+            "push_bus_mark_failed",
+            &json!({ "handle": pbh, "operation": "publish", "error_str": "down", "now": 50.0 }),
+        )
+        .unwrap();
+        assert_eq!(pb_fail["should_warn"], json!(true));
+        dispatch_op(&mut st, "push_bus_drop", &json!({ "handle": pbh })).unwrap();
+
+        // WorkerPool + TerminalDelivery + Group 6 stateless helpers
+        let wph = dispatch_op(&mut st, "worker_pool_new", &json!({ "idle_workers": 2 })).unwrap()
+            ["handle"]
+            .as_u64()
+            .unwrap();
+        dispatch_op(&mut st, "worker_pool_drop", &json!({ "handle": wph })).unwrap();
+
+        let tdh = dispatch_op(
+            &mut st,
+            "terminal_delivery_new",
+            &json!({
+                "task_id": "t-td",
+                "owner_user_id": 3,
+                "validate_bind": true,
+                "receiver_callable": true,
+                "already_bound": false,
+                "has_preparer": true,
+                "preparer_callable": true,
+            }),
+        )
+        .unwrap()["handle"]
+            .as_u64()
+            .unwrap();
+        let prep = dispatch_op(
+            &mut st,
+            "terminal_delivery_begin_prepare",
+            &json!({
+                "handle": tdh,
+                "actual_task_id": "t-td",
+                "actual_owner_user_id": 3,
+                "status": "done",
+                "content": "hello",
+                "content_epoch": 1,
+                "has_preparer": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(prep["action"], json!("prepare"));
+        let fin_p = dispatch_op(
+            &mut st,
+            "terminal_delivery_finish_prepare",
+            &json!({
+                "handle": tdh,
+                "succeeded": true,
+                "value": {"saved": true},
+                "identity": prep["identity"],
+            }),
+        )
+        .unwrap();
+        assert_eq!(fin_p["prepared"]["saved"], json!(true));
+        dispatch_op(&mut st, "terminal_delivery_drop", &json!({ "handle": tdh })).unwrap();
+
+        // Events / RunContract / Limits / DirectStream / FairLane poll / Profiles
+        let ev_sets = dispatch_op(&mut st, "events_bootstrap_sets", &json!({})).unwrap();
+        assert!(ev_sets["event_types"].as_array().unwrap().len() > 5);
+        let rc = dispatch_op(&mut st, "run_contract_constants", &json!({})).unwrap();
+        assert_eq!(
+            rc["AGENT_EVIDENCE_VERSION"],
+            json!("tofu.agent-runtime-evidence/v1")
+        );
+        let lim = dispatch_op(
+            &mut st,
+            "limits_evaluate_admit_tool",
+            &json!({
+                "limits": {"max_tokens": null, "max_tool_calls": 1, "deadline": null},
+                "admitted": 1,
+                "now_s": 1.0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(lim["admitted"], json!(false));
+        let ds = dispatch_op(
+            &mut st,
+            "direct_stream_format_chunk",
+            &json!({"completion_id": "c1", "model": "m1", "created": 10, "role": true}),
+        )
+        .unwrap();
+        assert!(ds.as_str().unwrap().starts_with("data: "));
+        let prof = dispatch_op(
+            &mut st,
+            "profiles_load_from_dir",
+            &json!({"profiles_dir": "/nonexistent-tofu-dir-test", "mode": "list"}),
+        )
+        .unwrap();
+        assert!(prof["profiles"]
+            .as_object()
+            .unwrap()
+            .contains_key("minimal"));
+    }
+
+    #[test]
+    fn rpc_group6_extensions_and_session_reconcile() {
+        let mut st = RpcState::new();
+
+        // Session batch reconcile & snapshots
+        let s1 = dispatch_op(
+            &mut st,
+            "session_new",
+            &json!({
+                "execution_id": "ex-over-1",
+                "kind": "chat",
+                "owner_user_id": 1,
+                "deadline_seconds": 5.0,
+                "now_monotonic": 10.0,
+            }),
+        )
+        .unwrap()["handle"]
+            .as_u64()
+            .unwrap();
+        let rec = dispatch_op(
+            &mut st,
+            "session_reconcile_overdue",
+            &json!({"handles": [s1], "now_monotonic": 20.0}),
+        )
+        .unwrap();
+        assert_eq!(rec["overdue"], json!(1));
+        assert_eq!(rec["cancelled_kinds"], json!(["chat"]));
+        let snaps = dispatch_op(
+            &mut st,
+            "session_active_snapshots",
+            &json!({"handles": [s1], "limit": 10, "now_monotonic": 20.0}),
+        )
+        .unwrap();
+        assert_eq!(snaps.as_array().unwrap().len(), 1);
+        dispatch_op(&mut st, "session_drop", &json!({"handle": s1})).unwrap();
+
+        // Archive / token count helpers
+        let gz = dispatch_op(
+            &mut st,
+            "archive_compute_gzip_limit",
+            &json!({"max_unpacked": 1000, "max_metadata": 200, "max_members": 4}),
+        )
+        .unwrap();
+        assert_eq!(gz, json!(1000 + 200 + (3 * 4 + 2) * 512 + 10240));
+        let enc = dispatch_op(
+            &mut st,
+            "token_count_resolve_encoding",
+            &json!({"encoding": "o200k_base", "encodings_spec": {"CL100K": 1, "O200K": 2}}),
+        )
+        .unwrap();
+        assert_eq!(enc, json!(2));
+        let chk = dispatch_op(
+            &mut st,
+            "token_count_check_status",
+            &json!({"status": 3, "status_spec": {"OK": 0, "INVALID": 3}}),
+        )
+        .unwrap();
+        assert_eq!(chk["ok"], json!(false));
+        assert_eq!(chk["error"], json!("native token count failed: INVALID"));
+
+        // Abort signal planning & sweep
+        let plan = dispatch_op(
+            &mut st,
+            "abort_signal_plan_plant",
+            &json!({"kind": "interrupt", "task_id": "t1", "user_id": 5, "distributed": true}),
+        )
+        .unwrap();
+        assert_eq!(plan["flag_kind"], json!("cmd-interrupt"));
+        let sweep = dispatch_op(
+            &mut st,
+            "abort_signal_evaluate_sweep",
+            &json!({
+                "kind": "interrupt",
+                "now": 100.0,
+                "entries": [
+                    {"task_id": "t1", "owner": 5, "flag_value": "5", "subprocess_pid": 999},
+                    {"task_id": "t2", "owner": 5, "flag_value": "99", "subprocess_pid": 888},
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(sweep["delete_keys"], json!(["t1"]));
+        assert_eq!(sweep["actions"].as_array().unwrap().len(), 1);
+
+        // FairLane compound worker_poll
+        let fl = dispatch_op(
+            &mut st,
+            "fair_lane_new",
+            &json!({"max_workers": 2, "queue_capacity": 0, "idle_seconds": 5.0}),
+        )
+        .unwrap()["handle"]
+            .as_u64()
+            .unwrap();
+        let sub = dispatch_op(
+            &mut st,
+            "fair_lane_submit",
+            &json!({"handle": fl, "job_id": "j1", "owner_key": "u1", "queued_at": 1.0, "resident_threads": 1}),
+        )
+        .unwrap();
+        assert_eq!(sub["publish"]["resident_threads"], json!(1));
+        let poll = dispatch_op(
+            &mut st,
+            "fair_lane_worker_poll",
+            &json!({"handle": fl, "resident_threads": 1, "after_timeout": false}),
+        )
+        .unwrap();
+        assert_eq!(poll["action"], json!("pop"));
+        assert_eq!(poll["job_id"], json!("j1"));
+        let wait_poll = dispatch_op(
+            &mut st,
+            "fair_lane_worker_poll",
+            &json!({"handle": fl, "resident_threads": 1, "after_timeout": false}),
+        )
+        .unwrap();
+        assert_eq!(wait_poll["action"], json!("wait"));
+        dispatch_op(&mut st, "fair_lane_drop", &json!({"handle": fl})).unwrap();
+
+        // Events evaluate violation & extract_types_and_assert
+        let warn = dispatch_op(
+            &mut st,
+            "events_evaluate_violation",
+            &json!({"event_type_repr": "'x'", "violations": ["bad"], "env_mode": "warn", "already_warned": false}),
+        )
+        .unwrap();
+        assert_eq!(warn["action"], json!("warn"));
+        let strict_err = dispatch_op(
+            &mut st,
+            "events_evaluate_violation",
+            &json!({"event_type_repr": "'x'", "violations": ["bad"], "env_mode": "strict"}),
+        )
+        .unwrap_err();
+        assert_eq!(strict_err.error_type, "EventContractError");
+        assert!(dispatch_op(
+            &mut st,
+            "events_extract_types_and_assert",
+            &json!({"events": [{"payload": {"type": "done"}}], "consumer": "test"}),
+        )
+        .is_ok());
     }
 }

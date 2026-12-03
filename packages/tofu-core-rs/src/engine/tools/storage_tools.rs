@@ -1732,3 +1732,203 @@ pub fn tool_list_artifacts(
         Err(err) => storage_err_run("list_artifacts", err),
     }
 }
+
+// ── Unified context ledger tools (`turn.ledger.*` / `turn.rule_board.*`) ────
+
+/// Hard per-call page ceiling for `recall_span`; mirrors the storage owner.
+pub const RECALL_PAGE_MAX_BYTES: usize = 16_384;
+
+pub fn tool_recall_span(
+    ctx: &StorageToolContext<'_>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
+    let Some(seq_start) = args
+        .get("seq_start")
+        .and_then(Value::as_u64)
+        .filter(|&value| value >= 1)
+    else {
+        return ToolRun::Finished {
+            output: "recall_span requires seq_start >= 1".to_owned(),
+            is_error: true,
+        };
+    };
+    let seq_end = args
+        .get("seq_end")
+        .and_then(Value::as_u64)
+        .unwrap_or(seq_start)
+        .max(seq_start)
+        .min(seq_start.saturating_add(19));
+    let frame_id = args
+        .get("child_frame_id")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let byte_offset = args.get("byte_offset").and_then(Value::as_u64).unwrap_or(0);
+    let keyword_filter = args
+        .get("keyword_filter")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.chars().count() <= 120);
+
+    let request = json!({
+        "owner_user_id": ctx.owner_user_id,
+        "conversation_id": ctx.conversation_id,
+        "frame_id": frame_id,
+        "seq_start": seq_start,
+        "seq_end": seq_end,
+        "byte_offset": byte_offset,
+        "keyword_filter": keyword_filter,
+    });
+    match ctx
+        .client
+        .query("turn.ledger.recall_span", request.as_object(), None, None)
+    {
+        Ok(reply) => {
+            let page = reply
+                .get("page_text")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| reply.to_string());
+            ToolRun::Finished {
+                output: page,
+                is_error: false,
+            }
+        }
+        Err(err) => storage_err_run("recall_span", err),
+    }
+}
+
+pub fn tool_rule_board(
+    ctx: &StorageToolContext<'_>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
+    let op = args.get("op").and_then(Value::as_str).unwrap_or("");
+    let key = args.get("key").and_then(Value::as_str).unwrap_or("").trim();
+    let key_ok = !key.is_empty()
+        && key.len() <= 64
+        && key.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+        });
+    if !key_ok || !matches!(op, "set" | "remove") {
+        return ToolRun::Finished {
+            output: "Invalid rule_board arguments: key must match ^[a-z0-9_.-]{1,64}$ and op must be set|remove".to_owned(),
+            is_error: true,
+        };
+    }
+    let value = if op == "set" {
+        let Some(value) = args
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        else {
+            return ToolRun::Finished {
+                output: "rule_board op='set' requires a non-empty value".to_owned(),
+                is_error: true,
+            };
+        };
+        let mut end = value.len().min(256);
+        while end > 0 && !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(value[..end].to_owned())
+    } else {
+        None
+    };
+
+    let command_id = ctx.cmd_id("rule_board");
+    let payload = json!({
+        "owner_user_id": ctx.owner_user_id,
+        "conversation_id": ctx.conversation_id,
+        "command_id": command_id.clone(),
+        "op": op,
+        "key": key,
+        "value": value,
+    });
+    match ctx.client.command(
+        "turn.rule_board.mutate",
+        payload.as_object(),
+        Some(&command_id),
+        None,
+    ) {
+        Ok(reply) => ToolRun::Finished {
+            output: format!("rule_board updated ({op} {key}): {reply}"),
+            is_error: false,
+        },
+        Err(err) => storage_err_run("rule_board", err),
+    }
+}
+
+/// Hidden compatibility shim for old sessions whose transcript still points at
+/// the retired `read_tool_artifact` tool. It is not advertised in `route_for_tool`
+/// or the schema map, but the dispatcher answers it instead of failing unknown.
+pub fn tool_read_tool_artifact_shim(
+    ctx: &StorageToolContext<'_>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
+    let retired_notice = "[Retired Tool] `read_tool_artifact` is retired; call `recall_span(seq_start=N, byte_offset=0)` instead.";
+    let Some(artifact_id) = args
+        .get("artifact_id")
+        .or_else(|| args.get("key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return ToolRun::Finished {
+            output: retired_notice.to_owned(),
+            is_error: false,
+        };
+    };
+    let storage_key = artifact_record_key(ctx, artifact_id);
+    let payload = json!({ "namespace": ARTIFACT_NAMESPACE, "key": storage_key });
+    match ctx
+        .client
+        .query("record.get", payload.as_object(), None, None)
+    {
+        Ok(row) if !row.is_null() => {
+            let value = row.get("value").unwrap_or(&Value::Null);
+            if let Some(content) = value.get("content").and_then(Value::as_str) {
+                let mut end = content.len().min(RECALL_PAGE_MAX_BYTES);
+                while end > 0 && !content.is_char_boundary(end) {
+                    end -= 1;
+                }
+                return ToolRun::Finished {
+                    output: format!(
+                        "{}\n[Deprecated: read_tool_artifact is retired; use recall_span(seq_start=N, byte_offset=0) for new ToolReceipts]",
+                        &content[..end]
+                    ),
+                    is_error: false,
+                };
+            }
+            ToolRun::Finished {
+                output: retired_notice.to_owned(),
+                is_error: false,
+            }
+        }
+        Ok(_) => ToolRun::Finished {
+            output: retired_notice.to_owned(),
+            is_error: false,
+        },
+        Err(err) => storage_err_run("read_tool_artifact", err),
+    }
+}

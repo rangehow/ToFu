@@ -15,16 +15,27 @@ pub(crate) mod sync_event_migration;
 #[path = "turn/sync_head_migration.rs"]
 pub(crate) mod sync_head_migration;
 
+#[allow(dead_code)] // consumed by the ledger operations landing next; every item is test-covered
+pub(crate) mod context_compiler;
 #[path = "conversation_diagnostic.rs"]
 pub(crate) mod diagnostic;
 pub(crate) mod dispatchable_index;
 pub(crate) mod event_retirement;
+#[allow(dead_code)] // consumed by the ledger operations landing next; every item is test-covered
+pub(crate) mod l1_skeleton;
 mod metadata_read;
 mod metadata_summary;
 pub(crate) mod model_context;
 pub(crate) mod projection_page;
+#[allow(dead_code)] // consumed by the ledger operations landing next; every item is test-covered
+pub(crate) mod reconcile_watermarks;
 mod recovery_index;
+#[allow(dead_code)] // consumed by the ledger operations landing next; every item is test-covered
+pub(crate) mod span_ledger;
 pub(crate) mod usage_projection;
+
+#[cfg(test)]
+mod context_ledger_tests;
 
 #[path = "turn/snapshot_phase.rs"]
 mod snapshot_phase;

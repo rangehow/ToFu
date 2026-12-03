@@ -1,0 +1,447 @@
+//! Deterministic L1 dehydration for spans and tool arguments.
+//!
+//! L1 must never split a UTF-8 scalar, never emit invalid JSON for tool
+//! arguments, and never lose the diagnostic conclusion of a failed tool run.
+//! Token accounting uses one calibrated CJK/ASCII rule shared by the compiler
+//! and the engine.
+
+use serde_json::{Map, Value};
+
+use super::span_ledger::{ReasoningBlock, SeqNo, SpanRecord, SpanRole, ToolCallSpec};
+
+pub const USER_ASSISTANT_STUB_THRESHOLD_BYTES: usize = 2048;
+pub const TOOL_RESULT_STUB_THRESHOLD_BYTES: usize = 768;
+pub const TOOL_ARGS_STUB_THRESHOLD_BYTES: usize = 1024;
+pub const DIAGNOSTICS_MAX_BYTES: usize = 1024;
+pub const RECALL_PAGE_MAX_BYTES: usize = 16_384;
+
+pub fn utf8_prefix_by_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut boundary = max_bytes;
+    while boundary > 0 && !s.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    &s[..boundary]
+}
+
+pub fn utf8_suffix_by_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut boundary = s.len() - max_bytes;
+    while boundary < s.len() && !s.is_char_boundary(boundary) {
+        boundary += 1;
+    }
+    &s[boundary..]
+}
+
+/// Deterministic CJK/ASCII calibrated estimate, identical to the engine's
+/// `engine/context.rs` accounting: four ASCII bytes or two CJK scalars per
+/// token, with a floor of one token for non-empty text.
+pub fn calibrated_token_count(text: &str) -> u32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut ascii_chars: u64 = 0;
+    let mut non_ascii_chars: u64 = 0;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_chars += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    let ascii_tok = ascii_chars.div_ceil(4);
+    let non_ascii_tok = (non_ascii_chars * 3).div_ceil(2);
+    (ascii_tok + non_ascii_tok).max(1).min(u32::MAX as u64) as u32
+}
+
+const PRESERVED_META_KEYS: &[&str] = &[
+    "path",
+    "file_path",
+    "filepath",
+    "target_file",
+    "old_path",
+    "new_path",
+    "command",
+    "cmd",
+    "target",
+    "url",
+    "query",
+    "symbol",
+    "cwd",
+];
+
+fn is_preserved_meta_key(key: &str) -> bool {
+    PRESERVED_META_KEYS
+        .iter()
+        .any(|&k| key.eq_ignore_ascii_case(k))
+}
+
+fn compact_json_value_recursive(val: &Value, seq_no: SeqNo, parent_key: Option<&str>) -> Value {
+    match val {
+        Value::String(s) => {
+            let keep_limit = if parent_key.is_some_and(is_preserved_meta_key) {
+                512
+            } else {
+                256
+            };
+            if s.len() <= keep_limit {
+                return Value::String(s.clone());
+            }
+            let head = utf8_prefix_by_bytes(s, 160);
+            let tail = utf8_suffix_by_bytes(s, 96);
+            let omitted = s.len().saturating_sub(head.len() + tail.len());
+            Value::String(format!(
+                "{head}\n...[L1 ArgStub: omitted {omitted} bytes | call recall_span(seq_start={seq_no}, seq_end={seq_no})]...\n{tail}"
+            ))
+        }
+        Value::Array(arr) => {
+            if arr.len() <= 8 {
+                Value::Array(
+                    arr.iter()
+                        .map(|v| compact_json_value_recursive(v, seq_no, None))
+                        .collect(),
+                )
+            } else {
+                let mut out = Vec::with_capacity(7);
+                for item in arr.iter().take(4) {
+                    out.push(compact_json_value_recursive(item, seq_no, None));
+                }
+                out.push(Value::String(format!(
+                    "...[L1 ArgStub: omitted {} items | recall_span(seq_start={seq_no}, seq_end={seq_no})]...",
+                    arr.len() - 6
+                )));
+                for item in arr.iter().skip(arr.len() - 2) {
+                    out.push(compact_json_value_recursive(item, seq_no, None));
+                }
+                Value::Array(out)
+            }
+        }
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                out.insert(
+                    k.clone(),
+                    compact_json_value_recursive(v, seq_no, Some(k.as_str())),
+                );
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Compacts oversized tool arguments into legal JSON that keeps paths,
+/// commands and other location keys legible.
+pub fn compact_tool_arguments_json(raw_json: &str, seq_no: SeqNo) -> String {
+    if raw_json.len() <= TOOL_ARGS_STUB_THRESHOLD_BYTES {
+        return raw_json.to_owned();
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw_json) {
+        let compacted = compact_json_value_recursive(&parsed, seq_no, None);
+        if let Ok(serialized) = serde_json::to_string(&compacted) {
+            if serialized.len() <= 1536 {
+                return serialized;
+            }
+            let mut minimal = Map::new();
+            if let Value::Object(orig_map) = &parsed {
+                for &meta_k in PRESERVED_META_KEYS {
+                    if let Some(s) = orig_map.get(meta_k).and_then(Value::as_str) {
+                        minimal.insert(
+                            meta_k.to_owned(),
+                            Value::String(utf8_prefix_by_bytes(s, 256).to_owned()),
+                        );
+                    }
+                }
+            }
+            minimal.insert(
+                "_l1_omitted_bytes".to_owned(),
+                Value::from(raw_json.len() as u64),
+            );
+            minimal.insert(
+                "_recall_hint".to_owned(),
+                Value::String(format!(
+                    "call recall_span(seq_start={seq_no}, seq_end={seq_no})"
+                )),
+            );
+            if let Ok(min_str) = serde_json::to_string(&Value::Object(minimal)) {
+                return min_str;
+            }
+        }
+    }
+    let head = utf8_prefix_by_bytes(raw_json, 200);
+    let tail = utf8_suffix_by_bytes(raw_json, 100);
+    serde_json::json!({
+        "_l1_truncated_raw_args": format!(
+            "{head}...[omitted {} bytes]...{tail}",
+            raw_json.len().saturating_sub(head.len() + tail.len())
+        ),
+        "_recall_hint": format!("call recall_span(seq_start={seq_no}, seq_end={seq_no})")
+    })
+    .to_string()
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    !needle_lower.is_empty()
+        && haystack.len() >= needle_lower.len()
+        && haystack
+            .as_bytes()
+            .windows(needle_lower.len())
+            .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+fn is_diagnostic_anchor_line(line: &str) -> bool {
+    const KEYWORDS: &[&[u8]] = &[
+        b"error",
+        b"panic",
+        b"traceback",
+        b"failed",
+        b"exception",
+        b"fatal",
+        b"segmentation fault",
+    ];
+    KEYWORDS.iter().any(|kw| contains_ascii_ci(line, kw))
+}
+
+/// Extracts diagnostic anchors with a `[-1, +3]` line window (adjacent
+/// windows merge) and always keeps the final two lines of a traceback.
+pub fn extract_error_diagnostics_window(content: &str, max_bytes: usize) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut raw_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut saw_traceback = false;
+
+    for (idx, &line) in lines.iter().enumerate() {
+        if is_diagnostic_anchor_line(line) {
+            raw_ranges.push((idx.saturating_sub(1), (idx + 3).min(lines.len() - 1)));
+        }
+        if contains_ascii_ci(line, b"traceback (most recent call last)") {
+            saw_traceback = true;
+            let mut scan = idx + 1;
+            let mut saw_frame = false;
+            let mut last_non_empty = idx;
+            while scan < lines.len() {
+                let trimmed = lines[scan].trim();
+                if trimmed.is_empty() && saw_frame {
+                    break;
+                }
+                if lines[scan].starts_with(' ') || lines[scan].starts_with('\t') {
+                    saw_frame = true;
+                }
+                if !trimmed.is_empty() {
+                    last_non_empty = scan;
+                    if saw_frame && !lines[scan].starts_with(' ') && !lines[scan].starts_with('\t')
+                    {
+                        break;
+                    }
+                }
+                scan += 1;
+            }
+            raw_ranges.push((last_non_empty.saturating_sub(1), last_non_empty));
+        }
+    }
+
+    if saw_traceback {
+        if let Some(last_idx) = lines.iter().rposition(|l| !l.trim().is_empty()) {
+            raw_ranges.push((last_idx.saturating_sub(1), last_idx));
+        }
+    }
+    if raw_ranges.is_empty() {
+        return String::new();
+    }
+
+    raw_ranges.sort_by_key(|&(s, _)| s);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_ranges.len());
+    for (s, e) in raw_ranges {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 + 1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    let mut out = String::with_capacity(max_bytes.min(1024));
+    for (bi, (start, end)) in merged.into_iter().enumerate() {
+        if bi > 0 {
+            out.push_str("  ...\n");
+        }
+        for (offset, line) in lines[start..=end].iter().enumerate() {
+            let line_no = start + offset;
+            let formatted = format!("L{}: {}\n", line_no + 1, utf8_prefix_by_bytes(line, 240));
+            if out.len() + formatted.len() > max_bytes {
+                let rem = max_bytes.saturating_sub(out.len());
+                out.push_str(utf8_prefix_by_bytes(&formatted, rem));
+                return out.trim_end().to_owned();
+            }
+            out.push_str(&formatted);
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+fn short_sha_hex(sha256_hash: &[u8; 32]) -> String {
+    let mut hex12 = String::with_capacity(12);
+    for byte in &sha256_hash[..6] {
+        use std::fmt::Write;
+        let _ = write!(hex12, "{byte:02x}");
+    }
+    hex12
+}
+
+/// Builds the deterministic L1 body for one span. Short bodies pass through
+/// unchanged; large ones keep a head, a tail, and (for failed tools) the
+/// diagnostic window plus a pagination receipt.
+pub fn build_l1_content_stub(
+    seq_no: SeqNo,
+    role: &SpanRole,
+    content_text: &str,
+    sha256_hash: &[u8; 32],
+) -> String {
+    match role {
+        SpanRole::User | SpanRole::Assistant | SpanRole::SubFrameReceipt { .. } => {
+            if content_text.len() <= USER_ASSISTANT_STUB_THRESHOLD_BYTES {
+                return content_text.to_owned();
+            }
+            let head = utf8_prefix_by_bytes(content_text, 1024);
+            let tail = utf8_suffix_by_bytes(content_text, 512);
+            let omitted = content_text.len().saturating_sub(head.len() + tail.len());
+            format!(
+                "{head}\n...[L1 Stub: omitted {omitted} bytes | seq={seq_no} | call recall_span(seq_start={seq_no}, seq_end={seq_no})]...\n{tail}"
+            )
+        }
+        SpanRole::ToolResult {
+            tool_name,
+            is_error,
+            ..
+        } => {
+            if content_text.len() <= TOOL_RESULT_STUB_THRESHOLD_BYTES {
+                return content_text.to_owned();
+            }
+            let lines: Vec<&str> = content_text.lines().collect();
+            let head_raw: String = lines
+                .iter()
+                .take(10)
+                .map(|l| utf8_prefix_by_bytes(l, 200))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let head = utf8_prefix_by_bytes(&head_raw, 600);
+            let tail_start = lines.len().saturating_sub(10);
+            let tail_raw: String = lines[tail_start..]
+                .iter()
+                .map(|l| utf8_prefix_by_bytes(l, 200))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let tail = utf8_suffix_by_bytes(&tail_raw, 600);
+
+            let status = if *is_error { "err" } else { "ok" };
+            let diag_section = if *is_error {
+                let diag = extract_error_diagnostics_window(content_text, DIAGNOSTICS_MAX_BYTES);
+                if diag.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n--- DIAGNOSTICS ---\n{diag}")
+                }
+            } else {
+                String::new()
+            };
+
+            format!(
+                "[ToolReceipt seq={seq_no} tool={tool_name} status={status} total_bytes={} sha256={}]\n--- HEAD ---\n{head}{diag_section}\n--- TAIL ---\n{tail}\n[EndReceipt: call recall_span(seq_start={seq_no}, seq_end={seq_no}, byte_offset=0) to paginate full output]",
+                content_text.len(),
+                short_sha_hex(sha256_hash)
+            )
+        }
+    }
+}
+
+/// Binds passive inverted-index evidence to a new user span. The bound text
+/// lives verbatim while the span is L0 and is dropped on L1.
+pub fn build_passive_recall_attachment(
+    recalled_candidates: &[SpanRecord],
+    max_recall_bytes: usize,
+) -> Option<String> {
+    if recalled_candidates.is_empty() || max_recall_bytes == 0 {
+        return None;
+    }
+    let mut body = String::with_capacity(max_recall_bytes.min(4096));
+    for item in recalled_candidates {
+        let snippet = utf8_prefix_by_bytes(item.content_text.trim(), 1200);
+        if snippet.is_empty() {
+            continue;
+        }
+        let entry = format!("[seq={}] {snippet}\n", item.seq_no);
+        if body.len() + entry.len() > max_recall_bytes {
+            break;
+        }
+        body.push_str(&entry);
+    }
+    if body.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "<recalled_archive_evidence note=\"Auto-retrieved verbatim excerpts from earlier archived turns in Tofu-DB\">\n{body}</recalled_archive_evidence>"
+        ))
+    }
+}
+
+/// Computes the L0 (verbatim, attachments and complete reasoning) and L1
+/// (stub, legal argument JSON, no reasoning) token costs for one span.
+pub fn compute_dual_span_token_costs(
+    content_text: &str,
+    l0_recalled_attachment: Option<&str>,
+    l1_stub_text: &str,
+    reasoning_blocks: &[ReasoningBlock],
+    tool_calls: &[ToolCallSpec],
+    mut count_fn: impl FnMut(&str) -> u32,
+) -> (u32, u32) {
+    let overhead = 6u32;
+    let raw_body = count_fn(content_text);
+    let attach_tok = l0_recalled_attachment.map(&mut count_fn).unwrap_or(0);
+    let l1_body = count_fn(l1_stub_text);
+
+    let mut reasoning_tok = 0u32;
+    for block in reasoning_blocks {
+        let text_tok = block.text.as_deref().map(&mut count_fn).unwrap_or(0);
+        let signature_tok = block
+            .signature
+            .as_deref()
+            .map(|value| (value.len() as u32) / 4 + 4)
+            .unwrap_or(0);
+        let redacted_tok = block
+            .redacted_data
+            .as_deref()
+            .map(|value| (value.len() as u32) / 4 + 4)
+            .unwrap_or(0);
+        reasoning_tok = reasoning_tok
+            .saturating_add(text_tok)
+            .saturating_add(signature_tok)
+            .saturating_add(redacted_tok);
+    }
+
+    let mut raw_tools = 0u32;
+    let mut l1_tools = 0u32;
+    for call in tool_calls {
+        let header = count_fn(&call.name).saturating_add(8);
+        raw_tools = raw_tools
+            .saturating_add(header)
+            .saturating_add(count_fn(&call.arguments_json));
+        l1_tools = l1_tools
+            .saturating_add(header)
+            .saturating_add(count_fn(&call.arguments_l1_json));
+    }
+
+    let raw_total = overhead
+        .saturating_add(raw_body)
+        .saturating_add(attach_tok)
+        .saturating_add(reasoning_tok)
+        .saturating_add(raw_tools);
+    let l1_total = overhead.saturating_add(l1_body).saturating_add(l1_tools);
+    (raw_total, l1_total)
+}

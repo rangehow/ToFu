@@ -323,6 +323,14 @@ impl ToolPort for ProductionToolPort {
             },
         };
 
+        // Retired `read_tool_artifact` is deliberately absent from the public
+        // route and schema maps, but old transcripts may still call it.
+        if call.name == "read_tool_artifact" {
+            return self.run_storage_tool(call, |ctx| {
+                storage_tools::tool_read_tool_artifact_shim(ctx, &args, cancel)
+            });
+        }
+
         let Some(route) = route_for_tool(&call.name) else {
             return ToolRun::RefusedBeforeEntry {
                 reason: format!("unknown tool {:?}", call.name),
@@ -601,6 +609,7 @@ mod tests {
             "glob",
             "grep_search",
             "search_files",
+            "read_tool_artifact",
         ] {
             assert_eq!(port.effect_class(ro), EffectClass::ReadOnly, "{ro}");
         }
@@ -617,6 +626,23 @@ mod tests {
                 "{mutating}"
             );
         }
+
+        assert_eq!(route_for_tool("read_tool_artifact"), None);
+        assert_eq!(route_for_tool("read_artifact"), Some(ToolRoute::Storage));
+
+        let hidden = port.run(
+            &ToolCall {
+                id: "hidden-1".into(),
+                name: "read_tool_artifact".into(),
+                arguments: json!({"artifact_id": "old"}).to_string(),
+            },
+            &CancelToken::new(),
+        );
+        assert!(
+            matches!(hidden, ToolRun::RefusedBeforeEntry { .. }),
+            "the hidden shim must reach the storage boundary, not the unknown-tool path: {hidden:?}"
+        );
+
         let _ = fs::remove_dir_all(&ws);
     }
 

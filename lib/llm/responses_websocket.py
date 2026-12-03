@@ -1,47 +1,16 @@
-"""Persistent sync WebSocket transport for Responses API turns.
-
-The normal agent worker is synchronous and keeps one thread for the whole
-tool loop.  A thread-local connection therefore gives consecutive rounds a
-real persistent Responses session without crossing event-loop or tenant
-boundaries.  Two routes use it: public Responses routes that opt in
-(``responses.transport=websocket``), and the ChatGPT Codex subscription
-backend, whose first-party client (Codex CLI) carries verified connection
-state across turns. Idle Codex sockets may be checked out by another worker
-thread. Active sockets remain exclusive to their task.
-
-Continuation follows Codex CLI's rule (``core/src/client.rs``
-``prepare_websocket_request``): when every non-input request field is
-unchanged and the new input is the previous input, then the previous
-response's output, then only application-authored items, the round sends
-``previous_response_id`` plus that delta.  Anything else resets the chain
-with the complete input.  With ``store=false`` the server keeps only the
-latest response in connection-local memory, so a refused continuation or the
-60-minute connection limit reconnects and resends the complete request once;
-the refusal precedes any output, so nothing is generated twice.
-
-Fallback: if the socket cannot open before ``response.create`` is sent, the
-same sealed request uses SSE and the task keeps SSE for its remaining rounds;
-a socket that fails after a send is retried by the caller, also on SSE.
-
-Entry points: :func:`stream_responses_websocket`,
-:func:`release_task_websockets` (task-lane teardown).
-"""
+"""Persistent sync WebSocket transport for Responses API turns (Rust-backed)."""
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 import json
-import re
 import threading
 import time
-from urllib.parse import urlsplit, urlunsplit
 
+from lib.llm._rust_bridge import call as _rust_call
 from lib.llm._sse_core import SSEAccumulator
 from lib.llm._transport import StreamProgress
-from lib.llm.stream_result import ProviderStreamState
-from lib.llm.request_prefix import compare_request_prefix
-from lib.llm.request_checkpoint import IdleRequestCheckpoints, request_checkpoint_key
-from lib.llm.sent_frame import sent_frame
 from lib.llm.llm_errors import (
     AbortedError,
     EndpointUnreachableError,
@@ -50,80 +19,42 @@ from lib.llm.llm_errors import (
     ProviderInputPolicyError,
     RetryableAPIError,
 )
+from lib.llm.request_checkpoint import IdleRequestCheckpoints, request_checkpoint_key
+from lib.llm.sent_frame import sent_frame
+from lib.llm.stream_result import ProviderStreamState
 from lib.log import get_logger
 
 logger = get_logger(__name__)
 
-#: Codex CLI's WebSocket handshake beta (openai/codex ``core/src/client.rs``).
 CODEX_WEBSOCKET_BETA = 'responses_websockets=2026-02-06'
-#: HTTP body/stream headers with no meaning on a WebSocket upgrade; the turn's
-#: sticky-routing token travels in ``client_metadata`` on this transport.
-_CODEX_HTTP_ONLY_HEADERS = frozenset({
-    'accept', 'content-encoding', 'content-length', 'content-type',
-    'openai-beta', 'x-codex-turn-state',
-})
-#: Request fields allowed to differ between a response and its continuation.
-_CONTINUATION_VARIABLE_FIELDS = frozenset({
-    'previous_response_id', 'stream', 'client_metadata', 'generate',
-})
-#: Application-authored items a continuation may append after the output.
-_APPLICATION_ITEM_TYPES = frozenset({
-    'function_call_output', 'custom_tool_call_output', 'tool_search_output',
-})
-_APPLICATION_ROLES = frozenset({'user', 'developer', 'system'})
-#: Codex WebSocket side-channel frames: transport metadata, never output.
-_CODEX_METADATA_EVENTS = frozenset({
-    'codex.rate_limits', 'codex.response.metadata',
-    'responsesapi.websocket_timing',
-})
-#: Server refusals that discard the connection-local chain before output.
 _CHAIN_RESET_CODES = frozenset({
     'previous_response_not_found', 'websocket_connection_limit_reached',
 })
-#: Full-frame reasons that mean the previous chain is gone: the complete input
-#: starts a new chain, so the frame is a reset rather than a plain full request.
-#: Only reasons this transport actually emits belong here. Server refusal codes
-#: (``_CHAIN_RESET_CODES``, ``previous_response_rejected``) are detection
-#: vocabulary: the refused chain is resent as ``provider_reconnect``.
 _RESET_FRAME_REASONS = frozenset({'provider_reconnect'})
-_PRE_OUTPUT_EVENTS = frozenset({
-    'response.created', 'response.in_progress', 'response.queued',
-    'response.metadata',
-})
+_POLL_SECONDS = 0.25
+_MAX_RETAINED_SESSIONS = 8
+_local = threading.local()
 
 
 class ResponsesWebSocketUnavailable(RuntimeError):
-    """The socket could not open before ``response.create`` was sent.
-
-    ``expected`` marks a route that has no socket path by design (desktop
-    relay, or a task already moved to SSE) rather than a connect failure.
-    """
-
     def __init__(self, message: str, *, expected: bool = False):
         super().__init__(message)
         self.expected = expected
 
 
 class _ChainReset(Exception):
-    """The server refused the socket chain before producing any output."""
+    pass
 
 
 @dataclass
 class _Session:
     connection: object
     previous_response_id: str = ''
-    #: Complete logical body of the response ``previous_response_id`` names.
     last_request: dict | None = None
-    #: That response's authoritative ``output`` items.
     last_output: list = field(default_factory=list)
     state_key: str = ''
     last_used: float = field(default_factory=time.monotonic)
     proxy: str | None = None
-
-
-_local = threading.local()
-_POLL_SECONDS = 0.25
-_MAX_RETAINED_SESSIONS = 8
 
 
 def _sessions() -> dict[str, _Session]:
@@ -135,7 +66,6 @@ def _sessions() -> dict[str, _Session]:
 
 
 def _disabled_tasks() -> set[str]:
-    """Tasks on this thread whose socket failed; they keep SSE until teardown."""
     disabled = getattr(_local, 'responses_ws_disabled', None)
     if disabled is None:
         disabled = set()
@@ -144,10 +74,7 @@ def _disabled_tasks() -> set[str]:
 
 
 def _ws_url(http_url: str) -> str:
-    parsed = urlsplit(http_url)
-    scheme = 'wss' if parsed.scheme == 'https' else 'ws'
-    return urlunsplit((scheme, parsed.netloc, parsed.path,
-                       parsed.query, parsed.fragment))
+    return _rust_call("ws_url", {"http_url": http_url})
 
 
 def _is_codex(plan) -> bool:
@@ -155,13 +82,8 @@ def _is_codex(plan) -> bool:
 
 
 def _handshake_headers(plan) -> dict:
-    headers = dict(plan.hdrs)
-    if not _is_codex(plan):
-        return headers
-    headers = {name: value for name, value in headers.items()
-               if str(name).lower() not in _CODEX_HTTP_ONLY_HEADERS}
-    headers['OpenAI-Beta'] = CODEX_WEBSOCKET_BETA
-    return headers
+    return _rust_call("ws_handshake_headers", {
+        "headers": dict(plan.hdrs), "is_codex": _is_codex(plan)})
 
 
 def _session_key(plan, handshake: dict, scope: str, owner_scope: str = '') -> str:
@@ -186,13 +108,23 @@ def _close_session(key: str, *, reason: str = '') -> None:
 _idle_checkpoints = IdleRequestCheckpoints[_Session](_MAX_RETAINED_SESSIONS, _disconnect)
 
 
+def _connection_open(connection) -> bool:
+    state = getattr(connection, 'state', None)
+    return state is None or getattr(state, 'name', '') == 'OPEN'
+
+
+def _prune_sessions() -> None:
+    sessions = _sessions()
+    while len(sessions) >= _MAX_RETAINED_SESSIONS:
+        oldest = min(sessions, key=lambda k: sessions[k].last_used)
+        _close_session(oldest, reason='thread-local LRU')
+
+
 def _take_codex_session(plan, key: str, conversation_key: str,
                         owner_scope: str) -> _Session | None:
     session = _idle_checkpoints.take(conversation_key)
     if session is None:
         return None
-    # Recheck egress policy at checkout. A previously direct route can now
-    # require desktop relay, or the network authority can pick another proxy.
     try:
         if (_connection_open(session.connection)
                 and session.proxy == _websocket_proxy(plan, owner_scope)):
@@ -207,15 +139,7 @@ def _take_codex_session(plan, key: str, conversation_key: str,
     return None
 
 
-def _prune_sessions() -> None:
-    sessions = _sessions()
-    while len(sessions) >= _MAX_RETAINED_SESSIONS:
-        oldest = min(sessions, key=lambda key: sessions[key].last_used)
-        _close_session(oldest, reason='thread-local LRU')
-
-
 def release_task_websockets(state_key: str) -> None:
-    """Close this thread's sockets for a finished task and clear its latch."""
     if not state_key:
         return
     for key, session in list(_sessions().items()):
@@ -225,12 +149,6 @@ def release_task_websockets(state_key: str) -> None:
 
 
 def _websocket_proxy(plan, owner_scope: str):
-    """The same egress decision the HTTP transport makes, as a ``proxy`` arg.
-
-    A desktop-relayed route has no socket path, so it keeps SSE. Subscription
-    hosts use the healthiest server route; only its connect is attempted, and
-    any failure leaves the full route race to the SSE transport.
-    """
     try:
         from lib.desktop import egress
     except ModuleNotFoundError:
@@ -242,8 +160,7 @@ def _websocket_proxy(plan, owner_scope: str):
             raise ResponsesWebSocketUnavailable(
                 f'egress route unavailable: {type(exc).__name__}') from exc
         if route != 'direct':
-            raise ResponsesWebSocketUnavailable(
-                'desktop egress route', expected=True)
+            raise ResponsesWebSocketUnavailable('desktop egress route', expected=True)
     from lib.proxy import network_route_candidates
     routes = network_route_candidates(
         plan.url, scope=getattr(plan, 'network_scope', None))
@@ -255,9 +172,8 @@ def _websocket_proxy(plan, owner_scope: str):
 def _open_session(plan, key: str, handshake: dict, owner_scope: str = '') -> _Session:
     try:
         from websockets.sync.client import ClientConnection, connect
-    except Exception as exc:  # pragma: no cover - dependency is installed
-        raise ResponsesWebSocketUnavailable(
-            f'websockets client unavailable: {exc}') from exc
+    except Exception as exc:  # pragma: no cover
+        raise ResponsesWebSocketUnavailable(f'websockets client unavailable: {exc}') from exc
     proxy = _websocket_proxy(plan, owner_scope)
     _prune_sessions()
     from lib.llm.request import require_physical_model_dispatch
@@ -266,147 +182,60 @@ def _open_session(plan, key: str, handshake: dict, owner_scope: str = '') -> _Se
     if getattr(plan, 'physical_model_dispatch_guard', None) is not None:
         class GuardedConnection(ClientConnection):
             def handshake(self, *args, **kwargs):
-                # connect has finished TCP/proxy/TLS setup. No authenticated
-                # Upgrade may borrow the earlier pre-connect check.
                 require_physical_model_dispatch(plan)
                 return super().handshake(*args, **kwargs)
-
         connection_options['create_connection'] = GuardedConnection
     try:
         connection = connect(
-            _ws_url(plan.url),
-            additional_headers=handshake,
-            open_timeout=10,
-            ping_interval=20,
-            ping_timeout=None,
-            max_size=None,
-            proxy=proxy,
-            # A socket is closed only when it is being discarded; waiting
-            # for the peer's closing acknowledgement (seconds through a
-            # proxy) would stall the turn that just finished.
-            close_timeout=0,
-            **connection_options,
-        )
+            _ws_url(plan.url), additional_headers=handshake, open_timeout=10,
+            ping_interval=20, ping_timeout=None, max_size=None, proxy=proxy,
+            close_timeout=0, **connection_options)
     except (AbortedError, ModelAdmissionRefused):
         raise
     except Exception as exc:
         raise ResponsesWebSocketUnavailable(str(exc)) from exc
-    session = _Session(connection=connection,
-                       state_key=plan.responses_state_key, proxy=proxy)
+    session = _Session(connection=connection, state_key=plan.responses_state_key, proxy=proxy)
     _sessions()[key] = session
     logger.debug('[ResponsesWS] opened state=%s url=%s',
                  plan.responses_state_key[:8], _ws_url(plan.url))
     return session
 
 
-def _connection_open(connection) -> bool:
-    state = getattr(connection, 'state', None)
-    return state is None or getattr(state, 'name', '') == 'OPEN'
-
-
-def _canonical(value) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True,
-                      separators=(',', ':'))
-
-
-def _output_signature(item) -> tuple:
-    """Model-visible identity of one output item, independent of id/status.
-
-    Tofu replays reasoning verbatim but rebuilds calls and messages from its
-    canonical history, so those compare by the fields the model sees.
-    """
-    if not isinstance(item, dict):
-        return ('invalid', _canonical(item))
-    kind = item.get('type')
-    if kind == 'reasoning':
-        return (kind, item.get('encrypted_content'),
-                _canonical(item.get('summary')))
-    if kind == 'function_call':
-        return (kind, item.get('call_id'), item.get('name'),
-                item.get('arguments'))
-    if kind == 'custom_tool_call':
-        return (kind, item.get('call_id'), item.get('name'),
-                item.get('input'))
-    if kind == 'message':
-        parts = tuple(
-            (part.get('type'), part.get('text', part.get('refusal')))
-            for part in item.get('content') or ()
-            if isinstance(part, dict))
-        return (kind, item.get('role'), item.get('phase'), parts)
-    return (kind, _canonical({name: value for name, value in item.items()
-                              if name not in ('id', 'status')}))
-
-
-def _is_application_item(item) -> bool:
-    if not isinstance(item, dict):
-        return False
-    if item.get('type') in _APPLICATION_ITEM_TYPES:
-        return True
-    return (item.get('type') == 'message'
-            and item.get('role') in _APPLICATION_ROLES)
-
-
 def _continuation_input(session: _Session, request: dict) -> tuple[list | None, str]:
-    """Return the admitted delta or the content-free reason for a full frame."""
-    previous = session.last_request if session.previous_response_id else None
-    comparison = compare_request_prefix(
-        previous, request, protocol='responses',
-        variable_fields=_CONTINUATION_VARIABLE_FIELDS)
-    if comparison.full_reason:
-        return None, comparison.full_reason
-    rest = comparison.suffix
-    produced = [_output_signature(item) for item in session.last_output]
-    replayed = [_output_signature(item) for item in rest[:len(produced)]]
-    if replayed != produced:
-        return None, 'previous_output_changed'
-    delta = rest[len(produced):]
-    if not delta:
-        return None, 'empty_delta'
-    if not all(_is_application_item(item) for item in delta):
-        return None, 'non_application_delta'
-    return delta, ''
+    prep = _rust_call("ws_prepare_request", {
+        "transport_body": request,
+        "previous_response_id": session.previous_response_id or "",
+        "last_request": session.last_request,
+        "last_output": session.last_output or [],
+        "force_full": False,
+        "is_codex": False,
+    })
+    return (prep["payload"]["input"], '') if prep["continuation"] else (None, prep["full_reason"])
 
 
-def _request_payload(plan, session: _Session, *,
-                     force_full: bool = False) -> tuple[dict, dict, str]:
-    """Return ``(response.create fields, complete logical request, full-frame reason)``."""
+def _prepare_ws_turn(plan, session: _Session, *, force_full: bool = False) -> dict:
     from lib.llm.request import transport_body
-
-    request = dict(transport_body(plan.body))
-    request.pop('stream', None)
-    request.pop('previous_response_id', None)
-    payload = dict(request)
-    delta, full_reason = ((None, 'provider_reconnect') if force_full
-                          else _continuation_input(session, request))
-    if delta is None:
-        payload['previous_response_id'] = None
-    else:
-        payload['previous_response_id'] = session.previous_response_id
-        payload['input'] = delta
-    if _is_codex(plan):
+    codex = _is_codex(plan)
+    turn_state_header, routing_state = '', ''
+    if codex:
         from lib.oauth.codex_turn_state import TURN_STATE_HEADER, turn_state
-        routing_state = turn_state(plan.responses_state_key)
-        if routing_state:
-            metadata = dict(payload.get('client_metadata') or {})
-            metadata[TURN_STATE_HEADER] = routing_state
-            payload['client_metadata'] = metadata
-    return payload, request, full_reason
+        turn_state_header = TURN_STATE_HEADER
+        routing_state = turn_state(plan.responses_state_key) or ''
+    return _rust_call("ws_prepare_request", {
+        "transport_body": dict(transport_body(plan.body)),
+        "previous_response_id": session.previous_response_id or "",
+        "last_request": session.last_request,
+        "last_output": session.last_output or [],
+        "force_full": bool(force_full),
+        "is_codex": codex,
+        "turn_state_header": turn_state_header,
+        "routing_state": routing_state,
+    })
 
 
-def _chain_reset_reason(event: dict, *, continuation: bool) -> str:
-    error = event.get('error')
-    if not isinstance(error, dict):
-        return ''
-    code = error.get('code')
-    if isinstance(code, str) and code in _CHAIN_RESET_CODES:
-        return code
-    # The ChatGPT Codex backend reports an unknown/evicted chain as
-    # ``invalid_request_error`` "Invalid `previous_response_id`." without a
-    # code; only a continuation can have caused it.
-    text = ' '.join(str(error.get(name) or '') for name in ('param', 'message'))
-    if continuation and 'previous_response_id' in text:
-        return 'previous_response_rejected'
-    return ''
+def _request_payload(plan, session: _Session, *, force_full: bool = False) -> tuple[dict, dict, str]:
+    prep = _prepare_ws_turn(plan, session, force_full=force_full)
+    return prep["payload"], prep["request"], prep["full_reason"]
 
 
 def _observe_codex_metadata(plan, event: dict, rate_limits: list) -> None:
@@ -424,12 +253,10 @@ def stream_responses_websocket(
         plan, *, on_thinking=None, on_content=None,
         on_tool_call_ready=None, abort_check=None, log_prefix='',
         on_first_byte_wait=None, on_stream_wait=None, owner_scope=''):
-    """Run one Responses turn on a task-local persistent WebSocket."""
     state_key = plan.responses_state_key
     disabled = _disabled_tasks()
     if state_key in disabled:
-        raise ResponsesWebSocketUnavailable(
-            'socket disabled for this task', expected=True)
+        raise ResponsesWebSocketUnavailable('socket disabled for this task', expected=True)
     handshake = _handshake_headers(plan)
     key = _session_key(plan, handshake, state_key, owner_scope)
     lineage = getattr(plan, 'responses_conversation_key', '')
@@ -445,35 +272,27 @@ def stream_responses_websocket(
     while True:
         session = _sessions().get(key)
         if session is not None and not _connection_open(session.connection):
-            # Closed by the server between rounds (idle, limit, prior error):
-            # nothing was sent on it, and its chain state is gone with it.
             _close_session(key, reason='closed by server')
             session = None
         reused_idle_socket = False
         if session is None:
             try:
                 if conversation_key and not force_full:
-                    session = _take_codex_session(
-                        plan, key, conversation_key, owner_scope)
+                    session = _take_codex_session(plan, key, conversation_key, owner_scope)
                     reused_idle_socket = session is not None
                 if session is None:
                     session = _open_session(plan, key, handshake, owner_scope)
             except ResponsesWebSocketUnavailable as exc:
                 if dispatched:
-                    # This plan was already dispatched once; a fresh attempt
-                    # (new admission) must decide its transport again.
                     raise RetryableAPIError(
                         f'Responses WebSocket reconnect failed: {exc}') from exc
                 disabled.add(state_key)
                 raise
-        payload, request, full_reason = _request_payload(
-            plan, session, force_full=force_full)
+        prep = _prepare_ws_turn(plan, session, force_full=force_full)
         try:
-            return _exchange(plan, key, session, payload, request,
-                             first_dispatch=not dispatched,
+            return _exchange(plan, key, session, prep, first_dispatch=not dispatched,
                              conversation_key=conversation_key,
-                             reused_idle_socket=reused_idle_socket,
-                             full_reason=full_reason, **callbacks)
+                             reused_idle_socket=reused_idle_socket, **callbacks)
         except ModelAdmissionRefused:
             if _sessions().get(key) is session:
                 _close_session(key, reason='dispatch authority refused')
@@ -491,78 +310,40 @@ def stream_responses_websocket(
 
 def _log_first_codex_frame(trace_id, receipt):
     from lib.llm.cache_exchange import loggable_cache_exchange
-    bounded = loggable_cache_exchange(receipt) or {}
+    b = loggable_cache_exchange(receipt) or {}
     logger.info(
         '[ResponsesWS] trace=%s idle_reuse=%s continuation=%s input_items=%s '
         'frame_kind=%s frame_sha256=%s frame_bytes=%s '
         'provider_input_tokens=%s provider_cached_tokens=%s full_reason=%s',
-        trace_id, bounded.get('reused_idle_connection'),
-        bounded.get('incremental'), bounded.get('sent_input_items'),
-        bounded.get('frame_kind'), bounded.get('frame_sha256'),
-        bounded.get('frame_bytes'), bounded.get('provider_input_tokens'),
-        bounded.get('provider_cached_tokens'),
-        bounded.get('full_reason') or '-')
+        trace_id, b.get('reused_idle_connection'), b.get('incremental'),
+        b.get('sent_input_items'), b.get('frame_kind'), b.get('frame_sha256'),
+        b.get('frame_bytes'), b.get('provider_input_tokens'),
+        b.get('provider_cached_tokens'), b.get('full_reason') or '-')
 
 
-def _loggable_provider_id(value) -> str:
-    """Accept only bounded, single-token provider correlation identifiers."""
-    if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', value):
-        return value
-    return '-'
-
-
-def _feed_response_event(acc, message, event, frame, previous_response_id):
-    try:
-        return acc.feed_payload(message, count_event=True)
-    except ProviderInputPolicyError:
-        response = event.get('response')
-        response = response if isinstance(response, dict) else {}
-        logger.warning(
-            '%s [ResponsesWS] input policy rejection trace=%s '
-            'frame_kind=%s frame_reason=%s frame_sha256=%s frame_bytes=%s '
-            'logical_items=%s sent_items=%s previous_response_id=%s '
-            'response_id=%s provider_request_id=%s',
-            acc.log_prefix, acc.trace_id, frame.kind, frame.reason or '-',
-            frame.sha256, frame.byte_length, frame.logical_items, frame.sent_items,
-            _loggable_provider_id(previous_response_id),
-            _loggable_provider_id(response.get('id')),
-            _loggable_provider_id(event.get('request_id')))
-        raise
-
-
-def _exchange(plan, key, session, payload, request, *, first_dispatch,
-              conversation_key, reused_idle_socket, full_reason, on_thinking,
-              on_content, on_tool_call_ready, abort_check, log_prefix,
-              on_first_byte_wait, on_stream_wait):
-    """Send one ``response.create`` and stream it to a verified result."""
-    continuation = payload.get('previous_response_id') is not None
+def _exchange(plan, key, session, prep, *, first_dispatch, conversation_key,
+              reused_idle_socket, on_thinking, on_content, on_tool_call_ready,
+              abort_check, log_prefix, on_first_byte_wait, on_stream_wait):
+    payload, request = prep["payload"], prep["request"]
+    full_reason, continuation = prep["full_reason"], bool(prep["continuation"])
+    sent_items = int(prep["sent_items"])
     codex = _is_codex(plan)
     rate_limits: list = []
     output_started = False
     observe_first_frame = conversation_key and (reused_idle_socket or session.last_request is None)
     try:
-        # Once send() is attempted, delivery is ambiguous on failure. Never
-        # replay the same response.create on SSE inside this attempt.
-        frame = json.dumps({'type': 'response.create', **payload},
-                           ensure_ascii=False, separators=(',', ':'))
+        frame = prep["frame_json"]
         from lib.llm.request import mark_model_request_dispatched, require_physical_model_dispatch
         if first_dispatch:
             mark_model_request_dispatched(plan)
         require_physical_model_dispatch(plan)
-        if continuation:
-            frame_kind, frame_reason = 'incremental', ''
-        elif full_reason in _RESET_FRAME_REASONS:
-            frame_kind, frame_reason = 'reset', full_reason
-        else:
-            frame_kind, frame_reason = 'full', full_reason
         frame_evidence = sent_frame(
-            plan.body, frame, transport='websocket', kind=frame_kind,
-            reason=frame_reason, sent_items=len(payload['input']))
+            plan.body, frame, transport='websocket', kind=prep["frame_kind"],
+            reason=prep["frame_reason"], sent_items=sent_items)
         session.connection.send(frame)
         session.last_used = time.monotonic()
         import lib.llm._transport as _tp
-        progress = StreamProgress(
-            0, started_at=plan.t0, on_tool_call_open=on_stream_wait)
+        progress = StreamProgress(0, started_at=plan.t0, on_tool_call_open=on_stream_wait)
         progress.mark_response_headers()
         acc = SSEAccumulator(
             plan.body, plan.trace_id, plan.raw_dumper, plan.wire_translator,
@@ -586,20 +367,14 @@ def _exchange(plan, key, session, payload, request, *, first_dispatch,
             if abort_check and abort_check():
                 acc.mark_aborted()
                 _close_session(key, reason='user abort')
-                raise AbortedError(
-                    f'User aborted while waiting on {plan.url}', url=plan.url)
+                raise AbortedError(f'User aborted while waiting on {plan.url}', url=plan.url)
             try:
-                remaining = progress.transport_remaining_seconds(
-                    idle_timeout, now)
-                silence_left = progress.transport_remaining_seconds(
-                    silence_deadline, now)
-                if silence_left is not None:
-                    remaining = (silence_left if remaining is None
-                                 else min(remaining, silence_left))
-                poll_seconds = (
-                    _POLL_SECONDS if remaining is None
-                    else max(0.01, min(_POLL_SECONDS, remaining)))
-                message = session.connection.recv(timeout=poll_seconds)
+                rem = progress.transport_remaining_seconds(idle_timeout, now)
+                sil = progress.transport_remaining_seconds(silence_deadline, now)
+                if sil is not None:
+                    rem = sil if rem is None else min(rem, sil)
+                poll = _POLL_SECONDS if rem is None else max(0.01, min(_POLL_SECONDS, rem))
+                message = session.connection.recv(timeout=poll)
             except TimeoutError:
                 now = time.monotonic()
                 if progress.transport_timed_out(idle_timeout, now):
@@ -608,120 +383,104 @@ def _exchange(plan, key, session, payload, request, *, first_dispatch,
                 if progress.transport_timed_out(silence_deadline, now):
                     _close_session(key, reason='silent stream deadline')
                     raise _tp.silent_stream_timeout_error(base_url=plan.url)
-                heartbeat = _tp.IDLE_HEARTBEAT_S
-                beat_due = heartbeat > 0 and now - last_beat >= heartbeat
-                if beat_due:
+                hb = _tp.IDLE_HEARTBEAT_S
+                if hb > 0 and now - last_beat >= hb:
                     last_beat = now
-                if on_first_byte_wait is not None and beat_due:
-                    try:
-                        on_first_byte_wait(
-                            progress.transport_idle_seconds(now))
-                    except Exception as exc:
-                        logger.debug('%s ResponsesWS wait callback failed: %s',
-                                     log_prefix, exc)
-                if on_stream_wait is not None and beat_due:
-                    try:
-                        on_stream_wait(progress.wait_status(now))
-                    except Exception as exc:
-                        logger.debug('%s ResponsesWS progress callback failed: %s',
-                                     log_prefix, exc)
+                    for cb, arg_fn, tag in (
+                        (on_first_byte_wait, lambda: progress.transport_idle_seconds(now), 'wait'),
+                        (on_stream_wait, lambda: progress.wait_status(now), 'progress'),
+                    ):
+                        if cb is not None:
+                            try:
+                                cb(arg_fn())
+                            except Exception as exc:
+                                logger.debug('%s ResponsesWS %s callback failed: %s', log_prefix, tag, exc)
                 continue
             if message is None:
                 raise RetryableAPIError('Responses WebSocket closed')
-            if isinstance(message, bytes):
-                progress.mark_transport_bytes(len(message))
-                try:
-                    message = message.decode('utf-8', errors='strict')
-                except UnicodeDecodeError as exc:
-                    acc.record_malformed_frames(
-                        1,
-                        (f'invalid_utf8: websocket event '
-                         f'error={type(exc).__name__}',),
-                    )
-                    _close_session(key, reason='invalid UTF-8')
-                    break
-            else:
-                progress.mark_transport_bytes(
-                    len(str(message).encode('utf-8')))
-            try:
-                event = json.loads(message)
-            except (TypeError, json.JSONDecodeError) as exc:
-                acc.record_malformed_frames(
-                    1,
-                    (f'invalid_json: websocket event '
-                     f'error={type(exc).__name__}',),
-                )
-                _close_session(key, reason='invalid JSON')
+            cls = _rust_call("ws_classify_event", {
+                "raw_text": message if isinstance(message, str) else None,
+                "raw_bytes_b64": base64.b64encode(message).decode('ascii') if isinstance(message, bytes) else None,
+                "codex": codex,
+                "continuation": continuation,
+                "output_started": output_started,
+            })
+            if cls.get("byte_count"):
+                progress.mark_transport_bytes(int(cls["byte_count"]))
+            action = cls["action"]
+            if action == "malformed":
+                acc.record_malformed_frames(1, (cls["malformed_diagnostic"],))
+                _close_session(key, reason=cls["close_reason"])
                 break
-            if not isinstance(event, dict):
-                acc.record_malformed_frames(
-                    1,
-                    ('invalid_shape: websocket event must be an object',),
-                )
-                _close_session(key, reason='invalid event shape')
-                break
-            event_type = event.get('type')
-            if codex and event_type in _CODEX_METADATA_EVENTS:
-                _observe_codex_metadata(plan, event, rate_limits)
+            if action == "codex_metadata":
+                _observe_codex_metadata(plan, cls["event"], rate_limits)
                 continue
-            if event_type == 'error' and not output_started:
-                reason = _chain_reset_reason(event, continuation=continuation)
-                if reason:
-                    raise _ChainReset(reason)
-            if event_type not in _PRE_OUTPUT_EVENTS:
-                output_started = True
-            if _feed_response_event(acc, message, event, frame_evidence,
-                                    payload.get('previous_response_id')):
-                break
+            if action == "chain_reset":
+                raise _ChainReset(cls["reset_reason"])
+            output_started = bool(cls["output_started"])
+            try:
+                if acc.feed_payload(cls["message"], count_event=True):
+                    break
+            except ProviderInputPolicyError:
+                prev_id = payload.get('previous_response_id')
+                prev_log = prev_id if isinstance(prev_id, str) and 1 <= len(prev_id) <= 128 and prev_id.replace('_', '').replace('-', '').isalnum() else '-'
+                logger.warning(
+                    '%s [ResponsesWS] input policy rejection trace=%s '
+                    'frame_kind=%s frame_reason=%s frame_sha256=%s frame_bytes=%s '
+                    'logical_items=%s sent_items=%s previous_response_id=%s '
+                    'response_id=%s provider_request_id=%s',
+                    acc.log_prefix, acc.trace_id, frame_evidence.kind,
+                    frame_evidence.reason or '-', frame_evidence.sha256,
+                    frame_evidence.byte_length, frame_evidence.logical_items,
+                    frame_evidence.sent_items, prev_log,
+                    cls["response_id_loggable"], cls["request_id_loggable"])
+                raise
 
         acc.fire_final_tool_callback()
         result = acc.finalize(websocket_frame={
-            'sent_items': len(payload['input']),
-            'incremental': continuation,
+            'sent_items': sent_items, 'incremental': continuation,
             'full_reason': full_reason,
             'reused_connection': session.last_request is not None,
             'reused_idle_connection': reused_idle_socket,
         })
-        if result.state is ProviderStreamState.PREMATURE_CLOSE:
-            usage = dict(result.usage)
-            usage['_failure_stage'] = 'midstream_close'
-            result = result.with_usage(usage)
         _msg, finish, usage = result
+        translator = plan.wire_translator
+        response_id = str(getattr(translator, 'response_id', '') or '')
+        fin_plan = _rust_call("ws_finalize_turn", {
+            "sent_items": sent_items, "continuation": continuation,
+            "full_reason": full_reason,
+            "reused_connection": session.last_request is not None,
+            "reused_idle_connection": reused_idle_socket,
+            "result_state": result.state.value,
+            "is_verified_complete": bool(result.is_verified_complete),
+            "finish_reason": str(finish or ''),
+            "program_pending": bool(isinstance(usage, dict) and usage.get('_program_pending')),
+            "response_id": response_id,
+            "conversation_key": conversation_key,
+        })
+        if fin_plan.get("set_failure_stage"):
+            u = dict(result.usage)
+            u['_failure_stage'] = fin_plan["set_failure_stage"]
+            result = result.with_usage(u)
+            _msg, finish, usage = result
         from lib.llm.cache_exchange import CACHE_EXCHANGE_KEY
         if observe_first_frame and (receipt := usage.get(CACHE_EXCHANGE_KEY)):
             _log_first_codex_frame(plan.trace_id, receipt)
-        if not result.is_verified_complete:
-            # An interrupted/malformed response is not a state checkpoint.
-            # In particular, a compatibility finish_reason of ``tool_calls``
-            # must not keep a socket alive or advance its continuation state
-            # after terminal provider evidence was missing.
-            _close_session(key, reason=f'unverified {result.state.value}')
-        else:
-            translator = plan.wire_translator
-            response_id = str(getattr(translator, 'response_id', '') or '')
-            if not response_id:
-                _close_session(key, reason='missing response id')
-            else:
-                session.previous_response_id = response_id
-                session.last_request = request
-                session.last_output = list(
-                    getattr(translator, 'response_output', None) or [])
-                session.last_used = time.monotonic()
-            if (finish != 'tool_calls'
-                    and not (isinstance(usage, dict)
-                             and usage.get('_program_pending'))):
-                if conversation_key and response_id and finish == 'stop':
-                    _idle_checkpoints.park(conversation_key, _sessions().pop(key))
-                else:
-                    _close_session(key, reason='terminal assistant response')
+        if fin_plan["update_continuation"]:
+            session.previous_response_id = response_id
+            session.last_request = request
+            session.last_output = list(getattr(translator, 'response_output', None) or [])
+            session.last_used = time.monotonic()
+        if fin_plan["session_action"] == "park":
+            _idle_checkpoints.park(conversation_key, _sessions().pop(key))
+        elif fin_plan["session_action"] == "close":
+            _close_session(key, reason=fin_plan.get("close_reason") or '')
         if rate_limits:
             from lib.oauth.account_dispatch import current_account_dispatch
             from lib.subscription_quota import (
-                codex_rate_limit_event_headers, record_codex_quota,
-                scoped_quota_cache_key)
+                codex_rate_limit_event_headers, record_codex_quota, scoped_quota_cache_key)
             result = result.with_usage(record_codex_quota(
-                codex_rate_limit_event_headers(rate_limits[0]),
-                dict(result.usage),
+                codex_rate_limit_event_headers(rate_limits[0]), dict(result.usage),
                 cache_key=scoped_quota_cache_key('oauth_codex', current_account_dispatch()),
                 source='websocket_event'))
         return result
@@ -731,10 +490,8 @@ def _exchange(plan, key, session, payload, request, *, first_dispatch,
         _close_session(key, reason='stream failure')
         if isinstance(exc, (EndpointUnreachableError, *PROVIDER_RESPONSE_ERRORS)):
             raise
-        # The socket broke after a send: later rounds of this task use SSE.
         _disabled_tasks().add(plan.responses_state_key)
-        raise RetryableAPIError(
-            f'Responses WebSocket failed: {exc}') from exc
+        raise RetryableAPIError(f'Responses WebSocket failed: {exc}') from exc
 
 
 __all__ = [

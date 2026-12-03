@@ -13,7 +13,7 @@ use crate::longform::{
 };
 use crate::research::{
     contracts, decisions, discovery_lit, execution_observation, observation_audit, program,
-    quality_eval, records_action, science_reduction,
+    quality_eval, records_action, science_reduction, survey,
 };
 
 #[derive(Default)]
@@ -667,6 +667,38 @@ fn dispatch_research_op(state: &mut RpcState, op: &str, p: &Value) -> ResearchRe
             let h = req_handle(p, "handle")?;
             Ok(json!(state.discovery_states.remove(&h).is_some()))
         }
+        // ── hierarchical survey planner (pure; dispatch/cache stay in Python) ──
+        "research_survey_plan_batches" => Ok(json!(survey::plan_batches(&vec_val(
+            p, "prepared"
+        )))),
+        "research_survey_map_summary" => {
+            survey::map_summary(&vec_val(p, "papers"), val(p, "result"))
+        }
+        "research_survey_reduce_groups" => {
+            Ok(survey::reduce_groups(&vec_val(p, "summaries")))
+        }
+        "research_survey_reduce_summary" => Ok(survey::reduce_summary(
+            &vec_val(p, "group"),
+            val(p, "result"),
+        )),
+        "research_survey_finalize" => {
+            let (survey_md, gap_map) = survey::finalize(
+                val(p, "final_result"),
+                &vec_val(p, "matrix"),
+                &vec_val(p, "summaries"),
+            );
+            Ok(json!([survey_md, gap_map]))
+        }
+        "research_survey_request" => survey::request(
+            val(p, "identity"),
+            str_or(p, "phase", ""),
+            val(p, "payload"),
+            opt_usize(p, "context_chars").unwrap_or(0),
+        ),
+        "research_survey_restore_usage" => survey::restore_usage(val(p, "saved")),
+        "research_survey_ledger_identity_digest" => Ok(json!(
+            survey::ledger_identity_digest(val(p, "identity"))
+        )),
         "research_suggest_capabilities" => {
             Ok(json!(discovery_lit::suggest_capabilities(val(p, "row"))))
         }

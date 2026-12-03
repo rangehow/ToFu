@@ -73,7 +73,17 @@ pub fn fidelity_constants() -> Value {
         "translation_tolerances": Value::Object(default_translation_tolerances()),
         "check_names": CHECK_NAMES,
         "translation_check_names": TRANSLATION_CHECK_NAMES,
+        "translation_statuses": TRANSLATION_STATUSES,
+        "gate_mode": "translation",
+        "default_declared_fonts": {
+            "latin": ["DejaVu Sans", "DejaVu Serif", "DejaVu Sans Mono", "Lato"],
+            "cjk": ["Noto Sans SC", "DejaVu Sans"],
+        },
     })
+}
+
+pub fn pdf_fidelity_constants() -> Value {
+    fidelity_constants()
 }
 
 fn cjk_re() -> &'static Regex {
@@ -1972,6 +1982,148 @@ pub fn build_translation_page_evidence(
     })
 }
 
+/// Format unsupported-page diagnostics for `TranslationPipelineError`
+/// (`lib/paper/builds/pdf_translation.py:139-145`).
+pub fn format_unsupported_pages_error(unsupported_pages: &[Value]) -> String {
+    let pages: Vec<String> = unsupported_pages
+        .iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let page_no = obj.get("page_number").and_then(Value::as_i64)? + 1;
+            let reason = obj.get("reason").and_then(Value::as_str).unwrap_or("");
+            Some(format!("{page_no} ({reason})"))
+        })
+        .collect();
+    format!(
+        "source has pages without a usable text layer: {}",
+        pages.join(", ")
+    )
+}
+
+/// Deterministic fake translator transforms used by the CLI acceptance runner
+/// (`lib/paper/builds/pdf_translation.py:_fake_translator`).
+pub fn pdf_translation_fake_transform(
+    name: &str,
+    prompt: &str,
+    call_index: usize,
+) -> PaperResult<String> {
+    match name {
+        "identity" => extract_prompt_source(prompt),
+        "upper" => Ok(extract_prompt_source(prompt)?.to_uppercase()),
+        "overlong" => {
+            let src = extract_prompt_source(prompt)?;
+            Ok(format!("{src} ").repeat(6))
+        }
+        "raise-first" => {
+            if call_index == 0 {
+                return Err(PaperError::runtime_error("injected translator failure"));
+            }
+            Ok(extract_prompt_source(prompt)?.to_uppercase())
+        }
+        other => Err(PaperError::value_error(format!(
+            "unknown fake translator '{other}'"
+        ))),
+    }
+}
+
+/// Normalize a raw PyMuPDF `page.get_text('dict')` + extracted table payloads
+/// into `{width, height, raw_blocks, raw_tables}` (`pdf_fidelity.py:_extract_page_payload`).
+pub fn normalize_raw_pdf_page_dict(
+    width: f64,
+    height: f64,
+    raw_text_dict: &Value,
+    raw_tables_in: &[Value],
+) -> Value {
+    let mut raw_tables: Vec<Value> = Vec::with_capacity(raw_tables_in.len());
+    for tbl in raw_tables_in {
+        let Some(to) = tbl.as_object() else {
+            continue;
+        };
+        let bbox: Vec<f64> = to
+            .get("bbox")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect())
+            .unwrap_or_default();
+        let text = if let Some(t) = to.get("text").and_then(Value::as_str) {
+            t.to_string()
+        } else if let Some(rows) = to.get("rows").and_then(Value::as_array) {
+            rows.iter()
+                .filter_map(Value::as_array)
+                .map(|row| {
+                    row.iter()
+                        .map(|cell| cell.as_str().unwrap_or(""))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            String::new()
+        };
+        raw_tables.push(json!({"bbox": bbox, "text": text}));
+    }
+
+    let mut raw_blocks: Vec<Value> = Vec::new();
+    let blocks_arr = raw_text_dict
+        .get("blocks")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    for raw in blocks_arr {
+        let Some(ro) = raw.as_object() else {
+            continue;
+        };
+        let bbox: Vec<f64> = ro
+            .get("bbox")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect())
+            .unwrap_or_default();
+        let block_type = ro.get("type").and_then(Value::as_i64).unwrap_or(0);
+        if block_type == 1 {
+            raw_blocks.push(json!({"type": 1, "bbox": bbox}));
+            continue;
+        }
+        let mut lines: Vec<Value> = Vec::new();
+        if let Some(raw_lines) = ro.get("lines").and_then(Value::as_array) {
+            for line in raw_lines {
+                let Some(lo) = line.as_object() else {
+                    continue;
+                };
+                let lbbox: Vec<f64> = lo
+                    .get("bbox")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect())
+                    .unwrap_or_default();
+                let spans: Vec<Value> = lo
+                    .get("spans")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_object)
+                            .map(|so| {
+                                json!({
+                                    "text": so.get("text").and_then(Value::as_str).unwrap_or(""),
+                                    "font": so.get("font").and_then(Value::as_str).unwrap_or(""),
+                                    "size": so.get("size").and_then(Value::as_f64).unwrap_or(0.0),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                lines.push(json!({"bbox": lbbox, "spans": spans}));
+            }
+        }
+        raw_blocks.push(json!({"type": block_type, "bbox": bbox, "lines": lines}));
+    }
+
+    json!({
+        "width": width,
+        "height": height,
+        "raw_blocks": raw_blocks,
+        "raw_tables": raw_tables,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2011,5 +2163,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report["ok"], Value::Bool(true));
+    }
+
+    #[test]
+    fn pdf_translation_and_raw_page_helpers_work() {
+        let msg = format_unsupported_pages_error(&[
+            json!({"page_number": 0, "reason": "scanned"}),
+            json!({"page_number": 2, "reason": "empty"}),
+        ]);
+        assert_eq!(
+            msg,
+            "source has pages without a usable text layer: 1 (scanned), 3 (empty)"
+        );
+        let prompt = "Translate:\n<source_text>\nHello world\n</source_text>";
+        assert_eq!(
+            pdf_translation_fake_transform("upper", prompt, 0).unwrap(),
+            "HELLO WORLD"
+        );
+        assert!(pdf_translation_fake_transform("raise-first", prompt, 0).is_err());
+        assert_eq!(
+            pdf_translation_fake_transform("raise-first", prompt, 1).unwrap(),
+            "HELLO WORLD"
+        );
+        let norm = normalize_raw_pdf_page_dict(
+            612.0,
+            792.0,
+            &json!({"blocks": [{"type": 1, "bbox": [0, 0, 10, 10]}]}),
+            &[json!({"bbox": [1, 2, 3, 4], "rows": [["a", null], ["b", "c"]]})],
+        );
+        assert_eq!(norm["raw_blocks"][0]["type"], 1);
+        assert_eq!(norm["raw_tables"][0]["text"], "a  b c");
     }
 }

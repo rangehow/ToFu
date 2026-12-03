@@ -377,6 +377,120 @@ pub fn apply_slot_error(inp: &SlotErrorInput) -> Value {
     })
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SlotNormalizeInitInput {
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub logical_model: String,
+    #[serde(default)]
+    pub context_window: Value,
+    #[serde(default)]
+    pub thinking_format: String,
+    #[serde(default)]
+    pub plugin_thinking_formats: Vec<String>,
+    #[serde(default = "default_rpm_limit")]
+    pub rpm_limit: f64,
+    #[serde(default)]
+    pub rpm_limit_max: f64,
+}
+
+fn default_rpm_limit() -> f64 {
+    60.0
+}
+
+pub fn normalize_init(inp: &SlotNormalizeInitInput) -> Result<Value, String> {
+    let protocol = if inp.protocol == "openai_responses" {
+        "responses".to_owned()
+    } else {
+        inp.protocol.clone()
+    };
+    let logical_model = if inp.logical_model.is_empty() {
+        inp.model.clone()
+    } else {
+        inp.logical_model.clone()
+    };
+    let cw = match &inp.context_window {
+        Value::Number(n) => match n.as_i64() {
+            Some(v) if v >= 0 => v,
+            _ => return Err("context_window must be a nonnegative integer".to_owned()),
+        },
+        _ => return Err("context_window must be a nonnegative integer".to_owned()),
+    };
+    let valid_tf = is_builtin_thinking_format(&inp.thinking_format)
+        || inp
+            .plugin_thinking_formats
+            .iter()
+            .any(|p| p == &inp.thinking_format);
+    if !valid_tf {
+        let mut sorted = THINKING_FORMATS;
+        sorted.sort_unstable();
+        let list_repr = sorted
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "thinking_format='{}' is not one of [{list_repr}] (nor a registered tofu.providers plugin dialect)",
+            inp.thinking_format
+        ));
+    }
+    let rpm_limit_max = if inp.rpm_limit_max <= 0.0 {
+        inp.rpm_limit
+    } else {
+        inp.rpm_limit_max
+    };
+    Ok(json!({
+        "protocol": protocol,
+        "logical_model": logical_model,
+        "context_window": cw,
+        "rpm_limit_max": rpm_limit_max,
+    }))
+}
+
+pub fn metrics_snapshot(
+    now: f64,
+    rpm_window: &[f64],
+    window_5h: &[f64],
+    rpm_limit: f64,
+    total_requests: i64,
+    total_errors: i64,
+) -> Value {
+    let rpm_cutoff = now - 60.0;
+    let w5_cutoff = now - 5.0 * 3600.0;
+    let kept_rpm: Vec<f64> = rpm_window
+        .iter()
+        .copied()
+        .filter(|&t| t > rpm_cutoff)
+        .collect();
+    let kept_5h: Vec<f64> = window_5h
+        .iter()
+        .copied()
+        .filter(|&t| t > w5_cutoff)
+        .collect();
+    let usage = kept_rpm.len() as f64;
+    let headroom = if rpm_limit <= 0.0 {
+        0.0
+    } else {
+        (1.0 - usage / rpm_limit).max(0.0)
+    };
+    let success_rate = if total_requests < 3 {
+        0.95
+    } else {
+        (1.0 - (total_errors as f64) / (total_requests as f64)).max(0.0)
+    };
+    json!({
+        "rpm_window": kept_rpm,
+        "window_5h": kept_5h,
+        "current_rpm_usage": usage,
+        "rpm_headroom": headroom,
+        "success_rate": success_rate,
+        "requests_5h": kept_5h.len(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

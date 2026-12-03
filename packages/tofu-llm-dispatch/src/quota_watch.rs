@@ -650,6 +650,71 @@ impl QuotaWatchEngine {
         }
         (rows, out)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_event(
+        &mut self,
+        event_kind: &str,
+        provider_id: &str,
+        credential: &str,
+        api_key_or_tail: &str,
+        model: &str,
+        message: &str,
+        owner: Option<i64>,
+        queue_wait_ms: f64,
+        ttft_ms: Option<f64>,
+        retry_after_s: Option<f64>,
+        now: f64,
+        reporter: &str,
+        window_s: f64,
+    ) -> Value {
+        let limit = if event_kind == "rejection" {
+            match minute_limit(message) {
+                Some(lim) => Some(lim.to_owned()),
+                None => {
+                    return json!({
+                        "observed": false,
+                        "limit": Value::Null,
+                        "transitions": [],
+                        "arm_timers": [],
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut tail_chars: Vec<char> = api_key_or_tail.chars().rev().take(4).collect();
+        tail_chars.reverse();
+        let mut key_tail: String = tail_chars.into_iter().collect();
+        if key_tail.is_empty() && !message.is_empty() {
+            key_tail = extract_masked_appid_tail(message);
+        }
+
+        let lane_ref = LaneRefInput {
+            provider_id: provider_id.to_owned(),
+            credential: credential.to_owned(),
+            key_tail,
+            model: model.to_owned(),
+        };
+        let out = self.observe(
+            &lane_ref,
+            now,
+            owner,
+            limit.clone(),
+            queue_wait_ms.max(0.0),
+            ttft_ms,
+            retry_after_s,
+            reporter,
+            window_s,
+        );
+        json!({
+            "observed": true,
+            "limit": limit,
+            "transitions": out.transitions,
+            "arm_timers": out.arm_timers,
+        })
+    }
 }
 
 fn open_detail(lane: &Lane, evidence: &Value) -> String {

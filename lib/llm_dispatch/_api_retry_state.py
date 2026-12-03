@@ -41,18 +41,16 @@ def _account_slot_ref(slot) -> dict:
     }
 
 
-def responses_state_bound_pairs(dispatcher, body_or_messages, *, prefer_model,
-                                log_prefix=''):
+def responses_state_bound_pairs(dispatcher, body_or_messages, *, prefer_model, log_prefix=''):
     from lib.llm.responses_state_origin import responses_state_origins
     origins = responses_state_origins(body_or_messages)
     if not origins:
         return frozenset()
     pairs = dispatcher.responses_state_binding(origins, prefer_model=prefer_model)
     if pairs:
-        logger.info(
-            '%s Responses state minted on deployment %s binds this dispatch: '
-            '%d slot(s) on other deployments excluded for the whole call',
-            log_prefix, ','.join(sorted(origins)), len(pairs))
+        logger.info('%s Responses state minted on deployment %s binds this dispatch: '
+                    '%d slot(s) on other deployments excluded for the whole call',
+                    log_prefix, ','.join(sorted(origins)), len(pairs))
     return pairs
 
 
@@ -60,10 +58,8 @@ def _cycling_can_ever_serve(dispatcher, capability, *, initial_exclude_models,
                             durable_models, durable_keys, durable_pairs,
                             strict_model, prefer_model):
     return dispatcher.has_capable_slots(
-        capability,
-        exclude_models=initial_exclude_models | durable_models,
-        exclude_keys=durable_keys,
-        exclude_pairs=durable_pairs,
+        capability, exclude_models=initial_exclude_models | durable_models,
+        exclude_keys=durable_keys, exclude_pairs=durable_pairs,
         prefer_model=prefer_model if strict_model else None)
 
 
@@ -71,6 +67,7 @@ class DispatchRetryState:
     """Request-local retry and exclusion state shared by chat and stream dispatch."""
 
     _EXCLUSION_RESET_INTERVAL = 60
+    _IS_CHAT = False
 
     def __init__(self, exclude_models=None, avoid_pairs=None, *,
                  dispatcher=None, owner_user_id=None, state_bound_pairs=(),
@@ -80,16 +77,14 @@ class DispatchRetryState:
         self.route_unavailable = RouteUnavailableRouting(dispatcher, owner_user_id)
         self.endpoint_outage = EndpointOutageRouting(dispatcher)
         self._initial_exclude_models = set(self.exclude)
-        self.exclude_keys = set()
-        self.exclude_pairs = set()
-        self.exclude_keys_durable = set()
-        self.exclude_pairs_durable = set()
+        self.exclude_keys: set[str] = set()
+        self.exclude_pairs: set[tuple[str, str]] = set()
+        self.exclude_keys_durable: set[str] = set()
         self._state_bound_pairs = frozenset(state_bound_pairs or ())
-        self.exclude_pairs_durable |= self._state_bound_pairs
-        self.exclude_models_durable = set()
+        self.exclude_pairs_durable = set(self._state_bound_pairs)
+        self.exclude_models_durable: set[str] = set()
         self._initial_avoid = set(avoid_pairs) if avoid_pairs else set()
-        if self._initial_avoid:
-            self.exclude_pairs |= self._initial_avoid
+        self.exclude_pairs |= self._initial_avoid
         self.last_err = None
         self.first_bad_request_err = None
         self.hard_attempts = 0
@@ -99,7 +94,7 @@ class DispatchRetryState:
         self._started_at = time.monotonic()
         self.queue_wait_ms = 0.0
         self.route_selection_ms = 0.0
-        self._last_exclusion_reset = time.monotonic()
+        self._last_exclusion_reset = self._started_at
         self._gateway_streak_start = None
         self._saturation_start = None
         self._held_app_minute_limit = None
@@ -161,105 +156,120 @@ class DispatchRetryState:
         return self._429_count + self._cooldown_cycles
 
     def wait_status(self, cooldown_cause: str = ''):
-        elapsed = max(0.0, time.monotonic() - self._started_at)
-        return DispatchWaitStatus(
-            kind='waiting_slot',
-            request_elapsed_s=elapsed,
-            transport_idle_s=elapsed,
-            semantic_idle_s=elapsed,
-            cooldown_cause=cooldown_cause,
-            cooldown_until=float(self.provider_wait_until or self.provider_retry_at or 0.0),
-            requires_user_action=bool((self.provider_wait_cause or {}).get('action')),
-        )
+        res = _bridge.call('retry_state_wait_status', {
+            'started_at': float(self._started_at),
+            'now_monotonic': float(time.monotonic()),
+            'cooldown_cause': str(cooldown_cause or ''),
+            'provider_wait_until': float(self.provider_wait_until or 0.0),
+            'provider_retry_at': float(self.provider_retry_at or 0.0),
+            'provider_wait_action': str((self.provider_wait_cause or {}).get('action') or ''),
+        })
+        return DispatchWaitStatus(**res)
 
     def gateway_outage_exceeded(self, budget_s):
-        if budget_s <= 0 or self._gateway_streak_start is None:
-            return False
-        return (time.monotonic() - self._gateway_streak_start) > budget_s
+        return budget_s > 0 and self._gateway_streak_start is not None and (
+            time.monotonic() - self._gateway_streak_start) > budget_s
 
     def maybe_reset_exclusions(self, log_prefix, label):
-        if self.capacity_wait_cycles > 0 and (
-                time.monotonic() - self._last_exclusion_reset) >= self._EXCLUSION_RESET_INTERVAL:
-            if self.exclude or self.exclude_keys or self.exclude_pairs:
-                logger.info(
-                    '%s %s: resetting hard-error exclusions after %ds of 429 '
-                    'cycling (cycle #%d) — exclude_models=%s exclude_keys=%s '
-                    'exclude_pairs=%s',
-                    log_prefix, label, self._EXCLUSION_RESET_INTERVAL,
-                    self.capacity_wait_cycles, self.exclude, self.exclude_keys,
-                    self.exclude_pairs)
-                self.exclude.clear()
-                self.exclude |= self._initial_exclude_models
-                self.exclude |= self.exclude_models_durable
-                self.exclude_keys.clear()
-                self.exclude_pairs.clear()
-            if (self.exclude_models_durable or self.exclude_keys_durable
-                    or self.exclude_pairs_durable):
-                logger.debug(
-                    '%s %s: durable exclusions survive the reset: '
-                    'models=%s keys=%s pairs=%s',
-                    log_prefix, label, self.exclude_models_durable,
-                    self.exclude_keys_durable, self.exclude_pairs_durable)
-            self._last_exclusion_reset = time.monotonic()
+        res = _bridge.call('retry_state_step_reset', {
+            'capacity_wait_cycles': int(self.capacity_wait_cycles),
+            'now_monotonic': float(time.monotonic()),
+            'last_exclusion_reset': float(self._last_exclusion_reset),
+            'reset_interval_s': float(self._EXCLUSION_RESET_INTERVAL),
+            'exclude': sorted(self.exclude),
+            'initial_exclude_models': sorted(self._initial_exclude_models),
+            'exclude_models_durable': sorted(self.exclude_models_durable),
+            'exclude_keys': sorted(self.exclude_keys),
+            'exclude_pairs': [[k, m] for k, m in sorted(self.exclude_pairs)],
+            'exclude_keys_durable': sorted(self.exclude_keys_durable),
+            'exclude_pairs_durable': [[k, m] for k, m in sorted(self.exclude_pairs_durable)],
+        })
+        if not res.get('reset'):
+            return
+        if res.get('had_transient'):
+            logger.info('%s %s: resetting hard-error exclusions after %ds of 429 cycling '
+                        '(cycle #%d) — exclude_models=%s exclude_keys=%s exclude_pairs=%s',
+                        log_prefix, label, self._EXCLUSION_RESET_INTERVAL,
+                        self.capacity_wait_cycles, self.exclude, self.exclude_keys,
+                        self.exclude_pairs)
+            self.exclude = set(res['new_exclude'])
+            self.exclude_keys = set(res['new_exclude_keys'])
+            self.exclude_pairs = {(k, m) for k, m in res['new_exclude_pairs']}
+        if res.get('has_durable'):
+            logger.debug('%s %s: durable exclusions survive the reset: models=%s keys=%s pairs=%s',
+                         log_prefix, label, self.exclude_models_durable,
+                         self.exclude_keys_durable, self.exclude_pairs_durable)
+        self._last_exclusion_reset = float(res['new_last_exclusion_reset'])
+
+    def _effective(self) -> dict:
+        return _bridge.call('retry_state_effective_exclusions', {
+            'total_attempts': int(self.total_attempts),
+            'exclude': sorted(self.exclude),
+            'initial_exclude_models': sorted(self._initial_exclude_models),
+            'exclude_models_durable': sorted(self.exclude_models_durable),
+            'exclude_keys': sorted(self.exclude_keys),
+            'exclude_keys_durable': sorted(self.exclude_keys_durable),
+            'outage_keys': sorted(self.credential_outage.keys),
+            'exclude_pairs': [[k, m] for k, m in sorted(self.exclude_pairs)],
+            'exclude_pairs_durable': [[k, m] for k, m in sorted(self.exclude_pairs_durable)],
+            'held_pairs': [[k, m] for k, m in sorted(self.held_pairs)],
+            'has_initial_avoid': bool(self._initial_avoid),
+        })
 
     def eff_exclude_models(self):
-        effective = self.exclude | self.exclude_models_durable
-        return effective if (self.total_attempts > 0 or self._initial_exclude_models) else None
+        v = self._effective()['models']
+        return set(v) if v is not None else None
 
     def eff_exclude_keys(self):
-        outage_keys = self.credential_outage.keys
-        if self.total_attempts <= 0:
-            return outage_keys or None
-        return self.exclude_keys | self.exclude_keys_durable | outage_keys
+        v = self._effective()['keys']
+        return set(v) if v is not None else None
 
     @property
     def held_pairs(self):
         return self.route_unavailable.pairs | self.endpoint_outage.pairs
 
     def held_probe_delay_s(self):
-        delays = [routing.probe_delay_s()
-                  for routing in (self.route_unavailable, self.endpoint_outage)
-                  if routing.pairs]
+        delays = [r.probe_delay_s() for r in (self.route_unavailable, self.endpoint_outage) if r.pairs]
         return min(delays) if delays else 0.0
 
     def eff_exclude_pairs(self):
-        held = self.held_pairs
-        if (self.total_attempts <= 0 and not self._initial_avoid
-                and not self.exclude_pairs_durable and not held):
-            return None
-        return self.exclude_pairs | self.exclude_pairs_durable | held
+        v = self._effective()['pairs']
+        return {(k, m) for k, m in v} if v is not None else None
 
     def relax_avoid_if_exhausted(self):
-        if self._initial_avoid and self._initial_avoid <= self.exclude_pairs:
-            self.exclude_pairs -= self._initial_avoid
+        res = _bridge.call('retry_state_relax_avoid', {
+            'initial_avoid': [[k, m] for k, m in sorted(self._initial_avoid)],
+            'exclude_pairs': [[k, m] for k, m in sorted(self.exclude_pairs)],
+        })
+        if res.get('relaxed'):
+            self.exclude_pairs = {(k, m) for k, m in res['exclude_pairs']}
             self._initial_avoid = set()
             return True
         return False
 
     def note_free_429(self, *, is_gateway=False, quota_hold=False):
-        self._429_count += 1
-        if is_gateway:
-            if self._gateway_streak_start is None:
-                self._gateway_streak_start = time.monotonic()
-        else:
-            self._gateway_streak_start = None
-            if quota_hold:
-                self._saturation_start = None
-            elif self._saturation_start is None:
-                self._saturation_start = time.monotonic()
+        res = _bridge.call('retry_state_note_429', {
+            'count_429': int(self._429_count),
+            'is_gateway': bool(is_gateway),
+            'quota_hold': bool(quota_hold),
+            'gateway_streak_start': self._gateway_streak_start,
+            'saturation_start': self._saturation_start,
+            'now_monotonic': float(time.monotonic()),
+        })
+        self._429_count = int(res['count_429'])
+        self._gateway_streak_start = res['gateway_streak_start']
+        self._saturation_start = res['saturation_start']
 
     def note_rate_limited_model(self, slot):
         self._rate_limit_ordinal += 1
-        identity = getattr(slot, 'logical_model', '') or slot.model
-        self._rate_limited_models[identity] = self._rate_limit_ordinal
+        self._rate_limited_models[getattr(slot, 'logical_model', '') or slot.model] = self._rate_limit_ordinal
 
     def rotation_models(self):
         return dict(self._rate_limited_models) or None
 
     def note_credential_delivery_anomaly(self, error) -> bool:
-        (self._credential_delivery_anomaly_count,
-         exhausted) = _advance_credential_delivery_anomaly(
-             error, self._credential_delivery_anomaly_count)
+        self._credential_delivery_anomaly_count, exhausted = _advance_credential_delivery_anomaly(
+            error, self._credential_delivery_anomaly_count)
         return exhausted
 
     def note_endpoint_outage(self):
@@ -279,9 +289,8 @@ class DispatchRetryState:
         return self.last_err is not None and self.last_err is self._held_app_minute_limit
 
     def saturation_exceeded(self, budget_s):
-        if budget_s <= 0 or self._saturation_start is None:
-            return False
-        return (time.monotonic() - self._saturation_start) > budget_s
+        return budget_s > 0 and self._saturation_start is not None and (
+            time.monotonic() - self._saturation_start) > budget_s
 
     def note_cooldown_cycle(self):
         self._cooldown_cycles += 1
@@ -309,9 +318,7 @@ class DispatchRetryState:
         now = time.monotonic()
         since = self._minute_limit_since.setdefault((slot.key_name, slot.model), now)
         return bool(_bridge.call('retry_minute_limit_elapsed', {
-            'since': float(since),
-            'now': float(now),
-            'window_s': float(quota_watch.WINDOW_S),
+            'since': float(since), 'now': float(now), 'window_s': float(quota_watch.WINDOW_S),
         }))
 
     def note_route_missing_model(self, model, error):
@@ -333,22 +340,19 @@ class DispatchRetryState:
 
     def note_permission_pair(self, slot, dispatcher, capability, log_prefix):
         res = _bridge.call('retry_evaluate_permission_pair', {
-            'key_name': str(slot.key_name),
-            'model': str(slot.model),
+            'key_name': str(slot.key_name), 'model': str(slot.model),
             'existing_durable_pairs': [[k, m] for k, m in self.exclude_pairs_durable],
-            'pool': [{
-                'key_name': str(s.key_name),
-                'model': str(s.model),
-                'capabilities': sorted(s.capabilities),
-            } for s in getattr(dispatcher, 'slots', ())],
+            'pool': [{'key_name': str(s.key_name), 'model': str(s.model),
+                      'capabilities': sorted(s.capabilities)}
+                     for s in getattr(dispatcher, 'slots', ())],
             'capability': str(capability or ''),
         })
         self.exclude_pairs_durable.add((slot.key_name, slot.model))
         self.hard_attempts += 1
         if res.get('escalate_whole_key'):
             self.exclude_keys_durable.add(slot.key_name)
-            logger.warning('%s Permission denied on ALL models for key %s — '
-                           'excluding entire key', log_prefix, slot.key_name)
+            logger.warning('%s Permission denied on ALL models for key %s — excluding entire key',
+                           log_prefix, slot.key_name)
             return True
         return False
 
@@ -364,11 +368,18 @@ class DispatchRetryState:
         self.exclude_pairs_durable.update((str(k), str(m)) for k, m in pairs)
 
     def note_generic_error(self, slot, *, is_timeout, strict_model):
-        if is_timeout or strict_model:
-            self.exclude_pairs.add((slot.key_name, slot.model))
-        else:
-            self.exclude.add(slot.model)
-        self.hard_attempts += 1
+        res = _bridge.call('retry_state_note_generic', {
+            'key_name': str(slot.key_name), 'model': str(slot.model),
+            'is_timeout': bool(is_timeout), 'strict_model': bool(strict_model),
+            'is_chat': self._IS_CHAT, 'hard_attempts': int(self.hard_attempts),
+        })
+        if res.get('add_pair'):
+            self.exclude_pairs.add((str(res['add_pair'][0]), str(res['add_pair'][1])))
+        if res.get('add_model'):
+            self.exclude.add(str(res['add_model']))
+        if res.get('add_model_durable'):
+            self.exclude_models_durable.add(str(res['add_model_durable']))
+        self.hard_attempts = int(res['hard_attempts'])
 
     def note_subscription_quota(self):
         self.note_free_429()
@@ -377,10 +388,7 @@ class DispatchRetryState:
 class ChatRetryState(DispatchRetryState):
     """Non-stream model exclusions last for the whole unchanged request."""
 
-    def note_generic_error(self, slot, *, is_timeout, strict_model):
-        super().note_generic_error(slot, is_timeout=is_timeout, strict_model=strict_model)
-        if not is_timeout and not strict_model:
-            self.exclude_models_durable.add(slot.model)
+    _IS_CHAT = True
 
     def note_stream_only(self, slot):
         self.exclude.add(slot.model)

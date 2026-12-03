@@ -1,0 +1,30 @@
+[package]
+name = "tofu-desktop"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust desktop bridge state authority (agent liveness, command queue, streams, claims, device routing) with JSON-lines RPC daemon and CLI"
+publish = false
+
+# Standalone workspace: never joins the root Cargo workspace.
+[workspace]
+
+[lib]
+name = "tofu_desktop"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "tofu-desktop-cli"
+path = "src/bin/tofu_desktop_cli.rs"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+tofu-runtime-ops = { path = "../tofu-runtime-ops" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

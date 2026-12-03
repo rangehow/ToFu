@@ -170,6 +170,4 @@ def test_codex_login_read_through_the_rust_node(live_server, tmp_path):
         _stop(proc)
         for listed in list(_nodes(live_server)):
             _api(live_server, 'DELETE', f'/api/v4/desktop/nodes/{listed}')
-        with db.command_queue_lock:
-            db.command_queue.clear()
-            db._agents.clear()
+        db.reset_state()

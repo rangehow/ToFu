@@ -3,7 +3,6 @@ import asyncio
 import json
 import threading
 import time
-from types import SimpleNamespace
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -16,16 +15,20 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture
 def queue(monkeypatch):
-    monkeypatch.setattr(bridge, 'command_queue', {})
-    monkeypatch.setattr(bridge, '_agents', {})
-    monkeypatch.setattr(bridge, '_streams', {})
-    monkeypatch.setattr(bridge, '_async_waiters', [])
-    monkeypatch.setattr(bridge, '_last_poll', [0.0])
+    bridge.reset_state()
     bridge.register_agent('device-a', {'protocol_version': 3, 'execution_slots': 2,
                                       'active_command_ids': []}, user_id='owner')
     bridge.register_agent('device-b', {'protocol_version': 3, 'execution_slots': 2,
                                       'active_command_ids': []}, user_id='owner')
-    return bridge
+    yield bridge
+    bridge.reset_state()
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    state = {'now': time.time()}
+    monkeypatch.setattr(bridge.time, 'time', lambda: state['now'])
+    return state
 
 
 def command(cmd_id='work', **extra):
@@ -45,6 +48,12 @@ def enqueue(queue, cid, kind='desktop_system_info', target='device-a'):
     result, error = queue.enqueue_desktop_command(kind, {}, user_id='owner',
                                                   target_agent_id=target, cmd_id=cid)
     assert error is None and result == cid
+
+
+def snapshot(queue, cid):
+    record = queue.command_snapshot(cid)
+    assert record is not None
+    return record
 
 
 def test_server_dispatches_demand_with_stable_replay_horizon_and_explicit_address(queue):
@@ -72,7 +81,7 @@ def test_cancel_bypasses_saturated_execution_slots(queue):
     queue.register_agent('device-a', {'protocol_version': 3, 'execution_slots': 0,
                                       'active_command_ids': []}, user_id='owner')
     assert [c['id'] for c in queue.take_pending_commands(agent_id='device-a', user_id='owner')] == ['cancel', 'work']
-    assert queue.command_queue['work'].get('claimed_agent_id') == 'device-a'
+    assert snapshot(queue, 'work').get('claimed_agent_id') == 'device-a'
 
 
 def test_legacy_response_batch_is_bounded(queue):
@@ -84,7 +93,7 @@ def test_legacy_response_batch_is_bounded(queue):
 
 def test_targeted_wake_avoids_other_devices_and_owners(queue):
     calls = []
-    loop = SimpleNamespace(call_soon_threadsafe=lambda callback: calls.append(callback))
+    loop = type('Loop', (), {'call_soon_threadsafe': lambda _self, callback: calls.append(callback)})()
     for device, owner in [('device-a', 'owner'), ('device-b', 'owner'), ('device-a', 'other')]:
         queue._async_waiters.append({'loop': loop, 'event': threading.Event(),
                                      'agent_id': device, 'user_id': owner})
@@ -146,25 +155,29 @@ def test_poll_negotiation_emits_valid_wire_and_updates_owner_registration(queue,
         wire = await response.get_json()
         Draft202012Validator(contract()).validate(wire)
         assert len(wire['commands']) == 1
-        assert queue._agents['device-a']['user_id'] == 'owner'
-        assert queue._agents['device-a']['key_id'] == 'key'
+        record = queue.agent_snapshot('device-a')
+        assert record['user_id'] == 'owner'
+        assert record['key_id'] == 'key'
 
     asyncio.run(request())
 
 
-def test_live_execution_outlives_pickup_deadline_on_other_device_poll(queue):
-    enqueue(queue, 'long-work')
-    queue.command_queue['long-work']['ttl'] = 90
-    queue.take_pending_commands(agent_id='device-a', user_id='owner')
-    queue.command_queue['long-work']['created_at'] = time.time() - 1000
+def test_live_execution_outlives_pickup_deadline_on_other_device_poll(queue, clock):
+    result, error = queue.enqueue_desktop_command(
+        'desktop_system_info', {}, user_id='owner', target_agent_id='device-a',
+        cmd_id='long-work', ttl=90)
+    assert error is None and result == 'long-work'
+    assert queue.take_pending_commands(agent_id='device-a', user_id='owner')[0]['id'] == 'long-work'
+    clock['now'] += 1000
     queue.register_agent('device-a', {'protocol_version': 3, 'execution_slots': 1,
                                       'active_command_ids': ['long-work']}, user_id='owner')
     assert queue.take_pending_commands(agent_id='device-b', user_id='owner') == []
-    assert not queue.command_queue['long-work']['event'].is_set()
-    queue._agents['device-a']['last_seen'] = time.time() - 1000
+    assert not snapshot(queue, 'long-work')['settled']
+    clock['now'] += 1000
     queue.take_pending_commands(agent_id='device-b', user_id='owner')
-    assert queue.command_queue['long-work']['event'].is_set()
-    assert 'expired' in queue.command_queue['long-work']['error']
+    record = snapshot(queue, 'long-work')
+    assert record['settled']
+    assert 'expired' in record['error']
 
 
 def test_cancel_has_priority_even_when_work_fills_batch(queue):
@@ -178,21 +191,24 @@ def test_cancel_has_priority_even_when_work_fills_batch(queue):
     assert len(wire) == limit('command_batch')
 
 
-def test_zero_slots_and_old_queue_age_cannot_refuse_accepted_work(queue):
-    for i in range(40):
-        enqueue(queue, str(i))
-        queue.command_queue[str(i)]['created_at'] = time.time() - 1000
+def test_zero_slots_and_old_queue_age_cannot_refuse_accepted_work(queue, clock):
+    for index in range(40):
+        enqueue(queue, str(index))
+    clock['now'] += 1000
     queue.register_agent('device-a', {'protocol_version': 3, 'execution_slots': 0,
                                       'active_command_ids': []}, user_id='owner')
     batch = queue.take_pending_commands(agent_id='device-a', user_id='owner')
     assert len(batch) == 40 and all(row['deadline_enforced'] is False for row in batch)
-    assert all(not queue.command_queue[str(i)]['event'].is_set() for i in range(40))
+    assert all(not snapshot(queue, str(i))['settled'] for i in range(40))
     assert queue.take_pending_commands(agent_id='device-a', user_id='owner') == batch
 
 
-def test_explicit_pickup_ttl_still_refuses_before_dispatch(queue):
-    enqueue(queue, 'explicit')
-    row = queue.command_queue['explicit']
-    row.update(ttl=1, created_at=time.time() - 2)
+def test_explicit_pickup_ttl_still_refuses_before_dispatch(queue, clock):
+    result, error = queue.enqueue_desktop_command(
+        'desktop_system_info', {}, user_id='owner', target_agent_id='device-a',
+        cmd_id='explicit', ttl=1)
+    assert error is None and result == 'explicit'
+    clock['now'] += 2
     assert queue.take_pending_commands(agent_id='device-a', user_id='owner') == []
-    assert row['event'].is_set() and 'expired' in row['error']
+    record = snapshot(queue, 'explicit')
+    assert record['settled'] and 'expired' in record['error']

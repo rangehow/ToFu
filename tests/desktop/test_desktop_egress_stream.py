@@ -43,22 +43,28 @@ def _b64(b: bytes) -> str:
 class TestGetFrames(unittest.TestCase):
 
     def setUp(self):
-        with db.command_queue_lock:
-            db._streams.clear()
-            db.command_queue.clear()
+        db.reset_state()
+        db.register_agent('agent-A', {'name': 'agent-A', 'capabilities': {'egress': True}},
+                          user_id='1')
 
     tearDown = setUp
 
     def _seed(self, cmd_id='s1', frames=((1, 'meta', '{"status":200}'),
                                          (2, 'body', 'AAAA'), (3, 'body', 'BBBB')),
-              done=False):
-        now = time.time()
-        with db.command_queue_lock:
-            entry = db._streams.setdefault(
-                cmd_id, {'chunks': {}, 'done': False, 'updated_at': now})
-            for seq, stream, data in frames:
-                entry['chunks'][seq] = (stream, data)
-            entry['done'] = done
+              done=False, ttl=None):
+        result, error = db.enqueue_desktop_command(
+            'egress_http_stream', {}, target_agent_id='agent-A', user_id='1',
+            cmd_id=cmd_id, ttl=ttl)
+        self.assertIsNone(error)
+        self.assertEqual(result, cmd_id)
+        db.take_pending_commands(agent_id='agent-A', user_id='1')
+        payload = [
+            {'cmd_id': cmd_id, 'seq': seq, 'stream': stream, 'data': data,
+             'done': bool(done and index == len(frames) - 1)}
+            for index, (seq, stream, data) in enumerate(frames)
+        ]
+        self.assertEqual(db.resolve_streams(payload, agent_id='agent-A', user_id='1'),
+                         len(frames))
 
     def test_ordered_frames_and_done(self):
         self._seed(done=True)
@@ -83,26 +89,13 @@ class TestGetFrames(unittest.TestCase):
         self.assertEqual(out['last_seq'], 2)
 
     def test_sweep_respects_command_ttl(self):
-        # cmd 带 ttl=1800 的流：updated_at 超过全局 90s 也不被扫掉。
-        old = time.time() - 200
-        with db.command_queue_lock:
-            db._streams['keep'] = {'chunks': {1: ('body', 'x')}, 'done': False,
-                                   'updated_at': old}
-            db._streams['drop'] = {'chunks': {1: ('body', 'x')}, 'done': False,
-                                   'updated_at': old}
-            db.command_queue['keep'] = {
-                'id': 'keep', 'type': 'egress_http_stream', 'params': {},
-                'created_at': time.time(), 'event': threading.Event(),
-                'result': None, 'error': None, 'ttl': 1800}
-        try:
-            with db.command_queue_lock:
-                db._sweep_streams_locked(time.time())
-            self.assertIn('keep', db._streams)
-            self.assertNotIn('drop', db._streams)
-        finally:
-            with db.command_queue_lock:
-                db._streams.pop('keep', None)
-                db.command_queue.pop('keep', None)
+        # cmd 带 ttl=1800 的流：超过全局 90s 也不被扫掉；ttl=10 的流被清掉。
+        self._seed('keep', frames=((1, 'body', 'x'),), ttl=1800)
+        self._seed('drop', frames=((1, 'body', 'x'),), ttl=10)
+        later = time.time() + 200
+        with mock.patch.object(db.time, 'time', return_value=later):
+            self.assertIsNotNone(db.get_frames('keep'))
+            self.assertIsNone(db.get_frames('drop'))
 
 
 # ══════════════════════════════════════════════════════════
@@ -331,7 +324,7 @@ class TestTransportIntegration(unittest.TestCase):
         ]
         reader = self._sse_reader(lines)
         db.register_agent('agent-1', {'capabilities': {'egress': True}})
-        self.addCleanup(lambda: db._agents.pop('agent-1', None))
+        self.addCleanup(db.reset_state)
         with mock.patch(
                 'lib.desktop.egress.route_request',
                 return_value='agent-1') as route, \
@@ -362,7 +355,7 @@ class TestTransportIntegration(unittest.TestCase):
         ).encode('utf-8')
         reader = self._raw_sse_reader(wire, [1] * len(wire))
         db.register_agent('agent-1', {'capabilities': {'egress': True}})
-        self.addCleanup(lambda: db._agents.pop('agent-1', None))
+        self.addCleanup(db.reset_state)
 
         with mock.patch(
                 'lib.desktop.egress.route_request', return_value='agent-1'), \

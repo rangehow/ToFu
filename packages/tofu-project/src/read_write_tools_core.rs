@@ -1527,3 +1527,35 @@ pub fn tl_command_env_root(cwd: &str, candidates: &[String]) -> String {
     }
     best.unwrap_or(current).to_string_lossy().into_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn salvage_stages_payload_and_formats_recovery_note() {
+        let root = std::env::temp_dir().join(format!(
+            "tofu-salvage-test-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let res = wt_salvage_failed_content(
+            "payload\n",
+            "src/x.py",
+            root.to_str().unwrap(),
+            1024,
+            3600.0,
+            10,
+            false,
+        );
+        let staged = res["staged"].as_str().unwrap();
+        assert!(staged.starts_with(root.to_str().unwrap()));
+        assert_eq!(fs::read_to_string(staged).unwrap(), "payload\n");
+        let note = res["note"].as_str().unwrap();
+        assert!(note.starts_with(" Your content (8 bytes) was NOT lost"));
+        assert!(note.contains(staged));
+        assert!(note.contains("run_command(command=\"mv '"));
+        let _ = fs::remove_dir_all(&root);
+    }
+}

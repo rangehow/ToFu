@@ -10,6 +10,7 @@ choices. Owners list and cancel waits; deleting the conversation cancels them.
 from __future__ import annotations
 
 import copy
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -26,18 +27,17 @@ OWNER, OTHER = 7, 8
 REASON = 'Run ~/bin/backup.sh on the laptop and report the archive size.'
 
 
+_CLOCK = {'offset': 0.0}
+
+
 @pytest.fixture(autouse=True)
 def _clean_bridge(monkeypatch):
-    monkeypatch.setattr(db, '_last_poll', [0.0])
-    with db.command_queue_lock:
-        db.command_queue.clear()
-        db._agents.clear()
-        db._streams.clear()
+    _CLOCK['offset'] = 0.0
+    real_time = time.time
+    monkeypatch.setattr(db.time, 'time', lambda: real_time() + _CLOCK['offset'])
+    db.reset_state()
     yield
-    with db.command_queue_lock:
-        db.command_queue.clear()
-        db._agents.clear()
-        db._streams.clear()
+    db.reset_state()
 
 
 @pytest.fixture
@@ -76,8 +76,7 @@ def _connect(agent_id='laptop-1', owner=OWNER, name='Laptop'):
 
 
 def _offline(agent_id='laptop-1'):
-    with db.command_queue_lock:
-        db._agents[agent_id]['last_seen'] -= db._CONNECTED_WINDOW_S + 1
+    _CLOCK['offset'] += db._CONNECTED_WINDOW_S + 1
 
 
 def _known_offline(agent_id='laptop-1', owner=OWNER, name='Laptop'):
@@ -222,8 +221,7 @@ def test_connection_wakes_once_across_heartbeats_reconnects_and_restart(records,
     _offline()
     reconnected = _connect()
     assert dw.deliver_device_waits(reconnected, client=records, dispatch=dispatch) == []
-    with db.command_queue_lock:
-        db._agents.clear()  # process restart: the registry is in memory, waits are durable
+    db.clear_agents()  # process restart: the registry is in memory, waits are durable
     restarted = _connect()
     assert restarted['connection_epoch'] == 1
     assert dw.deliver_device_waits(restarted, client=records, dispatch=dispatch) == []
@@ -236,8 +234,7 @@ def test_waits_survive_restarts_of_the_sql_storage_authority(storage, dispatch):
     assert 'Registered wait' in _await(client, dispatch)
     storage.stop()
     storage.start()
-    with db.command_queue_lock:
-        db._agents.clear()
+    db.clear_agents()
     [result] = dw.deliver_device_waits(_connect(), client=client, dispatch=dispatch)
     assert result['outcome'] == 'delivered'
     storage.stop()
@@ -252,8 +249,7 @@ def test_waits_survive_restarts_of_the_sql_storage_authority(storage, dispatch):
 
 def test_pending_wait_survives_restart_and_wakes_on_the_first_connection(records, dispatch):
     _await(records, dispatch, device='Studio Mac')  # nothing connected since the start
-    with db.command_queue_lock:
-        db._agents.clear()
+    db.clear_agents()
     connection = _connect('mac-9', name='studio mac')
     [result] = dw.deliver_device_waits(connection, client=records, dispatch=dispatch)
     assert result['outcome'] == 'delivered' and len(dispatch.calls) == 1

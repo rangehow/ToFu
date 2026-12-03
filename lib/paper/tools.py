@@ -98,16 +98,6 @@ __all__ = ['execute_paper_tool', 'make_research_tool_executor',
            'PaperToolResultBudgetV2']
 
 
-_PAPER_FULL_DIRECT_NAMES = frozenset({
-    'web_search',
-    'fetch_url',
-    'read_files',
-    'inspect_image',
-    # These two tiny schemas avoid an extra discovery round immediately after
-    # an 8k result is truncated. Execution still fails closed without an owner.
-    'read_tool_artifact',
-    'search_tool_artifact',
-})
 _PAPER_UNATTENDED_BASE_EXCLUDED_NAMES = frozenset({'ask_human'})
 
 

@@ -3378,3 +3378,54 @@ defenses).
 `test_read_files_batch_ranges.py`, `test_workspace_lease*.py` and
 `test_rust_vertical_cutover*.py`; remaining Python in the four modules is
 transport/OS/durable-state glue named above.
+
+## Phase 5 leaf: project dispatch admission, scope and delegation (Wave 22)
+
+**Problem:** `lib/project_dispatch/` already delegated its largest pure state
+machines (acceptance, accounting, dependencies, continuation phase 1/2, review,
+publication and repository record checks) to `packages/tofu-project`, but four
+priority owners still composed policy in Python: `scope.granted_tools`'s
+catalog/lane/checkpoint/submit rules, `admit_call`'s file path/prefix plan and
+`FileScope` target fence, admission's model/turn gates and its account-binding
+role/continuation plan, and delegation's active-scope/synthetic/issued-policy
+gates plus original delegation/granter precedence. Those decisions are visible
+in authorization evidence, so two implementations risk divergence.
+
+**Decision:** the remaining pure planners are Rust-owned in the existing
+`tofu-project` RPC surface:
+
+- `pd_scope_granted_tools` composes the exact admitted names; Python supplies
+  the catalogs owned elsewhere (Coordinator role ceiling, scheduler family,
+  swarm artifact names) and keeps the `GrantedTools` MCP-name projection.
+- `pd_scope_file_plan` decides a file call's shape, canonical targets and
+  read/write prefix authority, returning a typed refusal kind so Python raises
+  the existing `ToolContractError`, `ValueError` or `ToolAdmissionRefused`.
+  `pd_scope_file_target_check` is the same policy for one `FileScope` target.
+- `pd_adm_model_admitted_gate` and `pd_adm_turn_dispatch_matches` decide the
+  pre-storage model and presentation-association gates; the account fence is
+  part of `pd_adm_validate_task_binding`.
+- `pd_adm_bind_account_plan` returns the frozen role, follow-up/resume source,
+  continuation flag, request-budget identity and predecessor watermarks;
+  `bind_account` still performs the reads, budget registration and ledger
+  observers.
+- `pd_del_check_active_scope`, `pd_del_check_synthetic`,
+  `pd_del_issued_policy_check`, `pd_del_original_delegation` and
+  `pd_del_original_granter` own the delegation admission gates; Python keeps
+  the Turn/attempt reads, lifecycle-audit records and effects they decide.
+
+Python keeps descriptor-confined file I/O (`openat`/`fstat`/`rename`), durable
+storage reads and writes, task mutation, audit records and process-local
+continuation state. The JSON bridge cannot carry callbacks, so a planner that
+would need to call back into a Python port stayed out of Rust.
+
+**Alternatives rejected:** moving the descriptor I/O into the daemon (it cannot
+inherit the caller's file descriptors or cancellation), a big-bang rewrite of
+the repository/service state machines (durable-CAS behavior and the selected
+storage authority are already Rust/SQL owners), and duplicating the catalogs in
+Rust (they belong to the Coordinator, scheduler and swarm owners).
+
+**Verification:** `cargo test --locked --offline --lib` in
+`packages/tofu-project` (78 passed, including new planner tests);
+`cargo clippy --locked --offline --lib --tests` clean;
+`tests/project_mod/test_project_dispatch_*.py` and the focused Coordinator /
+scope / scheduler suites named in the lane report.

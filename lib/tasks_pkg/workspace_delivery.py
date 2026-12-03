@@ -753,6 +753,8 @@ def route_project_tool_args(task: dict, name: str, arguments: dict) -> dict:
             for item in arguments[key]:
                 if isinstance(item, dict) and 'path' in item:
                     raw_paths.append(item['path'])
+    if not raw_paths:
+        return dict(arguments)
     resolved_paths = {}
     runtime_relative_paths = {}
     namespaced = False

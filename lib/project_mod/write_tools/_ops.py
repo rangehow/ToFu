@@ -503,10 +503,10 @@ def _sweep_salvage_dir(root):
 _ORIG_MKSTEMP = tempfile.mkstemp
 
 
-def _salvage_failed_content(content, rel_path):
-    """Stage the payload of a FAILED write; return the staged path or '' (Rust)."""
+def _salvage_staging(content, rel_path):
+    """Stage a failed write's payload and return the Rust staging result."""
     if not isinstance(content, str) or not content:
-        return ''
+        return {}
     try:
         root = _salvage_root()
         if tempfile.mkstemp is not _ORIG_MKSTEMP:
@@ -521,27 +521,23 @@ def _salvage_failed_content(content, rel_path):
         if res.get('too_large'):
             logger.warning('[WriteTools] payload too large to salvage (%d bytes) for %s',
                            res.get('size', 0), rel_path)
-            return ''
-        staged = res.get('staged') or ''
-        if staged:
+        elif res.get('staged'):
             logger.info('[WriteTools] salvaged failed-write payload (%d bytes) → %s',
-                        res.get('size', 0), staged)
-        return staged
+                        res.get('size', 0), res['staged'])
+        return res
     except Exception as e:
         logger.debug('[WriteTools] salvage staging failed for %s: %s', rel_path, e)
-        return ''
+        return {}
+
+
+def _salvage_failed_content(content, rel_path):
+    """Stage the payload of a FAILED write; return the staged path or '' (Rust)."""
+    return _salvage_staging(content, rel_path).get('staged') or ''
 
 
 def _salvage_note(content, rel_path):
-    """The recovery sentence appended to a write_file error ('' when no salvage)."""
-    staged = _salvage_failed_content(content, rel_path)
-    if not staged:
-        return ''
-    size = len(content.encode('utf-8', errors='replace'))
-    return (f" Your content ({size} bytes) was NOT lost — it was staged to "
-            f"'{staged}'. Recover it WITHOUT re-generating: "
-            f"run_command(command=\"mv '{staged}' '<intended-target-file>'\"). "
-            f"Or retry write_file with a corrected path and the full content.")
+    """The recovery sentence appended to a write_file error ('' when no salvage, Rust)."""
+    return _salvage_staging(content, rel_path).get('note') or ''
 
 
 # ═══════════════════════════════════════════════════════

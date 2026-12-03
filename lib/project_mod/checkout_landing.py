@@ -1,29 +1,4 @@
-"""Publish a commit on a shared checkout's branch, carrying uncommitted edits forward.
-
-Entry points: ``plan`` compares every path a commit changes with the checkout's
-current bytes and chooses each path's action; ``publish`` rechecks that plan
-under Git's own ``index.lock``, replaces files atomically, moves only those
-paths' index entries and then the branch by compare-and-swap (index before ref,
-as Git does: an interruption leaves the commit staged, never a HEAD whose index
-reverts it); ``revalidate`` is the same recheck without writing.
-
-An unmodified file takes the committed content. A file with uncommitted
-concurrent edits gets a ``git merge-file`` three-way merge, so those edits stay
-in place, still uncommitted, on top of the new tip. Known generated outputs are
-rebuilt separately for the committed and working source views through
-``lib.project_mod.generated_integration``. Overlapping lines, a staged change,
-an untracked file in the way, a file-type clash or an operation in progress
-raise ``Refused`` before anything is written; a branch or planned path that
-moved raises ``Replan``; an existing ``index.lock`` raises ``IndexBusy``. A
-caller may pass ``residue`` to let ``lib.project_mod.stale_residue`` dispose
-bytes that are provably not live work, so abandoned residue cannot block a
-landing forever; every unproven path still refuses.
-
-Owners: ``scripts/git_land.py`` lands worktree branches (notices and cleanup
-stay there); ``task_delta_delivery`` lands a reviewed project
-delivery as its own commit. Contract: docs/modules/project_integration.md,
-"Landing worktree branches" and "Reviewed project deliveries become commits".
-"""
+"""Publish a commit on a shared checkout's branch, carrying uncommitted edits forward (Rust Git engine)."""
 from __future__ import annotations
 
 import base64
@@ -31,23 +6,15 @@ import contextlib
 import dataclasses
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
-import tempfile
 
 from lib.project_mod import _rust_bridge
 
 _MODES = frozenset({'100644', '100755', '120000'})
 _IN_PROGRESS = ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge',
                 'rebase-apply', 'BISECT_LOG')
-_OVERLAP_ADVICE = (
-    'Uncommitted edits in the checkout belong to another writer. Rerun after that '
-    'work is committed, or bring the checkout\'s current version of each file into '
-    'the worktree branch, resolve, commit there, and rerun. If those bytes are a '
-    'rejected or cancelled delivery\'s leftover, or content Git already holds at '
-    'that path, scripts/drop_stale_residue.py --path <path> proves it and discards '
-    'them with an audit entry instead of waiting for a person to run git.')
+_OVERLAP_ADVICE = str(_rust_bridge.call('w14e_bl_overlap_advice', {}))
 
 
 class Refused(Exception):
@@ -84,7 +51,7 @@ class _Entry:
 
 @dataclasses.dataclass
 class _Current:
-    kind: str  # missing | file | link | dir | other | blocked
+    kind: str
     fingerprint: tuple
     data: bytes = b''
     executable: bool = False
@@ -97,18 +64,14 @@ class _Step:
     old: _Entry | None
     new: _Entry | None
     current: _Current
-    action: str = 'keep'  # keep | write | delete
+    action: str = 'keep'
     data: bytes = b''
     executable: bool = False
     carried: bool = False
-    # Proof that the checkout's bytes here are disposable residue (see
-    # lib/project_mod/stale_residue.py), so this step replaces them.
     disposed: str = ''
 
 
 class _Plan(list):
-    """Publication steps plus the complete generated-source read set."""
-
     def __init__(self, tree):
         super().__init__()
         self.tree = tree
@@ -117,143 +80,61 @@ class _Plan(list):
         self.untracked = set()
 
 
-def _untracked(top, roots):
-    return set(filter(None, git(top, 'ls-files', '--others', '--exclude-standard',
-                                '-z', '--', *roots).stdout.split('\0')))
+def _env() -> dict[str, str]:
+    from lib.tools.process_environment import inherited_child_environment
+    return inherited_child_environment()
 
 
-def _tree_files(top, revision, roots):
-    """Read the declared generator closure in one blob batch, never the entire repo (Rust)."""
-    parsed = _rust_bridge.call('cl_parse_ls_tree_entries', {
-        'stdout': git(top, 'ls-tree', '-r', '-z', revision, '--', *roots).stdout,
-    })
-    if not parsed['ok']:
-        raise Refused(parsed['reason'], parsed['paths'])
-    rows = parsed['entries']
-    entries = {r['path']: _Entry(r['mode'], r['oid']) for r in rows}
-    if not rows:
-        return entries, {}
-    raw = git(top, 'cat-file', '--batch', binary=True,
-              stdin=''.join(r['oid'] + '\n' for r in rows).encode()).stdout
-    decoded = _rust_bridge.call('cl_parse_cat_file_batch', {
-        'raw_b64': base64.b64encode(raw).decode('ascii'), 'keys': [r['path'] for r in rows],
-    })
-    return entries, {k: base64.b64decode(v) for k, v in decoded.items()}
+def _call_cl(op: str, payload: dict):
+    try:
+        return _rust_bridge.call(op, {'env': _env(), **payload})
+    except RuntimeError as error:
+        msg = str(error)
+        if msg.startswith('LANDING_ERROR:'):
+            raise LandingError(msg[len('LANDING_ERROR:'):]) from error
+        raise LandingError(msg) from error
 
 
-def _generated_tree(top, tree, outputs, old_outputs):
-    """Only reproducible outputs enter this private commit index, never WIP sources."""
-    with tempfile.TemporaryDirectory(prefix='git-land-index-') as directory:
-        env = {'GIT_INDEX_FILE': str(Path(directory) / 'index')}
-        git(top, 'read-tree', tree, env=env)
-        records = []
-        for path in sorted(set(old_outputs) | outputs.keys()):
-            if path in outputs:
-                oid = git(top, 'hash-object', '-w', '--stdin', binary=True,
-                           stdin=outputs[path]).stdout.decode().strip()
-                mode = old_outputs[path].mode if path in old_outputs else '100644'
-                records.append(f'{mode} {oid}\t{path}\0')
-            else:
-                records.append(f'0 {"0" * len(tree)}\t{path}\0')
-        if records:
-            git(top, 'update-index', '-z', '--index-info', stdin=''.join(records), env=env)
-        return git(top, 'write-tree', env=env).stdout.strip()
+def _raise_if_status(res: dict) -> None:
+    st = res.get('status')
+    if st == 'refused':
+        raise Refused(res['reason'], res.get('paths') or (), res.get('advice', ''))
+    if st == 'replan':
+        raise Replan()
 
 
-def _prepare_generated(top, head, tree, changes, plan):
-    from lib.project_mod.generated_integration import (
-        affected_families, build_outputs, family_roots, output_family)
+def _to_fp_tuple(val):
+    return tuple(_to_fp_tuple(x) if isinstance(x, list) else x for x in val)
 
-    families = affected_families(path for path, _, _ in changes)
-    if not families:
-        return {}, {}, set()
-    plan.roots = family_roots(families)
-    before_entries, before = _tree_files(top, head, plan.roots)
-    merged_entries, merged = _tree_files(top, tree, plan.roots)
-    plan.untracked = _untracked(top, plan.roots)
-    for path in before.keys() | merged.keys() | plan.untracked:
-        current = _current(top, path)
-        if current.kind not in ('file', 'missing'):
-            raise Refused('generated inputs and outputs must be regular files', [path])
-        plan.observed[path] = current
-    clean_outputs = build_outputs(top, families, merged, committed=True)
-    output_paths = {path for path in plan.observed if output_family(path) in families} | clean_outputs.keys()
-    for path in output_paths - plan.observed.keys():
-        plan.observed[path] = _current(top, path)
-    plan.tree = _generated_tree(top, tree, clean_outputs,
-                                {path: entry for path, entry in merged_entries.items()
-                                 if output_family(path) in families})
-    return before_entries, before, families
+
+def _to_fp_list(val):
+    return [_to_fp_list(x) if isinstance(x, tuple) else x for x in val]
+
+
+def _decode_current(raw: dict) -> _Current:
+    return _Current(
+        raw['kind'], _to_fp_tuple(raw['fingerprint']),
+        base64.b64decode(raw['data_b64']) if raw.get('data_b64') else b'',
+        bool(raw['executable']), str(raw.get('blocker', '')),
+    )
+
+
+def _encode_current_meta(cur: _Current) -> dict:
+    return {
+        'kind': cur.kind, 'fingerprint': _to_fp_list(cur.fingerprint),
+        'executable': bool(cur.executable), 'blocker': cur.blocker,
+    }
 
 
 def _b64_map(mapping):
     return {k: base64.b64encode(v).decode('ascii') for k, v in mapping.items()}
 
 
-def _finish_generated(top, plan, before_entries, before, families):
-    from lib.project_mod.generated_integration import build_outputs, output_family
-
-    if not families:
-        return
-    current = {path: state.data for path, state in plan.observed.items() if state.kind == 'file'}
-    cur_b64, bef_b64 = _b64_map(current), _b64_map(before)
-    prep = _rust_bridge.call('cl_finish_generated_prep', {
-        'observed_files_b64': cur_b64,
-        'observed_in_families': [p for p in plan.observed if output_family(p) in families],
-        'steps': [
-            {'path': s.path, 'action': s.action, 'in_families': output_family(s.path) in families,
-             'in_observed': s.path in plan.observed,
-             'data_b64': base64.b64encode(s.data).decode('ascii') if s.action == 'write' else ''}
-            for s in plan
-        ], 'before_b64': bef_b64,
-    })
-    if prep['dirty_outputs']:
-        reproduced = build_outputs(top, families, current, committed=False)
-        unexplained = sorted(p for p in prep['dirty_outputs'] if current.get(p) != reproduced.get(p))
-        if unexplained:
-            raise Refused('uncommitted generated edits are not reproducible from their sources',
-                          unexplained, 'Preserve those edits in their authored sources, regenerate, and rerun.')
-    combined = {k: base64.b64decode(v) for k, v in prep['combined_b64'].items()}
-    outputs = build_outputs(top, families, combined, committed=False)
-    committed_entries, committed = _tree_files(top, plan.tree, plan.roots)
-    steps = {step.path: step for step in plan}
-    output_paths = sorted({p for p in plan.observed if output_family(p) in families} | outputs.keys())
-    for path in output_paths:
-        if path not in plan.observed:
-            plan.observed[path] = _current(top, path)
-            if plan.observed[path].kind != 'missing':
-                raise Replan()
-    res = _rust_bridge.call('cl_finish_generated_steps', {
-        'output_paths': output_paths,
-        'observed_meta': {p: {'kind': plan.observed[p].kind, 'executable': plan.observed[p].executable}
-                          for p in output_paths},
-        'existing_steps': {p: {'old_mode': s.old.mode if s.old else None, 'new_mode': s.new.mode if s.new else None}
-                           for p, s in steps.items()},
-        'before_entries': {p: {'mode': e.mode} for p, e in before_entries.items()},
-        'committed_entries': {p: {'mode': e.mode} for p, e in committed_entries.items()},
-        'outputs_b64': _b64_map(outputs), 'current_b64': cur_b64,
-        'committed_b64': _b64_map(committed), 'before_b64': bef_b64,
-    })
-    if not res['ok']:
-        raise Refused(res['reason'], res['paths'])
-    for act in res['actions']:
-        path = act['path']
-        step = (_Step(path, before_entries.get(path), committed_entries.get(path), plan.observed[path])
-                if act['is_new'] else steps[path])
-        if act['is_new']:
-            plan.append(step)
-        step.executable, step.carried, step.action = act['executable'], act['carried'], act['action']
-        step.data = base64.b64decode(act['data_b64']) if act['data_b64'] else b''
-
-
 def git(cwd, *args, stdin=None, env=None, check=True, binary=False):
-    from lib.tools.process_environment import inherited_child_environment
-    # Routing/config injection never redirects a landing; identity stays the caller's.
-    environment = {key: value for key, value in inherited_child_environment().items()
-                   if not key.upper().startswith('GIT_')
-                   or key.upper().startswith(('GIT_AUTHOR_', 'GIT_COMMITTER_'))}
-    environment.update(LC_ALL='C', GIT_OPTIONAL_LOCKS='0', GIT_LITERAL_PATHSPECS='1')
-    environment.update(env or {})
+    environment = {k: v for k, v in _env().items()
+                   if not k.upper().startswith('GIT_')
+                   or k.upper().startswith(('GIT_AUTHOR_', 'GIT_COMMITTER_'))}
+    environment.update(LC_ALL='C', GIT_OPTIONAL_LOCKS='0', GIT_LITERAL_PATHSPECS='1', **(env or {}))
     argv = ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
             '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', *args]
     text = {} if binary else {'encoding': 'utf-8', 'errors': 'surrogateescape'}
@@ -267,7 +148,7 @@ def git(cwd, *args, stdin=None, env=None, check=True, binary=False):
 
 def rev(top: Path, revision: str) -> str:
     return git(top, 'rev-parse', '--verify', '--quiet', f'{revision}^{{commit}}',
-                check=False).stdout.strip()
+               check=False).stdout.strip()
 
 
 def git_paths(top: Path, *names: str) -> list[Path]:
@@ -280,68 +161,30 @@ def operations_in_progress(top: Path) -> list[str]:
             if path.exists()]
 
 
-def _changes(top: Path, head: str, tree: str) -> list[tuple[str, _Entry | None, _Entry | None]]:
-    stdout = git(top, 'diff', '--raw', '-z', '--no-renames', '--no-abbrev',
-                 '--no-ext-diff', head, tree).stdout
-    rows = _rust_bridge.call('cl_parse_changes', {'stdout': stdout})
-    return [
-        (
-            path,
-            None if old is None else _Entry(old['mode'], old['oid']),
-            None if new is None else _Entry(new['mode'], new['oid']),
-        )
-        for path, old, new in rows
-    ]
-
-
-def _to_fp_tuple(val):
-    return tuple(_to_fp_tuple(x) if isinstance(x, list) else x for x in val)
-
-
 def _current(top: Path, path: str, *, read: bool = True) -> _Current:
-    res = _rust_bridge.call('cl_read_current', {'top': str(top), 'path': path, 'read': bool(read)})
-    data = base64.b64decode(res['data_b64']) if res['data_b64'] else b''
-    return _Current(
-        res['kind'], _to_fp_tuple(res['fingerprint']), data,
-        bool(res['executable']), str(res['blocker']),
-    )
+    return _decode_current(_rust_bridge.call('cl_read_current', {
+        'top': str(top), 'path': path, 'read': bool(read),
+    }))
 
 
-def _smudged(top: Path, path: str, entry: _Entry) -> bytes:
-    # Batch --filters reports the unconverted size (Git 2.34), so read one by one.
-    if entry.mode == '120000':
-        return git(top, 'cat-file', 'blob', entry.oid, binary=True).stdout
-    return git(top, 'cat-file', '--filters', f'--path={path}', entry.oid,
-                binary=True).stdout
+def _tree_files(top, revision, roots):
+    res = _call_cl('w14e_cl_tree_files', {'top': str(top), 'revision': revision, 'roots': list(roots)})
+    if not res['ok']:
+        raise Refused(res['reason'], res['paths'])
+    entries = {p: _Entry(e['mode'], e['oid']) for p, e in res['entries'].items()}
+    files = {p: base64.b64decode(v) for p, v in res['files_b64'].items()}
+    return entries, files
 
 
-def _merge_file(top: Path, step: _Step) -> tuple[bytes | None, str]:
-    inputs = (step.current.data, _smudged(top, step.path, step.old),
-              _smudged(top, step.path, step.new))
-    with tempfile.TemporaryDirectory(prefix='git-land-file-') as directory:
-        names = []
-        for name, data in zip(('checkout', 'base', 'landed'), inputs):
-            (Path(directory) / name).write_bytes(data)
-            names.append(str(Path(directory) / name))
-        merged = git(top, 'merge-file', '-p', '-L', 'checkout', '-L', 'base',
-                      '-L', 'landed', *names, check=False, binary=True)
-    if merged.returncode == 0:
-        return merged.stdout, ''
-    if 0 < merged.returncode < 128:
-        return None, 'the branch and uncommitted edits in the checkout change the same lines'
-    return None, 'uncommitted edits in the checkout cannot be merged (binary content?)'
+def _generated_tree(top, tree, outputs, old_outputs):
+    return str(_call_cl('w14e_cl_generated_tree', {
+        'top': str(top), 'tree': tree, 'outputs_b64': _b64_map(outputs),
+        'old_modes': {p: e.mode for p, e in old_outputs.items()},
+    }))
 
 
 def plan(top: Path, head: str, tree: str, file_mode: bool, *, residue=None) -> _Plan:
-    """Plan each changed path; ``residue`` proves disposable uncommitted bytes.
-
-    ``residue(top, head, {path: working_blob})`` answers ``{path: proof}`` for
-    paths whose uncommitted bytes are provably not live work; a refused path it
-    proves is replaced instead of refusing the landing, and the step records the
-    proof. Omitted, every uncommitted edit keeps blocking (the default).
-    """
     from lib.project_mod.generated_integration import GeneratedOutputError
-
     try:
         return _plan_files(top, head, tree, file_mode, residue)
     except GeneratedOutputError as error:
@@ -349,219 +192,145 @@ def plan(top: Path, head: str, tree: str, file_mode: bool, *, residue=None) -> _
 
 
 def _plan_files(top: Path, head: str, tree: str, file_mode: bool, residue=None) -> _Plan:
-    from lib.project_mod.generated_integration import output_family
+    from lib.project_mod.generated_integration import build_outputs, output_family
 
-    refusals: list[tuple[str, str]] = []
     steps = _Plan(tree)
-    changes = _changes(top, head, tree)
-    before_entries, before, families = _prepare_generated(top, head, tree, changes, steps)
-    filtered = _rust_bridge.call('cl_filter_plan_changes', {
-        'changes': [[p, None if o is None else {'mode': o.mode, 'oid': o.oid},
-                     None if n is None else {'mode': n.mode, 'oid': n.oid}]
-                    for p, o, n in _changes(top, head, steps.tree)],
+    prep = _call_cl('w14e_cl_prepare_generated', {'top': str(top), 'head': head, 'tree': tree})
+    _raise_if_status(prep)
+    families = set(prep.get('families') or ())
+    observed_raw: dict = {}
+    before_entries: dict[str, dict] = {}
+    before_b64: dict[str, str] = {}
+    if families:
+        steps.roots = list(prep['roots'])
+        steps.untracked = set(prep['untracked'])
+        before_entries = dict(prep['before_entries'])
+        before_b64 = dict(prep['before_b64'])
+        observed_raw = dict(prep['observed'])
+        for p, raw in observed_raw.items():
+            steps.observed[p] = _decode_current(raw)
+        merged = {p: base64.b64decode(v) for p, v in prep['merged_b64'].items()}
+        clean_outputs = build_outputs(top, families, merged, committed=True)
+        for p in ({k for k in steps.observed if output_family(k) in families} | clean_outputs.keys()) - steps.observed.keys():
+            raw = _rust_bridge.call('cl_read_current', {'top': str(top), 'path': p, 'read': True})
+            observed_raw[p] = raw
+            steps.observed[p] = _decode_current(raw)
+        old_modes = {p: e['mode'] for p, e in prep['merged_entries'].items() if output_family(p) in families}
+        steps.tree = str(_call_cl('w14e_cl_generated_tree', {
+            'top': str(top), 'tree': tree, 'outputs_b64': _b64_map(clean_outputs), 'old_modes': old_modes,
+        }))
+
+    planned = _call_cl('w14e_cl_plan_steps', {
+        'top': str(top), 'head': head, 'plan_tree': steps.tree, 'file_mode': bool(file_mode),
+        'families': sorted(families), 'observed': observed_raw,
+        'changes': None if families else prep.get('changes'),
     })
-    refusals.extend((r[0], r[1]) for r in filtered['refusals'])
-    for path, old_d, new_d in filtered['kept']:
-        old = None if old_d is None else _Entry(old_d['mode'], old_d['oid'])
-        new = None if new_d is None else _Entry(new_d['mode'], new_d['oid'])
-        steps.append(_Step(path, old, new, steps.observed.get(path) or _current(top, path)))
-    files = [step for step in steps if step.current.kind == 'file']
-    oids = git(top, 'hash-object', '--stdin-paths',
-                stdin=''.join(step.path + '\n' for step in files)).stdout.split() if files else []
-    if len(oids) != len(files):
-        raise LandingError('git hash-object returned an incomplete answer')
-    use_sha256 = len(head) != 40
-
-    def entry_of(step: _Step, oid: str = '') -> _Entry | None:
-        raw = _rust_bridge.call('cl_entry_of', {
-            'kind': step.current.kind,
-            'data_b64': base64.b64encode(step.current.data).decode('ascii') if step.current.kind == 'link' else '',
-            'executable': bool(step.current.executable), 'oid': oid, 'file_mode': bool(file_mode),
-            'old_mode': step.old.mode if step.old else None,
-            'new_mode': step.new.mode if step.new else None, 'use_sha256': use_sha256,
-        })
-        return None if raw is None else _Entry(raw['mode'], raw['oid'])
-
-    hashed = dict(zip((step.path for step in files), oids))
-    deleted: set[str] = set()
-    blocked: list[_Step] = []
-    for step in steps:
-        kind = step.current.kind
-        if kind in ('dir', 'other'):
-            refusals.append((step.path, 'a directory or special file is in the way'))
-            continue
-        if kind == 'blocked':
-            blocked.append(step)
-            continue
-        if output_family(step.path) in families:
-            continue  # Sources determine these bytes in _finish_generated.
-        refusal = _classify(top, step, entry_of(step, hashed.get(step.path, '')), file_mode)
-        if refusal:
-            refusals.append((step.path, refusal))
-        elif step.action == 'delete':
-            deleted.add(step.path)
-    for step in blocked:
-        # A non-directory parent is fine only if this landing deletes it first.
-        if step.current.blocker not in deleted:
-            refusals.append((step.path, f'{step.current.blocker} is in the way'))
-            continue
-        refusal = _classify(top, step, None, file_mode)
-        if refusal:
-            refusals.append((step.path, refusal))
-    refusals = _dispose_stale_residue(top, head, steps, hashed, refusals, residue)
+    for row in planned['steps']:
+        steps.append(_Step(
+            row['path'],
+            None if row['old'] is None else _Entry(row['old']['mode'], row['old']['oid']),
+            None if row['new'] is None else _Entry(row['new']['mode'], row['new']['oid']),
+            steps.observed.get(row['path']) or _decode_current(row['current']),
+            row['action'],
+            base64.b64decode(row['data_b64']) if row['data_b64'] else b'',
+            bool(row['executable']), bool(row['carried']), str(row['disposed']),
+        ))
+    refusals = [(r[0], r[1]) for r in planned['refusals']]
+    if residue is not None and refusals:
+        hashed = planned['hashed']
+        by_path = {s.path: s for s in steps if s.current.kind == 'file' and s.path in hashed}
+        disputed = {p: hashed[p] for p, _ in refusals if p in by_path}
+        if disputed:
+            proofs = residue(top, head, disputed)
+            to_smudge = [{'path': p, 'mode': by_path[p].new.mode, 'oid': by_path[p].new.oid}
+                         for p in proofs if by_path[p].new is not None]
+            smudged = _call_cl('w14e_cl_smudge_batch', {'top': str(top), 'items': to_smudge}) if to_smudge else {}
+            for p, proof in proofs.items():
+                step = by_path[p]
+                if step.new is None:
+                    step.action = 'delete'
+                else:
+                    step.action, step.data = 'write', base64.b64decode(smudged[p])
+                    step.executable = step.new.mode == '100755'
+                step.carried = False
+                step.disposed = f"{proof['kind']}: {proof['evidence']}"
+            refusals = [(p, r) for p, r in refusals if p not in proofs]
     if refusals:
         raise Refused('the checkout has uncommitted work this landing would overwrite',
-                      [f'{path}: {reason}' for path, reason in refusals], _OVERLAP_ADVICE)
-    _finish_generated(top, steps, before_entries, before, families)
+                      [f'{p}: {r}' for p, r in refusals], _OVERLAP_ADVICE)
+    if families:
+        _finish_generated(top, steps, before_entries, before_b64, families, observed_raw)
     return steps
 
 
-def _dispose_stale_residue(top: Path, head: str, steps: list, hashed: dict,
-                           refusals: list[tuple[str, str]], residue) -> list[tuple[str, str]]:
-    """Replace the refused paths whose uncommitted bytes a proof disposes.
+def _finish_generated(top, steps, before_entries, before_b64, families, observed_raw):
+    from lib.project_mod.generated_integration import build_outputs, output_family
 
-    A proven path takes the landed content (or the landing's deletion) exactly
-    as an unmodified path would, and its step records the proof for the caller
-    to audit. Everything unproven keeps its refusal: the concurrent-work
-    protection is only narrowed by positive, content-addressed evidence.
-    """
-    if residue is None:
-        return refusals
-    by_path = {step.path: step for step in steps
-               if step.current.kind == 'file' and step.path in hashed}
-    disputed = {path: hashed[path] for path, _reason in refusals if path in by_path}
-    if not disputed:
-        return refusals
-    proofs = residue(top, head, disputed)
-    for path, proof in proofs.items():
-        step = by_path[path]
-        if step.new is None:
-            step.action = 'delete'
-        else:
-            step.action, step.data = 'write', _smudged(top, step.path, step.new)
-            step.executable = step.new.mode == '100755'
-        step.carried = False
-        step.disposed = f"{proof['kind']}: {proof['evidence']}"
-    return [(path, reason) for path, reason in refusals if path not in proofs]
-
-
-def _classify(top: Path, step: _Step, current: _Entry | None, file_mode: bool) -> str:
-    """Choose the step's action; return a refusal reason or '' (Rust)."""
-    from lib.project_mod.generated_integration import vite_graph_path
-    res = _rust_bridge.call('cl_classify_step', {
-        'old': None if step.old is None else {'mode': step.old.mode, 'oid': step.old.oid},
-        'new': None if step.new is None else {'mode': step.new.mode, 'oid': step.new.oid},
-        'current': None if current is None else {'mode': current.mode, 'oid': current.oid},
-        'is_vite': bool(vite_graph_path(step.path)),
+    current = {p: st.data for p, st in steps.observed.items() if st.kind == 'file'}
+    cur_b64 = _b64_map(current)
+    prep = _rust_bridge.call('cl_finish_generated_prep', {
+        'observed_files_b64': cur_b64,
+        'observed_in_families': [p for p in steps.observed if output_family(p) in families],
+        'steps': [
+            {'path': s.path, 'action': s.action, 'in_families': output_family(s.path) in families,
+             'in_observed': s.path in steps.observed,
+             'data_b64': base64.b64encode(s.data).decode('ascii') if s.action == 'write' else ''}
+            for s in steps
+        ], 'before_b64': before_b64,
     })
-    dec = res['decision']
-    if dec == 'keep':
-        return ''
-    if dec == 'delete':
-        step.action = 'delete'
-        return ''
-    if dec == 'write_smudged':
-        step.action, step.executable = 'write', bool(res['executable'])
-        step.data = _smudged(top, step.path, step.new)
-        return ''
-    if dec in ('vite_delete', 'vite_write'):
-        step.action = 'delete' if dec == 'vite_delete' else 'write'
-        step.data = b'' if dec == 'vite_delete' else _smudged(top, step.path, step.new)
-        step.executable = bool(res.get('executable', False))
-        step.carried = False
-        step.disposed = res['disposed']
-        return ''
-    if dec == 'need_merge':
-        merged, reason = _merge_file(top, step)
-        if merged is None:
-            return reason
-        step.action, step.data, step.carried = 'write', merged, True
-        step.executable = bool(res['executable'])
-        return ''
-    return res['reason']
+    if prep['dirty_outputs']:
+        reproduced = build_outputs(top, families, current, committed=False)
+        unexplained = sorted(p for p in prep['dirty_outputs'] if current.get(p) != reproduced.get(p))
+        if unexplained:
+            raise Refused('uncommitted generated edits are not reproducible from their sources',
+                          unexplained, 'Preserve those edits in their authored sources, regenerate, and rerun.')
+    combined = {k: base64.b64decode(v) for k, v in prep['combined_b64'].items()}
+    outputs = build_outputs(top, families, combined, committed=False)
+    by_path = {s.path: s for s in steps}
+    output_paths = sorted({p for p in steps.observed if output_family(p) in families} | outputs.keys())
+    fin = _call_cl('w14e_cl_finish_generated_finalize', {
+        'top': str(top), 'plan_tree': steps.tree, 'roots': steps.roots,
+        'output_paths': output_paths, 'observed': observed_raw,
+        'existing_steps': {p: {'old_mode': s.old.mode if s.old else None, 'new_mode': s.new.mode if s.new else None}
+                           for p, s in by_path.items()},
+        'before_entries': before_entries, 'outputs_b64': _b64_map(outputs),
+        'current_b64': cur_b64, 'before_b64': before_b64,
+    })
+    _raise_if_status(fin)
+    for p, raw in fin['extra_observed'].items():
+        steps.observed[p] = _decode_current(raw)
+    committed_entries = fin['committed_entries']
+    for act in fin['actions']:
+        p = act['path']
+        if act['is_new']:
+            be = before_entries.get(p)
+            ce = committed_entries.get(p)
+            step = _Step(p, _Entry(be['mode'], be['oid']) if be else None,
+                         _Entry(ce['mode'], ce['oid']) if ce else None, steps.observed[p])
+            steps.append(step)
+        else:
+            step = by_path[p]
+        step.executable, step.carried, step.action = act['executable'], act['carried'], act['action']
+        step.data = base64.b64decode(act['data_b64']) if act['data_b64'] else b''
 
 
 def revalidate(top: Path, branch_ref: str, head: str, steps: list[_Step]) -> None:
-    """Under index.lock: nothing the plan read may have moved."""
-    if git(top, 'symbolic-ref', '-q', 'HEAD', check=False).stdout.strip() != branch_ref:
-        raise Refused('the checkout switched branches during landing')
-    if rev(top, branch_ref) != head:
-        raise Replan()
-    busy = operations_in_progress(top)
-    if busy:
-        raise Refused(f'an operation is in progress ({", ".join(busy)})',
-                      advice='Rerun after it finishes.')
-    if git(top, 'ls-files', '-u', '-z').stdout:
-        raise Refused('the checkout has unresolved merge conflicts')
-    if steps:
-        listed = git(top, 'ls-files', '-s', '-v', '-z', '--',
-                      *(step.path for step in steps)).stdout
-        staged = _rust_bridge.call(
-            'cl_check_staged',
-            {
-                'listed': listed,
-                'steps': [
-                    {
-                        'path': step.path,
-                        'old': None if step.old is None else {'mode': step.old.mode, 'oid': step.old.oid},
-                        'new': None if step.new is None else {'mode': step.new.mode, 'oid': step.new.oid},
-                    }
-                    for step in steps
-                ],
-            },
-        )
-        if staged:
-            raise Refused('the checkout has staged changes on paths this landing changes',
-                          staged, 'Rerun after that change is committed or unstaged by its owner.')
-    for step in steps:
-        now = _current(top, step.path, read=False)
-        if (now.kind, now.fingerprint) != (step.current.kind, step.current.fingerprint):
-            raise Replan()
-    for path, observed in steps.observed.items():
-        now = _current(top, path, read=False)
-        if (now.kind, now.fingerprint) != (observed.kind, observed.fingerprint):
-            raise Replan()
-    if steps.roots and _untracked(top, steps.roots) != steps.untracked:
-        raise Replan()
-
-
-def _prepared_index(index_path: Path, top: Path, steps: list[_Step], oid_length: int) -> Path:
-    if not index_path.is_file():
-        raise Refused(f'{index_path} is missing; the checkout has no index to update')
-    descriptor, name = tempfile.mkstemp(prefix='index.git-land-', dir=str(index_path.parent))
-    os.close(descriptor)
-    prepared = Path(name)
-    shutil.copyfile(index_path, prepared)
-    shutil.copymode(index_path, prepared)
-    records = _rust_bridge.call('cl_index_records', {
+    res = _call_cl('w14e_cl_revalidate', {
+        'top': str(top), 'branch_ref': branch_ref, 'head': head,
         'steps': [
             {
                 'path': s.path,
-                'new_mode': s.new.mode if s.new else None,
-                'new_oid': s.new.oid if s.new else None,
+                'old': None if s.old is None else {'mode': s.old.mode, 'oid': s.old.oid},
+                'new': None if s.new is None else {'mode': s.new.mode, 'oid': s.new.oid},
+                'current_kind': s.current.kind,
+                'current_fingerprint': _to_fp_list(s.current.fingerprint),
             }
             for s in steps
-        ], 'oid_length': oid_length,
-    })
-    git(top, 'update-index', '-z', '--index-info', stdin=records,
-         env={'GIT_INDEX_FILE': str(prepared)})
-    return prepared
-
-
-def _apply(top: Path, steps: list[_Step]) -> None:
-    _rust_bridge.call('cl_apply_steps', {
-        'top': str(top), 'pid': os.getpid(),
-        'steps': [
-            {
-                'path': s.path,
-                'action': s.action,
-                'data_b64': base64.b64encode(s.data).decode('ascii') if s.action == 'write' else '',
-                'executable': bool(s.executable),
-                'new_mode': s.new.mode if s.new is not None else None,
-            }
-            for s in steps if s.action in ('delete', 'write')
         ],
+        'observed': {p: _encode_current_meta(obs) for p, obs in steps.observed.items()},
+        'roots': list(steps.roots), 'untracked': sorted(steps.untracked),
     })
+    _raise_if_status(res)
 
 
 def publish(top: Path, branch_ref: str, head: str, commit: str,
@@ -572,51 +341,40 @@ def publish(top: Path, branch_ref: str, head: str, commit: str,
         descriptor = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     except FileExistsError:
         raise IndexBusy(lock_path) from None
-    prepared = None
-    # index.lock stays held, and open, until the branch has moved: another
-    # landing that revalidated between this index and this ref would see the
-    # old tip with the new index, and one of the two compare-and-swaps would
-    # then fail with its merge staged but uncommitted. An open descriptor
-    # also keeps the holder visible to a landing that meets the lock.
     with os.fdopen(descriptor, 'wb'):
         try:
             revalidate(top, branch_ref, head, steps)
-            prepared = _prepared_index(index_path, top, steps, len(head))
-            try:
-                _apply(top, steps)
-            except OSError as error:
-                raise LandingError(
-                    f'writing the merged files failed ({error}); files already written '
-                    'carry the merge as uncommitted changes, the index and branch are '
-                    'unchanged') from error
-            # Git's own order: index first, then the ref. An interrupted landing
-            # leaves the merge staged, never a HEAD whose index reverts it.
-            os.replace(prepared, index_path)
-            prepared = None
+            res = _call_cl('w14e_cl_prepare_index_and_apply', {
+                'index_path': str(index_path), 'top': str(top), 'oid_length': len(head),
+                'pid': os.getpid(),
+                'index_steps': [
+                    {'path': s.path, 'new_mode': s.new.mode if s.new else None,
+                     'new_oid': s.new.oid if s.new else None}
+                    for s in steps
+                ],
+                'apply_steps': [
+                    {'path': s.path, 'action': s.action,
+                     'data_b64': base64.b64encode(s.data).decode('ascii') if s.action == 'write' else '',
+                     'executable': bool(s.executable),
+                     'new_mode': s.new.mode if s.new is not None else None}
+                    for s in steps if s.action in ('delete', 'write')
+                ],
+            })
+            _raise_if_status(res)
             moved = git(top, 'update-ref', '-m', reflog, branch_ref, commit, head, check=False)
             if moved.returncode:
                 raise LandingError(
                     f'the files and index carry merge {commit}, but {branch_ref} did not move '
                     f'from {head}: {moved.stderr.strip()[:400]}')
         finally:
-            # Never renamed, so the lock is still this publication's own.
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(lock_path)
-            if prepared is not None:
-                with contextlib.suppress(FileNotFoundError):
-                    prepared.unlink()
     announce_branch_moved()
     from lib.project_mod.frontend_refresh import refresh_after_landing
     refresh_after_landing(top, [step.path for step in steps])
 
 
 def announce_branch_moved() -> None:
-    """A branch moved: deliveries held against it are rechecked now, not on a timer.
-
-    A hint to this process's delivery receiver when one is loaded; it grants
-    nothing, imports nothing and runs no Git. A process without a receiver
-    (the git_land CLI) has nothing to tell.
-    """
     delivery = sys.modules.get('lib.project_mod.delivery')
     if delivery is not None:
         delivery.canonical_branch_moved()

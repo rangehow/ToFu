@@ -1,0 +1,20 @@
+//! Pure-Rust desktop bridge state authority for ToFu.
+//!
+//! Owns agent liveness, the command queue and claims, output streams and
+//! device routing state. Pure ordering and admission plans come from
+//! `tofu-runtime-ops`; this crate applies them to owned state and exposes the
+//! result over a persistent JSON-lines RPC daemon (`tofu-desktop-cli jsonl`)
+//! or direct single-shot subcommands.
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod error;
+pub mod rpc;
+pub mod state;
+
+pub use error::{DesktopError, DesktopResult};
+pub use rpc::RpcEngine;
+pub use state::DesktopEngine;
+
+#[cfg(test)]
+mod tests;

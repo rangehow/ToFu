@@ -2,9 +2,13 @@
 
 ## Scope
 
-This package owns the server-side bridge for connected desktop devices. Remote
-agent implementation lives in `lib/desktop_agent/`; install artifacts live in
-`lib/desktop_dist/`. Read `docs/modules/remote_execution.md`.
+This package owns the server-side bridge facade for connected desktop devices.
+The bridge state authority (device registry and liveness, command queue and
+claims, result settlement, output streams and TTLs) is the Rust
+`packages/tofu-desktop/` crate, reached through `tofu-desktop-cli jsonl`;
+`bridge.py` is a thin RPC facade with process-local wake notifications only.
+Remote agent implementation lives in `lib/desktop_agent/`; install artifacts
+live in `lib/desktop_dist/`. Read `docs/modules/remote_execution.md`.
 
 ## Editing rules
 

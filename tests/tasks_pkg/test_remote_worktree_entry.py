@@ -34,21 +34,10 @@ def _run_async(coro):
 
 
 @pytest.fixture(autouse=True)
-def _clean_bridge(monkeypatch):
-    monkeypatch.setattr(db, '_last_poll', [0.0])
-    with db.command_queue_lock:
-        db.command_queue.clear()
-        db._agents.clear()
-        db._streams.clear()
-    with db._async_waiters_lock:
-        db._async_waiters.clear()
+def _clean_bridge():
+    db.reset_state()
     yield
-    with db.command_queue_lock:
-        db.command_queue.clear()
-        db._agents.clear()
-        db._streams.clear()
-    with db._async_waiters_lock:
-        db._async_waiters.clear()
+    db.reset_state()
 
 
 def _register(agent_id, user_id='', name='box', roots=None):
@@ -60,17 +49,10 @@ def _register(agent_id, user_id='', name='box', roots=None):
 
 def _plant(cmd_id='cmd-1', cmd_type='desktop_list_files', target=None,
            user_id=''):
-    cmd = {
-        'id': cmd_id, 'type': cmd_type, 'params': {},
-        'created_at': time.time(), 'event': threading.Event(),
-        'result': None, 'error': None,
-    }
-    if target:
-        cmd['target_agent_id'] = target
-    cmd['user_id'] = user_id
-    with db.command_queue_lock:
-        db.command_queue[cmd_id] = cmd
-    return cmd
+    result, error = db.enqueue_desktop_command(
+        cmd_type, {}, target_agent_id=target, user_id=user_id, cmd_id=cmd_id)
+    assert error is None and result == cmd_id
+    return cmd_id
 
 
 def _drain(agent_id, user_id='', timeout=0.3):

@@ -188,9 +188,7 @@ def home(live_server, scheduler, monkeypatch):  # noqa: F811
     finally:
         for node in nodes:
             node.stop()
-        with db.command_queue_lock:
-            db.command_queue.clear()
-            db._agents.clear()
+        db.reset_state()
 
 
 def _payload(**extra):

@@ -34,18 +34,17 @@ OWNER, OTHER = 7, 8
 ROOT = Path(__file__).resolve().parents[2]
 
 
+_CLOCK = {'offset': 0.0}
+
+
 @pytest.fixture(autouse=True)
 def _clean_bridge(monkeypatch):
-    monkeypatch.setattr(db, '_last_poll', [0.0])
-    with db.command_queue_lock:
-        db.command_queue.clear()
-        db._agents.clear()
-        db._streams.clear()
+    _CLOCK['offset'] = 0.0
+    real_time = time.time
+    monkeypatch.setattr(db.time, 'time', lambda: real_time() + _CLOCK['offset'])
+    db.reset_state()
     yield
-    with db.command_queue_lock:
-        db.command_queue.clear()
-        db._agents.clear()
-        db._streams.clear()
+    db.reset_state()
 
 
 def _register(agent_id, name='', owner=OWNER, caps=None, kind=None):
@@ -57,8 +56,14 @@ def _register(agent_id, name='', owner=OWNER, caps=None, kind=None):
 
 
 def _offline(agent_id):
-    with db.command_queue_lock:
-        db._agents[agent_id]['last_seen'] -= db._CONNECTED_WINDOW_S + 1
+    """Age one device past the liveness window while keeping its peers online."""
+    peers = [record for record in (db.agent_snapshot(row['agent_id'])
+                                   for row in db.list_agents())
+             if record['agent_id'] != agent_id]
+    _CLOCK['offset'] += db._CONNECTED_WINDOW_S + 1
+    for record in peers:
+        db.register_agent(record['agent_id'], record, user_id=record['user_id'],
+                          key_id=record.get('key_id') or '')
 
 
 # ── contract ────────────────────────────────────────────────────────────
@@ -195,9 +200,9 @@ def test_ceiling_lowered_after_enqueue_withdraws_the_command_before_claim():
     assert error is None
     device_policy.set_ceiling(OWNER, 'a1', {}, expected_revision=1)
     assert db.take_pending_commands(agent_id='a1', user_id=str(OWNER)) == []
-    cmd = db.command_queue[cmd_id]
-    assert cmd['event'].is_set() and cmd['error'].startswith('permission_denied')
-    assert 'claimed_agent_id' not in cmd
+    cmd = db.command_snapshot(cmd_id)
+    assert cmd['settled'] and cmd['error'].startswith('permission_denied')
+    assert cmd['claimed_agent_id'] is None
 
 
 def test_claimed_command_carries_the_home_ceiling_and_the_node_rechecks_it():
@@ -216,8 +221,7 @@ def test_claimed_command_carries_the_home_ceiling_and_the_node_rechecks_it():
 
 # ── node loss: settle once, never elsewhere ─────────────────────────────
 
-def test_lost_device_settles_claimed_and_queued_calls_as_device_unavailable(monkeypatch):
-    monkeypatch.setattr(db, '_CONNECTED_WINDOW_S', 0.3)
+def test_lost_device_settles_claimed_and_queued_calls_as_device_unavailable():
     _register('a1', caps={})
     _register('a2', caps={})
     outcome = {}
@@ -229,10 +233,11 @@ def test_lost_device_settles_claimed_and_queued_calls_as_device_unavailable(monk
     worker = threading.Thread(target=call)
     worker.start()
     deadline = time.monotonic() + 2
-    while 'claimed-call' not in db.command_queue and time.monotonic() < deadline:
+    while db.command_snapshot('claimed-call') is None and time.monotonic() < deadline:
         time.sleep(0.01)
     assert [c['id'] for c in db.take_pending_commands(agent_id='a1', user_id=str(OWNER))] == [
         'claimed-call']
+    _CLOCK['offset'] += db._CONNECTED_WINDOW_S + 1
     started = time.monotonic()
     while worker.is_alive() and time.monotonic() - started < 3:
         _register('a2', caps={})  # another device stays online
@@ -267,9 +272,9 @@ def test_repeated_idempotency_key_attaches_to_the_queued_command():
     for thread in threads:
         thread.join(timeout=3)
     assert results == [({'ok': 1}, None), ({'ok': 1}, None)]
-    # Another owner or type can never reuse the key.
-    db.command_queue[cmd_id] = {**claimed[0], 'user_id': str(OWNER), 'event': threading.Event(),
-                                'target_agent_id': 'a1', 'type': 'desktop_list_files'}
+    # Another type can never reuse the key.
+    db.enqueue_desktop_command('desktop_list_files', {}, target_agent_id='a1',
+                               user_id=str(OWNER), cmd_id=cmd_id)
     assert db.send_desktop_command('desktop_write_file', {}, timeout=0, target_agent_id='a1',
                                    user_id=str(OWNER), cmd_id=cmd_id)[1].startswith(
         'Desktop command id is already used')

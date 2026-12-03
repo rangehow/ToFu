@@ -524,22 +524,22 @@ _injected_credentials = contextvars.ContextVar(
 class _CredentialValues:
     """Exact values of injected vault credentials and their redaction markers (Rust-backed)."""
 
-    def __init__(self, markers):
+    def __init__(self, markers, text_pairs=None, b64_pairs=None):
         self.markers = dict(markers)
-        self.text_pairs = sorted(self.markers.items(), key=lambda pair: -len(pair[0]))
-        self.byte_pairs = [(value.encode('utf-8'), marker.encode('utf-8'))
-                           for value, marker in self.text_pairs]
-        self._b64_pairs = [
-            [base64.b64encode(v).decode('ascii'), base64.b64encode(m).decode('ascii')]
-            for v, m in self.byte_pairs
-        ]
+        if text_pairs is None or b64_pairs is None:
+            prepared = _rust_bridge.call('rc_credential_pairs', {
+                'markers': dict(self.markers),
+            })
+            text_pairs, b64_pairs = prepared['text_pairs'], prepared['b64_pairs']
+        self.text_pairs = [(value, marker) for value, marker in text_pairs]
+        self._b64_pairs = [[value, marker] for value, marker in b64_pairs]
 
     @classmethod
     def from_env(cls, credential_env):
         res = _rust_bridge.call('rc_credential_markers', {
             'credential_env': dict(credential_env or {}),
         }, sanitize=True)
-        return cls(res['markers'])
+        return cls(res['markers'], res['text_pairs'], res['b64_pairs'])
 
     def __bool__(self):
         return bool(self.markers)
@@ -741,13 +741,9 @@ def _network_probe_execution_source(command):
     planned = prepare_network_probe(admitted)
     if planned is None:
         return None
-    if original is None:
-        return planned
-    # The trusted adapter already verified its exact wrapper. Only replace
-    # one verbatim original body; drift/ambiguous embedding runs unchanged.
-    if command.count(original) != 1:
-        return None
-    return command.replace(original, planned, 1)
+    return _rust_bridge.call('rc_network_probe_execution_source', {
+        'command': command, 'original': original, 'planned': planned,
+    })
 
 
 # Log forensics join a command to its later log lines (file history, process
@@ -1350,44 +1346,36 @@ def _safe_on_chunk(on_chunk, stream, text):
 
 
 class _BoundedCommandStream:
-    """Bound subprocess capture while the full stream flows through on_chunk."""
+    """Bound subprocess capture while the full stream flows through on_chunk (Rust)."""
 
     def __init__(self, limit=MAX_COMMAND_OUTPUT):
-        self.limit = max(1, int(limit))
-        self.head_limit = self.limit * 3 // 4
-        self.tail_limit = max(1, self.limit - self.head_limit)
-        self.head = bytearray()
-        self.tail = bytearray()
-        self.total = 0
-        # Redacted before capture, so the head/tail cut never splits a value.
         injected = _injected_credentials.get()
-        self._redaction = injected.stream(text=False) if injected is not None else None
+        self._handle = _rust_bridge.call('rc_capture_new', {
+            'limit': max(1, int(limit)),
+            'pairs_b64': injected._b64_pairs if injected is not None else [],
+        })
 
     def append(self, chunk):
         data = bytes(chunk or b'')
-        if self._redaction is not None:
-            data = self._redaction.feed(data)
         if not data:
             return
-        self.total += len(data)
-        room = self.head_limit - len(self.head)
-        if room > 0:
-            self.head.extend(data[:room])
-            data = data[room:]
-        if data:
-            self.tail.extend(data)
-            if len(self.tail) > self.tail_limit:
-                del self.tail[:-self.tail_limit]
+        _rust_bridge.call('rc_capture_append', {
+            'handle': self._handle,
+            'chunk_b64': base64.b64encode(data).decode('ascii'),
+        })
 
     def render(self):
-        # A held-back tail is no complete value; it ends the capture so far.
-        pending = self._redaction.pending if self._redaction is not None else b''
-        if self.total <= self.limit:
-            return bytes(self.head + self.tail) + pending
-        marker = (
-            f'\n\n… [stream capture truncated: {self.total:,} bytes total] …\n\n'
-        ).encode('utf-8')
-        return bytes(self.head) + marker + bytes(self.tail) + pending
+        data = _rust_bridge.call('rc_capture_render', {'handle': self._handle})
+        return base64.b64decode(data)
+
+    def close(self):
+        if self._handle is None:
+            return
+        handle, self._handle = self._handle, None
+        try:
+            _rust_bridge.call('rc_capture_free', {'handle': handle})
+        except Exception as error:  # release is best-effort; the result is settled
+            logger.debug('[run_command] capture release skipped: %s', error)
 
 
 def run_command_process(argv, *, command, timeout, base, task=None,
@@ -1665,6 +1653,8 @@ def _run_command_simple(command, full_command, timeout, base, task=None, on_chun
         if task is not None:
             task.pop('_subprocess_pid', None)
             task.pop('_subprocess_pgid', None)
+        stdout_chunks.close()
+        stderr_chunks.close()
         return (f'$ {command}\n\n'
                 f'Error executing command: {e}\n'
                 + ''.join(f'[{notice}]\n' for notice in group_notices)
@@ -1687,6 +1677,8 @@ def _run_command_simple(command, full_command, timeout, base, task=None, on_chun
     release_foreground_command(getattr(proc, '_tofu_foreground_record', None))
     stdout = stdout_chunks.render().decode('utf-8', errors='replace')
     stderr = stderr_chunks.render().decode('utf-8', errors='replace')
+    stdout_chunks.close()
+    stderr_chunks.close()
 
     if interrupted_by:
         return _format_run_output(command, stdout, stderr, -1,
@@ -1835,23 +1827,14 @@ def _kill_process_tree(proc, *, namespace_supervisor=False):
 # A command's result carries typed warnings about its own process group. They
 # sit before the terminal status lines, which every result parser end-anchors.
 GROUP_LINGERING_STOPPED = 'process-group-lingering-stopped'
-GROUP_RETIREMENT_INCOMPLETE = 'process-group-retirement-incomplete'
-_GROUP_WARNING_LINE = _re.compile(r'\n\[(warning process-group-[a-z-]+: [^\n]*)\]$')
-_TERMINAL_TRAILER = _re.compile(
-    r'(?:\n\[Command (?:timed out|aborted by user|interrupted by [^\n]+)\])?'
-    r'\n\[exit code: -?[0-9]{1,10}\]\s*$')
 
 
 def split_group_warnings(result: str) -> tuple[str, list[str]]:
-    """Detach the process-group warnings that precede a result's terminal trailer."""
-    trailer = _TERMINAL_TRAILER.search(result or '')
-    if trailer is None:
-        return result, []
-    body, warnings = result[:trailer.start()], []
-    while (match := _GROUP_WARNING_LINE.search(body)):
-        warnings.insert(0, match.group(1))
-        body = body[:match.start()]
-    return body + result[trailer.start():], warnings
+    """Detach the process-group warnings that precede a result's terminal trailer (Rust)."""
+    body, warnings = _rust_bridge.call('runcmd_split_group_warnings', {
+        'result': result or '',
+    })
+    return body, [str(warning) for warning in warnings]
 
 
 def _retirement_incomplete(proc, pgid, error) -> str:
@@ -1860,12 +1843,7 @@ def _retirement_incomplete(proc, pgid, error) -> str:
     proc._tofu_foreground_record = None
     logger.warning('[run_command] process group pgid=%s not quiescent after '
                    'SIGTERM/SIGKILL; result kept, record retained: %s', pgid, error)
-    return (f'warning {GROUP_RETIREMENT_INCOMPLETE}: processes of this command\'s '
-            f'process group {pgid} were still running after SIGTERM and SIGKILL, '
-            'for example blocked in uninterruptible I/O on a network filesystem. '
-            'The result above is unchanged. They exit when that wait ends and stay '
-            f'recorded for retirement; list them with `pgrep -a -g {pgid}` before '
-            'relying on files they hold.')
+    return _rust_bridge.call('rc_format_retirement_incomplete', {'pgid': int(pgid)})
 
 
 def _retire_command_group(proc, *, namespace_supervisor=False) -> list[str]:
@@ -2325,6 +2303,8 @@ def _run_command_interactive(command, full_command, timeout, base, stdin_callbac
             logger.debug('[tools] _run_command_interactive caught %s: %s', type(_e_audit).__name__, _e_audit)
         else:
             release_foreground_command(getattr(proc, '_tofu_foreground_record', None))
+        stdout_chunks.close()
+        stderr_chunks.close()
         return (f'$ {command}\n\n'
                 f'Error during interactive execution: {e}\n'
                 + ''.join(f'[{notice}]\n' for notice in group_notices)
@@ -2352,6 +2332,8 @@ def _run_command_interactive(command, full_command, timeout, base, stdin_callbac
     release_foreground_command(getattr(proc, '_tofu_foreground_record', None))
     stdout = stdout_chunks.render().decode('utf-8', errors='replace')
     stderr = stderr_chunks.render().decode('utf-8', errors='replace')
+    stdout_chunks.close()
+    stderr_chunks.close()
 
     if interrupted_by:
         return _format_run_output(command, stdout, stderr, -1,

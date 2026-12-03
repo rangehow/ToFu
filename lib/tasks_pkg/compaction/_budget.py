@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
 import json
 from typing import Any, Callable, Mapping
 
@@ -111,7 +110,12 @@ def _normalized_recovery_policy(value: Any) -> str:
 
 
 def _result_policy_token_limit(recovery_policy: str) -> int:
-    return int(_rust_bridge.call("budget_policy_token_limit", {"recovery_policy": recovery_policy}))
+    """Use the current declared-policy ceiling at every result fitting stage."""
+    return int(_rust_bridge.call("budget_policy_token_limit", {
+        "recovery_policy": recovery_policy,
+        "tool_limit": TOOL_RESULT_V2_MAX_TOKENS,
+        "source_limit": SOURCE_TOOL_RESULT_V2_MAX_TOKENS,
+    }))
 
 
 def _project_source_args(raw: Any) -> dict[str, Any] | None:
@@ -748,4 +752,7 @@ def mark_empty_result(tool_name: str, content: str) -> str:
     """Replace empty/whitespace-only tool results with a descriptive marker."""
     if not isinstance(content, str):
         return content
-    return str(_rust_bridge.call("budget_mark_empty", {"tool_name": tool_name, "content": content}))
+    marked = str(_rust_bridge.call("budget_mark_empty", {"tool_name": tool_name, "content": content}))
+    # Keep the producer's TrustedResultText identity (canonical evidence,
+    # envelope flag) when the Rust owner reports no change.
+    return content if marked == content else marked

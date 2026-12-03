@@ -16,6 +16,7 @@ import re
 import uuid
 import threading
 
+from lib.tools import _rust_bridge as _bridge
 from lib.tools.program_contract import MAX_OUTPUT_BYTES, MAX_SOURCE_BYTES, ProgramExecutionError
 from lib.tools.resource_policy import tool_result_cache_capacity
 from lib.tools.result_value import CanonicalReceipt, CapturedToolResult, ResultPart
@@ -125,14 +126,20 @@ def _accessible(entry, task, user_id, catalog_names):
 
 
 def _binding(name, arguments):
-    if not isinstance(name, str) or not name or len(name) > 200 or not isinstance(arguments, dict):
+    if not isinstance(name, str) or not isinstance(arguments, dict):
         return None
     try:
-        encoded = json.dumps([name, arguments], sort_keys=True, ensure_ascii=False,
-                             separators=(',', ':'), allow_nan=False).encode('utf-8')
+        json.dumps([name, arguments], ensure_ascii=False, allow_nan=False)
     except (ValueError, TypeError, RecursionError):
         return None
-    return (hashlib.sha256(encoded).hexdigest(), encoded) if len(encoded) <= MAX_SOURCE_BYTES else None
+    res = _bridge.call(
+        'program_results_binding',
+        {'name': name, 'arguments': arguments, 'max_source_bytes': MAX_SOURCE_BYTES},
+        strict=True,
+    )
+    if not isinstance(res, dict):
+        return None
+    return res['key'], res['binding_json'].encode('utf-8')
 
 
 def _call_binding(task, name, arguments):
@@ -172,16 +179,7 @@ def _complete_inline(canonical):
 
 def _snapshot_json_type(source):
     """Classify bounded original JSON once; never retain a second decoded tree."""
-    try:
-        def reject_constant(token):
-            raise ValueError(token)
-        value = json.loads(source, parse_constant=reject_constant)
-    except (ValueError, RecursionError):
-        return None
-    if value is None:
-        return 'null'
-    return {list: 'array', dict: 'object', str: 'string', int: 'number',
-            float: 'number', bool: 'boolean'}.get(type(value))
+    return _bridge.call('program_results_snapshot_json_type', {'source': str(source)})
 
 
 def retain_program_result(task, name, arguments, call_id, canonical, *, user_id):
@@ -276,12 +274,12 @@ def describe_program_input(task, entry, *, user_id, catalog_names):
 
 def validate_program_input_query(query):
     """The shared guest/callback contract for private input directory queries."""
-    if (not isinstance(query, dict) or set(query) - {'name', 'offset', 'limit'}
-            or ('name' in query and (not isinstance(query['name'], str)
-                                    or not 0 < len(query['name']) <= 200))
-            or type(query.get('offset', 0)) is not int or query.get('offset', 0) < 0
-            or type(query.get('limit', 16)) is not int or not 1 <= query.get('limit', 16) <= 16):
+    if not isinstance(query, dict):
         raise ProgramExecutionError('type_error', 'tools.inputs expects {name?, offset?:nonnegative integer, limit?:1..16}')
+    for key in ('offset', 'limit'):
+        if key in query and type(query[key]) is bool:
+            raise ProgramExecutionError('type_error', 'tools.inputs expects {name?, offset?:nonnegative integer, limit?:1..16}')
+    _bridge.call('program_results_validate_query', {'query': query}, sanitize=True)
     return query
 
 
@@ -324,40 +322,13 @@ def list_program_inputs(task, query, *, user_id, catalog_names, include_argument
 
 def validate_program_reference_selector(selector, arguments):
     """A reference is a bounded selector, never an execution capability."""
-    if (set(selector) != {'ref'} or not isinstance(selector['ref'], str)
-            or re.fullmatch(r'input_[0-9a-f]{32}', selector['ref']) is None
-            or arguments != {}):
-        artifact = isinstance(selector.get('ref'), str) and selector['ref'].startswith('tool-result:')
-        raise ProgramExecutionError('type_error',
-            ('tools.result received an artifact reference, not a retained input handle'
-             if artifact else 'tools.result expects one {ref:input_reference} selector'),
-            reason='artifact_reference' if artifact else 'invalid_input_selector',
-            retry_hint='Use programInput.read or tools.inputs({name:toolName}), then '
-                       'tools.result({ref:input.ref}). For artifactRef, use visible '
-                       'read_tool_artifact({artifact_ref:ref}) and process its pages. '
-                       'Do not repeat completed tool effects.')
+    _bridge.call('program_results_validate_selector', {'selector': selector, 'arguments': arguments}, sanitize=True)
 
 
 def read_program_result(task, name, arguments, *, user_id, budget, catalog_names):
     """Read owned canonical evidence; never execute tools or recover previews."""
     def unavailable(reason):
-        next_action = (
-            'Do not re-execute the source tool to recover historical output. '
-            'This lookup made no call; absence does not prove no earlier operation ran. '
-            'Use tools.inputs to locate an accessible retained input or read '
-            'an existing artifact for historical output; never repeat completed '
-            'or uncertain effects to recover it. To obtain new data with an '
-            'authorized read tool, explicitly use tools.invoke(name,args) in a '
-            'new program. That is a new observation, not historical recovery. '
-            'Otherwise report the evidence gap and continue independent work.')
-        if reason == 'input_byte_budget':
-            next_action = (
-                'Do not re-execute the source tool. Read retained inputs in '
-                'smaller groups across programs, or page an existing artifact '
-                'through an available tool. Return only the needed findings.')
-        return {'status':'error','error':{'code':'retained_result_unavailable',
-            'reason':reason,'tool':name, 'retryable':False,
-            'next_action':next_action},'output_truncated':False}
+        return dict(_bridge.call('program_results_unavailable', {'name': name, 'reason': reason}, sanitize=True))
 
     if task.get('aborted'):
         raise ProgramExecutionError('cancelled', 'Program result read cancelled')

@@ -25,9 +25,7 @@ use std::path::Path;
 
 use super::export_helpers::{sample_smooth_line, sample_svg_path};
 use super::motion::{build_deck_motion_plan, MORPH_NAME_PREFIX};
-use super::ooxml::{
-    atomic_write_bytes, detect_image_ext, probe_image_size, xml_escape, ZipWriter,
-};
+use super::ooxml::{atomic_write_bytes, detect_image_ext, probe_image_size, xml_escape, ZipWriter};
 use super::pptd::{
     cell_content, chart_series_palette, element_backdrop_color, readable_text_colors,
     resolve_color, resolve_media, shared_value_max, table_rows, table_style, text_style,
@@ -93,11 +91,8 @@ fn gradient_fill_xml(fill: &Value, theme: &Value) -> String {
             }
             let pos = f64_val(stop.get("position"), 0.0).clamp(0.0, 1.0);
             let pos_val = (pos * 100000.0) as i64;
-            let resolved = resolve_color(
-                stop.get("color").unwrap_or(&Value::Null),
-                theme,
-                "#000000",
-            );
+            let resolved =
+                resolve_color(stop.get("color").unwrap_or(&Value::Null), theme, "#000000");
             let (rgb, alpha) = parse_rgb_alpha(&resolved);
             if alpha < 0.999 {
                 stops_xml.push_str(&format!(
@@ -186,11 +181,7 @@ fn shadow_xml(shadow: Option<&Value>, theme: &Value) -> String {
     let dist = ox.hypot(oy);
     let deg = oy.atan2(ox).to_degrees();
     let dir = ((deg * 60000.0) as i64).rem_euclid(21600000);
-    let resolved = resolve_color(
-        sh.get("color").unwrap_or(&Value::Null),
-        theme,
-        "#00000040",
-    );
+    let resolved = resolve_color(sh.get("color").unwrap_or(&Value::Null), theme, "#00000040");
     let (rgb, alpha) = parse_rgb_alpha(&resolved);
     let alpha_val = (alpha * 100000.0) as i64;
     format!(
@@ -315,8 +306,12 @@ impl SlideRelAlloc {
     fn add(&mut self, rel_type: &str, target: &str, external: bool) -> String {
         let rid = format!("rId{}", self.next_id);
         self.next_id += 1;
-        self.rels
-            .push((rid.clone(), rel_type.to_string(), target.to_string(), external));
+        self.rels.push((
+            rid.clone(),
+            rel_type.to_string(),
+            target.to_string(),
+            external,
+        ));
         rid
     }
 
@@ -354,10 +349,7 @@ fn build_tx_body(
     let raw_text = py_str_or_empty(content.get("text"));
     let paragraphs = parse_rich_text(&Value::String(raw_text), theme);
 
-    let wrap = content
-        .get("wrap")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let wrap = content.get("wrap").and_then(Value::as_bool).unwrap_or(true);
     let wrap_attr = if wrap { "square" } else { "none" };
 
     let fit = content
@@ -497,7 +489,8 @@ fn build_tx_body(
                 } else {
                     st_color
                 };
-                let color_resolved = resolve_color(&Value::String(color_raw.to_string()), theme, color_raw);
+                let color_resolved =
+                    resolve_color(&Value::String(color_raw.to_string()), theme, color_raw);
                 let (rgb, _alpha) = parse_rgb_alpha(&color_resolved);
                 let fam_raw = if !run.font_family.is_empty() {
                     run.font_family.as_str()
@@ -545,10 +538,8 @@ fn build_tx_body(
                 let pieces: Vec<&str> = full_text.split('\n').collect();
                 for (piece_idx, piece) in pieces.iter().enumerate() {
                     if !piece.is_empty() || pieces.len() == 1 {
-                        runs_xml.push_str(&format!(
-                            "<a:r>{rpr}<a:t>{}</a:t></a:r>",
-                            xml_escape(piece)
-                        ));
+                        runs_xml
+                            .push_str(&format!("<a:r>{rpr}<a:t>{}</a:t></a:r>", xml_escape(piece)));
                     }
                     if piece_idx + 1 < pieces.len() {
                         runs_xml.push_str(&format!("<a:br>{rpr}</a:br>"));
@@ -626,7 +617,9 @@ fn build_freeform_sp(
         let rx = emu(px - min_x);
         let ry = emu(py - min_y);
         if idx == 0 {
-            path_cmds.push_str(&format!("<a:moveTo><a:pt x=\"{rx}\" y=\"{ry}\"/></a:moveTo>"));
+            path_cmds.push_str(&format!(
+                "<a:moveTo><a:pt x=\"{rx}\" y=\"{ry}\"/></a:moveTo>"
+            ));
         } else {
             path_cmds.push_str(&format!("<a:lnTo><a:pt x=\"{rx}\" y=\"{ry}\"/></a:lnTo>"));
         }
@@ -652,10 +645,10 @@ fn build_freeform_sp(
 
 struct MediaRegistry {
     next_id: usize,
-    by_path: HashMap<String, String>,       // abs_path -> "ppt/media/imageN.ext"
-    parts: Vec<(String, Vec<u8>)>,          // ("ppt/media/imageN.ext", bytes)
-    extensions: BTreeSet<String>,           // extensions needing Content_Types Default
-    sizes: HashMap<String, (u32, u32)>,     // abs_path -> (w, h)
+    by_path: HashMap<String, String>, // abs_path -> "ppt/media/imageN.ext"
+    parts: Vec<(String, Vec<u8>)>,    // ("ppt/media/imageN.ext", bytes)
+    extensions: BTreeSet<String>,     // extensions needing Content_Types Default
+    sizes: HashMap<String, (u32, u32)>, // abs_path -> (w, h)
 }
 
 impl MediaRegistry {
@@ -674,8 +667,8 @@ impl MediaRegistry {
             let sz = self.sizes.get(abs_path).copied().unwrap_or((0, 0));
             return Ok((part.clone(), sz));
         }
-        let bytes = std::fs::read(abs_path)
-            .map_err(|e| format!("cannot read image {abs_path}: {e}"))?;
+        let bytes =
+            std::fs::read(abs_path).map_err(|e| format!("cannot read image {abs_path}: {e}"))?;
         if bytes.is_empty() {
             return Err(format!("empty image file: {abs_path}"));
         }
@@ -786,7 +779,10 @@ fn build_picture_xml(
     };
     let mut av_lst = String::new();
     if prst != "rect" {
-        if let Some(adjs) = cs.and_then(|v| v.get("adjustments")).and_then(Value::as_array) {
+        if let Some(adjs) = cs
+            .and_then(|v| v.get("adjustments"))
+            .and_then(Value::as_array)
+        {
             for (i, adj) in adjs.iter().enumerate() {
                 let val = f64_val(Some(adj), 0.0) as i64;
                 av_lst.push_str(&format!("<a:gd name=\"adj{}\" fmla=\"val {val}\"/>", i + 1));
@@ -991,8 +987,7 @@ fn build_table_xml(
             // Cell fill
             let fill_s = match st.get("fill") {
                 Some(f) if f.get("type").and_then(Value::as_str) == Some("solid") => {
-                    let c =
-                        resolve_color(f.get("color").unwrap_or(&Value::Null), theme, "#000000");
+                    let c = resolve_color(f.get("color").unwrap_or(&Value::Null), theme, "#000000");
                     solid_fill_xml(&c, 1.0)
                 }
                 _ => "<a:noFill/>".to_string(),
@@ -1029,7 +1024,12 @@ fn build_table_xml(
     ))
 }
 
-fn chart_tx_pr(size_pt: Option<f64>, rgb: &str, font: Option<&str>, bold_italic_false: bool) -> String {
+fn chart_tx_pr(
+    size_pt: Option<f64>,
+    rgb: &str,
+    font: Option<&str>,
+    bold_italic_false: bool,
+) -> String {
     let mut attrs = String::new();
     if let Some(sz) = size_pt {
         attrs.push_str(&format!(" sz=\"{}\"", (sz * 100.0).round() as i64));
@@ -1172,9 +1172,7 @@ fn build_chart_xml(
             "<c:areaChart><c:grouping val=\"standard\"/><c:varyColors val=\"0\"/>\
              {ser_xml}{dlbls_xml}{ax_ids}</c:areaChart>"
         ),
-        "pie" => format!(
-            "<c:pieChart><c:varyColors val=\"1\"/>{ser_xml}{dlbls_xml}</c:pieChart>"
-        ),
+        "pie" => format!("<c:pieChart><c:varyColors val=\"1\"/>{ser_xml}{dlbls_xml}</c:pieChart>"),
         "doughnut" => format!(
             "<c:doughnutChart><c:varyColors val=\"1\"/>{ser_xml}{dlbls_xml}\
              <c:holeSize val=\"50\"/></c:doughnutChart>"
@@ -1230,9 +1228,7 @@ fn build_chart_xml(
     let legend_xml = if show_legend {
         let leg_sz = (h * 0.036).max(9.0);
         let leg_tx_pr = chart_tx_pr(Some(leg_sz), &muted_rgb, None, false);
-        format!(
-            "<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/>{leg_tx_pr}</c:legend>"
-        )
+        format!("<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/>{leg_tx_pr}</c:legend>")
     } else {
         String::new()
     };
@@ -1347,7 +1343,9 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
                         &mut media_reg,
                         &mut rels,
                     )
-                    .map_err(|e| RpcError::runtime_error(format!("page {} background: {e}", pi + 1)))?;
+                    .map_err(|e| {
+                        RpcError::runtime_error(format!("page {} background: {e}", pi + 1))
+                    })?;
                     shapes.push(EmittedShape {
                         element_id: "__background__".to_string(),
                         spid,
@@ -1504,9 +1502,7 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
                         let prst = prst_shape_name(sname);
                         let mut av_lst = String::new();
                         if !matches!(prst, "rect" | "ellipse" | "diamond") {
-                            if let Some(adjs) =
-                                el.get("adjustments").and_then(Value::as_array)
-                            {
+                            if let Some(adjs) = el.get("adjustments").and_then(Value::as_array) {
                                 let single = adjs.len() == 1;
                                 for (i, adj) in adjs.iter().enumerate() {
                                     let val = f64_val(Some(adj), 0.0).round() as i64;
@@ -1563,7 +1559,10 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
                         Some(arr) if arr.len() >= 2 => {
                             let vw = f64_val(arr.first(), w);
                             let vh = f64_val(arr.get(1), h);
-                            (if vw != 0.0 { vw } else { w }, if vh != 0.0 { vh } else { h })
+                            (
+                                if vw != 0.0 { vw } else { w },
+                                if vh != 0.0 { vh } else { h },
+                            )
                         }
                         _ => (w, h),
                     };
@@ -1676,17 +1675,17 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
                     let icon_name = py_str_or_empty(el.get("iconName"));
                     let fill = el.get("fill").filter(|v| v.is_object());
                     let color = match fill {
-                        Some(f) => resolve_color(
-                            f.get("color").unwrap_or(&Value::Null),
-                            theme,
-                            "#111111",
-                        ),
+                        Some(f) => {
+                            resolve_color(f.get("color").unwrap_or(&Value::Null), theme, "#111111")
+                        }
                         None => "#111111".to_string(),
                     };
                     let key = format!("icon:{icon_name}:{color}");
                     let png = resolved_assets.get(&key).cloned().unwrap_or_default();
                     if png.is_empty() {
-                        Err(format!("required icon could not be rasterised: {icon_name}"))
+                        Err(format!(
+                            "required icon could not be rasterised: {icon_name}"
+                        ))
                     } else {
                         let icon_el = json!({
                             "bounds": el.get("bounds").cloned().unwrap_or_else(|| json!([0, 0, 24, 24])),
@@ -2000,7 +1999,10 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
             } else {
                 sh.base_name.clone()
             };
-            shapes_xml.push_str(&sh.xml.replace(&sh.name_placeholder, &xml_escape(&final_name)));
+            shapes_xml.push_str(
+                &sh.xml
+                    .replace(&sh.name_placeholder, &xml_escape(&final_name)),
+            );
         }
 
         let spec = motion_slides.get(idx);
@@ -2026,8 +2028,11 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
              <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>{trans_xml}{timing_xml}</p:sld>",
             slide.bg_xml
         );
-        zip.add_file(&format!("ppt/slides/slide{slide_num}.xml"), slide_xml.as_bytes())
-            .map_err(RpcError::runtime_error)?;
+        zip.add_file(
+            &format!("ppt/slides/slide{slide_num}.xml"),
+            slide_xml.as_bytes(),
+        )
+        .map_err(RpcError::runtime_error)?;
         zip.add_file(
             &format!("ppt/slides/_rels/slide{slide_num}.xml.rels"),
             slide.rels.to_xml().as_bytes(),
@@ -2176,7 +2181,9 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
         " saveSubsetFonts=\"1\""
     };
     let notes_master_lst = match notes_master_rid {
-        Some(ref rid) => format!("<p:notesMasterIdLst><p:notesMasterId r:id=\"{rid}\"/></p:notesMasterIdLst>"),
+        Some(ref rid) => {
+            format!("<p:notesMasterIdLst><p:notesMasterId r:id=\"{rid}\"/></p:notesMasterIdLst>")
+        }
         None => String::new(),
     };
     let embedded_lst = if has_fntdata {
@@ -2203,15 +2210,21 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
     zip.add_file("ppt/presentation.xml", pres_xml.as_bytes())
         .map_err(RpcError::runtime_error)?;
 
-    zip.add_file("ppt/slideMasters/slideMaster1.xml", SLIDE_MASTER_XML.as_bytes())
-        .map_err(RpcError::runtime_error)?;
+    zip.add_file(
+        "ppt/slideMasters/slideMaster1.xml",
+        SLIDE_MASTER_XML.as_bytes(),
+    )
+    .map_err(RpcError::runtime_error)?;
     zip.add_file(
         "ppt/slideMasters/_rels/slideMaster1.xml.rels",
         SLIDE_MASTER_RELS_XML.as_bytes(),
     )
     .map_err(RpcError::runtime_error)?;
-    zip.add_file("ppt/slideLayouts/slideLayout1.xml", SLIDE_LAYOUT_XML.as_bytes())
-        .map_err(RpcError::runtime_error)?;
+    zip.add_file(
+        "ppt/slideLayouts/slideLayout1.xml",
+        SLIDE_LAYOUT_XML.as_bytes(),
+    )
+    .map_err(RpcError::runtime_error)?;
     zip.add_file(
         "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
         SLIDE_LAYOUT_RELS_XML.as_bytes(),
@@ -2226,8 +2239,11 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
     zip.add_file("ppt/tableStyles.xml", TABLE_STYLES_XML.as_bytes())
         .map_err(RpcError::runtime_error)?;
     if has_notes {
-        zip.add_file("ppt/notesMasters/notesMaster1.xml", NOTES_MASTER_XML.as_bytes())
-            .map_err(RpcError::runtime_error)?;
+        zip.add_file(
+            "ppt/notesMasters/notesMaster1.xml",
+            NOTES_MASTER_XML.as_bytes(),
+        )
+        .map_err(RpcError::runtime_error)?;
         zip.add_file(
             "ppt/notesMasters/_rels/notesMaster1.xml.rels",
             NOTES_MASTER_RELS_XML.as_bytes(),
@@ -2276,7 +2292,10 @@ fn resolve_image_source(
 fn notes_slide_xml(notes: &str) -> String {
     let mut paras = String::new();
     for line in notes.split('\n') {
-        paras.push_str(&format!("<a:p><a:r><a:t>{}</a:t></a:r></a:p>", xml_escape(line)));
+        paras.push_str(&format!(
+            "<a:p><a:r><a:t>{}</a:t></a:r></a:p>",
+            xml_escape(line)
+        ));
     }
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\

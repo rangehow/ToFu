@@ -1,3 +1,11 @@
+> **Python retirement (2026-12-04).** Every tracked `.py`/`.pyi`/`.pyc`
+> file and the Python test/build tooling were removed. The production server,
+> manager, storage authority and execution host are Rust binaries. Commands
+> below that call `python3`, `pytest`, `lane.py`, `git_land.py`,
+> `debug/inspect_conversation.py` or `make test` with Python selection are
+> historical; use `cargo test`, `cargo run`, `make` (Rust-only) and ordinary
+> Git worktrees. Do not reintroduce a Python backend or Python test oracle.
+
 # Repository guidance
 
 This file is the single source of repository-wide rules for every coding agent;

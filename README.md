@@ -1,3 +1,8 @@
+> **Rust-only runtime (2026-12-04).** The Python application, Python test
+> oracle and Python build tooling have been removed. The serving entrypoint is
+> `tofu-server`; the operator CLI is `tofu`; the lifecycle manager is
+> `tofu-manager`. See `docs/ARCHITECTURE.md`.
+
 <p align="center">
   <img src="https://raw.githubusercontent.com/rangehow/ToFu/main/static/icons/tofu-welcome.svg" width="140" height="160" alt="Tofu logo" /><br/>
   <img src="https://raw.githubusercontent.com/rangehow/ToFu/main/static/icons/tofu-brand-title.svg" width="280" height="78" alt="Tofu" /><br/>

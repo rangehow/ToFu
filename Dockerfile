@@ -14,6 +14,8 @@ RUN cargo build --release --locked --features embedded-mimalloc \
       --manifest-path packages/tofu-db/Cargo.toml \
     && cargo build --release --locked \
       --manifest-path packages/tofu-server/Cargo.toml \
+    && cargo build --release --locked \
+      --manifest-path packages/tofu-sql-authority/Cargo.toml \
     && cargo build --release --locked -p tofu-cli -p tofu-manager
 
 FROM node:22-bookworm AS frontend-builder
@@ -48,6 +50,15 @@ COPY --from=rust-builder --chown=tofu:tofu \
 COPY --from=rust-builder --chown=tofu:tofu \
     /build/target/release/tofu-manager \
     /app/target/release/tofu-manager
+COPY --from=rust-builder --chown=tofu:tofu \
+    /build/packages/tofu-sql-authority/target/release/tofu-sql-authority \
+    /usr/local/bin/tofu-sql-authority
+COPY --from=rust-builder --chown=tofu:tofu \
+    /build/target/release/tofu \
+    /usr/local/bin/tofu
+COPY --from=rust-builder --chown=tofu:tofu \
+    /build/target/release/tofu-manager \
+    /usr/local/bin/tofu-manager
 RUN mkdir -p /app/data/backups /app/logs /app/uploads \
     && chown -R tofu:tofu /app/data /app/logs /app/uploads
 ENV PORT=15000 \

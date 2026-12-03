@@ -45,3 +45,6 @@ pub use ops::{
 };
 pub use storage::{FnEnginePortsFactory, NativeEngineConfig, NativeEnginePortsFactory};
 pub use task::{SessionReport, TaskControl, TaskStatus, ToolCallReport};
+pub use tofu_core_rs::engine::cancel::CancelToken;
+pub use tofu_core_rs::engine::ports::EventSink;
+pub use tofu_core_rs::engine::types::{Message, Role, ToolCall};

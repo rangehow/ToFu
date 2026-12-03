@@ -1,10 +1,11 @@
 //! Agent-round engine port.
 //!
-//! `tofu-core-rs` measures the hot core of one agent round but is explicitly
-//! evidence-only: its crate description says "not wired into the product" and
-//! `docs/RUST_REWRITE_EVIDENCE.md` records that it executes no live Turn. This
-//! port keeps that truth in the composition instead of treating the prototype
-//! as a production engine or reaching for the resident Python host implicitly.
+//! The resident multi-round loop is owned by `tofu-execution-host`
+//! ([`crate::native_execution`]), which drives `tofu-core-rs::engine::session`
+//! directly. This narrower port is the composition's single-round engine
+//! boundary and is intentionally **not** composed: there is no separate
+//! production round surface, so it reports `engine_not_composed` instead of
+//! pretending the resident host and a per-round engine are the same owner.
 //!
 //! The port is intentionally narrower than [`ExecutionPort`](crate::execution):
 //! execution owns task admission/steering; an engine owns one model round. A

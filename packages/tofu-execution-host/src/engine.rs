@@ -37,11 +37,24 @@ pub struct EnginePorts {
 /// route resolution, tool policy and the durable store; the host never
 /// invents a second task/projection/event authority.
 pub trait EnginePortsFactory: Send + Sync {
+    /// Synchronous admission check before a task thread is created. The
+    /// default accepts; a production factory refuses a missing provider route
+    /// here so the caller receives a typed 400 instead of an accepted task
+    /// that can only fail asynchronously.
+    fn validate(&self, _task: &StartRequest) -> Result<(), HostError> {
+        Ok(())
+    }
+
     fn ports(&self, task: &StartRequest) -> Result<EnginePorts, HostError>;
 }
 
 /// Execute one accepted task and return its settled report.
 pub trait SessionLauncher: Send + Sync {
+    /// Admission check the host runs before registering a live task.
+    fn validate(&self, _task: &StartRequest) -> Result<(), HostError> {
+        Ok(())
+    }
+
     fn launch(
         &self,
         task: &StartRequest,
@@ -63,6 +76,10 @@ impl CoreSessionLauncher {
 }
 
 impl SessionLauncher for CoreSessionLauncher {
+    fn validate(&self, task: &StartRequest) -> Result<(), HostError> {
+        self.factory.validate(task)
+    }
+
     fn launch(
         &self,
         task: &StartRequest,

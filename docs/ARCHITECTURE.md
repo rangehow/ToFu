@@ -106,10 +106,11 @@ tofu-server
   ├─ tofu-front-host      HTTP transport, auth gate, native routes, conversation SSE
   ├─ tofu-storage-client  one loopback storage.v2 client shared by auth/SSE/routes
   ├─ tofu-front-push      in-process PushHub for native wake hints
+  ├─ tofu-execution-host  resident native task owner over the tofu-core-rs agent loop
   ├─ lifecycle            starting → ready → draining → stopped (monotonic)
   ├─ manager port         explicit external-supervisor boundary
-  ├─ engine port          tofu-core-rs evidence-only boundary
-  └─ execution port       explicit fail-closed resident-execution boundary
+  ├─ engine port          tofu-core-rs single-round evidence boundary
+  └─ execution port       native owner for supported start/abort operations
 ```
 
 `tofu-server serve` binds `TOFU_FRONT_LISTEN` (ephemeral `:0` is valid) and runs
@@ -123,13 +124,35 @@ validation, conversation SSE and native routes; without it, health/static still
 serve and every storage route fails closed with `503 database_unavailable`. No
 fallback store, proxy or child process is opened.
 
-Resident task/agent execution is **not** silently emulated. `ExecutionPort` is
-the explicit boundary; its default `UnavailableExecution` reports
-`execution_host_unavailable` and the host request gate refuses the known
-start/steer/abort surface after authentication and before native routing.
-`tofu-core-rs` remains an evidence-only prototype, so the resident Python
-execution host stays the owner and the refusal says so. `/api/push` keeps only
-the in-process wake hub: the WS socket door needs the Python
+**Resident execution.** `tofu-server` composes one
+`tofu_execution_host::NativeExecutionHost` and installs it as both the
+composition `ExecutionPort` and the task-route port. Each accepted task runs
+on its own OS thread through `tofu-core-rs::engine::session` (provider stream,
+tool rounds, tool-effect intents, checkpoints, settlement). The production
+port factory binds:
+
+- provider: the `tofu-core-rs` `ResilientStreamingProvider` over its rustls
+  transport, using the start request's explicit route or the
+  `TOFU_NATIVE_PROVIDER_BASE_URL` / `_API_KEY` / `_PROTOCOL` defaults;
+- tools: `ProductionToolPort` builtins with storage-backed tools when an
+  authority is composed; the Python pyhost is never attached;
+- durable state: the existing `StorageV2DurableStore` over the shared
+  storage.v2 client with the engine's `LiveProjection`, or the engine's
+  `MemoryStore` when no authority is configured;
+- redaction: the storage client's credential redactor, or exact-value
+  redaction without storage.
+
+`POST /api/v4/tasks/start` supports `kind: "native-turn"` with an explicit
+task/conversation/turn/attempt identity, model and already-reconstructed
+messages. A duplicate start of the same attempt is an idempotent receipt;
+another attempt of a running task is a typed `409`; a foreign owner reads as
+`404`. `POST /api/v4/tasks/{id}/abort` accepts a Stop through the engine's
+cancel token and settles the Turn through its normal terminal path. The
+`ExecutionPort` preflight admits start/abort and returns a typed
+`501 execution_operation_unsupported` for the other execution routes; it never
+falls back to `503 execution_host_unavailable` once the native owner is
+composed, and no Python child is spawned. `/api/push` keeps only the
+in-process wake hub: the WS socket door needs the Python
 `tofu.push-bridge/v1`, so a configured `TOFU_PUSH_SECRET` is refused instead of
 being ignored. Restart/rollback remains with the external `tofu-manager`
 supervisor; the process reports `restartSupported: false` instead of acquiring
@@ -138,14 +161,25 @@ manager duties it does not implement.
 **Alternatives considered:** proxying unclaimed paths to `server.py` keeps
 behavior but preserves the Python backend and makes the composition untestable
 as Rust-only; spawning the Python execution host from `tofu-server` hides the
-same fallback behind a child process; treating `tofu-core-rs` as production
-execution would claim a capability the evidence crate explicitly does not have.
-All three are rejected: the binary reports and refuses the gap.
+same fallback behind a child process; treating the single-round `EnginePort`
+as a resident host would claim a capability it does not have. All three are
+rejected: the binary either runs the native owner or returns a typed gap.
 
 **Explicit gaps (not claimed by this entrypoint):**
 
-- resident multi-round task/agent execution, live steers, background commands,
-  scheduler/timer triggers and channel outbox delivery (Python execution host);
+- live steer over HTTP (the internal port is implemented and tested against
+  the next provider request; the conversation-sync write path is not wired),
+  background-command handoff, task-scoped `tool_result`/human-response events,
+  scheduler/timer triggers, channel outbox delivery and multi-owner fan-out;
+- provider route resolution from the owner's storage model-routing document is
+  not composed; a native start needs an explicit provider route or the
+  composition-default environment values;
+- the storage store expects an already-accepted Attempt/Turn row and one
+  storage client owner; the native host does not claim schedulers, create
+  successor attempts, or run a resume-recovery sweep after a process restart;
+- durable steer commit/requeue through the application projection writer is
+  not wired; live steers are process-local and are confirmed/requeued only in
+  the host's lane;
 - the WS `/api/push` socket door and its Python publish bridge;
 - manager-owned restart commit points, rollback, known-good retention and
   resident-process replacement (`tofu-manager`);
@@ -155,11 +189,19 @@ All three are rejected: the binary reports and refuses the gap.
 - TLS termination and the production process-selection decision (`server.py`
   remains the live entrypoint until these gates pass).
 
-**Verification:** `cd packages/tofu-server && cargo test --locked --offline`
-(unit tests plus black-box tests that start the binary on an ephemeral port,
-assert a native endpoint, local `404`, typed `503 execution_host_unavailable`,
+**Verification:** `cd packages/tofu-execution-host && cargo test --locked --offline`
+(start → tool round → terminal with a scripted provider/tool port, event
+publication, live steer, abort, owner/idempotency rows, typed unsupported
+operations, shutdown, and a real isolated TofuDB storage.v2 task-event and Turn
+projection round), `cd packages/tofu-front-rs/host && cargo test --locked --offline`,
+`cd packages/tofu-server && cargo test --locked --offline` (unit tests plus
+black-box tests that start the binary on an ephemeral port, assert a native
+endpoint, local `404`, a typed unsupported task kind, a native-start receipt,
 an empty `/proc/<pid>/task/*/children`, and no `libpython` mapping), and
-`cargo clippy --locked --offline --all-targets -- -D warnings`.
+`cargo clippy --locked --offline --all-targets -- -D warnings` for the
+`tofu-execution-host` and `tofu-server` crates. The retained
+`tofu-front-host` tree still reports pre-existing clippy warnings under this
+toolchain; none are in the execution hook.
 
 ## Multi-agent execution and scaling boundaries
 

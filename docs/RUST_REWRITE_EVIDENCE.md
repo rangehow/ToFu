@@ -1249,11 +1249,15 @@ HTML/preview; it is not a narrow operation gate. No checker tests are repeated,
 no references/tolerances are changed, and no full-import parity follows from
 this source-only specification.
 
-**Phase 4 (execution engine): implementation candidate; not accepted or
-routed.** `packages/tofu-core-rs/src/engine/` extends the prototype. Its
-library/replay-only scope excludes the resident scheduler, launch defaults and
-`serverctl_pkg/execution_host.py`.
-No live Turn runs on it, and no production restart is part of verification.
+**Phase 4 (execution engine): resident host candidate routed for
+`native-turn`.** `packages/tofu-core-rs/src/engine/` extends the prototype.
+`packages/tofu-execution-host` now owns owner-scoped start/steer/abort over
+that loop in-process, and `tofu-server` composes it as the `ExecutionPort`
+plus the task-start/abort route port for `kind: "native-turn"`. This is not a
+full replacement for `serverctl_pkg/execution_host.py`: the scheduler, launch
+defaults, background-command handoff, task-scoped external events, durable
+steer commit/requeue, multi-owner fan-out and restart recovery dispatch remain
+explicit gaps in `docs/ARCHITECTURE.md`. No Python child is spawned.
 
 | Plan item | Delivered as | Gate |
 |---|---|---|

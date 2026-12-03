@@ -114,7 +114,7 @@ impl NativeEnginePortsFactory {
         let target = WireEndpointTarget {
             wire_model_id: task.model.clone(),
             base_url: base_url.clone(),
-            api_key,
+            api_key: api_key.clone(),
             protocol,
             extra_headers,
             inference_profile: None,
@@ -132,7 +132,7 @@ impl NativeEnginePortsFactory {
                 vec![WireEndpointTarget {
                     wire_model_id: fallback.clone(),
                     base_url,
-                    api_key: String::new(),
+                    api_key,
                     protocol,
                     extra_headers: Vec::new(),
                     inference_profile: None,
@@ -201,6 +201,24 @@ impl NativeEnginePortsFactory {
         .map_err(|error| HostError::LaunchFailed {
             detail: format!("storage store: {}: {}", error.code, error.message),
         })?;
+        // A scheduler that already claimed the durable worker job passes its
+        // exact fence through the start context. The engine never invents a
+        // claim; without one, storage enforces its own attempt checks.
+        let worker_claim = task
+            .context
+            .get("workerClaim")
+            .or_else(|| task.context.get("worker_claim"))
+            .cloned();
+        let flow_root = task
+            .context
+            .get("flowRootAttemptId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let store = match worker_claim {
+            Some(claim) => store.with_publication_fence(claim, flow_root),
+            None => store,
+        };
         Ok(Arc::new(store))
     }
 
@@ -220,6 +238,10 @@ impl NativeEnginePortsFactory {
 }
 
 impl EnginePortsFactory for NativeEnginePortsFactory {
+    fn validate(&self, task: &StartRequest) -> Result<(), HostError> {
+        self.provider(task).map(|_| ())
+    }
+
     fn ports(&self, task: &StartRequest) -> Result<EnginePorts, HostError> {
         let provider = self.provider(task)?;
         let workspace = self.workspace(task);
@@ -277,10 +299,13 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// A caller-supplied port factory closure.
+type PortsFactoryFn = dyn Fn(&StartRequest) -> Result<EnginePorts, HostError> + Send + Sync;
+
 /// A factory over caller-supplied ports (scripted tests, specialized
 /// single-owner compositions).
 pub struct FnEnginePortsFactory {
-    factory: Box<dyn Fn(&StartRequest) -> Result<EnginePorts, HostError> + Send + Sync>,
+    factory: Box<PortsFactoryFn>,
 }
 
 impl FnEnginePortsFactory {

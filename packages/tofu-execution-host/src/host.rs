@@ -47,6 +47,7 @@ struct SettledTask {
 struct HostInner {
     launcher: Arc<dyn SessionLauncher>,
     sink: Arc<dyn EventSink>,
+    admission: Mutex<()>,
     active: Mutex<HashMap<String, ActiveTask>>,
     settled: Mutex<HashMap<String, SettledTask>>,
     shutting_down: AtomicBool,
@@ -86,6 +87,7 @@ impl NativeExecutionHost {
             inner: Arc::new(HostInner {
                 launcher,
                 sink,
+                admission: Mutex::new(()),
                 active: Mutex::new(HashMap::new()),
                 settled: Mutex::new(HashMap::new()),
                 shutting_down: AtomicBool::new(false),
@@ -125,7 +127,11 @@ impl ExecutionHostPort for NativeExecutionHost {
     }
 
     fn start(&self, request: StartRequest) -> Result<StartReceipt, HostError> {
-        request.validate()?;
+        request.identity.validate()?;
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            return Err(HostError::ShuttingDown);
+        }
+        let _admission = self.inner.admission.lock().unwrap_or_else(|e| e.into_inner());
         if self.inner.shutting_down.load(Ordering::SeqCst) {
             return Err(HostError::ShuttingDown);
         }
@@ -133,15 +139,15 @@ impl ExecutionHostPort for NativeExecutionHost {
         let attempt_id = request.identity.attempt_id.clone();
         let owner_user_id = request.identity.owner_user_id;
 
-        {
+        let stale_join = {
             let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = active.get(&key) {
-                if entry.owner_user_id != owner_user_id {
+            match active.get(&key) {
+                Some(entry) if entry.owner_user_id != owner_user_id => {
                     return Err(HostError::TaskNotFound {
                         task_id: key.clone(),
                     });
                 }
-                if entry.attempt_id == attempt_id {
+                Some(entry) if entry.attempt_id == attempt_id => {
                     return Ok(StartReceipt {
                         task_id: key,
                         attempt_id,
@@ -149,17 +155,18 @@ impl ExecutionHostPort for NativeExecutionHost {
                         duplicate: true,
                     });
                 }
-                if !entry.control.status().is_terminal() {
+                Some(entry) if !entry.control.status().is_terminal() => {
                     return Err(HostError::TaskAlreadyRunning {
                         task_id: key,
                         running_attempt_id: entry.attempt_id.clone(),
                     });
                 }
-                let stale = active.remove(&key).expect("checked entry");
-                if let Some(join) = stale.join {
-                    let _ = join.join();
-                }
+                Some(_) => active.remove(&key).and_then(|entry| entry.join),
+                None => None,
             }
+        };
+        if let Some(join) = stale_join {
+            let _ = join.join();
         }
 
         {
@@ -182,6 +189,8 @@ impl ExecutionHostPort for NativeExecutionHost {
             }
         }
 
+        request.validate()?;
+        self.inner.launcher.validate(&request)?;
         let control = TaskControl::new(request.identity.clone());
         let cancel = control.cancel_token();
         let sink = Arc::new(TeeSink::new(vec![
@@ -333,12 +342,18 @@ impl ExecutionHostPort for NativeExecutionHost {
         if request.owner_user_id == 0 {
             return Err(HostError::UnauthorizedOwner);
         }
-        let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(entry) = self
-            .inner
-            .find_active(&active, request.owner_user_id, &request.task_id)
-        {
-            if entry.control.status().is_terminal() {
+        let control = {
+            let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            match self
+                .inner
+                .find_active(&active, request.owner_user_id, &request.task_id)
+            {
+                Ok(entry) => Some(Arc::clone(&entry.control)),
+                Err(_) => None,
+            }
+        };
+        if let Some(control) = control {
+            if control.status().is_terminal() {
                 return Ok(AbortReceipt {
                     task_id: request.task_id,
                     accepted: false,
@@ -350,14 +365,13 @@ impl ExecutionHostPort for NativeExecutionHost {
             } else {
                 request.reason.trim()
             };
-            let accepted = entry.control.cancel(reason);
+            let accepted = control.cancel(reason);
             return Ok(AbortReceipt {
                 task_id: request.task_id,
                 accepted,
                 already_cancelled: !accepted,
             });
         }
-        drop(active);
         self.task_visible(request.owner_user_id, &request.task_id)?;
         Ok(AbortReceipt {
             task_id: request.task_id,
@@ -431,6 +445,7 @@ impl ExecutionHostPort for NativeExecutionHost {
     }
 
     fn shutdown(&self, reason: &str) -> usize {
+        let _admission = self.inner.admission.lock().unwrap_or_else(|e| e.into_inner());
         self.inner.shutting_down.store(true, Ordering::SeqCst);
         let mut handles = Vec::new();
         let mut controls = Vec::new();

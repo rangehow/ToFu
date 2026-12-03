@@ -44,6 +44,7 @@ pub mod database_panel;
 pub(crate) mod deflate;
 pub mod devices;
 pub mod dispatch;
+pub mod execution;
 pub(crate) mod fernet;
 pub mod folders;
 pub(crate) mod http_client;
@@ -280,6 +281,7 @@ pub struct NativeRoutes {
     last_proxied_api_traffic_ms: AtomicU64,
     push_hub: Option<Arc<PushHub>>,
     wake_broker: Option<Arc<ConversationWakeBroker>>,
+    task_execution: Option<execution::SharedTaskExecutionPort>,
     license_store: OnceLock<Arc<tofu_licensing::LicenseStore>>,
 }
 
@@ -324,6 +326,7 @@ impl NativeRoutes {
             last_proxied_api_traffic_ms: AtomicU64::new(0),
             push_hub: None,
             wake_broker: None,
+            task_execution: None,
             license_store: OnceLock::new(),
         })
     }
@@ -344,6 +347,22 @@ impl NativeRoutes {
             .expect("wake broker attaches before NativeRoutes is shared")
             .wake_broker = Some(broker);
         self
+    }
+
+    /// Attach the composed resident-execution owner. The task start/abort
+    /// routes then delegate to it after authentication.
+    pub fn with_task_execution(
+        mut self: Arc<Self>,
+        port: execution::SharedTaskExecutionPort,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("task execution port attaches before NativeRoutes is shared")
+            .task_execution = Some(port);
+        self
+    }
+
+    pub(crate) fn task_execution(&self) -> Option<&execution::SharedTaskExecutionPort> {
+        self.task_execution.as_ref()
     }
 
     /// Override the auth-mode state provider (used by deterministic tests).

@@ -936,6 +936,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tofu-core-rs",
+ "tofu-db",
  "tofu-storage-client",
 ]
 

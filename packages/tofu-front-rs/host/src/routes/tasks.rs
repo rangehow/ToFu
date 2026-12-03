@@ -365,13 +365,28 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
-            if require_owner_id(principal).is_none() {
+            let Some(owner_id) = require_owner_id(principal) else {
                 return Some(v4_unauthorized(method, path, request_id));
-            }
+            };
             let parsed = match parse_json_body(body, headers, false, false, None) {
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
             };
+            if let Some(execution) = routes.task_execution() {
+                let body_value = Value::Object(parsed.clone());
+                return Some(match execution.start_task(owner_id, &body_value) {
+                    Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
+                    Err(error) => v4_problem(
+                        method,
+                        error.status,
+                        &error.code,
+                        &error.title,
+                        &error.detail,
+                        path,
+                        request_id,
+                    ),
+                });
+            }
             let kind = parsed
                 .get("kind")
                 .and_then(Value::as_str)
@@ -548,6 +563,33 @@ pub(crate) async fn handle(
         TasksRoute::TaskAbort(task_id) => {
             if *method != Method::POST {
                 return None;
+            }
+            if let Some(execution) = routes.task_execution() {
+                let Some(owner_id) = require_owner_id(principal) else {
+                    return Some(v4_unauthorized(method, path, request_id));
+                };
+                match execution.abort_task(owner_id, &task_id) {
+                    Ok(data) => {
+                        return Some(v4_json_response(
+                            method,
+                            StatusCode::OK,
+                            &data,
+                            request_id,
+                        ))
+                    }
+                    Err(error) if error.status == StatusCode::NOT_FOUND => {}
+                    Err(error) => {
+                        return Some(v4_problem(
+                            method,
+                            error.status,
+                            &error.code,
+                            &error.title,
+                            &error.detail,
+                            path,
+                            request_id,
+                        ))
+                    }
+                }
             }
             handle_task_abort(routes, method, path, &task_id, principal, request_id).await
         }
@@ -4254,5 +4296,193 @@ async fn handle_task_abort(
         }
         Ok(None) => Some(v4_not_found(method, "Task not found", path, request_id)),
         Err(_) => Some(v4_not_found(method, "Task not found", path, request_id)),
+    }
+}
+
+#[cfg(test)]
+mod execution_port_tests {
+    use super::*;
+    use crate::auth::AuthContext;
+    use crate::routes::execution::{TaskExecutionFailure, TaskExecutionPort};
+    use crate::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
+
+    struct NoopStore;
+
+    impl ApiStoragePort for NoopStore {
+        fn query(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            Err(RouteStorageError::new(
+                "database_unavailable",
+                "test store has no rows",
+                false,
+                None,
+                None,
+            ))
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Err(RouteStorageError::new(
+                "database_unavailable",
+                "test store has no rows",
+                false,
+                None,
+                None,
+            ))
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingPort {
+        started: Mutex<Vec<(i64, Value)>>,
+        aborted: Mutex<Vec<(i64, String)>>,
+    }
+
+    impl TaskExecutionPort for RecordingPort {
+        fn start_task(
+            &self,
+            owner_user_id: i64,
+            body: &Value,
+        ) -> Result<Value, TaskExecutionFailure> {
+            self.started
+                .lock()
+                .unwrap()
+                .push((owner_user_id, body.clone()));
+            Ok(json!({"taskId": "native-task", "kind": "native-turn", "deduped": false}))
+        }
+
+        fn abort_task(
+            &self,
+            owner_user_id: i64,
+            task_id: &str,
+        ) -> Result<Value, TaskExecutionFailure> {
+            self.aborted
+                .lock()
+                .unwrap()
+                .push((owner_user_id, task_id.to_owned()));
+            Ok(json!({"aborted": true, "taskId": task_id}))
+        }
+    }
+
+    fn principal() -> AuthContext {
+        AuthContext {
+            key_id: "k-7".into(),
+            name: "user-7".into(),
+            scopes: ["tasks"].into_iter().map(str::to_owned).collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: String::new(),
+            tenant_id: None,
+        }
+        .validate()
+        .unwrap()
+    }
+
+    fn routes(port: Arc<RecordingPort>) -> Arc<NativeRoutes> {
+        NativeRoutes::with_store(Arc::new(NoopStore)).with_task_execution(port)
+    }
+
+    fn json_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+        headers
+    }
+
+    #[tokio::test]
+    async fn start_is_delegated_after_authentication() {
+        let port = Arc::new(RecordingPort::default());
+        let routes = routes(Arc::clone(&port));
+        let body = json!({"kind": "native-turn", "taskId": "native-task"});
+        let response = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/tasks/start",
+            None,
+            &json_headers(),
+            body.to_string().as_bytes(),
+            Some(&principal()),
+            "req-1",
+        )
+        .await
+        .expect("start is a native route");
+        assert_eq!(response.status(), StatusCode::OK);
+        let recorded = port.started.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, 7);
+        assert_eq!(recorded[0].1["kind"], "native-turn");
+    }
+
+    #[tokio::test]
+    async fn abort_is_delegated_before_the_durable_row_path() {
+        let port = Arc::new(RecordingPort::default());
+        let routes = routes(Arc::clone(&port));
+        let response = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/tasks/native-task/abort",
+            None,
+            &HeaderMap::new(),
+            b"",
+            Some(&principal()),
+            "req-2",
+        )
+        .await
+        .expect("abort is a native route");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            port.aborted.lock().unwrap().as_slice(),
+            &[(7, "native-task".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_port_refusal_is_rendered_as_a_typed_problem() {
+        struct RefusingPort;
+        impl TaskExecutionPort for RefusingPort {
+            fn start_task(
+                &self,
+                _owner_user_id: i64,
+                _body: &Value,
+            ) -> Result<Value, TaskExecutionFailure> {
+                Err(TaskExecutionFailure::new(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "execution_operation_unsupported",
+                    "Execution operation unsupported",
+                    "no retained Python fallback",
+                ))
+            }
+
+            fn abort_task(
+                &self,
+                _owner_user_id: i64,
+                task_id: &str,
+            ) -> Result<Value, TaskExecutionFailure> {
+                Err(TaskExecutionFailure::not_found(task_id))
+            }
+        }
+        let routes = NativeRoutes::with_store(Arc::new(NoopStore))
+            .with_task_execution(Arc::new(RefusingPort));
+        let response = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/tasks/start",
+            None,
+            &json_headers(),
+            b"{}",
+            Some(&principal()),
+            "req-3",
+        )
+        .await
+        .expect("start is a native route");
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
     }
 }

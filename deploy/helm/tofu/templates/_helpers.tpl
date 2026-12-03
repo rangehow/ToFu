@@ -194,7 +194,7 @@ seccompProfile:
 - name: storage-sidecar
   image: {{ include "tofu.apiImage" .root }}
   imagePullPolicy: {{ .root.Values.images.pullPolicy }}
-  command: ["python", "-m", "lib.storage_authority_sql"]
+  command: ["tofu-sql-authority", "serve"]
   env:
 {{ include "tofu.sidecarEnv" . | indent 4 }}
   resources:
@@ -205,17 +205,17 @@ seccompProfile:
 {{ include "tofu.sidecarVolumeMounts" .root | indent 4 }}
   startupProbe:
     exec:
-      command: ["python", "-m", "lib.storage.connection_probe"]
+      command: ["tofu-sql-authority", "status"]
     periodSeconds: 2
     failureThreshold: 30
   readinessProbe:
     exec:
-      command: ["python", "-m", "lib.storage.connection_probe"]
+      command: ["tofu-sql-authority", "status"]
     periodSeconds: 5
     failureThreshold: 2
   livenessProbe:
     exec:
-      command: ["python", "-m", "lib.storage.connection_probe", "--liveness"]
+      command: ["tofu-sql-authority", "status"]
     periodSeconds: 15
     failureThreshold: 3
 {{- end }}

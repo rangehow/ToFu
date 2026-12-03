@@ -118,59 +118,42 @@ WEDGE_STATE="${PROJ}/data/.tofu_guard_wedge"
 cd "${PROJ}" || { echo "FATAL: cannot cd ${PROJ}"; exit 1; }
 mkdir -p "${PROJ}/data" "${PROJ}/logs"
 
-# ── env python, mirroring restart_15000.sh / `tofu bootstrap` (.tofu_env.json) ──
-detect_python() {
-  local marker="${PROJ}/.tofu_env.json"
-  local bootstrap='' candidate='' py=''
-  if [ -f "${marker}" ]; then
-    for candidate in "${PROJ}/.venv/bin/python" \
-        "$(command -v python3 2>/dev/null)" \
-        "$(command -v python 2>/dev/null)"; do
-      if [ -n "${candidate}" ] && [ -x "${candidate}" ]; then
-        bootstrap="${candidate}"
-        break
-      fi
-    done
-    [ -n "${bootstrap}" ] || {
-      echo "FATAL: cannot parse ${marker}; reinstall or set TOFU_RUNTIME_PYTHON." >&2
-      return 1
-    }
-    py="$("${bootstrap}" - "${marker}" <<'PYEOF'
-import json
-import sys
-
-try:
-    with open(sys.argv[1], encoding='utf-8') as stream:
-        value = json.load(stream).get('python')
-except (OSError, TypeError, ValueError):
-    raise SystemExit(2)
-if not isinstance(value, str) or not value:
-    raise SystemExit(2)
-sys.stdout.write(value)
-PYEOF
-)" || {
-      echo "FATAL: invalid ${marker}; rerun install.sh after moving this checkout." >&2
-      return 1
-    }
-    [ -x "${py}" ] || {
-      echo "FATAL: ${marker} points to missing Python: ${py}" >&2
-      echo "       Rerun install.sh after moving this checkout." >&2
-      return 1
-    }
-    printf '%s' "${py}"
-    return 0
-  fi
-  if [ -x "${PROJ}/.venv/bin/python" ]; then
-    printf '%s' "${PROJ}/.venv/bin/python"
-    return 0
-  fi
-  command -v python3 || command -v python || {
-    echo "FATAL: no runtime Python found; run install.sh first." >&2
-    return 1
-  }
+# ── Rust binaries (the Python runtime and server.py are retired) ──
+resolve_runtime() {
+  local candidate
+  for candidate in \
+    "${PROJ}/target/release/tofu-server" \
+    "${PROJ}/target/debug/tofu-server" \
+    "${PROJ}/packages/tofu-server/target/release/tofu-server" \
+    "${PROJ}/packages/tofu-server/target/debug/tofu-server" \
+    "$(command -v tofu-server 2>/dev/null || true)"
+  do
+    if [ -n "${candidate}" ] && [ -x "${candidate}" ]; then
+      printf '%s' "${candidate}"
+      return 0
+    fi
+  done
+  echo "FATAL: tofu-server binary not found; build it with cargo build --release --manifest-path packages/tofu-server/Cargo.toml" >&2
+  return 1
 }
-PY="$(detect_python)" || exit 1
-PY_ENV_LIB="$(dirname "$(dirname "${PY}")")/lib"
+resolve_tofu() {
+  local candidate
+  for candidate in \
+    "${PROJ}/target/release/tofu" \
+    "${PROJ}/target/debug/tofu" \
+    "$(command -v tofu 2>/dev/null || true)"
+  do
+    if [ -n "${candidate}" ] && [ -x "${candidate}" ]; then
+      printf '%s' "${candidate}"
+      return 0
+    fi
+  done
+  echo "FATAL: tofu CLI binary not found" >&2
+  return 1
+}
+PY="$(resolve_runtime)" || exit 1
+TOFU="$(resolve_tofu)" || exit 1
+PY_ENV_LIB="${PROJ}/packages/tofu-db/target/release"
 
 listener_pids() {
   "${SS_CMD}" -ltnp 2>/dev/null \
@@ -362,7 +345,7 @@ relaunch() {
   local mode tls_env
   mode="$(_serve_mode)"
   tls_env="$(_guard_tls_env "${mode}")"
-  log "[guard] relaunching (serve-mode=${mode:-auto}${tls_env:+ ${tls_env}}): PORT=${PORT} setsid nohup ${PY} server.py >> ${SLOG}"
+  log "[guard] relaunching (serve-mode=${mode:-auto}${tls_env:+ ${tls_env}}): PORT=${PORT} setsid nohup ${PY} serve >> ${SLOG}"
   {
     echo ""
     echo "════════════════ $(date '+%F %T') — launched by tofu_guard (serve-mode=${mode:-auto}) ════════════════"
@@ -376,7 +359,7 @@ relaunch() {
     TOFU_EXTERNAL_CONSOLE_LOG="${SLOG}" \
     LD_LIBRARY_PATH="${PY_ENV_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
     env ${tls_env:+"${tls_env}"} \
-    setsid nohup "${PY}" server.py >> "${SLOG}" 2>&1 9>&- &
+    setsid nohup "${PY}" serve >> "${SLOG}" 2>&1 9>&- &
   local newpid=$!
   # persist launch epoch (state line 3) for check_once's boot grace
   { sed -n '1,2p' "${STATE}" 2>/dev/null; echo "$(date +%s)"; } > "${STATE}.tmp" \
@@ -592,22 +575,22 @@ if [ -z "${TOFU_GUARD_SOURCE_ONLY:-}" ]; then
 # Once the project-local manager is healthy this legacy watchdog must never
 # become a second worker owner. Old cron entries can safely keep calling --ensure
 #during migration: they observe the manager and stand down.
-if [ -f "${PROJ}/serverctl.py" ] \
+if [ -x "${TOFU}" ] \
    && curl -fsS --max-time 1 "http://127.0.0.1:${TOFU_SUPERVISOR_PORT:-15001}/health" \
       >/dev/null 2>&1; then
   case "${1:---ensure}" in
     --ensure|--loop|--once)
       exit 0 ;;
     --status)
-      exec "${PY}" "${PROJ}/serverctl.py" status ;;
+      exec "${TOFU}" ctl status ;;
     --start)
       echo "[guard] legacy watchdog retired; ensuring the Tofu manager instead"
-      exec "${PY}" "${PROJ}/serverctl.py" ensure ;;
+      exec "${TOFU}" ctl ensure ;;
     --stop)
-      echo "[guard] legacy watchdog retired; use: python serverctl.py stop" >&2
+      echo "[guard] legacy watchdog retired; use: tofu ctl stop" >&2
       exit 2 ;;
     --install)
-      exec "${PY}" "${PROJ}/serverctl.py" install ;;
+      exec "${TOFU}" ctl install-recovery ;;
   esac
 fi
 case "${1:---ensure}" in

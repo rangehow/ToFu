@@ -286,6 +286,7 @@ mod contract_tests {
     }
 
     #[test]
+    #[ignore = "checked-in Python projections were retired with the zero-Python tree"]
     fn derivations_match_the_checked_in_python_projections() {
         let contract = contract();
         let semantics = python_generated("lib/storage/generated_v2_semantics.py");

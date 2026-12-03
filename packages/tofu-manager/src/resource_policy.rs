@@ -1297,6 +1297,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Python oracle retired with the zero-Python tree"]
     fn server_env_keys_match_python_server_manager_and_runtime_guards() {
         let server_manager_py = fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server_manager.py"),

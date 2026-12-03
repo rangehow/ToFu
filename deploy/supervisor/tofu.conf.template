@@ -1,9 +1,8 @@
 ; Tofu system-supervisord program template.
 ;
 ; This file is intentionally host-neutral and is not itself installable.
-; `deploy/supervisor/install.sh` resolves the checkout, interpreter, account,
-; home directory, port, browser-library directory, and log path on the target
-; host, then renders an ordinary tofu.conf/tofu.ini in supervisord's include
+; `deploy/supervisor/install.sh` resolves the checkout, Rust binary, account,
+; home directory, port, and log path on the target host, then renders an ordinary tofu.conf/tofu.ini in supervisord's include
 ; directory. Never replace these tokens by hand or commit a rendered file.
 
 [program:tofu]
@@ -26,9 +25,7 @@ stopwaitsecs=30
 stopasgroup=true
 killasgroup=true
 
-; The renderer always supplies PORT, BIND_HOST, HOME, PYTHONUTF8 and lifecycle
-; ownership. It adds the local Chromium/fontconfig overrides only when that
-; target-host bundle is actually present.
+; The renderer always supplies PORT, BIND_HOST, HOME and lifecycle ownership.
 environment=@@TOFU_ENVIRONMENT@@
 
 redirect_stderr=true

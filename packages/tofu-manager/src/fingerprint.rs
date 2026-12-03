@@ -76,6 +76,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "Python oracle retired with the zero-Python tree"]
     fn the_closure_is_the_python_protocol_list() {
         let source = std::fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../supervisor_protocol.py"),

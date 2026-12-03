@@ -45,56 +45,51 @@ def resolve_trigger(task: dict, scope: dict, arguments: dict) -> dict:
                     for name in CONTRACT['$defs']['ownerDelegationTrigger']['properties'])
         raise _refused('owner_delegation_trigger_malformed' if named else 'owner_delegation_trigger_missing',
                        f'Refused before anything ran: {error}') from error
+    instruction_id = arguments.get('instruction_id')
+    steer_id = arguments.get('source_steer_id')
+    turn_id = arguments.get('source_turn_id')
+    owner, router_id = scope['user_id'], scope['conversation_id']
+    facts = {'arguments': arguments, 'router_id': router_id, 'task_turn_id': task.get('_turnId'),
+             'under_delegation_text': LEAD_DELEGATION_WORDS}
     if arguments.get('under_delegation') is True:
         try:
             _live_router_attempt(task, scope)
         except (PermissionError, ValueError) as error:
-            raise _refused('owner_delegation_trigger_invalid',
-                           f'Only your current executing reply acts under the delegation: {error}') from error
-        return {'kind': 'owner_delegation', 'turnId': task['_turnId'], 'text': LEAD_DELEGATION_WORDS}
-    instruction_id = arguments.get('instruction_id')
-    steer_id = arguments.get('source_steer_id')
-    turn_id = arguments.get('source_turn_id')
-    event_id = arguments.get('event_id')
-    owner, router_id = scope['user_id'], scope['conversation_id']
-    if instruction_id is None:
+            facts['under_delegation_error'] = str(error)
+    elif instruction_id is None:
         try:
             if steer_id is not None:
                 steered = forwarding._current_steer_source(task, scope, steer_id)
-                return {'kind': 'owner_steer', 'turnId': steered['turnId'], 'steerId': steer_id,
-                        'text': authored_text(steered)}
-            source = forwarding._current_request_source(task, scope)
-            if turn_id != source['turnId']:
-                raise PermissionError('source_turn_id must be the owner\u2019s own message of your current '
-                                      f'request (Turn {source["turnId"]})')
-            turn = forwarding._router_turn(owner, router_id, source['turnId'])
-            return {'kind': 'owner_message', 'turnId': source['turnId'], 'text': authored_text(turn)}
+                facts['source'] = {'kind': 'owner_steer', 'turnId': steered['turnId'],
+                                   'steerId': steer_id, 'text': authored_text(steered)}
+            else:
+                source = forwarding._current_request_source(task, scope)
+                if turn_id != source['turnId']:
+                    raise PermissionError('source_turn_id must be the owner\u2019s own message of your '
+                                          f'current request (Turn {source["turnId"]})')
+                turn = forwarding._router_turn(owner, router_id, source['turnId'])
+                facts['source'] = {'kind': 'owner_message', 'turnId': source['turnId'],
+                                   'text': authored_text(turn)}
         except (PermissionError, ValueError) as error:
-            raise _refused('owner_delegation_trigger_invalid',
-                           f'No owner request authorizes this: {error}. Act only on the owner\u2019s own '
-                           'message, an owner message sent while you reply, or an active standing '
-                           'instruction.') from error
-    from lib.turn_initiation import require_human_turn
-    try:
-        _live_router_attempt(task, scope)
-        instruction = RouterInstructions(owner).read(instruction_id)
-        if instruction['state'] != 'active':
-            raise PermissionError(f'standing instruction {instruction_id} is {instruction["state"]}')
-        if instruction['routerConversationId'] != router_id:
-            raise PermissionError('the standing instruction belongs to an earlier Global Router')
-        source_turn = forwarding._router_turn(owner, router_id, instruction['sourceTurnId'])
-        require_human_turn(source_turn)
-        if authored_text(source_turn) != instruction['text']:
-            raise PermissionError('the standing instruction source Turn changed')
-        if turn_id is not None:
-            forwarding._router_turn(owner, router_id, turn_id)
-    except (PermissionError, ValueError) as error:
-        raise _refused('owner_delegation_trigger_invalid',
-                       f'The standing instruction cannot authorize this: {error}') from error
-    trigger = {'kind': 'standing_instruction', 'turnId': instruction['sourceTurnId'],
-               'instructionId': instruction_id, 'text': instruction['text']}
-    trigger.update({'eventId': event_id} if event_id is not None else {'triggerTurnId': turn_id})
-    return trigger
+            facts['source_error'] = str(error)
+    else:
+        from lib.turn_initiation import require_human_turn
+        try:
+            _live_router_attempt(task, scope)
+            instruction = RouterInstructions(owner).read(instruction_id)
+            facts['instruction'] = instruction
+            source_turn = forwarding._router_turn(owner, router_id, instruction['sourceTurnId'])
+            require_human_turn(source_turn)
+            facts['instruction_source'] = {'turnId': source_turn['turnId'],
+                                           'text': authored_text(source_turn)}
+            if turn_id is not None:
+                forwarding._router_turn(owner, router_id, turn_id)
+        except (PermissionError, ValueError) as error:
+            facts['instruction_error'] = str(error)
+    plan = _rust('router.owner_delegation.trigger_plan', facts)
+    if plan['refused'] is not None:
+        raise _refused(plan['refused']['code'], plan['refused']['message'])
+    return plan['trigger']
 
 
 def _live_router_attempt(task: dict, scope: dict) -> None:

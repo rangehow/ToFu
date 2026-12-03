@@ -225,26 +225,6 @@ class _Owner:
     pass_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
-def _report_fact(lead: dict, pointer: dict) -> dict:
-    return _rust('router.office_facts.report_fact', {'lead': lead, 'pointer': pointer})['fact']
-
-
-def _message_fact(lead: dict, message: dict) -> dict:
-    return _rust('router.office_facts.message_fact', {'lead': lead, 'message': message})['fact']
-
-
-def _result_fact(result: dict) -> dict:
-    return _rust('router.office_facts.result_fact', {'result': result})['fact']
-
-
-def _document_fact(result: dict) -> dict:
-    return _rust('router.office_facts.document_fact', {'result': result})['fact']
-
-
-def _question_fact(lead: dict, question: dict) -> dict:
-    return _rust('router.office_facts.question_fact', {'lead': lead, 'question': question})['fact']
-
-
 def _board_fact(lead: dict, revision: int) -> dict:
     return _rust('router.office_facts.board_fact', {'lead': lead, 'revision': revision})['fact']
 
@@ -534,15 +514,18 @@ class OfficeFacts:
                 coverage[name] = 'unavailable'
             return
         state.leads = leads
-        ids = {lead['conversationId'] for lead in leads}
-        for group in state.groups:
-            kind, _, lead_id = group.partition(':')
-            if kind in ('report', 'message', 'question', 'board') and lead_id not in ids:
-                groups[group] = {}
-        touched = [lead for lead in leads if everything or lead['conversationId'] in committed
-                   or lead['projectPath'] in dirty.projects]
-        reports_ok = self._report_heads(state, touched, leads, baseline, groups)
-        decisions_ok, boards_ok = self._questions_and_boards(state, touched, groups)
+        plan = _rust('router.office_facts.plan_leads', {
+            'leads': leads,
+            'committed': [c for c in committed if isinstance(c, str)],
+            'projects': [p for p in dirty.projects if isinstance(p, str)],
+            'everything': bool(everything),
+            'groups': list(state.groups),
+        })
+        for group in plan['clear']:
+            groups[group] = {}
+        touched_ids = set(plan['touched'])
+        touched = [lead for lead in leads if lead['conversationId'] in touched_ids]
+        reports_ok, decisions_ok, boards_ok = self._lead_groups(state, leads, touched, baseline, groups)
         results, results_ok, documents = self._results(state, leads, touched, baseline, dirty.catch_up, ended,
                                                        running)
         groups['results'] = results
@@ -551,67 +534,65 @@ class OfficeFacts:
         coverage['documents'] = 'newest_page' if results_ok else 'unavailable'
         coverage['decisions'] = 'complete' if decisions_ok else 'unavailable'
         coverage['boards'] = 'complete' if boards_ok else 'unavailable'
-        watchdog = next((lead for lead in leads if lead.get('watchdog')), None)
-        if everything or (watchdog and watchdog['conversationId'] in committed):
+        if plan['read_alarms']:
             ok, alarms = self._read(owner, 'Watchdog signals', self._ports.alarms)
             coverage['alarms'] = 'complete' if ok else 'unavailable'
             if ok:
                 groups['alarms'] = _rust('router.office_facts.build_alarm_facts', {
-                    'alarms': alarms, 'fallback': watchdog['conversationId'] if watchdog else '',
+                    'alarms': alarms, 'fallback': plan['watchdog'] or '',
                 })['facts']
 
-    def _questions_and_boards(self, state: _Owner, touched: list[dict], groups: dict) -> tuple[bool, bool]:
+    def _lead_groups(self, state: _Owner, leads: list[dict], touched: list[dict], baseline: bool,
+                     groups: dict) -> tuple[bool, bool, bool]:
+        owner = state.owner
+        reports, messages, questions, boards = {}, {}, {}, {}
+        reports_ok = True
+        for lead in touched:
+            ok, pointer = self._read(owner, 'report head', self._ports.report, lead)
+            reports_ok &= ok
+            if ok:
+                reports[lead['conversationId']] = pointer
+        for lead in leads:
+            lead_id = lead['conversationId']
+            ok, answer = self._read(owner, 'mailbox', self._ports.report_messages, lead,
+                                    None if baseline else state.mailbox_versions.get(lead_id))
+            reports_ok &= ok
+            if ok and answer[1] is not None:
+                state.mailbox_versions[lead_id] = answer[0]
+                messages[lead_id] = answer[1]
         decisions_ok = boards_ok = True
         for lead in touched:
             lead_id = lead['conversationId']
-            ok, questions = self._read(state.owner, 'owner questions', self._ports.questions, lead)
+            ok, found = self._read(owner, 'owner questions', self._ports.questions, lead)
             decisions_ok &= ok
             if ok:
-                facts = [_question_fact(lead, question) for question in questions]
-                groups['question:' + lead_id] = {fact['key']: fact for fact in facts}
-            ok, revision = self._read(state.owner, 'task board', self._ports.board, lead)
+                questions[lead_id] = found
+            ok, revision = self._read(owner, 'task board', self._ports.board, lead)
             boards_ok &= ok
             if ok:
-                fact = _board_fact(lead, revision) if revision is not None else None
-                groups['board:' + lead_id] = {fact['key']: fact} if fact else {}
-        return decisions_ok, boards_ok
-
-    def _report_heads(self, state: _Owner, touched: list[dict], leads: list[dict], baseline: bool,
-                      groups: dict) -> bool:
-        owner, complete = state.owner, True
-        for lead in touched:
-            ok, pointer = self._read(owner, 'report head', self._ports.report, lead)
-            complete &= ok
-            if ok:
-                fact = _report_fact(lead, pointer) if pointer else None
-                groups['report:' + lead['conversationId']] = {fact['key']: fact} if fact else {}
-        for lead in leads:
-            ok, answer = self._read(owner, 'mailbox', self._ports.report_messages, lead,
-                                    None if baseline else state.mailbox_versions.get(lead['conversationId']))
-            complete &= ok
-            if ok and answer[1] is not None:
-                state.mailbox_versions[lead['conversationId']] = answer[0]
-                facts = [_message_fact(lead, message) for message in answer[1]]
-                groups['message:' + lead['conversationId']] = {fact['key']: fact for fact in facts}
-        return complete
+                boards[lead_id] = revision
+        built = _rust('router.office_facts.build_lead_groups', {
+            'leads': leads, 'touched': touched, 'reports': reports, 'messages': messages,
+            'questions': questions, 'boards': boards,
+        })
+        groups.update(built['groups'])
+        return reports_ok, decisions_ok, boards_ok
 
     def _results(self, state: _Owner, leads: list[dict], touched: list[dict], baseline: bool, catch_up: bool,
                  ended: list[dict], running: frozenset) -> tuple[dict[str, dict], bool, dict[str, dict]]:
         owner, ok_all = state.owner, True
         results = {key: state.facts[key] for key in state.groups.get('results', ())}
         documents = {key: state.facts[key] for key in state.groups.get('documents', ())}
+        newest = []
         if baseline or catch_up:
             for lead in leads:
                 ok, found = self._read(owner, 'newest results', self._ports.newest_results, lead, running)
                 ok_all &= ok
-                if not ok:
-                    continue
-                unreviewed, accepted = found
-                if baseline:
-                    for key in [k for k, fact in results.items() if fact['coordinatorId'] == lead['conversationId']]:
-                        del results[key]
-                results.update((fact['key'], fact) for fact in map(_result_fact, unreviewed))
-                documents.update((fact['key'], fact) for fact in map(_document_fact, accepted))
+                if ok:
+                    unreviewed, accepted = found
+                    newest.append({'conversationId': lead['conversationId'],
+                                   'unreviewed': list(unreviewed), 'accepted': list(accepted)})
+        ended_found = []
         for fact in ended:
             if not fact.get('assignmentId') or not fact.get('coordinatorId'):
                 continue
@@ -619,19 +600,22 @@ class OfficeFacts:
             ok, found = self._read(owner, 'ended attempt', self._ports.result, placement)
             ok_all &= ok
             if ok and found is not None:
-                result = _result_fact(found)
-                results[result['key']] = result
-        lead_ids = {lead['conversationId'] for lead in touched}
-        for key, fact in list(results.items()):
-            if fact['coordinatorId'] in lead_ids and not baseline:
-                ok, review = self._read(owner, 'review', self._ports.review, fact)
-                ok_all &= ok
-                if ok and review is not None:
-                    del results[key]
-                    if review['decision'] == 'accept':
-                        document = _document_fact({**fact, 'revision': review['resultRevision']})
-                        documents[document['key']] = document
-        return results, ok_all, documents
+                ended_found.append(found)
+        merged = _rust('router.office_facts.merge_results', {
+            'results': results, 'documents': documents, 'baseline': bool(baseline),
+            'catch_up': bool(catch_up), 'newest': newest, 'ended_found': ended_found,
+            'touched': [lead['conversationId'] for lead in touched],
+        })
+        reviews = {}
+        for fact in merged['review_facts']:
+            ok, review = self._read(owner, 'review', self._ports.review, fact)
+            ok_all &= ok
+            if ok and review is not None:
+                reviews[fact['key']] = review
+        applied = _rust('router.office_facts.apply_reviews', {
+            'results': merged['results'], 'documents': merged['documents'], 'reviews': reviews,
+        })
+        return applied['results'], ok_all, applied['documents']
 
     def _commit(self, state: _Owner, groups: dict[str, dict[str, dict]], coverage: dict[str, str]) -> None:
         from lib.agent_core.events import build_push_frame

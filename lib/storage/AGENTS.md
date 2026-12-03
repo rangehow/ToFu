@@ -39,6 +39,16 @@ adds explicit owner scope and bypasses generic command receipts/retries.
 Embedded control retains its existing runtime lifetime. None selects a backend
 or sends semantic writes into reserved checkpoint namespaces.
 
+`v2_client.py` is the Python boundary over the Rust client
+(`packages/tofu-storage-client`, PyO3, resolved by `_v2_native.py`): it keeps
+credential redaction, committed-event publication, metrics/logging, readiness
+formatting, cancellation adaptation and the asyncio guard, and delegates
+transport, pool, replay and checkpoint control. It fails closed when the
+extension is absent; never add a Python transport fallback.
+`v2_embedded_client.py` is the supervisor-owned runtime adapter (envelopes to
+the same Rust loop) plus the two engine FFI primitives (commit watch,
+checkpoint control).
+
 `port.query_many` is the one entry for independent reads: both protocol clients
 pipeline them in one exchange (storage.v1 `keep_alive` frames read back to
 back, storage.v2 `request_many`), each answered exactly like a

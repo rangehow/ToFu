@@ -8,6 +8,7 @@ import pytest
 from lib.storage.errors import StorageError
 from lib.storage.runtime import StorageRuntime
 from lib.storage.supervisor import StorageSupervisor
+from lib.storage.v2_client import StorageV2Client as StorageClient
 
 pytestmark = pytest.mark.unit
 
@@ -108,41 +109,53 @@ def test_dead_child_closes_old_client_before_recovery_callback(monkeypatch):
     assert events == ['closed', ('restart', -9)]
 
 
-def test_retained_native_client_uses_recovered_authority_without_new_receipt(monkeypatch):
-    from lib.storage.v2_client import StorageV2Client
+class _Adapter:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.seen = []
 
-    old = StorageV2Client('127.0.0.1', 12345, b'a' * 48, owner_id=7, tenant_id=3)
-    new = StorageV2Client('127.0.0.1', 12346, b'b' * 48, owner_id=7, tenant_id=3)
-    monkeypatch.setattr(old, 'health', lambda: {'ready': True})
-    monkeypatch.setattr(new, 'health', lambda: {'ready': True})
-    supervisor = RestartSupervisor()
+    def request(self, operation, body, command_id, deadline_unix_ms):
+        self.seen.append((operation, command_id))
+        outcome = self.responses.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
 
-    def start():
-        supervisor.starts += 1
-        supervisor.ready = True
-        supervisor.client = old if supervisor.starts == 1 else new
-        return supervisor.client
+    def request_many(self, requests, deadline_unix_ms):
+        return [self.responses.pop(0) for _ in requests]
 
-    supervisor.start = start
-    runtime = StorageRuntime(supervisor)
-    seen = []
+    def probe_liveness(self):
+        return True
 
-    def lost_ack(operation, payload, **kwargs):
-        seen.append(('old', kwargs['command_id']))
-        supervisor.crash()
-        raise StorageError('database_unavailable', 'lost committed response', True, 1)
+    def set_timeout(self, _seconds):
+        pass
 
-    def replay_receipt(operation, payload, **kwargs):
-        seen.append(('new', kwargs['command_id']))
-        return {'version': 1}
+    def close(self):
+        pass
 
-    monkeypatch.setattr(old, '_attempt', lost_ack)
-    monkeypatch.setattr(new, '_attempt', replay_receipt)
+
+class _AdapterClient(StorageClient):
+    def __init__(self, adapter):
+        self.adapter = adapter
+        super().__init__(
+            '127.0.0.1', 0, b's' * 48, owner_id=7, tenant_id=3,
+            _transport_adapter=adapter)
+
+
+def test_retained_native_client_uses_recovered_authority_without_new_receipt():
+    old_adapter = _Adapter([OSError('lost committed response')])
+    new_adapter = _Adapter([{'status': 0, 'payload': {'version': 1},
+                             'error_code': None, 'error_message': None,
+                             'retryable': False}])
+    old = _AdapterClient(old_adapter)
+    new = _AdapterClient(new_adapter)
+    old.bind_runtime_recovery(lambda _pause: new)
     try:
-        retained = runtime.start()
-        assert retained.command('record.put', {'namespace': 'n', 'key': 'k'}, 'stable-receipt') == {'version': 1}
-        assert seen == [('old', 'stable-receipt'), ('new', 'stable-receipt')]
+        assert old.command(
+            'record.put', {'namespace': 'n', 'key': 'k'},
+            'stable-receipt') == {'version': 1}
+        assert old_adapter.seen == [('record.put', 'stable-receipt')]
+        assert new_adapter.seen == [('record.put', 'stable-receipt')]
     finally:
-        runtime.stop(timeout=3)
         old.close()
         new.close()

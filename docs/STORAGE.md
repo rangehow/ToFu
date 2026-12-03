@@ -395,7 +395,7 @@ long authority/lock paths and read-only refresh preserving drafts/open folds.
 | Concern | Owner |
 |---|---|
 | Client API, deadlines, supervision | `lib/storage/` |
-| Native RPC client and semantic adaptation | `lib/storage/v2_client.py`, `lib/storage/v2_semantics.py` |
+| Native RPC client, pool and replay | `packages/tofu-storage-client` (PyO3 `src/python.rs`); `lib/storage/v2_client.py` is the Python boundary |
 | Native engine, transactions and recovery | `packages/tofu-db/src/` |
 | SQL RPC server and operation dispatch | `lib/storage_authority_sql/server.py`, `operation_registry.py` |
 | Semantic operation domains | `lib/storage_authority_sql/operation_domains/` |
@@ -580,20 +580,16 @@ round's boundary reads use it (`lib/tasks_pkg/round_reads.py`,
 [Harness performance](HARNESS_PERFORMANCE.md), "Round floor").
 
 `PrefetchedReads.send_now()` puts the exchange on the wire from the calling
-thread before anyone reads it: storage.v2 splits `query_many` into
-`StorageV2Client.send_query_many` (a pooled session sends every request,
-`StorageV2Session.send_many`) and the returned pending exchange's `answers()`
-(the receive half on the same session, then exactly `query_many`'s outcome
-rules). Only an exchange of two or more single-frame reads that fits one send
-segment splits, so a send never waits for the peer; otherwise nothing is sent
-and the first reader sends as before. Between the halves the session serves
-nothing else, and a pending exchange that is never read returns its session
-retired. The round's boundary reads send this way at the previous round's
-`ready` end, so the authority answers while the Turn thread works on; a
-hand-off to an executor thread was measured first and gained nothing, because
-under the GIL the worker waits for the busy Turn thread's switch interval.
-Specs: the `send_many` cases of `tests/tofudb/test_tofudb_v2_client.py`, the
-`send_query_many` cases of `tests/storage/test_storage_v2_client.py`,
+thread before anyone reads it. storage.v2's `send_query_many` declines
+(`None`): the Rust client has one whole pipelined exchange
+(`query_many`/`request_many`) and no split send/receive seam — Phase 3a records
+that omission as adding no behaviour a Rust caller needs. The first reader
+therefore sends the whole exchange through `query_many`, exactly as a client
+without a split half always did; the SQL storage.v1 client keeps its
+`send_many` halves. The round's boundary reads still send at the previous
+round's `ready` end where the transport can split.
+Specs: the `send_many` cases of `tests/tofudb/test_tofudb_v2_client.py`,
+`tests/storage/test_storage_query_many.py`, and
 `tests/tasks_pkg/test_round_reads_prefetch.py`.
 
 - same command ID + same operation and canonical payload returns the committed
@@ -2730,17 +2726,19 @@ deadline × attempts, at least 45 s for commands) while supervision still proved
 the authority alive. A starved authority that held its mutex for 121.6 s on
 2026-11-07 therefore surfaced as `storage_unavailable` 503s and failed task
 writes just before it answered, and the window was one more timing knob.
-Decision: a runtime-bound client (`lib/storage/v2_client.py`, and constant for
-constant its Rust counterpart `packages/tofu-storage-client`) waits out
+Decision: a runtime-bound client (`packages/tofu-storage-client`, reached
+through the Python boundary `lib/storage/v2_client.py`) waits out
 classified transient failures (`database_timeout`, `database_busy`,
 `database_unavailable`) of replay-safe calls — queries, and commands with their
 unchanged receipt identity — within the live-authority retry budget below.
 Every replay keeps the full per-attempt wire deadline and the existing backoff:
 busy commands 2 ms doubling to 250 ms; otherwise the server hint, then 0.5 s
-doubling to 8 s, jittered. The pure retry/deadline decision tables now have a Rust
-implementation in `packages/tofu-storage-client/src/policy.rs` with
-`tests/storage/test_storage_policy_native_parity.py`; Python remains the caller
-and the oracle. Liveness comes only from existing supervision state: between attempts
+doubling to 8 s, jittered. The retry/deadline decision tables and the live loop are the Rust
+implementation in `packages/tofu-storage-client/src/policy.rs` and
+`src/client.rs`; `tests/storage/test_storage_policy_native_parity.py` keeps
+the classic/v1 and observed-service sections against their Python owners, while
+the v2 section is replayed by the crate's own `tests/policy.rs`. Liveness comes
+only from existing supervision state: between attempts
 the client pauses on `StorageRuntime._recover_client`, which returns the ready
 generation while the runtime reports its authority ready (including a starved
 attachment the external monitor keeps and a managed child not yet recycled),

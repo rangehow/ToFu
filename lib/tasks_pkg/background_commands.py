@@ -64,6 +64,53 @@ _SETTLED_DELIVERY = frozenset({'queued', 'not_applicable', 'undeliverable'})
 OWNER_CREATION_GRACE_S = 600.0
 
 
+def _registry_row(command_id: str, entry: dict, *,
+                  output: bool = False) -> dict[str, Any]:
+    """One plain registry row for the Rust planner; task objects never cross.
+
+    ``output`` includes the command text and retained result. Queries that only
+    decide ownership/status omit them so a completion check never serializes a
+    large sibling result.
+    """
+    state = entry['state']
+    task = entry.get('task') or {}
+    selected = {
+        'started_at': state.get('started_at'),
+        'finished_at': state.get('finished_at'),
+        'delivery_status': state.get('delivery_status'),
+        'run_result_seen': state.get('run_result_seen'),
+        'delivery_retry_at': state.get('delivery_retry_at'),
+        'delivery_inflight': state.get('delivery_inflight'),
+    }
+    if output:
+        selected['command'] = state.get('command')
+        selected['result'] = state.get('result')
+        selected['error'] = state.get('error')
+    return {
+        'command_id': command_id,
+        'user_id': entry.get('user_id'),
+        'conv_id': entry.get('conv_id'),
+        'origin_conv_id': entry.get('origin_conv_id'),
+        'launch_task_id': entry.get('launch_task_id', ''),
+        'task_object_id': (str(task.get('id') or '')
+                           if isinstance(task, dict) else ''),
+        'done': entry['done'].is_set(),
+        'state': selected,
+    }
+
+
+def _registry_rows(*, output: bool = False) -> list[dict[str, Any]]:
+    """Plain registry snapshot for the Rust registry planner (call with ``_lock``)."""
+    return [_registry_row(command_id, entry, output=output)
+            for command_id, entry in _registry.items()]
+
+
+def _plan_registry(query: str, **payload: Any) -> Any:
+    """One pure registry query; the Rust owner decides selection and ordering."""
+    return _bridge.call('runtime_and_workspace.bg_query_registry_snapshot',
+                        {'query': query, **payload})
+
+
 
 def freeze_completion_envelope(*, command_id: str, conv_id: str, user_id: int,
                                message: dict, config: dict) -> dict[str, Any]:
@@ -73,20 +120,15 @@ def freeze_completion_envelope(*, command_id: str, conv_id: str, user_id: int,
     record directory owns restart lifetime. The envelope is committed before
     queue publication, so a lost ACK can only replay identical bytes.
     """
-    import json
     import os
     import tempfile
     from lib.message_queue import freeze_queue_payload
     from lib.storage.protocol import MAX_FRAME_BYTES
-    from lib.storage.errors import StorageError
 
-    identity = {'command_id': command_id, 'conv_id': conv_id, 'user_id': user_id}
-    proposed = {**identity, 'message': freeze_queue_payload(message), 'config': freeze_queue_payload(config)}
+    proposed = {'message': freeze_queue_payload(message),
+                'config': freeze_queue_payload(config)}
     with _lock:
         entry = _registry.get(command_id)
-        if entry is not None and (entry.get('conv_id') != conv_id
-                                  or entry.get('user_id') != user_id):
-            raise ValueError('background completion owner differs')
         encoded = entry.get('completion_envelope') if entry is not None else None
         record_dir = os.path.join(_records_root(), command_id)
         persistent = (_posix_durable() and os.path.basename(command_id) == command_id
@@ -98,37 +140,41 @@ def freeze_completion_envelope(*, command_id: str, conv_id: str, user_id: int,
                     encoded = stream.read(MAX_FRAME_BYTES + 1)
             except FileNotFoundError:
                 pass  # No publication attempt has frozen this record yet.
-        if encoded is None:
-            encoded = json.dumps(proposed, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
-            if len(encoded.encode('utf-8')) > MAX_FRAME_BYTES:
-                raise StorageError('database_resource_exhausted', 'Background completion envelope exceeds frame bound')
-            if persistent:
+        planned = _bridge.call('runtime_and_workspace.bg_freeze_completion_envelope', {
+            'command_id': command_id,
+            'conv_id': conv_id,
+            'user_id': user_id,
+            'message': proposed['message'],
+            'config': proposed['config'],
+            'existing_encoded': encoded,
+            'has_entry': entry is not None,
+            'entry_conv_id': None if entry is None else entry.get('conv_id'),
+            'entry_user_id': None if entry is None else entry.get('user_id'),
+            'max_frame_bytes': MAX_FRAME_BYTES,
+        })
+        encoded = planned['encoded']
+        if planned['needs_persist'] and persistent:
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
+                        dir=record_dir, prefix='.delivery-', delete=False) as stream:
+                    temporary = stream.name
+                    stream.write(encoded)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, path)
                 temporary = None
+                directory_fd = os.open(record_dir, os.O_RDONLY)
                 try:
-                    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
-                            dir=record_dir, prefix='.delivery-', delete=False) as stream:
-                        temporary = stream.name
-                        stream.write(encoded)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    os.replace(temporary, path)
-                    temporary = None
-                    directory_fd = os.open(record_dir, os.O_RDONLY)
-                    try:
-                        os.fsync(directory_fd)
-                    finally:
-                        os.close(directory_fd)
+                    os.fsync(directory_fd)
                 finally:
-                    if temporary is not None:
-                        os.unlink(temporary)
-            if entry is not None:
-                entry['completion_envelope'] = encoded
-        if len(encoded.encode('utf-8')) > MAX_FRAME_BYTES:
-            raise StorageError('database_resource_exhausted', 'Background completion envelope exceeds frame bound')
-        frozen = json.loads(encoded)
-        if any(frozen.get(key) != value for key, value in identity.items()):
-            raise ValueError('background completion envelope identity differs')
-        return frozen
+                    os.close(directory_fd)
+            finally:
+                if temporary is not None:
+                    os.unlink(temporary)
+        if entry is not None:
+            entry['completion_envelope'] = encoded
+        return planned['frozen']
 
 
 def release_completion_envelope(*, command_id: str, conv_id: str, user_id: int) -> None:
@@ -159,15 +205,13 @@ def conversation_results_complete(*, conv_id: str, user_id: int) -> bool:
         if (_recovery_in_progress or _recovery_scan_failed
                 or (user_id, conv_id) in _recovery_incomplete_conversations):
             return False
-        if not all(
-            entry['done'].is_set()
-            and entry['state']['delivery_status'] in _SETTLED_DELIVERY
-            for entry in _registry.values()
-            if entry.get('conv_id') == conv_id and entry.get('user_id') == user_id
-        ):
-            return False
+        entries = _registry_rows()
         owned = frozenset(_registry)
-    return not _unowned_record_holds(conv_id=conv_id, user_id=user_id, owned=owned)
+        complete = bool(_plan_registry(
+            'conversation_results_complete', entries=entries, conv_id=conv_id,
+            user_id=user_id, recovery_blocked=False))
+    return complete and not _unowned_record_holds(
+        conv_id=conv_id, user_id=user_id, owned=owned)
 
 
 def _unowned_record_holds(*, conv_id: str, user_id: int, owned: frozenset[str]) -> bool:
@@ -197,20 +241,19 @@ def _unowned_record_holds(*, conv_id: str, user_id: int, owned: frozenset[str]) 
 
 def conversation_has_known_commands(*, conv_id: str, user_id: int) -> bool:
     with _lock:
-        return ((user_id, conv_id) in _recovery_incomplete_conversations
-                or any(entry.get('conv_id') == conv_id
-                   and entry.get('user_id') == user_id
-                   for entry in _registry.values()))
+        return bool(_plan_registry(
+            'conversation_has_known_commands', entries=_registry_rows(),
+            conv_id=conv_id, user_id=user_id,
+            in_incomplete=(user_id, conv_id) in _recovery_incomplete_conversations))
 
 
 def task_has_running_commands(*, task_id: str, user_id: int) -> bool:
     """Fence workspace capture/reclamation until its supervised children exit."""
     with _lock:
-        if _recovery_in_progress or _recovery_scan_failed:
-            return True
-        return any(entry.get('user_id') == user_id
-                   and str((entry.get('task') or {}).get('id') or '') == task_id
-                   and not entry['done'].is_set() for entry in _registry.values())
+        return bool(_plan_registry(
+            'task_has_running_commands', entries=_registry_rows(),
+            task_id=task_id, user_id=user_id,
+            recovery_blocked=bool(_recovery_in_progress or _recovery_scan_failed)))
 
 
 def recovery_needs_retry() -> bool:
@@ -272,8 +315,12 @@ def background_command_result(command: str, command_id: str, *,
         outlives_run=storage_free_runtime(task),
         ends_with_response=has_no_saved_conversation(task),
     )
-    return (f'$ {command}\n\n[Command moved to background: {command_id}. '
-            f'{guidance}]')
+    return str(_bridge.call('runtime_and_workspace.bg_build_result_envelope', {
+        'mode': 'moved',
+        'command': command,
+        'command_id': command_id,
+        'guidance': guidance,
+    }))
 
 
 def start_background_command(*, task: dict[str, Any], command: str,
@@ -305,17 +352,28 @@ def start_background_command(*, task: dict[str, Any], command: str,
                      '_userId': bg_task.get('_userId')}
     delivery_config = _delivery_config(config)
     done = threading.Event()
-    state: dict[str, Any] = {
-        'command': command, 'result': None, 'error': None,
-        'finished': False, 'started_at': time.time(), 'finished_at': None,
-        'delivery_status': ('pending' if delivery_task.get('convId')
-                            and delivery_task.get('_userId') else 'not_applicable'),
-    }
-    paths, record = _create_record(command_id, command, task,
-                                   state['started_at'],
-                                   conv_id=delivery_task['convId'],
-                                   delivery_config=delivery_config,
-                                   credentials=credentials)
+    started_at = time.time()
+    if _posix_durable():
+        from lib.message_queue import freeze_queue_payload
+        frozen_config = freeze_queue_payload(delivery_config)
+        revisions = _credential_revisions(command_id, credentials)
+    else:
+        frozen_config = {}
+        revisions = None
+    initialized = _bridge.call('runtime_and_workspace.bg_init_command_record', {
+        'mode': 'start',
+        'command_id': command_id,
+        'command': command,
+        'task_id': str(task.get('id') or ''),
+        'conv_id': delivery_task['convId'],
+        'origin_conv_id': str(task.get('convId') or ''),
+        'user_id': task.get('_userId'),
+        'started_at': started_at,
+        'delivery_config': frozen_config,
+        'credentials': revisions,
+    })
+    state: dict[str, Any] = initialized['state']
+    paths, record = _create_record(command_id, initialized.get('record'))
 
     def _note_spawn(pid: Any, pgid: Any) -> None:
         if record is None or not pid:
@@ -356,9 +414,13 @@ def start_background_command(*, task: dict[str, Any], command: str,
         except BaseException as exc:
             logger.debug('background command worker failed: %s',
                          type(exc).__name__)
-            error = f'{type(exc).__name__}: {exc}'
-            result = (f'$ {command}\n\nBackground execution failed with '
-                      f'{error}\n[exit code: -1]')
+            failure = _bridge.call('runtime_and_workspace.bg_build_result_envelope', {
+                'mode': 'worker_error',
+                'command': command,
+                'error_type': type(exc).__name__,
+                'error_msg': str(exc),
+            })
+            error, result = failure['error'], failure['result']
         # Publish a complete result atomically before attempting delivery. No
         # exception/traceback (and thus parent frames) lives in the registry.
         with _lock:
@@ -413,9 +475,19 @@ def register_handed_off_command(*, command_id: str, task: dict[str, Any],
     """
     from lib.tasks_pkg.conversation_delivery import completion_conversation_id
     conv_id = completion_conversation_id(task)
+    spawned_at = getattr(task, 'spawned_at', None)
+    elapsed = max(0.0, time.monotonic() - spawned_at) if spawned_at else 0.0
+    initialized = _bridge.call('runtime_and_workspace.bg_init_command_record', {
+        'mode': 'handoff',
+        'command_id': command_id,
+        'command': command,
+        'task_id': str(task.get('id') or ''),
+        'conv_id': conv_id,
+        'origin_conv_id': str(task.get('convId') or ''),
+        'user_id': task.get('_userId'),
+        'started_at': time.time() - elapsed,
+    })
     with _lock:
-        spawned_at = getattr(task, 'spawned_at', None)
-        elapsed = max(0.0, time.monotonic() - spawned_at) if spawned_at else 0.0
         _registry[command_id] = {
             'done': done,
             'task': task,
@@ -423,14 +495,7 @@ def register_handed_off_command(*, command_id: str, task: dict[str, Any],
             'user_id': task.get('_userId'),
             'conv_id': conv_id,
             'origin_conv_id': str(task.get('convId') or ''),
-            'state': {
-                'command': command, 'result': None, 'error': None,
-                'finished': False, 'started_at': time.time() - elapsed,
-                'finished_at': None,
-                # Without a receiving conversation the launching run collects
-                # it (take_run_completions or poll); nothing is published.
-                'delivery_status': 'pending' if conv_id else 'not_applicable',
-            },
+            'state': initialized['state'],
         }
     return True
 
@@ -470,15 +535,6 @@ def settle_unpublished_handoff(command_id: str) -> None:
     _note_unpublished(command_id, launch_task_id)
 
 
-def _awaits_run_delivery(entry: dict, task_id: str, user_id: Any) -> bool:
-    """With _lock held: a finished result of this run no conversation receives."""
-    state = entry['state']
-    return (bool(task_id) and entry.get('launch_task_id') == task_id
-            and _owned(entry, user_id) and entry['done'].is_set()
-            and state.get('delivery_status') == 'not_applicable'
-            and not state.get('run_result_seen'))
-
-
 def take_run_completions(*, task_id: str, user_id: Any) -> list[dict[str, Any]]:
     """Inbox items for this run's finished commands that no conversation receives.
 
@@ -487,75 +543,49 @@ def take_run_completions(*, task_id: str, user_id: Any) -> list[dict[str, Any]]:
     finishing after the run returned stays readable with ``poll`` only.
     """
     from lib.tasks_pkg.handlers._background_command import run_completion_item
-    finished = []
     with _lock:
-        for command_id, entry in _registry.items():
-            if _awaits_run_delivery(entry, task_id, user_id):
+        plan = _plan_registry('run_completions', entries=_registry_rows(output=True),
+                              task_id=task_id, user_id=user_id)
+        items = plan['items']
+        for item in items:
+            entry = _registry.get(item['command_id'])
+            if entry is not None:
                 entry['state']['run_result_seen'] = True
-                finished.append((entry['state']['finished_at'], command_id,
-                                 entry['state']['command'],
-                                 entry['state']['result'] or ''))
-    return [run_completion_item(command_id, command, result)
-            for _, command_id, command, result in sorted(finished)]
+    return [run_completion_item(item['command_id'], item['command'], item['result'])
+            for item in items]
 
 
 def has_run_completions(*, task_id: str, user_id: Any,
                         excluding: frozenset[str] = frozenset()) -> bool:
     """Whether ``take_run_completions`` would return an item now (no consumption)."""
     with _lock:
-        return any(_awaits_run_delivery(entry, task_id, user_id)
-                   for command_id, entry in _registry.items()
-                   if command_id not in excluding)
+        return bool(_plan_registry(
+            'run_completions', entries=_registry_rows(), task_id=task_id,
+            user_id=user_id, excluding=sorted(excluding))['has_any'])
 
 
 def note_run_result_seen(command_id: str, *, task_id: str) -> None:
     """The launching task read this finished result with ``poll``; skip its injection."""
     with _lock:
         entry = _registry.get(command_id)
-        if (entry is not None and task_id and entry.get('launch_task_id') == task_id
-                and entry['done'].is_set()):
+        if entry is None:
+            return
+        if _plan_registry('note_run_result_seen',
+                          entry=_registry_row(command_id, entry), task_id=task_id):
             entry['state']['run_result_seen'] = True
 
 
 def _prune_finished() -> None:
     """Bound only replayable completed history, with _lock held."""
-    entries = [
-        {
-            'command_id': cid,
-            'done': entry['done'].is_set(),
-            'delivery_status': entry['state'].get('delivery_status'),
-            'finished_at': entry['state'].get('finished_at'),
-        }
-        for cid, entry in _registry.items()
-    ]
-    for cid in _bridge.call('runtime_and_workspace.select_prune_finished_ids', {
-        'entries': entries,
-        'capacity': tool_result_cache_capacity(),
-    }):
+    for cid in _plan_registry('prune_finished_ids', entries=_registry_rows(),
+                              capacity=tool_result_cache_capacity()):
         _registry.pop(cid, None)
 
 
-def _owned(entry: dict | None, user_id: Any) -> bool:
-    return entry is not None and entry['user_id'] == user_id
-
-
 def _snapshot(command_id: str, entry: dict) -> dict[str, Any]:
-    state = entry['state']
-    return _bridge.call('runtime_and_workspace.build_command_snapshot', {
-        'command_id': command_id,
-        'state': {
-            'command': state.get('command'),
-            'result': state.get('result'),
-            'error': state.get('error'),
-            'started_at': state.get('started_at'),
-            'finished_at': state.get('finished_at'),
-            'delivery_status': state.get('delivery_status'),
-        },
-        'conv_id': entry.get('origin_conv_id', entry.get('conv_id', '')),
-        'launch_task_id': entry.get('launch_task_id', ''),
-        'finished': entry['done'].is_set(),
-        'now': time.time(),
-    })
+    return _plan_registry('command_snapshot',
+                          entry=_registry_row(command_id, entry, output=True),
+                          now=time.time())
 
 
 def check_background_command(command_id: str, *, user_id: Any = None,
@@ -575,8 +605,9 @@ def check_background_command(command_id: str, *, user_id: Any = None,
     while True:
         with _lock:
             entry = _registry.get(command_id)
-            if (not _owned(entry, user_id) or (task_id is not None
-                    and entry.get('launch_task_id',str((entry.get('task') or {}).get('id') or '')) != task_id)):
+            if entry is None or not _plan_registry(
+                    'entry_control_match', entry=_registry_row(command_id, entry),
+                    user_id=user_id, task_id=task_id):
                 return None
             snapshot = _snapshot(command_id, entry)
             done = entry['done']
@@ -590,8 +621,10 @@ def kill_background_command(command_id: str, *, user_id: Any = None, task_id: st
     """Signal only this owner's live command; never inherit or kill parent PID."""
     with _lock:
         entry = _registry.get(command_id)
-        if (not _owned(entry, user_id) or entry['done'].is_set() or (task_id is not None
-                and entry.get('launch_task_id',str((entry.get('task') or {}).get('id') or '')) != task_id)):
+        if (entry is None or entry['done'].is_set()
+                or not _plan_registry(
+                    'entry_control_match', entry=_registry_row(command_id, entry),
+                    user_id=user_id, task_id=task_id)):
             return False
         entry['task']['aborted'] = True
     return True
@@ -602,15 +635,9 @@ def list_background_commands(*, user_id: Any = None,
     """The owner's commands; an optional task_id keeps only that task's launches."""
     from lib.background_command_projection import bounded_completion_preview
     with _lock:
-        result = []
-        for cid, entry in _registry.items():
-            if not _owned(entry, user_id) or (task_id is not None and entry.get(
-                    'launch_task_id', str((entry.get('task') or {}).get('id') or '')) != task_id):
-                continue
-            item = _snapshot(cid, entry)
-            item.pop('result')
-            item.pop('error')
-            result.append(item)
+        result = _plan_registry(
+            'list_commands', entries=_registry_rows(output=True), user_id=user_id,
+            task_id=task_id, now=time.time())
     # The activity popover expands a running row to this text; sharing the
     # completion card's bound keeps both views of one command identical.
     for item in result:
@@ -627,11 +654,10 @@ def task_effect_snapshot(*, task_id: str, user_id: Any) -> dict:
     if not isinstance(task_id,str) or not task_id:
         raise ValueError('background effect snapshot requires a task identity')
     with _lock:
-        commands=[{'command_id':cid,'status':'completed' if entry['done'].is_set() else 'running'}
-            for cid,entry in _registry.items() if _owned(entry,user_id)
-            and entry.get('launch_task_id',str((entry.get('task') or {}).get('id') or ''))==task_id]
-        return {'recovery_pending':bool(_recovery_in_progress or _recovery_scan_failed),
-                'commands':sorted(commands,key=lambda row:row['command_id'])}
+        return _plan_registry(
+            'task_effect_snapshot', entries=_registry_rows(), task_id=task_id,
+            user_id=user_id,
+            recovery_pending=bool(_recovery_in_progress or _recovery_scan_failed))
 
 
 def deliver_completion(*, task: dict[str, Any], config: dict | None,
@@ -670,17 +696,27 @@ def _owner_absence_is_final(command_id: str) -> bool:
     """
     with _lock:
         entry = _registry.get(command_id)
-        launch_task_id = '' if entry is None else entry.get('launch_task_id') or ''
-    if entry is None:
-        return True
+        if entry is None:
+            return True
+        launch_task_id = entry.get('launch_task_id') or ''
     if _launcher_live(launch_task_id):
         with _lock:
-            entry['state'].pop('owner_absent_since', None)
+            live = _registry.get(command_id)
+            if live is not None:
+                live['state'].pop('owner_absent_since', None)
         return False
     now = time.monotonic()
     with _lock:
-        absent_since = entry['state'].setdefault('owner_absent_since', now)
-    return now - absent_since >= OWNER_CREATION_GRACE_S
+        entry = _registry.get(command_id)
+        if entry is None:
+            return True
+        decision = _plan_registry(
+            'owner_absence_final', entry_present=True, launcher_live=False,
+            absent_since=entry['state'].get('owner_absent_since'),
+            now_mono=now, grace_s=OWNER_CREATION_GRACE_S)
+        if decision['store_absent_since']:
+            entry['state']['owner_absent_since'] = decision['absent_since']
+        return bool(decision['final'])
 
 
 def _note_unpublished(command_id: str, launch_task_id: str) -> None:
@@ -690,7 +726,8 @@ def _note_unpublished(command_id: str, launch_task_id: str) -> None:
     ``launcher_settled``: only a holder of the command ID (such as a parent
     the launcher reported it to) can read it before history eviction.
     """
-    reason = 'launcher_running' if _launcher_live(launch_task_id) else 'launcher_settled'
+    reason = _plan_registry(
+        'unpublished_reason', launcher_live=_launcher_live(launch_task_id))
     logger.info('[BackgroundCommand:%s] completion not published: its launching '
                 'task owns no conversation delivery; result retained for poll '
                 '(reason=%s)', command_id, reason)
@@ -732,17 +769,10 @@ def retry_failed_background_deliveries() -> int:
     now = time.monotonic()
     deadline = now + 1.0
     with _lock:
-        failed = sorted(
-            ((entry['state'].get('delivery_retry_at', 0.0), command_id)
-             for command_id, entry in _registry.items()
-             if entry['done'].is_set()
-             and entry['state'].get('delivery_status') == 'failed'
-             and not entry['state'].get('delivery_inflight')
-             and entry.get('conv_id') and entry.get('user_id') is not None
-             and entry['state'].get('delivery_retry_at', 0.0) <= now),
-        )
+        failed = _plan_registry(
+            'due_retry_deliveries', entries=_registry_rows(), now_mono=now)
     published_count = 0
-    for _, command_id in failed:
+    for command_id in failed:
         if time.monotonic() >= deadline:
             break
         with _lock:
@@ -817,35 +847,18 @@ def _record_paths(rdir: str) -> dict[str, str]:
     }
 
 
-def _create_record(command_id: str, command: str, task: dict,
-                   started_at: float, *, conv_id: str,
-                   delivery_config: dict, credentials: Any = None):
-    """Mint the record directory; (paths, record) or (None, None).
+def _create_record(command_id: str, record: dict | None):
+    """Mint the record directory for a Rust-built record; (paths, record) or (None, None).
 
-    ``conv_id`` is the launch-time delivery owner, never re-derived after a
-    restart; ``origin_conv_id`` only keeps the activity display. Likewise
-    ``delivery_config`` is the launch-time completion config: a result
-    recovered after a restart must wake the conversation with the launching
-    turn's model and project, not with server defaults. ``credentials``
-    becomes ``{entry: revision}`` (``{}`` when none were requested, None
-    when they could not be recorded), read before the worker resolves them.
+    The record's launch-time ``conv_id`` and frozen ``delivery_config`` were
+    decided before the worker starts: a result recovered after a restart must
+    wake the conversation with the launching turn's model and project, not with
+    server defaults. This glue owns only the directory creation and atomic write.
     """
-    if not _posix_durable():
+    if not _posix_durable() or record is None:
         return None, None
-    from lib.message_queue import freeze_queue_payload
     rdir = os.path.join(_records_root(), command_id)
     paths = _record_paths(rdir)
-    record = {
-        'command_id': command_id, 'command': command,
-        'task_id': str(task.get('id') or ''),
-        'conv_id': conv_id,
-        'origin_conv_id': str(task.get('convId') or ''),
-        'user_id': task.get('_userId'),
-        'delivery_config': freeze_queue_payload(delivery_config),
-        'credentials': _credential_revisions(command_id, credentials),
-        'started_at': started_at,
-        'pid': None, 'pgid': None, 'pid_starttime': None,
-    }
     try:
         os.makedirs(rdir, exist_ok=False)
         _write_record(paths, record)
@@ -937,8 +950,14 @@ def recorded_background_command(command_id: str, *, user_id: Any,
         return None
     paths = _record_paths(os.path.join(_records_root(), command_id))
     record = _read_record(paths['dir'])
-    if (record is None or record.get('command_id') != command_id
-            or record.get('user_id') != user_id or record.get('conv_id') != conv_id):
+    matched = _bridge.call('runtime_and_workspace.bg_validate_signal_guard', {
+        'mode': 'recorded_match',
+        'record': record,
+        'command_id': command_id,
+        'user_id': user_id,
+        'conv_id': conv_id,
+    })
+    if not matched.get('matched'):
         return None
     try:
         with open(paths['exit'], encoding='utf-8') as fh:
@@ -1045,7 +1064,11 @@ def _result_from_record(record: dict, paths: dict, *, aborted: bool = False,
         observed = _runner_observation(runner_result)
         if observed is not None:
             diagnostics, code = observed
-            stderr = '\n'.join(part for part in (stderr.rstrip('\n'), diagnostics) if part)
+            stderr = str(_bridge.call('runtime_and_workspace.bg_build_result_envelope', {
+                'mode': 'merge_runner_stderr',
+                'stderr': stderr,
+                'diagnostics': diagnostics,
+            }))
     return _format_run_output(record['command'], stdout, stderr,
                               code if code is not None else -1, notices=notices)
 
@@ -1078,17 +1101,22 @@ def _kill_record_tree(record: dict) -> bool:
     import sys
     from lib.project_mod.process_group import retire_process_group
     token = record.get('pid_starttime')
-    if sys.platform.startswith('linux') and not (
-            isinstance(token, str) and token.isascii() and token.isdecimal()):
-        return False  # Numeric PID/PGID existence is not recovered signal authority.
-    if not _record_pid_alive(record):
-        return False  # An absent/stale leader may still have surviving descendants.
     try:
-        pgid = int(record['pgid'])
-        if pgid <= 1 or pgid == os.getpgrp() or os.getpgid(int(record['pid'])) != pgid:
-            return False
+        actual_pgid = os.getpgid(int(record['pid']))
     except (KeyError, OSError, TypeError, ValueError):
+        actual_pgid = None
+    guard = _bridge.call('runtime_and_workspace.bg_validate_signal_guard', {
+        'mode': 'kill',
+        'is_linux': sys.platform.startswith('linux'),
+        'pid_starttime': token if isinstance(token, str) else None,
+        'pid_alive': _record_pid_alive(record),
+        'pgid': record.get('pgid'),
+        'self_pgrp': os.getpgrp(),
+        'actual_pgid': actual_pgid,
+    })
+    if not guard.get('allowed'):
         return False
+    pgid = int(guard['pgid'])
     escaped = []
     if sys.platform.startswith('linux'):
         from lib.project_mod.process_group import (
@@ -1130,36 +1158,33 @@ _DIED_NOTE = ('server restart — the recorded process is no longer running and 
 def _reattach(record: dict, paths: dict) -> None:
     """Re-register a surviving process and watch it to settlement."""
 
-    try:
-        group_id = int(record['pgid'])
-        if isinstance(record['pgid'], bool) or group_id <= 1 or group_id == os.getpgrp():
-            raise ValueError('Recovered record has no valid owned process group')
-    except (KeyError, TypeError, ValueError) as error:
-        # Startup recovery retains the unreadable/unsafe record and reports
-        # incomplete recovery; never manufacture a worker or signal authority.
-        raise ValueError('Cannot reattach an unverified process-group record') from error
+    _bridge.call('runtime_and_workspace.bg_validate_signal_guard', {
+        'mode': 'reattach_pgid',
+        'pgid': record.get('pgid'),
+        'self_pgrp': os.getpgrp(),
+    })
     # Resolved once, before registration: the values are proven against the
     # recorded revisions now, so a later vault write cannot unscrub output.
     redaction = _recorded_redaction(record)
     command_id = record['command_id']
     done = threading.Event()
-    state: dict[str, Any] = {
-        'command': record['command'], 'result': None, 'error': None,
-        'finished': False,
+    initialized = _bridge.call('runtime_and_workspace.bg_init_command_record', {
+        'mode': 'reattach',
+        'command_id': command_id,
+        'command': record.get('command') or '',
+        'task_id': str(record.get('task_id') or ''),
+        'conv_id': record.get('conv_id') or '',
+        'origin_conv_id': record.get('origin_conv_id', record.get('conv_id') or ''),
+        'user_id': record.get('user_id'),
         'started_at': record.get('started_at') or time.time(),
-        'finished_at': None,
-        'delivery_status': ('pending' if record.get('conv_id')
-                            and record.get('user_id') is not None
-                            else 'not_applicable'),
-    }
-    task = {'id': record.get('task_id') or f'reattach-{command_id}', 'convId': record.get('conv_id') or '',
-            '_userId': record.get('user_id'), 'aborted': False,
-            '_background_isolated': True, '_background_detached': True}
+    })
+    state: dict[str, Any] = initialized['state']
+    task = initialized['task']
     entry = {'done': done, 'state': state, 'task': task,
-             'launch_task_id': str(record.get('task_id') or ''),
+             'launch_task_id': initialized['launch_task_id'],
              'user_id': record.get('user_id'),
-             'conv_id': record.get('conv_id') or '',
-             'origin_conv_id': record.get('origin_conv_id', record.get('conv_id') or '')}
+             'conv_id': initialized['conv_id'],
+             'origin_conv_id': initialized['origin_conv_id']}
     with _lock:
         if command_id in _registry:
             return
@@ -1267,41 +1292,52 @@ def recover_background_commands_on_startup() -> int:
                     continue
             paths = _record_paths(rdir)
             record = _read_record(rdir)
-            if record is None:
+            has_exit = record is not None and _read_exit_code(paths) is not None
+            classification = _bridge.call(
+                'runtime_and_workspace.bg_classify_recovery_record', {
+                    'record': record,
+                    'record_file_exists': os.path.exists(paths['record']),
+                    'has_exit_code': has_exit,
+                    'pid_alive': (not has_exit and record is not None
+                                  and _record_pid_alive(record)),
+                })
+            action = classification['action']
+            if action == 'skip_orphan_dir':
                 # A launch mints this directory and publishes record.json
                 # before it starts any process. A directory without that file
                 # (only the writer's lock) is an orphan of a launch that died
                 # between those steps, not an unfinished command: never delete
                 # it, but it must not make every task's publication hold
                 # (``task_has_running_commands``) fail closed for good.
-                if not os.path.exists(paths['record']):
-                    logger.debug('[BackgroundCommand:%s] record metadata not published; '
-                                 'launch never started a command', command_id)
-                    continue
+                logger.debug('[BackgroundCommand:%s] record metadata not published; '
+                             'launch never started a command', command_id)
+                continue
+            if action == 'unreadable_metadata':
                 # The file exists but cannot be read/validated: its owner may
                 # still be a live command, so recovery stays incomplete.
                 scan_failed = True
                 logger.warning('[BackgroundCommand:%s] record metadata unreadable; '
                                'retrying recovery', command_id)
                 continue
-            identity = None
-            if record.get('conv_id') and record.get('user_id') is not None:
-                try:
-                    identity = (int(record['user_id']), str(record['conv_id']))
-                except (TypeError, ValueError):
-                    pass
+            if record is None:  # The planner only returns the actions above.
+                continue
+            pair = classification.get('identity')
+            identity = ((int(pair[0]), str(pair[1]))
+                        if isinstance(pair, list) and len(pair) == 2 else None)
             try:
-                if _read_exit_code(paths) is not None:
+                if action == 'deliver_exited':
                     delivered = _deliver_record(
                         record, _result_from_record(record, paths)) in _SETTLED_DELIVERY
                     if delivered:
                         _remove_record_dir(rdir)
-                elif _record_pid_alive(record):
+                elif action == 'reattach':
                     _reattach(record, paths)
                     delivered = True  # The live registry entry blocks wake.
                 else:
                     delivered = _deliver_record(record, _result_from_record(
-                        record, paths, interrupted_by=_DIED_NOTE)) in _SETTLED_DELIVERY
+                        record, paths,
+                        interrupted_by=classification.get('died_note') or _DIED_NOTE)
+                        ) in _SETTLED_DELIVERY
                     if delivered:
                         _remove_record_dir(rdir)
                 if not delivered and identity is not None:

@@ -45,6 +45,57 @@ fn as_bool(v: Option<&Value>, default: bool) -> bool {
     v.and_then(Value::as_bool).unwrap_or(default)
 }
 
+/// Registry rows carry mutable command state under `state`; older callers
+/// passed the same fields at the top level. Read the nested owner first, then
+/// fall back so one pure planner serves both shapes.
+fn entry_state(e: &Map<String, Value>) -> Option<&Map<String, Value>> {
+    e.get("state").and_then(Value::as_object)
+}
+
+fn entry_field<'a>(e: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    entry_state(e)
+        .and_then(|s| s.get(key))
+        .or_else(|| e.get(key))
+}
+
+fn entry_str<'a>(e: &'a Map<String, Value>, key: &str) -> &'a str {
+    entry_field(e, key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn entry_bool(e: &Map<String, Value>, key: &str) -> bool {
+    entry_field(e, key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn entry_f64(e: &Map<String, Value>, key: &str) -> f64 {
+    entry_field(e, key).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+fn effective_launch_task_id(e: &Map<String, Value>) -> &str {
+    e.get("launch_task_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn effective_task_object_id(e: &Map<String, Value>) -> &str {
+    e.get("task_object_id")
+        .and_then(Value::as_str)
+        .or_else(|| e.get("task_id").and_then(Value::as_str))
+        .unwrap_or("")
+}
+
+fn is_awaits_run_delivery(
+    e: &Map<String, Value>,
+    task_id: &str,
+    user_id: Option<&Value>,
+) -> bool {
+    !task_id.is_empty()
+        && effective_launch_task_id(e) == task_id
+        && e.get("user_id") == user_id
+        && entry_bool(e, "done")
+        && entry_field(e, "delivery_status").and_then(Value::as_str) == Some("not_applicable")
+        && !entry_bool(e, "run_result_seen")
+}
+
 fn ext_err(kind: &str, detail: impl Into<String>, hint: impl Into<String>) -> RpcError {
     let spec = external_runtime_error_envelope_spec(kind);
     let retryable = spec
@@ -588,6 +639,10 @@ fn bg_init_command_record(payload: &Value) -> RpcResult<Value> {
             "origin_conv_id": origin_conv_id,
         }));
     }
+    if mode == "handoff" {
+        // A handed-off foreground process has no restart-surviving record.
+        return Ok(json!({"state": state}));
+    }
 
     let record = json!({
         "command_id": command_id,
@@ -622,11 +677,6 @@ fn bg_query_registry_snapshot(payload: &Value) -> RpcResult<Value> {
     let task_id = payload.get("task_id").and_then(Value::as_str);
 
     let owned = |e: &Map<String, Value>| -> bool { e.get("user_id") == user_id };
-    fn effective_launch_tid(e: &Map<String, Value>) -> &str {
-        e.get("launch_task_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-    }
 
     match query {
         "conversation_results_complete" => {
@@ -640,12 +690,8 @@ fn bg_query_registry_snapshot(payload: &Value) -> RpcResult<Value> {
                 if e.get("conv_id").and_then(Value::as_str) != Some(conv_id) || !owned(e) {
                     return true;
                 }
-                let done = as_bool(e.get("done"), false);
-                let ds = e
-                    .get("delivery_status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                done && SETTLED_DELIVERY.contains(&ds)
+                let ds = entry_str(e, "delivery_status");
+                entry_bool(e, "done") && SETTLED_DELIVERY.contains(&ds)
             });
             Ok(Value::Bool(complete))
         }
@@ -668,11 +714,21 @@ fn bg_query_registry_snapshot(payload: &Value) -> RpcResult<Value> {
             let running = entries.iter().any(|item| {
                 item.as_object().is_some_and(|e| {
                     owned(e)
-                        && e.get("task_id").and_then(Value::as_str).unwrap_or("") == tid
-                        && !as_bool(e.get("done"), false)
+                        && effective_task_object_id(e) == tid
+                        && !entry_bool(e, "done")
                 })
             });
             Ok(Value::Bool(running))
+        }
+        "awaits_run_delivery" => {
+            let Some(e) = payload.get("entry").and_then(Value::as_object) else {
+                return Ok(Value::Bool(false));
+            };
+            Ok(Value::Bool(is_awaits_run_delivery(
+                e,
+                task_id.unwrap_or(""),
+                user_id,
+            )))
         }
         "run_completions" => {
             let tid = task_id.unwrap_or("");
@@ -687,29 +743,15 @@ fn bg_query_registry_snapshot(payload: &Value) -> RpcResult<Value> {
                     continue;
                 };
                 let cid = e.get("command_id").and_then(Value::as_str).unwrap_or("");
-                if excluding.contains(cid) {
+                if excluding.contains(cid) || !is_awaits_run_delivery(e, tid, user_id) {
                     continue;
                 }
-                if !tid.is_empty()
-                    && effective_launch_tid(e) == tid
-                    && owned(e)
-                    && as_bool(e.get("done"), false)
-                    && e.get("delivery_status").and_then(Value::as_str) == Some("not_applicable")
-                    && !as_bool(e.get("run_result_seen"), false)
-                {
-                    let fin_at = as_f64(e.get("finished_at"), 0.0);
-                    let cmd = e
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let res = e
-                        .get("result")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    matched.push((fin_at, cid.to_string(), cmd, res));
-                }
+                matched.push((
+                    entry_f64(e, "finished_at"),
+                    cid.to_string(),
+                    entry_str(e, "command").to_string(),
+                    entry_str(e, "result").to_string(),
+                ));
             }
             matched.sort_by(|a, b| {
                 a.0.partial_cmp(&b.0)
@@ -731,6 +773,116 @@ fn bg_query_registry_snapshot(payload: &Value) -> RpcResult<Value> {
                 "items": items,
             }))
         }
+        "entry_control_match" => {
+            let Some(e) = payload.get("entry").and_then(Value::as_object) else {
+                return Ok(Value::Bool(false));
+            };
+            let launch = if e.contains_key("launch_task_id") {
+                effective_launch_task_id(e)
+            } else {
+                effective_task_object_id(e)
+            };
+            let task_matches = task_id.is_none_or(|tid| launch == tid);
+            Ok(Value::Bool(owned(e) && task_matches))
+        }
+        "note_run_result_seen" => {
+            let Some(e) = payload.get("entry").and_then(Value::as_object) else {
+                return Ok(Value::Bool(false));
+            };
+            let tid = task_id.unwrap_or("");
+            Ok(Value::Bool(
+                !tid.is_empty() && effective_launch_task_id(e) == tid && entry_bool(e, "done"),
+            ))
+        }
+        "owner_absence_final" => {
+            if payload.get("entry_present") != Some(&Value::Bool(true)) {
+                return Ok(json!({
+                    "final": true,
+                    "absent_since": Value::Null,
+                    "store_absent_since": false,
+                    "clear_absent_since": false,
+                }));
+            }
+            if as_bool(payload.get("launcher_live"), false) {
+                return Ok(json!({
+                    "final": false,
+                    "absent_since": Value::Null,
+                    "store_absent_since": false,
+                    "clear_absent_since": true,
+                }));
+            }
+            let now = as_f64(payload.get("now_mono"), 0.0);
+            let grace = as_f64(payload.get("grace_s"), 0.0);
+            match payload.get("absent_since").and_then(Value::as_f64) {
+                Some(since) => Ok(json!({
+                    "final": now - since >= grace,
+                    "absent_since": since,
+                    "store_absent_since": false,
+                    "clear_absent_since": false,
+                })),
+                None => Ok(json!({
+                    "final": false,
+                    "absent_since": now,
+                    "store_absent_since": true,
+                    "clear_absent_since": false,
+                })),
+            }
+        }
+        "unpublished_reason" => Ok(Value::String(
+            if as_bool(payload.get("launcher_live"), false) {
+                "launcher_running"
+            } else {
+                "launcher_settled"
+            }
+            .to_string(),
+        )),
+        "command_snapshot" => {
+            let Some(e) = payload.get("entry").and_then(Value::as_object) else {
+                return Ok(Value::Null);
+            };
+            let empty_st = Map::new();
+            let st = e
+                .get("state")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty_st);
+            Ok(build_command_snapshot(
+                e.get("command_id").and_then(Value::as_str).unwrap_or(""),
+                st,
+                e.get("origin_conv_id")
+                    .or_else(|| e.get("conv_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                effective_launch_task_id(e),
+                entry_bool(e, "done"),
+                as_f64(payload.get("now"), 0.0),
+            ))
+        }
+        "prune_finished_ids" => {
+            let capacity = as_i64(payload.get("capacity"), 0).max(0) as usize;
+            let mut finished: Vec<(f64, String)> = entries
+                .iter()
+                .filter_map(|item| {
+                    let e = item.as_object()?;
+                    let cid = e.get("command_id")?.as_str()?;
+                    let ds = entry_str(e, "delivery_status");
+                    if entry_bool(e, "done") && SETTLED_DELIVERY.contains(&ds) {
+                        Some((entry_f64(e, "finished_at"), cid.to_string()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if finished.len() <= capacity {
+                return Ok(json!([]));
+            }
+            let excess = finished.len() - capacity;
+            finished.sort_by(|a, b| a.0.total_cmp(&b.0));
+            Ok(json!(finished
+                .into_iter()
+                .take(excess)
+                .map(|(_, id)| id)
+                .collect::<Vec<_>>()))
+        }
         "list_commands" => {
             let now = as_f64(payload.get("now"), 0.0);
             let mut out: Vec<Value> = Vec::new();
@@ -742,7 +894,7 @@ fn bg_query_registry_snapshot(payload: &Value) -> RpcResult<Value> {
                     continue;
                 }
                 if let Some(tid) = task_id {
-                    if effective_launch_tid(e) != tid {
+                    if effective_launch_task_id(e) != tid {
                         continue;
                     }
                 }
@@ -759,8 +911,8 @@ fn bg_query_registry_snapshot(payload: &Value) -> RpcResult<Value> {
                         .or_else(|| e.get("conv_id"))
                         .and_then(Value::as_str)
                         .unwrap_or(""),
-                    effective_launch_tid(e),
-                    as_bool(e.get("done"), false),
+                    effective_launch_task_id(e),
+                    entry_bool(e, "done"),
                     now,
                 );
                 if let Some(obj) = snap.as_object_mut() {
@@ -782,13 +934,13 @@ fn bg_query_registry_snapshot(payload: &Value) -> RpcResult<Value> {
                 let Some(e) = item.as_object() else {
                     continue;
                 };
-                if owned(e) && effective_launch_tid(e) == tid {
+                if owned(e) && effective_launch_task_id(e) == tid {
                     let cid = e
                         .get("command_id")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    let st = if as_bool(e.get("done"), false) {
+                    let st = if entry_bool(e, "done") {
                         "completed"
                     } else {
                         "running"
@@ -812,10 +964,10 @@ fn bg_query_registry_snapshot(payload: &Value) -> RpcResult<Value> {
                 let Some(e) = item.as_object() else {
                     continue;
                 };
-                let retry_at = as_f64(e.get("delivery_retry_at"), 0.0);
-                if as_bool(e.get("done"), false)
-                    && e.get("delivery_status").and_then(Value::as_str) == Some("failed")
-                    && !as_bool(e.get("delivery_inflight"), false)
+                let retry_at = entry_f64(e, "delivery_retry_at");
+                if entry_bool(e, "done")
+                    && entry_str(e, "delivery_status") == "failed"
+                    && !entry_bool(e, "delivery_inflight")
                     && py_truthy(e.get("conv_id"))
                     && e.get("user_id").is_some_and(|v| !v.is_null())
                     && retry_at <= now_mono
@@ -862,8 +1014,9 @@ fn bg_classify_recovery_record(payload: &Value) -> RpcResult<Value> {
     ) {
         (Some(cid), Some(uid)) => {
             let uid_int = match uid {
-                Value::Number(n) => n.as_i64(),
+                Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
                 Value::String(s) => s.trim().parse::<i64>().ok(),
+                Value::Bool(b) => Some(i64::from(*b)),
                 _ => None,
             };
             uid_int.map(|u| json!([u, cid]))
@@ -1243,6 +1396,19 @@ fn workspace_route_project_tool_args(payload: &Value) -> RpcResult<Value> {
             &forbidden,
         )))
     };
+
+    if payload.get("mode").and_then(Value::as_str) == Some("paths") {
+        let values = payload
+            .get("values")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut mapped = Vec::with_capacity(values.len());
+        for value in values {
+            mapped.push(map_val(value)?);
+        }
+        return Ok(Value::Array(mapped));
+    }
 
     let mut result = arguments.clone();
     if let Some(p) = result.get("path").cloned() {
@@ -1655,6 +1821,708 @@ mod tests {
         assert_eq!(res["has_any"], true);
         assert_eq!(res["items"][0]["command_id"], "bg_1");
         assert_eq!(res["items"][1]["command_id"], "bg_2");
+    }
+
+    fn bg_row(command_id: &str, task_id: &str, user_id: Value, done: bool) -> Value {
+        json!({
+            "command_id": command_id,
+            "user_id": user_id,
+            "conv_id": "conv",
+            "origin_conv_id": "origin",
+            "launch_task_id": task_id,
+            "task_object_id": task_id,
+            "done": done,
+            "state": {
+                "command": format!("echo {command_id}"),
+                "result": if done { json!(format!("out {command_id}")) } else { Value::Null },
+                "finished_at": if done { json!(10.0) } else { Value::Null },
+                "delivery_status": if done { json!("not_applicable") } else { json!("pending") },
+            },
+        })
+    }
+
+    #[test]
+    fn bg_query_registry_reads_native_nested_state() {
+        let entries = json!([
+            bg_row("bg_a", "t1", json!(5), true),
+            bg_row("bg_b", "t1", json!(5), false),
+            bg_row("bg_c", "t2", json!(5), true),
+            bg_row("bg_d", "t1", json!(6), true),
+        ]);
+        let complete = bg_query_registry_snapshot(&json!({
+            "query": "conversation_results_complete",
+            "entries": entries,
+            "conv_id": "conv",
+            "user_id": 5,
+            "recovery_blocked": false,
+        }))
+        .unwrap();
+        assert_eq!(complete, false, "a running sibling still holds the wake");
+        let known = bg_query_registry_snapshot(&json!({
+            "query": "conversation_has_known_commands",
+            "entries": entries,
+            "conv_id": "conv",
+            "user_id": 5,
+        }))
+        .unwrap();
+        assert_eq!(known, true);
+        let running = bg_query_registry_snapshot(&json!({
+            "query": "task_has_running_commands",
+            "entries": entries,
+            "task_id": "t1",
+            "user_id": 5,
+            "recovery_blocked": false,
+        }))
+        .unwrap();
+        assert_eq!(running, true);
+        let listed = bg_query_registry_snapshot(&json!({
+            "query": "list_commands",
+            "entries": entries,
+            "user_id": 5,
+            "task_id": "t1",
+            "now": 12.0,
+        }))
+        .unwrap();
+        let listed = listed.as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|row| row.get("result").is_none()));
+        assert!(listed.iter().all(|row| row.get("error").is_none()));
+        let effects = bg_query_registry_snapshot(&json!({
+            "query": "task_effect_snapshot",
+            "entries": entries,
+            "task_id": "t1",
+            "user_id": 5,
+            "recovery_pending": true,
+        }))
+        .unwrap();
+        assert_eq!(effects["recovery_pending"], true);
+        assert_eq!(effects["commands"].as_array().unwrap().len(), 2);
+        assert_eq!(effects["commands"][1]["status"], "running");
+    }
+
+    #[test]
+    fn bg_query_registry_run_completions_consumes_excluded_ids() {
+        let entries = json!([
+            {"command_id": "bg_a", "user_id": 7, "launch_task_id": "t1", "done": true,
+             "state": {"command": "a", "result": "ra", "finished_at": 30.0,
+                       "delivery_status": "not_applicable", "run_result_seen": false}},
+            {"command_id": "bg_b", "user_id": 7, "launch_task_id": "t1", "done": true,
+             "state": {"command": "b", "result": "rb", "finished_at": 10.0,
+                       "delivery_status": "not_applicable", "run_result_seen": false}},
+            {"command_id": "bg_c", "user_id": 7, "launch_task_id": "t1", "done": true,
+             "state": {"command": "c", "result": "rc", "finished_at": 20.0,
+                       "delivery_status": "not_applicable", "run_result_seen": true}},
+        ]);
+        let open = bg_query_registry_snapshot(&json!({
+            "query": "run_completions",
+            "entries": entries,
+            "task_id": "t1",
+            "user_id": 7,
+        }))
+        .unwrap();
+        assert_eq!(open["items"][0]["command_id"], "bg_b");
+        assert_eq!(open["items"][1]["command_id"], "bg_a");
+        let excluded = bg_query_registry_snapshot(&json!({
+            "query": "run_completions",
+            "entries": entries,
+            "task_id": "t1",
+            "user_id": 7,
+            "excluding": ["bg_b"],
+        }))
+        .unwrap();
+        assert_eq!(excluded["items"].as_array().unwrap().len(), 1);
+        assert_eq!(excluded["items"][0]["command_id"], "bg_a");
+        let none = bg_query_registry_snapshot(&json!({
+            "query": "run_completions",
+            "entries": entries,
+            "task_id": "t2",
+            "user_id": 7,
+        }))
+        .unwrap();
+        assert_eq!(none["has_any"], false);
+    }
+
+    #[test]
+    fn bg_query_registry_snapshot_and_prune_read_nested_state() {
+        let entry = bg_row("bg_a", "t1", json!(5), true);
+        let snapshot = bg_query_registry_snapshot(&json!({
+            "query": "command_snapshot",
+            "entry": entry,
+            "now": 20.0,
+        }))
+        .unwrap();
+        assert_eq!(snapshot["command_id"], "bg_a");
+        assert_eq!(snapshot["status"], "completed");
+        assert_eq!(snapshot["result"], "out bg_a");
+        assert_eq!(snapshot["delivery_status"], "not_applicable");
+        let prune = bg_query_registry_snapshot(&json!({
+            "query": "prune_finished_ids",
+            "entries": [
+                {"command_id": "bg_a", "done": true,
+                 "state": {"delivery_status": "queued", "finished_at": 1.0}},
+                {"command_id": "bg_b", "done": true,
+                 "state": {"delivery_status": "queued", "finished_at": 2.0}},
+                {"command_id": "bg_c", "done": true,
+                 "state": {"delivery_status": "failed", "finished_at": 3.0}},
+                {"command_id": "bg_d", "done": false,
+                 "state": {"delivery_status": "pending"}},
+            ],
+            "capacity": 1,
+        }))
+        .unwrap();
+        assert_eq!(prune, json!(["bg_a"]));
+    }
+
+    #[test]
+    fn bg_query_registry_due_retries_are_ordered_and_fenced() {
+        let entries = json!([
+            {"command_id": "bg_a", "user_id": 7, "conv_id": "conv", "done": true,
+             "state": {"delivery_status": "failed", "delivery_retry_at": 5.0}},
+            {"command_id": "bg_b", "user_id": 7, "conv_id": "conv", "done": true,
+             "state": {"delivery_status": "failed", "delivery_retry_at": 1.0}},
+            {"command_id": "bg_c", "user_id": 7, "conv_id": "conv", "done": true,
+             "state": {"delivery_status": "failed", "delivery_retry_at": 1.0,
+                       "delivery_inflight": true}},
+            {"command_id": "bg_d", "user_id": 7, "conv_id": "conv", "done": true,
+             "state": {"delivery_status": "failed", "delivery_retry_at": 9.0}},
+        ]);
+        let due = bg_query_registry_snapshot(&json!({
+            "query": "due_retry_deliveries",
+            "entries": entries,
+            "now_mono": 6.0,
+        }))
+        .unwrap();
+        assert_eq!(due, json!(["bg_b", "bg_a"]));
+    }
+
+    #[test]
+    fn bg_query_registry_control_match_and_owner_absence() {
+        let row = bg_row("bg_a", "t1", json!(5), true);
+        let matched = bg_query_registry_snapshot(&json!({
+            "query": "entry_control_match",
+            "entry": row,
+            "user_id": 5,
+            "task_id": "t1",
+        }))
+        .unwrap();
+        assert_eq!(matched, true);
+        let wrong_owner = bg_query_registry_snapshot(&json!({
+            "query": "entry_control_match",
+            "entry": row,
+            "user_id": 6,
+            "task_id": "t1",
+        }))
+        .unwrap();
+        assert_eq!(wrong_owner, false);
+        let wrong_task = bg_query_registry_snapshot(&json!({
+            "query": "entry_control_match",
+            "entry": row,
+            "user_id": 5,
+            "task_id": "t2",
+        }))
+        .unwrap();
+        assert_eq!(wrong_task, false);
+        let seen = bg_query_registry_snapshot(&json!({
+            "query": "note_run_result_seen",
+            "entry": row,
+            "task_id": "t1",
+        }))
+        .unwrap();
+        assert_eq!(seen, true);
+
+        let absent = bg_query_registry_snapshot(&json!({
+            "query": "owner_absence_final",
+            "entry_present": false,
+        }))
+        .unwrap();
+        assert_eq!(absent["final"], true);
+        let live = bg_query_registry_snapshot(&json!({
+            "query": "owner_absence_final",
+            "entry_present": true,
+            "launcher_live": true,
+            "grace_s": 600.0,
+        }))
+        .unwrap();
+        assert_eq!(live["final"], false);
+        assert_eq!(live["clear_absent_since"], true);
+        let first = bg_query_registry_snapshot(&json!({
+            "query": "owner_absence_final",
+            "entry_present": true,
+            "launcher_live": false,
+            "absent_since": Value::Null,
+            "now_mono": 100.0,
+            "grace_s": 600.0,
+        }))
+        .unwrap();
+        assert_eq!(first["final"], false);
+        assert_eq!(first["store_absent_since"], true);
+        assert_eq!(first["absent_since"], 100.0);
+        let waited = bg_query_registry_snapshot(&json!({
+            "query": "owner_absence_final",
+            "entry_present": true,
+            "launcher_live": false,
+            "absent_since": 100.0,
+            "now_mono": 700.0,
+            "grace_s": 600.0,
+        }))
+        .unwrap();
+        assert_eq!(waited["final"], true);
+        let reason = bg_query_registry_snapshot(&json!({
+            "query": "unpublished_reason",
+            "launcher_live": true,
+        }))
+        .unwrap();
+        assert_eq!(reason, "launcher_running");
+    }
+
+    #[test]
+    fn bg_init_command_record_initializes_each_mode() {
+        let start = bg_init_command_record(&json!({
+            "mode": "start",
+            "command_id": "bg_a",
+            "command": "echo hi",
+            "task_id": "t1",
+            "conv_id": "conv",
+            "origin_conv_id": "origin",
+            "user_id": 5,
+            "started_at": 12.5,
+            "delivery_config": {"model": "m"},
+            "credentials": {"vault": "rev"},
+        }))
+        .unwrap();
+        assert_eq!(start["state"]["delivery_status"], "pending");
+        assert_eq!(start["record"]["delivery_config"]["model"], "m");
+        assert_eq!(start["record"]["credentials"]["vault"], "rev");
+        let handoff = bg_init_command_record(&json!({
+            "mode": "handoff",
+            "command_id": "bg_b",
+            "command": "echo hi",
+            "task_id": "t2",
+            "conv_id": "conv",
+            "user_id": 5,
+            "started_at": 1.0,
+        }))
+        .unwrap();
+        assert_eq!(handoff["state"]["delivery_status"], "pending");
+        assert!(handoff.get("record").is_none());
+        let headless = bg_init_command_record(&json!({
+            "mode": "handoff",
+            "command_id": "bg_c",
+            "command": "echo hi",
+            "conv_id": "",
+            "started_at": 1.0,
+        }))
+        .unwrap();
+        assert_eq!(headless["state"]["delivery_status"], "not_applicable");
+        let reattach = bg_init_command_record(&json!({
+            "mode": "reattach",
+            "command_id": "bg_d",
+            "command": "echo hi",
+            "task_id": "",
+            "conv_id": "conv",
+            "user_id": 5,
+            "started_at": 3.0,
+        }))
+        .unwrap();
+        assert_eq!(reattach["task"]["id"], "reattach-bg_d");
+        assert_eq!(reattach["state"]["delivery_status"], "pending");
+    }
+
+    #[test]
+    fn bg_classify_recovery_record_actions_and_identity() {
+        let exited = bg_classify_recovery_record(&json!({
+            "record": {"command_id": "bg_a", "conv_id": "conv", "user_id": 5},
+            "record_file_exists": true,
+            "has_exit_code": true,
+        }))
+        .unwrap();
+        assert_eq!(exited["action"], "deliver_exited");
+        assert_eq!(exited["identity"], json!([5, "conv"]));
+        let live = bg_classify_recovery_record(&json!({
+            "record": {"command_id": "bg_a", "conv_id": "conv", "user_id": "5"},
+            "record_file_exists": true,
+            "pid_alive": true,
+        }))
+        .unwrap();
+        assert_eq!(live["action"], "reattach");
+        let dead = bg_classify_recovery_record(&json!({
+            "record": {"command_id": "bg_a"},
+            "record_file_exists": true,
+        }))
+        .unwrap();
+        assert_eq!(dead["action"], "deliver_died");
+        assert!(dead["died_note"].as_str().unwrap().contains("server restart"));
+        let orphan = bg_classify_recovery_record(&json!({
+            "record": Value::Null,
+            "record_file_exists": false,
+        }))
+        .unwrap();
+        assert_eq!(orphan["action"], "skip_orphan_dir");
+        let unreadable = bg_classify_recovery_record(&json!({
+            "record": Value::Null,
+            "record_file_exists": true,
+        }))
+        .unwrap();
+        assert_eq!(unreadable["action"], "unreadable_metadata");
+        assert_eq!(unreadable["scan_failed"], true);
+    }
+
+    #[test]
+    fn bg_signal_guard_and_result_envelopes() {
+        let recorded = bg_validate_signal_guard(&json!({
+            "mode": "recorded_match",
+            "command_id": "bg_aaaaaaaaaaaa",
+            "user_id": 5,
+            "conv_id": "conv",
+            "record": {"command_id": "bg_aaaaaaaaaaaa", "user_id": 5, "conv_id": "conv"},
+        }))
+        .unwrap();
+        assert_eq!(recorded["matched"], true);
+        let bad_id = bg_validate_signal_guard(&json!({
+            "mode": "recorded_match",
+            "command_id": "nope",
+            "user_id": 5,
+            "conv_id": "conv",
+            "record": {},
+        }))
+        .unwrap();
+        assert_eq!(bad_id["matched"], false);
+        let pgid = bg_validate_signal_guard(&json!({
+            "mode": "reattach_pgid",
+            "pgid": 42,
+            "self_pgrp": 42,
+        }));
+        assert!(pgid.is_err());
+        let kill = bg_validate_signal_guard(&json!({
+            "mode": "kill",
+            "is_linux": true,
+            "pid_starttime": "12345",
+            "pid_alive": true,
+            "pgid": 42,
+            "self_pgrp": 7,
+            "actual_pgid": 42,
+        }))
+        .unwrap();
+        assert_eq!(kill["allowed"], true);
+        let stale = bg_validate_signal_guard(&json!({
+            "mode": "kill",
+            "is_linux": true,
+            "pid_starttime": "",
+            "pid_alive": true,
+            "pgid": 42,
+            "self_pgrp": 7,
+            "actual_pgid": 42,
+        }))
+        .unwrap();
+        assert_eq!(stale["allowed"], false);
+        let merged = bg_build_result_envelope(&json!({
+            "mode": "merge_runner_stderr",
+            "stderr": "out\n",
+            "diagnostics": "diag",
+        }))
+        .unwrap();
+        assert_eq!(merged, "out\ndiag");
+        let failed = bg_build_result_envelope(&json!({
+            "mode": "worker_error",
+            "command": "echo hi",
+            "error_type": "RuntimeError",
+            "error_msg": "boom",
+        }))
+        .unwrap();
+        assert_eq!(failed["error"], "RuntimeError: boom");
+        assert!(failed["result"].as_str().unwrap().contains("[exit code: -1]"));
+    }
+
+    #[test]
+    fn workspace_parse_checkout_output_phases() {
+        let parsed = workspace_parse_checkout_output(&json!({
+            "phase": "rev_parse",
+            "root": "/repo",
+            "returncode": 0,
+            "stdout": "false\n/repo/.git\n",
+        }))
+        .unwrap();
+        assert_eq!(parsed["is_bare"], "false");
+        assert_eq!(parsed["raw_common_dir"], "/repo/.git");
+        let bad = workspace_parse_checkout_output(&json!({
+            "phase": "rev_parse",
+            "root": "/repo",
+            "returncode": 1,
+            "stderr": "fatal: nope\n",
+        }))
+        .unwrap_err();
+        assert_eq!(bad.error_type, "WorkspaceBindingError");
+        assert!(bad.message.contains("fatal: nope"));
+        let verified = workspace_parse_checkout_output(&json!({
+            "phase": "verify_common",
+            "is_bare": "false",
+            "common": "/repo/.git",
+            "expected_common": "/repo/.git",
+        }))
+        .unwrap();
+        assert_eq!(verified["ok"], true);
+        let linked = workspace_parse_checkout_output(&json!({
+            "phase": "verify_common",
+            "is_bare": "false",
+            "common": "/repo/.git",
+            "expected_common": "/other/.git",
+        }))
+        .unwrap_err();
+        assert!(linked.message.contains("identity changed"));
+        let configured = workspace_parse_checkout_output(&json!({
+            "phase": "core_worktree",
+            "returncode": 0,
+            "stdout": "../worktree\n",
+        }))
+        .unwrap();
+        assert_eq!(configured["configured_worktree"], "../worktree");
+        let absent = workspace_parse_checkout_output(&json!({
+            "phase": "core_worktree",
+            "returncode": 1,
+        }))
+        .unwrap();
+        assert_eq!(absent["configured_worktree"], Value::Null);
+        let broken = workspace_parse_checkout_output(&json!({
+            "phase": "core_worktree",
+            "returncode": 0,
+            "stdout": "a\nb\n",
+        }))
+        .unwrap_err();
+        assert!(broken.message.contains("Incomplete configured"));
+    }
+
+    #[test]
+    fn workspace_select_isolated_refusal_decides_from_resolved_identity() {
+        let missing = workspace_select_isolated_refusal(&json!({
+            "project_path": "/repo",
+            "local": "/repo",
+            "source": Value::Null,
+            "has_commit": false,
+        }))
+        .unwrap();
+        assert_eq!(missing["code"], "concurrent_repository");
+        let linked = workspace_select_isolated_refusal(&json!({
+            "project_path": "/repo",
+            "local": "/repo",
+            "source": ["/repo/.tofu/worktrees/lane", "/repo"],
+            "has_commit": true,
+        }))
+        .unwrap();
+        assert_eq!(linked["code"], "linked_worktree");
+        assert!(linked["remedy"].as_str().unwrap().contains("/repo"));
+        let inside = workspace_select_isolated_refusal(&json!({
+            "project_path": "/repo/sub",
+            "local": "/repo/sub",
+            "source": ["/repo", "/repo"],
+            "has_commit": true,
+        }))
+        .unwrap();
+        assert_eq!(inside["code"], "inside_other_repository");
+        let empty = workspace_select_isolated_refusal(&json!({
+            "project_path": "/repo",
+            "local": "/repo",
+            "source": ["/repo", "/repo"],
+            "has_commit": false,
+        }))
+        .unwrap();
+        assert_eq!(empty["code"], "no_commits");
+        let ok = workspace_select_isolated_refusal(&json!({
+            "project_path": "/repo",
+            "local": "/repo",
+            "source": ["/repo", "/repo"],
+            "has_commit": true,
+        }))
+        .unwrap();
+        assert_eq!(ok, Value::Null);
+    }
+
+    #[test]
+    fn workspace_validate_binding_phases() {
+        let skip = workspace_validate_binding(&json!({
+            "phase": "pre_lookup",
+            "has_source": false,
+        }))
+        .unwrap();
+        assert_eq!(skip["skip"], true);
+        let readonly = workspace_validate_binding(&json!({
+            "phase": "pre_lookup",
+            "has_source": true,
+            "canonical_is_readonly": true,
+        }))
+        .unwrap_err();
+        assert!(readonly.message.contains("Writable sub-root"));
+        let linked = workspace_validate_binding(&json!({
+            "phase": "unregistered",
+            "source_toplevel": "/lane",
+            "source_canonical": "/repo",
+            "create": true,
+        }))
+        .unwrap_err();
+        assert!(linked.message.contains("Linked workspace"));
+        let create = workspace_validate_binding(&json!({
+            "phase": "unregistered",
+            "source_toplevel": "/repo",
+            "source_canonical": "/repo",
+            "create": true,
+        }))
+        .unwrap();
+        assert_eq!(create["should_create"], true);
+        let no_create = workspace_validate_binding(&json!({
+            "phase": "unregistered",
+            "source_toplevel": "/repo",
+            "source_canonical": "/repo",
+            "create": false,
+        }))
+        .unwrap();
+        assert_eq!(no_create["should_create"], false);
+        let ok = workspace_validate_binding(&json!({
+            "phase": "actual",
+            "workspace": "/repo/.tofu/worktrees/lane",
+            "source_toplevel": "/repo",
+            "source_canonical": "/repo",
+            "actual": ["/repo/.tofu/worktrees/lane", "/repo"],
+        }))
+        .unwrap();
+        assert_eq!(ok["ok"], true);
+        let mismatch = workspace_validate_binding(&json!({
+            "phase": "actual",
+            "workspace": "/repo/.tofu/worktrees/lane",
+            "source_toplevel": "/repo",
+            "source_canonical": "/repo",
+            "actual": ["/elsewhere", "/repo"],
+        }))
+        .unwrap_err();
+        assert!(mismatch.message.contains("missing or mismatched"));
+        let peer = workspace_validate_binding(&json!({
+            "phase": "actual",
+            "workspace": "/repo/.tofu/worktrees/lane",
+            "source_toplevel": "/other-lane",
+            "source_canonical": "/repo",
+            "actual": ["/repo/.tofu/worktrees/lane", "/repo"],
+        }))
+        .unwrap_err();
+        assert!(peer.message.contains("different linked workspace"));
+    }
+
+    #[test]
+    fn workspace_route_project_tool_args_maps_each_argument_shape() {
+        let routed = workspace_route_project_tool_args(&json!({
+            "arguments": {
+                "path": "/repo/src/a.py",
+                "reads": [{"path": "src/b.py"}],
+                "edits": [{"path": "file:///repo/src/c.py", "content": "x"}],
+                "searches": ["not-a-dict"],
+            },
+            "rows": [{"canonicalRoot": "/repo", "workspacePath": "/repo/.tofu/worktrees/lane"}],
+            "forbidden_roots": [".git"],
+            "roots": {},
+            "resolved_paths": {
+                "/repo/src/a.py": "/repo/src/a.py",
+                "/repo/src/c.py": "/repo/src/c.py"
+            },
+            "runtime_relative_paths": {
+                "src/b.py": "/repo/.tofu/worktrees/lane/src/b.py"
+            },
+        }))
+        .unwrap();
+        assert_eq!(routed["path"], "/repo/.tofu/worktrees/lane/src/a.py");
+        assert_eq!(routed["reads"][0]["path"], "/repo/.tofu/worktrees/lane/src/b.py");
+        assert_eq!(routed["edits"][0]["path"], "/repo/.tofu/worktrees/lane/src/c.py");
+        assert_eq!(routed["edits"][0]["content"], "x");
+        assert_eq!(routed["searches"], json!(["not-a-dict"]));
+        let passthrough = workspace_route_project_tool_args(&json!({
+            "arguments": {"path": "/repo/a"},
+            "rows": [],
+        }))
+        .unwrap();
+        assert_eq!(passthrough["path"], "/repo/a");
+        let mapped_values = workspace_route_project_tool_args(&json!({
+            "mode": "paths",
+            "values": ["/repo/src/a.py", "src/b.py", "relative.txt", Value::Null],
+            "rows": [{"canonicalRoot": "/repo", "workspacePath": "/repo/.tofu/worktrees/lane"}],
+            "forbidden_roots": [".git"],
+            "roots": {},
+            "resolved_paths": {"/repo/src/a.py": "/repo/src/a.py"},
+            "runtime_relative_paths": {"src/b.py": "/repo/.tofu/worktrees/lane/src/b.py"},
+        }))
+        .unwrap();
+        assert_eq!(
+            mapped_values,
+            json!([
+                "/repo/.tofu/worktrees/lane/src/a.py",
+                "/repo/.tofu/worktrees/lane/src/b.py",
+                "relative.txt",
+                Value::Null
+            ])
+        );
+    }
+
+    #[test]
+    fn workspace_filter_worker_runtime_rows_plans_child_and_prepared_rows() {
+        let inherited = workspace_filter_worker_runtime_rows(&json!({
+            "owned_rows": [],
+            "execution_rows": [],
+            "is_child": true,
+            "source_checkout": ["/repo", "/repo"],
+            "selected_checkout": ["/repo/.tofu/worktrees/lane", "/repo"],
+            "prepared_paths": [],
+        }))
+        .unwrap();
+        assert_eq!(inherited["inherited"], true);
+        assert_eq!(inherited["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(inherited["rows"][0]["workspacePath"], "/repo/.tofu/worktrees/lane");
+        let filtered = workspace_filter_worker_runtime_rows(&json!({
+            "owned_rows": [{"canonicalRoot": "/repo"}],
+            "execution_rows": [
+                {"workspacePath": "/lane", "runtimePrepared": false},
+                {"workspacePath": "/prepared", "runtimePrepared": false},
+                {"workspacePath": "/done", "runtimePrepared": true},
+            ],
+            "prepared_paths": ["/prepared"],
+        }))
+        .unwrap();
+        assert_eq!(filtered["inherited"], false);
+        assert_eq!(filtered["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["rows"][0]["workspacePath"], "/lane");
+    }
+
+    #[test]
+    fn workspace_fold_command_refusal_and_settle_roots() {
+        let refusal = workspace_fold_command_refusal(&json!({
+            "mode": "refusal",
+            "local_path": "/repo/src",
+        }))
+        .unwrap();
+        assert!(refusal.as_str().unwrap().contains("command writes /repo/src"));
+        let binding = workspace_fold_command_refusal(&json!({
+            "mode": "binding_error",
+            "error": "unknown cwd",
+        }))
+        .unwrap();
+        assert!(binding.as_str().unwrap().contains("(unknown cwd)"));
+        let skip = workspace_plan_settle_roots(&json!({
+            "transient": true,
+            "has_id": true,
+            "writable_roots": ["/repo"],
+        }))
+        .unwrap();
+        assert_eq!(skip["action"], "skip");
+        let acked = workspace_plan_settle_roots(&json!({
+            "has_id": true,
+            "outcome": "completed",
+            "acknowledged_outcome": "completed",
+            "writable_roots": ["/repo"],
+        }))
+        .unwrap();
+        assert_eq!(acked["action"], "already_acknowledged");
+        let settle = workspace_plan_settle_roots(&json!({
+            "has_id": true,
+            "outcome": "completed",
+            "writable_roots": ["/repo"],
+        }))
+        .unwrap();
+        assert_eq!(settle["action"], "settle");
+        assert_eq!(settle["roots"], json!(["/repo"]));
     }
 
     #[test]

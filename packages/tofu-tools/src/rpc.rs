@@ -16,6 +16,7 @@ use crate::code_api::{
 use crate::contracts::{
     adapt_legacy_search_document, build_search_document, check_argument_alternatives,
     clamp_arguments_to_schema, clamp_tool_arguments_from_documents, clone_decoded_result_schema,
+    contract_tables,
     compile_execution_contract_documents, declared_wait_seconds, decoded_result_description,
     display_text_warning, display_text_warnings, effect_recovery_policy,
     encode_decoded_result_schema, json_type_name, matches_type, provider_tool_definitions,
@@ -28,6 +29,7 @@ use crate::discovery::{
     record_search_items, route_capability_aliases, routed_native_spec_keys, schema_fingerprint,
     StickyExposureCache,
 };
+use crate::effect_interruption::interrupted_file_effect_changes;
 use crate::error::{ToolsError, ToolsResult};
 use crate::gateway_schema::{
     catalog_index, execute_program_schema, execute_schema, execute_tools_schema,
@@ -54,7 +56,8 @@ use crate::process_and_restart::{
     aggregate_segment_classes, classify_segment_decision, filter_inherited_child_environment,
     invokes_package_installer, is_sensitive_inherited_env, is_test_run, merge_tool_path,
     parse_plugin_spec, path_inside_root, posix_normpath, require_handoff_id,
-    resolve_enabled_plugins, resolve_posix_path, validate_custom_tool_spec, validate_environment,
+    resolve_enabled_plugins, resolve_posix_path, validate_custom_tool_spec,
+    validate_custom_tool_specs, validate_environment,
 };
 use crate::programmatic::{
     called_tool, catalog_search_arguments, encode_programmatic_output,
@@ -279,6 +282,7 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> ToolsResu
             let value = payload.get("value").unwrap_or(&Value::Null);
             validate_tool_arguments_from_documents(docs, tool_name, value)
         }
+        "contract_tables" => Ok(contract_tables()),
         "check_argument_alternatives" => {
             let tool_name = str_arg(payload, "tool_name");
             let value = payload.get("value").unwrap_or(&Value::Null);
@@ -825,6 +829,16 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> ToolsResu
             Ok(json!({"call": call, "error": err}))
         }
 
+        "interrupted_file_effect_changes" => Ok(Value::Array(
+            interrupted_file_effect_changes(
+                payload.get("projection").unwrap_or(&Value::Null),
+                str_arg(payload, "conversation_id"),
+                str_arg(payload, "turn_id"),
+                str_arg(payload, "attempt_id"),
+                str_arg(payload, "task_id"),
+            ),
+        )),
+
         // ── result_projections ───────────────────────────────────────────
         "text_section" => Ok(Value::String(text_section(
             str_arg(payload, "field"),
@@ -1222,6 +1236,14 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> ToolsResu
         "validate_custom_tool_spec" => validate_custom_tool_spec(
             payload.get("raw").unwrap_or(&Value::Null),
             i64_arg(payload, "idx", 0).max(0) as usize,
+            &string_set_arg(payload, "builtins"),
+            bool_arg(payload, "allow_sandbox", false),
+        ),
+        "validate_custom_tool_specs" => validate_custom_tool_specs(
+            &vec_arg(payload, "tools"),
+            i64_arg(payload, "max_tools", 0),
+            i64_arg(payload, "total_bytes", 0),
+            i64_arg(payload, "max_total_schema_bytes", 0),
             &string_set_arg(payload, "builtins"),
             bool_arg(payload, "allow_sandbox", false),
         ),

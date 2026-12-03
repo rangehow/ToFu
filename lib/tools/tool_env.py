@@ -519,50 +519,43 @@ def _builtin_tool_names() -> set[str]:
     return names
 
 
-def _validate_one(raw: dict, idx: int, builtins: set[str],
-                  allow_sandbox: bool) -> _CustomTool:
-    if isinstance(raw, dict):
-        ex = raw.get('execution')
-        if isinstance(ex, dict) and 'timeout_s' in ex:
-            t = ex['timeout_s']
-            if type(t) is float and not math.isfinite(t):
-                raise CustomToolError(
-                    f'tools[{idx}] client execution.timeout_s must be finite '
-                    f'and between 1 and {MAX_CLIENT_TOOL_TIMEOUT_S:g}')
-    spec = _bridge.call(
-        'validate_custom_tool_spec',
+def _mint_custom_tools(tools: list, limits: 'ToolLimits', builtins: set[str],
+                       allow_sandbox: bool) -> list[_CustomTool]:
+    """Validate the whole request through the pure-Rust admission owner."""
+    try:
+        total_bytes = len(json.dumps(tools, ensure_ascii=False).encode('utf-8'))
+    except (TypeError, ValueError) as e:
+        raise CustomToolError(f'tools not JSON-serializable: {e}') from e
+    parsed_payload = _bridge.call(
+        'validate_custom_tool_specs',
         {
-            'raw': raw,
-            'idx': int(idx),
+            'tools': tools,
+            'max_tools': int(limits.max_tools),
+            'total_bytes': int(total_bytes),
+            'max_total_schema_bytes': int(limits.max_total_schema_bytes),
             'builtins': sorted(builtins),
             'allow_sandbox': bool(allow_sandbox),
         },
         sanitize=True,
     )
-    mode = str(spec['mode'])
-    execution = dict(spec['execution'])
-    if mode == 'webhook':
-        from lib.byo.byo_egress import EgressDenied, validate_egress_url
-        try:
-            validate_egress_url(str(execution.get('url', '')))
-        except EgressDenied as e:
-            raise CustomToolError(f'tools[{idx}] webhook url rejected: {e}') from e
-    clean = dict(spec['schema'])
-    if raw.get('decoded_result_schema') is not None:
-        from lib.tools.contracts import clone_decoded_result_schema
-        try:
-            clean['decoded_result_schema'] = clone_decoded_result_schema(
-                raw['decoded_result_schema'])
-        except ValueError as error:
-            raise CustomToolError(f'tools[{idx}] {error}') from error
-    return _CustomTool(
-        name=str(spec['name']),
-        schema=clean,
-        mode=mode,
-        write=bool(spec['write']),
-        idempotent=bool(spec['idempotent']),
-        execution=execution,
-    )
+    parsed: list[_CustomTool] = []
+    for index, spec in enumerate(parsed_payload['tools']):
+        execution = dict(spec['execution'])
+        if spec['mode'] == 'webhook':
+            from lib.byo.byo_egress import EgressDenied, validate_egress_url
+            try:
+                validate_egress_url(str(execution.get('url', '')))
+            except EgressDenied as e:
+                raise CustomToolError(f'tools[{index}] webhook url rejected: {e}') from e
+        parsed.append(_CustomTool(
+            name=str(spec['name']),
+            schema=dict(spec['schema']),
+            mode=str(spec['mode']),
+            write=bool(spec['write']),
+            idempotent=bool(spec['idempotent']),
+            execution=execution,
+        ))
+    return parsed
 
 
 def _sandbox_allowed() -> bool:
@@ -589,29 +582,8 @@ def mint_tool_env(*, tools: list, owner: str = '',
     if not isinstance(tools, list) or not tools:
         raise CustomToolError('tools must be a non-empty list')
     lim = limits or ToolLimits()
-    if lim.max_tools > 0 and len(tools) > lim.max_tools:
-        raise CustomToolError(
-            f'too many custom tools ({len(tools)} > {lim.max_tools})')
-
-    try:
-        total_bytes = len(json.dumps(tools, ensure_ascii=False).encode('utf-8'))
-    except (TypeError, ValueError) as e:
-        raise CustomToolError(f'tools not JSON-serializable: {e}') from e
-    if total_bytes > lim.max_total_schema_bytes:
-        raise CustomToolError(
-            f'custom tool schemas too large ({total_bytes} bytes > '
-            f'{lim.max_total_schema_bytes})')
-
     builtins = _builtin_tool_names()
-    allow_sandbox = _sandbox_allowed()
-    parsed: list[_CustomTool] = []
-    seen: set[str] = set()
-    for i, raw in enumerate(tools):
-        t = _validate_one(raw, i, builtins, allow_sandbox)
-        if t.name in seen:
-            raise CustomToolError(f'duplicate custom tool name {t.name!r}')
-        seen.add(t.name)
-        parsed.append(t)
+    parsed = _mint_custom_tools(tools, lim, builtins, _sandbox_allowed())
 
     with _lock:
         handle_id = f'custom_env_{secrets.token_hex(8)}'

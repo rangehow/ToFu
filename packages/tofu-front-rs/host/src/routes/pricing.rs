@@ -136,7 +136,7 @@ fn strip_dated_suffix(model_id: &str) -> &str {
     model_id
 }
 
-fn pricing_for_model(model_id: &str) -> Option<&'static Map<String, Value>> {
+pub(crate) fn pricing_for_model(model_id: &str) -> Option<&'static Map<String, Value>> {
     let canonical = if model_id == "deepseek-v4-1-flash" {
         "deepseek-v4.1-flash"
     } else {

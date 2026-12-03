@@ -1,9 +1,5 @@
-"""Registered child completion receipts for the Flow journal handoff.
+"""Registered child completion receipts for the Flow journal handoff (Rust-backed)."""
 
-The existing task-result CAS owns one immutable completion per child. The Flow
-journal owns admission and replay; a receipt cannot launch or retry an effect.
-Dependencies: registered invocation ownership, selected storage, journal codec.
-"""
 from copy import deepcopy
 import json
 import uuid
@@ -12,13 +8,11 @@ from lib.orchestration._rust_bridge import call as _rust_call
 from lib.orchestration.execution_journal import RecoveryRefused, decode_agent_result
 from lib.tasks_pkg.invocation_registration import INVOCATION_COMPLETION_FIELD
 
-
 FORMAT = 'tofu.flow.invocation-completion/v1'
 FIELD = INVOCATION_COMPLETION_FIELD
 
 
 def completion_binding(event):
-    """Validate a closed witness without interpreting a locator as authority."""
     if not isinstance(event, dict) or 'invocation_completion' not in event:
         return None
     return _rust_call('journal.completion_binding', {'event': event})
@@ -26,8 +20,10 @@ def completion_binding(event):
 
 def _record(client, identity):
     from lib.tasks_pkg.invocation_registration import owned_child_record
-    record = owned_child_record(client, user_id=identity['user_id'],
-        conversation_id=identity['conversation_id'], invocation_id=identity['child_task_id'])
+    record = owned_child_record(
+        client, user_id=identity['user_id'],
+        conversation_id=identity['conversation_id'], invocation_id=identity['child_task_id'],
+    )
     if record['value']['child_invocation'] != identity:
         raise RecoveryRefused('Invocation completion birth lineage changed')
     return record
@@ -38,31 +34,24 @@ class RegisteredInvocationCompletion:
 
     def __init__(self, child):
         self._child = child
-        self._admission = None
-        self._preparation = None
-        self._account_snapshot = None
+        self._admission = self._preparation = self._account_snapshot = None
 
-    def _candidate(self, event, *, nonce=None):
+    def _candidate(self, event, *, nonce=None, preparation=None):
         child = self._child
-        if child.get('id') != event.get('invocation_id'):
-            raise RecoveryRefused('Invocation completion admission changed')
         from lib.agent_core.execution_budget import ExecutionBudget
         budget = child.get('_executionBudget')
         if not isinstance(budget, ExecutionBudget) or not budget.authorizes_model_owner(child, child.get('_userId')):
             raise RecoveryRefused('Registered Flow child has no owned account')
-        binding = {'format': FORMAT, 'nonce': nonce or uuid.uuid4().hex,
-            'account_root_task_id': budget.root_id, 'identity': {
-            'user_id': child.get('_userId'), 'conversation_id': child.get('convId'),
-            'parent_task_id': child.get('_parentTaskId'), 'child_task_id': child.get('id'),
-            'archive_scope': child.get('_archiveScope')}}
-        candidate = {**deepcopy(event), 'invocation_completion': binding}
-        completion_binding(candidate)
-        return candidate
+        built = _rust_call('recovery.build_completion_candidate', {
+            'event': event, 'child_id': child.get('id'), 'user_id': child.get('_userId'),
+            'conversation_id': child.get('convId'), 'parent_task_id': child.get('_parentTaskId'),
+            'archive_scope': child.get('_archiveScope'), 'root_task_id': budget.root_id,
+            'nonce': nonce or uuid.uuid4().hex, 'preparation': preparation,
+        })
+        return built['candidate']
 
     def prepare(self, event):
-        """Reserve correlation before handoff; no execution or settlement authority."""
-        if (self._preparation is not None or self._admission is not None
-                or event.get('type') != 'execution_effect_prepared'):
+        if self._preparation is not None or self._admission is not None or event.get('type') != 'execution_effect_prepared':
             raise RecoveryRefused('Invocation completion preparation changed')
         self._preparation = self._candidate(event)
         return deepcopy(self._preparation['invocation_completion'])
@@ -71,11 +60,11 @@ class RegisteredInvocationCompletion:
         if self._admission is not None:
             raise RecoveryRefused('Invocation completion admission changed')
         prepared = self._preparation
-        candidate = self._candidate(event, nonce=prepared['invocation_completion']['nonce'] if prepared else None)
-        if prepared is not None and candidate != {**prepared, 'type': 'execution_effect_started'}:
-            raise RecoveryRefused('Invocation completion admission differs from its preparation')
-        self._admission = candidate
-        self._preparation = None
+        candidate = self._candidate(
+            event, nonce=(prepared['invocation_completion']['nonce'] if prepared else None),
+            preparation=prepared,
+        )
+        self._admission, self._preparation = candidate, None
         return deepcopy(candidate['invocation_completion'])
 
     def capture_account(self):
@@ -87,80 +76,77 @@ class RegisteredInvocationCompletion:
             if not isinstance(budget, ExecutionBudget):
                 raise RecoveryRefused('Registered Flow child has no shared execution account')
             self._account_snapshot = budget.capture_replay_snapshot(
-                self._child, owner=self._admission['invocation_completion']['identity']['user_id'])
+                self._child, owner=self._admission['invocation_completion']['identity']['user_id'],
+            )
             if self._account_snapshot['root_task_id'] != self._admission['invocation_completion']['account_root_task_id']:
                 raise RecoveryRefused('Flow execution account changed after admission')
         return deepcopy(self._account_snapshot)
 
     def settle(self, receipt):
-        """ACK the frozen full result before Flow publishes its completion event."""
+        from lib.billing.native_actor_fees import capture
         from lib.storage import get_storage_client
-        from lib.tasks_pkg.persistence_wait import wait_for_persistence
         from lib.task_replay.task_result_checkpoint_contract import TASK_RESULT_CHECKPOINT_GUARD_CONTRACT
+        from lib.tasks_pkg.persistence_wait import wait_for_persistence
+        from lib.tasks_pkg.worker_binding import publication_arguments
+
         admission, child = self._admission, self._child
         if admission is None or child.get('_invocationEffectLock') is None:
             raise RecoveryRefused('Invocation completion has no registered admission')
-        expected = {key: admission[key] for key in (
-            'kind', 'input_hash', 'invocation_id', 'invocation_completion')}
-        if any(receipt.get(key) != value for key, value in expected.items()):
-            raise RecoveryRefused('Invocation completion changed its admission')
         if receipt.get('execution_account') != self.capture_account():
             raise RecoveryRefused('Invocation completion changed its execution account')
         decode_agent_result(receipt['result'])
-        candidate = json.loads(json.dumps({'admission': admission, 'receipt': receipt},
-            ensure_ascii=False, allow_nan=False, separators=(',', ':')))
-        from lib.billing.native_actor_fees import capture
+        candidate = json.loads(json.dumps(
+            {'admission': admission, 'receipt': receipt}, ensure_ascii=False, allow_nan=False, separators=(',', ':'),
+        ))
         fees = capture(child)
         if fees is not None:
             candidate['native_fees'] = fees
         _verified_completion(candidate, admission)
         with child['_invocationEffectLock']:
             client = get_storage_client(write=True)
-            record = wait_for_persistence(child,
-                lambda: _record(client, admission['invocation_completion']['identity']),
-                label='Flow child completion lookup', cancellable=False)
+            record = wait_for_persistence(
+                child, lambda: _record(client, admission['invocation_completion']['identity']),
+                label='Flow child completion lookup', cancellable=False,
+            )
             value = deepcopy(record['value'])
             if FIELD in value:
                 if value[FIELD] != candidate:
                     raise RecoveryRefused('Invocation completion is immutable')
                 return
             value[FIELD] = candidate
-            payload = dict(key=child['id'], value=value, expected_version=record['version'],
-                guard_contract=TASK_RESULT_CHECKPOINT_GUARD_CONTRACT, require_parent=True)
-            from lib.tasks_pkg.worker_binding import publication_arguments
-            payload.update(publication_arguments(child, terminal=True))
-            ack = wait_for_persistence(child, lambda: client.command(
-                'task_results.checkpoint', payload, None),
-                label='Flow child completion', cancellable=False)
-            if (not isinstance(ack, dict) or ack.get('owned') is not True
-                    or ack.get('guard_contract') != TASK_RESULT_CHECKPOINT_GUARD_CONTRACT
-                    or type(ack.get('version')) is not int or ack['version'] < record['version']):
-                raise RecoveryRefused('Invocation completion was not durably acknowledged')
+            payload = dict(
+                key=child['id'], value=value, expected_version=record['version'],
+                guard_contract=TASK_RESULT_CHECKPOINT_GUARD_CONTRACT, require_parent=True,
+                **publication_arguments(child, terminal=True),
+            )
+            ack = wait_for_persistence(
+                child, lambda: client.command('task_results.checkpoint', payload, None),
+                label='Flow child completion', cancellable=False,
+            )
+            _rust_call('recovery.validate_checkpoint_ack', {
+                'ack': ack, 'expected_guard': TASK_RESULT_CHECKPOINT_GUARD_CONTRACT,
+                'prev_version': record['version'],
+            })
 
 
 def _verified_completion(completion, admission):
-    """Validate one private completion without adding pricing to its public result."""
-    if (not isinstance(completion, dict) or set(completion) not in (
-            {'admission', 'receipt'}, {'admission', 'receipt', 'native_fees'})
-            or completion.get('admission') != admission):
-        raise RecoveryRefused('A model/tool invocation was interrupted; its external effects are unknown (no matching completion)')
-    receipt = completion['receipt']
-    expected = {key: admission[key] for key in ('kind', 'input_hash', 'invocation_id', 'invocation_completion')}
-    if (not isinstance(receipt, dict)
-            or set(receipt) not in ({*expected, 'result'}, {*expected, 'result', 'execution_account'})
-            or any(receipt.get(key) != value for key, value in expected.items())):
-        raise RecoveryRefused('Invocation completion does not match its admission')
+    verified = _rust_call('recovery.verify_completion_envelope', {
+        'completion': completion, 'admission': admission,
+    })
+    receipt = verified['receipt']
     from lib.orchestration.recovery_account import receipt_account
     account = receipt_account(receipt)
     decode_agent_result(receipt['result'])
     fees = None
-    if 'native_fees' in completion:
+    if verified['has_native_fees']:
         from lib.billing.native_actor_fees import decode
-        binding = completion_binding(admission)
-        if account is None or binding.get('account_root_task_id') != account['root_task_id']:
+        binding = verified['binding']
+        if account is None or (binding or {}).get('account_root_task_id') != account['root_task_id']:
             raise RecoveryRefused('Native actor fees have no exact shared account')
-        fees = decode(completion['native_fees'], owner_user_id=account['owner_user_id'],
-                      root_task_id=account['root_task_id'], actor_task_id=admission['invocation_id'])
+        fees = decode(
+            completion['native_fees'], owner_user_id=account['owner_user_id'],
+            root_task_id=account['root_task_id'], actor_task_id=admission['invocation_id'],
+        )
         if fees['tokens'] > account['tokens']:
             raise RecoveryRefused('Native actor fees exceed their shared-account observation')
     return receipt, fees
@@ -168,18 +154,14 @@ def _verified_completion(completion, admission):
 
 def read_registered_actor_fees(storage, admission, *, owner_user_id, conversation_id, parent_task_id,
                                expected_receipt=None):
-    """Read exact private fees and registration version; absence is not zero debt.
-
-    This is evidence for aggregate recovery. It cannot retire a source, admit a
-    new executor or settle a wallet without the owning atomic lineage boundary.
-    """
     from lib.identity import require_user_id
     owner = require_user_id(owner_user_id, context='registered actor fee evidence')
-    binding = completion_binding(admission)
-    if (binding is None or binding['identity']['user_id'] != owner
-            or binding['identity']['conversation_id'] != conversation_id
-            or binding['identity']['parent_task_id'] != parent_task_id):
-        raise RecoveryRefused('Native actor fees do not belong to this launch')
+    binding = _rust_call('recovery.validate_actor_binding', {
+        'admission': admission, 'owner': owner,
+        'conversation_id': conversation_id, 'parent_task_id': parent_task_id,
+        'missing_msg': 'Native actor fees do not belong to this launch',
+        'mismatch_msg': 'Native actor fees do not belong to this launch',
+    })
     try:
         record = _record(storage, binding['identity'])
         if type(record.get('version')) is not int or record['version'] < 1:
@@ -196,22 +178,17 @@ def read_registered_actor_fees(storage, admission, *, owner_user_id, conversatio
 
 def completion_resolver(owner_user_id, *, conversation_id=None, parent_task_id=None,
                         allow_missing=False, storage=None):
-    """Read an owned completion, optionally distinguishing absence from corruption.
-
-    allow_missing serves read-only pending inspection. Birth/owner failures and
-    present-but-invalid completion evidence always refuse, including null values.
-    """
     from lib.identity import require_user_id
     owner = require_user_id(owner_user_id, context='Flow invocation recovery')
 
     def resolve(admission):
         from lib.storage import get_storage_client
-        binding = completion_binding(admission)
-        if binding is None or binding['identity']['user_id'] != owner:
-            raise RecoveryRefused('Invocation completion has no owned binding')
-        if ((conversation_id is not None and binding['identity']['conversation_id'] != conversation_id)
-                or (parent_task_id is not None and binding['identity']['parent_task_id'] != parent_task_id)):
-            raise RecoveryRefused('Invocation completion does not belong to this launch')
+        binding = _rust_call('recovery.validate_actor_binding', {
+            'admission': admission, 'owner': owner,
+            'conversation_id': conversation_id, 'parent_task_id': parent_task_id,
+            'missing_msg': 'Invocation completion has no owned binding',
+            'mismatch_msg': 'Invocation completion does not belong to this launch',
+        })
         try:
             record = _record(storage if storage is not None else get_storage_client(), binding['identity'])
             if allow_missing and FIELD not in record['value']:

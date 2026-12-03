@@ -421,3 +421,258 @@ pub fn validate_site_tool_args(args: &Value) -> Result<(), BrowserError> {
     }
     Ok(())
 }
+
+pub fn validate_shared_page(
+    lease_owner: &str,
+    owner_user_id: &str,
+    lease_client: &str,
+    client_id: Option<&str>,
+    access: &str,
+    session: &str,
+    window_mode: &str,
+) -> Result<(), BrowserError> {
+    if lease_owner != owner_user_id
+        || Some(lease_client) != client_id
+        || access != "read"
+        || session != "ephemeral"
+        || window_mode == "current"
+    {
+        return Err(BrowserError::adapter_validation(
+            "Shared pages require the exact owner/device and an ephemeral read operation",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_workflow_structure(
+    workflow: &Value,
+    commands_meta: &Value,
+    adapter_id: &str,
+) -> Result<(), BrowserError> {
+    let encoded = crate::url_util::py_json_dumps(workflow);
+    if encoded.chars().count() > 65_536 {
+        return Err(BrowserError::adapter_validation(
+            "Workflow input exceeds 65536 characters",
+        ));
+    }
+    let steps = workflow
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| BrowserError::adapter_validation("workflow.steps must be an array"))?;
+    let cmds = commands_meta.as_object();
+    let mut known = HashSet::new();
+    for step in steps {
+        let sid = val_to_str(step.get("id"));
+        if !known.insert(sid) {
+            return Err(BrowserError::adapter_validation(
+                "Workflow step IDs must be unique",
+            ));
+        }
+        let op = val_to_str(step.get("operation"));
+        let Some(cmd) = cmds.and_then(|m| m.get(&op)).and_then(Value::as_object) else {
+            return Err(BrowserError::adapter_validation(format!(
+                "unknown command {adapter_id}.{op}"
+            )));
+        };
+        if val_to_str(cmd.get("access")) != "read"
+            || val_to_str(cmd.get("session")) != "ephemeral"
+            || val_to_str(cmd.get("window_mode")) == "current"
+        {
+            return Err(BrowserError::adapter_validation(
+                "Workflows support ephemeral read operations only",
+            ));
+        }
+        if let Some(each) = step.get("foreach").and_then(Value::as_object) {
+            let ref_step = val_to_str(each.get("step"));
+            if !known.contains(&ref_step) || ref_step == val_to_str(step.get("id")) {
+                return Err(BrowserError::adapter_validation(
+                    "foreach must reference an earlier step",
+                ));
+            }
+            let param_name = val_to_str(each.get("parameter"));
+            let has_prop = cmd
+                .get("input_properties")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(param_name.as_str())));
+            if !has_prop {
+                return Err(BrowserError::adapter_validation(
+                    "foreach parameter is not declared by the operation",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn expand_workflow_foreach(step: &Value, previous: &Value) -> Result<Vec<Value>, BrowserError> {
+    let Some(each) = step.get("foreach").and_then(Value::as_object) else {
+        return Ok(vec![step
+            .get("params")
+            .cloned()
+            .unwrap_or_else(|| json!({}))]);
+    };
+    let Some(prev_arr) = previous.as_array() else {
+        return Err(BrowserError::adapter_validation(
+            "foreach source must be an array result",
+        ));
+    };
+    let field = val_to_str(each.get("field"));
+    let parameter = val_to_str(each.get("parameter"));
+    let limit = each
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(prev_arr.len());
+    let base_params = step
+        .get("params")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut calls = Vec::new();
+    for row in prev_arr.iter().take(limit) {
+        let Some(rmap) = row.as_object() else {
+            return Err(BrowserError::adapter_validation(
+                "foreach source record is missing the requested field",
+            ));
+        };
+        let Some(val) = rmap.get(&field) else {
+            return Err(BrowserError::adapter_validation(
+                "foreach source record is missing the requested field",
+            ));
+        };
+        let mut merged = base_params.clone();
+        merged.insert(parameter.clone(), val.clone());
+        calls.push(Value::Object(merged));
+    }
+    Ok(calls)
+}
+
+pub fn build_workflow_receipt(
+    completed: &[Value],
+    error: Option<&Value>,
+    requested_steps: usize,
+    timings_summary: &Value,
+    elapsed_ms: i64,
+) -> Value {
+    let has_error = error.is_some_and(|e| !e.is_null());
+    let has_results = completed.iter().any(|row| {
+        row.get("status").and_then(Value::as_str) == Some("ok")
+            || row
+                .get("completed_items")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+    });
+    let status = if has_error && has_results {
+        "partial"
+    } else if has_error {
+        "unavailable"
+    } else {
+        "ok"
+    };
+    let completed_steps = completed
+        .iter()
+        .filter(|row| row.get("status").and_then(Value::as_str) == Some("ok"))
+        .count();
+    let mut metrics = timings_summary.as_object().cloned().unwrap_or_default();
+    metrics.insert("elapsed_ms".into(), json!(elapsed_ms));
+    metrics.insert("model_calls".into(), json!(1));
+    json!({
+        "status": status,
+        "steps": completed,
+        "error": error.cloned().unwrap_or(Value::Null),
+        "next_action": if has_error {
+            "Resume only unfinished reads after resolving the reported error."
+        } else {
+            "complete"
+        },
+        "coverage": {
+            "completed_steps": completed_steps,
+            "requested_steps": requested_steps,
+        },
+        "metrics": Value::Object(metrics),
+    })
+}
+
+pub fn classify_site_tool_action(args: &Value) -> Result<&'static str, BrowserError> {
+    let Some(m) = args.as_object() else {
+        return Ok("inspect");
+    };
+    let operation = val_to_str(m.get("operation")).trim().to_owned();
+    let has_workflow = m.contains_key("workflow");
+    let has_action = m.get("action").is_some_and(|v| match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    });
+    if has_action {
+        if val_to_str(m.get("action")) != "status" || !operation.is_empty() || has_workflow {
+            return Err(BrowserError::adapter_validation(
+                "status cannot be combined with an operation or workflow",
+            ));
+        }
+        return Ok("status");
+    }
+    if has_workflow {
+        let has_params = m.get("params").is_some_and(|v| match v {
+            Value::Null | Value::Bool(false) => false,
+            Value::Object(o) => !o.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::String(s) => !s.is_empty(),
+            _ => true,
+        });
+        if !operation.is_empty() || has_params {
+            return Err(BrowserError::adapter_validation(
+                "workflow cannot be combined with operation/params",
+            ));
+        }
+        return Ok("workflow");
+    }
+    if operation.is_empty() {
+        return Ok("inspect");
+    }
+    if let Some(p) = m.get("params") {
+        if !p.is_object() {
+            return Err(BrowserError::adapter_validation("params must be an object"));
+        }
+    }
+    Ok("invoke")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_workflow_structure_and_foreach() {
+        let cmds = json!({
+            "search": {"access": "read", "session": "ephemeral", "window_mode": "background", "input_properties": ["q"]},
+            "detail": {"access": "read", "session": "ephemeral", "window_mode": "background", "input_properties": ["id"]},
+        });
+        let wf = json!({
+            "steps": [
+                {"id": "s1", "operation": "search", "params": {"q": "rust"}},
+                {"id": "s2", "operation": "detail", "foreach": {"step": "s1", "field": "item_id", "parameter": "id", "limit": 2}}
+            ]
+        });
+        validate_workflow_structure(&wf, &cmds, "demo").unwrap();
+        let expanded = expand_workflow_foreach(
+            &wf["steps"][1],
+            &json!([{"item_id": "a"}, {"item_id": "b"}, {"item_id": "c"}]),
+        )
+        .unwrap();
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(expanded[0]["id"], "a");
+        let rec = build_workflow_receipt(
+            &[json!({"id": "s1", "status": "ok", "completed_items": [0]})],
+            None,
+            1,
+            &json!({}),
+            42,
+        );
+        assert_eq!(rec["status"], "ok");
+        assert_eq!(
+            classify_site_tool_action(&json!({"action": "status"})).unwrap(),
+            "status"
+        );
+    }
+}

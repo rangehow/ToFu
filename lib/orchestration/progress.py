@@ -25,48 +25,32 @@ class OrchestrationProgressLedger:
             self._iteration.append(entry)
 
     def reset_iteration(self) -> None:
-        with self._lock:
-            self._iteration = []
+        with self._lock: self._iteration = []
 
     def replace_iteration(self, snapshots: list[dict]) -> None:
-        with self._lock:
-            self._iteration = [dict(s) for s in snapshots or []]
+        with self._lock: self._iteration = [dict(s) for s in snapshots or []]
 
     def iteration_snapshot(self) -> list[dict]:
-        with self._lock:
-            return [dict(s) for s in self._iteration]
+        with self._lock: return [dict(s) for s in self._iteration]
 
     def replace_latest(self, snapshot: dict) -> None:
-        with self._lock:
-            self._latest = dict(snapshot or {})
+        with self._lock: self._latest = dict(snapshot or {})
 
     def latest_snapshot(self) -> dict:
-        with self._lock:
-            return dict(self._latest)
+        with self._lock: return dict(self._latest)
 
     def aggregate_iteration(self) -> dict:
-        return _rust_call('runtime.aggregate_iteration', {
-            'producers': self.iteration_snapshot(),
-        })
+        return _rust_call('runtime.aggregate_iteration', {'producers': self.iteration_snapshot()})
 
     def append_deliverables_snapshot(self, context: str, *, in_loop: bool) -> str:
-        snapshot = self.aggregate_iteration() if in_loop else None
-        if not snapshot:
-            snapshot = self.latest_snapshot()
-        return _rust_call('runtime.append_deliverables_snapshot', {
-            'context': context or '', 'snapshot': snapshot,
-        })
+        snapshot = (self.aggregate_iteration() if in_loop else None) or self.latest_snapshot()
+        return _rust_call('runtime.append_deliverables_snapshot', {'context': context or '', 'snapshot': snapshot})
 
-    def build_replan_summary(
-        self,
-        transcript: list[dict],
-        *,
-        verifier_roles: set[str] | frozenset[str],
-        limit: int = REPLAN_SUMMARY_CHARS,
-    ) -> str:
+    def build_replan_summary(self, transcript: list[dict], *,
+                             verifier_roles: set[str] | frozenset[str],
+                             limit: int = REPLAN_SUMMARY_CHARS) -> str:
         return _rust_call('runtime.build_replan_summary', {
-            'transcript': transcript or [],
-            'verifier_roles': list(verifier_roles),
+            'transcript': transcript or [], 'verifier_roles': list(verifier_roles),
             'limit': max(1, int(limit)),
         })
 

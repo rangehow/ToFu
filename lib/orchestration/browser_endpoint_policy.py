@@ -6,26 +6,11 @@ from types import MappingProxyType
 from typing import Mapping
 
 from lib.orchestration._rust_bridge import call as _rust_call
-from lib.orchestration.response_required_fields import (
-    ORCHESTRATION_RESPONSE_REQUIRED_FIELDS,
-)
+from lib.orchestration.response_required_fields import ORCHESTRATION_RESPONSE_REQUIRED_FIELDS
 
 _POLICY = _rust_call('contracts.browser_endpoint_policy', {})
+ORCHESTRATION_RESPONSE_OPTIONS: Mapping[str, str] = MappingProxyType(dict(_POLICY['response_options']))
+ORCHESTRATION_CLIENT_METHODS: Mapping[str, tuple[str, str]] = MappingProxyType(
+    {k: (p[0], p[1]) for k, p in _POLICY['client_methods'].items()})
 
-ORCHESTRATION_RESPONSE_OPTIONS: Mapping[str, str] = MappingProxyType(
-    dict(_POLICY['response_options']),
-)
-
-ORCHESTRATION_CLIENT_METHODS: Mapping[
-    str, tuple[str, str],
-] = MappingProxyType({
-    key: (pair[0], pair[1])
-    for key, pair in _POLICY['client_methods'].items()
-})
-
-
-__all__ = [
-    'ORCHESTRATION_CLIENT_METHODS',
-    'ORCHESTRATION_RESPONSE_REQUIRED_FIELDS',
-    'ORCHESTRATION_RESPONSE_OPTIONS',
-]
+__all__ = ['ORCHESTRATION_CLIENT_METHODS', 'ORCHESTRATION_RESPONSE_REQUIRED_FIELDS', 'ORCHESTRATION_RESPONSE_OPTIONS']

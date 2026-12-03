@@ -1,4 +1,13 @@
-"""Desktop-agent bridge — in-process command queue + result formatting."""
+"""Desktop-agent bridge — thin RPC facade over the Rust desktop state authority.
+
+All bridge state (agent liveness, command queue and claims, result settlement,
+output streams, last poll) lives in ``packages/tofu-desktop`` and is reached
+through the persistent ``tofu-desktop-cli jsonl`` daemon. This module keeps
+only process-local wake notifications (threading/asyncio events) and the
+relay selection; it never keeps a second command map or a Python fallback.
+"""
+
+from __future__ import annotations
 
 import asyncio
 import json
@@ -8,13 +17,32 @@ import threading
 import time
 import uuid
 
-from lib.desktop_wire import limit, protocol_version
 from lib.log import get_logger
-from serverctl_pkg._rust_bridge import call as _rust_call, sanitize_json
+from serverctl_pkg._rust_bridge import sanitize_json
+from lib.desktop._rust_bridge import call as _rust_call
 
 logger = get_logger(__name__)
 
 CANCEL_OBSERVATION_SECONDS = 0.25
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_CONNECTED_WINDOW_S = json.loads(
+    (_REPO_ROOT / 'contracts/device_routing_v1.schema.json')
+    .read_text(encoding='utf-8'))['x-liveness-window-seconds']
+_COMMAND_TTL_S = json.loads(
+    (_REPO_ROOT / 'contracts/desktop_bridge_v3.schema.json')
+    .read_text(encoding='utf-8'))['x-resource-limits']['replay_retention_seconds']
+try:
+    POLL_WAIT_TIMEOUT = float(_os.environ.get('TOFU_DESKTOP_POLL_WAIT', '8'))
+except (ValueError, TypeError) as _e:
+    logger.debug('[Desktop] bad TOFU_DESKTOP_POLL_WAIT %r (%s) — using 8.0s default',
+                 _os.environ.get('TOFU_DESKTOP_POLL_WAIT'), _e)
+    POLL_WAIT_TIMEOUT = 8.0
+
+_async_waiters: list = []
+_async_waiters_lock = threading.Lock()
+_command_waiters: dict[str, list[dict]] = {}
+_command_waiters_lock = threading.Lock()
 
 
 def _relay():
@@ -24,12 +52,6 @@ def _relay():
 
 def _relay_unavailable(verb, exc):
     logger.warning('[Desktop] bridge owner unreachable for %s: %s', verb, exc)
-
-
-command_queue: dict = {}
-command_queue_lock = threading.Lock()
-_async_waiters: list = []
-_async_waiters_lock = threading.Lock()
 
 
 def _wake_async_waiters(command) -> None:
@@ -49,28 +71,56 @@ def _wake_async_waiters(command) -> None:
             logger.debug('[Desktop] async waiter wake skipped (loop closed): %s', e)
 
 
-_last_poll = [0.0]
-_agents: dict = {}
-_streams: dict = {}
+def _add_command_waiter(cmd_id):
+    waiter = {'event': threading.Event(), 'outcome': None}
+    with _command_waiters_lock:
+        _command_waiters.setdefault(str(cmd_id), []).append(waiter)
+    return waiter
 
-_CONNECTED_WINDOW_S = json.loads(
-    (Path(__file__).resolve().parents[2] / 'contracts/device_routing_v1.schema.json')
-    .read_text(encoding='utf-8'))['x-liveness-window-seconds']
-_COMMAND_TTL_S = limit('replay_retention_seconds')
-try:
-    POLL_WAIT_TIMEOUT = float(_os.environ.get('TOFU_DESKTOP_POLL_WAIT', '8'))
-except (ValueError, TypeError) as _e:
-    logger.debug('[Desktop] bad TOFU_DESKTOP_POLL_WAIT %r (%s) — using 8.0s default',
-                 _os.environ.get('TOFU_DESKTOP_POLL_WAIT'), _e)
-    POLL_WAIT_TIMEOUT = 8.0
 
+def _remove_command_waiter(cmd_id, waiter):
+    with _command_waiters_lock:
+        waiters = _command_waiters.get(str(cmd_id))
+        if waiters is None:
+            return
+        try:
+            waiters.remove(waiter)
+        except ValueError as e:
+            logger.debug('[Desktop] command waiter already deregistered: %s', e)
+        if not waiters:
+            _command_waiters.pop(str(cmd_id), None)
+
+
+def _wake_command_waiters(cmd_id, outcome=None):
+    with _command_waiters_lock:
+        waiters = list(_command_waiters.get(str(cmd_id)) or ())
+    for waiter in waiters:
+        waiter['outcome'] = outcome
+        waiter['event'].set()
+
+
+def command_waiter_count(cmd_id) -> int:
+    """How many local senders are blocked on this command (diagnostics/tests)."""
+    with _command_waiters_lock:
+        return sum(1 for waiter in _command_waiters.get(str(cmd_id)) or ()
+                   if waiter.get('waiting'))
+
+
+def _settled_outcome(item):
+    if not isinstance(item, dict):
+        return None
+    return {'id': item.get('id'), 'result': item.get('result'),
+            'error': item.get('error')}
+
+
+# ── Time, presence and raw state inspection ─────────────────────────────
 
 def last_poll_time() -> float:
-    return _last_poll[0]
+    return float(_rust_call('desktop.time.last_poll'))
 
 
 def record_poll() -> None:
-    _last_poll[0] = time.time()
+    _rust_call('desktop.time.record_poll', {'now': time.time()})
 
 
 def is_desktop_agent_connected() -> bool:
@@ -82,90 +132,61 @@ def is_desktop_agent_connected() -> bool:
         except RelayUnavailable as exc:
             _relay_unavailable('connected', exc)
             return False
-    return time.time() - _last_poll[0] < _CONNECTED_WINDOW_S
+    return bool(_rust_call('desktop.time.connected', {'now': time.time()}))
 
 
-def _agents_liveness_snap():
-    return {
-        aid: {
-            'user_id': a.get('user_id', ''),
-            'last_seen': a.get('last_seen', 0),
-            'active_command_ids': list(a.get('active_command_ids') or ()),
-            'protocol_version': a.get('protocol_version'),
-            'name': a.get('name', ''),
-            'key_id': a.get('key_id', ''),
-            'connection_epoch': a.get('connection_epoch'),
-            'lost_epoch': a.get('lost_epoch'),
-        }
-        for aid, a in _agents.items()
-    }
+def agent_snapshot(agent_id) -> dict | None:
+    """The Rust-owned agent record (diagnostics/tests), or None."""
+    record = _rust_call('desktop.agent.get', {'agent_id': str(agent_id)})
+    return None if record is None else record
 
 
-def _cmd_meta_snap(cmd, include_params=False):
-    out = {
-        'id': cmd['id'],
-        'type': cmd['type'],
-        'user_id': cmd.get('user_id', ''),
-        'claimed_agent_id': cmd.get('claimed_agent_id'),
-        'target_agent_id': cmd.get('target_agent_id'),
-        'created_at': cmd.get('created_at', 0),
-        'ttl': cmd.get('ttl'),
-        'event_set': cmd['event'].is_set(),
-        'stream_limits': cmd.get('stream_limits'),
-        'stream_error': cmd.get('stream_error'),
-        'fire_and_forget': bool(cmd.get('fire_and_forget')),
-        'caller_detached': bool(cmd.get('caller_detached')),
-        'delivery_acknowledged': bool(cmd.get('delivery_acknowledged')),
-        'replay_expires_at': cmd.get('replay_expires_at'),
-    }
-    if include_params:
-        out['params'] = cmd.get('params') or {}
-    return out
+def command_snapshot(cmd_id) -> dict | None:
+    """The Rust-owned command snapshot (diagnostics/tests), or None."""
+    record = _rust_call('desktop.command.get',
+                        {'cmd_id': str(cmd_id), 'include_params': True})
+    return None if record is None else record
 
 
-def _sweep_streams_locked(now):
-    if not _streams:
-        return
-    plan = _rust_call('desktop_bridge_sweep_streams_plan', {
-        'now': now,
-        'connected_window_s': _CONNECTED_WINDOW_S,
-        'command_ttl_s': _COMMAND_TTL_S,
-        'streams': {cid: {'updated_at': e['updated_at']} for cid, e in _streams.items()},
-        'commands': {cid: _cmd_meta_snap(c) for cid, c in command_queue.items()},
-        'agents': _agents_liveness_snap(),
-    }, sanitize=True)
-    for cid in plan['stale_ids']:
-        _streams.pop(cid, None)
+def stream_snapshot(cmd_id) -> dict | None:
+    """The Rust-owned output-stream snapshot (diagnostics/tests), or None."""
+    record = _rust_call('desktop.stream.snapshot', {'cmd_id': str(cmd_id)})
+    return None if record is None else record
 
 
-def _command_active_locked(command, now):
-    if not command:
-        return False
-    agent = _agents.get(command.get('claimed_agent_id')) or {}
-    return (agent.get('user_id') == command.get('user_id')
-            and now - agent.get('last_seen', 0) < _CONNECTED_WINDOW_S
-            and command['id'] in (agent.get('active_command_ids') or set()))
+def reset_state() -> None:
+    """Clear all in-memory bridge state (process restart / test isolation)."""
+    _rust_call('desktop.state.reset')
+    with _async_waiters_lock:
+        _async_waiters.clear()
+    with _command_waiters_lock:
+        waiters = [waiter for group in _command_waiters.values() for waiter in group]
+        _command_waiters.clear()
+    for waiter in waiters:
+        waiter['event'].set()
+    _liveness_wake()
 
+
+def clear_agents() -> None:
+    """Clear the in-memory device registry (process restart simulation)."""
+    _rust_call('desktop.state.clear_agents')
+    _liveness_wake()
+
+
+# ── Streams, results and settlement ──────────────────────────────────────
 
 def command_active(cmd_id, now) -> bool:
     relay = _relay()
     if relay is not None:
         from lib.desktop.bridge_relay import RelayUnavailable
         try:
-            return bool(relay.call('command_active', {'cmd_id': str(cmd_id), 'now': float(now)}))
+            return bool(relay.call('command_active', {'cmd_id': str(cmd_id),
+                                                      'now': float(now)}))
         except RelayUnavailable as exc:
             _relay_unavailable('command_active', exc)
             return False
-    with command_queue_lock:
-        return _command_active_locked(command_queue.get(cmd_id), now)
-
-
-def _command_owned_by_poller(cmd, agent_id: str, user_id: str) -> bool:
-    if not isinstance(cmd, dict):
-        return False
-    if (cmd.get('user_id') or '') != user_id:
-        return False
-    return bool(agent_id) and (cmd.get('claimed_agent_id') or '') == agent_id
+    return bool(_rust_call('desktop.command.active',
+                           {'cmd_id': str(cmd_id), 'now': float(now)}))
 
 
 def _sanitize_stream_frames(frames):
@@ -186,49 +207,17 @@ def _sanitize_stream_frames(frames):
 
 
 def resolve_streams(frames, *, agent_id: str, user_id: str) -> int:
-    now = time.time()
     clean_frames = _sanitize_stream_frames(frames)
-    with command_queue_lock:
-        streams_snap = {
-            cid: {
-                'updated_at': e['updated_at'],
-                'consumed_seq': e.get('consumed_seq', 0),
-                'bytes': e.get('bytes', 0),
-                'done': bool(e.get('done')),
-                'done_seq': e.get('done_seq'),
-                'chunk_seqs': list(e['chunks'].keys()),
-            }
-            for cid, e in _streams.items()
-        }
-        plan = _rust_call('desktop_bridge_resolve_streams_plan', {
-            'frames': clean_frames, 'agent_id': agent_id, 'user_id': user_id,
-            'now': now, 'connected_window_s': _CONNECTED_WINDOW_S,
-            'command_ttl_s': _COMMAND_TTL_S, 'streams': streams_snap,
-            'commands': {cid: _cmd_meta_snap(c) for cid, c in command_queue.items()},
-            'agents': _agents_liveness_snap(),
-        }, sanitize=True)
-        for cid in plan['stale_ids']:
-            _streams.pop(cid, None)
-        for cid in plan['unowned_ids']:
-            logger.warning('[Desktop] rejected stream frame for unowned command %s from agent %s',
-                           cid[:8], agent_id[:8])
-        for cid in plan['stream_errors']:
-            cmd = command_queue.get(cid)
-            if cmd:
-                cmd['stream_error'] = cmd['error'] = 'Desktop stream exceeds its transfer bounds'
-                cmd['event'].set()
-        for cid, mut in plan['mutations'].items():
-            entry = _streams.setdefault(
-                cid, {'chunks': {}, 'done': False, 'updated_at': now, 'consumed_seq': 0, 'bytes': 0})
-            entry['updated_at'] = mut['updated_at']
-            entry['bytes'] = mut['bytes']
-            for seq, kind, data in mut['new_chunks']:
-                entry['chunks'][seq] = (kind, data)
-            if mut['done']:
-                entry['done'] = True
-            if mut['done_seq'] is not None:
-                entry['done_seq'] = mut['done_seq']
-        return plan['count']
+    plan = _rust_call('desktop.command.resolve_streams', {
+        'frames': clean_frames, 'agent_id': agent_id, 'user_id': user_id,
+        'now': time.time(),
+    })
+    for cid in plan.get('unowned_ids') or ():
+        logger.warning('[Desktop] rejected stream frame for unowned command %s '
+                       'from agent %s', str(cid)[:8], agent_id[:8])
+    for item in plan.get('settled') or ():
+        _wake_command_waiters(item['id'], _settled_outcome(item))
+    return int(plan.get('count') or 0)
 
 
 def get_frames(cmd_id, since_seq=0):
@@ -241,14 +230,12 @@ def get_frames(cmd_id, since_seq=0):
             _relay_unavailable('frames', exc)
             return None
         return None if got is None else ([tuple(frame) for frame in got[0]], got[1])
-    now = time.time()
-    with command_queue_lock:
-        _sweep_streams_locked(now)
-        entry = _streams.get(cmd_id)
-        if entry is None:
-            return None
-        ordered = sorted((s, v) for s, v in entry['chunks'].items() if s > since_seq)
-        return ([(s, st, d) for s, (st, d) in ordered], entry['done'])
+    got = _rust_call('desktop.stream.frames', {
+        'cmd_id': str(cmd_id), 'since_seq': int(since_seq), 'now': time.time(),
+    })
+    if got is None:
+        return None
+    return ([tuple(frame) for frame in got[0]], bool(got[1]))
 
 
 def get_command_stream(cmd_id, since_seq=0):
@@ -256,13 +243,13 @@ def get_command_stream(cmd_id, since_seq=0):
     if got is None:
         return None
     frames, done = got
-    return _rust_call('desktop_bridge_reassemble_stream', {
+    return _rust_call('desktop.stream.reassemble', {
         'frames': [list(f) for f in frames], 'done': bool(done),
     })
 
 
 def _system_facts(value):
-    return _rust_call('desktop_bridge_system_facts', {
+    return _rust_call('desktop.system.facts', {
         'value': sanitize_json(value, nonjson_as_null=False),
     })
 
@@ -299,59 +286,37 @@ def _merge_manifest_frame(agent_id: str, meta: dict, prev: dict, now: float) -> 
 
 
 def _sanitize_protocol_features(value) -> dict[str, int]:
-    return _rust_call('desktop_bridge_sanitize_protocol_features', {
+    return _rust_call('desktop.protocol_features.sanitize', {
         'value': sanitize_json(value, nonjson_as_null=False),
     })
 
 
+# ── Agent registry ───────────────────────────────────────────────────────
+
 def register_agent(agent_id, meta=None, user_id='', key_id='') -> dict | None:
     meta = meta if isinstance(meta, dict) else {}
     now = time.time()
-    with command_queue_lock:
-        prev = dict(_agents.get(agent_id) or {})
+    prev = agent_snapshot(agent_id) or {}
     merged_manifest, resync_required = _merge_manifest_frame(agent_id, meta, prev, now)
-    with command_queue_lock:
-        prev = _agents.get(agent_id) or {}
-        now = time.time()
-        owner = str(user_id or '')
-        prev_json = {k: v for k, v in prev.items() if k != 'active_command_ids'}
-        merged = _rust_call('desktop_bridge_register_agent_merge', {
-            'agent_id': agent_id,
-            'meta': sanitize_json(meta, nonjson_as_null=False),
-            'prev': sanitize_json(prev_json, nonjson_as_null=False),
-            'user_id': owner, 'key_id': str(key_id or ''),
-            'now': now, 'connected_window_s': _CONNECTED_WINDOW_S,
-            'merged_manifest': merged_manifest, 'resync_required': resync_required,
-        })
-        rec = merged['record']
-        rec['active_command_ids'] = set(merged['active_command_ids'])
-        _agents[agent_id] = rec
-        for command_id in rec['active_command_ids']:
-            command = command_queue.get(command_id)
-            if (command and command.get('user_id') == owner
-                    and command.get('claimed_agent_id') == agent_id):
-                command['delivery_acknowledged'] = True
-        _last_poll[0] = now
-        connection = merged['connection']
-        if merged['reconnected']:
-            _liveness_wake_locked()
+    owner = str(user_id or '')
+    connection = _rust_call('desktop.agent.register', {
+        'agent_id': agent_id,
+        'meta': sanitize_json(meta, nonjson_as_null=False),
+        'user_id': owner, 'key_id': str(key_id or ''),
+        'now': time.time(),
+        'merged_manifest': sanitize_json(merged_manifest, nonjson_as_null=False),
+        'resync_required': bool(resync_required),
+    })
+    _liveness_wake()
     if connection is not None:
         _notify_devices_changed(owner)
     return connection
 
 
 def agent_needs_manifest_resync(agent_id: str, user_id: str = '') -> bool:
-    with command_queue_lock:
-        agent = _agents.get(agent_id)
-        if not agent or (user_id and agent.get('user_id') != str(user_id)):
-            return False
-        return bool(agent.get('manifest_resync_required'))
-
-
-def _public_agent(agent):
-    return {key: value for key, value in agent.items()
-            if key not in ('active_command_ids', 'execution_slots', 'protocol_version',
-                           'connection_epoch', 'connected_at', 'lost_epoch')}
+    return bool(_rust_call('desktop.agent.needs_manifest_resync', {
+        'agent_id': agent_id, 'user_id': str(user_id or ''),
+    }))
 
 
 def online_agents() -> list:
@@ -363,23 +328,17 @@ def online_agents() -> list:
         except RelayUnavailable as exc:
             _relay_unavailable('online_agents', exc)
             return []
-    now = time.time()
-    with command_queue_lock:
-        return [_public_agent(a) for a in _agents.values()
-                if now - a['last_seen'] < _CONNECTED_WINDOW_S]
+    return list(_rust_call('desktop.agent.online', {'now': time.time()}))
 
 
 def list_agents(user_id=None) -> list:
     relay = _relay()
     if relay is not None:
         return relay.call('list_agents', {'user_id': None if user_id is None else str(user_id)})
-    now = time.time()
-    with command_queue_lock:
-        out = [dict(_public_agent(a), online=(now - a['last_seen']) < _CONNECTED_WINDOW_S)
-               for a in _agents.values()]
-    if user_id is not None:
-        out = [a for a in out if (a.get('user_id') or '') == (user_id or '')]
-    return out
+    return list(_rust_call('desktop.agent.list', {
+        'now': time.time(),
+        'user_id': None if user_id is None else str(user_id),
+    }))
 
 
 def online_connection(agent_id, user_id) -> dict | None:
@@ -392,48 +351,24 @@ def online_connection(agent_id, user_id) -> dict | None:
         except RelayUnavailable as exc:
             _relay_unavailable('online_connection', exc)
             return None
-    now = time.time()
-    with command_queue_lock:
-        agent = _agents.get(agent_id)
-        if (not agent or agent['user_id'] != str(user_id or '')
-                or now - agent['last_seen'] >= _CONNECTED_WINDOW_S):
-            return None
-        return {'agent_id': agent_id, 'user_id': agent['user_id'], 'name': agent['name'],
-                'connection_epoch': agent['connection_epoch'],
-                'connected_at': agent['connected_at']}
-
-
-def _online_ids_locked(user_id=None) -> set:
-    now = time.time()
-    return {aid for aid, a in _agents.items()
-            if now - a['last_seen'] < _CONNECTED_WINDOW_S
-            and (user_id is None or (a.get('user_id') or '') == (user_id or ''))}
-
-
-def _deliverable(cmd, agent_id, online_ids, poller_user='') -> bool:
-    if (cmd.get('user_id') or '') != (poller_user or ''):
-        return False
-    claimed = cmd.get('claimed_agent_id')
-    if claimed:
-        return claimed == agent_id
-    target = cmd.get('target_agent_id')
-    if target:
-        return target == agent_id
-    return len(online_ids) == 1 and agent_id in online_ids
+    record = _rust_call('desktop.agent.online_connection', {
+        'agent_id': str(agent_id), 'user_id': str(user_id or ''), 'now': time.time(),
+    })
+    return None if record is None else record
 
 
 def device_summary(agent) -> str:
-    return _rust_call('desktop_bridge_device_summary', {'agent': agent}, sanitize=True)
+    return _rust_call('desktop.device.summary', {'agent': agent})
 
 
 def _devices_listing(agents) -> str:
-    return _rust_call('desktop_bridge_devices_listing', {'agents': list(agents)}, sanitize=True)
+    return _rust_call('desktop.device.listing', {'agents': list(agents)})
 
 
 def match_devices(agents, selector: str) -> list:
-    return _rust_call('desktop_bridge_match_devices', {
+    return _rust_call('desktop.device.match', {
         'agents': list(agents), 'selector': selector,
-    }, sanitize=True)
+    })
 
 
 def resolve_device_target(selector: str, user_id) -> tuple[dict | None, str | None]:
@@ -442,17 +377,17 @@ def resolve_device_target(selector: str, user_id) -> tuple[dict | None, str | No
         agents = list_agents(user_id=str(user_id or ''))
     except RelayUnavailable as exc:
         return None, str(exc)
-    res = _rust_call('desktop_bridge_resolve_device_target', {
+    res = _rust_call('desktop.device.resolve', {
         'selector': selector, 'agents': agents,
-    }, sanitize=True)
+    })
     return res['agent'], res['error']
 
 
 def _addressing_enqueue_error(target_agent_id, user_id=''):
-    return _rust_call('desktop_bridge_addressing_enqueue_error', {
+    return _rust_call('desktop.command.addressing_error', {
         'target_agent_id': target_agent_id, 'user_id': str(user_id or ''),
-        'online_agents': online_agents(),
-    }, sanitize=True)
+        'now': time.time(),
+    })
 
 
 def _tier_enqueue_error(cmd_type, params, target_agent_id, user_id=''):
@@ -468,58 +403,43 @@ def _tier_enqueue_error(cmd_type, params, target_agent_id, user_id=''):
 def _permission_refusal(cmd_type, params, agent, user_id):
     from lib.desktop import device_policy
     home = device_policy.home_tiers(user_id, agent['agent_id'])
-    return _rust_call('desktop_bridge_permission_refusal', {
+    return _rust_call('desktop.device.permission_refusal', {
         'cmd_type': cmd_type, 'params': params or {}, 'agent': agent, 'home_tiers': home,
-    }, sanitize=True)
-
-
-def _home_tiers_for(cmd, agent_id):
-    from lib.desktop import device_policy
-    return device_policy.home_tiers(cmd.get('user_id') or '', agent_id)
+    })
 
 
 def disconnect_credential(key_id, user_id) -> list:
     key_id, user_id = str(key_id or ''), str(user_id or '')
     if not key_id:
         return []
-    with command_queue_lock:
-        plan = _rust_call('desktop_bridge_disconnect_credential_plan', {
-            'key_id': key_id, 'user_id': user_id,
-            'agents': _agents_liveness_snap(),
-            'commands': [_cmd_meta_snap(c) for c in command_queue.values()],
-        }, sanitize=True)
-        removed = plan['removed_agents']
-        for aid in removed:
-            _agents.pop(aid, None)
-        for cid in plan['settled_commands']:
-            cmd = command_queue.get(cid)
-            if cmd and not cmd['event'].is_set():
-                cmd['error'] = 'device credential revoked; the device was disconnected'
-                cmd['event'].set()
+    plan = _rust_call('desktop.credential.disconnect', {
+        'key_id': key_id, 'user_id': user_id,
+    })
+    removed = list(plan.get('removed_agents') or ())
+    for item in plan.get('settled') or ():
+        _wake_command_waiters(item['id'], _settled_outcome(item))
     if removed:
-        logger.info('[Desktop] revoked credential %s disconnected %d device(s)', key_id, len(removed))
+        logger.info('[Desktop] revoked credential %s disconnected %d device(s)',
+                    key_id, len(removed))
     return removed
 
 
 def settle_lost_claims(agent_id, user_id, active_command_ids) -> list:
     agent_id, user_id = str(agent_id or ''), str(user_id or '')
-    with command_queue_lock:
-        plan = _rust_call('desktop_bridge_settle_lost_claims_plan', {
-            'agent_id': agent_id, 'user_id': user_id,
-            'active_command_ids': list(active_command_ids or ()),
-            'commands': [_cmd_meta_snap(c) for c in command_queue.values()],
-        }, sanitize=True)
-        settled = plan['settled_commands']
-        for cid in settled:
-            cmd = command_queue.get(cid)
-            if cmd and not cmd['event'].is_set():
-                cmd['error'] = ('the device restarted while running this command; its outcome '
-                                'is unknown and it was not run again')
-                cmd['event'].set()
+    plan = _rust_call('desktop.agent.settle_lost_claims', {
+        'agent_id': agent_id, 'user_id': user_id,
+        'active_command_ids': list(active_command_ids or ()),
+    })
+    settled = [item['id'] for item in plan.get('settled') or ()]
+    for item in plan.get('settled') or ():
+        _wake_command_waiters(item['id'], _settled_outcome(item))
     if settled:
-        logger.info('[Desktop] device %s restarted: settled %d lost command(s)', agent_id, len(settled))
+        logger.info('[Desktop] device %s restarted: settled %d lost command(s)',
+                    agent_id, len(settled))
     return settled
 
+
+# ── Send / enqueue / consume / release ──────────────────────────────────
 
 def _device_wait_scope(cmd):
     from contextlib import nullcontext
@@ -534,153 +454,137 @@ def _device_wait_scope(cmd):
 
 def send_desktop_command(cmd_type, params=None, timeout=None, target_agent_id=None,
                          user_id='', cmd_id=None, ttl=None, cancellation=None):
-    _rust_call('desktop_bridge_validate_timeout', {
-        'timeout': sanitize_json(timeout, nonjson_as_null=False),
-    })
+    _rust_call('desktop.validate.timeout', {'timeout': sanitize_json(timeout, nonjson_as_null=False)})
     if cancellation is not None and cancellation.is_set():
         return None, 'Desktop command cancelled before dispatch'
     relay = _relay()
     if relay is not None:
         return _send_via_relay(relay, cmd_type, params, timeout, target_agent_id,
                                user_id, cmd_id, ttl, cancellation)
-    attached = _attach_existing(cmd_id, cmd_type, target_agent_id, user_id)
-    if isinstance(attached, str):
-        return None, attached
-    if attached is not None:
-        cmd, event = attached, attached['event']
-    else:
-        err = (_addressing_enqueue_error(target_agent_id, user_id=user_id)
-               or _tier_enqueue_error(cmd_type, params, target_agent_id, user_id=user_id))
-        if err:
-            logger.warning('[Desktop] refusing %s: %s', cmd_type, err)
-            return None, err
-        cmd_id = cmd_id or str(uuid.uuid4())
-        event = threading.Event()
-        cmd = {
-            'id': cmd_id, 'type': cmd_type, 'params': params or {},
-            'created_at': time.time(), 'event': event, 'result': None, 'error': None,
-            'user_id': str(user_id or ''),
-        }
-        if target_agent_id:
-            cmd['target_agent_id'] = target_agent_id
-        if ttl:
-            cmd['ttl'] = float(ttl)
-        enqueued_new = False
-        with command_queue_lock:
-            existing = command_queue.get(cmd_id)
-            if existing is not None:
-                res = _rust_call('desktop_bridge_attach_existing_check', {
-                    'cmd': _cmd_meta_snap(existing), 'cmd_type': cmd_type,
-                    'target_agent_id': target_agent_id, 'user_id': str(user_id or ''),
-                })
-                if not res['ok']:
-                    return None, res['error']
-                existing.pop('caller_detached', None)
-                cmd, event = existing, existing['event']
-            else:
-                command_queue[cmd_id] = cmd
-                enqueued_new = True
-        if enqueued_new:
-            _wake_async_waiters(cmd)
-
-    deadline = time.monotonic() + timeout if timeout is not None else None
-    cancelled = False
-    with _device_wait_scope(cmd):
-        while not event.is_set():
-            if cancellation is not None and cancellation.is_set():
-                cancelled = True
-                break
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                break
-            interval = remaining
-            if cancellation is not None:
-                interval = (CANCEL_OBSERVATION_SECONDS if remaining is None
-                            else min(CANCEL_OBSERVATION_SECONDS, remaining))
-            event.wait(timeout=interval)
-
-    with command_queue_lock:
-        cmd = command_queue.get(cmd_id, cmd)
-        if not event.is_set() and cmd.get('claimed_agent_id'):
-            cmd['caller_detached'] = True
+    cmd_id = str(cmd_id or uuid.uuid4())
+    waiter = _add_command_waiter(cmd_id)
+    try:
+        attached = _attach_existing(cmd_id, cmd_type, target_agent_id, user_id)
+        if isinstance(attached, str):
+            return None, attached
+        if attached is not None:
+            snapshot = attached
         else:
-            command_queue.pop(cmd_id, None)
+            err = (_addressing_enqueue_error(target_agent_id, user_id=user_id)
+                   or _tier_enqueue_error(cmd_type, params, target_agent_id, user_id=user_id))
+            if err:
+                logger.warning('[Desktop] refusing %s: %s', cmd_type, err)
+                return None, err
+            _rust_call('desktop.command.enqueue', {
+                'cmd_id': cmd_id, 'cmd_type': cmd_type,
+                'params': sanitize_json(params or {}, nonjson_as_null=False),
+                'target_agent_id': target_agent_id,
+                'user_id': str(user_id or ''),
+                'now': time.time(),
+                'ttl': ttl,
+            })
+            _wake_async_waiters({'user_id': str(user_id or ''),
+                                 'target_agent_id': target_agent_id})
+            snapshot = command_snapshot(cmd_id) or {}
 
-    if not event.is_set():
+        if snapshot.get('settled'):
+            final = _rust_call('desktop.command.retire', {'cmd_id': cmd_id}) or snapshot
+            return final.get('result'), final.get('error')
+
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        cancelled = False
+        with _device_wait_scope(snapshot):
+            waiter['waiting'] = True
+            while not waiter['event'].is_set():
+                if cancellation is not None and cancellation.is_set():
+                    cancelled = True
+                    break
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    break
+                interval = remaining
+                if cancellation is not None:
+                    interval = (CANCEL_OBSERVATION_SECONDS if remaining is None
+                                else min(CANCEL_OBSERVATION_SECONDS, remaining))
+                waiter['event'].wait(timeout=interval)
+
+        if waiter['event'].is_set():
+            final = _rust_call('desktop.command.retire', {'cmd_id': cmd_id})
+            if final is None:
+                final = waiter.get('outcome') or snapshot
+            return final.get('result'), final.get('error')
+
+        final = command_snapshot(cmd_id) or {}
+        if final.get('claimed_agent_id'):
+            _rust_call('desktop.command.detach', {'cmd_id': cmd_id})
+        else:
+            _rust_call('desktop.command.retire', {'cmd_id': cmd_id})
         if cancelled:
             return None, 'Desktop command cancelled; remote completion is unconfirmed'
         return None, 'Desktop agent timeout — is the agent running?'
-    return cmd.get('result'), cmd.get('error')
+    finally:
+        waiter['waiting'] = False
+        _remove_command_waiter(cmd_id, waiter)
 
 
 def _attach_existing(cmd_id, cmd_type, target_agent_id, user_id):
     if not cmd_id:
         return None
-    with command_queue_lock:
-        cmd = command_queue.get(cmd_id)
-        if cmd is None:
-            return None
-        res = _rust_call('desktop_bridge_attach_existing_check', {
-            'cmd': _cmd_meta_snap(cmd), 'cmd_type': cmd_type,
-            'target_agent_id': target_agent_id, 'user_id': str(user_id or ''),
-        })
-        if not res['ok']:
-            return res['error']
-        cmd.pop('caller_detached', None)
-        return cmd
+    res = _rust_call('desktop.command.attach', {
+        'cmd_id': str(cmd_id), 'cmd_type': cmd_type,
+        'target_agent_id': target_agent_id, 'user_id': str(user_id or ''),
+    })
+    if res.get('missing'):
+        return None
+    if not res.get('ok'):
+        return str(res.get('error') or 'Desktop command id is already used by another command')
+    return res.get('command')
 
 
-_liveness_condition = threading.Condition(command_queue_lock)
+_liveness_condition = threading.Condition()
 _liveness_thread = [None]
 
 
-def _liveness_wake_locked() -> None:
-    thread = _liveness_thread[0]
-    if thread is None or not thread.is_alive():
-        thread = threading.Thread(target=_liveness_loop, name='desktop-liveness', daemon=True)
-        _liveness_thread[0] = thread
-        thread.start()
-    _liveness_condition.notify_all()
+def _liveness_wake() -> None:
+    with _liveness_condition:
+        thread = _liveness_thread[0]
+        if thread is None or not thread.is_alive():
+            thread = threading.Thread(target=_liveness_loop, name='desktop-liveness', daemon=True)
+            _liveness_thread[0] = thread
+            thread.start()
+        _liveness_condition.notify_all()
 
 
-def _expire_lost_agents_locked(now) -> list:
-    if not _agents:
-        return []
-    plan = _rust_call('desktop_bridge_expire_lost_agents_plan', {
-        'now': now, 'connected_window_s': _CONNECTED_WINDOW_S,
-        'agents': _agents_liveness_snap(),
-        'commands': [_cmd_meta_snap(c) for c in command_queue.values()],
-    }, sanitize=True)
-    for item in plan['lost_agents']:
-        aid = item['agent_id']
-        if aid in _agents:
-            _agents[aid]['lost_epoch'] = item['connection_epoch']
-            logger.info('[Desktop] device %s lost; its unsettled commands were settled', aid[:8])
-    for sc in plan['settled_commands']:
-        cmd = command_queue.get(sc['id'])
-        if cmd and not cmd['event'].is_set():
-            cmd['error'] = sc['error']
-            cmd['device_lost'] = True
-            cmd['event'].set()
-            if sc['pop']:
-                command_queue.pop(sc['id'], None)
-    return plan['owners']
+def sweep_lost_agents() -> list:
+    plan = _rust_call('desktop.agent.sweep_liveness', {'now': time.time()})
+    for item in plan.get('lost_agents') or ():
+        logger.info('[Desktop] device %s lost; its unsettled commands were settled',
+                    str(item.get('agent_id'))[:8])
+    for item in plan.get('settled') or ():
+        _wake_command_waiters(item['id'], _settled_outcome(item))
+    return list(plan.get('owners') or ())
 
 
 def _liveness_loop() -> None:
     while True:
-        with command_queue_lock:
-            owners = _expire_lost_agents_locked(time.time())
+        try:
+            owners = sweep_lost_agents()
+        except Exception as exc:  # daemon restart/transient error: retry on next wake
+            logger.warning('[Desktop] liveness sweep failed: %s', exc)
+            owners = []
         for owner in dict.fromkeys(owners):
             _notify_devices_changed(owner)
-        with command_queue_lock:
-            now = time.time()
-            deadlines = [agent['last_seen'] + _CONNECTED_WINDOW_S for agent in _agents.values()
-                         if agent.get('lost_epoch') != agent.get('connection_epoch')]
-            if not deadlines:
+        try:
+            deadline = _rust_call('desktop.agent.next_liveness_deadline',
+                                  {'now': time.time()})
+        except Exception as exc:
+            logger.warning('[Desktop] liveness deadline lookup failed: %s', exc)
+            deadline = None
+        with _liveness_condition:
+            if deadline is None:
                 _liveness_condition.wait()
             else:
-                remaining = min(deadlines) - now
+                remaining = float(deadline) - time.time()
                 if remaining > 0:
                     _liveness_condition.wait(timeout=remaining)
 
@@ -729,28 +633,22 @@ def enqueue_desktop_command(cmd_type, params=None, target_agent_id=None,
         logger.warning('[Desktop] refusing %s: %s', cmd_type, err)
         return None, err
     if stream_limits is not None:
-        lim_err = _rust_call('desktop_bridge_validate_stream_limits', {
+        lim_err = _rust_call('desktop.validate.stream_limits', {
             'stream_limits': sanitize_json(stream_limits, nonjson_as_null=False),
         })
         if lim_err:
             return None, lim_err
-    cmd_id = cmd_id or str(uuid.uuid4())
-    cmd = {
-        'id': cmd_id, 'type': cmd_type, 'params': params or {},
-        'created_at': time.time(), 'event': threading.Event(),
-        'result': None, 'error': None, 'user_id': str(user_id or ''),
-    }
-    if target_agent_id:
-        cmd['target_agent_id'] = target_agent_id
-    if ttl:
-        cmd['ttl'] = float(ttl)
-    if stream_limits is not None:
-        cmd['stream_limits'] = dict(stream_limits)
-    if fire_and_forget:
-        cmd['fire_and_forget'] = True
-    with command_queue_lock:
-        command_queue[cmd_id] = cmd
-    _wake_async_waiters(cmd)
+    cmd_id = str(cmd_id or uuid.uuid4())
+    _rust_call('desktop.command.enqueue', {
+        'cmd_id': cmd_id, 'cmd_type': cmd_type,
+        'params': sanitize_json(params or {}, nonjson_as_null=False),
+        'target_agent_id': target_agent_id, 'user_id': str(user_id or ''),
+        'now': time.time(), 'ttl': ttl,
+        'stream_limits': sanitize_json(stream_limits, nonjson_as_null=False),
+        'fire_and_forget': bool(fire_and_forget),
+    })
+    _wake_async_waiters({'user_id': str(user_id or ''),
+                         'target_agent_id': target_agent_id})
     return cmd_id, None
 
 
@@ -768,33 +666,19 @@ def consume_desktop_command(cmd_id, *, target_agent_id, user_id):
         if got is not None:
             got['frames'] = [tuple(frame) for frame in got['frames']]
         return got
-    with command_queue_lock:
-        cmd = command_queue.get(cmd_id)
-        if (not cmd or cmd.get('target_agent_id') != target_agent_id
-                or cmd.get('user_id') != str(user_id) or not cmd.get('stream_limits')):
-            return None
-        stream = _streams.get(cmd_id)
-        stream_payload = None
-        if stream is not None:
-            stream_payload = {
-                'consumed_seq': stream['consumed_seq'],
-                'bytes': stream['bytes'],
-                'done_seq': stream.get('done_seq'),
-                'chunks': {str(k): [v[0], v[1]] for k, v in stream['chunks'].items()},
-            }
-        res = _rust_call('desktop_bridge_consume_command', {'stream': stream_payload})
-        if stream is not None:
-            for seq in res['popped_seqs']:
-                stream['chunks'].pop(seq, None)
-            stream['bytes'] = res['bytes']
-            stream['consumed_seq'] = res['consumed_seq']
-        return {
-            'frames': [tuple(f) for f in res['frames']],
-            'stream_done': res['stream_done'],
-            'settled': cmd['event'].is_set(),
-            'result': cmd.get('result'),
-            'error': cmd.get('stream_error') or cmd.get('error'),
-        }
+    got = _rust_call('desktop.command.consume', {
+        'cmd_id': str(cmd_id), 'target_agent_id': target_agent_id,
+        'user_id': str(user_id),
+    })
+    if got is None:
+        return None
+    return {
+        'frames': [tuple(frame) for frame in got['frames']],
+        'stream_done': got['stream_done'],
+        'settled': got['settled'],
+        'result': got.get('result'),
+        'error': got.get('error'),
+    }
 
 
 def release_desktop_command(cmd_id, *, target_agent_id, user_id):
@@ -808,76 +692,32 @@ def release_desktop_command(cmd_id, *, target_agent_id, user_id):
         except RelayUnavailable as exc:
             _relay_unavailable('release_command', exc)
             return False
-    with command_queue_lock:
-        cmd = command_queue.get(cmd_id)
-        if (not cmd or cmd.get('target_agent_id') != target_agent_id
-                or cmd.get('user_id') != str(user_id)):
-            return False
-        command_queue.pop(cmd_id, None)
-        _streams.pop(cmd_id, None)
-        return bool(cmd.get('claimed_agent_id'))
+    return bool(_rust_call('desktop.command.release', {
+        'cmd_id': str(cmd_id), 'target_agent_id': target_agent_id,
+        'user_id': str(user_id),
+    }))
 
 
 def resolve_results(results, *, agent_id: str, user_id: str) -> int:
-    resolved = 0
-    for r in results or []:
-        cmd_id = r.get('id', '')
-        if not cmd_id:
-            continue
-        with command_queue_lock:
-            cmd = command_queue.get(cmd_id)
-            if _command_owned_by_poller(cmd, agent_id, user_id):
-                if cmd['event'].is_set():
-                    continue
-                cmd['result'] = r.get('result')
-                cmd['error'] = r.get('error')
-                cmd['event'].set()
-                if cmd.get('caller_detached'):
-                    command_queue.pop(cmd_id, None)
-                resolved += 1
-            elif cmd is not None:
-                logger.warning('[Desktop] rejected result for unowned command %s from agent %s',
-                               cmd_id[:8], agent_id[:8])
-    return resolved
+    plan = _rust_call('desktop.command.resolve_results', {
+        'results': sanitize_json(list(results or ()), nonjson_as_null=False),
+        'agent_id': agent_id, 'user_id': user_id,
+    })
+    for cmd_id in plan.get('rejected') or ():
+        logger.warning('[Desktop] rejected result for unowned command %s from agent %s',
+                       str(cmd_id)[:8], agent_id[:8])
+    for item in plan.get('resolved') or ():
+        _wake_command_waiters(item['id'], _settled_outcome(item))
+    return int(plan.get('count') or 0)
 
 
 def take_pending_commands(*, agent_id: str, user_id: str) -> list:
     from lib.desktop import device_policy
     home = device_policy.home_tiers(user_id, agent_id)
-    now = time.time()
-    with command_queue_lock:
-        plan = _rust_call('desktop_bridge_take_pending_plan', {
-            'agent_id': agent_id, 'user_id': user_id, 'home_tiers': home,
-            'now': now, 'connected_window_s': _CONNECTED_WINDOW_S,
-            'command_ttl_s': _COMMAND_TTL_S,
-            'command_batch_limit': limit('command_batch'),
-            'protocol_version': protocol_version(),
-            'agents': _agents_liveness_snap(),
-            'commands': [_cmd_meta_snap(c, include_params=True) for c in command_queue.values()],
-        }, sanitize=True)
-        for item in plan['expired']:
-            cmd = command_queue.get(item['id'])
-            if cmd and not cmd['event'].is_set():
-                cmd['error'] = 'Command expired (stale cleanup)'
-                cmd['event'].set()
-                if item['pop']:
-                    command_queue.pop(item['id'], None)
-        for item in plan['withdrawn']:
-            cmd = command_queue.get(item['id'])
-            if cmd and not cmd['event'].is_set():
-                cmd['error'] = item['error']
-                cmd['event'].set()
-                if item['pop']:
-                    command_queue.pop(item['id'], None)
-        for item in plan['claimed']:
-            cmd = command_queue.get(item['id'])
-            if cmd:
-                cmd['claimed_agent_id'] = agent_id
-                if item['replay_expires_at'] is not None:
-                    cmd.setdefault('replay_expires_at', item['replay_expires_at'])
-                if item['pop_fire_and_forget']:
-                    command_queue.pop(item['id'], None)
-        return plan['pending']
+    return list(_rust_call('desktop.command.take_pending', {
+        'agent_id': agent_id, 'user_id': user_id, 'home_tiers': home,
+        'now': time.time(),
+    }))
 
 
 async def take_pending_commands_async(
@@ -917,8 +757,7 @@ async def take_pending_commands_async(
 
 
 def pending_commands_count() -> int:
-    with command_queue_lock:
-        return sum(1 for c in command_queue.values() if not c['event'].is_set())
+    return int(_rust_call('desktop.command.pending_count'))
 
 
 def _stringify_nonjson(v):
@@ -932,16 +771,20 @@ def _stringify_nonjson(v):
 
 
 def format_desktop_result(cmd_type, result):
-    return _rust_call('desktop_bridge_format_result', {
+    return _rust_call('desktop.result.format', {
         'cmd_type': str(cmd_type or ''), 'result': _stringify_nonjson(result),
-    }, sanitize=True)
+    })
 
 
 __all__ = [
-    'command_active', 'command_queue', 'command_queue_lock', 'consume_desktop_command',
-    'device_summary', 'match_devices', 'resolve_device_target', 'release_desktop_command',
-    'format_desktop_result', 'is_desktop_agent_connected', 'last_poll_time',
-    'get_command_stream', 'list_agents', 'online_agents', 'pending_commands_count',
-    'record_poll', 'register_agent', 'resolve_results', 'resolve_streams',
-    'send_desktop_command', 'take_pending_commands', 'take_pending_commands_async',
+    'CANCEL_OBSERVATION_SECONDS', 'POLL_WAIT_TIMEOUT', 'agent_needs_manifest_resync',
+    'agent_snapshot', 'clear_agents', 'command_active', 'command_snapshot',
+    'consume_desktop_command', 'device_summary', 'disconnect_credential',
+    'enqueue_desktop_command', 'format_desktop_result', 'get_command_stream',
+    'get_frames', 'is_desktop_agent_connected', 'last_poll_time', 'list_agents',
+    'match_devices', 'online_agents', 'online_connection', 'pending_commands_count',
+    'record_poll', 'register_agent', 'release_desktop_command', 'reset_state',
+    'resolve_device_target', 'resolve_results', 'resolve_streams', 'send_desktop_command',
+    'settle_lost_claims', 'stream_snapshot', 'sweep_lost_agents',
+    'take_pending_commands', 'take_pending_commands_async',
 ]

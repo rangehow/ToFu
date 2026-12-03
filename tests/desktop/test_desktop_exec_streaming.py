@@ -29,19 +29,23 @@ from lib.desktop import bridge as db
 
 @pytest.fixture()
 def clean_streams():
-    with db.command_queue_lock:
-        db._streams.clear()
-        db.command_queue['c1'] = {
-            'id': 'c1', 'type': 'project_run_command', 'params': {},
-            'created_at': time.time(), 'event': threading.Event(),
-            'result': None, 'error': None, 'user_id': 'owner',
-            'target_agent_id': 'agent-A', 'claimed_agent_id': 'agent-A',
-        }
+    db.reset_state()
+    db.register_agent('agent-A', {'name': 'agent-A', 'capabilities': {'exec': True}},
+                      user_id='owner')
+    result, error = db.enqueue_desktop_command(
+        'project_run_command', {}, target_agent_id='agent-A', user_id='owner',
+        cmd_id='c1')
+    assert error is None and result == 'c1'
+    assert db.take_pending_commands(agent_id='agent-A', user_id='owner')[0]['id'] == 'c1'
     yield
-    with db.command_queue_lock:
-        db._streams.clear()
-        db.command_queue.pop('c1', None)
-        db.command_queue.pop('c9', None)
+    db.reset_state()
+
+
+@pytest.fixture()
+def clock(monkeypatch):
+    state = {'now': time.time()}
+    monkeypatch.setattr(db.time, 'time', lambda: state['now'])
+    return state
 
 
 @pytest.mark.unit
@@ -78,14 +82,14 @@ class TestBridgeStreams:
             self._frames()[2:], agent_id='agent-A', user_id='owner')
         assert db.get_command_stream('c1')['done'] is True
 
-    def test_ttl_sweep_retains_unsettled_then_drops_completed(self, clean_streams, monkeypatch):
+    def test_ttl_sweep_retains_unsettled_then_drops_completed(self, clean_streams, clock):
         db.resolve_streams(
             self._frames(), agent_id='agent-A', user_id='owner')
-        with db.command_queue_lock:
-            db._streams['c1']['updated_at'] = time.time() - 7200
+        clock['now'] += 7200
         assert db.get_command_stream('c1') is not None
-        with db.command_queue_lock:
-            db.command_queue['c1']['event'].set()
+        db.resolve_results([{'id': 'c1', 'result': 'done', 'error': None}],
+                           agent_id='agent-A', user_id='owner')
+        clock['now'] += 1
         assert db.get_command_stream('c1') is None
 
     def test_unknown_command_stream_is_none(self, clean_streams):
@@ -104,14 +108,14 @@ class TestPollRouteStreams:
         return {'X-Bridge-Secret': process_agent_token()}
 
     def test_poll_body_streams_reach_bridge(self, flask_client, clean_streams):
-        with db.command_queue_lock:
-            db.command_queue['c9'] = {
-                'id': 'c9', 'type': 'project_run_command', 'params': {},
-                'created_at': time.time(), 'event': threading.Event(),
-                'result': None, 'error': None, 'user_id': '1',
-                'target_agent_id': 'stream-agent',
-                'claimed_agent_id': 'stream-agent',
-            }
+        db.register_agent('stream-agent', {'name': 'stream-agent',
+                                           'capabilities': {'exec': True}}, user_id='1')
+        result, error = db.enqueue_desktop_command(
+            'project_run_command', {}, target_agent_id='stream-agent', user_id='1',
+            cmd_id='c9')
+        assert error is None and result == 'c9'
+        assert db.take_pending_commands(
+            agent_id='stream-agent', user_id='1')[0]['id'] == 'c9'
         r = flask_client.post('/api/desktop/poll', json={
             'results': [],
             'agent': {'agent_id': 'stream-agent'},
@@ -126,6 +130,25 @@ class TestPollRouteStreams:
             'results': [], 'agent': {'agent_id': 'stream-agent'},
         }, headers=self._auth())
         assert r.status_code == 200
+
+    def test_poll_body_stream_and_result_in_one_request_keep_the_stream(self, flask_client, clean_streams):
+        db.register_agent('stream-agent', {'name': 'stream-agent',
+                                           'capabilities': {'exec': True}}, user_id='1')
+        result, error = db.enqueue_desktop_command(
+            'project_run_command', {}, target_agent_id='stream-agent', user_id='1',
+            cmd_id='c10')
+        assert error is None and result == 'c10'
+        assert db.take_pending_commands(
+            agent_id='stream-agent', user_id='1')[0]['id'] == 'c10'
+        r = flask_client.post('/api/desktop/poll', json={
+            'results': [{'id': 'c10', 'result': {'exit_code': 0}, 'error': None}],
+            'agent': {'agent_id': 'stream-agent'},
+            'streams': [{'cmd_id': 'c10', 'seq': 1, 'stream': 'stdout',
+                         'data': 'hello', 'done': True}],
+        }, headers=self._auth())
+        assert r.status_code == 200
+        stream = db.get_command_stream('c10')
+        assert stream['stdout'] == 'hello' and stream['done'] is True
 
 
 # ═══════════════════════════════════════════════════════════

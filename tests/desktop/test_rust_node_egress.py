@@ -250,9 +250,7 @@ def test_adapter_and_egress_through_the_rust_node(live_server, tmp_path):
                 pass
         for listed in list(_nodes(live_server)):
             _api(live_server, 'DELETE', f'/api/v4/desktop/nodes/{listed}')
-        with db.command_queue_lock:
-            db.command_queue.clear()
-            db._agents.clear()
+        db.reset_state()
 
 
 def test_a_resumed_link_restarts_the_ensured_adapter(live_server, tmp_path):
@@ -294,6 +292,4 @@ def test_a_resumed_link_restarts_the_ensured_adapter(live_server, tmp_path):
         subprocess.run(['pkill', '-f', str(adapter_root / 'cliproxyapi')], check=False)
         for listed in list(_nodes(live_server)):
             _api(live_server, 'DELETE', f'/api/v4/desktop/nodes/{listed}')
-        with db.command_queue_lock:
-            db.command_queue.clear()
-            db._agents.clear()
+        db.reset_state()

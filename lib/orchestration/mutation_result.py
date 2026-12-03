@@ -37,43 +37,29 @@ class OrchestrationMutationResult:
 
     def _wire(self) -> dict:
         return {
-            'ok': bool(self.ok),
-            'reason': str(self.reason or ''),
+            'ok': bool(self.ok), 'reason': str(self.reason or ''),
             'run_status': str(self.run_status or ''),
-            'action': str(self.action or ''),
-            'target_id': str(self.target_id or ''),
+            'action': str(self.action or ''), 'target_id': str(self.target_id or ''),
         }
 
     @property
-    def canonical_reason(self) -> str:
-        return self.payload()['reason']
+    def canonical_reason(self) -> str: return self.payload()['reason']
 
     @property
-    def retryable(self) -> bool:
-        return bool(self.payload()['retryable'])
+    def retryable(self) -> bool: return bool(self.payload()['retryable'])
 
     @property
-    def reconcile_required(self) -> bool:
-        return bool(self.payload()['reconcile_required'])
+    def reconcile_required(self) -> bool: return bool(self.payload()['reconcile_required'])
 
     @property
-    def target_exists(self) -> bool | None:
-        return self.payload()['target_exists']
+    def target_exists(self) -> bool | None: return self.payload()['target_exists']
 
     @property
-    def resource_terminal(self) -> bool | None:
-        return self.payload()['resource_terminal']
+    def resource_terminal(self) -> bool | None: return self.payload()['resource_terminal']
 
-    def scoped(
-        self,
-        action: str,
-        target_id: str = '',
-    ) -> OrchestrationMutationResult:
-        return replace(
-            self,
-            action=str(action or self.action),
-            target_id=str(target_id or self.target_id),
-        )
+    def scoped(self, action: str, target_id: str = '') -> OrchestrationMutationResult:
+        return replace(self, action=str(action or self.action),
+                       target_id=str(target_id or self.target_id))
 
     def payload(self) -> dict:
         return _rust_call('lifecycle.mutation_payload', {'mutation': self._wire()})
@@ -82,12 +68,9 @@ class OrchestrationMutationResult:
 RunMutationResult = OrchestrationMutationResult
 
 __all__ = [
-    'MUTATION_ACCEPTED', 'MUTATION_ACTION_ABORT_RUN',
-    'MUTATION_ACTION_APPROVE_GATE', 'MUTATION_ACTION_DELETE_RUN',
-    'MUTATION_ACTION_INPUT_GATE', 'MUTATION_ACTION_TRANSITION_RUN',
-    'MUTATION_ACTIVE', 'MUTATION_CONFLICT', 'MUTATION_FORMAT',
-    'MUTATION_NOT_FOUND', 'MUTATION_PERSISTENCE_FAILED',
-    'MUTATION_RETRYABLE_REASONS', 'MUTATION_TERMINAL',
-    'MUTATION_TRANSPORT_FAILED', 'OrchestrationMutationResult',
-    'RunMutationResult',
+    'MUTATION_ACCEPTED', 'MUTATION_ACTION_ABORT_RUN', 'MUTATION_ACTION_APPROVE_GATE',
+    'MUTATION_ACTION_DELETE_RUN', 'MUTATION_ACTION_INPUT_GATE', 'MUTATION_ACTION_TRANSITION_RUN',
+    'MUTATION_ACTIVE', 'MUTATION_CONFLICT', 'MUTATION_FORMAT', 'MUTATION_NOT_FOUND',
+    'MUTATION_PERSISTENCE_FAILED', 'MUTATION_RETRYABLE_REASONS', 'MUTATION_TERMINAL',
+    'MUTATION_TRANSPORT_FAILED', 'OrchestrationMutationResult', 'RunMutationResult',
 ]

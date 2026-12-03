@@ -52,14 +52,14 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub use tofu_harness_db::{
-    hash_json_value, now_ms, ArtifactRef, BranchDiffReport, BranchMergeConflict,
-    BranchMergeReport, CertifiedContextDelta, CheckpointInput, CheckpointRecord, CommandId,
-    CompletedToolReuse, ConflictDomain, ConflictPolicy, ContextCursor, Durability, EncryptionKey,
-    ExecutionFrame, FrameCommitReceipt, FrontierRecoveryReport, HarnessConfig, HarnessDb,
-    HarnessError, HybridHit, HybridQuery, MemoryId, MemoryRecord, MemoryUpsert, OutboxEvent,
-    OutboxEventInput, RecoveryDisposition, Scope, Session, SessionBranchInfo, StepId, StepInput,
-    StepNode, StepRole, StepStatus, TokenUsage, ToolCallRecord, ToolEffectRecord, ToolEffectState,
-    UnresolvedToolCall, VerifyReport, DEFAULT_SESSION_BRANCH,
+    hash_json_value, now_ms, ArtifactRef, BranchDiffReport, BranchMergeConflict, BranchMergeReport,
+    CertifiedContextDelta, CheckpointInput, CheckpointRecord, CommandId, CompletedToolReuse,
+    ConflictDomain, ConflictPolicy, ContextCursor, Durability, EncryptionKey, ExecutionFrame,
+    FrameCommitReceipt, FrontierRecoveryReport, HarnessConfig, HarnessDb, HarnessError, HybridHit,
+    HybridQuery, MemoryId, MemoryRecord, MemoryUpsert, OutboxEvent, OutboxEventInput,
+    RecoveryDisposition, Scope, Session, SessionBranchInfo, StepId, StepInput, StepNode, StepRole,
+    StepStatus, TokenUsage, ToolCallRecord, ToolEffectRecord, ToolEffectState, UnresolvedToolCall,
+    VerifyReport, DEFAULT_SESSION_BRANCH,
 };
 
 use crate::dag::{resolve_execution_order, CompletedDepInfo, DagSpecNode};
@@ -670,7 +670,10 @@ impl SwarmHarnessStore {
                 map
             }
         };
-        session_meta.insert("kind".to_owned(), Value::String("tofu_swarm_run".to_owned()));
+        session_meta.insert(
+            "kind".to_owned(),
+            Value::String("tofu_swarm_run".to_owned()),
+        );
         session_meta.insert("run_id".to_owned(), Value::String(run.run_id.clone()));
         session_meta.insert("dag_wave_count".to_owned(), json!(dag_waves.len()));
         session_meta.insert("dag_spec_count".to_owned(), json!(req.dag_specs.len()));
@@ -1258,7 +1261,9 @@ impl SwarmHarnessStore {
             metadata: enrich_worker_memory_metadata(worker_id, memory.metadata),
             created_at_ms: memory.created_at_ms,
         };
-        Ok(self.db.upsert_memory(&scope, &run.run_id, &branch, upsert)?)
+        Ok(self
+            .db
+            .upsert_memory(&scope, &run.run_id, &branch, upsert)?)
     }
 
     /// Deletes a memory document strictly from `worker/{worker_id}`'s isolated hybrid index.
@@ -1687,7 +1692,19 @@ mod tests {
 
         assert_eq!(store.get_swarm_run(&run_a).unwrap().title, "Alpha Run");
         assert_eq!(store.get_swarm_run(&run_b).unwrap().title, "Beta Run");
-        assert_eq!(store.list_swarm_runs("tenant-alpha", "user-1").unwrap().len(), 1);
-        assert_eq!(store.list_swarm_runs("tenant-beta", "user-1").unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list_swarm_runs("tenant-alpha", "user-1")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_swarm_runs("tenant-beta", "user-1")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

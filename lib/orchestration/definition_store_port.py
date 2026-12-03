@@ -17,50 +17,26 @@ class OrchestrationDefinitionStorePort(Protocol):
     def get_entry(self, orchestration_id: str) -> dict | None: ...
     def get_definition(self, orchestration_id: str) -> dict | None: ...
     def create(self, definition: dict) -> dict: ...
-
-    def update_if_current(
-        self,
-        orchestration_id: str,
-        definition: dict,
-        *,
-        expected_updated_at: int,
-    ) -> DefinitionStoreMutationPort: ...
-
-    def delete_if_current(
-        self,
-        orchestration_id: str,
-        *,
-        expected_updated_at: int,
-    ) -> DefinitionStoreMutationPort: ...
+    def update_if_current(self, orchestration_id: str, definition: dict, *,
+                          expected_updated_at: int) -> DefinitionStoreMutationPort: ...
+    def delete_if_current(self, orchestration_id: str, *,
+                          expected_updated_at: int) -> DefinitionStoreMutationPort: ...
 
 
 _REQUIRED_METHODS = (
-    "list_entries",
-    "get_entry",
-    "get_definition",
-    "create",
-    "update_if_current",
-    "delete_if_current",
+    'list_entries', 'get_entry', 'get_definition', 'create',
+    'update_if_current', 'delete_if_current',
 )
 
 
-def bind_orchestration_definition_store(
-    candidate: object,
-) -> OrchestrationDefinitionStorePort:
-    """Reject an incomplete repository at composition; no runtime adapters."""
-    missing = [
-        name for name in _REQUIRED_METHODS
-        if not callable(getattr(candidate, name, None))
-    ]
+def bind_orchestration_definition_store(candidate: object) -> OrchestrationDefinitionStorePort:
+    missing = [n for n in _REQUIRED_METHODS if not callable(getattr(candidate, n, None))]
     if missing:
-        raise TypeError(
-            "invalid orchestration definition store; missing callable(s): "
-            + ", ".join(missing))
+        raise TypeError('invalid orchestration definition store; missing callable(s): ' + ', '.join(missing))
     return cast(OrchestrationDefinitionStorePort, candidate)
 
 
 __all__ = [
-    "DefinitionStoreMutationPort",
-    "OrchestrationDefinitionStorePort",
-    "bind_orchestration_definition_store",
+    'DefinitionStoreMutationPort', 'OrchestrationDefinitionStorePort',
+    'bind_orchestration_definition_store',
 ]

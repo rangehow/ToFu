@@ -1,9 +1,4 @@
-"""Request-scoped authority for one browser tool execution.
-
-Handlers receive this object explicitly. It is the only place that binds a
-tool invocation to its authenticated repository owner and extension device;
-there is no process-global or thread-local routing fallback.
-"""
+"""Request-scoped authority for one browser tool execution (Rust-validated)."""
 
 from __future__ import annotations
 
@@ -12,11 +7,10 @@ from typing import Callable
 
 from lib.log import get_logger
 
+from . import _rust_bridge
 from .queue import send_browser_command
 
 logger = get_logger(__name__)
-
-
 BrowserCommandSender = Callable[..., tuple[object, object]]
 
 
@@ -24,47 +18,31 @@ BrowserCommandSender = Callable[..., tuple[object, object]]
 class BrowserToolRuntime:
     owner_user_id: str
     client_id: str
-    sender: BrowserCommandSender = field(
-        default=send_browser_command,
-        repr=False,
-        compare=False,
-    )
+    sender: BrowserCommandSender = field(default=send_browser_command, repr=False, compare=False)
     work_key: str = ''
     display_metadata: dict | None = field(default=None, repr=False, compare=False)
-    #: The calling task's abort event; browser waits and workflows observe it.
     cancel_event: object | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        owner = str(self.owner_user_id or '').strip()
-        client = str(self.client_id or '').strip()
-        work_key = str(self.work_key or '').strip()
-        if not owner.isdigit() or int(owner) < 1:
-            raise ValueError('owner_user_id must be a positive integer')
-        if not client:
-            raise ValueError('client_id is required')
-        if len(work_key) > 128:
-            raise ValueError('browser work context is too long')
-        object.__setattr__(self, 'owner_user_id', owner)
-        object.__setattr__(self, 'client_id', client)
-        object.__setattr__(self, 'work_key', work_key)
+        v = _rust_bridge.call('queue_validate_tool_runtime', {
+            'owner_user_id': '' if self.owner_user_id is None else str(self.owner_user_id),
+            'client_id': '' if self.client_id is None else str(self.client_id),
+            'work_key': '' if self.work_key is None else str(self.work_key),
+        })
+        object.__setattr__(self, 'owner_user_id', str(v['owner_user_id']))
+        object.__setattr__(self, 'client_id', str(v['client_id']))
+        object.__setattr__(self, 'work_key', str(v['work_key']))
 
     @property
     def route_key(self) -> tuple[str, ...]:
-        if self.work_key:
-            return self.owner_user_id, self.client_id, self.work_key
-        return self.owner_user_id, self.client_id
+        return (self.owner_user_id, self.client_id, self.work_key) if self.work_key else (self.owner_user_id, self.client_id)
 
     def send(self, command, params=None, timeout=30):
-        """Send one command with this runtime's immutable authority route."""
         route = {'client_id': self.client_id, 'owner_user_id': self.owner_user_id}
         if self.cancel_event is not None:
-            # Preserve the task's one Stop authority through the queue facade,
-            # including the remote bridge owner. No new cancellation token.
             route['cancel_event'] = self.cancel_event
         result, error = self.sender(command, params, timeout=timeout, **route)
         if command == 'list_tabs' and not error and isinstance(result, list):
-            # Feed the display-side title cache so later tool-round labels can
-            # name the page instead of the opaque tab id. Purely advisory.
             try:
                 from .tab_titles import ingest_tab_list
                 ingest_tab_list(self.owner_user_id, self.client_id, result)

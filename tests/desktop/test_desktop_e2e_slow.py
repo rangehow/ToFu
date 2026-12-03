@@ -183,10 +183,6 @@ def test_remote_worktree_full_loop_real_subprocess(
             proc.kill()
             proc.wait(timeout=5)
         agent_log.close()
-        # Leave the in-process bridge as clean as we found it — sibling suites
-        # in the same pytest session share this registry.
-        with db.command_queue_lock:
-            for aid in [a for a, v in db._agents.items()
-                        if _ROOT_NAME in [r.get('name')
-                                          for r in v.get('share_roots') or []]]:
-                db._agents.pop(aid, None)
+        # Leave the in-process bridge clean for sibling suites in the same
+        # pytest session.
+        db.reset_state()

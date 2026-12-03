@@ -131,3 +131,68 @@ def test_batch_f_rust_domain_operations():
     )
     assert summary['running'] == ['a1']
     assert summary['status'] == 'progress'
+
+
+def test_rust_bridge_strict_io_only_locking_and_fork_safety(monkeypatch):
+    import ast
+
+    bridge_src = (ROOT / 'lib' / 'conversations' / '_rust_bridge.py').read_text(encoding='utf-8')
+    tree = ast.parse(bridge_src)
+    call_fn = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == 'call'
+    )
+    forbidden = {'dumps', 'loads', '_sanitize_utf8', '_raise_rpc_error'}
+    for node in ast.walk(call_fn):
+        if isinstance(node, ast.With):
+            uses_lock = any(
+                isinstance(item.context_expr, ast.Name) and item.context_expr.id == '_lock'
+                for item in node.items
+            )
+            if not uses_lock:
+                continue
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Call):
+                    fn = inner.func
+                    name = fn.attr if isinstance(fn, ast.Attribute) else (
+                        fn.id if isinstance(fn, ast.Name) else ''
+                    )
+                    assert name not in forbidden, f'_lock must not be held across {name}()'
+
+    # Runtime check: json.dumps and json.loads execute with _lock unlocked.
+    lock_states = []
+    real_dumps = rb.json.dumps
+    real_loads = rb.json.loads
+
+    def tracked_dumps(*a, **kw):
+        lock_states.append(('dumps', rb._lock.locked()))
+        return real_dumps(*a, **kw)
+
+    def tracked_loads(*a, **kw):
+        lock_states.append(('loads', rb._lock.locked()))
+        return real_loads(*a, **kw)
+
+    monkeypatch.setattr(rb.json, 'dumps', tracked_dumps)
+    monkeypatch.setattr(rb.json, 'loads', tracked_loads)
+    assert rb.invoke('text', 'collapse_ws', text='  a  b  ') == 'a b'
+    assert ('dumps', False) in lock_states
+    assert ('loads', False) in lock_states
+
+    # Fork reset clears daemon handles and creates a fresh lock without killing parent proc.
+    assert hasattr(rb, '_reset_after_fork')
+    assert 'register_at_fork' in bridge_src
+    saved_lock = rb._lock
+    saved_proc = rb._daemon_proc
+    saved_bin = rb._daemon_bin
+    saved_pid = rb._daemon_pid
+    try:
+        rb._reset_after_fork()
+        assert rb._lock is not saved_lock
+        assert rb._daemon_proc is None
+        assert rb._daemon_bin == ''
+        assert rb._daemon_pid == 0
+    finally:
+        rb._lock = saved_lock
+        rb._daemon_proc = saved_proc
+        rb._daemon_bin = saved_bin
+        rb._daemon_pid = saved_pid

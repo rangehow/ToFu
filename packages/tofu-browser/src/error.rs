@@ -142,6 +142,10 @@ impl BrowserError {
         Self::new("SiteReadThrottled", message)
     }
 
+    pub fn command_error(message: impl Into<String>) -> Self {
+        Self::new("BrowserCommandError", message)
+    }
+
     pub fn to_response_map(&self) -> Map<String, Value> {
         let mut obj = Map::new();
         obj.insert("ok".into(), Value::Bool(false));

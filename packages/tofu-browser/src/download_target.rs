@@ -291,3 +291,56 @@ pub fn classify_link_reader_result(
         "This element is an action button, not a file link. To open the dialog or trigger the action, call browser_click with the same text/selector. Only use this download tool for an <a href> or data-download-url element that points at a file, or an <img>/<video>/<audio> element. Form submissions and click-triggered downloads are not guessed.",
     ))
 }
+
+pub fn download_stage_error(
+    stage: &str,
+    query: &str,
+    note: &str,
+    candidates: &[String],
+) -> BrowserError {
+    match stage {
+        "tab_unavailable" => BrowserError::download_target(
+            "browser_download_tab_unavailable",
+            "No browser tab is available for the download element.",
+            true,
+            "Open the download page or pass a tab_id from browser_list_tabs.",
+        ),
+        "access_denied" => BrowserError::download_target(
+            "browser_download_access_denied",
+            "Browser read access is denied for the download page.",
+            false,
+            "Grant read access for that site or provide an allowed direct URL.",
+        ),
+        _ => {
+            let detail = candidates
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            let q_repr = format!("{query:?}").replace('"', "'");
+            let mut message = format!("Could not resolve download text {q_repr}: {note}.");
+            if !detail.is_empty() {
+                message.push_str(&format!(" Closest elements:\n{detail}"));
+            }
+            BrowserError::download_target(
+                "browser_download_target_ambiguous",
+                message,
+                true,
+                "If this target is an action button that opens a dialog or submits a form, stop using this tool and call browser_click with the same text instead — buttons expose no download link. Only retry here (with a more specific text or an exact selector) when the element is a real <a href> / data-download-url link to a file.",
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_download_stage_error() {
+        let e = download_stage_error("target_ambiguous", "Download", "ambiguous", &["a".into()]);
+        assert_eq!(e.error_type, "BrowserDownloadTargetError");
+        assert!(e.message.contains("Closest elements:\na"));
+    }
+}

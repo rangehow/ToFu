@@ -182,6 +182,47 @@ fn git_approval_hint(content: &str, has_git_diag: bool) -> String {
 
 // ── 1. `_pipeline.py`: Settlement, Approval, Aggregate Budget, Replay, Authority, Repair, Screenshots ──
 
+pub fn plan_cache_sync(payload: &Value) -> Value {
+    let execution_status = payload
+        .get("execution_status")
+        .and_then(Value::as_str)
+        .unwrap_or("ok");
+    let tool_content_is_str = payload
+        .get("tool_content_is_str")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let idempotent = payload
+        .get("is_idempotent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut sync_cache_entry = false;
+    let mut cache_trim_tail_to_6 = false;
+    if execution_status == "ok" && tool_content_is_str && idempotent {
+        if let Some(cached_len) = payload.get("producer_cached_chars").and_then(Value::as_i64) {
+            let has_proj = payload
+                .get("producer_has_projection")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_meta = payload
+                .get("producer_has_metadata")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let budgeted_chars = payload
+                .get("budgeted_content_chars")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if cached_len > budgeted_chars || has_proj || has_meta {
+                sync_cache_entry = true;
+                cache_trim_tail_to_6 = has_proj || has_meta;
+            }
+        }
+    }
+    json!({
+        "sync_cache_entry": sync_cache_entry,
+        "cache_trim_tail_to_6": cache_trim_tail_to_6,
+    })
+}
+
 /// Full pure logic of `_settle_tool_result`.
 pub fn plan_tool_settlement(payload: &Value) -> Value {
     let empty_map = Map::new();
@@ -194,6 +235,13 @@ pub fn plan_tool_settlement(payload: &Value) -> Value {
     let rn = payload.get("rn").and_then(Value::as_i64).unwrap_or(0);
     let round_entry = payload.get("round_entry").and_then(Value::as_object);
     let has_round_entry = round_entry.is_some();
+    // `_settle_tool_result` distinguishes `round_entry is not None` (timing and
+    // status writes) from a truthy row (content/evidence/token writes). An
+    // empty row is present but must not receive producer-owned fields.
+    let round_entry_truthy = payload
+        .get("round_entry_truthy")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| round_entry.is_some_and(|m| !m.is_empty()));
     let round_obj = round_entry.unwrap_or(&empty_map);
 
     // Optional sub-modes for intermediate checks (unchanged threshold revert / alias swap)
@@ -250,10 +298,6 @@ pub fn plan_tool_settlement(payload: &Value) -> Value {
         });
     }
 
-    let execution_status = payload
-        .get("execution_status")
-        .and_then(Value::as_str)
-        .unwrap_or("ok");
     let terminal_status = payload
         .get("terminal_status")
         .and_then(Value::as_str)
@@ -292,32 +336,13 @@ pub fn plan_tool_settlement(payload: &Value) -> Value {
     }
 
     // Producer cache-entry sync eligibility & [:6] tail trim
-    let idempotent = payload
-        .get("is_idempotent")
-        .and_then(Value::as_bool)
+    let cache_sync = plan_cache_sync(payload);
+    let sync_cache_entry = cache_sync["sync_cache_entry"]
+        .as_bool()
         .unwrap_or(false);
-    let mut sync_cache_entry = false;
-    let mut cache_trim_tail_to_6 = false;
-    if execution_status == "ok" && tool_content_is_str && idempotent {
-        if let Some(cached_len) = payload.get("producer_cached_chars").and_then(Value::as_i64) {
-            let has_proj = payload
-                .get("producer_has_projection")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let has_meta = payload
-                .get("producer_has_metadata")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let budgeted_chars = payload
-                .get("budgeted_content_chars")
-                .and_then(Value::as_i64)
-                .unwrap_or(final_content_chars);
-            if cached_len > budgeted_chars || has_proj || has_meta {
-                sync_cache_entry = true;
-                cache_trim_tail_to_6 = has_proj || has_meta;
-            }
-        }
-    }
+    let cache_trim_tail_to_6 = cache_sync["cache_trim_tail_to_6"]
+        .as_bool()
+        .unwrap_or(false);
 
     // L0 withholding predicate + compaction metadata
     let uses_v2 = payload
@@ -334,8 +359,11 @@ pub fn plan_tool_settlement(payload: &Value) -> Value {
             .as_ref()
             .and_then(|ev| ev.get("truncated"))
             .is_some_and(py_truthy);
-    let stamp_l0_compaction =
-        has_round_entry && tool_content_is_str && l0_pre_chars > final_content_chars && l0_withheld;
+    let stamp_l0_compaction = has_round_entry
+        && round_entry_truthy
+        && tool_content_is_str
+        && l0_pre_chars > final_content_chars
+        && l0_withheld;
 
     // Terminal status transition
     let cur_status = round_obj
@@ -384,23 +412,29 @@ pub fn plan_tool_settlement(payload: &Value) -> Value {
         round_patches.insert("compactedToChars".into(), json!(final_content_chars));
     }
     if let Some(ref st) = next_status {
-        round_patches.insert("status".into(), Value::String(st.clone()));
+        if has_round_entry {
+            round_patches.insert("status".into(), Value::String(st.clone()));
+        }
     }
-    round_patches.insert(
-        "toolContent".into(),
-        Value::String(final_content_str.clone()),
-    );
-    if stopped_restart_or_fence {
-        round_patches.insert("_restartCut".into(), Value::Bool(true));
+    if round_entry_truthy {
+        round_patches.insert(
+            "toolContent".into(),
+            Value::String(final_content_str.clone()),
+        );
+        if stopped_restart_or_fence {
+            round_patches.insert("_restartCut".into(), Value::Bool(true));
+        }
+        if let Some(ref ev) = tool_result_evidence {
+            round_patches.insert("toolResultEvidence".into(), Value::Object(ev.clone()));
+        }
+        if tc_tokens > 0 {
+            round_patches.insert("toolTokens".into(), json!(tc_tokens));
+        }
     }
-    if let Some(ref ev) = tool_result_evidence {
-        round_patches.insert("toolResultEvidence".into(), Value::Object(ev.clone()));
+    if has_round_entry {
+        round_patches.insert("tStart".into(), t_start.clone());
+        round_patches.insert("tEnd".into(), t_end.clone());
     }
-    if tc_tokens > 0 {
-        round_patches.insert("toolTokens".into(), json!(tc_tokens));
-    }
-    round_patches.insert("tStart".into(), t_start.clone());
-    round_patches.insert("tEnd".into(), t_end.clone());
 
     // Build TOOL_COMPLETE event fields (excluding timestamp/type if caller wraps via build_event)
     let mut evt = Map::new();
@@ -1093,6 +1127,7 @@ pub fn plan_call_id_repair(payload: &Value) -> Value {
     let mut used_ids = str_set(payload.get("used_ids"));
     let claimed_ids = str_set(payload.get("claimed_ids"));
     let receipts = payload.get("receipts").and_then(Value::as_object);
+    let direct_receipt = payload.get("receipt").and_then(Value::as_object);
     let random_hexes: Vec<String> = payload
         .get("random_hexes")
         .and_then(Value::as_array)
@@ -1105,6 +1140,7 @@ pub fn plan_call_id_repair(payload: &Value) -> Value {
         .unwrap_or_default();
 
     let mut hex_cursor = 0usize;
+    let mut minted_ids: Vec<String> = Vec::new();
     let mut mint_next = |preferred: &str, used: &mut HashSet<String>| -> String {
         let base = if preferred.is_empty() {
             "call"
@@ -1125,6 +1161,7 @@ pub fn plan_call_id_repair(payload: &Value) -> Value {
             let candidate = portable_tool_call_id(base, &suffix);
             if !used.contains(&candidate) {
                 used.insert(candidate.clone());
+                minted_ids.push(candidate.clone());
                 return candidate;
             }
         }
@@ -1137,9 +1174,11 @@ pub fn plan_call_id_repair(payload: &Value) -> Value {
 
     if historical_used.contains(&tc_id) {
         let call_signature = call_id_signature(fn_name, &fn_args);
-        let receipt = receipts
-            .and_then(|r| r.get(&tc_id))
-            .and_then(Value::as_object);
+        let receipt = direct_receipt.or_else(|| {
+            receipts
+                .and_then(|r| r.get(&tc_id))
+                .and_then(Value::as_object)
+        });
         let exact_reemit = receipt.is_some_and(|r| {
             r.get("signature").and_then(Value::as_str) == Some(call_signature.as_str())
                 && r.get("name").and_then(Value::as_str) == Some(fn_name)
@@ -1199,6 +1238,7 @@ pub fn plan_call_id_repair(payload: &Value) -> Value {
     json!({
         "tc_id": tc_id,
         "changed": changed,
+        "minted_ids": minted_ids,
         "pop_settled_id": pop_settled_id,
         "store_reissued_receipt": store_reissued_receipt,
         "logs": logs,
@@ -2666,6 +2706,7 @@ pub fn mutation_paths_clean(payload: &Value) -> Value {
 pub fn dispatch_pipeline_plan(op: &str, payload: &Value) -> Result<Value, RpcError> {
     match op {
         "dispatch.plan_tool_settlement" => Ok(plan_tool_settlement(payload)),
+        "dispatch.plan_cache_sync" => Ok(plan_cache_sync(payload)),
         "dispatch.eval_approval_policy" => Ok(eval_approval_policy(payload)),
         "dispatch.plan_approval_rejection" => Ok(plan_approval_rejection(payload)),
         "dispatch.plan_aggregate_budget_updates" => Ok(plan_aggregate_budget_updates(payload)),
@@ -2856,5 +2897,163 @@ mod tests {
             "status": "done",
         }));
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn settlement_terminal_verdict_timing_and_empty_row() {
+        // A failed lane keeps its verdict on both the row and the wire, and an
+        // existing tEnd is adopted instead of being replaced by "now".
+        let failed = plan_tool_settlement(&json!({
+            "fn_name": "fetch_url",
+            "tc_id": "c9",
+            "rn": 3,
+            "round_entry": {"status": "executing", "tStart": 10, "tEnd": 90},
+            "execution_status": "error",
+            "terminal_status": "error",
+            "tool_content_is_str": true,
+            "tc_content_str": "boom",
+            "uses_v2_result_contract": false,
+            "l0_pre_chars": 4,
+            "now_ms": 500,
+        }));
+        assert_eq!(failed["round_patches"]["status"], json!("error"));
+        assert_eq!(failed["round_patches"]["tEnd"], json!(90));
+        assert_eq!(failed["tool_complete_event"]["status"], json!("error"));
+        assert_eq!(failed["final_status"], json!("error"));
+
+        // An empty row receives timing but no producer-owned content fields.
+        let empty = plan_tool_settlement(&json!({
+            "fn_name": "read_files",
+            "tc_id": "c10",
+            "rn": 4,
+            "round_entry": {},
+            "round_entry_truthy": false,
+            "execution_status": "ok",
+            "tool_content_is_str": true,
+            "tc_content_str": "body",
+            "uses_v2_result_contract": false,
+            "l0_pre_chars": 100,
+            "now_ms": 700,
+        }));
+        assert!(empty["round_patches"].get("toolContent").is_none());
+        assert!(empty["round_patches"].get("compactionLayer").is_none());
+        assert_eq!(empty["round_patches"]["tEnd"], json!(700));
+
+        let sync = plan_cache_sync(&json!({
+            "execution_status": "ok",
+            "tool_content_is_str": true,
+            "is_idempotent": true,
+            "producer_cached_chars": 900,
+            "budgeted_content_chars": 120,
+            "producer_has_projection": true,
+        }));
+        assert_eq!(sync["sync_cache_entry"], json!(true));
+        assert_eq!(sync["cache_trim_tail_to_6"], json!(true));
+
+        let no_sync = plan_cache_sync(&json!({
+            "execution_status": "error",
+            "tool_content_is_str": true,
+            "is_idempotent": true,
+            "producer_cached_chars": 900,
+            "budgeted_content_chars": 120,
+        }));
+        assert_eq!(no_sync["sync_cache_entry"], json!(false));
+    }
+
+    #[test]
+    fn ordered_replay_preserves_caller_and_program_status() {
+        let plain = plan_ordered_tool_replay(&json!({
+            "tc_id": "c1",
+            "caller": {"type": "program", "caller_id": "p1"},
+            "content": "visible",
+            "verdict": "error",
+        }));
+        assert_eq!(plain["tool_message"]["content"], json!("visible"));
+        assert_eq!(
+            plain["tool_message"]["caller"],
+            json!({"type": "program", "caller_id": "p1"})
+        );
+        assert_eq!(plain["settle_program_call"], json!(true));
+        assert_eq!(plain["program_status"], json!("error"));
+
+        let media = plan_ordered_tool_replay(&json!({
+            "tc_id": "c2",
+            "content": "receipt",
+            "gw_media_refs": ["tofu-media:att1"],
+            "round_status": "done",
+        }));
+        assert_eq!(
+            media["tool_message"]["_modelImageSources"],
+            json!(["tofu-media:att1"])
+        );
+        assert_eq!(media["new_tool_model_content"][1]["text"], json!("receipt"));
+        assert_eq!(media["settle_program_call"], json!(false));
+        assert_eq!(media["program_status"], json!("done"));
+    }
+
+    #[test]
+    fn authority_and_hook_rejections_share_one_normalized_shape() {
+        let multi = plan_authority_rejection(&json!({
+            "fn_name": "write_file",
+            "tid": "t1",
+            "blocked_multi_agent": "worker-1",
+        }));
+        assert_eq!(multi["stopped"], json!(true));
+        assert_eq!(multi["descriptor"]["kind"], json!("multi_agent_read_only"));
+        assert_eq!(multi["descriptor"]["agent"], json!("worker-1"));
+        assert_eq!(multi["audit_outcome"], json!(true));
+
+        let plan = plan_authority_rejection(&json!({
+            "fn_name": "write_file",
+            "blocked_multi_agent": "",
+            "plan_mode_denial": "Plan Mode is read-only.",
+        }));
+        assert_eq!(plan["descriptor"]["kind"], json!("plan_mode_read_only"));
+        assert_eq!(plan["log_level"], json!("info"));
+
+        let hook = plan_parse_and_hook_rejection(&json!({
+            "lane": "pre_hook_block",
+            "fn_name": "run_command",
+            "rn": 7,
+            "round_entry": {"query": "ls", "toolCallId": "c7", "taskId": "t1"},
+            "fn_args": {"command": "rm -rf /"},
+            "hook_message": "dangerous",
+            "additional_context": "try another path",
+        }));
+        assert_eq!(
+            hook["blocked_content"],
+            json!("Tool blocked by pre-execution hook: dangerous\n\ntry another path")
+        );
+        assert_eq!(hook["block_meta"]["notRun"], json!(true));
+        assert_eq!(hook["block_meta"]["exitCode"], json!("not-run"));
+        assert_eq!(hook["event_fields"]["toolCallId"], json!("c7"));
+        assert_eq!(hook["event_fields"]["taskId"], json!("t1"));
+    }
+
+    #[test]
+    fn unbounded_occurrence_follows_gateway_children_and_exempt_waits() {
+        assert_eq!(
+            is_unbounded_occurrence(&json!({
+                "name": "read_files",
+                "write_tools": [],
+            })),
+            false
+        );
+        assert_eq!(
+            is_unbounded_occurrence(&json!({
+                "name": "execute",
+                "write_tools": ["write_file"],
+                "calls": [{"name": "write_file", "is_exempt_wait": false}],
+            })),
+            true
+        );
+        assert_eq!(
+            is_unbounded_occurrence(&json!({
+                "name": "ask_human",
+                "write_tools": [],
+                "is_exempt_wait": true,
+            })),
+            true
+        );
     }
 }

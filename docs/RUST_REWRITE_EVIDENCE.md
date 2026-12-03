@@ -2576,8 +2576,23 @@ fallback until their cutovers delete them.
 | LLM dispatch URL locality (`lib/llm_dispatch/discovery/_url.py`, `lib/model_routing/serving_locality.py`) | `packages/tofu-llm-dispatch` (PyO3) | `_url.py` keeps the Python CIDR environment/cache and non-ASCII fallback; `serving_locality.py` delegates | `cargo test` (5); native parity (574) |
 | Memory relevance (`lib/memory/relevance/_tokenize.py`, `_score.py`, `_search.py`: CJK bigram/Latin tokenizer, BM25 scoring, shortlist selection and retained-corpus index) | `packages/tofu-memory` (PyO3 abi3) | Each module prefers the native extension and retains its `_python_*` oracle | `cargo test` (8); native parity (65); relevance/search/prefetch (122); benchmark 2.05x tokenizer, 2.98x filter, 3.66x score_items, 16.02x retained index |
 | Scheduler cron/calendar/manager helpers (`lib/scheduler/cron.py`, `calendar.py`, `manager.py` validation, claim request, startup-queue, pending-rerun, claimed-task execution request/log helpers, thread registry, single-flight loop, run-and-record sequencing, predicate reconciliation, proactive request builders, command/python execution formatting, prompt dispatch, proactive poll/execution state, proactive turn dispatch, system-task result formatting, the system-service dispatch boundary, project-wake notice/subject/command/premise/outcome and complete callback-driven wake flow, the complete callback-driven watchdog-review flow (paging/count aggregation/record/wake/disposition), the complete callback-driven digest flow (delivery/silent selection, outbox result classification and in-app fallback dispatch) and digest name/stamp formatting, `authority.py` row scopes, canonical grant encode/decode/validation, attribution/creator audit fields and owner pause) | `packages/tofu-scheduler` (PyO3, chrono-tz) | Python keeps the section assembly, service I/O callbacks, channel enqueue/report publish, scheduler/dispatch side effects, authority actor/repository lookups, thread creation, bounded-process/LLM execution, durable client calls, `ZoneInfo` construction and oracle fallback | `cargo test` (17); native parity (1767) |
+| Desktop bridge state (`lib/desktop/bridge.py`: agent registration/liveness, last poll, command queue and claims, pending long-poll ordering, result/stream settlement, device listing/matching/resolution, permission refusal plans, disconnect/lost-claim settlement and stream frames) | `packages/tofu-desktop` (rlib, `tofu-desktop-cli` JSON-lines daemon) | `lib/desktop/bridge.py` is a thin fail-closed RPC facade; pure ordering/admission plans stay in `tofu-runtime-ops::desktop::bridge` | `cargo test` (23); bridge addressing/v3/bounded-stream/exec-streaming, device routing/waits, node registry/protocol/pairing, relay and task/browser/paper callers |
 | Durable task-event I/O (`lib/tasks_pkg/event_log.py`: `read_events` pagination/cursor/envelope filtering, `read_event_bounds` normalization, `has_terminal_event` probe, append input/fence validation, batch/fallback payloads, stale rejection handling and event-batcher pending payload/byte accounting, batch planning, response classification, prefix/barrier failure state, storage request-frame construction, committed-event envelope parsing and response protocol/correlation/error classification and one-attempt orchestration with timeout/OSError mapping, and native send/receive framing over a real loopback socket and the retry/deadline replay loop) | `packages/tofu-event-log` (PyO3) | Python keeps the session pool/transport callbacks, batcher thread/queue/spill, logger, `EventFormatError` policy and the `_python_*` oracles | native parity (132) |
 | Turn projection helpers (`lib/turn_lifecycle.py`: delta text, preview, injection lanes, provenance, progress classification, steer folding and committed authors, file-change blocks/undo, batch-progress folding, plain-dict row transforms, `_derive_history_rows` orchestration, `_task_projection` base + injection/file/API-round tail, evidence/payload/patch builders, storage-free projection state, frame-failure classification/abort stamping, projection-frame decisions, batch-entry preparation, chunk state machine, durable-row reconciliation and the retry/bisection loop) | `packages/tofu-turn-lifecycle` (PyO3) | Cost, timeline, trace, stable segments, storage calls/durable reads and the event-store oracle stay Python; native `DerivedRows` owns the row memo | `cargo test` (1); native parity (262) |
+
+Desktop bridge cutover (2026-11-30): the last stateful owner behind
+`/api/desktop/poll` moved from Python dictionaries to `packages/tofu-desktop`.
+`DesktopEngine` owns the agent registry and liveness window, last poll,
+command queue and claims, pending batch ordering, result settlement, output
+streams, replay TTLs and the stale-stream/device-loss sweeps; pure
+ordering/admission plans are delegated to the existing
+`tofu-runtime-ops::desktop::bridge` operations. `lib/desktop/bridge.py` keeps
+only process-local wake notifications, manifest merge through the fabric owner,
+relay selection and the slim `tofu-desktop-cli jsonl` client; the
+`command_queue`/`_agents`/`_streams`/`_last_poll` Python maps are deleted.
+Contract limits are embedded from `desktop_bridge_v3.schema.json` and
+`device_routing_v1.schema.json` at compile time, and the daemon fails closed
+when no Rust binary can be built or found.
 
 ### MCP client: what the port keeps
 
@@ -2948,6 +2963,84 @@ the same session later without changing the retry contract.
 - **Logging and metrics** go through `StorageObserver`: per-call outcome,
   retries, slow waits, committed notices and committed operations. The
   composing process attaches its logger and histogram.
+
+## Phase 5 leaf: storage supervisor and migration planners
+
+Status (2026-12-03): incremental cutover. The Rust owners already held the
+storage.v2 client (`packages/tofu-storage-client`), the offline migration
+documents/digests (`packages/tofu-storage-ops`), event-batch planning and
+fastpath decisions. Two remaining pure control-flow owners moved in this
+phase, and `lib/storage/supervisor.py` keeps only threads, process spawning,
+probes and logging.
+
+### Supervisor lifecycle decisions
+
+**Problem.** `lib/storage/supervisor.py` still decided, in Python, when a
+sidecar startup stalls or expires, whether a probe streak expired, and which
+native transport a configuration selects. Those decisions gate durability and
+restart behaviour, so a Python edit could silently weaken them.
+
+**Decision.** `packages/tofu-storage-ops/src/storage/lifecycle.rs` owns four
+deterministic operations, exposed through the existing JSON-lines bridge:
+
+| Python owner | Rust op |
+|---|---|
+| `_StartupDeadline` | `storage.supervisor.startup_deadline` (`init`, `observe`, `remaining`, `timeout_error`) |
+| `_LivenessStreak` accounting | `storage.supervisor.liveness_streak` (`init`, `served`, `failed`, `evaluate`, `report_due`) |
+| `_configured_transport` | `storage.supervisor.configured_transport` |
+| `_resolve_transport` | `storage.supervisor.resolve_transport` |
+
+The Python classes are thin handles over the same public methods their
+monitors already used. Probe threads, the episode-reporter lease, kernel-wait
+evidence and every log line stay in Python. The Rust planners are clock-free:
+the caller passes `now`, and each call returns the next state, so the
+verified-prefix and startup tests replay deterministically.
+
+**Alternatives considered.** *Move the monitor threads too.* Rejected for this
+phase: they own subprocess liveness and logging, which are Python process
+state, not a pure planner. *Keep the state machines in Python and port only
+the constants.* Rejected: the constants were never the failure mode; the
+branching was.
+
+### Migration runner resume planning
+
+**Problem.** `_run_prefix_domain` and `_run_chained_domain` compared a stored
+verified prefix against a fresh target scan in Python before resuming. That is
+the fail-closed boundary for an interrupted import; the comparison belonged
+with the other Rust migration verifiers.
+
+**Decision.** `packages/tofu-storage-ops/src/migration/runner.rs` owns
+`migration.runner.plan`. It validates the recorded progress shape, compares
+`rows`/`sha256` with the observed target prefix, refuses an incomplete prefix
+without a cursor, and returns `complete`, `resume`, `missing_table` or
+`fresh` plus the cursor/digest the runner continues from. A chained plan seeds
+its digest chain in Rust (`sha256(chain_seed)`) rather than Python. SQLite
+reads, storage.v2 restores and checkpoint writes remain in Python because they
+are I/O ports with callbacks.
+
+**Verification.** `cargo test --locked --offline` in
+`packages/tofu-storage-ops`: 23 cases, including the new startup-deadline,
+liveness-streak, transport-resolution and migration-runner tables and the
+dispatch test. Python:
+`tests/storage/test_storage_startup_control.py`,
+`tests/storage/test_transport_resolution.py`,
+`tests/storage/test_storage_monitor_alignment.py`,
+`tests/storage/test_storage_ops_vertical_cutover.py` and
+`tests/storage/test_storage_v2_client.py` pass.
+
+### Remaining for this leaf
+
+- The storage.v2 client remains the production Python client; the Rust client
+  is complete and differentially verified (Phase 3a) but is not yet wired
+  through PyO3, so `lib/storage/v2_client.py` still holds its own transport,
+  pool and retry loop.
+- `lib/storage/supervisor.py` keeps process spawn/reap, stderr draining,
+  embedded-runtime fencing, binary discovery and monitor threads.
+- `lib/storage/admitted_engine.py` still stages and leases engine copies;
+  `tofu-storage-ops` owns admission collection and digest checks.
+- Event batching already delegates preparation/planning to `tofu_event_log`;
+  `lib/storage/event_batcher.py` keeps the queue, spill files and condition
+  variable.
 
 ## Phase 5 leaf: tofu-search
 
@@ -3322,3 +3415,44 @@ In order:
 
 The Python oracle bodies are deleted only once a module's whole surface is
 native and the pure wheel is retired, which is an owner decision.
+
+## Phase 5 leaf: project_mod command core (Wave 18)
+
+**Problem:** `lib/project_mod/run_command.py` still owned the bounded command
+capture state machine (head/tail split, truncation marker, redaction before
+the cut), credential-pair ordering/base64 preparation, typed process-group
+warning extraction and the network-probe wrapper replacement in Python, beside
+the Rust planners already in `packages/tofu-project/src/run_cmd_core.rs`. An
+audit of `read_tools.py`, `write_tools/_ops.py` and `workspace_lease.py` found
+their remaining Python is transport, OS control or durable-state glue
+(descriptor-anchored snapshot reads, Popen/PGID signalling, flock plus the
+in-process registry, and journal publication), not a second planner.
+
+**Decision:** those pure planners are Rust-owned, and the capture state lives
+in the persistent `tofu-project-cli` daemon (`rc_capture_new`/`append`/
+`render`/`free`, bounded to 4096 retained handles). `rc_credential_pairs` (and
+the `rc_credential_markers` projection) orders and base64-encodes the
+exact-value pairs in Rust; `runcmd_split_group_warnings`,
+`rc_format_retirement_incomplete`, `rc_network_probe_execution_source` and the
+write-salvage recovery sentence (`wt_salvage_failed_content.note`) are
+rendered by Rust. Python keeps one thin call per stream operation and still
+owns every live subprocess, process group and descriptor: the bridge daemon is
+a separate process and cannot inherit the caller's workspace-lease FDs, so
+moving Popen, pipes or signal delivery into it would move that boundary too.
+
+**Alternatives rejected:** keeping the capture state machine in Python (two
+implementations of the truncation/redaction order), a per-chunk pure state
+function (serializes head/tail bytes on every chunk), moving Popen into the
+daemon (breaks lease-FD inheritance and caller-owned pipe lifetimes), and
+moving the descriptor-anchored snapshot walk to `std::fs` (no safe `openat`
+surface without new unsafe/FFI dependencies, weakening path-substitution
+defenses).
+
+**Verification:** `cargo test --locked --offline` in `packages/tofu-project`
+(71 passed), `test_project_mod_core_native.py`,
+`test_run_command_credential_redaction.py`, `test_run_command_interrupt.py`,
+`test_run_command_descendant_retirement.py`, `test_process_group_thread_quiescence.py`,
+`test_write_tools_salvage.py`, `test_network_probe_lease.py`,
+`test_read_files_batch_ranges.py`, `test_workspace_lease*.py` and
+`test_rust_vertical_cutover*.py`; remaining Python in the four modules is
+transport/OS/durable-state glue named above.

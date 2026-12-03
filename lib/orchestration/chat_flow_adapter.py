@@ -14,7 +14,7 @@ from lib.orchestration.chat_flow_projection import (
 from lib.orchestration.graph import FlowEventDeliveryError
 from lib.orchestration.usage_accounting import FlowUsageLedger
 
-_ = _PLANNER_ROLES  # referenced by architecture ownership checks
+_ = _PLANNER_ROLES
 
 
 class FlowEventAdapter:
@@ -23,37 +23,18 @@ class FlowEventAdapter:
     _derive_emits = staticmethod(flow_emits_for_role)
 
     def __init__(
-        self,
-        emit: Callable | None = None,
-        on_stream: Callable | None = None,
-        *,
-        vu_run_id: str = '',
-        vu_flow: bool = False,
-        projection: str = 'critic',
+        self, emit: Callable | None = None, on_stream: Callable | None = None, *,
+        vu_run_id: str = '', vu_flow: bool = False, projection: str = 'critic',
     ):
-        self._emit = emit
-        self._on_stream = on_stream
+        self._emit, self._on_stream = emit, on_stream
         self.messages: list[dict] = []
         self._usage_ledger = FlowUsageLedger()
         self._completed_invocations: dict[str, dict] = {}
-        self._state: dict = {
-            'vu_run_id': vu_run_id or '',
-            'vu_flow': bool(vu_flow),
-            'projection': (
-                projection if projection in ('critic', 'autopilot', 'flow')
-                else 'flow'
-            ),
-            'vu_msg_id': '',
-            'iteration': 0,
-            'planner_iteration': 0,
-            'next_phase': 'worker',
-            'pending_replan': False,
-            'cur_role': '',
-            'terminal_fingerprints': {},
-        }
+        self._state: dict = _rust_call('chat.adapter_init_state', {
+            'vu_run_id': vu_run_id or '', 'vu_flow': bool(vu_flow), 'projection': projection,
+        })
 
     def on_event(self, ev: dict):
-        """Consume one FlowExecutor event; may produce messages + SSE events."""
         etype = ev.get('type') if isinstance(ev, dict) else None
         if not etype:
             return
@@ -61,26 +42,15 @@ class FlowEventAdapter:
             vu_stripped_out = None
             if etype == 'step_complete' and ev.get('role') == 'virtual_user':
                 canonical = ev.get('outputProjection')
-                raw_out = (
-                    canonical.get('content') or ''
-                    if isinstance(canonical, dict)
-                    else ev.get('output')
-                )
+                raw_out = (canonical.get('content') or '') if isinstance(canonical, dict) else ev.get('output')
                 if raw_out is None:
                     raw_out = ev.get('preview') or ''
                 from lib.agent_verdict import strip_machine_tokens
                 vu_stripped_out = strip_machine_tokens(str(raw_out))
 
-            new_vu_msg_id = (
-                uuid.uuid4().hex
-                if etype in ('step_start', 'step_complete', 'zero_deliverable_guard')
-                else ''
-            )
             res = _rust_call('chat.adapter_on_event', {
-                'state': self._state,
-                'event': ev,
-                'timestamp': _now(),
-                'new_vu_msg_id': new_vu_msg_id,
+                'state': self._state, 'event': ev, 'timestamp': _now(),
+                'new_vu_msg_id': (uuid.uuid4().hex if etype in ('step_start', 'step_complete', 'zero_deliverable_guard') else ''),
                 'vu_stripped_out': vu_stripped_out,
                 'completed_ids': list(self._completed_invocations.keys()),
             })
@@ -95,24 +65,20 @@ class FlowEventAdapter:
                 elif kind == 'push':
                     self._push(action['message'])
                 elif kind == 'replay_emit':
-                    message = self._completed_invocations.get(action['identity'])
-                    if message is not None and self._emit:
-                        self._deliver_emit(message)
+                    msg = self._completed_invocations.get(action['identity'])
+                    if msg is not None and self._emit:
+                        self._deliver_emit(msg)
         except FlowEventDeliveryError:
             raise
         except Exception as exc:
-            raise FlowEventDeliveryError(
-                f'Flow event {etype} failed: {exc}') from exc
+            raise FlowEventDeliveryError(f'Flow event {etype} failed: {exc}') from exc
 
     @property
     def usage_summary(self) -> dict:
-        """Non-additive child snapshot; never substitute for phase-zero usage."""
         return self._usage_ledger.summary()
 
     def drain(self) -> list[dict]:
-        """Return accumulated flow messages and clear the buffer."""
-        out = self.messages
-        self.messages = []
+        out, self.messages = self.messages, []
         return out
 
     def _deliver_emit(self, msg: dict) -> None:
@@ -121,8 +87,7 @@ class FlowEventAdapter:
         except FlowEventDeliveryError:
             raise
         except Exception as exc:
-            raise FlowEventDeliveryError(
-                f'Flow output persistence failed: {exc}') from exc
+            raise FlowEventDeliveryError(f'Flow output persistence failed: {exc}') from exc
 
     def _push(self, msg: dict) -> None:
         self.messages.append(msg)
@@ -139,8 +104,7 @@ class FlowEventAdapter:
             except FlowEventDeliveryError:
                 raise
             except Exception as exc:
-                raise FlowEventDeliveryError(
-                    f'Flow output delivery failed: {exc}') from exc
+                raise FlowEventDeliveryError(f'Flow output delivery failed: {exc}') from exc
 
 
 def _now() -> str:

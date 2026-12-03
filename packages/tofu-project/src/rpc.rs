@@ -36,6 +36,8 @@ use crate::shlex_compat::{byte_to_char_offset, char_to_byte_offset};
 pub struct RpcState {
     next_glob_handle: u64,
     globs: HashMap<u64, ProjectGlob>,
+    pub(crate) next_capture_handle: u64,
+    pub(crate) captures: HashMap<u64, crate::run_cmd_core::BoundedCapture>,
     grep_circuit: GrepTimeoutCircuit,
     gitignore_registry: GitignoreSuggestionRegistry,
     pub(crate) ccdb_cache: crate::post_edit_checks::CcdbCache,
@@ -1460,6 +1462,8 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> ProjectRe
             } else if let Some(res) =
                 crate::rpc_dispatch::dispatch_op_dispatch(state, other, payload)
             {
+                res
+            } else if let Some(res) = crate::rpc_w14e::dispatch_op_w14e(state, other, payload) {
                 res
             } else {
                 Err(ProjectError::value(format!(

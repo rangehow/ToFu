@@ -232,20 +232,43 @@ pub fn compute_nonretryable_failure_signature(
                 .and_then(|p| p.get("items"))
                 .and_then(Value::as_array)?;
             let first = items.first()?.as_object()?;
-            if first.len() != 1 || !first.contains_key("failureCodes") {
-                return None;
-            }
-            let fc = first.get("failureCodes")?.as_array()?;
+            let carrier = if first.contains_key("failureCodes") {
+                first
+            } else {
+                first
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .and_then(|nested| nested.first())
+                    .and_then(Value::as_object)?
+            };
+            let fc: Vec<Value> = if carrier.contains_key("failureCodes") {
+                carrier.get("failureCodes")?.as_array()?.clone()
+            } else {
+                // Sparse model projections keep each child error, not the
+                // synthetic failureCodes carrier. Derive the same stable
+                // signature from the child codes in input order.
+                let mut codes = Vec::with_capacity(items.len());
+                for item in items {
+                    let code = item
+                        .get("error")
+                        .and_then(Value::as_object)
+                        .and_then(|e| e.get("code"))
+                        .and_then(Value::as_str)
+                        .or_else(|| item.get("code").and_then(Value::as_str))?;
+                    codes.push(Value::String(code.to_owned()));
+                }
+                codes
+            };
             if fc.is_empty() || fc.len() != batch_len {
                 return None;
             }
-            for item in fc {
+            for item in &fc {
                 let s = item.as_str()?;
                 if s.trim() != s || s.is_empty() || s.chars().count() > 96 {
                     return None;
                 }
             }
-            failure_codes = Some(fc.clone());
+            failure_codes = Some(fc);
             if name_str == "execute" || name_str == "execute_tools" {
                 if let Some(obj) = eff_args.as_object_mut() {
                     if let Some(calls) = obj.get("calls").and_then(Value::as_array) {

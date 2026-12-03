@@ -1067,10 +1067,21 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
         "budget_normalized_policy" => Ok(Value::String(
             budget::normalized_recovery_policy(payload.get("value")).to_owned(),
         )),
-        "budget_policy_token_limit" => Ok(Value::from(budget::result_policy_token_limit(as_str(
-            payload,
-            "recovery_policy",
-        )))),
+        "budget_policy_token_limit" => {
+            let policy = as_str(payload, "recovery_policy");
+            let limit = if policy == "source" {
+                payload
+                    .get("source_limit")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_else(|| budget::result_policy_token_limit(policy))
+            } else {
+                payload
+                    .get("tool_limit")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_else(|| budget::result_policy_token_limit(policy))
+            };
+            Ok(Value::from(limit))
+        }
         "budget_bounded_source_args" => Ok(budget::bounded_source_arguments(
             as_str(payload, "tool_name"),
             payload.get("tool_arguments"),

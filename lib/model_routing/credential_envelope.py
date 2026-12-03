@@ -1,7 +1,4 @@
-"""Shared reading of the ``tofu.credential-secret/v1`` plaintext envelope.
-
-Single-path pure-Rust authority via ``_rust_bridge``.
-"""
+"""Shared reading of ``tofu.credential-secret/v1`` (pure-Rust authority via ``_rust_bridge``)."""
 
 from __future__ import annotations
 
@@ -14,24 +11,12 @@ ENVELOPE_FORMAT = "tofu.credential-secret/v1"
 
 def decode_credential_envelope(plaintext: str) -> Mapping[str, Any] | None:
     """Return the envelope mapping when *plaintext* is a credential envelope."""
-    return _rust_call(
-        "decode_credential_envelope",
-        {"plaintext": str(plaintext or "")},
-    )
+    return _rust_call("decode_credential_envelope", {"plaintext": str(plaintext or "")})
 
 
 def credential_secret_display_hint(plaintext: str) -> str:
     """Derive a recognition hint from the usable key, never the envelope."""
-    return str(
-        _rust_call(
-            "credential_secret_display_hint",
-            {"plaintext": str(plaintext or "")},
-        )
-    )
+    return str(_rust_call("credential_secret_display_hint", {"plaintext": str(plaintext or "")}))
 
 
-__all__ = [
-    "ENVELOPE_FORMAT",
-    "credential_secret_display_hint",
-    "decode_credential_envelope",
-]
+__all__ = ["ENVELOPE_FORMAT", "credential_secret_display_hint", "decode_credential_envelope"]

@@ -1,53 +1,34 @@
 """Import missing catalog identities without rewriting owner Model settings.
 
-Single-path pure-Rust authority via ``_rust_bridge`` for catalog entity merging.
+Single-path pure-Rust authority via ``_rust_bridge``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from lib.model_routing._rust_bridge import call as _rust_call
 from lib.model_routing._rust_bridge import sync_document_in_place as _sync_doc
 
-from .domain import public_projection
+from .domain import _extra_thinking_formats, _projection_inputs, _registered_dialects
+from .registration import _pricing_model_ids
 
 
 def defer_incomplete_discovered_models(incoming, *, existing_models):
     """Keep unverified new supplier identities pending outside the Model registry."""
-    from .registration import registration_missing_fields
+    from .model_defaults import current_model_defaults
 
-    known = {(r["creator_id"], r["model_id"]) for r in existing_models}
-    deferred = {
-        (r["creator_id"], r["model_id"])
-        for r in public_projection(incoming)["models"]
-        if (r["creator_id"], r["model_id"]) not in known
-        and registration_missing_fields(r)
-    }
-    if not deferred:
-        return
-    incoming["models"] = [
-        r
-        for r in incoming["models"]
-        if (r["creator_id"], r["model_id"]) not in deferred
-    ]
-    pending_ids = set()
-    for offering in incoming["offerings"]:
-        ref = offering.get("model") or {}
-        if (ref.get("creator_id"), ref.get("model_id")) in deferred:
-            offering.update(
-                identity_state="pending_identity", pending_model_id=ref["model_id"]
-            )
-            offering.pop("model")
-            pending_ids.add(offering["offering_id"])
-    for deployment in incoming["deployments"]:
-        if deployment["offering_id"] in pending_ids:
-            deployment["identity_confidence"] = "pending"
-    for credential in incoming["credentials"]:
-        auth = credential["authorization"]
-        auth["models"] = [
-            r
-            for r in auth["models"]
-            if (r["creator_id"], r["model_id"]) not in deferred
-        ]
+    models = incoming.get("models") if isinstance(incoming, Mapping) else ()
+    updated = _rust_call("defer_incomplete_discovered_models", {
+        "incoming": incoming,
+        "existing_models": list(existing_models),
+        **current_model_defaults().defaults_payload(),
+        "extra_thinking_formats": _extra_thinking_formats(),
+        **_projection_inputs(incoming),
+        "pricing_model_ids": _pricing_model_ids(models or ()),
+        "registered_dialects": _registered_dialects(),
+    })
+    _sync_doc(incoming, updated)
 
 
 def merge_missing_catalog_entities(document, incoming):

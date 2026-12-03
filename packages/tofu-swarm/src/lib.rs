@@ -10,7 +10,9 @@ pub mod dag;
 pub mod execution;
 #[cfg(feature = "harness-store")]
 pub mod harness_store;
+pub mod lifecycle_core;
 pub mod messages;
+pub mod orchestrator_core;
 pub mod presentation;
 pub mod recovery;
 pub mod registry;

@@ -1,35 +1,27 @@
-"""Native site-adapter contract and built-in read adapters."""
+"""Native site-adapter contract and built-in read adapters (Rust-backed validation)."""
 
 from __future__ import annotations
 
-import time
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
+import time
 from typing import Callable
 
 from lib.log import audit_log, get_logger
 
 from . import _rust_bridge
 from .access import (
-    BrowserAccessDenied,
-    BrowserWriteAuthorizationRequired,
-    normalize_domain,
-    require_access,
-    summarize_parameters,
+    BrowserAccessDenied, BrowserWriteAuthorizationRequired, normalize_domain,
+    require_access, summarize_parameters,
 )
 from .adapter_errors import AdapterExecutionError, AdapterValidationError
 from .page import BrowserPage
-from .protocol import (
-    ALL_CAPABILITIES,
-    BrowserUpgradeRequired,
-    client_protocol,
-)
+from .protocol import ALL_CAPABILITIES, BrowserUpgradeRequired, client_protocol
 from .sessions import acquire_browser_lease
 from .site_scope import SiteScope, matches_site_domain
 
 logger = get_logger(__name__)
-
 
 
 @dataclass(frozen=True)
@@ -40,7 +32,6 @@ class AdapterCommand:
     input_schema: dict = field(default_factory=lambda: {'type': 'object'})
     output_schema: dict = field(default_factory=lambda: {'type': 'object'})
     required_capabilities: tuple[str, ...] = ()
-
     min_interval_s: int = 0
     cooldown_s: int = 0
     session: str = 'ephemeral'
@@ -51,30 +42,14 @@ class AdapterCommand:
     def __post_init__(self):
         object.__setattr__(self, 'input_schema', deepcopy(self.input_schema))
         object.__setattr__(self, 'output_schema', deepcopy(self.output_schema))
-        _rust_bridge.call('adapter_validate_command', {
-            'cmd': {
-                'name': self.name,
-                'access': self.access,
-                'session': self.session,
-                'input_schema': self.input_schema,
-                'output_schema': self.output_schema,
-                'required_capabilities': list(self.required_capabilities),
-                'min_interval_s': self.min_interval_s,
-                'cooldown_s': self.cooldown_s,
-                'window_mode': self.window_mode,
-                'timeout': self.timeout,
-            },
-        }, sanitize=True)
+        _rust_bridge.call('adapter_validate_command', {'cmd': self.public_dict()}, sanitize=True)
 
     def public_dict(self) -> dict:
         return {
-            'name': self.name, 'description': self.description,
-            'access': self.access, 'input_schema': deepcopy(self.input_schema),
-            'output_schema': deepcopy(self.output_schema),
-            'required_capabilities': list(self.required_capabilities),
-            'session': self.session, 'window_mode': self.window_mode,
-            'timeout': self.timeout,
-
+            'name': self.name, 'description': self.description, 'access': self.access,
+            'input_schema': deepcopy(self.input_schema), 'output_schema': deepcopy(self.output_schema),
+            'required_capabilities': list(self.required_capabilities), 'session': self.session,
+            'window_mode': self.window_mode, 'timeout': self.timeout,
             'min_interval_s': self.min_interval_s, 'cooldown_s': self.cooldown_s,
         }
 
@@ -90,70 +65,51 @@ class SiteAdapter:
     risk_notice: str = ''
     builtin: bool = False
     version: int = 1
-    #: One short model-facing routing clause for generated tool descriptions
-    #: ('note keywords'). Empty means the site stays out of the prompt and is
-    #: still discoverable through the no-site discovery call.
     routing_hint: str = ''
 
     def __post_init__(self):
         _rust_bridge.call('adapter_validate_site', {
-            'id': str(self.id or ''),
-            'domains': [str(d or '') for d in (self.domains or ())],
+            'id': str(self.id or ''), 'domains': [str(d or '') for d in (self.domains or ())],
             'command_names': [cmd.name for cmd in (self.commands or ())],
         })
 
     def command(self, name: str) -> AdapterCommand:
-        for command in self.commands:
-            if command.name == name:
-                return command
+        for cmd in self.commands:
+            if cmd.name == name:
+                return cmd
         raise AdapterValidationError(f'unknown command {self.id}.{name}')
 
     def public_dict(self) -> dict:
         return {
-            'id': self.id, 'name': self.name, 'domains': list(self.domains),
-            'aliases': list(self.aliases),
-            'commands': [cmd.public_dict() for cmd in self.commands],
-            'login_url': self.login_url, 'risk_notice': self.risk_notice,
-            'builtin': self.builtin, 'version': self.version,
+            'id': self.id, 'name': self.name, 'domains': list(self.domains), 'aliases': list(self.aliases),
+            'commands': [c.public_dict() for c in self.commands], 'login_url': self.login_url,
+            'risk_notice': self.risk_notice, 'builtin': self.builtin, 'version': self.version,
             'routing_hint': self.routing_hint,
         }
 
 
 _registry: dict[str, SiteAdapter] = {}
-
-#: Ids currently projected from site packs, so sync only ever replaces or
-#: removes its own projections and never a hand-registered adapter.
 _PACK_ADAPTER_IDS: set[str] = set()
 
 
 def sync_pack_adapters() -> None:
-    """Refresh registry entries projected from site packs (hot reload).
-
-    Pack layering (core < bundle < user) is resolved inside the loader. A
-    pack whose id collides with a built-in or hand-registered adapter is
-    skipped with a warning: projections never shadow non-pack registrations.
-    """
     try:
         from lib.site_packs import load_packs
         from lib.site_packs._projection import pack_to_adapter
-    except Exception as exc:  # pragma: no cover - defensive
+    except Exception as exc:  # pragma: no cover
         logger.debug('[Browser] site-pack sync unavailable: %s', exc)
         return
     packs = load_packs()
     seen: set[str] = set()
     for pack in packs.values():
         seen.add(pack.id)
-        existing = _registry.get(pack.id)
-        if existing is not None and pack.id not in _PACK_ADAPTER_IDS:
-            logger.warning(
-                '[Browser] site pack %s ignored: id already registered by a '
-                'non-pack adapter', pack.id)
+        if _registry.get(pack.id) is not None and pack.id not in _PACK_ADAPTER_IDS:
+            logger.warning('[Browser] site pack %s ignored: id already registered by a non-pack adapter', pack.id)
             continue
         try:
             register_adapter(pack_to_adapter(pack), replace=True)
         except AdapterValidationError as exc:
-            logger.warning('[Browser] invalid site pack projection %s: %s',
-                           pack.id, exc)
+            logger.warning('[Browser] invalid site pack projection %s: %s', pack.id, exc)
             continue
         _PACK_ADAPTER_IDS.add(pack.id)
     for stale in sorted(_PACK_ADAPTER_IDS - seen):
@@ -178,10 +134,7 @@ def get_adapter(adapter_id_or_alias: str) -> SiteAdapter | None:
     needle = str(adapter_id_or_alias or '').strip().lower()
     if needle in _registry:
         return _registry[needle]
-    for adapter in _registry.values():
-        if needle in {a.lower() for a in adapter.aliases}:
-            return adapter
-    return None
+    return next((a for a in _registry.values() if needle in {al.lower() for al in a.aliases}), None)
 
 
 def list_adapters() -> list[SiteAdapter]:
@@ -190,7 +143,6 @@ def list_adapters() -> list[SiteAdapter]:
 
 
 def _validate_value(schema: dict, value, *, path='value') -> None:
-    """Execute the declared JSON schema at input AND output boundaries."""
     from jsonschema import Draft202012Validator
     error = next(Draft202012Validator(schema).iter_errors(value), None)
     if error is not None:
@@ -203,96 +155,67 @@ def _validate_params(schema: dict, params: dict) -> None:
     _validate_value(schema, params, path='params')
 
 
-def adapter_health(adapter: SiteAdapter, *, client_id: str | None = None,
-                   command_name: str = '') -> dict:
+def adapter_health(adapter: SiteAdapter, *, client_id: str | None = None, command_name: str = '') -> dict:
     try:
         info = client_protocol(client_id)
         commands = (adapter.command(command_name),) if command_name else adapter.commands
         required = sorted({cap for cmd in commands for cap in cmd.required_capabilities})
-        return _rust_bridge.call('adapter_compute_health', {
-            'info': info, 'required_caps': required,
-        }, sanitize=True)
+        return _rust_bridge.call('adapter_compute_health', {'info': info, 'required_caps': required}, sanitize=True)
     except Exception as exc:
         logger.debug('[Browser] adapter health check failed: %s', exc)
-        return {'status': 'error', 'healthy': False,
-                'missing_capabilities': [], 'error': str(exc)}
+        return {'status': 'error', 'healthy': False, 'missing_capabilities': [], 'error': str(exc)}
 
 
 def adapters_payload(*, client_id: str | None = None) -> dict:
-    rows = []
-    for adapter in list_adapters():
-        row = adapter.public_dict()
-        row['health'] = adapter_health(adapter, client_id=client_id)
-        rows.append(row)
-    return {'adapters': rows, 'count': len(rows),
-            'available_count': sum(1 for row in rows if row['health']['healthy'])}
+    rows = [{**a.public_dict(), 'health': adapter_health(a, client_id=client_id)} for a in list_adapters()]
+    return {'adapters': rows, 'count': len(rows), 'available_count': sum(1 for r in rows if r['health']['healthy'])}
 
 
 def invoke_adapter(adapter_id: str, command_name: str, params: dict | None = None,
-                   *, owner_user_id: str, client_id: str | None = None,
-                   task_id: str = '', _page: BrowserPage | None = None,
-                   cancel_event=None) -> dict:
-    """Run one declared adapter command on a fresh leased page.
-
-    ``_page`` lends a workflow-owned page (exact owner/device, ephemeral read
-    operations only); the caller keeps closing it. ``cancel_event`` is the
-    task abort event: it refuses dispatch and interrupts browser waits.
-    """
+                   *, owner_user_id: str, client_id: str | None = None, task_id: str = '',
+                   _page: BrowserPage | None = None, cancel_event=None) -> dict:
     adapter = get_adapter(adapter_id)
     if adapter is None:
         raise AdapterValidationError(f'unknown adapter: {adapter_id}')
     command = adapter.command(command_name)
     if cancel_event is not None and cancel_event.is_set():
-        raise AdapterExecutionError(
-            'cancelled', 'Browser task cancelled before adapter dispatch')
-    if _page is not None and (
-            str(_page.lease.owner_user_id) != str(owner_user_id)
-            or _page.lease.client_id != client_id
-            or command.access != 'read' or command.session != 'ephemeral'
-            or command.window_mode == 'current'):
-        raise AdapterValidationError(
-            'Shared pages require the exact owner/device and an ephemeral read operation')
+        raise AdapterExecutionError('cancelled', 'Browser task cancelled before adapter dispatch')
+    if _page is not None:
+        _rust_bridge.call('adapter_validate_shared_page', {
+            'lease_owner': str(_page.lease.owner_user_id), 'owner_user_id': str(owner_user_id),
+            'lease_client': str(_page.lease.client_id), 'client_id': client_id,
+            'access': command.access, 'session': command.session, 'window_mode': command.window_mode,
+        })
     params = dict(params or {})
     _validate_params(command.input_schema, params)
-
     target_domain = str(_rust_bridge.call('adapter_validate_invocation', {
-        'command_name': command_name,
-        'params': params,
-        'adapter_domains': list(adapter.domains),
+        'command_name': command_name, 'params': params, 'adapter_domains': list(adapter.domains),
     }, sanitize=True))
-    started = time.time()
-    outcome = 'error'
-    used_client = str(client_id or '')
+    started, outcome, used_client = time.time(), 'error', str(client_id or '')
     try:
         lease = _page.lease if _page is not None else acquire_browser_lease(
             owner_user_id=owner_user_id, client_id=client_id, task_id=task_id,
             session=command.session, timeout=command.timeout + 15)
         used_client = lease.client_id
-        require_caps = command.required_capabilities
         context = nullcontext(_page) if _page is not None else BrowserPage(
-            lease, default_active=command.window_mode == 'active',
-            cancel_event=cancel_event)
-        with context as page, page.site_scope(SiteScope(
-                adapter.domains, adapter.name, adapter.login_url)):
-            if require_caps:
+            lease, default_active=command.window_mode == 'active', cancel_event=cancel_event)
+        with context as page, page.site_scope(SiteScope(adapter.domains, adapter.name, adapter.login_url)):
+            if command.required_capabilities:
                 from .protocol import require_capabilities
-                require_capabilities(lease.client_id, require_caps)
+                require_capabilities(lease.client_id, command.required_capabilities)
             if command.access == 'write':
-                require_access(
-                    lease.owner_user_id, target_domain, access='write',
-                    client_id=lease.client_id, profile=lease.profile)
+                require_access(lease.owner_user_id, target_domain, access='write',
+                               client_id=lease.client_id, profile=lease.profile)
             if command.window_mode == 'current':
                 page.bind_active()
             if command.handler is None:
-                raise AdapterExecutionError('not_implemented',
-                                            'Adapter command has no handler')
+                raise AdapterExecutionError('not_implemented', 'Adapter command has no handler')
             ticket = None
             if command.min_interval_s:
-                from .site_pacing import admit, settle, SiteReadThrottled
+                from .site_pacing import SiteReadThrottled, admit, settle
                 try:
                     ticket = admit(lease.owner_user_id, lease.client_id, adapter.id,
-                                   interval_s=command.min_interval_s,
-                                   cooldown_s=command.cooldown_s)
+                                   interval_s=command.min_interval_s, cooldown_s=command.cooldown_s)
                 except SiteReadThrottled as exc:
                     raise AdapterExecutionError('rate_limited', str(exc), retryable=True) from exc
             try:
@@ -307,47 +230,34 @@ def invoke_adapter(adapter_id: str, command_name: str, params: dict | None = Non
         try:
             _validate_value(command.output_schema, result, path='result')
         except AdapterValidationError as exc:
-            raise AdapterExecutionError(
-                'invalid_output', str(exc), retryable=False) from exc
+            raise AdapterExecutionError('invalid_output', str(exc), retryable=False) from exc
         if time.time() - started > command.timeout:
-            raise AdapterExecutionError(
-                'timeout', f'Adapter command exceeded {command.timeout}s',
-                retryable=True)
+            raise AdapterExecutionError('timeout', f'Adapter command exceeded {command.timeout}s', retryable=True)
         outcome = 'ok'
-        return {'ok': True, 'site': adapter.id, 'command': command.name,
-                'access': command.access, 'result': result,
-                'browser_client': used_client,
-                'duration_ms': round((time.time() - started) * 1000)}
+        return {'ok': True, 'site': adapter.id, 'command': command.name, 'access': command.access,
+                'result': result, 'browser_client': used_client, 'duration_ms': round((time.time() - started) * 1000)}
     except BrowserUpgradeRequired:
         outcome = 'upgrade_required'
         raise
     except BrowserWriteAuthorizationRequired as exc:
         outcome = 'authorization_required'
-        raise AdapterExecutionError(
-            'write_authorization_required', str(exc), retryable=False,
-            details={'domain': exc.domain, 'client_id': exc.client_id,
-                     'profile': exc.profile}) from exc
+        raise AdapterExecutionError('write_authorization_required', str(exc), retryable=False,
+                                    details={'domain': exc.domain, 'client_id': exc.client_id, 'profile': exc.profile}) from exc
     except BrowserAccessDenied as exc:
         outcome = 'access_denied'
-        raise AdapterExecutionError(
-            'access_denied', str(exc), retryable=False) from exc
+        raise AdapterExecutionError('access_denied', str(exc), retryable=False) from exc
     except AdapterExecutionError:
         raise
     except Exception as exc:
-        raise AdapterExecutionError('execution_failed', str(exc),
-                                    retryable=True) from exc
+        raise AdapterExecutionError('execution_failed', str(exc), retryable=True) from exc
     finally:
-        audit_log(
-            'browser_adapter_call', owner_user_id=str(owner_user_id),
-            site=adapter.id, command=command.name, access=command.access,
-            params=summarize_parameters(params), result=outcome,
-            duration_ms=round((time.time() - started) * 1000),
-            browser_client=used_client)
+        audit_log('browser_adapter_call', owner_user_id=str(owner_user_id), site=adapter.id,
+                  command=command.name, access=command.access, params=summarize_parameters(params),
+                  result=outcome, duration_ms=round((time.time() - started) * 1000), browser_client=used_client)
 
 
 __all__ = [
-    'AdapterValidationError', 'AdapterExecutionError', 'AdapterCommand',
-    'SiteAdapter', 'register_adapter', 'unregister_adapter', 'get_adapter',
-    'list_adapters', 'adapter_health', 'adapters_payload', 'invoke_adapter',
-    'sync_pack_adapters',
+    'AdapterValidationError', 'AdapterExecutionError', 'AdapterCommand', 'SiteAdapter',
+    'register_adapter', 'unregister_adapter', 'get_adapter', 'list_adapters',
+    'adapter_health', 'adapters_payload', 'invoke_adapter', 'sync_pack_adapters',
 ]

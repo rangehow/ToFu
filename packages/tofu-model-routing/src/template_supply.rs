@@ -1812,3 +1812,220 @@ pub fn supersede_renamed_supply(
 
     Ok(changed)
 }
+
+pub type ConvergencePlan = (
+    String,
+    Map<String, Value>,
+    BTreeMap<(String, WireFaceKey), String>,
+);
+
+/// Run the full template-supply convergence mutation pass (backfill -> transplant -> supersede)
+/// atomically inside Rust.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_convergence_pass(
+    previous: &Value,
+    matched: &[(String, Map<String, Value>)],
+    plans: &[ConvergencePlan],
+    planned_credentials: &BTreeMap<String, Value>,
+    dual_face_hosts: &BTreeSet<String>,
+    now: f64,
+    defaults: &crate::model_defaults::ModelDefaultsTable,
+    extra_thinking_formats: &[String],
+    release_dates: &Map<String, Value>,
+    official_pricing_rows: &Map<String, Value>,
+    pricing_model_ids: &BTreeSet<String>,
+    media_facts: &BTreeMap<(String, String), Value>,
+    registered_dialects: &BTreeSet<String>,
+) -> Result<Value, RoutingError> {
+    let mut grantable: BTreeSet<String> = BTreeSet::new();
+    if let Some(creds) = previous.get("credentials").and_then(Value::as_array) {
+        for row in creds {
+            if let Some(cid) = row.get("credential_id").and_then(Value::as_str) {
+                if planned_credentials.get(cid) == Some(row) {
+                    grantable.insert(cid.to_owned());
+                }
+            }
+        }
+    }
+
+    let mut working = previous.clone();
+    let mut stats = json!({
+        "added_offerings": 0,
+        "added_deployments": 0,
+        "repaired_deployments": 0,
+        "added_connections": 0,
+        "repaired_connections": 0,
+        "superseded_offerings": 0,
+        "superseded": [],
+        "wire_conflicts": [],
+        "accesses": {},
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let mut unroutable: Vec<(String, String)> = Vec::new();
+
+    let access_by_id = |doc: &Value, aid: &str| -> Option<Map<String, Value>> {
+        doc.get("provider_accesses")
+            .and_then(Value::as_array)?
+            .iter()
+            .filter_map(as_plain_object)
+            .find(|r| r.get("provider_access_id").and_then(Value::as_str) == Some(aid))
+            .cloned()
+    };
+
+    for (aid, template) in matched {
+        if let Some(current) = access_by_id(&working, aid) {
+            backfill_request_faces(
+                &mut working,
+                &current,
+                template,
+                &mut stats,
+                dual_face_hosts,
+            )?;
+        }
+    }
+    for (aid, bundle, verdicts) in plans {
+        if let Some(current) = access_by_id(&working, aid) {
+            let (_changed, unrt) = transplant_bundle(
+                &mut working,
+                &current,
+                bundle,
+                verdicts,
+                &mut stats,
+                &grantable,
+            );
+            unroutable.extend(unrt);
+        }
+    }
+    for (aid, template) in matched {
+        if let Some(current) = access_by_id(&working, aid) {
+            let admitted = crate::registration::prepare_registration_document(
+                &working,
+                previous,
+                defaults,
+                extra_thinking_formats,
+                release_dates,
+                official_pricing_rows,
+                pricing_model_ids,
+                media_facts,
+                registered_dialects,
+            )?;
+            supersede_renamed_supply(
+                &mut working,
+                &current,
+                template,
+                &mut stats,
+                &admitted,
+                dual_face_hosts,
+                now,
+            )?;
+        }
+    }
+    let changed = working != *previous;
+    Ok(json!({
+        "working": working,
+        "changed": changed,
+        "stats": Value::Object(stats),
+        "unroutable": unroutable.into_iter().map(|(a, i)| json!([a, i])).collect::<Vec<Value>>(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model_defaults::ModelDefaultsTable;
+
+    #[test]
+    fn apply_convergence_pass_noop_on_empty_plans() {
+        let doc = crate::domain::empty_document(0);
+        let defaults = ModelDefaultsTable::default();
+        let res = apply_convergence_pass(
+            &doc,
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            1_700_000_000.0,
+            &defaults,
+            &[],
+            &Map::new(),
+            &Map::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(res["changed"], json!(false));
+        assert_eq!(res["stats"]["added_offerings"], json!(0));
+        assert_eq!(res["unroutable"], json!([]));
+    }
+
+    #[test]
+    fn apply_convergence_pass_reports_unroutable_when_no_connection_matches() {
+        let doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [{"creator_id": "acme", "display_name": "Acme"}],
+            "models": [],
+            "providers": [{"provider_id": "p1", "display_name": "P1"}],
+            "provider_accesses": [{
+                "provider_access_id": "pa1",
+                "provider_id": "p1",
+                "scope": "public",
+                "enabled": true,
+            }],
+            "connections": [],
+            "credentials": [{
+                "credential_id": "c1",
+                "provider_access_id": "pa1",
+                "kind": "api_key",
+                "enabled": true,
+                "secret_reference": "mrs_1",
+                "authorization": {"connection_ids": [], "models": []},
+            }],
+            "offerings": [],
+            "deployments": [],
+        });
+        let bundle = json!({
+            "creators": [{"creator_id": "acme", "display_name": "Acme"}],
+            "models": [{"creator_id": "acme", "model_id": "m1", "display_name": "M1"}],
+            "connections": [{"connection_id": "conn_b", "base_url": "https://api.acme.test/v1", "protocol": "openai"}],
+            "offerings": [{
+                "offering_id": "off_b",
+                "identity_state": "confirmed",
+                "model": {"creator_id": "acme", "model_id": "m1"},
+                "capabilities": ["text"],
+                "context_window": 32768,
+            }],
+            "deployments": [{
+                "deployment_id": "dep_b",
+                "offering_id": "off_b",
+                "connection_id": "conn_b",
+                "wire_model_id": "m1",
+            }],
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let plans = vec![("pa1".to_owned(), bundle, BTreeMap::new())];
+        let defaults = ModelDefaultsTable::default();
+        let res = apply_convergence_pass(
+            &doc,
+            &[],
+            &plans,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            1_700_000_000.0,
+            &defaults,
+            &[],
+            &Map::new(),
+            &Map::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(res["unroutable"], json!([["pa1", "acme/m1"]]));
+    }
+}

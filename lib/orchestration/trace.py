@@ -17,101 +17,48 @@ TRACE_INPUT_CHARS = 8000
 TRACE_OUTPUT_CHARS = 16000
 TRACE_ERROR_CHARS = 4000
 TRACE_HISTORY_ENTRIES = 12
-TRACE_STATUS_MAP = {
-    'running': 'running', 'completed': 'done', 'failed': 'error',
-    'done': 'done', 'error': 'error',
-}
-TRACE_ACTIVITY_FIELDS = {
-    'stateChanging': 'state_changing',
-    'exploratory': 'exploratory',
-    'stateChangingTools': 'state_changing_tools',
-}
+TRACE_STATUS_MAP = {'running': 'running', 'completed': 'done', 'failed': 'error', 'done': 'done', 'error': 'error'}
+TRACE_ACTIVITY_FIELDS = {'stateChanging': 'state_changing', 'exploratory': 'exploratory', 'stateChangingTools': 'state_changing_tools'}
 
 
-def trace_activity_snapshot(
-    *,
-    state_changing: object = 0,
-    exploratory: object = 0,
-    state_changing_tools: object = None,
-) -> dict:
+def trace_activity_snapshot(*, state_changing: object = 0, exploratory: object = 0,
+                            state_changing_tools: object = None) -> dict:
     return _rust_call('events.trace_activity_snapshot', {
-        'state_changing': state_changing,
-        'exploratory': exploratory,
-        'state_changing_tools': list(state_changing_tools)
-        if isinstance(state_changing_tools, (list, tuple)) else None,
+        'state_changing': state_changing, 'exploratory': exploratory,
+        'state_changing_tools': list(state_changing_tools) if isinstance(state_changing_tools, (list, tuple)) else None,
     })
 
 
-def trace_contract() -> dict:
-    return _rust_call('events.trace_contract', {})
-
-
-def trace_contract_schema() -> dict:
-    return _rust_call('events.trace_contract_schema', {})
+def trace_contract() -> dict: return _rust_call('events.trace_contract', {})
+def trace_contract_schema() -> dict: return _rust_call('events.trace_contract_schema', {})
 
 
 class OrchestrationTraceRecorder:
     """Thread-safe, bounded trace store for one executor instance."""
 
-    def __init__(
-        self,
-        *,
-        emit: Callable[[dict], None],
-        lock: Any | None = None,
-        input_chars: int = TRACE_INPUT_CHARS,
-        output_chars: int = TRACE_OUTPUT_CHARS,
-        error_chars: int = TRACE_ERROR_CHARS,
-    ):
-        self._emit = emit
-        self._lock = lock or threading.Lock()
-        self._input_chars = max(1, int(input_chars))
-        self._output_chars = max(1, int(output_chars))
-        self._error_chars = max(1, int(error_chars))
+    def __init__(self, *, emit: Callable[[dict], None], lock: Any | None = None,
+                 input_chars: int = TRACE_INPUT_CHARS, output_chars: int = TRACE_OUTPUT_CHARS,
+                 error_chars: int = TRACE_ERROR_CHARS):
+        self._emit, self._lock = emit, lock or threading.Lock()
+        self._input_chars, self._output_chars, self._error_chars = max(1, int(input_chars)), max(1, int(output_chars)), max(1, int(error_chars))
         self._entries: list[dict] = []
         self._sequence = 0
 
-    def capture(
-        self,
-        node: dict,
-        *,
-        iteration: int,
-        brief: str,
-        input_context: str,
-        output: str,
-        status: str,
-        error: str,
-        elapsed: float,
-        emits: str,
-        isolation: str,
-        state_changing: int = 0,
-        exploratory: int = 0,
-        state_changing_tools: list | None = None,
-        subflow: bool = False,
-        thinking: str = '',
-    ) -> None:
-        """Capture and emit one self-contained trace entry; never raise."""
+    def capture(self, node: dict, *, iteration: int, brief: str, input_context: str,
+                output: str, status: str, error: str, elapsed: float, emits: str,
+                isolation: str, state_changing: int = 0, exploratory: int = 0,
+                state_changing_tools: list | None = None, subflow: bool = False,
+                thinking: str = '') -> None:
         try:
             entry = _rust_call('events.build_trace_entry', {
-                'seq': 0,
-                'node': node,
-                'iteration': iteration,
-                'brief': brief or '',
-                'input_context': input_context or '',
-                'output': output or '',
-                'status': status,
-                'error': error or '',
-                'elapsed': float(elapsed),
-                'emits': emits,
-                'isolation': isolation,
-                'state_changing': state_changing,
-                'exploratory': exploratory,
-                'state_changing_tools': state_changing_tools,
-                'subflow': bool(subflow),
-                'thinking': thinking or '',
-                'input_chars': self._input_chars,
-                'output_chars': self._output_chars,
-                'error_chars': self._error_chars,
-                'ts': _now_iso(),
+                'seq': 0, 'node': node, 'iteration': iteration, 'brief': brief or '',
+                'input_context': input_context or '', 'output': output or '',
+                'status': status, 'error': error or '', 'elapsed': float(elapsed),
+                'emits': emits, 'isolation': isolation, 'state_changing': state_changing,
+                'exploratory': exploratory, 'state_changing_tools': state_changing_tools,
+                'subflow': bool(subflow), 'thinking': thinking or '',
+                'input_chars': self._input_chars, 'output_chars': self._output_chars,
+                'error_chars': self._error_chars, 'ts': _now_iso(),
             })
             with self._lock:
                 self._sequence += 1
@@ -119,16 +66,13 @@ class OrchestrationTraceRecorder:
                 self._entries.append(entry)
             self._emit({'type': 'step_trace', **entry})
         except Exception as exc:
-            logger.debug(
-                '[FlowTrace] capture failed for %s: %s', node.get('id'), exc)
+            logger.debug('[FlowTrace] capture failed for %s: %s', node.get('id'), exc)
 
     def snapshot(self) -> list[dict]:
-        with self._lock:
-            return list(self._entries)
+        with self._lock: return list(self._entries)
 
 
-def _now_iso() -> str:
-    return time.strftime('%Y-%m-%dT%H:%M:%S')
+def _now_iso() -> str: return time.strftime('%Y-%m-%dT%H:%M:%S')
 
 
 __all__ = [

@@ -239,6 +239,30 @@ pub fn validate_turn_image_request(
     Ok(())
 }
 
+/// Validate raw JSON-encoded request parameters (including type and i64-range checks).
+pub fn validate_turn_image_request_value(
+    conversation_id: &serde_json::Value,
+    turn_id: &serde_json::Value,
+    user_id: &serde_json::Value,
+    projection_revision: &serde_json::Value,
+    image_index: &serde_json::Value,
+    max_turn_images: i64,
+) -> Result<(), String> {
+    let err = || "Invalid conversation Turn image request".to_owned();
+    let exact_i64 = |v: &serde_json::Value| -> Option<i64> {
+        match v {
+            serde_json::Value::Number(n) if !n.is_f64() => n.as_i64(),
+            _ => None,
+        }
+    };
+    let cid = conversation_id.as_str().ok_or_else(err)?;
+    let tid = turn_id.as_str().ok_or_else(err)?;
+    let uid = exact_i64(user_id).ok_or_else(err)?;
+    let rev = exact_i64(projection_revision).ok_or_else(err)?;
+    let idx = exact_i64(image_index).ok_or_else(err)?;
+    validate_turn_image_request(cid, tid, uid, rev, idx, max_turn_images)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +349,55 @@ mod tests {
         );
         assert!(turn_image_owner_scope(0, "conv").is_err());
         assert!(turn_image_owner_scope(1, "").is_err());
+    }
+
+    #[test]
+    fn validate_turn_image_request_value_rejects_bad_types_and_bounds() {
+        use serde_json::json;
+        assert!(validate_turn_image_request_value(
+            &json!("c1"),
+            &json!("t1"),
+            &json!(1),
+            &json!(1),
+            &json!(0),
+            8,
+        )
+        .is_ok());
+        assert!(validate_turn_image_request_value(
+            &json!("c1"),
+            &json!("t1"),
+            &json!(true),
+            &json!(1),
+            &json!(0),
+            8,
+        )
+        .is_err());
+        assert!(validate_turn_image_request_value(
+            &json!("c1"),
+            &json!("t1"),
+            &json!(1),
+            &json!(1.0),
+            &json!(0),
+            8,
+        )
+        .is_err());
+        assert!(validate_turn_image_request_value(
+            &json!("c1"),
+            &json!("t1"),
+            &json!(1),
+            &json!(9_223_372_036_854_775_808_u64),
+            &json!(0),
+            8,
+        )
+        .is_err());
+        assert!(validate_turn_image_request_value(
+            &json!("c1"),
+            &json!("t1"),
+            &json!(1),
+            &json!(1),
+            &json!(8),
+            8,
+        )
+        .is_err());
     }
 }

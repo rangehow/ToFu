@@ -2311,13 +2311,13 @@ async fn devices_routes_cover_all_six_endpoints_validation_isolation_and_live_po
         assert!(has_owner, "missing explicit owner on {}", q.operation);
     }
 
-    // Proxying POST /api/desktop/poll activates the live-presence window so
-    // /devices/permissions, /desktop/nodes, and /desktop/devices fall through cleanly!
+    // Desktop poll and the live device reads are native even when a bridge
+    // secret is present: the Rust host owns the route, not the Python proxy.
     store.clear_queries();
     let h_bridge = [("X-Bridge-Secret", "tofu_bridge_o1")];
     let poll = send_http(host.addr, "POST", "/api/desktop/poll", &h_bridge, b"{}").await;
     assert_eq!(poll.status, 200);
-    assert_eq!(poll.json()["proxied"], true);
+    assert!(poll.json().get("proxied").is_none());
     for live_ep in [
         "/api/v4/devices/permissions",
         "/api/v4/desktop/nodes",
@@ -2325,10 +2325,9 @@ async fn devices_routes_cover_all_six_endpoints_validation_isolation_and_live_po
     ] {
         let r = send_http(host.addr, "GET", live_ep, &h1, &[]).await;
         assert_eq!(r.status, 200);
-        assert_eq!(
-            r.json()["proxied"],
-            true,
-            "{live_ep} should proxy during live poll"
+        assert!(
+            r.json().get("proxied").is_none(),
+            "{live_ep} must stay native during a live poll"
         );
     }
     // /devices/defaults, /desktop/device-waits, and /desktop/client-diag STILL serve natively!
@@ -2338,5 +2337,5 @@ async fn devices_routes_cover_all_six_endpoints_validation_isolation_and_live_po
             .json()["data"]["defaults"]["computer"],
         "node-1"
     );
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 4);
+    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 }

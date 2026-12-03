@@ -16,10 +16,7 @@ from __future__ import annotations
 
 import atexit
 import hashlib
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX platforms
-    fcntl = None  # type: ignore[assignment]
+import itertools
 import json
 import math
 import os
@@ -31,6 +28,11 @@ import tempfile
 import threading
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
+
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -38,25 +40,35 @@ logger = get_logger(__name__)
 _MOD_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _MOD_DIR.parent.parent
 _RUST_DIR = _REPO_ROOT / "packages" / "tofu-model-routing"
-_BIN_NAME = (
-    "tofu-model-routing-cli.exe"
-    if sys.platform == "win32"
-    else "tofu-model-routing-cli"
-)
+_BIN_NAME = "tofu-model-routing-cli.exe" if sys.platform == "win32" else "tofu-model-routing-cli"
 
 _lock = threading.Lock()
 _explicit_bin: str = ""
 _cached_auto_bin: str = ""
 _daemon_bin: str = ""
+_daemon_pid: int = 0
 _daemon_proc: subprocess.Popen | None = None
 _daemon_generation: int = 0
-_next_req_id: int = 0
+_req_ids = itertools.count(1)
 _pending_drops: list[tuple[str, int, int]] = []
 
 
 def queue_drop(op: str, handle: int, gen: int) -> None:
     """Enqueue a Rust handle drop safely from GC finalizers without acquiring `_lock`."""
     _pending_drops.append((op, handle, gen))
+
+
+def _reset_after_fork() -> None:
+    global _lock, _daemon_proc, _daemon_bin, _daemon_pid
+    _lock = threading.Lock()
+    _daemon_proc = None
+    _daemon_bin = ""
+    _daemon_pid = 0
+    _pending_drops.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def _is_exec(path: Path) -> bool:
@@ -76,22 +88,22 @@ def _is_fresh(path: Path, sources_mtime: float) -> bool:
 
 def _rust_sources_mtime() -> float:
     latest = 0.0
-    for candidate in (_RUST_DIR / 'Cargo.toml', _RUST_DIR / 'Cargo.lock'):
+    for candidate in (_RUST_DIR / "Cargo.toml", _RUST_DIR / "Cargo.lock"):
         if candidate.is_file():
             latest = max(latest, candidate.stat().st_mtime)
-    src_dir = _RUST_DIR / 'src'
+    src_dir = _RUST_DIR / "src"
     if src_dir.is_dir():
-        for path in src_dir.rglob('*.rs'):
+        for path in src_dir.rglob("*.rs"):
             latest = max(latest, path.stat().st_mtime)
     return latest
 
 
 def _find_fresh_cached_binary(cache_dir: Path, sources_mtime: float) -> str:
-    for profile in ('release', 'debug'):
+    for profile in ("release", "debug"):
         candidate = cache_dir / profile / _BIN_NAME
         if _is_fresh(candidate, sources_mtime):
             return str(candidate)
-    return ''
+    return ""
 
 
 def set_cli_bin(path: str | os.PathLike[str] | None) -> None:
@@ -114,20 +126,20 @@ def _auto_build_cli() -> str:
     if _cached_auto_bin:
         if _is_fresh(Path(_cached_auto_bin), sources_mtime):
             return _cached_auto_bin
-        _cached_auto_bin = ''
-    cargo = shutil.which('cargo')
-    if not cargo or not (_RUST_DIR / 'Cargo.toml').is_file():
-        return ''
-    repo_hash = hashlib.sha256(str(_RUST_DIR).encode('utf-8')).hexdigest()[:12]
-    cache_dir = Path(tempfile.gettempdir()) / f'tofu-model-routing-cli-rust-cache-{repo_hash}'
+        _cached_auto_bin = ""
+    cargo = shutil.which("cargo")
+    if not cargo or not (_RUST_DIR / "Cargo.toml").is_file():
+        return ""
+    repo_hash = hashlib.sha256(str(_RUST_DIR).encode("utf-8")).hexdigest()[:12]
+    cache_dir = Path(tempfile.gettempdir()) / f"tofu-model-routing-cli-rust-cache-{repo_hash}"
     fresh = _find_fresh_cached_binary(cache_dir, sources_mtime)
     if fresh:
         _cached_auto_bin = fresh
         return _cached_auto_bin
     cache_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = cache_dir / '.tofu-model-routing-cli-build.lock'
-    debug_candidate = cache_dir / 'debug' / _BIN_NAME
-    with lock_path.open('a+', encoding='utf-8') as lock_file:
+    lock_path = cache_dir / ".tofu-model-routing-cli-build.lock"
+    debug_candidate = cache_dir / "debug" / _BIN_NAME
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
         if fcntl is not None:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
@@ -137,15 +149,8 @@ def _auto_build_cli() -> str:
                 return _cached_auto_bin
             proc = subprocess.run(
                 [
-                    cargo,
-                    'build',
-                    '--locked',
-                    '--offline',
-                    '--no-default-features',
-                    '--target-dir',
-                    str(cache_dir),
-                    '--bin',
-                    'tofu-model-routing-cli',
+                    cargo, "build", "--locked", "--offline", "--no-default-features",
+                    "--target-dir", str(cache_dir), "--bin", "tofu-model-routing-cli",
                 ],
                 cwd=str(_RUST_DIR),
                 capture_output=True,
@@ -155,7 +160,7 @@ def _auto_build_cli() -> str:
             if proc.returncode == 0 and _is_exec(debug_candidate):
                 _cached_auto_bin = str(debug_candidate)
                 return _cached_auto_bin
-            return ''
+            return ""
         finally:
             if fcntl is not None:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
@@ -168,42 +173,41 @@ def resolve_cli_bin() -> str:
         if _is_exec(p):
             return str(p)
         raise RuntimeError(
-            f'Explicit tofu-model-routing-cli binary is not executable: {_explicit_bin!r}'
+            f"Explicit tofu-model-routing-cli binary is not executable: {_explicit_bin!r}"
         )
     sources_mtime = _rust_sources_mtime()
-    on_path = shutil.which('tofu-model-routing-cli')
+    on_path = shutil.which("tofu-model-routing-cli")
     if on_path and _is_fresh(Path(on_path), sources_mtime):
         return on_path
-    bundled = _MOD_DIR / '_bin' / _BIN_NAME
+    bundled = _MOD_DIR / "_bin" / _BIN_NAME
     for candidate in (
         bundled,
-        _RUST_DIR / 'target' / 'release' / _BIN_NAME,
-        _RUST_DIR / 'target' / 'debug' / _BIN_NAME,
-        _REPO_ROOT / 'target' / 'release' / _BIN_NAME,
-        _REPO_ROOT / 'target' / 'debug' / _BIN_NAME,
+        _RUST_DIR / "target" / "release" / _BIN_NAME,
+        _RUST_DIR / "target" / "debug" / _BIN_NAME,
+        _REPO_ROOT / "target" / "release" / _BIN_NAME,
+        _REPO_ROOT / "target" / "debug" / _BIN_NAME,
     ):
         if _is_fresh(candidate, sources_mtime):
             return str(candidate)
     built = _auto_build_cli()
     if built:
         return built
-    if shutil.which('cargo') is None:
+    if shutil.which("cargo") is None:
         if on_path and _is_exec(Path(on_path)):
             return on_path
         if _is_exec(bundled):
             return str(bundled)
     raise RuntimeError(
-        'Rust tofu-model-routing-cli binary not found on PATH or in '
-        'packages/tofu-model-routing/target'
+        "Rust tofu-model-routing-cli binary not found on PATH or in "
+        "packages/tofu-model-routing/target"
     )
 
 
 def _close_daemon_locked() -> None:
-    global _daemon_proc, _daemon_bin
-    proc = _daemon_proc
-    _daemon_proc = None
-    _daemon_bin = ""
-    if proc is not None:
+    global _daemon_proc, _daemon_bin, _daemon_pid
+    proc, old_pid = _daemon_proc, _daemon_pid
+    _daemon_proc, _daemon_bin, _daemon_pid = None, "", 0
+    if proc is not None and old_pid == os.getpid():
         try:
             if proc.stdin:
                 proc.stdin.close()
@@ -222,10 +226,12 @@ def _shutdown_daemon() -> None:
 
 
 def _ensure_daemon_locked() -> subprocess.Popen:
-    global _daemon_proc, _daemon_bin, _daemon_generation
+    global _daemon_proc, _daemon_bin, _daemon_pid, _daemon_generation
     binary = resolve_cli_bin()
+    pid = os.getpid()
     if (
         _daemon_proc is not None
+        and _daemon_pid == pid
         and _daemon_proc.poll() is None
         and _daemon_bin == binary
     ):
@@ -241,6 +247,7 @@ def _ensure_daemon_locked() -> subprocess.Popen:
         bufsize=1,
     )
     _daemon_bin = binary
+    _daemon_pid = pid
     _daemon_generation += 1
     return _daemon_proc
 
@@ -251,7 +258,8 @@ def _sanitize_nonstandard(value: Any) -> Any:
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
-            return {"__tofu_nonfinite__": "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")}
+            tag = "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")
+            return {"__tofu_nonfinite__": tag}
         return value
     if isinstance(value, list):
         return [_sanitize_nonstandard(item) for item in value]
@@ -281,14 +289,18 @@ def _dumps_request(req_id: int, op: str, payload: dict[str, Any]) -> str:
             ensure_ascii=False,
             allow_nan=False,
         )
-    # Fail fast on lone surrogates before writing to the UTF-8 pipe.
     line.encode("utf-8")
     return line
 
 
 def _raise_rpc_error(op: str, resp: dict[str, Any]) -> None:
     message = str(resp.get("error") or f"Rust op {op} failed")
-    if resp.get("error_type") == "ModelRoutingError":
+    err_type = resp.get("error_type")
+    if err_type == "NativeRouteError":
+        from lib.model_routing.native_route import NativeRouteError
+
+        raise NativeRouteError(str(resp.get("kind") or "native_route_unavailable"))
+    if err_type == "ModelRoutingError":
         from lib.model_routing.domain import ModelRoutingError
 
         raise ModelRoutingError(
@@ -300,40 +312,38 @@ def _raise_rpc_error(op: str, resp: dict[str, Any]) -> None:
     raise ValueError(message)
 
 
-def _drain_pending_drops_locked(proc: subprocess.Popen) -> None:
-    global _next_req_id
+def _prepare_pending_drops() -> list[tuple[int, str]]:
+    """Pop and pre-serialize pending handle drops outside `_lock`."""
     if not _pending_drops:
-        return
-    # Pop a batch atomically without holding any extra lock.
+        return []
     batch: list[tuple[str, int, int]] = []
     while _pending_drops:
         try:
             batch.append(_pending_drops.pop())
         except IndexError:
             break
-    assert proc.stdin is not None and proc.stdout is not None
-    for drop_op, handle, gen in batch:
-        if gen != _daemon_generation:
-            continue
-        _next_req_id += 1
-        line = _dumps_request(_next_req_id, drop_op, {"handle": handle})
-        proc.stdin.write(line + "\n")
-        proc.stdin.flush()
-        proc.stdout.readline()
+    return [
+        (gen, _dumps_request(next(_req_ids), drop_op, {"handle": handle}))
+        for drop_op, handle, gen in batch
+    ]
 
 
 def call(op: str, payload: dict[str, Any] | None = None) -> Any:
     """Execute one pure-Rust `tofu-model-routing-cli jsonl` operation."""
-    global _next_req_id
+    line = _dumps_request(next(_req_ids), op, {} if payload is None else payload)
+    drops = _prepare_pending_drops()
+    raw = ""
     with _lock:
-        _next_req_id += 1
-        req_id = _next_req_id
-        line = _dumps_request(req_id, op, payload if payload is not None else {})
         for attempt in range(2):
             proc = _ensure_daemon_locked()
             assert proc.stdin is not None and proc.stdout is not None
             try:
-                _drain_pending_drops_locked(proc)
+                for gen, drop_line in drops:
+                    if gen == _daemon_generation:
+                        proc.stdin.write(drop_line + "\n")
+                        proc.stdin.flush()
+                        proc.stdout.readline()
+                drops = []
                 proc.stdin.write(line + "\n")
                 proc.stdin.flush()
                 raw = proc.stdout.readline()
@@ -346,14 +356,14 @@ def call(op: str, payload: dict[str, Any] | None = None) -> Any:
                 _close_daemon_locked()
                 if attempt == 0:
                     continue
-                raise RuntimeError(
-                    f"tofu-model-routing-cli exited while executing op={op}"
-                )
-            resp = json.loads(raw)
-            if not resp.get("ok"):
-                _raise_rpc_error(op, resp)
-            return resp.get("result")
-    raise RuntimeError(f"tofu-model-routing-cli failed for op={op}")
+                raise RuntimeError(f"tofu-model-routing-cli exited while executing op={op}")
+            break
+    if not raw:
+        raise RuntimeError(f"tofu-model-routing-cli failed for op={op}")
+    resp = json.loads(raw)
+    if not resp.get("ok"):
+        _raise_rpc_error(op, resp)
+    return resp.get("result")
 
 
 _COLLECTION_ID_KEYS: dict[str, tuple[str, ...]] = {
@@ -377,21 +387,22 @@ def sync_document_in_place(target: dict[str, Any], updated: dict[str, Any]) -> N
         id_keys = _COLLECTION_ID_KEYS.get(key)
         old_val = target.get(key)
         if id_keys is not None and isinstance(old_val, list) and isinstance(new_val, list):
-            by_id: dict[tuple[Any, ...], dict[str, Any]] = {}
-            for row in old_val:
-                if isinstance(row, dict) and all(k in row for k in id_keys):
-                    by_id[tuple(row[k] for k in id_keys)] = row
-            merged_list: list[Any] = []
+            by_id = {
+                tuple(row[k] for k in id_keys): row
+                for row in old_val
+                if isinstance(row, dict) and all(k in row for k in id_keys)
+            }
+            merged: list[Any] = []
             for row in new_val:
                 if isinstance(row, dict) and all(k in row for k in id_keys):
                     existing = by_id.pop(tuple(row[k] for k in id_keys), None)
                     if existing is not None:
                         existing.clear()
                         existing.update(row)
-                        merged_list.append(existing)
+                        merged.append(existing)
                         continue
-                merged_list.append(row)
-            old_val[:] = merged_list
+                merged.append(row)
+            old_val[:] = merged
         else:
             target[key] = new_val
 

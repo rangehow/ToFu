@@ -40,14 +40,10 @@ OWNER = '7'
 def _one_online_device():
     """The Home places every call on a device first (lib.desktop.routing)."""
     from lib.desktop import bridge
-    with bridge.command_queue_lock:
-        saved = dict(bridge._agents)
-        bridge._agents.clear()
+    bridge.reset_state()
     bridge.register_agent('parity-node', {'name': 'parity'}, user_id=OWNER)
     yield
-    with bridge.command_queue_lock:
-        bridge._agents.clear()
-        bridge._agents.update(saved)
+    bridge.reset_state()
 
 
 def _capture_enqueued_cmd_type(monkeypatch, fn_name):

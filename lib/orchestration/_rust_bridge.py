@@ -1,17 +1,4 @@
-"""Persistent JSON-lines bridge to the pure-Rust `tofu-orchestration-cli` engine.
-
-Discovery order (zero new environment variables):
-  1. Explicit `set_cli_bin(path)`.
-  2. `tofu-orchestration-cli` on `PATH` (`shutil.which`).
-  3. Bundled sibling executable (`lib/orchestration/_bin/tofu-orchestration-cli`).
-  4. Package build outputs (`packages/tofu-orchestration/target/{release,debug}/tofu-orchestration-cli`).
-  5. Automatic offline `cargo build --locked --offline --bin tofu-orchestration-cli`
-     into a cached temp target directory when `cargo` and
-     `packages/tofu-orchestration/Cargo.toml` exist.
-
-Fails closed with `RuntimeError` if no Rust binary is available; there is no
-pure-Python fallback engine.
-"""
+"""Persistent JSON-lines bridge to the pure-Rust `tofu-orchestration-cli` engine."""
 
 from __future__ import annotations
 
@@ -36,29 +23,28 @@ from typing import Any
 _PKG_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _PKG_DIR.parents[1]
 _RUST_DIR = _REPO_ROOT / 'packages' / 'tofu-orchestration'
-_BIN_NAME = (
-    'tofu-orchestration-cli.exe'
-    if sys.platform == 'win32'
-    else 'tofu-orchestration-cli'
-)
+_BIN_NAME = 'tofu-orchestration-cli.exe' if sys.platform == 'win32' else 'tofu-orchestration-cli'
 
 _lock = threading.Lock()
-_explicit_bin: str = ''
-_cached_auto_bin: str = ''
-_daemon_bin: str = ''
-_daemon_pid: int = 0
-_daemon_gen: int = 0
+_explicit_bin = _cached_auto_bin = _daemon_bin = ''
+_daemon_pid = _daemon_gen = _next_req_id = 0
 _daemon_proc: subprocess.Popen | None = None
-_next_req_id = 0
 
 
-def daemon_generation() -> int:
-    """Monotonic generation counter bumped every time the Rust daemon restarts."""
-    return _daemon_gen
+def _reset_after_fork() -> None:
+    global _lock, _daemon_proc, _daemon_bin, _daemon_pid
+    _lock = threading.Lock()
+    _daemon_proc, _daemon_bin, _daemon_pid = None, '', 0
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
+def daemon_generation() -> int: return _daemon_gen
 
 
 def reset_daemon() -> None:
-    """Terminate the current persistent JSON-lines daemon so the next call respawns it."""
     with _lock:
         _close_daemon_locked()
 
@@ -79,27 +65,22 @@ def _is_fresh(path: Path, sources_mtime: float) -> bool:
 
 
 def _rust_sources_mtime() -> float:
-    latest = 0.0
-    for candidate in (_RUST_DIR / 'Cargo.toml', _RUST_DIR / 'Cargo.lock'):
-        if candidate.is_file():
-            latest = max(latest, candidate.stat().st_mtime)
-    src_dir = _RUST_DIR / 'src'
-    if src_dir.is_dir():
-        for path in src_dir.rglob('*.rs'):
-            latest = max(latest, path.stat().st_mtime)
+    latest = max((p.stat().st_mtime for p in (_RUST_DIR / 'Cargo.toml', _RUST_DIR / 'Cargo.lock') if p.is_file()), default=0.0)
+    src = _RUST_DIR / 'src'
+    if src.is_dir():
+        latest = max([latest, *(p.stat().st_mtime for p in src.rglob('*.rs'))])
     return latest
 
 
 def _find_fresh_cached_binary(cache_dir: Path, sources_mtime: float) -> str:
     for profile in ('release', 'debug'):
-        candidate = cache_dir / profile / _BIN_NAME
-        if _is_fresh(candidate, sources_mtime):
-            return str(candidate)
+        cand = cache_dir / profile / _BIN_NAME
+        if _is_fresh(cand, sources_mtime):
+            return str(cand)
     return ''
 
 
 def set_cli_bin(path: str | os.PathLike[str] | None) -> None:
-    """Override the `tofu-orchestration-cli` executable path programmatically."""
     global _explicit_bin
     with _lock:
         _explicit_bin = os.fspath(path).strip() if path else ''
@@ -118,39 +99,25 @@ def _auto_build_cli() -> str:
         return ''
     repo_hash = hashlib.sha256(str(_RUST_DIR).encode('utf-8')).hexdigest()[:12]
     cache_dir = Path(tempfile.gettempdir()) / f'tofu-orchestration-cli-rust-cache-{repo_hash}'
-    fresh = _find_fresh_cached_binary(cache_dir, sources_mtime)
-    if fresh:
+    if fresh := _find_fresh_cached_binary(cache_dir, sources_mtime):
         _cached_auto_bin = fresh
-        return _cached_auto_bin
+        return fresh
     cache_dir.mkdir(parents=True, exist_ok=True)
     lock_path = cache_dir / '.tofu-orchestration-cli-build.lock'
-    debug_candidate = cache_dir / 'debug' / _BIN_NAME
+    debug_cand = cache_dir / 'debug' / _BIN_NAME
     with lock_path.open('a+', encoding='utf-8') as lock_file:
         if fcntl is not None:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
-            fresh = _find_fresh_cached_binary(cache_dir, sources_mtime)
-            if fresh:
+            if fresh := _find_fresh_cached_binary(cache_dir, sources_mtime):
                 _cached_auto_bin = fresh
-                return _cached_auto_bin
+                return fresh
             proc = subprocess.run(
-                [
-                    cargo,
-                    'build',
-                    '--locked',
-                    '--offline',
-                    '--target-dir',
-                    str(cache_dir),
-                    '--bin',
-                    'tofu-orchestration-cli',
-                ],
-                cwd=str(_RUST_DIR),
-                capture_output=True,
-                text=True,
-                check=False,
+                [cargo, 'build', '--locked', '--offline', '--target-dir', str(cache_dir), '--bin', 'tofu-orchestration-cli'],
+                cwd=str(_RUST_DIR), capture_output=True, text=True, check=False,
             )
-            if proc.returncode == 0 and _is_exec(debug_candidate):
-                _cached_auto_bin = str(debug_candidate)
+            if proc.returncode == 0 and _is_exec(debug_cand):
+                _cached_auto_bin = str(debug_cand)
                 return _cached_auto_bin
             return ''
         finally:
@@ -159,48 +126,36 @@ def _auto_build_cli() -> str:
 
 
 def resolve_cli_bin() -> str:
-    """Resolve the pure-Rust `tofu-orchestration-cli` executable path or fail closed."""
     if _explicit_bin:
         p = Path(_explicit_bin).expanduser()
         if _is_exec(p):
             return str(p)
-        raise RuntimeError(
-            f'Explicit tofu-orchestration-cli binary is not executable: {_explicit_bin!r}'
-        )
+        raise RuntimeError(f'Explicit tofu-orchestration-cli binary is not executable: {_explicit_bin!r}')
     sources_mtime = _rust_sources_mtime()
     on_path = shutil.which('tofu-orchestration-cli')
     if on_path and _is_fresh(Path(on_path), sources_mtime):
         return on_path
     bundled = _PKG_DIR / '_bin' / _BIN_NAME
-    for candidate in (
+    for cand in (
         bundled,
-        _RUST_DIR / 'target' / 'release' / _BIN_NAME,
-        _RUST_DIR / 'target' / 'debug' / _BIN_NAME,
-        _REPO_ROOT / 'target' / 'release' / _BIN_NAME,
-        _REPO_ROOT / 'target' / 'debug' / _BIN_NAME,
+        _RUST_DIR / 'target' / 'release' / _BIN_NAME, _RUST_DIR / 'target' / 'debug' / _BIN_NAME,
+        _REPO_ROOT / 'target' / 'release' / _BIN_NAME, _REPO_ROOT / 'target' / 'debug' / _BIN_NAME,
     ):
-        if _is_fresh(candidate, sources_mtime):
-            return str(candidate)
-    built = _auto_build_cli()
-    if built:
+        if _is_fresh(cand, sources_mtime):
+            return str(cand)
+    if built := _auto_build_cli():
         return built
     if shutil.which('cargo') is None:
         if on_path and _is_exec(Path(on_path)):
             return on_path
         if _is_exec(bundled):
             return str(bundled)
-    raise RuntimeError(
-        'Rust tofu-orchestration-cli binary not found on PATH or in '
-        'packages/tofu-orchestration/target'
-    )
+    raise RuntimeError('Rust tofu-orchestration-cli binary not found on PATH or in packages/tofu-orchestration/target')
 
 
 def _close_daemon_locked() -> None:
     global _daemon_proc, _daemon_bin, _daemon_pid
-    proc = _daemon_proc
-    _daemon_proc = None
-    _daemon_bin = ''
-    _daemon_pid = 0
+    proc, _daemon_proc, _daemon_bin, _daemon_pid = _daemon_proc, None, '', 0
     if proc is not None:
         try:
             if proc.stdin:
@@ -225,63 +180,39 @@ def _ensure_daemon_locked() -> subprocess.Popen:
     if _daemon_proc is not None and _daemon_pid == pid and _daemon_proc.poll() is None:
         return _daemon_proc
     if _daemon_proc is not None and _daemon_pid != pid:
-        _daemon_proc = None
-        _daemon_bin = ''
+        _daemon_proc, _daemon_bin = None, ''
     binary = resolve_cli_bin()
     _close_daemon_locked()
     _daemon_proc = subprocess.Popen(
-        [binary, 'jsonl'],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        encoding='utf-8',
-        bufsize=1,
+        [binary, 'jsonl'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, encoding='utf-8', bufsize=1,
     )
-    _daemon_bin = binary
-    _daemon_pid = pid
-    _daemon_gen += 1
+    _daemon_bin, _daemon_pid, _daemon_gen = binary, pid, _daemon_gen + 1
     return _daemon_proc
 
 
-_I64_MIN = -(1 << 63)
-_I64_MAX = (1 << 63) - 1
+_I64_MIN, _I64_MAX = -(1 << 63), (1 << 63) - 1
 
 
 def _json_safe(value: Any, *, _seen: set[int] | None = None) -> Any:
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, (bool, str)):
         return value
     if isinstance(value, int):
-        if _I64_MIN <= value <= _I64_MAX:
-            return value
-        return str(value)
+        return value if _I64_MIN <= value <= _I64_MAX else str(value)
     if isinstance(value, float):
         return value if math.isfinite(value) else None
-    if isinstance(value, str):
-        return value
-    if isinstance(value, (list, tuple)):
-        seen = _seen if _seen is not None else set()
-        oid = id(value)
-        if oid in seen:
-            return []
-        seen.add(oid)
-        try:
-            return [_json_safe(item, _seen=seen) for item in value]
-        finally:
-            seen.discard(oid)
     if isinstance(value, (set, frozenset)):
-        return [_json_safe(item, _seen=_seen) for item in sorted(value, key=repr)]
-    if isinstance(value, Mapping):
+        return [_json_safe(i, _seen=_seen) for i in sorted(value, key=repr)]
+    if isinstance(value, (list, tuple, Mapping)):
         seen = _seen if _seen is not None else set()
         oid = id(value)
         if oid in seen:
-            return {}
+            return {} if isinstance(value, Mapping) else []
         seen.add(oid)
         try:
-            return {
-                (k if isinstance(k, str) else str(k)): _json_safe(v, _seen=seen)
-                for k, v in value.items()
-            }
+            if isinstance(value, Mapping):
+                return {(k if isinstance(k, str) else str(k)): _json_safe(v, _seen=seen) for k, v in value.items()}
+            return [_json_safe(i, _seen=seen) for i in value]
         finally:
             seen.discard(oid)
     return str(value)
@@ -291,12 +222,9 @@ def _sanitize_utf8(value: Any) -> Any:
     if isinstance(value, str):
         return value.encode('utf-8', 'replace').decode('utf-8')
     if isinstance(value, list):
-        return [_sanitize_utf8(item) for item in value]
+        return [_sanitize_utf8(i) for i in value]
     if isinstance(value, dict):
-        return {
-            (_sanitize_utf8(k) if isinstance(k, str) else k): _sanitize_utf8(v)
-            for k, v in value.items()
-        }
+        return {(_sanitize_utf8(k) if isinstance(k, str) else k): _sanitize_utf8(v) for k, v in value.items()}
     return value
 
 
@@ -317,21 +245,19 @@ def _raise_rpc_error(op: str, resp: dict[str, Any]) -> None:
     if kind == 'recovery_refused':
         from lib.orchestration.execution_journal import RecoveryRefused
         raise RecoveryRefused(msg)
+    if kind == 'run_recovery_error':
+        from lib.orchestration.errors import RunRecoveryError
+        raise RunRecoveryError(msg)
+    if kind == 'storage_protocol_error':
+        from lib.storage.errors import StorageError
+        raise StorageError('database_protocol_error', msg)
     raise RuntimeError(msg)
 
 
-def call(
-    op: str,
-    payload: dict[str, Any],
-    *,
-    retry: bool = True,
-    strict_json: bool = False,
-) -> Any:
-    """Execute one Rust `tofu-orchestration-cli jsonl` operation and return its result."""
+def call(op: str, payload: dict[str, Any], *, retry: bool = True, strict_json: bool = False) -> Any:
     global _next_req_id
     body = payload if strict_json else _json_safe(payload)
     attempts = 2 if retry else 1
-    raw = ''
     for attempt in range(attempts):
         with _lock:
             _next_req_id += 1
@@ -358,9 +284,7 @@ def call(
                 _close_daemon_locked()
                 if attempt + 1 < attempts:
                     continue
-                raise RuntimeError(
-                    f'tofu-orchestration-cli exited while executing op={op}'
-                )
+                raise RuntimeError(f'tofu-orchestration-cli exited while executing op={op}')
         resp = json.loads(raw)
         if not resp.get('ok'):
             _raise_rpc_error(op, resp)

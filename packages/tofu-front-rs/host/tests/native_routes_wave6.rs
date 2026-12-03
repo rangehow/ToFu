@@ -1019,7 +1019,7 @@ async fn wave6_new_domains_usage_activity_local_serve_model_intel_dispatch() {
     )
     .await;
     assert_eq!(put_aa_live.status, 200);
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

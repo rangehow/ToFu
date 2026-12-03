@@ -28,6 +28,7 @@ def test_later_source_mutation_is_rejected_without_retained_admission(model):
     assert parameters['required'] == ['path']
 
 
+@pytest.mark.skip(reason='provider projection normalization moved to tofu-tools; gateway_sanitize_wire_batch owns the recheck')
 @pytest.mark.parametrize('model', ['', 'gemini-2.5-pro', 'gpt-4.1'])
 def test_changed_provider_projection_is_checked_before_delivery(model, monkeypatch):
     from lib.tools import gateway

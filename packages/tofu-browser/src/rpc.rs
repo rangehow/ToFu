@@ -14,7 +14,7 @@ use crate::content_contract::{self, JsonReadSource, ReadTarget};
 use crate::cookie_capture;
 use crate::data_islands;
 use crate::devtools;
-use crate::dispatch;
+use crate::dispatch::{self, StickyClientCache};
 use crate::display;
 use crate::download_target;
 use crate::element_receipt;
@@ -25,12 +25,13 @@ use crate::handlers;
 use crate::log_safety;
 use crate::media;
 use crate::network_evidence;
+use crate::page;
 use crate::presentation;
 use crate::preview;
 use crate::protocol;
 use crate::read_pipeline;
 use crate::research;
-use crate::resolve;
+use crate::resolve::{self, WorkTabCache};
 use crate::site_observations;
 use crate::stateful_ops::{self, PollAdmissionInstance, SitePacingState};
 use crate::tab_titles::TabTitleCache;
@@ -45,6 +46,8 @@ pub struct RpcState {
     pub fallback_tracker: FallbackTracker,
     pub tab_titles: TabTitleCache,
     pub site_pacing: SitePacingState,
+    pub work_tabs: WorkTabCache,
+    pub sticky_clients: StickyClientCache,
 }
 
 impl RpcState {
@@ -56,6 +59,8 @@ impl RpcState {
             fallback_tracker: FallbackTracker::new(),
             tab_titles: TabTitleCache::new(),
             site_pacing: SitePacingState::new(),
+            work_tabs: WorkTabCache::new(),
+            sticky_clients: StickyClientCache::new(),
         }
     }
 
@@ -310,6 +315,12 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             payload.get("tabs").unwrap_or(&Value::Null),
             payload.get("tab_id"),
         ))),
+        "access_devtools_source_url" => Ok(
+            match access::devtools_source_url(s(payload, "fn_name"), payload.get("fn_args")) {
+                Some(u) => Value::String(u),
+                None => Value::Null,
+            },
+        ),
         "site_scope_check" => {
             access::check_site_scope(
                 s(payload, "url"),
@@ -428,6 +439,12 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
                 value_slice(payload, "accepted_items"),
                 &allowed_map,
             ))
+        }
+        "ne_project_business_records" => {
+            Ok(Value::Array(network_evidence::project_business_records(
+                payload.get("receipt").unwrap_or(&Value::Null),
+                payload.get("limit"),
+            )))
         }
 
         // ── Content extraction & rendering ────────────────────────────────────
@@ -603,6 +620,25 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             s(payload, "owner"),
         ))),
         "advanced_tool_definitions" => Ok(advanced::advanced_tool_definitions()),
+        "advanced_validate_upload_size" => Ok(
+            match advanced::validate_upload_size(
+                s(payload, "basename"),
+                i64_val(payload, "size", 0),
+            ) {
+                Some(msg) => Value::String(msg),
+                None => Value::Null,
+            },
+        ),
+        "advanced_classify_tag_results" => Ok(Value::Object(advanced::classify_tag_results(
+            value_slice(payload, "tag_targets"),
+            payload.get("tag_page").unwrap_or(&Value::Null),
+            opt_s(payload, "tag_error"),
+        ))),
+        "advanced_fill_failure" => Ok(advanced::fill_failure(
+            s(payload, "shape"),
+            usize_val(payload, "total", 0),
+            payload.get("elapsed_ms").and_then(Value::as_f64),
+        )),
 
         // ── File transfer state machine & helpers ─────────────────────────────
         "ft_positive_owner" => Ok(Value::String(file_transfer::positive_owner(s(
@@ -651,6 +687,25 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             )?;
             Ok(Value::Bool(true))
         }
+        "ft_prepare_server_stage" => file_transfer::prepare_server_stage(
+            s(payload, "owner_user_id"),
+            s(payload, "source_url"),
+            i64_val(payload, "size_bytes", 0),
+            s(payload, "content_type"),
+            s(payload, "suggested_filename"),
+            opt_s(payload, "guessed_ext_override"),
+        ),
+        "ft_prepare_fetch_file" => file_transfer::prepare_fetch_file(
+            s(payload, "owner_user_id"),
+            s(payload, "client_id"),
+            s(payload, "url"),
+            i64_val(payload, "timeout", 35),
+        ),
+        "ft_build_fetch_file_params" => Ok(file_transfer::build_fetch_file_params(
+            s(payload, "source"),
+            payload.get("transfer").unwrap_or(&Value::Null),
+            i64_val(payload, "timeout_ms", 25_000),
+        )),
         "ft_store_create" => {
             let ttl = i64_val(payload, "ttl_seconds", file_transfer::TRANSFER_TTL_SECONDS);
             let handle = state.alloc_handle();
@@ -880,6 +935,12 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
                 opt_s(payload, "error"),
             )?))
         }
+        "download_stage_error" => Err(download_target::download_stage_error(
+            s(payload, "stage"),
+            s(payload, "query"),
+            s(payload, "note"),
+            &string_vec(payload, "candidates"),
+        )),
 
         // ── Fetch helpers & fallback tracker ──────────────────────────────────
         "fetch_document_http" => {
@@ -912,6 +973,14 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             i64_val(payload, "navigation_timeout_ms", 20_000),
             payload.get("transfer"),
         )),
+        "fetch_is_completed_transfer" => Ok(Value::Bool(fetch::is_completed_transfer(
+            payload.get("transfer"),
+            payload.get("result").unwrap_or(&Value::Null),
+        ))),
+        "fetch_classify_content_outcome" => Ok(fetch::classify_content_outcome(
+            payload.get("result").unwrap_or(&Value::Null),
+            payload.get("content").unwrap_or(&Value::Null),
+        )),
 
         // ── Cookie capture ────────────────────────────────────────────────────
         "cookie_looks_like_login_wall" => Ok(Value::Bool(cookie_capture::looks_like_login_wall(
@@ -925,6 +994,15 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
         ))),
         "cookie_filter_rows" => Ok(Value::Array(cookie_capture::filter_cookie_rows(
             payload.get("result").unwrap_or(&Value::Null),
+        ))),
+        "cookie_is_cooldown_active" => Ok(Value::Bool(cookie_capture::is_cooldown_active(
+            payload.get("last_attempt").and_then(Value::as_f64),
+            f64_val(payload, "now", 0.0),
+            f64_val(payload, "cooldown_s", 900.0),
+        ))),
+        "cookie_is_auth_source_fresh" => Ok(Value::Bool(cookie_capture::is_auth_source_fresh(
+            payload.get("updated_at").and_then(Value::as_f64),
+            f64_val(payload, "now", 0.0),
         ))),
 
         // ── Preview ───────────────────────────────────────────────────────────
@@ -956,6 +1034,45 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
                 Err(msg) => Ok(json!({ "ok": false, "error": msg })),
             }
         }
+        "preview_policy_refusal_spec" => Ok(preview::policy_refusal_spec(s(payload, "message"))),
+        "preview_check_operator_bans" => Ok(Value::Bool(preview::check_operator_bans(
+            &string_vec(payload, "persisted"),
+            &string_vec(payload, "prior"),
+            bool_val(payload, "host_valid", false),
+            &string_vec(payload, "host"),
+            bool_val(payload, "scoped_valid", false),
+            &string_vec(payload, "scoped"),
+        )?)),
+        "preview_validate_input" => Ok(preview::validate_preview_input(
+            bool_val(payload, "has_path", false),
+            bool_val(payload, "has_url", false),
+            bool_val(payload, "has_project", false),
+            opt_s(payload, "url"),
+            i64_val(payload, "width", 1280),
+            i64_val(payload, "height", 800),
+            bool_val(payload, "full_page", false),
+            i64_val(payload, "wait_ms", 1500),
+        )),
+        "preview_validate_file_target" => Ok(preview::validate_file_target(
+            s(payload, "path"),
+            s(payload, "root"),
+            s(payload, "abs_path"),
+            bool_val(payload, "is_file", false),
+            opt_s(payload, "sep").unwrap_or("/"),
+        )),
+        "preview_classify_virtual_request" => Ok(preview::classify_virtual_request(
+            s(payload, "url"),
+            s(payload, "method"),
+            opt_s(payload, "pinned_entry"),
+            bool_val(payload, "has_pinned_content", false),
+        )),
+        "preview_classify_outcome" => Ok(preview::classify_preview_outcome(
+            s(payload, "desc"),
+            payload.get("result").unwrap_or(&Value::Null),
+            bool_val(payload, "full_page", false),
+            i64_val(payload, "width", 1280),
+            i64_val(payload, "height", 800),
+        )),
 
         // ── Research ──────────────────────────────────────────────────────────
         "research_bounded_int" => Ok(json!(research::bounded_int(
@@ -996,6 +1113,16 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             s(payload, "pagination"),
             payload.get("prior_observation"),
             &string_vec(payload, "available_capabilities"),
+        )),
+        "research_prepare_inputs" => Ok(research::prepare_research_inputs(
+            payload.get("fn_args").unwrap_or(&Value::Null),
+            s(payload, "target_kind"),
+        )),
+        "research_finalize_evidence" => Ok(research::finalize_research_evidence(
+            payload.get("analysis").unwrap_or(&Value::Null),
+            payload.get("content_receipt").unwrap_or(&Value::Null),
+            bool_val(payload, "has_prior", false),
+            payload.get("elapsed_raw"),
         )),
 
         // ── Site observations ─────────────────────────────────────────────────
@@ -1115,6 +1242,10 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             payload,
             "owner_user_id",
         )))),
+        "dispatch_is_working_tab_tool" => Ok(Value::Bool(dispatch::is_working_tab_tool(s(
+            payload, "fn_name",
+        )))),
+        "dispatch_error_spec" => Ok(dispatch::dispatch_error_spec(s(payload, "kind"))),
 
         "resolve_normalize_route_key" => Ok(json!(resolve::normalize_route_key(value_slice(
             payload, "parts"
@@ -1155,6 +1286,15 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             opt_s(payload, "displayed_current"),
             opt_s(payload, "displayed_current_title"),
         )),
+        "resolve_extract_tab_snapshot" => Ok(resolve::extract_tab_snapshot(
+            payload.get("tabs").unwrap_or(&Value::Null),
+            i64_val(payload, "tab_id", 0),
+        )),
+        "resolve_format_auto_wait" => Ok(Value::String(resolve::format_auto_wait(
+            payload.get("result").unwrap_or(&Value::Null),
+            opt_s(payload, "error"),
+            i64_val(payload, "timeout_ms", 3000),
+        ))),
 
         "display_tab_label" => Ok(Value::String(display::tab_label(
             payload.get("tab_id"),
@@ -1313,6 +1453,84 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
                 total_count,
             )))
         }
+        "handlers_tab_gone_matches" => {
+            Ok(Value::Bool(handlers::tab_gone_matches(s(payload, "note"))))
+        }
+        "handlers_format_no_match" => Ok(Value::String(handlers::format_no_match(
+            s(payload, "kind"),
+            s(payload, "query"),
+            s(payload, "note"),
+            &string_vec(payload, "candidates"),
+            bool_val(payload, "add_no_auto_note", false),
+        ))),
+        "handlers_format_click" => Ok(Value::String(handlers::format_click_result(
+            payload.get("result").unwrap_or(&Value::Null),
+            s(payload, "selector"),
+            s(payload, "matched_note"),
+            s(payload, "wait_note"),
+            s(payload, "receipt"),
+            payload.get("presented").unwrap_or(&Value::Null),
+        ))),
+        "handlers_format_press" => Ok(Value::String(handlers::format_press_result(
+            payload.get("result").unwrap_or(&Value::Null),
+            s(payload, "keys"),
+            s(payload, "receipt"),
+        ))),
+        "handlers_format_select" => Ok(Value::String(handlers::format_select_result(
+            payload.get("result").unwrap_or(&Value::Null),
+            s(payload, "selector"),
+            s(payload, "receipt"),
+            payload.get("presented").unwrap_or(&Value::Null),
+        ))),
+        "handlers_error_spec" => Ok(handlers::handler_error_spec(s(payload, "kind"))),
+        "handlers_prepare_screenshot" => Ok(handlers::prepare_screenshot_request(
+            payload.get("fn_args").unwrap_or(&Value::Null),
+            i64_val(payload, "tab_id", 0),
+        )),
+        "handlers_build_screenshot_envelope" => Ok(handlers::build_screenshot_envelope(
+            payload.get("result").unwrap_or(&Value::Null),
+            s(payload, "compressed_url"),
+            s(payload, "fmt"),
+            usize_val(payload, "original_size", 0),
+            bool_val(payload, "compression_applied", false),
+        )),
+        "handlers_clip_utf16_title" => Ok(Value::String(handlers::clip_utf16_title(
+            s(payload, "title"),
+            usize_val(payload, "max_bytes", 480),
+        ))),
+        "handlers_format_target_miss" => Ok(Value::String(handlers::format_target_miss(
+            s(payload, "body"),
+            s(payload, "target_kind"),
+            s(payload, "target_query"),
+            usize_val(payload, "page_text_len", 0),
+            s(payload, "islands_report"),
+        ))),
+        "handlers_format_sparse_diagnostic" => {
+            Ok(Value::String(handlers::format_sparse_diagnostic(
+                s(payload, "body"),
+                s(payload, "summary"),
+                s(payload, "original_url"),
+                s(payload, "shown_url"),
+                usize_val(payload, "page_text_len", 0),
+                s(payload, "islands_report"),
+            )))
+        }
+
+        // ── High-level BrowserPage helpers ───────────────────────────────────
+        "page_validate_frame_state" => page::validate_frame_state(
+            payload.get("state").unwrap_or(&Value::Null),
+            i64_val(payload, "frame_id", -1),
+        ),
+        "page_pick_active_tab" => {
+            page::pick_active_tab(payload.get("tabs").unwrap_or(&Value::Null))
+        }
+        "page_validate_research_result" => {
+            page::validate_research_result(payload.get("result").unwrap_or(&Value::Null))
+        }
+        "page_build_command" => page::build_page_command(
+            s(payload, "method"),
+            payload.get("args").unwrap_or(&Value::Null),
+        ),
 
         // ── Adapters / Workflows / Site tool ──────────────────────────────────
         "adapter_validate_command" => {
@@ -1370,6 +1588,43 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             )?;
             Ok(Value::Bool(true))
         }
+        "site_tool_classify_action" => Ok(Value::String(
+            adapters_workflows::classify_site_tool_action(
+                payload.get("args").unwrap_or(&Value::Null),
+            )?
+            .to_owned(),
+        )),
+        "adapter_validate_shared_page" => {
+            adapters_workflows::validate_shared_page(
+                s(payload, "lease_owner"),
+                s(payload, "owner_user_id"),
+                s(payload, "lease_client"),
+                opt_s(payload, "client_id"),
+                s(payload, "access"),
+                s(payload, "session"),
+                s(payload, "window_mode"),
+            )?;
+            Ok(Value::Bool(true))
+        }
+        "workflow_validate_structure" => {
+            adapters_workflows::validate_workflow_structure(
+                payload.get("workflow").unwrap_or(&Value::Null),
+                payload.get("commands_meta").unwrap_or(&Value::Null),
+                s(payload, "adapter_id"),
+            )?;
+            Ok(Value::Bool(true))
+        }
+        "workflow_expand_foreach" => Ok(Value::Array(adapters_workflows::expand_workflow_foreach(
+            payload.get("step").unwrap_or(&Value::Null),
+            payload.get("previous").unwrap_or(&Value::Null),
+        )?)),
+        "workflow_build_receipt" => Ok(adapters_workflows::build_workflow_receipt(
+            value_slice(payload, "completed"),
+            payload.get("error"),
+            usize_val(payload, "requested_steps", 0),
+            payload.get("timings_summary").unwrap_or(&Value::Null),
+            i64_val(payload, "elapsed_ms", 0),
+        )),
 
         // ── Metrics / Poll admission / Site pacing / Queue registry & ban ─────
         "metrics_normalize_sample" => Ok(stateful_ops::normalize_timing_sample(
@@ -1511,6 +1766,234 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> Result<Va
             )
             .unwrap_or(Value::Null))
         }
+        "queue_normalize_route" => Ok(json!(stateful_ops::normalize_queue_route(
+            s(payload, "client_id"),
+            s(payload, "owner_user_id"),
+        )?)),
+        "queue_validate_positive_owner" => Ok(Value::String(
+            stateful_ops::validate_positive_owner(s(payload, "owner_user_id"))?,
+        )),
+        "queue_validate_wait_connected" => {
+            Ok(Value::String(stateful_ops::validate_wait_connected_args(
+                s(payload, "owner_user_id"),
+                payload.get("timeout").and_then(Value::as_f64),
+            )?))
+        }
+        "sessions_choose_client" => stateful_ops::sessions_choose_client(
+            value_slice(payload, "clients"),
+            opt_s(payload, "client_id"),
+        ),
+        "queue_validate_locked_out" => Ok(stateful_ops::validate_locked_out_entry(
+            s(payload, "client_id"),
+            s(payload, "owner_user_id"),
+            s(payload, "ext_version"),
+        )?
+        .unwrap_or(Value::Null)),
+        "queue_validate_incompatible" => Ok(stateful_ops::validate_incompatible_entry(
+            s(payload, "client_id"),
+            s(payload, "owner_user_id"),
+            s(payload, "ext_version"),
+            payload.get("protocol_version"),
+            s(payload, "reason"),
+        )?
+        .unwrap_or(Value::Null)),
+        "queue_has_retained_client" => {
+            let empty_map = Map::new();
+            let clients = payload
+                .get("clients")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty_map);
+            Ok(Value::Bool(stateful_ops::has_retained_client(
+                clients,
+                s(payload, "owner_user_id"),
+                f64_val(payload, "now", 0.0),
+                f64_val(payload, "retention_s", 300.0),
+            )))
+        }
+        "queue_is_extension_connected" => Ok(Value::Bool(stateful_ops::is_extension_connected(
+            payload.get("client_info"),
+            s(payload, "owner_user_id"),
+            f64_val(payload, "now", 0.0),
+        ))),
+        "queue_validate_tool_runtime" => stateful_ops::validate_tool_runtime(
+            s(payload, "owner_user_id"),
+            s(payload, "client_id"),
+            s(payload, "work_key"),
+        ),
+
+        // ---- Deep-cut Pass 1 ops ----
+        "resolve_work_tab_remember" => {
+            let parts: Vec<Value> = payload
+                .get("parts")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let key = resolve::normalize_route_key(&parts)?;
+            state.work_tabs.remember(
+                key,
+                i64_val(payload, "tab_id", 0),
+                f64_val(payload, "now", 0.0),
+                usize_val(payload, "capacity", 1024),
+            );
+            Ok(Value::Bool(true))
+        }
+        "resolve_work_tab_forget" => {
+            let parts: Vec<Value> = payload
+                .get("parts")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let key = resolve::normalize_route_key(&parts)?;
+            state.work_tabs.forget(&key, i64_val(payload, "tab_id", 0));
+            Ok(Value::Bool(true))
+        }
+        "resolve_work_tab_lookup" => {
+            let parts: Vec<Value> = payload
+                .get("parts")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let key = resolve::normalize_route_key(&parts)?;
+            Ok(state
+                .work_tabs
+                .lookup(
+                    &key,
+                    f64_val(payload, "now", 0.0),
+                    bool_val(payload, "touch_action", false),
+                )
+                .map(|id| json!(id))
+                .unwrap_or(Value::Null))
+        }
+        "resolve_work_tab_clear" => Ok(json!(state.work_tabs.clear())),
+        "dispatch_sticky_pick" => {
+            let owned = payload
+                .get("owned")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            Ok(Value::String(state.sticky_clients.pick(
+                s(payload, "owner_user_id"),
+                &owned,
+                usize_val(payload, "capacity", 1024),
+            )))
+        }
+        "dispatch_sticky_clear" => Ok(json!(state.sticky_clients.clear())),
+        "preview_prepare_render_plan" => Ok(preview::prepare_render_plan(
+            payload.get("payload").unwrap_or(&Value::Null),
+        )),
+        "preview_build_screenshot_envelope" => Ok(preview::build_screenshot_envelope(
+            usize_val(payload, "original_size", 0),
+            usize_val(payload, "compressed_size", 0),
+            bool_val(payload, "compression_applied", false),
+            bool_val(payload, "full_page", false),
+            i64_val(payload, "width", 1280),
+            i64_val(payload, "height", 800),
+            s(payload, "b64"),
+            s(payload, "report"),
+        )),
+        "advanced_format_menu_step_error" => {
+            let avail = payload
+                .get("avail")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice);
+            Ok(advanced::format_menu_step_error(
+                s(payload, "kind"),
+                s(payload, "label"),
+                s(payload, "detail"),
+                s(payload, "needle"),
+                avail,
+                payload.get("step").and_then(Value::as_i64),
+            ))
+        }
+        "advanced_format_menu_success" => Ok(advanced::format_menu_success(
+            opt_s(payload, "via"),
+            s(payload, "target"),
+            s(payload, "menu_item"),
+            opt_s(payload, "submenu_item"),
+            f64_val(payload, "elapsed_ms", 0.0),
+            payload.get("steps").and_then(Value::as_i64),
+        )),
+        "advanced_validate_fill_page_result" => Ok(advanced::validate_fill_page_result(
+            payload.get("page").unwrap_or(&Value::Null),
+            opt_s(payload, "error"),
+            usize_val(payload, "total", 0),
+        )
+        .unwrap_or(Value::Null)),
+        "page_prepare_run" => page::prepare_page_run(
+            s(payload, "command"),
+            payload.get("params").unwrap_or(&Value::Null),
+            payload.get("tab_id").and_then(Value::as_i64),
+            opt_s(payload, "access"),
+            bool_val(payload, "trusted_read", false),
+            s(payload, "current_url"),
+        ),
+        "page_validate_created_tab" => page::validate_created_tab(
+            payload.get("result").unwrap_or(&Value::Null),
+            s(payload, "fallback_url"),
+        ),
+        "ft_build_server_stage_receipt" => Ok(file_transfer::build_server_stage_receipt(
+            s(payload, "final_path"),
+            s(payload, "filename"),
+            s(payload, "content_type"),
+            usize_val(payload, "size_bytes", 0),
+            s(payload, "digest"),
+        )),
+
+        // ---- Deep-cut Pass 2 ops ----
+        "handlers_build_interact_command" => Ok(handlers::build_interact_command(
+            s(payload, "kind"),
+            payload.get("fn_args").unwrap_or(&Value::Null),
+            payload.get("tab_id").and_then(Value::as_i64),
+            s(payload, "selector"),
+            s(payload, "forward_target"),
+        )),
+        "handlers_format_type" => Ok(Value::String(handlers::format_type_result(
+            payload.get("result").unwrap_or(&Value::Null),
+            usize_val(payload, "value_len", 0),
+            s(payload, "selector"),
+            bool_val(payload, "clear_first", true),
+            s(payload, "matched_note"),
+            s(payload, "receipt"),
+        ))),
+        "handlers_format_navigate" => Ok(Value::String(handlers::format_navigate_result(
+            bool_val(payload, "is_create", false),
+            payload.get("tab_id").and_then(Value::as_i64),
+            payload.get("result").unwrap_or(&Value::Null),
+            s(payload, "dest"),
+        ))),
+        "queue_merge_poll_row" => {
+            let caps = payload
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            Ok(stateful_ops::queue_merge_poll_row(
+                payload.get("existing").filter(|v| !v.is_null()),
+                f64_val(payload, "now", 0.0),
+                s(payload, "owner"),
+                i64_val(payload, "protocol_version", 2),
+                &caps,
+                s(payload, "profile"),
+                i64_val(payload, "chrome_major", 0),
+                s(payload, "ext_version"),
+                payload.get("credit_hub_quota"),
+            ))
+        }
+        "queue_merge_recovery_row" => Ok(stateful_ops::queue_merge_recovery_row(
+            payload.get("existing").filter(|v| !v.is_null()),
+            f64_val(payload, "now", 0.0),
+            s(payload, "ext_version"),
+            i64_val(payload, "protocol_version", 0),
+            s(payload, "reason"),
+            bool_val(payload, "is_incompatible", false),
+        )),
+        "access_plan_tool_precheck" => access::plan_tool_access_precheck(
+            s(payload, "fn_name"),
+            payload.get("fn_args"),
+            s(payload, "owner_user_id"),
+            s(payload, "resolved_client"),
+            s(payload, "client_owner"),
+        ),
 
         _ => Err(BrowserError::value_error(format!(
             "Unknown tofu-browser RPC operation: {op}"

@@ -52,8 +52,8 @@ def test_export_element_failure_preserves_existing_file(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise RuntimeError('chart rendering failed')
 
-    monkeypatch.setattr(exporter, '_add_chart', fail)
-    with pytest.raises(ExportError, match='data.*chart rendering failed'):
+    monkeypatch.setattr(exporter, '_write_candidate', fail)
+    with pytest.raises(ExportError, match='chart rendering failed'):
         export_pptx(deck(tmp_path), str(output), embed_fonts=False)
     assert output.read_bytes() == b'previous user deliverable'
     assert list(tmp_path.glob('.tofu-pptx-*')) == []

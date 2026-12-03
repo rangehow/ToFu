@@ -1423,7 +1423,7 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
 
             let elem_res: Result<EmittedShape, String> = match etype {
                 "text" => {
-                    let [x, y, w, h] = bounds_from_el(el)?;
+                    let [x, y, w, h] = bounds_from_el(el).map_err(RpcError::runtime_error)?;
                     let base_name = if eid.is_empty() {
                         "text".to_string()
                     } else {
@@ -1458,7 +1458,7 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
                     })
                 }
                 "shape" => {
-                    let [x, y, w, h] = bounds_from_el(el)?;
+                    let [x, y, w, h] = bounds_from_el(el).map_err(RpcError::runtime_error)?;
                     let base_name = if eid.is_empty() {
                         "shape".to_string()
                     } else {
@@ -1489,7 +1489,8 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
                             .iter()
                             .map(|p| (p[0] * sx + x, p[1] * sy + y))
                             .collect();
-                        let xml = build_freeform_sp(spid, &name_ph, &scaled, true, el, theme)?;
+                        let xml = build_freeform_sp(spid, &name_ph, &scaled, true, el, theme)
+                            .map_err(RpcError::runtime_error)?;
                         Ok(EmittedShape {
                             element_id: eid.clone(),
                             spid,
@@ -1552,7 +1553,7 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
                     }
                 }
                 "line" => {
-                    let [x, y, w, h] = bounds_from_el(el)?;
+                    let [x, y, w, h] = bounds_from_el(el).map_err(RpcError::runtime_error)?;
                     let base_name = if eid.is_empty() {
                         "line".to_string()
                     } else {
@@ -1621,8 +1622,8 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
                                 base_name,
                             })
                         } else {
-                            let xml =
-                                build_freeform_sp(spid, &name_ph, &scaled, false, el, theme)?;
+                            let xml = build_freeform_sp(spid, &name_ph, &scaled, false, el, theme)
+                                .map_err(RpcError::runtime_error)?;
                             Ok(EmittedShape {
                                 element_id: eid.clone(),
                                 spid,
@@ -1653,7 +1654,8 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
                             &local_src,
                             &mut media_reg,
                             &mut rels,
-                        )?;
+                        )
+                        .map_err(RpcError::runtime_error)?;
                         Ok(EmittedShape {
                             element_id: eid.clone(),
                             spid,
@@ -1677,7 +1679,7 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
                         Some(f) => resolve_color(
                             f.get("color").unwrap_or(&Value::Null),
                             theme,
-                            "#000000",
+                            "#111111",
                         ),
                         None => "#111111".to_string(),
                     };
@@ -1697,7 +1699,8 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
                             &png,
                             &mut media_reg,
                             &mut rels,
-                        )?;
+                        )
+                        .map_err(RpcError::runtime_error)?;
                         Ok(EmittedShape {
                             element_id: eid.clone(),
                             spid,
@@ -1715,7 +1718,8 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
                     } else {
                         eid.clone()
                     };
-                    let xml = build_table_xml(spid, &name_ph, el, theme, &font_map, &mut rels)?;
+                    let xml = build_table_xml(spid, &name_ph, el, theme, &font_map, &mut rels)
+                        .map_err(RpcError::runtime_error)?;
                     Ok(EmittedShape {
                         element_id: eid.clone(),
                         spid,
@@ -1727,7 +1731,7 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
                     })
                 }
                 "chart" => {
-                    let [x, y, w, h] = bounds_from_el(el)?;
+                    let [x, y, w, h] = bounds_from_el(el).map_err(RpcError::runtime_error)?;
                     let base_name = if eid.is_empty() {
                         "chart".to_string()
                     } else {
@@ -1735,7 +1739,8 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
                     };
                     let backdrop = element_backdrop_color(&page_bg_val, &page_elements, el, theme);
                     let peak = shared_value_max(&page_elements, el);
-                    let chart_xml = build_chart_xml(el, theme, &backdrop, peak, chart_font)?;
+                    let chart_xml = build_chart_xml(el, theme, &backdrop, peak, chart_font)
+                        .map_err(RpcError::runtime_error)?;
                     let chart_num = chart_parts.len() + 1;
                     let chart_part = format!("ppt/charts/chart{chart_num}.xml");
                     chart_parts.push((chart_part, chart_xml));
@@ -2384,3 +2389,110 @@ xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>";
 const TABLE_STYLES_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <a:tblStyleLst xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
 def=\"{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}\"/>";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-media-studio-export-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn emu_rounds_points_at_12700_per_point() {
+        assert_eq!(emu(0.0), 0);
+        assert_eq!(emu(1.0), 12_700);
+        assert_eq!(emu(0.5), 6_350);
+        assert_eq!(emu(12.34), 156_718);
+    }
+
+    #[test]
+    fn bounds_require_four_finite_numbers() {
+        assert_eq!(
+            bounds_from_el(&json!({"bounds": [1, 2, 3, 4]})),
+            Ok([1.0, 2.0, 3.0, 4.0])
+        );
+        assert!(bounds_from_el(&json!({})).is_err());
+        assert!(bounds_from_el(&json!({"bounds": [1, 2, 3]})).is_err());
+    }
+
+    #[test]
+    fn missing_required_payload_fields_fail_closed() {
+        assert!(write_pptx_package(&json!({})).is_err());
+        assert!(write_pptx_package(&json!({"out_path": "x.pptx"})).is_err());
+        assert!(write_pptx_package(&json!({"deck": {}})).is_err());
+    }
+
+    #[test]
+    fn writes_a_qa_valid_editable_package() {
+        let dir = temp_dir("smoke");
+        let out = dir.join("deck.pptx");
+        let payload = json!({
+            "out_path": out.to_string_lossy(),
+            "transition": "fade",
+            "chart_font": "MiSans",
+            "deck": {
+                "width": 1280,
+                "height": 720,
+                "root": dir.to_string_lossy(),
+                "theme": {"colors": {"bg": "#FFFFFF", "ink": "#111111"}},
+                "pages": [{
+                    "path": "pages/1.page",
+                    "pageType": "content",
+                    "background": {"type": "solid", "color": "#FFFFFF"},
+                    "elements": [
+                        {
+                            "elementId": "headline",
+                            "elementType": "text",
+                            "bounds": [80, 80, 800, 120],
+                            "content": {"text": "Editable title"}
+                        },
+                        {
+                            "elementId": "cells",
+                            "elementType": "table",
+                            "bounds": [80, 240, 600, 160],
+                            "columnWidths": [1.0],
+                            "rowHeights": [0.5, 0.5],
+                            "rows": [[{"text": "A"}], [{"text": "B"}]]
+                        }
+                    ],
+                    "notes": "speaker note"
+                }]
+            }
+        });
+        let res = write_pptx_package(&payload).expect("write package");
+        assert_eq!(res["font"]["typefaces"], json!(0));
+        let bytes = std::fs::read(&out).expect("package bytes");
+        assert_eq!(&bytes[..2], b"PK");
+        let archive_names = String::from_utf8_lossy(&bytes);
+        for part in [
+            "[Content_Types].xml",
+            "ppt/presentation.xml",
+            "ppt/slides/slide1.xml",
+            "ppt/slides/_rels/slide1.xml.rels",
+            "ppt/notesSlides/notesSlide1.xml",
+        ] {
+            assert!(archive_names.contains(part), "missing {part}");
+        }
+        let qa = crate::slides::pptx_qa::inspect_pptx_package(
+            out.to_str().expect("utf-8 path"),
+            Some(1),
+        );
+        assert_eq!(qa["ok"], json!(true), "QA findings: {qa}");
+        assert_eq!(qa["slides"], json!(1));
+        assert_eq!(qa["editableTextBoxes"], json!(1));
+        assert_eq!(qa["nativeTables"], json!(1));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+}

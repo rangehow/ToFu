@@ -486,7 +486,7 @@ def _waiting_phase_fields(status, status_kind, *, label, secs, idle_secs):
         from lib.tasks_pkg.provider_wait import wait_phase_fields
         detail, key, args = wait_phase_fields({'model': label, 'providerNamed': False})
         return Phase.WAITING_MODEL, key, detail, args
-    return Phase(res['phase']), res['detailKey'], res['detail'], res['detailArgs']
+    return str(res['phase']), res['detailKey'], res['detail'], res['detailArgs']
 
 
 class _TransportWaitBeats:

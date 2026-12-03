@@ -1,4 +1,4 @@
-"""Bounded observation of dispatcher transport invocations (Rust-backed label sanitizer)."""
+"""Bounded observation of dispatcher transport invocations (Rust-backed)."""
 
 from __future__ import annotations
 
@@ -17,13 +17,8 @@ logger = get_logger(__name__)
 
 def _label(value, limit: int = 160) -> str:
     return str(_bridge.call('policy_sanitize_attempt_label', {
-        'value': str(value or ''),
-        'limit': int(limit),
+        'value': str(value or ''), 'limit': int(limit),
     }))
-
-
-def _key_hint(slot) -> str:
-    return secret_hint(getattr(slot, 'api_key', '') or '')[:64]
 
 
 def _envelope_kind(error) -> str:
@@ -52,33 +47,37 @@ class AttemptObserver:
 
     def _start(self, slot):
         self.route_trace.start(slot)
-        self.ordinal += 1
-        fields = dict(spanId='provider:' + uuid.uuid4().hex,
-                      requestLevel='provider_attempt', attempt=self.ordinal,
-                      attemptScope='dispatcher', model=_label(slot.model),
-                      providerId=_label(slot.routing_provider_id or slot.provider_id),
-                      keyHint=_key_hint(slot))
+        res = _bridge.call('policy_attempt_start', {
+            'ordinal': int(self.ordinal),
+            'span_id': 'provider:' + uuid.uuid4().hex,
+            'model': str(slot.model or ''),
+            'provider_id': str(slot.provider_id or ''),
+            'routing_provider_id': str(slot.routing_provider_id or ''),
+            'key_hint': secret_hint(getattr(slot, 'api_key', '') or ''),
+        })
+        self.ordinal = int(res['ordinal'])
+        fields = dict(res['fields'])
         started = time.monotonic()
         self._notify('start', fields)
         return fields, started
 
     def _complete(self, fields, started, result=None, error=None):
-        fields = dict(fields, durationMs=max(0, int((time.monotonic() - started) * 1000)))
-        if error is not None:
-            aborted = type(error).__name__ in ('AbortedError', 'CancelledError', 'GeneratorExit')
-            fields.update(status='aborted' if aborted else 'failed',
-                          errorKind=type(error).__name__[:160])
-            envelope_kind = '' if aborted else _envelope_kind(error)
-            if envelope_kind:
-                fields['envelopeKind'] = envelope_kind
-            code = getattr(error, 'status_code', None)
-            if isinstance(code, int) and 0 < code <= 599:
-                fields['statusCode'] = code
-        else:
-            fields.update(status='succeeded' if result.is_verified_complete else 'failed',
-                          finishReason=_label(result[1], 80),
-                          streamState=result.state.value)
-        self._notify('complete', fields)
+        code = getattr(error, 'status_code', None) if error is not None else None
+        is_int_code = isinstance(code, int) and not isinstance(code, bool)
+        err_name = type(error).__name__ if error is not None else ''
+        env = '' if (error is None or err_name in ('AbortedError', 'CancelledError', 'GeneratorExit')) else _envelope_kind(error)
+        completed = _bridge.call('policy_attempt_complete', {
+            'fields': fields,
+            'duration_ms': max(0, int((time.monotonic() - started) * 1000)),
+            'has_error': error is not None,
+            'error_type_name': err_name,
+            'envelope_kind': env,
+            'status_code': code if is_int_code else None,
+            'is_verified_complete': bool(result.is_verified_complete) if result is not None else False,
+            'finish_reason': str(result[1] or '') if result is not None else '',
+            'stream_state': str(result.state.value) if result is not None else '',
+        })
+        self._notify('complete', dict(completed))
 
     def call(self, transport, slot, *args, **kwargs):
         fields, started = self._start(slot)

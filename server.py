@@ -99,14 +99,32 @@ def server_argv(args: list[str], environ: dict[str, str] | None = None) -> list[
             index += 1
         elif argument == '--no-tls':
             index += 1
+        elif argument == '--workers':
+            if index + 1 >= len(args):
+                raise ValueError('--workers requires a value')
+            if args[index + 1] != '1':
+                raise ValueError('--workers must be 1')
+            index += 2
+        elif argument.startswith('--workers='):
+            if argument.split('=', 1)[1] != '1':
+                raise ValueError('--workers must be 1')
+            index += 1
         elif argument in ('--certfile', '--keyfile') or argument.startswith(
                 ('--certfile=', '--keyfile=')):
             raise ValueError(
                 f'{argument} requests TLS, but tofu-server composes plaintext '
                 'HTTP only; terminate TLS at a reverse proxy instead')
+        elif not argument.startswith('-'):
+            raise ValueError('positional server arguments are not supported')
         else:
-            raise ValueError(f'unsupported server argument: {argument}')
+            raise ValueError(f'unsupported server option: {argument}')
     if not listen:
+        try:
+            port_value = int(port)
+        except (TypeError, ValueError):
+            raise ValueError('--port must be an integer from 1 to 65535') from None
+        if not 1 <= port_value <= 65535:
+            raise ValueError('--port must be an integer from 1 to 65535')
         listen = f'{host}:{port}'
     return ['serve', '--listen', listen]
 

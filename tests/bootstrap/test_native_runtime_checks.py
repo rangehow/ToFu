@@ -32,8 +32,14 @@ def _discover_cargo() -> str | None:
 def _ensure_tofu_on_path(tmp_path_factory):
     from bootstrap_pkg.runtime import resolve_tofu_binary
     try:
-        resolve_tofu_binary(REPO)
-        yield
+        binary = resolve_tofu_binary(REPO)
+        old = os.environ.get('PATH', '')
+        os.environ['PATH'] = (
+            f'{Path(binary).parent}{os.pathsep}{old}' if old else str(Path(binary).parent))
+        try:
+            yield
+        finally:
+            os.environ['PATH'] = old
         return
     except RuntimeError:
         pass

@@ -1012,6 +1012,13 @@ def _run_smoke_probe_in_process(spec: ExtensionSpec, ext_dir: Path) -> dict[str,
         if sys.platform == 'linux':
             cert = importlib.import_module('tofu_repo_kernel.__main__')
             cert.check_stream()
+    elif spec.name == 'tofu-storage-client':
+        client = module.StorageV2Client(
+            '127.0.0.1', 1, b'x' * 32, owner_id=1, tenant_id=None, timeout=0.1)
+        if client.endpoint != ('127.0.0.1', 1):
+            raise AssertionError(
+                f'unexpected tofu_storage_client endpoint: {client.endpoint!r}')
+        client.close()
     elif spec.name == 'tofu-search':
         tokens = module.tokenize('Rust search 中文')
         if tokens != ['rust', 'search', '中文', '中', '文']:

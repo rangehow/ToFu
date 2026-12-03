@@ -23,14 +23,12 @@ _MAILTO = 'tofu@localhost'
 _HTTP_TIMEOUT_SECONDS = 20.0
 _MAX_SEARCH_LIMIT = 25
 _MAX_QUERY_CHARS = 300
-_MAX_AUTHORS = 8
 
 VERIFY_MAX_ENTRIES = 8
 VERIFY_BUDGET_SECONDS = 25.0
 _VERIFY_POLITE_DELAY_SECONDS = 0.15
 _verification_deadline: ContextVar[float | None] = ContextVar('citation_verification_deadline', default=None)
 _SIMILARITY_THRESHOLD = 0.85
-_YEAR_TOLERANCE = 1
 
 MAX_BIB_ENTRIES = 4096
 MAX_BIB_BYTES = 4 * 1024 * 1024
@@ -121,10 +119,6 @@ def _classify(entry: dict, work: dict | None, similarity: float) -> dict:
         {'entry': entry if isinstance(entry, dict) else {}, 'work': work, 'similarity': float(similarity)},
         sanitize=True,
     )
-
-
-def _crossref_item_to_work(item: dict) -> dict:
-    return _rust_call('crossref_item_to_work', {'item': item if isinstance(item, dict) else {}}, sanitize=True)
 
 
 def _bibliography_status_from_sources(sources, bib_rel: str) -> dict:
@@ -285,34 +279,30 @@ def _verify_via_crossref(entry: dict) -> tuple[bool, dict | None]:
                          params={'mailto': _MAILTO}, allow_404=True)
         if data is None:
             return True, None
-        item = data.get('message')
-        if not isinstance(item, dict):
-            raise BuildError('citation_backend', 'Crossref returned malformed work payload')
-        work = _crossref_item_to_work(item)
-        sim = _title_similarity(title, work['display_name']) if title else 1.0
-        return True, _classify(entry, work, sim)
+        row = _rust_call(
+            'select_and_classify_crossref_items',
+            {'entry': entry, 'data': data, 'by_doi': True},
+            sanitize=True,
+        )
+        return True, row
     if not title:
         return False, None
     data = _get_json('%s/works' % _CROSSREF_API, params={
         'query.title': title[:_MAX_QUERY_CHARS], 'rows': 5, 'mailto': _MAILTO})
-    message = (data or {}).get('message')
-    if not isinstance(message, dict) or not isinstance(message.get('items'), list):
-        raise BuildError('citation_backend', 'Crossref returned malformed search payload')
-    best, best_sim = None, 0.0
-    for item in message['items'][:5]:
-        if not isinstance(item, dict):
-            continue
-        work = _crossref_item_to_work(item)
-        sim = _title_similarity(title, work['display_name'])
-        if sim > best_sim:
-            best, best_sim = work, sim
-    if best is None or best_sim < _SIMILARITY_THRESHOLD:
-        return True, None
-    return True, _classify(entry, best, best_sim)
+    row = _rust_call(
+        'select_and_classify_crossref_items',
+        {'entry': entry, 'data': data, 'by_doi': False},
+        sanitize=True,
+    )
+    if row is not None:
+        evidence = row.get('evidence') if isinstance(row, dict) else None
+        similarity = float((evidence or {}).get('similarity') or 0.0)
+        if similarity < _SIMILARITY_THRESHOLD:
+            return True, None
+    return True, row
 
 
 def _verify_via_arxiv(entry: dict) -> tuple[bool, dict | None]:
-    import xml.etree.ElementTree as ET
     title = str(entry.get('title') or '').strip()
     if not title:
         return False, None
@@ -322,56 +312,22 @@ def _verify_via_arxiv(entry: dict) -> tuple[bool, dict | None]:
     resp = _get(_ARXIV_API, params={'search_query': f'ti:"{clean_q[:200]}"', 'max_results': 5})
     if resp is None or not (resp.text or '').strip():
         raise BuildError('citation_backend', 'arXiv returned empty payload')
-    ns = {'atom': 'http://www.w3.org/2005/Atom'}
-    try:
-        root = ET.fromstring(resp.text)
-    except ET.ParseError as exc:
-        raise BuildError('citation_backend', 'arXiv returned malformed XML') from exc
-    if not str(root.tag).endswith('feed'):
-        raise BuildError('citation_backend', 'arXiv returned non-feed XML')
-    best, best_sim = None, 0.0
-    for node in root.findall('atom:entry', ns)[:5]:
-        t = ' '.join((node.findtext('atom:title', '', ns) or '').split())
-        sim = _title_similarity(title, t)
-        if sim > best_sim:
-            pub = (node.findtext('atom:published', '', ns) or '')[:4]
-            upd = (node.findtext('atom:updated', '', ns) or '')[:4]
-            year_val: int | str = int(pub) if pub.isdigit() else ''
-            entry_year = str(entry.get('year') or '')[:4]
-            if (entry_year.isdigit() and pub.isdigit() and upd.isdigit()
-                    and abs(int(entry_year) - int(pub)) > _YEAR_TOLERANCE
-                    and abs(int(entry_year) - int(upd)) <= _YEAR_TOLERANCE):
-                year_val = int(upd)
-            authors = [
-                {'author': {'display_name': ' '.join((a.findtext('atom:name', '', ns) or '').split())}}
-                for a in node.findall('atom:author', ns)[:_MAX_AUTHORS]
-            ]
-            aid = (node.findtext('atom:id', '', ns) or '').rsplit('/abs/', 1)[-1]
-            aid_clean = re.sub(r'v\d+$', '', aid)
-            best = {
-                'id': '',
-                'doi': f'https://doi.org/10.48550/arXiv.{aid_clean}' if aid_clean else '',
-                'display_name': t,
-                'authorships': authors,
-                'publication_year': year_val,
-                'primary_location': {'source': {'display_name': 'arXiv'}},
-                'is_retracted': False,
-            }
-            best_sim = sim
-    if best is None or best_sim < _SIMILARITY_THRESHOLD:
-        return True, None
-    return True, _classify(entry, best, best_sim)
+    row = _rust_call(
+        'parse_arxiv_verify_atom',
+        {'entry': entry, 'xml': resp.text},
+        sanitize=True,
+    )
+    return True, row
 
 
 def _verify_one(entry: dict) -> dict:
     doi = str(entry.get('doi') or '').strip()
     title = str(entry.get('title') or '').strip()
     if not doi and not title:
-        return {'key': entry.get('key') or '', 'status': 'skipped',
-                'evidence': {'matched_title': '', 'matched_year': '',
-                             'matched_venue': '', 'doi': '', 'openalex_id': '',
-                             'similarity': 0.0},
-                'note': 'entry has neither DOI nor title'}
+        return _rust_call(
+            'format_skipped_verify_row',
+            {'key': entry.get('key') or '', 'reason': 'no_doi_or_title'},
+        )
     try:
         if doi:
             work = _openalex_work_by_doi(doi.lower())
@@ -379,16 +335,11 @@ def _verify_one(entry: dict) -> dict:
             return _classify(entry, work, similarity)
         data = _get_json('%s/works' % _OPENALEX_API, params={
             'search': title[:_MAX_QUERY_CHARS], 'per-page': 5, 'mailto': _MAILTO})
-        best, best_similarity = None, 0.0
-        for raw in ((data or {}).get('results') or [])[:5]:
-            if not isinstance(raw, dict):
-                continue
-            similarity = _title_similarity(title, str(raw.get('display_name') or ''))
-            if similarity > best_similarity:
-                best, best_similarity = raw, similarity
-        if best is None or best_similarity < _SIMILARITY_THRESHOLD:
-            return _classify(entry, None, best_similarity)
-        return _classify(entry, best, best_similarity)
+        return _rust_call(
+            'select_and_classify_openalex_results',
+            {'entry': entry, 'data': data},
+            sanitize=True,
+        )
     except BuildError as openalex_err:
         if openalex_err.code != 'citation_backend':
             raise
@@ -423,23 +374,28 @@ def verify_entries(entries: list[dict], *,
     for index, entry in enumerate(list(entries or [])):
         key = str((entry or {}).get('key') or '')
         if index >= max_entries:
-            rows.append({'key': key, 'status': 'skipped', 'evidence': {},
-                         'reason': 'entry_limit',
-                         'note': 'beyond the %d-entry verification budget' % max_entries})
+            rows.append(_rust_call(
+                'format_skipped_verify_row',
+                {'key': key, 'reason': 'entry_limit',
+                 'max_entries': max_entries},
+            ))
             continue
         if time.monotonic() >= deadline:
-            rows.append({'key': key, 'status': 'skipped', 'evidence': {},
-                         'reason': 'deadline',
-                         'note': 'verification time budget exhausted'})
+            rows.append(_rust_call(
+                'format_skipped_verify_row',
+                {'key': key, 'reason': 'deadline'},
+            ))
             continue
         token = _verification_deadline.set(deadline)
         try:
             rows.append(_verify_one(entry or {}))
         except Exception as exc:
             logger.info('[citations] verify skipped for %s: %s', key, exc)
-            rows.append({'key': key, 'status': 'skipped', 'evidence': {},
-                         'reason': 'backend_unavailable',
-                         'note': 'backend unavailable: %s' % exc.__class__.__name__})
+            rows.append(_rust_call(
+                'format_skipped_verify_row',
+                {'key': key, 'reason': 'backend_unavailable',
+                 'exc_name': exc.__class__.__name__},
+            ))
         finally:
             _verification_deadline.reset(token)
         if index + 1 < min(len(entries), max_entries):

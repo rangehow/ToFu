@@ -13,13 +13,12 @@
 //! async caller runs it on a dedicated thread per call, never a capped or
 //! CPU-sized pool (`docs/RESOURCE_CONTROL.md`, "Hardware never limits work").
 
-use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
+use crate::cancel::Cancellation;
 use crate::checkpoint::{now_seconds, CheckpointPort, CheckpointTransport};
 use crate::contract::contract;
 use crate::error::{from_wire, StorageError, StorageResult};
@@ -28,11 +27,54 @@ use crate::pool::{Acquire, PoolSnapshot, SessionPool};
 use crate::semantics::{
     application_notice, application_result, committed_result, request_payload, validate_operation,
 };
-use crate::session::{Session, TransportError, TransportResult, WireResponse};
+use crate::session::{Session, SessionTransport, TransportError, TransportResult, WireResponse};
 use crate::timed_lock::TimedLock;
 
 /// A successful call this slow is authority pressure no retry surfaced.
 pub const SLOW_RPC_WARN: Duration = Duration::from_secs(2);
+
+/// How a client opens one exclusive session (`open_session`).
+///
+/// The loopback framed connector is the default. The Python boundary installs
+/// an in-process adapter connector for the supervisor-owned embedded engine so
+/// both transports share this pool, replay loop and error taxonomy.
+pub trait SessionConnector: Send + Sync {
+    /// Open one authenticated session. `cancellation` is bound for the whole
+    /// handshake so a caller can stop a cold connect.
+    fn open(
+        &self,
+        timeout: Duration,
+        cancellation: Option<&Cancellation>,
+    ) -> TransportResult<Box<dyn SessionTransport>>;
+}
+
+struct TcpConnector {
+    host: String,
+    port: u16,
+    secret: Vec<u8>,
+    owner_id: u64,
+    tenant_id: Option<u64>,
+}
+
+impl SessionConnector for TcpConnector {
+    fn open(
+        &self,
+        timeout: Duration,
+        cancellation: Option<&Cancellation>,
+    ) -> TransportResult<Box<dyn SessionTransport>> {
+        Session::connect(
+            &self.host,
+            self.port,
+            &self.secret,
+            self.owner_id,
+            self.tenant_id,
+            &[contract().storage_schema_version],
+            timeout,
+            cancellation,
+        )
+        .map(|session| Box::new(session) as Box<dyn SessionTransport>)
+    }
+}
 /// Idle sockets retained when the daemon declares no connection budget.
 const POOL_SIZE_LEAN_FALLBACK: usize = 4;
 /// The socket outlives the wire deadline only by the answer's round trip.
@@ -50,12 +92,17 @@ pub trait WriteRedactor: Send + Sync {
 /// Observability and commit publication ports; every method defaults to a no-op.
 pub trait StorageObserver: Send + Sync {
     /// One finished call: `outcome` is `success`, `error` or `cancelled`.
+    /// `code` is the classified failure code (`""` on success) and
+    /// `command_id` the receipt identity of a mutating call.
+    #[allow(clippy::too_many_arguments)]
     fn rpc(
         &self,
         _kind: &str,
         _operation: &str,
         _elapsed: Duration,
         _outcome: &str,
+        _code: &str,
+        _command_id: Option<&str>,
         _attempts: u32,
     ) {
     }
@@ -89,57 +136,6 @@ pub trait RuntimeRecovery: Send + Sync {
     /// Wait out one pause, then answer the ready generation, or fail once the
     /// authority is proven down or the runtime is stopping.
     fn resolve(&self, pause: Duration) -> StorageResult<Arc<StorageV2Client>>;
-}
-
-/// Cooperative cancellation of one call: no replay and no wait once set; an
-/// in-flight exchange is woken by shutting its socket down.
-#[derive(Default)]
-pub struct Cancellation {
-    cancelled: AtomicBool,
-    bound: Mutex<Vec<(u64, TcpStream)>>,
-    next: std::sync::atomic::AtomicU64,
-}
-
-impl Cancellation {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        for (_, stream) in self.bound.lock().unwrap_or_else(|p| p.into_inner()).iter() {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        }
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-
-    fn bind(&self, stream: TcpStream) -> CancellationBinding<'_> {
-        let token = self.next.fetch_add(1, Ordering::SeqCst);
-        let mut bound = self.bound.lock().unwrap_or_else(|p| p.into_inner());
-        if self.is_cancelled() {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        }
-        bound.push((token, stream));
-        CancellationBinding { owner: self, token }
-    }
-}
-
-struct CancellationBinding<'a> {
-    owner: &'a Cancellation,
-    token: u64,
-}
-
-impl Drop for CancellationBinding<'_> {
-    fn drop(&mut self) {
-        self.owner
-            .bound
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|(token, _)| *token != self.token);
-    }
 }
 
 /// Construction parameters (`StorageV2Client.__init__`).
@@ -296,15 +292,15 @@ fn decode_response(response: WireResponse, operation: &str) -> Decoded<Value> {
 pub struct StorageV2Client {
     host: String,
     port: u16,
-    secret: Vec<u8>,
     owner_id: u64,
     tenant_id: Option<u64>,
     timeout: Duration,
     read_attempts: u32,
+    connector: Arc<dyn SessionConnector>,
     pool: SessionPool,
     readiness_budget: Mutex<Map<String, Value>>,
     health_lane: TimedLock,
-    health_session: Mutex<Option<Session>>,
+    health_session: Mutex<Option<Box<dyn SessionTransport>>>,
     recovery: RwLock<Option<Arc<dyn RuntimeRecovery>>>,
     redactor: RwLock<Option<Arc<dyn WriteRedactor>>>,
     observer: RwLock<Arc<dyn StorageObserver>>,
@@ -312,31 +308,51 @@ pub struct StorageV2Client {
     checkpoint: CheckpointPort,
 }
 
+pub(crate) fn validate_config(config: &ClientConfig) -> StorageResult<()> {
+    let invalid = |message: &str| StorageError::new("database_protocol_error", message);
+    if !matches!(config.host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return Err(invalid("storage.v2 is loopback-only"));
+    }
+    if !(32..=256).contains(&config.secret.len()) {
+        return Err(invalid("storage.v2 secret must contain 32..256 bytes"));
+    }
+    if config.owner_id == 0 || config.tenant_id == Some(0) {
+        return Err(invalid("storage.v2 owner/tenant IDs must be positive"));
+    }
+    Ok(())
+}
+
 impl StorageV2Client {
     pub fn new(config: ClientConfig) -> StorageResult<Self> {
-        let invalid = |message: &str| StorageError::new("database_protocol_error", message);
-        if !matches!(config.host.as_str(), "127.0.0.1" | "localhost" | "::1") {
-            return Err(invalid("storage.v2 is loopback-only"));
-        }
-        if !(32..=256).contains(&config.secret.len()) {
-            return Err(invalid("storage.v2 secret must contain 32..256 bytes"));
-        }
-        if config.owner_id == 0 || config.tenant_id == Some(0) {
-            return Err(invalid("storage.v2 owner/tenant IDs must be positive"));
-        }
+        validate_config(&config)?;
+        let connector = Arc::new(TcpConnector {
+            host: config.host.clone(),
+            port: config.port,
+            secret: config.secret.clone(),
+            owner_id: config.owner_id,
+            tenant_id: config.tenant_id,
+        });
+        Ok(Self::with_connector(config, connector))
+    }
+
+    /// A validated client whose sessions come from an installed connector.
+    ///
+    /// The configuration still supplies the authenticated scope, endpoint
+    /// identity and call policy; only session creation differs.
+    pub fn with_connector(config: ClientConfig, connector: Arc<dyn SessionConnector>) -> Self {
         let timeout = config.timeout.max(Duration::from_millis(50));
         let size = config
             .session_pool_size
             .unwrap_or(POOL_SIZE_LEAN_FALLBACK)
             .max(1);
-        Ok(Self {
+        Self {
             host: config.host,
             port: config.port,
-            secret: config.secret,
             owner_id: config.owner_id,
             tenant_id: config.tenant_id,
             timeout,
             read_attempts: config.read_attempts.max(1),
+            connector,
             pool: SessionPool::new(size, SESSION_IDLE_CAP),
             readiness_budget: Mutex::new(Map::new()),
             health_lane: TimedLock::default(),
@@ -346,7 +362,7 @@ impl StorageV2Client {
             observer: RwLock::new(Arc::new(SilentObserver)),
             service_observations: StorageServiceObservations::new(),
             checkpoint: CheckpointPort::new(timeout),
-        })
+        }
     }
 
     pub fn endpoint(&self) -> (&str, u16) {
@@ -457,21 +473,17 @@ impl StorageV2Client {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
-        if let Some(session) = session {
+        if let Some(mut session) = session {
             session.close();
         }
     }
 
-    fn open_session(&self, timeout: Duration) -> TransportResult<Session> {
-        Session::connect(
-            &self.host,
-            self.port,
-            &self.secret,
-            self.owner_id,
-            self.tenant_id,
-            &[contract().storage_schema_version],
-            timeout,
-        )
+    fn open_session(
+        &self,
+        timeout: Duration,
+        cancellation: Option<&Cancellation>,
+    ) -> TransportResult<Box<dyn SessionTransport>> {
+        self.connector.open(timeout, cancellation)
     }
 
     /// One pooled-session exchange: `transfer` owns the wire, `decode` its answer.
@@ -480,17 +492,19 @@ impl StorageV2Client {
         operation: &str,
         timeout: Duration,
         cancellation: Option<&Cancellation>,
-        transfer: impl FnOnce(&mut Session) -> TransportResult<T>,
+        transfer: impl FnOnce(&mut dyn SessionTransport) -> TransportResult<T>,
         decode: impl FnOnce(T) -> Decoded<R>,
     ) -> StorageResult<R> {
         let stop_at = Instant::now() + timeout;
-        let mut session = match self
-            .pool
-            .acquire(timeout, |remaining| self.open_session(remaining))?
-        {
-            Acquire::Session(session) => session,
-            Acquire::Transport(error) => return Err(classify_transport(error, operation)),
-        };
+        let mut session =
+            match self
+                .pool
+                .acquire(timeout, cancellation, |remaining, cancellation| {
+                    self.open_session(remaining, cancellation)
+                })? {
+                Acquire::Session(session) => session,
+                Acquire::Transport(error) => return Err(classify_transport(error, operation)),
+            };
         let remaining = stop_at.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             self.pool.release(session, false);
@@ -510,10 +524,10 @@ impl StorageV2Client {
         }
         let outcome = {
             let _binding = match (cancellation, session.interrupt_handle()) {
-                (Some(cancellation), Ok(handle)) => Some(cancellation.bind(handle)),
+                (Some(cancellation), Some(handle)) => Some(cancellation.bind(handle)),
                 _ => None,
             };
-            transfer(&mut session)
+            transfer(session.as_mut())
         };
         let cancelled = cancellation.is_some_and(Cancellation::is_cancelled);
         let answer = match outcome {
@@ -590,6 +604,7 @@ impl StorageV2Client {
                 .is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn call(
         &self,
         kind: Kind,
@@ -598,6 +613,7 @@ impl StorageV2Client {
         deadline: Option<Duration>,
         command_id: Option<&str>,
         cancellation: Option<&Cancellation>,
+        wait_override: Option<bool>,
     ) -> StorageResult<Value> {
         validate_operation(operation)?;
         let timeout = deadline_or(deadline, self.timeout);
@@ -634,7 +650,15 @@ impl StorageV2Client {
                 match client.attempt(operation, payload, timeout, wire_command_id, cancellation) {
                     Ok(result) => {
                         let elapsed = started.elapsed();
-                        observer.rpc(kind.name(), operation, elapsed, "success", attempt + 1);
+                        observer.rpc(
+                            kind.name(),
+                            operation,
+                            elapsed,
+                            "success",
+                            "",
+                            wire_command_id,
+                            attempt + 1,
+                        );
                         self.service_observations.observe(
                             kind.name(),
                             operation,
@@ -650,6 +674,8 @@ impl StorageV2Client {
                     operation,
                     started.elapsed(),
                     "cancelled",
+                    &error.code,
+                    wire_command_id,
                     attempt + 1,
                 );
                 return Err(error);
@@ -672,11 +698,15 @@ impl StorageV2Client {
                     operation,
                     started.elapsed(),
                     "error",
+                    &error.code,
+                    wire_command_id,
                     attempt + 1,
                 );
                 return Err(error);
             }
-            let waits = *waits_while_alive.get_or_insert_with(|| self.waits_while_alive(kind));
+            let waits = *waits_while_alive.get_or_insert_with(|| {
+                wait_override.unwrap_or(true) && self.waits_while_alive(kind)
+            });
             let mut attempt_cap = None;
             if !waits {
                 let cap = policy::attempt_cap(busy_command, attempts);
@@ -687,6 +717,8 @@ impl StorageV2Client {
                         operation,
                         started.elapsed(),
                         "error",
+                        &error.code,
+                        wire_command_id,
                         attempt + 1,
                     );
                     return Err(error);
@@ -708,6 +740,8 @@ impl StorageV2Client {
                     operation,
                     started.elapsed(),
                     "error",
+                    &error.code,
+                    wire_command_id,
                     attempt + 1,
                 );
                 let last: String = error.message.chars().take(160).collect();
@@ -757,7 +791,15 @@ impl StorageV2Client {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
             let Some(recovery) = recovery else {
-                observer.rpc(kind.name(), operation, started.elapsed(), "error", attempt);
+                observer.rpc(
+                    kind.name(),
+                    operation,
+                    started.elapsed(),
+                    "error",
+                    &error.code,
+                    wire_command_id,
+                    attempt,
+                );
                 return Err(error);
             };
             // Transport loss does not prove whether a command committed;
@@ -766,12 +808,28 @@ impl StorageV2Client {
             let candidate = match recovery.resolve(pause) {
                 Ok(candidate) => candidate,
                 Err(failure) => {
-                    observer.rpc(kind.name(), operation, started.elapsed(), "error", attempt);
+                    observer.rpc(
+                        kind.name(),
+                        operation,
+                        started.elapsed(),
+                        "error",
+                        &failure.code,
+                        wire_command_id,
+                        attempt,
+                    );
                     return Err(failure);
                 }
             };
             if (candidate.owner_id, candidate.tenant_id) != (self.owner_id, self.tenant_id) {
-                observer.rpc(kind.name(), operation, started.elapsed(), "error", attempt);
+                observer.rpc(
+                    kind.name(),
+                    operation,
+                    started.elapsed(),
+                    "error",
+                    "database_integrity",
+                    wire_command_id,
+                    attempt,
+                );
                 return Err(StorageError::new(
                     "database_integrity",
                     "Storage recovery changed the authenticated authority scope",
@@ -788,6 +846,23 @@ impl StorageV2Client {
         deadline: Option<Duration>,
         cancellation: Option<&Cancellation>,
     ) -> StorageResult<Value> {
+        self.query_with_wait(operation, payload, deadline, cancellation, true)
+    }
+
+    /// `query` with the caller's liveness-wait policy.
+    ///
+    /// `wait_while_alive = false` keeps the attempt bound even when the client
+    /// has a runtime recovery witness: the Python boundary sets it for calls
+    /// made on an asyncio event-loop thread, where parking on storage would
+    /// stall the loop (`v2_client.py::_waits_while_alive`).
+    pub fn query_with_wait(
+        &self,
+        operation: &str,
+        payload: Option<&Map<String, Value>>,
+        deadline: Option<Duration>,
+        cancellation: Option<&Cancellation>,
+        wait_while_alive: bool,
+    ) -> StorageResult<Value> {
         let result = self.call(
             Kind::Query,
             operation,
@@ -795,6 +870,7 @@ impl StorageV2Client {
             deadline,
             None,
             cancellation,
+            Some(wait_while_alive),
         )?;
         application_result(operation, result)
     }
@@ -808,6 +884,16 @@ impl StorageV2Client {
         &self,
         requests: &[(String, Option<Map<String, Value>>)],
         deadline: Option<Duration>,
+    ) -> Vec<StorageResult<Value>> {
+        self.query_many_with_wait(requests, deadline, true)
+    }
+
+    /// `query_many` with the caller's liveness-wait policy for rereads.
+    pub fn query_many_with_wait(
+        &self,
+        requests: &[(String, Option<Map<String, Value>>)],
+        deadline: Option<Duration>,
+        wait_while_alive: bool,
     ) -> Vec<StorageResult<Value>> {
         let mut outcomes: Vec<Option<StorageResult<Value>>> = Vec::with_capacity(requests.len());
         let mut validated = true;
@@ -867,7 +953,7 @@ impl StorageV2Client {
                 match outcome {
                     Ok(value) => {
                         let elapsed = started.elapsed();
-                        observer.rpc("query", operation, elapsed, "success", 1);
+                        observer.rpc("query", operation, elapsed, "success", "", None, 1);
                         self.service_observations.observe(
                             "query",
                             operation,
@@ -877,7 +963,15 @@ impl StorageV2Client {
                     }
                     Err(error) if policy::transient_answer(&error.code, error.retryable) => {}
                     Err(error) => {
-                        observer.rpc("query", operation, started.elapsed(), "error", 1);
+                        observer.rpc(
+                            "query",
+                            operation,
+                            started.elapsed(),
+                            "error",
+                            &error.code,
+                            None,
+                            1,
+                        );
                         outcomes[index] = Some(Err(error));
                     }
                 }
@@ -889,7 +983,13 @@ impl StorageV2Client {
             .map(|(index, outcome)| {
                 outcome.unwrap_or_else(|| {
                     let (operation, payload) = &requests[index];
-                    self.query(operation, payload.as_ref(), deadline, None)
+                    self.query_with_wait(
+                        operation,
+                        payload.as_ref(),
+                        deadline,
+                        None,
+                        wait_while_alive,
+                    )
                 })
             })
             .collect()
@@ -922,14 +1022,47 @@ impl StorageV2Client {
             }
             (None, _) => None,
         };
+        self.command_pre_redacted(operation, redacted.as_ref(), command_id, deadline)
+    }
+
+    /// One command whose payload the caller already redacted.
+    ///
+    /// The Python boundary applies `lib.tool_results.credential_redaction`
+    /// before dispatch (the same place it always did) and then calls this
+    /// entry; direct Rust callers use [`StorageV2Client::command`], which
+    /// still refuses an unredacted payload. Both share the commit tail below.
+    pub(crate) fn command_pre_redacted(
+        &self,
+        operation: &str,
+        payload: Option<&Map<String, Value>>,
+        command_id: Option<&str>,
+        deadline: Option<Duration>,
+    ) -> StorageResult<Value> {
+        self.command_pre_redacted_with_wait(operation, payload, command_id, deadline, true)
+    }
+
+    /// `command_pre_redacted` with the caller's liveness-wait policy.
+    pub(crate) fn command_pre_redacted_with_wait(
+        &self,
+        operation: &str,
+        payload: Option<&Map<String, Value>>,
+        command_id: Option<&str>,
+        deadline: Option<Duration>,
+        wait_while_alive: bool,
+    ) -> StorageResult<Value> {
         let result = self.call(
             Kind::Command,
             operation,
-            redacted.as_ref(),
+            payload,
             deadline,
             command_id,
             None,
+            Some(wait_while_alive),
         )?;
+        self.finish_committed(operation, result)
+    }
+
+    fn finish_committed(&self, operation: &str, result: Value) -> StorageResult<Value> {
         let observer = self.observer();
         let committed = committed_result(result)?;
         if let Some(events) = committed.events {
@@ -954,7 +1087,15 @@ impl StorageV2Client {
         deadline: Option<Duration>,
     ) -> StorageResult<Value> {
         let deadline = Some(deadline.unwrap_or(Duration::from_secs(30)));
-        self.call(Kind::Maintenance, operation, payload, deadline, None, None)
+        self.call(
+            Kind::Maintenance,
+            operation,
+            payload,
+            deadline,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Daemon metrics plus the readiness budget; never fails.
@@ -967,6 +1108,7 @@ impl StorageV2Client {
                 "system.metrics",
                 Some(&Map::new()),
                 deadline,
+                None,
                 None,
                 None,
             )
@@ -1070,7 +1212,7 @@ impl StorageV2Client {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if slot.is_none() {
-            match self.open_session(remaining) {
+            match self.open_session(remaining, None) {
                 Ok(session) => *slot = Some(session),
                 Err(error) => return Err(classify_health_transport(error, operation)),
             }
@@ -1085,14 +1227,11 @@ impl StorageV2Client {
             )
             .not_dispatched());
         }
-        let outcome = session
-            .set_timeout(remaining)
-            .map_err(TransportError::from)
-            .and_then(|_| {
-                let body = request_payload(operation, Some(&Map::new()), self.owner_id)
-                    .map_err(|error| TransportError::Codec(error.message))?;
-                session.request(operation, &body, None, deadline_unix_ms)
-            });
+        let outcome = session.set_timeout(remaining).and_then(|_| {
+            let body = request_payload(operation, Some(&Map::new()), self.owner_id)
+                .map_err(|error| TransportError::Codec(error.message))?;
+            session.request(operation, &body, None, deadline_unix_ms)
+        });
         let response = match outcome {
             Ok(response) => response,
             Err(error) => {
@@ -1102,8 +1241,15 @@ impl StorageV2Client {
         };
         match decode_response(response, operation) {
             Decoded::Value(value) => {
-                self.observer()
-                    .rpc("health", operation, started.elapsed(), "success", 1);
+                self.observer().rpc(
+                    "health",
+                    operation,
+                    started.elapsed(),
+                    "success",
+                    "",
+                    None,
+                    1,
+                );
                 Ok(value)
             }
             Decoded::Failure(error) => Err(error),
@@ -1177,6 +1323,7 @@ impl StorageV2Client {
         self.checkpoint.available(self, user_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn native_checkpoint_control(
         &self,
         operation: &str,
@@ -1254,5 +1401,26 @@ fn python_truthy(value: &Value) -> bool {
         Value::String(text) => !text.is_empty(),
         Value::Array(items) => !items.is_empty(),
         Value::Object(object) => !object.is_empty(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_malformed_response_payload_is_a_session_retiring_codec_failure() {
+        let response = WireResponse {
+            status: 0,
+            payload: b"not-json".to_vec(),
+            error_code: None,
+            error_message: None,
+            retryable: false,
+            payload_value: None,
+        };
+        match decode_response(response, "record.get") {
+            Decoded::Codec(detail) => assert!(detail.contains("JSONDecodeError")),
+            Decoded::Value(_) | Decoded::Failure(_) => panic!("malformed JSON was accepted"),
+        }
     }
 }

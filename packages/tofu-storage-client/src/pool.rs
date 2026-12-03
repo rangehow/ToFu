@@ -10,12 +10,13 @@
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::cancel::Cancellation;
 use crate::error::{StorageError, StorageResult};
-use crate::session::{Session, TransportResult};
+use crate::session::{SessionTransport, TransportResult};
 
 #[derive(Default)]
 struct PoolState {
-    idle: Vec<(Session, Instant)>,
+    idle: Vec<(Box<dyn SessionTransport>, Instant)>,
     size: usize,
     live: usize,
     retiring: usize,
@@ -41,7 +42,7 @@ pub struct SessionPool {
 /// How an acquired session left the factory, distinguishing pre-dispatch
 /// pool fences from transport failures while opening a new session.
 pub enum Acquire {
-    Session(Session),
+    Session(Box<dyn SessionTransport>),
     Transport(crate::session::TransportError),
 }
 
@@ -77,7 +78,7 @@ impl SessionPool {
             .not_dispatched()
     }
 
-    fn retire(&self, session: Session) {
+    fn retire(&self, mut session: Box<dyn SessionTransport>) {
         session.close();
         drop(session);
         let mut state = self.lock();
@@ -85,7 +86,7 @@ impl SessionPool {
         state.retiring -= 1;
     }
 
-    fn discard_reserved(&self, session: Option<Session>) {
+    fn discard_reserved(&self, session: Option<Box<dyn SessionTransport>>) {
         let mut state = self.lock();
         match session {
             Some(session) => {
@@ -101,7 +102,8 @@ impl SessionPool {
     pub fn acquire(
         &self,
         timeout: Duration,
-        factory: impl Fn(Duration) -> TransportResult<Session>,
+        cancellation: Option<&Cancellation>,
+        factory: impl Fn(Duration, Option<&Cancellation>) -> TransportResult<Box<dyn SessionTransport>>,
     ) -> StorageResult<Acquire> {
         let deadline = Instant::now() + timeout.max(Duration::from_millis(1));
         loop {
@@ -125,7 +127,7 @@ impl SessionPool {
                         self.discard_reserved(None);
                         return Err(Self::budget_error());
                     }
-                    match factory(remaining) {
+                    match factory(remaining, cancellation) {
                         Ok(session) => (session, true),
                         Err(error) => {
                             self.discard_reserved(None);
@@ -133,7 +135,7 @@ impl SessionPool {
                         }
                     }
                 }
-                Some((session, released_at)) => {
+                Some((mut session, released_at)) => {
                     let fresh = released_at.elapsed() <= self.idle_cap;
                     let reusable = fresh && session.probe_liveness();
                     (session, reusable)
@@ -160,7 +162,7 @@ impl SessionPool {
         }
     }
 
-    pub fn release(&self, session: Session, broken: bool) {
+    pub fn release(&self, session: Box<dyn SessionTransport>, broken: bool) {
         let mut state = self.lock();
         state.completed += 1;
         let retire = broken || state.closed || state.idle.len() >= state.size;
@@ -178,7 +180,7 @@ impl SessionPool {
         if size < 1 {
             return;
         }
-        let retired: Vec<Session> = {
+        let retired: Vec<Box<dyn SessionTransport>> = {
             let mut state = self.lock();
             state.size = size;
             let mut retired = Vec::new();

@@ -3094,6 +3094,75 @@ mod tests {
     }
 
     #[test]
+    fn execute_gateway_settlement_and_program_gate() {
+        assert_eq!(
+            evaluate_program_gate(&json!({"mode": "off"}))["disabled"],
+            true
+        );
+        assert_eq!(
+            evaluate_program_gate(&json!({
+                "mode": "auto", "programmatic_tier": "batch"
+            }))["disabled"],
+            true
+        );
+        assert_eq!(
+            evaluate_program_gate(&json!({
+                "mode": "auto", "programmatic_tier": "program"
+            }))["disabled"],
+            false
+        );
+
+        let composed = compose_execute_gateway_settlement(&json!({
+            "payload": {"status": "ok", "warnings": [], "results": [
+                {"status": "delegated", "name": "a"},
+                {"status": "error", "name": "b"},
+            ]},
+            "program_entry": false,
+        }));
+        assert_eq!(composed["payload"]["status"], "partial_failure");
+        assert_eq!(composed["delegated_count"], 1);
+        assert_eq!(composed["needs_batch_error_check"], true);
+        assert!(composed["error_envelope_spec"].is_null());
+
+        let program = compose_execute_gateway_settlement(&json!({
+            "payload": {"status": "error", "results": [], "warnings": [],
+                "program": {
+                    "status": "error",
+                    "error": {"code": "syntax_error"},
+                    "inputShapes": [{"tool": "x"}],
+                }},
+            "program_entry": true,
+        }));
+        assert_eq!(program["is_program"], true);
+        assert_eq!(program["model_value"]["status"], "error");
+        assert_eq!(program["model_value"]["inputs"][0]["tool"], "x");
+        assert!(!program["error_envelope_spec"].is_null());
+
+        let search = finalize_search_tools_payload(&json!({
+            "result": {"status": "ok", "items": [], "total": 0},
+            "repeat": 3,
+            "fn_name": "search_tools",
+            "query": "needle",
+        }));
+        assert_eq!(search["result"]["repeated_query"], 3);
+        assert_eq!(search["ok"], true);
+        assert_eq!(search["query_override"], "needle");
+        assert!(search["content"].as_str().unwrap().contains("\"total\":0"));
+
+        let settled = settle_program_outcome(&json!({
+            "outcome_kind": "completed",
+            "run": {"childCalls": []},
+            "result_value": {"n": 7},
+            "stats": {"engine": "js"},
+            "result_delivery_stats": {"budget": 1},
+        }));
+        assert_eq!(settled["run"]["status"], "completed");
+        assert_eq!(settled["stats"]["engine"], "js");
+        assert_eq!(settled["stats"]["result_delivery"]["budget"], 1);
+        assert_eq!(settled["stats"]["result_bytes"], 7);
+    }
+
+    #[test]
     fn ask_human_prepare_outcome_and_withdraw() {
         let missing = prepare_ask_human_request(&json!({
             "fn_args": {"questions": [{"question": "Only one?"}]},

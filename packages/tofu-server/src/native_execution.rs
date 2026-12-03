@@ -1,0 +1,594 @@
+//! `tofu-server`'s concrete resident-execution port.
+//!
+//! One [`NativeExecutionHost`] is shared by both boundaries:
+//! - [`ExecutionPort`], which answers the composition gate and the internal
+//!   submit path;
+//! - [`TaskExecutionPort`], which serves `POST /api/v4/tasks/start` and
+//!   `POST /api/v4/tasks/{id}/abort`.
+//!
+//! Supported start bodies use `kind: "native-turn"` and the already-resolved
+//! Turn identity/input. Retained Python task kinds are refused with a typed
+//! `execution_operation_unsupported`; they are never proxied or spawned.
+
+use std::sync::Arc;
+
+use http::{Method, StatusCode};
+use serde_json::{json, Value};
+use tofu_execution_host::{
+    AbortRequest, ExecutionHostPort, HostError, Message, NativeExecutionHost, Role, StartRequest,
+    TaskIdentity, ToolCall,
+};
+use tofu_front_host::routes::execution::{TaskExecutionFailure, TaskExecutionPort};
+
+use crate::execution::{
+    ExecutionCapability, ExecutionError, ExecutionOwner, ExecutionPort, ExecutionReceipt,
+    ExecutionRequest,
+};
+
+/// Native owner shared by the composition gate and the task routes.
+pub struct NativeExecution {
+    host: Arc<NativeExecutionHost>,
+}
+
+impl NativeExecution {
+    pub fn new(host: Arc<NativeExecutionHost>) -> Self {
+        Self { host }
+    }
+
+    pub fn host(&self) -> &Arc<NativeExecutionHost> {
+        &self.host
+    }
+
+    fn failure(error: HostError) -> TaskExecutionFailure {
+        TaskExecutionFailure::from_status(
+            error.status_code(),
+            error.code(),
+            error.title(),
+            error.detail(),
+        )
+    }
+
+    fn unsupported(operation: &str, detail: &str) -> TaskExecutionFailure {
+        TaskExecutionFailure::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "execution_operation_unsupported",
+            "Execution operation unsupported",
+            format!("`{operation}` is not implemented by the native execution owner: {detail}"),
+        )
+    }
+}
+
+impl ExecutionPort for NativeExecution {
+    fn capability(&self) -> ExecutionCapability {
+        let capability = self.host.capability();
+        ExecutionCapability {
+            available: capability.available,
+            owner: ExecutionOwner::NativeCore,
+            reason: capability.reason,
+        }
+    }
+
+    fn preflight(&self, request: &ExecutionRequest) -> Result<(), ExecutionError> {
+        let endpoint = format!("{} {}", request.method, request.path);
+        if request.method != Method::POST {
+            return Err(ExecutionError::UnsupportedOperation {
+                endpoint,
+                owner: ExecutionOwner::NativeCore,
+                reason: "the native execution owner accepts POST operations only",
+            });
+        }
+        if request.path == "/api/v4/tasks/start"
+            || task_segment(&request.path, "/abort").is_some()
+            || chat_abort_task_id(&request.path).is_some()
+        {
+            return Ok(());
+        }
+        Err(ExecutionError::UnsupportedOperation {
+            endpoint,
+            owner: ExecutionOwner::NativeCore,
+            reason: "start and abort are native; tool_result, chat background/interrupt, \
+                     orchestration, scheduler/timer, channel outbox, motion, project dispatch, \
+                     research resume and swarm stop still belong to the retained execution host",
+        })
+    }
+
+    fn submit(&self, request: ExecutionRequest) -> Result<ExecutionReceipt, ExecutionError> {
+        self.preflight(&request)?;
+        let endpoint = format!("{} {}", request.method, request.path);
+        let owner_user_id = request
+            .owner_user_id
+            .filter(|owner| *owner > 0)
+            .ok_or_else(|| ExecutionError::NativeRefusal {
+                endpoint: endpoint.clone(),
+                status: StatusCode::UNAUTHORIZED,
+                code: "unauthorized".to_owned(),
+                detail: "resident execution requires an authenticated owner".to_owned(),
+            })?;
+        if request.path == "/api/v4/tasks/start" {
+            let body = request
+                .body
+                .as_ref()
+                .ok_or_else(|| ExecutionError::NativeRefusal {
+                    endpoint: endpoint.clone(),
+                    status: StatusCode::BAD_REQUEST,
+                    code: "invalid_request".to_owned(),
+                    detail: "start requires a JSON body".to_owned(),
+                })?;
+            let start = to_start_request(owner_user_id, body).map_err(|failure| {
+                ExecutionError::NativeRefusal {
+                    endpoint: endpoint.clone(),
+                    status: failure.status,
+                    code: failure.code,
+                    detail: failure.detail,
+                }
+            })?;
+            let receipt = self.host.start(start).map_err(|error| {
+                ExecutionError::NativeRefusal {
+                    endpoint: endpoint.clone(),
+                    status: StatusCode::from_u16(error.status_code())
+                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    code: error.code().to_owned(),
+                    detail: error.detail(),
+                }
+            })?;
+            return Ok(ExecutionReceipt {
+                task_id: receipt.task_id,
+                accepted: receipt.accepted,
+            });
+        }
+        if let Some(task_id) = task_segment(&request.path, "/abort")
+            .or_else(|| chat_abort_task_id(&request.path))
+        {
+            let receipt = self
+                .host
+                .abort(AbortRequest {
+                    owner_user_id,
+                    task_id,
+                    reason: "user_abort".to_owned(),
+                })
+                .map_err(|error| ExecutionError::NativeRefusal {
+                    endpoint: endpoint.clone(),
+                    status: StatusCode::from_u16(error.status_code())
+                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    code: error.code().to_owned(),
+                    detail: error.detail(),
+                })?;
+            return Ok(ExecutionReceipt {
+                task_id: receipt.task_id,
+                accepted: receipt.accepted,
+            });
+        }
+        Err(ExecutionError::UnsupportedOperation {
+            endpoint,
+            owner: ExecutionOwner::NativeCore,
+            reason: "operation is not implemented by the native execution owner",
+        })
+    }
+
+    fn shutdown(&self) {
+        self.host.shutdown("server_shutdown");
+    }
+}
+
+impl TaskExecutionPort for NativeExecution {
+    fn start_task(
+        &self,
+        owner_user_id: i64,
+        body: &Value,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let owner_user_id = u64::try_from(owner_user_id)
+            .ok()
+            .filter(|owner| *owner > 0)
+            .ok_or_else(|| {
+                TaskExecutionFailure::new(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Authentication required",
+                    "resident execution requires an authenticated positive owner",
+                )
+            })?;
+        let start = to_start_request(owner_user_id, body)?;
+        let receipt = self.host.start(start).map_err(Self::failure)?;
+        Ok(json!({
+            "taskId": receipt.task_id,
+            "kind": "native-turn",
+            "deduped": receipt.duplicate,
+        }))
+    }
+
+    fn abort_task(
+        &self,
+        owner_user_id: i64,
+        task_id: &str,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let owner_user_id = u64::try_from(owner_user_id)
+            .ok()
+            .filter(|owner| *owner > 0)
+            .ok_or_else(|| {
+                TaskExecutionFailure::new(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Authentication required",
+                    "resident execution requires an authenticated positive owner",
+                )
+            })?;
+        let receipt = self
+            .host
+            .abort(AbortRequest {
+                owner_user_id,
+                task_id: task_id.to_owned(),
+                reason: "user_abort".to_owned(),
+            })
+            .map_err(|error| match error {
+                HostError::TaskNotFound { .. } => TaskExecutionFailure::not_found(task_id),
+                other => Self::failure(other),
+            })?;
+        Ok(json!({
+            "aborted": receipt.accepted,
+            "taskId": receipt.task_id,
+            "alreadyCancelled": receipt.already_cancelled,
+        }))
+    }
+}
+
+fn task_segment(path: &str, suffix: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/v4/tasks/")?;
+    let task_id = rest.strip_suffix(suffix)?;
+    if task_id.is_empty() || task_id.contains('/') || task_id == "start" {
+        return None;
+    }
+    Some(task_id.to_owned())
+}
+
+fn chat_abort_task_id(path: &str) -> Option<String> {
+    let task_id = path.strip_prefix("/api/v4/chat/abort/")?;
+    if task_id.is_empty() || task_id.contains('/') {
+        return None;
+    }
+    Some(task_id.to_owned())
+}
+
+fn to_start_request(
+    owner_user_id: u64,
+    body: &Value,
+) -> Result<StartRequest, TaskExecutionFailure> {
+    let kind = body
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if kind != "native-turn" {
+        return Err(NativeExecution::unsupported(
+            "start",
+            &format!(
+                "kind {kind:?} is not a native task kind; this owner executes only \
+                 `native-turn` and never proxies or spawns the retained Python task starters"
+            ),
+        ));
+    }
+    let field = |name: &str| -> Result<String, TaskExecutionFailure> {
+        body.get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                TaskExecutionFailure::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Invalid execution request",
+                    format!("`{name}` is required and must be a non-empty string"),
+                )
+            })
+    };
+    let identity = TaskIdentity {
+        owner_user_id,
+        task_id: field("taskId")?,
+        conversation_id: field("conversationId")?,
+        turn_id: field("turnId")?,
+        attempt_id: field("attemptId")?,
+    };
+    let messages = parse_messages(body)?;
+    let content = body
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let base_revision = body
+        .get("baseRevision")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let fallback_model = body
+        .get("fallbackModel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned);
+    let auto_turn_retry_max = body
+        .get("autoTurnRetryMax")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(1);
+    Ok(StartRequest {
+        identity,
+        model: field("model")?,
+        fallback_model,
+        auto_turn_retry_max,
+        messages,
+        content,
+        base_revision,
+        context: body.clone(),
+    })
+}
+
+fn parse_messages(
+    body: &Value,
+) -> Result<Vec<Message>, TaskExecutionFailure> {
+    let Some(raw) = body.get("messages") else {
+        if let Some(prompt) = body
+            .get("prompt")
+            .and_then(Value::as_str)
+            .filter(|prompt| !prompt.trim().is_empty())
+        {
+            return Ok(vec![Message::text(Role::User, prompt.trim())]);
+        }
+        return Err(invalid(
+            "messages",
+            "`messages` is required (or a non-empty `prompt`)",
+        ));
+    };
+    let rows = raw.as_array().ok_or_else(|| {
+        invalid("messages", "`messages` must be an array of message objects")
+    })?;
+    let mut messages = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let object = row
+            .as_object()
+            .ok_or_else(|| invalid("messages", &format!("message {index} must be an object")))?;
+        let role = match object.get("role").and_then(Value::as_str) {
+            Some("system") => Role::System,
+            Some("user") => Role::User,
+            Some("assistant") => Role::Assistant,
+            Some("tool") => Role::Tool,
+            _ => {
+                return Err(invalid(
+                    "messages",
+                    &format!("message {index} needs role system|user|assistant|tool"),
+                ))
+            }
+        };
+        let content = match object.get("content") {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|part| {
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .or_else(|| part.as_str())
+                })
+                .collect::<Vec<_>>()
+                .join(""),
+            Some(Value::Null) | None => String::new(),
+            Some(_) => {
+                return Err(invalid(
+                    "messages",
+                    &format!("message {index} content must be a string or text array"),
+                ))
+            }
+        };
+        let tool_calls = match object.get("tool_calls") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(calls)) => calls
+                .iter()
+                .map(|call| {
+                    let call = call.as_object().ok_or_else(|| {
+                        invalid("messages", &format!("message {index} tool call must be an object"))
+                    })?;
+                    let id = call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| invalid("messages", "tool call requires `id`"))?;
+                    let name = call
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| invalid("messages", "tool call requires `name`"))?;
+                    let arguments = match call.get("arguments") {
+                        Some(Value::String(text)) => text.clone(),
+                        Some(value) => value.to_string(),
+                        None => "{}".to_owned(),
+                    };
+                    Ok(ToolCall {
+                        id: id.to_owned(),
+                        name: name.to_owned(),
+                        arguments,
+                    })
+                })
+                .collect::<Result<Vec<_>, TaskExecutionFailure>>()?,
+            Some(_) => {
+                return Err(invalid(
+                    "messages",
+                    &format!("message {index} tool_calls must be an array"),
+                ))
+            }
+        };
+        let tool_call_id = object
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        messages.push(Message {
+            role,
+            content,
+            tool_calls,
+            tool_call_id,
+        });
+    }
+    Ok(messages)
+}
+
+fn invalid(field: &str, detail: &str) -> TaskExecutionFailure {
+    TaskExecutionFailure::new(
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "Invalid execution request",
+        format!("`{field}`: {detail}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tofu_execution_host::{
+        CancelToken, EventSink, HostError, NativeExecutionHost, SessionLauncher, SessionReport,
+        StartRequest, TaskControl,
+    };
+
+    struct RejectingLauncher;
+
+    impl SessionLauncher for RejectingLauncher {
+        fn launch(
+            &self,
+            _task: &StartRequest,
+            _control: Arc<TaskControl>,
+            _cancel: CancelToken,
+            _sink: Arc<dyn EventSink>,
+        ) -> Result<SessionReport, HostError> {
+            Err(HostError::LaunchFailed {
+                detail: "test launcher".to_owned(),
+            })
+        }
+    }
+
+    fn execution() -> NativeExecution {
+        let host = Arc::new(NativeExecutionHost::new(Arc::new(RejectingLauncher)));
+        NativeExecution::new(host)
+    }
+
+    #[test]
+    fn capability_and_preflight_admit_only_native_start_and_abort() {
+        let execution = execution();
+        let capability = execution.capability();
+        assert!(capability.available);
+        assert_eq!(capability.owner.as_str(), "native-core");
+
+        for path in [
+            "/api/v4/tasks/start",
+            "/api/v4/tasks/task-1/abort",
+            "/api/v4/chat/abort/task-1",
+        ] {
+            execution
+                .preflight(&ExecutionRequest {
+                    method: Method::POST,
+                    path: path.to_owned(),
+                    owner_user_id: None,
+                    body: None,
+                })
+                .unwrap_or_else(|error| panic!("{path} refused: {error}"));
+        }
+        let unsupported = execution
+            .preflight(&ExecutionRequest {
+                method: Method::POST,
+                path: "/api/v4/tasks/t1/tool_result".to_owned(),
+                owner_user_id: None,
+                body: None,
+            })
+            .unwrap_err();
+        assert_eq!(unsupported.code(), "execution_operation_unsupported");
+        assert_eq!(unsupported.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[test]
+    fn the_gate_admits_native_start_and_returns_typed_unsupported_instead_of_503() {
+        use tofu_front_host::RequestGate;
+        let execution = Arc::new(execution());
+        let gate = crate::execution::ExecutionGate::new(execution);
+        assert!(gate.refuse(&Method::POST, "/api/v4/tasks/start").is_none());
+        assert!(gate.refuse(&Method::POST, "/api/v4/tasks/t/abort").is_none());
+        assert!(gate.refuse(&Method::POST, "/api/v4/chat/abort/t").is_none());
+        let refusal = gate
+            .refuse(&Method::POST, "/api/v4/tasks/t/tool_result")
+            .expect("tool_result is not native");
+        assert_eq!(refusal.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(refusal.code, "execution_operation_unsupported");
+        assert!(!refusal.detail.contains("execution_host_unavailable"));
+    }
+
+    #[test]
+    fn a_python_task_kind_is_a_typed_unsupported_start() {
+        let execution = execution();
+        let failure = execution
+            .start_task(
+                7,
+                &json!({"kind": "longform-report", "topic": "a topic"}),
+            )
+            .unwrap_err();
+        assert_eq!(failure.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(failure.code, "execution_operation_unsupported");
+        assert!(failure.detail.contains("never proxies"));
+    }
+
+    #[test]
+    fn native_start_requires_identity_and_messages() {
+        let execution = execution();
+        let failure = execution.start_task(7, &json!({"kind": "native-turn"})).unwrap_err();
+        assert_eq!(failure.status, StatusCode::BAD_REQUEST);
+        assert!(failure.detail.contains("taskId"));
+        let failure = execution
+            .start_task(
+                7,
+                &json!({
+                    "kind": "native-turn",
+                    "taskId": "t",
+                    "conversationId": "c",
+                    "turnId": "turn",
+                    "attemptId": "a",
+                    "model": "m"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(failure.status, StatusCode::BAD_REQUEST);
+        assert!(failure.detail.contains("messages"));
+    }
+
+    #[test]
+    fn abort_of_an_unknown_or_foreign_task_is_not_found() {
+        let execution = execution();
+        let failure = execution.abort_task(7, "missing").unwrap_err();
+        assert_eq!(failure.status, StatusCode::NOT_FOUND);
+        let failure = execution.abort_task(0, "missing").unwrap_err();
+        assert_eq!(failure.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn native_start_body_parses_roles_tool_calls_and_context() {
+        let request = to_start_request(
+            7,
+            &json!({
+                "kind": "native-turn",
+                "taskId": "task",
+                "conversationId": "conv",
+                "turnId": "turn",
+                "attemptId": "attempt",
+                "model": "model",
+                "provider": {"baseUrl": "http://127.0.0.1:9/v1"},
+                "messages": [
+                    {"role": "system", "content": "rules"},
+                    {"role": "user", "content": "go"},
+                    {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": "c1", "name": "probe", "arguments": {"a": 1}}
+                    ]},
+                    {"role": "tool", "content": "ok", "tool_call_id": "c1"}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(request.identity.owner_user_id, 7);
+        assert_eq!(request.messages.len(), 4);
+        assert_eq!(request.messages[2].tool_calls[0].arguments, "{\"a\":1}");
+        assert_eq!(request.messages[3].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(
+            request.context["provider"]["baseUrl"],
+            "http://127.0.0.1:9/v1"
+        );
+    }
+}

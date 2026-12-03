@@ -12,19 +12,23 @@ sole lifecycle manager and the Python supervisor daemon (`supervisor.py` HTTP
 server + `server_manager.LifecycleManager`) has been retired and deleted; see
 [Phase 2 progress](#phase-2-progress-manager-and-lifecycle).
 [Phase 3a](#phase-3a-rust-storagev2-client), the Rust storage.v2 client, is
-implemented and differentially verified but not yet wired in; two Phase 5
-leaf owners, the MCP client and the channel stdio host, have complete
-parity-tested ports, also not yet wired in
+implemented, differentially verified and wired into the Python boundary
+through a PyO3 extension (2026-12-03); two Phase 5 leaf owners, the MCP client
+and the channel stdio host, have complete parity-tested ports, also not yet
+wired in
 ([Phase 5 progress](#phase-5-progress-leaf-owners)). The independent Phase 5
 leaf [tofu-search](#phase-5-leaf-tofu-search) has its first two steps in
 (native text kernels; URL, authority, citation and HTML-extraction layers); on
 2026-11-26 its extension was built and executed in-process on the serving
 interpreter for the first time (see
 [In-process execution](#in-process-execution-and-the-interpreter-contract)).
-Phase 1, the rest of Phase 3, Phases 4–5 beyond those leaf owners and the rest
-of Phase 7 are not delivered here. Phase 6 has all node commands ported, but distribution
-still ships the Python node. The one other Rust round that exists is the
-evidence-only prototype in [Core loop prototype](#core-loop-prototype).
+Phase 1, the rest of Phase 3, Phase 4's scheduler/background-command/restart
+surface, and Phases 5 beyond those leaf owners are not delivered here. Phase 4
+now has a resident native host routed for `native-turn` execution
+([Phase 4 progress](#phase-4-execution-engine-resident-host-candidate-routed-for-native-turn));
+the remaining evidence-only boundary is the single-round `EnginePort`.
+Phase 6 has all node commands ported, but distribution
+still ships the Python node.
 [Where time goes](#where-time-goes) measures real Turns. The rest of this
 document is the design evidence for that decision and answers four questions: what
 exists, what it depends on, what the Rust system looks like, and how to reach it
@@ -789,19 +793,20 @@ still carry the Python copies of the metadata (validated, not deleted; they go
 with their owners in Phases 1–5), and no CPU-sized pool was introduced
 anywhere (open question under "Async runtime").
 
-**Phase 3a (Rust storage.v2 client): implemented 2026-11-18, not yet wired
-in.** The owner's model-routing keys are now read in Rust (read-only port)
-and `command()` fails closed without a redactor.
+**Phase 3a (Rust storage.v2 client): implemented 2026-11-18, wired into the
+Python boundary 2026-12-03.** The owner's model-routing keys are read in Rust
+(read-only port) and the Rust `command()` fails closed without a redactor.
 `packages/tofu-storage-client` is the one client for P1c/P1d, P4 and P5;
 coverage, differential evidence and decisions are in
 [Phase 3a: Rust storage.v2 client](#phase-3a-rust-storagev2-client). The pure
 retry/deadline decision tables from `lib/storage/retry.py` and
-`lib/storage/deadline_policy.py` now have a Rust implementation in
+`lib/storage/deadline_policy.py` have a Rust implementation in
 `packages/tofu-storage-client/src/policy.rs`, with the `tofu-storage-policy`
 oracle driver and `tests/storage/test_storage_policy_native_parity.py`
 (47 fixture cases across classic attempts, transient retry, v2 growth/replay
-and observed-service deadlines). Python remains the caller and the authority;
-there is no binding, selector, or live traffic change.
+and observed-service deadlines). `lib/storage/v2_client.py` is now a thin
+facade over the compiled extension; it keeps the Python owners listed in
+"Python boundary" below and no transport, pool or replay loop.
 
 **Phase 3b (Rust SQL authority): candidate evidence only; not on this tree.**
 The SQL `storage.v1` supervisor and online maintenance still launch the
@@ -1249,11 +1254,15 @@ HTML/preview; it is not a narrow operation gate. No checker tests are repeated,
 no references/tolerances are changed, and no full-import parity follows from
 this source-only specification.
 
-**Phase 4 (execution engine): implementation candidate; not accepted or
-routed.** `packages/tofu-core-rs/src/engine/` extends the prototype. Its
-library/replay-only scope excludes the resident scheduler, launch defaults and
-`serverctl_pkg/execution_host.py`.
-No live Turn runs on it, and no production restart is part of verification.
+**Phase 4 (execution engine): resident host candidate routed for
+`native-turn`.** `packages/tofu-core-rs/src/engine/` extends the prototype.
+`packages/tofu-execution-host` now owns owner-scoped start/steer/abort over
+that loop in-process, and `tofu-server` composes it as the `ExecutionPort`
+plus the task-start/abort route port for `kind: "native-turn"`. This is not a
+full replacement for `serverctl_pkg/execution_host.py`: the scheduler, launch
+defaults, background-command handoff, task-scoped external events, durable
+steer commit/requeue, multi-owner fan-out and restart recovery dispatch remain
+explicit gaps in `docs/ARCHITECTURE.md`. No Python child is spawned.
 
 | Plan item | Delivered as | Gate |
 |---|---|---|
@@ -2569,6 +2578,7 @@ fallback until their cutovers delete them.
 
 | Owner | Rust port | Python binding (parity seam) | Parity evidence |
 |---|---|---|---|
+| Paper research pipeline (`lib/paper/tools.py`, `ideate.py`, `survey.py`, `harvest.py`, `citations.py`, `latex_layout.py`, `artifact_repository.py`, `library_repository.py`, report section/deepen planners) | `packages/tofu-paper` (rlib; `tofu-paper-cli jsonl`) | Python keeps tool-registry assembly and wire tokenization (`build_paper_full_tool_context`, `local_wire_tools`), LLM dispatch, HTTP/PDF/TeX subprocess transport, library/artifact storage I/O, and message-carrier lifecycle; Rust owns epoch config/selection/policy/hash/telemetry, tool schemas and result projection, ideate ladder/candidate/verdict settlement, survey input shaping and three-tier gap verification, harvest batch/cache/entry/parse classification, citation selection classification, artifact/library projection normalization, and SyncTeX/MediaBox/section page queries | `cargo test` (47); `tests/paper/test_paper_full_tools.py`, `test_paper_ideate*.py`, `test_paper_survey*.py`, `test_paper_harvest*.py`, `test_paper_citations.py`, `test_latex_layout.py`, artifact/library repository and report/deepen suites |
 | MCP client (`packages/tofu-mcp`, sole client — `lib/mcp/client/_bridge.py` and `_coerce.py` deleted; `queue_policy.py`, `stdio_environment.py`, `transport.py`, `result_content.py`, `documents.py`, `bridge_relay.py`, `health_probe.py`, `browser_credentials.py`, `client/_install.py`, `client/_vendor.py`, `vendored.py`, `tool_search.py`, `progressive.py`, `connector_guidance.py`, `updates.py`, the registry edition filter) | `packages/tofu-mcp` (rmcp 3.11.0 client; binary `tofu-mcp-host`) | `lib/mcp/rust_host.py` (`RustMCPHost`, `RustMCPBridge`, host-to-binding callbacks; fail-closed `local_bridge()`) | `cargo test` (109); ten `tests/mcp_protocol/test_rust_*.py` suites, and `test_rust_coverage_map.py` proves every surviving (`COVERS`) and retired (`RETIRED_COVERS`, 23 files deleted) `tests/mcp_protocol` oracle file is Rust-backed |
 | Channel stdio host (`packages/tofu-channel-stdio`, sole core-side stdio host — Python `StdioLink` deleted from `lib/channels/protocol/stdio.py`; `_Peer` and `serve` kept) | `packages/tofu-channel-stdio` (std threads; binary `tofu-channel-stdio-link`) | `lib/channels/protocol/rust_stdio.py` (`RustStdioLink`, `link_binary`), fail-closed `stdio.stdio_link` and `AdapterHost.from_stdio` | `cargo test` (32, including a 26-step differential against test-only `_OracleStdioLink`); `tests/channels/conformance/` (`test_conformance.py`, `test_protocol_contract.py`, `test_rust_stdio_link.py`, `test_rust_stdio_selection.py`) all run against Rust `tofu-channel-stdio-link` with zero Python fallback |
 | Conversation-sync leaves (`lib/conversation_sync/`: cursor codec, cancellation envelope, attempt identity, public settings, execution-identity filters/binding, stored Turn-image decoding, incremental `DerivedRows` memo) | `packages/tofu-conversation-sync` (PyO3 abi3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (14); native parity (149); snapshot/turn-image/projection integration (405) |
@@ -2579,6 +2589,7 @@ fallback until their cutovers delete them.
 | Desktop bridge state (`lib/desktop/bridge.py`: agent registration/liveness, last poll, command queue and claims, pending long-poll ordering, result/stream settlement, device listing/matching/resolution, permission refusal plans, disconnect/lost-claim settlement and stream frames) | `packages/tofu-desktop` (rlib, `tofu-desktop-cli` JSON-lines daemon) | `lib/desktop/bridge.py` is a thin fail-closed RPC facade; pure ordering/admission plans stay in `tofu-runtime-ops::desktop::bridge` | `cargo test` (23); bridge addressing/v3/bounded-stream/exec-streaming, device routing/waits, node registry/protocol/pairing, relay and task/browser/paper callers |
 | Durable task-event I/O (`lib/tasks_pkg/event_log.py`: `read_events` pagination/cursor/envelope filtering, `read_event_bounds` normalization, `has_terminal_event` probe, append input/fence validation, batch/fallback payloads, stale rejection handling and event-batcher pending payload/byte accounting, batch planning, response classification, prefix/barrier failure state, storage request-frame construction, committed-event envelope parsing and response protocol/correlation/error classification and one-attempt orchestration with timeout/OSError mapping, and native send/receive framing over a real loopback socket and the retry/deadline replay loop) | `packages/tofu-event-log` (PyO3) | Python keeps the session pool/transport callbacks, batcher thread/queue/spill, logger, `EventFormatError` policy and the `_python_*` oracles | native parity (132) |
 | Turn projection helpers (`lib/turn_lifecycle.py`: delta text, preview, injection lanes, provenance, progress classification, steer folding and committed authors, file-change blocks/undo, batch-progress folding, plain-dict row transforms, `_derive_history_rows` orchestration, `_task_projection` base + injection/file/API-round tail, evidence/payload/patch builders, storage-free projection state, frame-failure classification/abort stamping, projection-frame decisions, batch-entry preparation, chunk state machine, durable-row reconciliation and the retry/bisection loop) | `packages/tofu-turn-lifecycle` (PyO3) | Cost, timeline, trace, stable segments, storage calls/durable reads and the event-store oracle stay Python; native `DerivedRows` owns the row memo | `cargo test` (1); native parity (262) |
+| Task tool handlers (`lib/tasks_pkg/handlers/tool_gateway.py`, `project.py`, `code_exec.py`, `misc/_human.py`, `misc/_agents.py`) | `packages/tofu-tasks-handlers` (`wave4_handlers_a/b` planners over the existing JSON-lines daemon) | Python keeps transport/OS glue (fabric inventory/SSH send, desktop bridge, local execution), filesystem/evidence collection and canonical receipt carriers; direct-sibling pairing, remote call admission, workspace placement context, SSH action/result formatting, batch read/freshness outcomes, execute settlement, search finalization, program gating/limits/settlement, code-exec terminal/preflight/kill metadata and ask_human/withdraw/desktop receipts call the existing RPCs | `cargo test` (73); targeted unified gateway, program failure/action, read/write gate, run-command metadata, ask_human and remote-worktree suites pass; pre-existing stale tests remain isolated (`_terms_cached`, `_TOOL_NAME_ALIASES`, wire-schema expectation, storage-sidecar-only sibling cases) |
 
 Durable task-manager and event-delivery planners (2026-12-03). The
 `tofu-tasks-handlers` manager domain now owns the ordered-event envelope and
@@ -2852,8 +2863,9 @@ taxonomy). They are embedded at compile time, so a contract edit rebuilds the
 crate. `contract_tests` and `test_rust_contract_projection_matches_python`
 check these values against the Python projections and the catalog.
 
-Verification: `cargo test` (30 cases, including a scripted peer for replay,
-streaming, pipelining, health, recovery and cancellation),
+Verification: `cargo test --locked --offline --features python` (58 lib cases,
+20 scripted-peer client cases, 5 policy cases, including replay, streaming,
+pipelining, health, recovery, cold-Hello cancellation and codec containment),
 `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`.
 `tests/storage/test_storage_v2_rust_client_differential.py` runs one recorded
 corpus through both clients. Each client gets its own real `tofu-db serve` in
@@ -2882,6 +2894,72 @@ matches:
 
 Two values are normalized: commit wall clocks (`*_at_ms`) and the watch
 epoch, because each authority has its own.
+
+### Python boundary (PyO3, 2026-12-03)
+
+**Problem.** `lib/storage/v2_client.py` still held a second transport, pool and
+replay loop after the Rust client was verified, so two clients could drift and
+the production path paid Python socket plumbing.
+
+**Decision.** `packages/tofu-storage-client` builds an abi3 extension
+(`python` feature, `src/python.rs`) registered with
+`scripts/build_native_extensions.py`. `lib/storage/v2_client.py` resolves it
+through `lib/storage/_v2_native.py` and fails closed with the build command
+when it is absent; there is no Python transport fallback.
+
+The boundary keeps only process-local owners:
+
+- credential redaction (`lib/tool_results/credential_redaction.py`) runs
+  before dispatch; the extension's `command` entry accepts the already-redacted
+  payload while the Rust-only `StorageV2Client::command` still refuses one
+  without an installed `WriteRedactor`;
+- committed-event publication and wake hints (`lib/storage/commit_events.py`)
+  run from the `StorageObserver` callback; a publication failure is re-raised
+  after the RPC returns because the command already committed;
+- metrics/logging/slow-wait presentation (`lib/observability`,
+  `lib/storage/deadline_policy.py`, `lib/storage/retry.py`);
+- readiness formatting (`eventBatchComposition`) and the frame-admission port
+  the resource controller binds (the Rust transport has its own response
+  bounds; the process budget stays exposed);
+- the asyncio guard: a call on an event-loop thread passes
+  `wait_for_authority=false`, keeping its attempt bound;
+- finite-number admission (`validate_finite_json_numbers`) and the stable
+  `StorageError` mapping.
+
+Callbacks are narrow: `set_observer` receives the Python observer,
+`bind_runtime_recovery` receives the supervisor resolver, and
+`PyCancellation` wraps the Rust token. The supervisor-owned embedded engine is
+the one remaining transport adapter (`lib/storage/v2_embedded_client.py`): its
+`request`/`request_many` return daemon-shaped envelopes to the same Rust pool
+and replay loop, while commit watches and checkpoint control stay on the
+runtime handle because they are engine FFI primitives, not semantic operations.
+
+**Cancellation and the GIL.** `Cancellation` moved to `src/cancel.rs` and is
+bound during the TCP Hello handshake as well as the exchange, so a supervisor
+Stop releases a peer that accepted TCP but never answered Hello (regression
+test `a_cold_hello_is_cancellable` and the Python cold-watch tests). Every
+blocking native call releases the GIL (`py.detach`), including checkpoint
+capability/control: keeping it made the differential's Python loopback proxy
+unable to forward the probe, which surfaced as a false `database_unavailable`
+(`test_checkpoint_capability_does_not_hold_the_gil_against_a_python_peer`).
+
+**Alternatives considered.** *A JSON-lines child process*: rejected for the
+hot path — every RPC would pay JSON framing and pipe latency, and the
+runtime-recovery callback could not cross without a second protocol. *Keep a
+Python fallback*: rejected because it recreates the duplicate client the
+cutover exists to remove.
+
+**Verification.** `cargo test --locked --offline --features python` (58 lib,
+20 client and 5 policy cases), `cargo clippy --all-targets --features python
+-- -D warnings`, `cargo fmt --check`; the extension is built/installed by
+`scripts/build_native_extensions.py --crates tofu-storage-client` (offline
+cargo build, abi3). Python
+`tests/storage/test_storage_v2_client.py` (public boundary),
+`tests/storage/test_storage_v2_client_native_parity.py` (facade vs raw
+extension on the recorded pre-cutover corpus),
+`tests/storage/test_storage_v2_embedded_client.py`, the policy, recovery,
+pool, congestion, cancellation and error-containment suites, and
+`test_storage_v2_rust_client_differential.py` against real daemons.
 
 ### Write-time redaction stays in `command()`
 
@@ -3052,10 +3130,13 @@ dispatch test. Python:
 
 ### Remaining for this leaf
 
-- The storage.v2 client remains the production Python client; the Rust client
-  is complete and differentially verified (Phase 3a) but is not yet wired
-  through PyO3, so `lib/storage/v2_client.py` still holds its own transport,
-  pool and retry loop.
+- `lib/storage/v2_client.py` is the thin PyO3 boundary over the Rust client.
+  Remaining Python there is deliberate process-local ownership: credential
+  redaction, committed-event publication, metrics/logging, readiness
+  formatting, cancellation-object adaptation and the asyncio guard.
+- `lib/storage/v2_embedded_client.py` keeps the supervisor-owned runtime
+  adapter plus its two engine FFI primitives (commit watch and checkpoint
+  control). It holds no pool or replay loop.
 - `lib/storage/supervisor.py` keeps process spawn/reap, stderr draining,
   embedded-runtime fencing, binary discovery and monitor threads.
 - `lib/storage/admitted_engine.py` still stages and leases engine copies;
@@ -3478,6 +3559,59 @@ defenses).
 `test_read_files_batch_ranges.py`, `test_workspace_lease*.py` and
 `test_rust_vertical_cutover*.py`; remaining Python in the four modules is
 transport/OS/durable-state glue named above.
+
+## Phase 5 leaf: project dispatch admission, scope and delegation (Wave 22)
+
+**Problem:** `lib/project_dispatch/` already delegated its largest pure state
+machines (acceptance, accounting, dependencies, continuation phase 1/2, review,
+publication and repository record checks) to `packages/tofu-project`, but four
+priority owners still composed policy in Python: `scope.granted_tools`'s
+catalog/lane/checkpoint/submit rules, `admit_call`'s file path/prefix plan and
+`FileScope` target fence, admission's model/turn gates and its account-binding
+role/continuation plan, and delegation's active-scope/synthetic/issued-policy
+gates plus original delegation/granter precedence. Those decisions are visible
+in authorization evidence, so two implementations risk divergence.
+
+**Decision:** the remaining pure planners are Rust-owned in the existing
+`tofu-project` RPC surface:
+
+- `pd_scope_granted_tools` composes the exact admitted names; Python supplies
+  the catalogs owned elsewhere (Coordinator role ceiling, scheduler family,
+  swarm artifact names) and keeps the `GrantedTools` MCP-name projection.
+- `pd_scope_file_plan` decides a file call's shape, canonical targets and
+  read/write prefix authority, returning a typed refusal kind so Python raises
+  the existing `ToolContractError`, `ValueError` or `ToolAdmissionRefused`.
+  `pd_scope_file_target_check` is the same policy for one `FileScope` target.
+- `pd_adm_model_admitted_gate` and `pd_adm_turn_dispatch_matches` decide the
+  pre-storage model and presentation-association gates; the account fence is
+  part of `pd_adm_validate_task_binding`.
+- `pd_adm_bind_account_plan` returns the frozen role, follow-up/resume source,
+  continuation flag, request-budget identity and predecessor watermarks;
+  `bind_account` still performs the reads, budget registration and ledger
+  observers.
+- `pd_del_check_active_scope`, `pd_del_check_synthetic`,
+  `pd_del_issued_policy_check`, `pd_del_original_delegation` and
+  `pd_del_original_granter` own the delegation admission gates; Python keeps
+  the Turn/attempt reads, lifecycle-audit records and effects they decide.
+
+Python keeps descriptor-confined file I/O (`openat`/`fstat`/`rename`), durable
+storage reads and writes, task mutation, audit records and process-local
+continuation state. The JSON bridge cannot carry callbacks, so a planner that
+would need to call back into a Python port stayed out of Rust.
+
+**Alternatives rejected:** moving the descriptor I/O into the daemon (it cannot
+inherit the caller's file descriptors or cancellation), a big-bang rewrite of
+the repository/service state machines (durable-CAS behavior and the selected
+storage authority are already Rust/SQL owners), and duplicating the catalogs in
+Rust (they belong to the Coordinator, scheduler and swarm owners).
+
+**Verification:** `cargo test --locked --offline --lib` in
+`packages/tofu-project` (78 passed, including new planner tests);
+`cargo clippy --locked --offline --lib --tests` clean;
+`tests/project_mod/test_project_dispatch_rust_contract.py` (every Python
+`pd_*` op has a Rust route, and a stale daemon names its rebuild);
+the 208-test admission/recovery/repository/wake joint suite and the scope /
+executor / restart suites pass against a freshly built daemon.
 
 ## Phase 5 leaf: tools bridge retirement (Wave 29)
 

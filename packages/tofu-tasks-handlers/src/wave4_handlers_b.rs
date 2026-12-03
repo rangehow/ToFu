@@ -3545,6 +3545,94 @@ mod tests {
     }
 
     #[test]
+    fn code_exec_terminal_preflight_and_kill_meta() {
+        let terminal = build_code_exec_terminal_meta(&json!({
+            "cmd": "sleep 1",
+            "tool_content": "out",
+            "backgrounded": false,
+            "not_run_badge": "",
+            "background_command_id": "bg_9",
+            "grep_search_intercepted": true,
+        }));
+        assert_eq!(terminal["meta"]["toolName"], "code_exec");
+        assert_eq!(terminal["meta"]["backgroundCommandId"], "bg_9");
+        assert_eq!(terminal["meta"]["grepSearchIntercepted"], true);
+
+        let preflight = build_code_exec_preflight_meta(&json!({
+            "kind": "redirected",
+            "command": "wget https://example.com/a.zip",
+            "tool_content": "staged",
+            "ok": true,
+            "badge": "download",
+            "receipt": {"staged": true},
+        }));
+        assert_eq!(preflight["status"], "done");
+        assert_eq!(preflight["meta"]["authenticatedDownloadRedirected"], true);
+        assert_eq!(preflight["meta"]["serverStagingReceipt"]["staged"], true);
+
+        let killed = format_kill_background_result(&json!({
+            "command_id": "bg_9", "killed": true,
+        }));
+        assert_eq!(killed["badge"], "killed");
+        assert_eq!(
+            killed["tool_content"],
+            "Background command bg_9 kill signalled."
+        );
+        let missing = format_kill_background_result(&json!({"command_id": ""}));
+        assert_eq!(missing["badge"], "error");
+        assert_eq!(missing["title"], "Missing command_id");
+    }
+
+    #[test]
+    fn agent_desktop_plan_and_outcome_helpers() {
+        let bad = plan_agent_desktop_outcome(&json!({
+            "kind": "desktop_params",
+            "fn_args": {"device": 5},
+        }));
+        assert_eq!(bad["ok"], false);
+        assert!(bad["error_text"]
+            .as_str()
+            .unwrap()
+            .contains("device must be an agent ID"));
+
+        let good = plan_agent_desktop_outcome(&json!({
+            "kind": "desktop_params",
+            "fn_args": {"device": "mac", "action": "click"},
+        }));
+        assert_eq!(good["ok"], true);
+        assert_eq!(good["selector"], "mac");
+        assert_eq!(good["params"]["action"], "click");
+        assert!(good["params"].get("device").is_none());
+
+        let error = plan_agent_desktop_outcome(&json!({
+            "kind": "desktop_error",
+            "error": "offline",
+            "offline_hint": " (device may reconnect)",
+        }));
+        assert_eq!(
+            error["text"],
+            "Desktop Agent Error: offline (device may reconnect)"
+        );
+
+        let shot = plan_agent_desktop_outcome(&json!({
+            "kind": "desktop_post_build",
+            "tool_content": {"__screenshot__": true},
+        }));
+        assert_eq!(shot["snippet"], "Screenshot captured");
+
+        let scheduler = plan_agent_desktop_outcome(&json!({
+            "kind": "scheduler_actor_error",
+            "is_scheduler_refused": true,
+            "error_message": "no grant",
+            "error_code": "scheduler_refused",
+        }));
+        assert_eq!(
+            scheduler["text"],
+            "Error: no grant (code: scheduler_refused) Nothing changed."
+        );
+    }
+
+    #[test]
     fn memory_browser_paper_skills_and_mcp_ops() {
         let err = plan_memory_operation(&json!({
             "fn_name": "update_memory",

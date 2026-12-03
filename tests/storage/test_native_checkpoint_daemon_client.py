@@ -15,22 +15,43 @@ pytestmark = pytest.mark.unit
 RUNTIME = '550e8400-e29b-41d4-a716-446655440000'
 
 
+class _Adapter:
+    def __init__(self, state):
+        self.state = state
+
+    def request(self, operation, body, command_id, deadline_unix_ms):
+        state = self.state
+        state.calls.append((operation, dict(body), {'command_id': command_id}))
+        reply = state.replies.popleft()
+        if isinstance(reply, BaseException):
+            raise reply
+        return {'status': 0, 'payload': reply, 'error_code': None,
+                'error_message': None, 'retryable': False}
+
+    def request_many(self, requests, deadline_unix_ms):
+        return [self.request(*request, None, deadline_unix_ms) for request in requests]
+
+    def probe_liveness(self):
+        return True
+
+    def set_timeout(self, seconds):
+        assert seconds >= 0
+
+    def close(self):
+        self.state.closed += 1
+
+
+class _AdapterClient(v2_client.StorageV2Client):
+    def __init__(self, adapter):
+        super().__init__(
+            '127.0.0.1', 0, b's' * 48, owner_id=7, tenant_id=3,
+            _transport_adapter=adapter)
+
+
 @pytest.fixture
-def transport(monkeypatch):
+def transport():
     state = SimpleNamespace(replies=deque(), calls=[], closed=0)
-    class Session:
-        def __init__(self, *args, **kwargs): pass
-        def set_timeout(self, seconds): assert seconds > 0
-        def probe_liveness(self): return True
-        def close(self): state.closed += 1
-        def request(self, operation, payload, **options):
-            state.calls.append((operation, payload, options))
-            reply = state.replies.popleft()
-            if isinstance(reply, BaseException): raise reply
-            return SimpleNamespace(status=0, json=lambda: reply)
-    monkeypatch.setattr(v2_client, 'StorageV2Session', Session)
-    client = v2_client.StorageV2Client('127.0.0.1', 1234, b's' * 48,
-                                      owner_id=7, tenant_id=3)
+    client = _AdapterClient(_Adapter(state))
     yield client, state
     client.close()
 

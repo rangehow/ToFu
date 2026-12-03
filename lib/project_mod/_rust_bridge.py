@@ -384,6 +384,11 @@ def _raise_rpc_error(resp: dict[str, Any], op: str) -> None:
         raise KeyError(message)
     if error_type == 'RuntimeError':
         raise RuntimeError(message)
+    if message.startswith('unknown tofu-project op:'):
+        raise RuntimeError(
+            f'{message}. The running {_BIN_NAME} is older than this checkout; rebuild '
+            'packages/tofu-project with `cargo build --locked --offline --bin '
+            'tofu-project-cli`, or remove the stale binary so the bridge builds it.')
     raise ValueError(message)
 
 

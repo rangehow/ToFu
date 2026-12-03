@@ -268,23 +268,40 @@ def current_continuation(task, *, require_account=False):
 def original_delegation(task, policy, *, repository=None):
     current = current_continuation(task, require_account=True)
     if current is not None:
-        return deepcopy(current['request']['delegation'])
-    if repository is not None:
+        current_delegation = current['request']['delegation']
+    else:
+        current_delegation = None
+    prior_delegation = None
+    shared_account = None
+    if current is None and repository is not None:
         from .delegation import request_delegation
         shared, prior = request_delegation(repository, task)
         if prior is not None:
-            return deepcopy(prior['request']['delegation'])
-        if shared is not None:
-            first = shared['accounts'][0]
-            return {**{key: first[key] for key in ('turnId', 'attemptId', 'taskId')}, 'policy': policy}
-    return {'turnId': task['_turnId'], 'attemptId': task['_attemptId'], 'taskId': task['id'], 'policy': policy}
+            prior_delegation = prior['request']['delegation']
+        elif shared is not None:
+            shared_account = shared['accounts'][0]
+    return _rust_bridge.call('pd_del_original_delegation', {
+        'current': current_delegation,
+        'prior': prior_delegation,
+        'shared_account': shared_account,
+        'policy': policy,
+        'turn_id': task['_turnId'],
+        'attempt_id': task['_attemptId'],
+        'task_id': task['id'],
+    }, sanitize=True)
 
 
 def original_granter(task, principal):
     current = current_continuation(task, require_account=True)
-    if current is not None:
-        return {key: current['grant'][key] for key in ('owner', 'subject', 'tenant')}
-    return {'owner': principal.require_owner(), 'subject': principal.subject_id, 'tenant': principal.tenant_id}
+    grant = ({key: current['grant'][key] for key in ('owner', 'subject', 'tenant')}
+             if current is not None else None)
+    if grant is not None:
+        owner, subject, tenant = 0, principal.subject_id, principal.tenant_id
+    else:
+        owner, subject, tenant = principal.require_owner(), principal.subject_id, principal.tenant_id
+    return _rust_bridge.call('pd_del_original_granter', {
+        'current_grant': grant, 'owner': owner, 'subject': subject, 'tenant': tenant,
+    }, sanitize=True)
 
 
 def ensure_open(value, source_attempt):

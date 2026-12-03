@@ -56,48 +56,55 @@ def test_shared_throttle_identity():
     assert retry_log_throttle() is retry_log_throttle()
 
 
-class _TimeoutSession:
-    outcomes: list = []
+class _BusyAdapter:
     calls: int = 0
 
-    def __init__(self, *args, **kwargs):
-        pass
-
-    def set_timeout(self, _seconds):
-        pass
-
-    def request(self, operation, payload, *, command_id, deadline_unix_ms):
+    def request(self, operation, body, command_id, deadline_unix_ms):
         type(self).calls += 1
-        raise StorageError(
-            'database_timeout', 'deadline_elapsed', True, 1)
+        return {
+            'status': 1, 'payload': None, 'error_code': 'database_busy',
+            'error_message': 'busy', 'retryable': True,
+        }
 
-    def close(self):
-        pass
+    def request_many(self, requests, deadline_unix_ms):
+        return [self.request(*request, None, 0) for request in requests]
 
     def probe_liveness(self):
         return True
 
+    def set_timeout(self, _seconds):
+        pass
+
+    def close(self):
+        pass
+
+
+class _AdapterClient(StorageV2Client):
+    def __init__(self, adapter):
+        self.adapter = adapter
+        super().__init__(
+            '127.0.0.1', 0, _SECRET, owner_id=7, tenant_id=3,
+            read_attempts=3, _transport_adapter=adapter)
+
 
 def test_v2_retry_burst_emits_one_warning_per_operation(
         monkeypatch, caplog):
-    monkeypatch.setattr(v2_module, 'StorageV2Session', _TimeoutSession)
     # Isolate the process-shared throttle from other tests.
     fresh = RetryLogThrottle(30.0)
     monkeypatch.setattr(v2_module, 'retry_log_throttle', lambda: fresh)
-    client = StorageV2Client(
-        '127.0.0.1', 1, _SECRET, owner_id=7, tenant_id=3, read_attempts=6,
-        timeout=0.05)
+    adapter = _BusyAdapter()
+    client = _AdapterClient(adapter)
     with caplog.at_level(logging.WARNING, logger='lib.storage.v2_client'):
         with pytest.raises(StorageError):
-            client.query('conversation.count', {}, deadline=0.05)
-    assert _TimeoutSession.calls == 6
+            client.query('conversation.count', {}, deadline=5.0)
+    assert _BusyAdapter.calls == 3
     warnings = [r for r in caplog.records
                 if r.levelno == logging.WARNING
                 and 'retrying query conversation.count' in r.getMessage()]
     assert len(warnings) == 1
     message = warnings[0].getMessage()
-    assert 'attempt 2/6' in message
-    assert 'database_timeout' in message
+    assert 'attempt 2/3' in message
+    assert 'database_busy' in message
     client.close()
 
 

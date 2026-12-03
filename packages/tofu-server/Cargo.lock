@@ -1059,6 +1059,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustls"
+version = "0.23.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
+dependencies = [
+ "once_cell",
+ "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-pki-types"
+version = "1.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-webpki"
+version = "0.103.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
+dependencies = [
+ "ring",
+ "rustls-pki-types",
+ "untrusted",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1298,6 +1332,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-core-rs"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "flate2",
+ "libc",
+ "rustls",
+ "serde_json",
+ "sha1_smol",
+ "sha2",
+ "tofu-contracts",
+ "tofu-db",
+ "tofu-storage-client",
+ "webpki-roots",
+]
+
+[[package]]
 name = "tofu-db"
 version = "0.2.0"
 dependencies = [
@@ -1325,6 +1376,15 @@ dependencies = [
  "uuid",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "tofu-execution-host"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tofu-core-rs",
+ "tofu-storage-client",
 ]
 
 [[package]]
@@ -1385,6 +1445,7 @@ version = "0.1.0"
 dependencies = [
  "http",
  "serde_json",
+ "tofu-execution-host",
  "tofu-front-host",
  "tofu-front-push",
  "tofu-storage-client",
@@ -1690,6 +1751,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7dcd9d09a39985f5344844e66b0c530a33843579125f23e21e9f0f220850f22a"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

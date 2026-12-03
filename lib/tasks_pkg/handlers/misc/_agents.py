@@ -47,10 +47,18 @@ def _handle_scheduler_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, c
     except Exception as error:
         if not isinstance(error, SchedulerRefused):
             logger.warning('[Scheduler] actor lookup failed; refusing %s', fn_name, exc_info=True)
-        detail = (f'{error} (code: {error.code})' if isinstance(error, SchedulerRefused) else
-                  'scheduler authority is unavailable; refused (fail closed). Retry once storage answers.')
+        built = _rust_bridge.call(
+            'handlers.plan_agent_desktop_outcome',
+            {
+                'kind': 'scheduler_actor_error',
+                'is_scheduler_refused': isinstance(error, SchedulerRefused),
+                'error_message': str(error),
+                'error_code': str(getattr(error, 'code', '') or ''),
+            },
+            sanitize=True,
+        )
         return simple_call(task, fn_name, fn_args, rn, round_entry, tc_id,
-                           executor=lambda *_args: failed_text(f'Error: {detail} Nothing changed.'),
+                           executor=lambda *_args: failed_text(str(built['text'])),
                            source='Scheduler', module_tag='Scheduler')
     fn_args['_source_conv_id'] = completion_conversation_id(task)
     fn_args['_source_task_id'] = task.get('id', '')
@@ -97,11 +105,16 @@ def _run_desktop(fn_name, fn_args, user_id='', cancellation=None, task=None, cal
     """
     from lib.desktop import format_desktop_result, send_desktop_command
     from lib.desktop.routing import RoutingRefusal, route_device_call
-    params = dict(fn_args)
-    selector = params.pop('device', None)
+    prepared = _rust_bridge.call(
+        'handlers.plan_agent_desktop_outcome',
+        {'kind': 'desktop_params', 'fn_args': fn_args},
+        sanitize=True,
+    )
+    if not prepared.get('ok'):
+        return str(prepared.get('error_text') or '')
+    params = dict(prepared.get('params') or {})
+    selector = prepared.get('selector')
     options = {} if cancellation is None else {'cancellation': cancellation}
-    if selector is not None and not isinstance(selector, str):
-        return 'Desktop Agent Error: device must be an agent ID or device name string'
     route = route_device_call(user_id, selector=selector)
     if isinstance(route, RoutingRefusal):
         return _desktop_error(f'{route.code}: {route.message}', task, route.agent)
@@ -122,15 +135,23 @@ def _desktop_error(error, task, target):
     if task is not None:
         from lib.desktop.device_waits import offline_hint
         hint = offline_hint(task, target['agent_id'] if target else None)
-    return f'Desktop Agent Error: {error}{hint}'
+    return str(_rust_bridge.call(
+        'handlers.plan_agent_desktop_outcome',
+        {'kind': 'desktop_error', 'error': str(error), 'offline_hint': hint},
+        sanitize=True,
+    )['text'])
 
 
 def _desktop_post_build(meta, tool_content, _fn_args):
     """Screenshot results arrive as a __screenshot__ dict; keep the UI snippet
     human-readable instead of str()-ing the base64 carrier."""
-    if isinstance(tool_content, dict) and tool_content.get('__screenshot__'):
-        meta['snippet'] = (
-            tool_content.get('_text_fallback') or 'Screenshot captured')[:120]
+    prepared = _rust_bridge.call(
+        'handlers.plan_agent_desktop_outcome',
+        {'kind': 'desktop_post_build', 'tool_content': tool_content},
+        sanitize=True,
+    )
+    if prepared.get('has_snippet'):
+        meta['snippet'] = str(prepared.get('snippet') or '')
 
 
 @tool_registry.tool_set(DESKTOP_TOOL_NAMES, category='desktop',

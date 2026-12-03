@@ -43,6 +43,7 @@ the exact consumer bindings without a package facade or import-time registry.
 from __future__ import annotations
 
 import hashlib
+from itertools import islice
 from typing import Callable, Optional
 
 from lib.identity import require_user_id
@@ -53,9 +54,6 @@ from lib.paper.contracts import (
     PAPER_FANIN_MAX_PAPERS,
     PAPER_FANIN_MAX_TEXT_CHARS,
     PAPER_SURVEY_MAX_PAPERS,
-    PAPER_SURVEY_WORKING_SET_PAPERS,
-    PAPER_SURVEY_CONTEXT_CHARS,
-    PAPER_SURVEY_EVIDENCE_SPAN_CHARS,
     PAPER_SURVEY_MAX_CLUSTERS,
     PAPER_SURVEY_MAX_GAPS,
     PAPER_SURVEY_MAX_GROUND_PROBES,
@@ -128,24 +126,24 @@ def _load_paper_inputs(
 
     user_id = require_user_id(user_id, context='paper survey input load')
     try:
-        paper_limit = max(1, min(int(max_papers), _SURVEY_MAX_PAPERS))
-        content_limit = max(1, min(int(per_paper_chars),
-                                   _SURVEY_PER_PAPER_CHARS))
+        plan = _rust_call(
+            'normalize_survey_id_batch',
+            {
+                'arxiv_ids': [
+                    str(raw) for raw in
+                    islice(arxiv_ids or (), _SURVEY_MAX_PAPERS)
+                ],
+                'max_papers': int(max_papers),
+                'per_paper_chars': int(per_paper_chars),
+                'chunk_size': PAPER_FANIN_MAX_PAPERS,
+            },
+        )
     except (TypeError, ValueError, OverflowError) as error:
         logger.warning('[Paper:Survey] invalid input budget: %s', error)
         return []
-    requested_ids = []
-    requested_seen = set()
-    for index, raw in enumerate(arxiv_ids or ()):
-        if index >= paper_limit:
-            break
-        normalized = _norm_id(raw)
-        if not normalized or normalized in requested_seen:
-            continue
-        requested_seen.add(normalized)
-        requested_ids.append(normalized)
-        if len(requested_ids) >= paper_limit:
-            break
+    paper_limit = int(plan['paper_limit'])
+    content_limit = int(plan['content_limit'])
+    requested_ids = list(plan['requested_ids'])
     try:
         repository = PaperLibraryRepository(user_id)
         entries = []
@@ -164,50 +162,31 @@ def _load_paper_inputs(
         )
         return []
 
-    entries_by_arxiv_id = {}
-    for entry in entries:
-        normalized = _norm_id(entry.arxiv_id)
-        if normalized and entry.parsed_text:
-            entries_by_arxiv_id.setdefault(normalized, entry)
-
-    output = []
-    seen = set()
-    for raw in requested_ids:
-        normalized = _norm_id(raw)
-        if not normalized or normalized in seen:
-            continue
-        seen.add(normalized)
-        if len(output) >= paper_limit:
-            logger.info(
-                '[Paper:Survey] input cap %d reached', paper_limit)
-            break
-        entry = entries_by_arxiv_id.get(normalized)
-        if entry is None:
-            logger.debug(
-                '[Paper:Survey] %s not in library — skipped', normalized)
-            continue
-
-        # Reports are secondary model claims, never original-source evidence.
-        content = entry.parsed_text
-        source_kind = 'parsed_text'
-        if not content.strip():
-            continue
-        output.append({
-            'arxiv_id': normalized,
-            'paper_hash': entry.paper_hash,
-            'source_version': entry.arxiv_id,
-            'parser_version': entry.parser_version,
-            'source_total_chars': entry.parsed_text_length,
-            'title': entry.title or f'arXiv:{normalized}',
-            'source': source_kind,
-            'content': content[:content_limit],
-        })
-
+    shaped = _rust_call(
+        'shape_survey_paper_inputs',
+        {
+            'requested_ids': requested_ids,
+            'entries': [
+                {
+                    'arxiv_id': entry.arxiv_id,
+                    'paper_hash': entry.paper_hash,
+                    'parsed_text': entry.parsed_text,
+                    'parsed_text_length': entry.parsed_text_length,
+                    'parser_version': entry.parser_version,
+                    'title': entry.title,
+                    'folder_id': entry.folder_id,
+                }
+                for entry in entries
+            ],
+            'paper_limit': paper_limit,
+            'content_limit': content_limit,
+        },
+    )
+    output = shaped['inputs']
     logger.info(
         '[Paper:Survey] loaded %d paper input(s) — %d reports, %d parsed text',
-        len(output),
-        sum(1 for paper in output if paper['source'] == 'report'),
-        sum(1 for paper in output if paper['source'] == 'parsed_text'),
+        len(output), int(shaped.get('report_count') or 0),
+        int(shaped.get('parsed_text_count') or 0),
     )
     return output
 
@@ -220,18 +199,25 @@ def _library_id_set(candidate_ids=(), *, user_id: int,
     from lib.paper.library_repository import PaperLibraryRepository
 
     user_id = require_user_id(user_id, context='paper survey library lookup')
-    requested_ids = []
-    requested_seen = set()
-    for index, raw in enumerate(candidate_ids or ()):
-        if index >= _SURVEY_MAX_PAPERS:
-            break
-        normalized = _norm_id(raw)
-        if not normalized or normalized in requested_seen:
-            continue
-        requested_seen.add(normalized)
-        requested_ids.append(normalized)
-        if len(requested_ids) >= _SURVEY_MAX_PAPERS:
-            break
+    try:
+        plan = _rust_call(
+            'normalize_survey_id_batch',
+            {
+                'arxiv_ids': sanitize_json(
+                    list(islice(candidate_ids or (), _SURVEY_MAX_PAPERS))),
+                'max_papers': _SURVEY_MAX_PAPERS,
+                'per_paper_chars': _SURVEY_PER_PAPER_CHARS,
+                'chunk_size': PAPER_FANIN_MAX_PAPERS,
+            },
+        )
+    except Exception as error:
+        logger.error(
+            '[Paper:Survey] library id-set normalization failed: %s',
+            error,
+            exc_info=True,
+        )
+        return set()
+    requested_ids = list(plan['requested_ids'])
     try:
         repository = PaperLibraryRepository(user_id)
         entries = []
@@ -254,66 +240,6 @@ def _library_id_set(candidate_ids=(), *, user_id: int,
         if normalized:
             ids.add(normalized)
     return ids
-
-
-def _tier_ids(id_list, lib_ids: set, stripped: list, tiers: dict,
-              ground_fn, ground_cache: dict, ground_state: dict,
-              abort_check=None) -> list:
-    """Classify each id into library / grounded / hallucinated (R2/R3 seam v2).
-
-    Returns the kept ids (library + grounded). Records:
-      * ``stripped`` (list): ids that are hallucinations (not in library, and
-        ``ground_fn`` could not confirm them) — removed from the entry.
-      * ``tiers`` (dict): id → 'library' | 'grounded' for every KEPT id.
-      * ``ground_cache`` (dict): id → bool memo so a repeated id isn't
-        re-grounded (one network probe per distinct id per verify pass).
-
-    ``library`` (a pure DB-set hit) is checked first and is free; ``grounded``
-    (``ground_fn`` confirms the paper exists) costs one title lookup and is the
-    fallback that keeps a real-but-not-yet-harvested citation alive; anything
-    else is a fabrication.
-    """
-    if not isinstance(id_list, (list, tuple)):
-        return []
-    if len(id_list) > PAPER_SURVEY_MAX_IDS_PER_ENTRY:
-        ground_state['references_truncated'] += (
-            len(id_list) - PAPER_SURVEY_MAX_IDS_PER_ENTRY)
-    kept = []
-    for raw in id_list[:PAPER_SURVEY_MAX_IDS_PER_ENTRY]:
-        nid = _norm_id(raw)
-        if not nid:
-            # A dict entry with no salvageable id is an unverifiable CLAIM —
-            # record it as stripped rather than silently skipping it.
-            if isinstance(raw, dict):
-                stripped.append(str(raw)[:80])
-            continue
-        if nid in lib_ids:
-            kept.append(nid)
-            tiers[nid] = 'library'
-            continue
-        # Not in the shelf — is it a real paper (grounded) or a hallucination?
-        if nid not in ground_cache:
-            if abort_check is not None and abort_check():
-                raise AbortedError('paper survey grounding aborted')
-            if ground_state['probes'] >= PAPER_SURVEY_MAX_GROUND_PROBES:
-                ground_state['probes_suppressed'] += 1
-                ground_cache[nid] = False
-            else:
-                ground_state['probes'] += 1
-                try:
-                    ground_cache[nid] = (
-                        bool(ground_fn(nid)) if ground_fn else False)
-                except Exception as error:
-                    logger.debug(
-                        '[Paper:Survey] grounding probe failed for %s: %s',
-                        nid, error)
-                    ground_cache[nid] = False
-        if ground_cache[nid]:
-            kept.append(nid)
-            tiers[nid] = 'grounded'
-        else:
-            stripped.append(nid)
-    return kept
 
 
 def _verify_against_library(gap_map: dict, *, user_id: int,
@@ -362,30 +288,24 @@ def _verify_against_library(gap_map: dict, *, user_id: int,
         lib_ids = _library_id_set(
             _extract_survey_ids(gap_map), user_id=user_id,
             folder_id=folder_id)
-    use_batch_grounding = ground_fn is None
-    if use_batch_grounding:
-        ground_fn = _fetch_arxiv_title
-
-    out = dict(gap_map)
-    out['schema_version'] = OPEN_GAPS_SCHEMA_VERSION
-    stripped: list = []
-    all_tiers: dict = {}      # id → 'library'|'grounded' across the whole map
-    ground_cache: dict = {}   # id → bool, one probe per distinct id; bounded by construction (function-local per-run memo)
-    ground_state = {
-        'probes': 0,
-        'probes_suppressed': 0,
-        'references_truncated': 0,
-        'batches': 0,
-    }
-    if use_batch_grounding:
-        candidates = sorted(
-            _extract_survey_ids(gap_map) - set(lib_ids)
-        )[:PAPER_SURVEY_MAX_GROUND_PROBES]
+    lib_ids = set(lib_ids or ())
+    plan = _rust_call(
+        'plan_survey_ground_probes',
+        {
+            'gap_map': sanitize_json(gap_map),
+            'max_probes': PAPER_SURVEY_MAX_GROUND_PROBES,
+            'lib_ids': sorted(lib_ids),
+        },
+    )
+    candidates = list(plan.get('candidates') or ())
+    ground_results = {}
+    batch_mode = ground_fn is None
+    ground_batches = 0
+    initial_probes = 0
+    if batch_mode:
         if candidates:
             if abort_check is not None and abort_check():
                 raise AbortedError('paper survey grounding aborted')
-            ground_state['probes'] = len(candidates)
-            ground_state['batches'] = 1
             try:
                 batch_titles = _fetch_arxiv_titles(candidates)
             except Exception as error:
@@ -395,103 +315,44 @@ def _verify_against_library(gap_map: dict, *, user_id: int,
                 batch_titles = {}
             if not isinstance(batch_titles, dict):
                 batch_titles = {}
-            ground_cache.update({
+            ground_results = {
                 arxiv_id: bool(batch_titles.get(arxiv_id))
                 for arxiv_id in candidates
-            })
+            }
+            ground_batches = 1
+            initial_probes = len(candidates)
+    else:
+        for arxiv_id in candidates:
+            if abort_check is not None and abort_check():
+                raise AbortedError('paper survey grounding aborted')
+            try:
+                ground_results[arxiv_id] = bool(ground_fn(arxiv_id))
+            except Exception as error:
+                logger.debug(
+                    '[Paper:Survey] grounding probe failed for %s: %s',
+                    arxiv_id, error)
+                ground_results[arxiv_id] = False
 
-    # clusters
-    raw_clusters = gap_map.get('clusters')
-    cluster_rows = raw_clusters if isinstance(raw_clusters, list) else []
-    clusters = []
-    for c in cluster_rows[:PAPER_SURVEY_MAX_CLUSTERS]:
-        if not isinstance(c, dict):
-            continue
-        c2 = dict(c)
-        c2['papers'] = _tier_ids(c.get('papers'), lib_ids, stripped, all_tiers,
-                                 ground_fn, ground_cache, ground_state,
-                                 abort_check)
-        clusters.append(c2)
-    out['clusters'] = clusters
-
-    # method_matrix — a row IS a paper; drop only a hallucinated-paper row
-    raw_matrix = gap_map.get('method_matrix')
-    matrix_rows = raw_matrix if isinstance(raw_matrix, list) else []
-    matrix = []
-    for m in matrix_rows[:PAPER_SURVEY_MAX_MATRIX_ROWS]:
-        if not isinstance(m, dict):
-            continue
-        kept = _tier_ids([m.get('paper')], lib_ids, stripped, all_tiers,
-                         ground_fn, ground_cache, ground_state, abort_check)
-        if kept:
-            m2 = dict(m)
-            m2['paper'] = kept[0]   # normalized bare id (salvaged if dict-shaped)
-            matrix.append(m2)
-    out['method_matrix'] = matrix
-
-    # open_gaps — drop only when ALL evidence is hallucination; flag low_confidence
-    raw_gaps = gap_map.get('open_gaps')
-    gap_rows = raw_gaps if isinstance(raw_gaps, list) else []
-    gaps = []
-    dropped_gaps = 0
-    for g in gap_rows[:PAPER_SURVEY_MAX_GAPS]:
-        if not isinstance(g, dict):
-            continue
-        g2 = _normalize_gap(g)
-        gap_tiers: dict = {}
-        g2['evidence'] = _tier_ids(g.get('evidence'), lib_ids, stripped, gap_tiers,
-                                   ground_fn, ground_cache, ground_state,
-                                   abort_check)
-        if not g2['evidence']:
-            dropped_gaps += 1
-            logger.info('[Paper:Survey] dropped hallucinated open_gap %s (all evidence '
-                        'unresolvable): %.80s', g.get('id', '?'), g.get('gap', ''))
-            continue
-        lib_n = sum(1 for t in gap_tiers.values() if t == 'library')
-        gnd_n = sum(1 for t in gap_tiers.values() if t == 'grounded')
-        g2['evidence_tiers'] = {k: gap_tiers[k] for k in
-                                {_norm_id(e) for e in g2['evidence']} if k in gap_tiers}
-        g2['library_evidence_count'] = lib_n
-        g2['grounded_evidence_count'] = gnd_n
-        g2['reference_verification'] = {
-            'support': 'identity_only',
-            'closest_work': 'unverified',
-            'counterevidence': 'unverified',
-            'note': 'Preserved model claims; source existence does not establish entailment.',
-        }
-        g2['low_confidence'] = True  # identity verification is not entailment
-        all_tiers.update(gap_tiers)
-        if g2['low_confidence']:
-            logger.info('[Paper:Survey] open_gap %s has unverified entailment '
-                        '(%d grounded / %d library): %.60s', g.get('id', '?'),
-                        gnd_n, lib_n, g.get('gap', ''))
-        gaps.append(g2)
-    out['open_gaps'] = gaps
-    out = _ensure_open_gap_ids(out)
-
-    # missing_ids = grounded (real but not yet in the shelf) → next harvest;
-    # stripped_ids = hallucinations removed.
-    missing = sorted({nid for nid, t in all_tiers.items() if t == 'grounded'})
-    uniq_stripped = sorted(set(stripped))
-    out['stripped_ids'] = uniq_stripped
-    out['missing_ids'] = missing
-    out['verification_budget'] = {
-        'max_clusters': PAPER_SURVEY_MAX_CLUSTERS,
-        'max_method_matrix_rows': PAPER_SURVEY_MAX_MATRIX_ROWS,
-        'max_open_gaps': PAPER_SURVEY_MAX_GAPS,
-        'max_ids_per_entry': PAPER_SURVEY_MAX_IDS_PER_ENTRY,
-        'max_ground_probes': PAPER_SURVEY_MAX_GROUND_PROBES,
-        'clusters_truncated': max(
-            0, len(cluster_rows) - PAPER_SURVEY_MAX_CLUSTERS),
-        'method_matrix_rows_truncated': max(
-            0, len(matrix_rows) - PAPER_SURVEY_MAX_MATRIX_ROWS),
-        'open_gaps_truncated': max(
-            0, len(gap_rows) - PAPER_SURVEY_MAX_GAPS),
-        'references_truncated': ground_state['references_truncated'],
-        'ground_probes': ground_state['probes'],
-        'ground_batches': ground_state['batches'],
-        'ground_probes_suppressed': ground_state['probes_suppressed'],
-    }
+    verified = _rust_call(
+        'verify_gap_map_against_library',
+        {
+            'gap_map': sanitize_json(gap_map),
+            'lib_ids': sorted(lib_ids),
+            'ground_results': ground_results,
+            'batch_mode': batch_mode,
+            'ground_batches': ground_batches,
+            'initial_probes': initial_probes,
+            'max_clusters': PAPER_SURVEY_MAX_CLUSTERS,
+            'max_matrix_rows': PAPER_SURVEY_MAX_MATRIX_ROWS,
+            'max_gaps': PAPER_SURVEY_MAX_GAPS,
+            'max_ids_per_entry': PAPER_SURVEY_MAX_IDS_PER_ENTRY,
+            'max_ground_probes': PAPER_SURVEY_MAX_GROUND_PROBES,
+        },
+    )
+    out = verified['gap_map']
+    dropped_gaps = int(verified.get('dropped_gaps') or 0)
+    uniq_stripped = list(out.get('stripped_ids') or ())
+    missing = list(out.get('missing_ids') or ())
     if uniq_stripped or missing:
         logger.warning('[Paper:Survey] library gate — %d hallucination(s) stripped, '
                        '%d grounded-not-harvested → missing_ids, %d gap(s) dropped',
@@ -686,46 +547,27 @@ def build_survey(direction: str, arxiv_ids, *, lang: str = 'en', user_id: int,
             'citation_audit': None, 'inputs_used': len(inputs),
             'usage': usage_meter.snapshot(),
         }
-    gap_map.setdefault('schema_version', OPEN_GAPS_SCHEMA_VERSION)
-    gap_map['direction'] = direction
-    gap_map['lang'] = lang
-    gap_map['library_folder_id'] = folder_id
-    gap_map['surveyed_count'] = len(inputs)
-    gap_map['surveyed_arxiv_ids'] = sorted(surveyed_ids)
-    corpus_ids = {_norm_id(p['arxiv_id']) for p in corpus_inputs}
-    gap_map['coverage'] = {
-        'mode': 'hierarchical_all_admitted_excerpts', 'corpus_count': len(corpus_inputs),
-        'complete': len(inputs) == len(corpus_inputs),
-        'batch_failures': batch_failures, 'cache_hits': calls.cache_hits,
-        'selected_count': len(inputs), 'selected_arxiv_ids': sorted(surveyed_ids),
-        'unread_arxiv_ids': sorted(corpus_ids - surveyed_ids),
-        'full_papers_read': 0, 'source_prefix_chars': _SURVEY_PER_PAPER_CHARS,
-        'max_corpus_papers': PAPER_SURVEY_MAX_PAPERS,
-        'max_working_set_papers': PAPER_SURVEY_WORKING_SET_PAPERS,
-        'max_context_chars': PAPER_SURVEY_CONTEXT_CHARS,
+    finalize_payload = {
+        'gap_map': sanitize_json(gap_map),
+        'direction': direction,
+        'lang': lang,
+        'folder_id': folder_id,
+        'inputs': sanitize_json(inputs),
+        'corpus_inputs': sanitize_json(corpus_inputs),
+        'batch_failures': sanitize_json(batch_failures),
+        'cache_hits': int(calls.cache_hits),
+        'evidence_cards': sanitize_json(evidence_cards),
     }
-    gap_map['evidence_cards'] = evidence_cards
+    gap_map = _rust_call('finalize_survey_gap_map', finalize_payload)
     try:
         assess_gaps(gap_map.get('open_gaps', []), evidence_cards,
                     {p['arxiv_id']: p for p in corpus_inputs}, calls)
     except AbortedError:
         return {'ok': False, 'error': 'aborted', 'inputs_used': len(inputs),
                 'open_gaps': gap_map, 'survey_md': survey_md, 'usage': usage_meter.snapshot()}
-    if batch_failures:
-        for gap in gap_map.get('open_gaps', []):
-            gap['assessment_incomplete'] = True
-            gap['low_confidence'] = True
-            if gap.get('status') != 'closed':
-                gap['status'] = 'uncertain'
-    matrix_ids = {_norm_id(row.get('paper')) for row in
-                  (gap_map.get('method_matrix') or []) if isinstance(row, dict)}
-    matrix_ids.discard('')
-    covered = surveyed_ids & matrix_ids
-    gap_map['method_matrix_coverage'] = {
-        'covered': len(covered), 'total': len(surveyed_ids),
-        'ratio': round(len(covered) / len(surveyed_ids), 3) if surveyed_ids else 0.0,
-        'missing_arxiv_ids': sorted(surveyed_ids - covered),
-    }
+    finalize_payload['gap_map'] = sanitize_json(gap_map)
+    finalize_payload['after_assess'] = True
+    gap_map = _rust_call('finalize_survey_gap_map', finalize_payload)
 
     # Pin #3 — citation audit on the prose.
     audit = _audit_citations(survey_md)

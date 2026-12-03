@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "tofu-storage-client"
+version = "0.1.0"
+description = "Rust storage.v2 client for Tofu"
+requires-python = ">=3.10"
+license = "MIT"
+
+[tool.maturin]
+module-name = "tofu_storage_client"
+features = ["python"]

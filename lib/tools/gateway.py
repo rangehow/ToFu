@@ -2,24 +2,17 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections.abc import Mapping
 from typing import Any, Callable
 
 from lib.conversation_sync.settled_rows import (
-    is_settled, memo_get, memo_put, rows_memo, settle_or_none,
+    is_settled, memo_get, memo_put, rows_memo,
 )
 from lib.log import get_logger
 from lib.tools import _rust_bridge as _bridge
-from lib.tools.background_guidance import project_background_tool_guidance
-from lib.tools.contracts import (
-    ToolContractError,
-    clamp_tool_arguments_from_documents,
-    display_text_warning,
-    validate_tool_arguments_from_documents,
-)
+from lib.tools.contracts import clone_decoded_result_schema
 from lib.tools.discovery_vocabulary import CAPABILITY_SEARCH_CONCEPTS  # noqa: F401
 from lib.tools.poll import BACKGROUND_TOOL_NAMES
 
@@ -348,6 +341,31 @@ def _project_decoded_result_schema(keep):
     return dict(_bridge.call('project_decoded_result_schema', {'tool': keep}, sanitize=True))
 
 
+def _freeze_decoded_result_declarations(tools: list[Any]) -> list[Any]:
+    """Freeze producer declarations with Python's JSON encoder before the bridge.
+
+    The bridge sanitizes arbitrary Python values (non-string mapping keys,
+    NaN/Infinity, cycles, unsupported objects), which would erase exactly the
+    defects ``serialize_decoded_result_schema`` must refuse.  Canonicalizing
+    here keeps the Python-JSON contract exact; the Rust wire batch still owns
+    description projection and provider-schema normalization.
+    """
+    prepared: list[Any] = []
+    for tool in tools:
+        if isinstance(tool, dict) and tool.get('decoded_result_schema') is not None:
+            try:
+                frozen = clone_decoded_result_schema(tool['decoded_result_schema'])
+            except (TypeError, ValueError):
+                tool = {
+                    key: value for key, value in tool.items()
+                    if key != 'decoded_result_schema'
+                }
+            else:
+                tool = {**tool, 'decoded_result_schema': frozen}
+        prepared.append(tool)
+    return prepared
+
+
 def sanitize_wire_tools(
     tools: Any,
     *,
@@ -372,7 +390,7 @@ def sanitize_wire_tools(
             return tools
     res = _bridge.call(
         'gateway_sanitize_wire_batch',
-        {'tools': tools, 'kimi': kimi},
+        {'tools': _freeze_decoded_result_declarations(tools), 'kimi': kimi},
         sanitize=True,
     )
     for ev in res.get('isolation_events') or res.get('isolations') or ():

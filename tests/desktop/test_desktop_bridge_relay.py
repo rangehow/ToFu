@@ -62,20 +62,13 @@ _OWNER_SCRIPT = textwrap.dedent('''
 
 
 @pytest.fixture
-def isolated_bridge(monkeypatch):
+def isolated_bridge():
     from lib.desktop import bridge
-    monkeypatch.setattr(bridge, '_last_poll', [0.0])
-    with bridge.command_queue_lock:
-        bridge.command_queue.clear()
-        bridge._agents.clear()
-        bridge._streams.clear()
+    bridge.reset_state()
     yield bridge
     from lib.desktop.bridge_relay import stop_bridge_owner
     stop_bridge_owner()
-    with bridge.command_queue_lock:
-        bridge.command_queue.clear()
-        bridge._agents.clear()
-        bridge._streams.clear()
+    bridge.reset_state()
 
 
 @pytest.fixture

@@ -1020,9 +1020,7 @@ def test_the_status_payload_flags_outdated_agents(
     agents are NOT (never cry wolf)."""
     from lib.desktop import bridge as db
     from lib.version import __version__ as sv
-    monkeypatch.setattr(db, '_last_poll', [0.0])
-    with db.command_queue_lock:
-        db._agents.clear()
+    db.reset_state()
     db.register_agent('agent-old', {'name': 'old', 'version': '0.14.2'},
                       user_id='1')
     db.register_agent('agent-cur', {'name': 'cur', 'version': sv.strip()},

@@ -28,20 +28,9 @@ from lib.desktop import bridge as db
 @pytest.fixture(autouse=True)
 def _clean_bridge(monkeypatch):
     monkeypatch.setenv('TOFU_REMOTE_WORKTREE', '1')
-    monkeypatch.setattr(db, '_last_poll', [0.0])
-    with db.command_queue_lock:
-        db.command_queue.clear()
-        db._agents.clear()
-        db._streams.clear()
-    with db._async_waiters_lock:
-        db._async_waiters.clear()
+    db.reset_state()
     yield
-    with db.command_queue_lock:
-        db.command_queue.clear()
-        db._agents.clear()
-        db._streams.clear()
-    with db._async_waiters_lock:
-        db._async_waiters.clear()
+    db.reset_state()
 
 
 def _run_async(coro):
@@ -257,13 +246,12 @@ def test_remote_run_meta_terminal_shape(tmp_path, monkeypatch, explicit_timeout)
 
 @pytest.mark.api
 def test_streams_endpoint_returns_assembled(flask_client):
-    with db.command_queue_lock:
-        db.command_queue['c9'] = {
-            'id': 'c9', 'type': 'project_run_command', 'params': {},
-            'created_at': time.time(), 'event': threading.Event(),
-            'result': None, 'error': None, 'user_id': '1',
-            'target_agent_id': 'agent-A', 'claimed_agent_id': 'agent-A',
-        }
+    db.register_agent('agent-A', {'name': 'agent-A', 'capabilities': {'exec': True}},
+                      user_id='1')
+    result, error = db.enqueue_desktop_command(
+        'project_run_command', {}, target_agent_id='agent-A', user_id='1', cmd_id='c9')
+    assert error is None and result == 'c9'
+    db.take_pending_commands(agent_id='agent-A', user_id='1')
     db.resolve_streams(
         [
             {'cmd_id': 'c9', 'seq': 1, 'stream': 'stdout',
@@ -293,12 +281,10 @@ def test_remote_feature_switch_does_not_disable_bridge_authority(monkeypatch):
     assert out.get('project_remote') is None
     db.register_agent('agent-A', {'name': 'mac'}, user_id='owner')
     db.register_agent('agent-B', {'name': 'win'}, user_id='owner')
-    cmd = {'id': 'drill-1', 'type': 'desktop_list_files', 'params': {},
-           'created_at': time.time(), 'event': threading.Event(),
-           'result': None, 'error': None, 'target_agent_id': 'agent-A',
-           'user_id': 'owner'}
-    with db.command_queue_lock:
-        db.command_queue['drill-1'] = cmd
+    result, error = db.enqueue_desktop_command(
+        'desktop_list_files', {}, target_agent_id='agent-A', user_id='owner',
+        cmd_id='drill-1')
+    assert error is None and result == 'drill-1'
     cmds = _run_async(db.take_pending_commands_async(
         timeout=0.3, agent_id='agent-B', user_id='owner'))
     assert cmds == []

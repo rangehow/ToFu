@@ -302,9 +302,7 @@ def _cleanup(base: str) -> None:
     from lib.desktop import bridge as db
     for node_id in _nodes(base):
         _api(base, 'DELETE', f'/api/v4/desktop/nodes/{node_id}')
-    with db.command_queue_lock:
-        db.command_queue.clear()
-        db._agents.clear()
+    db.reset_state()
 
 
 def _send(node_id: str, cmd_type: str, params: dict) -> dict:

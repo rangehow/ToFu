@@ -113,16 +113,40 @@ tofu-server
   └─ execution port       native owner for supported start/abort operations
 ```
 
-`tofu-server serve` binds `TOFU_FRONT_LISTEN` (ephemeral `:0` is valid) and runs
-the front host in `standalone` mode. `tofu-server check` composes the same graph
-without binding and prints the boot report JSON. A named
-`TOFU_FRONT_UPSTREAM` is a typed configuration error: the binary never proxies
-to the retained application, and an unclaimed path is a local `404` (RFC 7807
-on `/api/v4/*`) rather than a gateway request. With
-`TOFU_STORAGE_CONNECTION_FILE` present, the one storage client backs credential
-validation, conversation SSE and native routes; without it, health/static still
-serve and every storage route fails closed with `503 database_unavailable`. No
-fallback store, proxy or child process is opened.
+`tofu-server serve` is the production HTTP/API entrypoint. It accepts the
+launcher's `PORT` + `BIND_HOST` pair, or the explicit front-door
+`TOFU_FRONT_LISTEN` (ephemeral `:0` is valid), and runs the front host in
+`standalone` mode. It writes the same `data/.server.lock` (`<pid>@<host>`) that
+`tofu-manager`, `serverctl`, `stop.sh` and the pre-cutover entrypoint read, and
+refuses a second live holder unless `TOFU_SKIP_LOCK=1` is explicit. `tofu-server
+check` composes the same graph without binding and prints the boot report JSON.
+A named `TOFU_FRONT_UPSTREAM` is a typed configuration error: the binary never
+proxies to the retained application, and an unclaimed path is a local `404`
+(RFC 7807 on `/api/v4/*`) rather than a gateway request. A TLS request
+(`TOFU_TLS=1`, `TLS_CERTFILE`, `TLS_KEYFILE`, or the legacy `--certfile` /
+`--keyfile`) is refused instead of silently serving plaintext. With
+`TOFU_STORAGE_CONNECTION_FILE` present — or, absent that variable, the native
+`data/native-storage-connection.json` document — the one storage client backs
+credential validation, conversation SSE and native routes; without either,
+health/static still serve and every storage route fails closed with `503
+database_unavailable`. No fallback store, proxy or child process is opened.
+
+**Production entrypoint cutover.** The serving process launched by
+`tofu-manager`, `tofu ctl start`, `tofu bootstrap`, `supervisor.sh` and the
+system-supervisord template is `tofu-server serve`; the manager resolves it via
+`TOFU_SERVER_BINARY`, checkout release/debug outputs, or `PATH` and fails
+closed with the build hint when absent. `tofu serve` dispatches to the same
+binary; `tofu-front-host` moved to `tofu front-host` for the optional
+front-door-only topology. `server.py` is now a pure compatibility shim: it
+parses the retained `--host`/`--port`/`--listen`/`--no-tls` spelling and
+`execv`s `tofu-server serve` in the same PID. It contains no application,
+route, storage, execution or lifecycle logic, and it does not hand off to or
+spawn a Python server. `asgi.py` and `bootstrap_pkg.server_entry` fail closed
+with an actionable message instead of starting the retired Python backend. The
+Docker image and supervisord program exec the compiled binary directly. The
+previous Python application modules remain in the tree only as behavioral
+oracles until their owning tests are retired; no production entrypoint imports
+them.
 
 **Resident execution.** `tofu-server` composes one
 `tofu_execution_host::NativeExecutionHost` and installs it as both the
@@ -183,12 +207,24 @@ rejected: the binary either runs the native owner or returns a typed gap.
   the host's lane;
 - the WS `/api/push` socket door and its Python publish bridge;
 - manager-owned restart commit points, rollback, known-good retention and
-  resident-process replacement (`tofu-manager`);
-- starting the durable storage authority itself: `TOFU_STORAGE_CONNECTION_FILE`
-  must point at a live loopback authority (the composition never opens a
-  fallback store or spawns one);
-- TLS termination and the production process-selection decision (`server.py`
-  remains the live entrypoint until these gates pass).
+  resident-process replacement (`tofu-manager` still owns them; the server
+  reports `restartSupported: false` and does not acquire those duties);
+- starting the durable storage authority itself: the connection document must
+  point at a live loopback authority (the composition never opens a fallback
+  store, spawns a sidecar, or starts the TofuDB daemon). The Docker image starts
+  `tofu-server` directly, so a container without an externally provided
+  connection document serves health/static and fails storage routes closed;
+- scheduler/timer triggers, background-command handoff and external-event
+  execution; channel outbox delivery; plugin/tool-registry loading that still
+  lives in the Python application modules. These Python modules remain in the
+  tree as oracles only and are not reachable from the serving entrypoint;
+- the Python application-level test fixtures (`tests/conftest.py`'s
+  `flask_app`, API route suites) still import the retired application. They are
+  not production paths and are scheduled for retirement with their owning
+  domains; the Rust black-box suites are the acceptance evidence for this
+  entrypoint;
+- TLS termination (deploy behind a reverse proxy) and the deployment docs that
+  still describe `python server.py` as the normal start command.
 
 **Verification:** `cd packages/tofu-execution-host && cargo test --locked --offline`
 (start → tool round → terminal with a scripted provider/tool port, event
@@ -197,8 +233,13 @@ operations, shutdown, and a real isolated TofuDB storage.v2 task-event and Turn
 projection round), `cd packages/tofu-front-rs/host && cargo test --locked --offline`,
 `cd packages/tofu-server && cargo test --locked --offline` (unit tests plus
 black-box tests that start the binary on an ephemeral port, assert a native
-endpoint, local `404`, a typed unsupported task kind, a native-start receipt,
-an empty `/proc/<pid>/task/*/children`, and no `libpython` mapping), and
+endpoint, a storage-backed route through a scripted storage.v2 authority, the
+written instance lock, local `404`, a typed unsupported task kind, a native-start
+receipt, an empty `/proc/<pid>/task/*/children`, no `libpython` mapping, and no
+`server.py` argv), `cd packages/tofu-manager && cargo test --locked --offline`
+(serving-binary discovery and the retained manager contracts),
+`cd packages/tofu-cli && cargo test --locked --offline` (the `tofu serve`
+dispatch and bootstrap launcher contracts), and
 `cargo clippy --locked --offline --all-targets -- -D warnings` for the
 `tofu-execution-host` and `tofu-server` crates. The retained
 `tofu-front-host` tree still reports pre-existing clippy warnings under this

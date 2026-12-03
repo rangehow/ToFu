@@ -1107,9 +1107,7 @@ pub async fn handle(
                         }
                     };
                     if let Some(t) = obj.get("timeout") {
-                        let valid_timeout = t
-                            .as_i64()
-                            .is_some_and(|v| (5..=1800).contains(&v))
+                        let valid_timeout = t.as_i64().is_some_and(|v| (5..=1800).contains(&v))
                             || t.as_f64()
                                 .is_some_and(|v| v.is_finite() && (5.0..=1800.0).contains(&v));
                         if !valid_timeout {

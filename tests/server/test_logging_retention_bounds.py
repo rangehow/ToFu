@@ -7,7 +7,7 @@ import os
 
 import pytest
 
-from server import _SizeAndTimeRotatingFileHandler
+from lib.server.server_logging import _SizeAndTimeRotatingFileHandler
 
 pytestmark = pytest.mark.unit
 

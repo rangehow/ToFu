@@ -117,7 +117,10 @@ impl ApiStoragePort for Wave8MockStore {
             .unwrap_or(1);
         match operation {
             "record.get" => {
-                let ns = payload.get("namespace").and_then(Value::as_str).unwrap_or("");
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
                 let guard = self.records.lock().unwrap();
                 match guard.get(&(ns.to_owned(), key.to_owned())) {
@@ -126,7 +129,10 @@ impl ApiStoragePort for Wave8MockStore {
                 }
             }
             "record.list" => {
-                let ns = payload.get("namespace").and_then(Value::as_str).unwrap_or("");
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let prefix = payload.get("prefix").and_then(Value::as_str).unwrap_or("");
                 let guard = self.records.lock().unwrap();
                 let mut items = Vec::new();
@@ -155,7 +161,10 @@ impl ApiStoragePort for Wave8MockStore {
             }
             "event.list" => {
                 let tid = payload.get("task_id").and_then(Value::as_str).unwrap_or("");
-                let after = payload.get("after_seq").and_then(Value::as_i64).unwrap_or(0);
+                let after = payload
+                    .get("after_seq")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
                 let guard = self.task_events.lock().unwrap();
                 let items: Vec<Value> = guard
                     .get(tid)
@@ -185,7 +194,10 @@ impl ApiStoragePort for Wave8MockStore {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let docs = self.knowledge_docs.lock().unwrap();
-                Ok(docs.get(&(owner, id.to_owned())).cloned().unwrap_or(Value::Null))
+                Ok(docs
+                    .get(&(owner, id.to_owned()))
+                    .cloned()
+                    .unwrap_or(Value::Null))
             }
             "artifact.get" => {
                 let id = payload
@@ -193,7 +205,10 @@ impl ApiStoragePort for Wave8MockStore {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let arts = self.artifacts.lock().unwrap();
-                Ok(arts.get(&(owner, id.to_owned())).cloned().unwrap_or(Value::Null))
+                Ok(arts
+                    .get(&(owner, id.to_owned()))
+                    .cloned()
+                    .unwrap_or(Value::Null))
             }
             "oauth_token.list" => {
                 let guard = self.oauth_tokens.lock().unwrap();
@@ -243,7 +258,10 @@ impl ApiStoragePort for Wave8MockStore {
             .unwrap_or(1);
         match operation {
             "record.put" => {
-                let ns = payload.get("namespace").and_then(Value::as_str).unwrap_or("");
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
                 let val = payload.get("value").cloned().unwrap_or(Value::Null);
                 let mut guard = self.records.lock().unwrap();
@@ -254,7 +272,11 @@ impl ApiStoragePort for Wave8MockStore {
                 Ok(json!({ "version": next_ver }))
             }
             "task_results.upsert" => {
-                let tid = payload.get("task_id").and_then(Value::as_str).unwrap_or("").to_owned();
+                let tid = payload
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
                 let mut guard = self.task_results.lock().unwrap();
                 let mut merged = guard
                     .get(&tid)
@@ -273,7 +295,11 @@ impl ApiStoragePort for Wave8MockStore {
                 Ok(json!({ "deleted": true }))
             }
             "event.append" => {
-                let tid = payload.get("task_id").and_then(Value::as_str).unwrap_or("").to_owned();
+                let tid = payload
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
                 let mut guard = self.task_events.lock().unwrap();
                 let list = guard.entry(tid).or_default();
                 let seq = (list.len() as i64) + 1;
@@ -288,8 +314,15 @@ impl ApiStoragePort for Wave8MockStore {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let doc = payload.get("document").cloned().unwrap_or_else(|| json!({}));
-                let sha = doc.get("sha256").and_then(Value::as_str).unwrap_or("").to_owned();
+                let doc = payload
+                    .get("document")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let sha = doc
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
                 let mut by_dig = self.knowledge_by_digest.lock().unwrap();
                 if let Some(existing_id) = by_dig.get(&(owner, sha.clone())) {
                     let docs = self.knowledge_docs.lock().unwrap();
@@ -307,7 +340,11 @@ impl ApiStoragePort for Wave8MockStore {
                 Ok(json!({ "inserted": true, "document": doc }))
             }
             "oauth_token.put" => {
-                let prov = payload.get("provider").and_then(Value::as_str).unwrap_or("").to_owned();
+                let prov = payload
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
                 self.oauth_tokens
                     .lock()
                     .unwrap()
@@ -315,8 +352,14 @@ impl ApiStoragePort for Wave8MockStore {
                 Ok(json!({ "ok": true }))
             }
             "oauth_token.delete" => {
-                let prov = payload.get("provider").and_then(Value::as_str).unwrap_or("");
-                self.oauth_tokens.lock().unwrap().remove(&(owner, prov.to_owned()));
+                let prov = payload
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                self.oauth_tokens
+                    .lock()
+                    .unwrap()
+                    .remove(&(owner, prov.to_owned()));
                 Ok(json!({ "deleted": true }))
             }
             _ => Ok(json!({ "ok": true })),
@@ -455,8 +498,8 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
         let len_str = String::from_utf8_lossy(&data[..pos]);
-        let size = usize::from_str_radix(len_str.trim().split(';').next().unwrap_or("0"), 16)
-            .unwrap_or(0);
+        let size =
+            usize::from_str_radix(len_str.trim().split(';').next().unwrap_or("0"), 16).unwrap_or(0);
         data = &data[pos + 2..];
         if size == 0 {
             break;
@@ -567,7 +610,8 @@ async fn spawn_mock_external_http_server() -> SocketAddr {
                     );
                     let _ = s.write_all(resp.as_bytes()).await;
                 } else if target.starts_with("/audio/transcriptions") {
-                    let json_body = json!({ "text": "hello wave eight voice", "duration": 1.25 }).to_string();
+                    let json_body =
+                        json!({ "text": "hello wave eight voice", "duration": 1.25 }).to_string();
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
                         json_body.len()
@@ -754,7 +798,10 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
         missing.is_empty(),
         "Expected 100.0% coverage (0 missing), still missing: {missing:#?}"
     );
-    assert_eq!(claimed_none, 0, "Zero claimed-none conditional fallthroughs allowed");
+    assert_eq!(
+        claimed_none, 0,
+        "Zero claimed-none conditional fallthroughs allowed"
+    );
     assert_eq!(native_v4, 720, "Must cover all 720 /api/v4/ endpoints");
     assert_eq!(native_all, 787, "Must cover all 787 indexed endpoints");
 }
@@ -826,7 +873,12 @@ async fn wave8_streaming_video_upload_bounded_memory_and_validation() {
         &mp_body,
     )
     .await;
-    assert_eq!(st, 200, "6 MiB streaming MP4 upload failed: {}", String::from_utf8_lossy(&raw));
+    assert_eq!(
+        st,
+        200,
+        "6 MiB streaming MP4 upload failed: {}",
+        String::from_utf8_lossy(&raw)
+    );
     let parsed: Value = serde_json::from_slice(&raw).unwrap();
     let video_id = parsed["data"]["video_id"].as_str().unwrap().to_owned();
     assert!(!video_id.is_empty());
@@ -889,7 +941,10 @@ async fn wave8_streaming_video_upload_bounded_memory_and_validation() {
             .unwrap()
             .filter_map(Result::ok)
             .collect();
-        assert!(remaining.is_empty(), "video_scratch leaked temp dirs: {remaining:?}");
+        assert!(
+            remaining.is_empty(),
+            "video_scratch leaked temp dirs: {remaining:?}"
+        );
     }
 
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
@@ -918,7 +973,9 @@ async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
             "/api/v4/chat/completions",
             None,
             &json_hdr,
-            Bytes::from_static(br#"{"model":"mock-gpt","messages":[{"role":"user","content":"hi"}]}"#),
+            Bytes::from_static(
+                br#"{"model":"mock-gpt","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
             Some(&admin),
             "r1",
         )
@@ -997,7 +1054,9 @@ async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
             "/api/v4/chat/stream-direct",
             None,
             &json_hdr,
-            Bytes::from_static(br#"{"model":"mock-gpt","messages":[{"role":"user","content":"stream"}]}"#),
+            Bytes::from_static(
+                br#"{"model":"mock-gpt","messages":[{"role":"user","content":"stream"}]}"#,
+            ),
             Some(&admin),
             "r5",
         )
@@ -1130,7 +1189,8 @@ async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
         (
             Method::POST,
             "/v1/messages",
-            &br#"{"model":"mock-gpt","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#[..],
+            &br#"{"model":"mock-gpt","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#
+                [..],
         ),
         (
             Method::POST,
@@ -1139,7 +1199,15 @@ async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
         ),
     ] {
         let r = routes
-            .handle(&m, p, None, &json_hdr, Bytes::from(b.to_vec()), Some(&admin), "compat")
+            .handle(
+                &m,
+                p,
+                None,
+                &json_hdr,
+                Bytes::from(b.to_vec()),
+                Some(&admin),
+                "compat",
+            )
             .await
             .unwrap_or_else(|| panic!("compat {m} {p} returned None"));
         assert_eq!(r.status(), StatusCode::OK, "compat {m} {p} failed");
@@ -1185,7 +1253,10 @@ async fn wave8_paper_pipeline_external_and_conditional_routes() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    let b = http_body_util::BodyExt::collect(r.into_body()).await.unwrap().to_bytes();
+    let b = http_body_util::BodyExt::collect(r.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
     let fetched: Value = serde_json::from_slice(&b).unwrap();
     let pdf_filename = fetched["data"]["filename"].as_str().unwrap().to_owned();
     let phash = fetched["data"]["paper_hash"].as_str().unwrap().to_owned();
@@ -1197,7 +1268,15 @@ async fn wave8_paper_pipeline_external_and_conditional_routes() {
     }))
     .unwrap();
     let r = routes
-        .handle(&Method::POST, "/api/v4/paper/search-arxiv", None, &json_hdr, Bytes::from(search_body), Some(&admin), "p2")
+        .handle(
+            &Method::POST,
+            "/api/v4/paper/search-arxiv",
+            None,
+            &json_hdr,
+            Bytes::from(search_body),
+            Some(&admin),
+            "p2",
+        )
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
@@ -1208,34 +1287,82 @@ async fn wave8_paper_pipeline_external_and_conditional_routes() {
     }))
     .unwrap();
     let r = routes
-        .handle(&Method::POST, "/api/v4/paper/openreview/autofill", None, &json_hdr, Bytes::from(or_body), Some(&admin), "p3")
+        .handle(
+            &Method::POST,
+            "/api/v4/paper/openreview/autofill",
+            None,
+            &json_hdr,
+            Bytes::from(or_body),
+            Some(&admin),
+            "p3",
+        )
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
 
     let reparse_body = serde_json::to_vec(&json!({"filename": pdf_filename})).unwrap();
     let r = routes
-        .handle(&Method::POST, "/api/v4/paper/reparse", None, &json_hdr, Bytes::from(reparse_body.clone()), Some(&admin), "p4")
+        .handle(
+            &Method::POST,
+            "/api/v4/paper/reparse",
+            None,
+            &json_hdr,
+            Bytes::from(reparse_body.clone()),
+            Some(&admin),
+            "p4",
+        )
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
 
     let r = routes
-        .handle(&Method::POST, "/api/v4/paper/extract-images", None, &json_hdr, Bytes::from(reparse_body), Some(&admin), "p5")
+        .handle(
+            &Method::POST,
+            "/api/v4/paper/extract-images",
+            None,
+            &json_hdr,
+            Bytes::from(reparse_body),
+            Some(&admin),
+            "p5",
+        )
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
 
     // 2. Background paper task starters + native poll
     for (ep, payload) in [
-        ("/api/v4/paper/translate/start", json!({"paper_hash": phash, "text": "Hello", "target_lang": "zh"})),
-        ("/api/v4/paper/translate/pdf", json!({"paper_hash": phash, "filename": pdf_filename})),
-        ("/api/v4/paper/report/start", json!({"paper_hash": phash, "text": "Hello"})),
-        ("/api/v4/paper/qa/start", json!({"paper_hash": phash, "question": "What is this?", "text": "Hello"})),
-        ("/api/v4/paper/deepen/start", json!({"paper_hash": phash, "selection": "Attention equation"})),
-        ("/api/v4/paper/podcast/start", json!({"paper_hash": phash, "text": "Hello"})),
-        ("/api/v4/paper/video/start", json!({"paper_hash": phash, "text": "Hello"})),
-        ("/api/v4/paper/recommend/start", json!({"title": "Attention"})),
+        (
+            "/api/v4/paper/translate/start",
+            json!({"paper_hash": phash, "text": "Hello", "target_lang": "zh"}),
+        ),
+        (
+            "/api/v4/paper/translate/pdf",
+            json!({"paper_hash": phash, "filename": pdf_filename}),
+        ),
+        (
+            "/api/v4/paper/report/start",
+            json!({"paper_hash": phash, "text": "Hello"}),
+        ),
+        (
+            "/api/v4/paper/qa/start",
+            json!({"paper_hash": phash, "question": "What is this?", "text": "Hello"}),
+        ),
+        (
+            "/api/v4/paper/deepen/start",
+            json!({"paper_hash": phash, "selection": "Attention equation"}),
+        ),
+        (
+            "/api/v4/paper/podcast/start",
+            json!({"paper_hash": phash, "text": "Hello"}),
+        ),
+        (
+            "/api/v4/paper/video/start",
+            json!({"paper_hash": phash, "text": "Hello"}),
+        ),
+        (
+            "/api/v4/paper/recommend/start",
+            json!({"title": "Attention"}),
+        ),
     ] {
         let r = routes
             .handle(
@@ -1254,16 +1381,44 @@ async fn wave8_paper_pipeline_external_and_conditional_routes() {
 
     // 3. Closed conditionals + external update/auth-sources
     for (m, p, b) in [
-        (Method::GET, "/api/v4/daily-report/calendar/2026/12", &b""[..]),
-        (Method::POST, "/api/v4/daily-report/generate", &br#"{"date":"2026-12-02"}"#[..]),
-        (Method::POST, "/api/v4/desktop/build", &br#"{"os":"linux"}"#[..]),
+        (
+            Method::GET,
+            "/api/v4/daily-report/calendar/2026/12",
+            &b""[..],
+        ),
+        (
+            Method::POST,
+            "/api/v4/daily-report/generate",
+            &br#"{"date":"2026-12-02"}"#[..],
+        ),
+        (
+            Method::POST,
+            "/api/v4/desktop/build",
+            &br#"{"os":"linux"}"#[..],
+        ),
         (Method::POST, "/api/v4/optimizer/run-now", &b"{}"[..]),
-        (Method::GET, "/api/v4/model-intelligence/openrouter-pricing", &b""[..]),
+        (
+            Method::GET,
+            "/api/v4/model-intelligence/openrouter-pricing",
+            &b""[..],
+        ),
         (Method::GET, "/api/v4/update/check", &b""[..]),
-        (Method::POST, "/api/v4/update/apply", &br#"{"dry_run":true}"#[..]),
+        (
+            Method::POST,
+            "/api/v4/update/apply",
+            &br#"{"dry_run":true}"#[..],
+        ),
     ] {
         let r = routes
-            .handle(&m, p, None, &json_hdr, Bytes::from(b.to_vec()), Some(&admin), "cond")
+            .handle(
+                &m,
+                p,
+                None,
+                &json_hdr,
+                Bytes::from(b.to_vec()),
+                Some(&admin),
+                "cond",
+            )
             .await
             .unwrap_or_else(|| panic!("{m} {p} returned None"));
         assert!(
@@ -1306,7 +1461,10 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
 
     let token = "tofu_admin_standalone_token_0123456789ab";
     let mut tokens = HashMap::new();
-    tokens.insert(token.to_owned(), make_principal(1, "k-st", &["admin", "chat"]));
+    tokens.insert(
+        token.to_owned(),
+        make_principal(1, "k-st", &["admin", "chat"]),
+    );
     let gate = Arc::new(AuthGate::with_policy(
         Arc::new(MapValidator { tokens }),
         AuthMode::Private,
@@ -1380,7 +1538,8 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
         assert_eq!(st, 200, "public non-v4 {m} {p} failed");
     }
 
-    let (st_m, _, m_body) = send_http_raw(addr, "GET", "/metrics", &[("Authorization", &auth)], b"").await;
+    let (st_m, _, m_body) =
+        send_http_raw(addr, "GET", "/metrics", &[("Authorization", &auth)], b"").await;
     assert_eq!(st_m, 200);
     assert!(String::from_utf8_lossy(&m_body).contains("tofu_front_host_up 1"));
 
@@ -1405,7 +1564,10 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
     )
     .await;
     assert_eq!(st_zip, 200);
-    assert!(zip_bytes.starts_with(b"PK\x03\x04"), "browser extension download must be valid ZIP");
+    assert!(
+        zip_bytes.starts_with(b"PK\x03\x04"),
+        "browser extension download must be valid ZIP"
+    );
 
     // Image upload (base64 JSON) -> GET /api/images/{filename}
     let img_req = json!({ "data": TINY_PNG_B64 }).to_string();
@@ -1413,14 +1575,18 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
         addr,
         "POST",
         "/api/images/upload",
-        &[("Authorization", &auth), ("Content-Type", "application/json")],
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
         img_req.as_bytes(),
     )
     .await;
     assert_eq!(st_up, 200);
     let up_json: Value = serde_json::from_slice(&up_raw).unwrap();
     let img_url = up_json["url"].as_str().unwrap();
-    let (st_get_img, _, got_img) = send_http_raw(addr, "GET", img_url, &[("Authorization", &auth)], b"").await;
+    let (st_get_img, _, got_img) =
+        send_http_raw(addr, "GET", img_url, &[("Authorization", &auth)], b"").await;
     assert_eq!(st_get_img, 200);
     assert_eq!(got_img, TINY_PNG);
 

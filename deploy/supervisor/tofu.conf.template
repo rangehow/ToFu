@@ -19,7 +19,7 @@ autorestart=true
 startsecs=15
 startretries=10
 
-; server.py drains in-flight work on SIGTERM. Stop the whole group so MCP and
+; tofu-server drains on SIGTERM. Stop the whole group so execution threads and
 ; browser children cannot survive a deployment restart as orphans.
 stopsignal=TERM
 stopwaitsecs=30

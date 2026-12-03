@@ -650,7 +650,7 @@ def test_bootstrap_rejects_silently_ignored_server_options_before_boot(tmp_path)
 
     assert result.returncode == 2
     assert 'server command-line options are not supported' in result.stderr
-    assert 'python server.py [SERVER_OPTIONS]' in result.stderr
+    assert 'tofu-server serve [OPTIONS]' in result.stderr
     assert not (tmp_path / 'logs').exists()
 
 

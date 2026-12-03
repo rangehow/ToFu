@@ -5986,10 +5986,11 @@ async fn handle_video_lookup(
             request_id,
         ));
     }
-    if let Some(task) =
-        crate::routes::paper_pipeline::lookup_paper_task(owner_id, "video", &phash)
+    if let Some(task) = crate::routes::paper_pipeline::lookup_paper_task(owner_id, "video", &phash)
     {
-        return Some(v4_conditional_read_response(method, headers, &task, request_id));
+        return Some(v4_conditional_read_response(
+            method, headers, &task, request_id,
+        ));
     }
 
     // Check on-disk motion_videos/jobs/*/job.json for any matching owner manifest.

@@ -22,6 +22,7 @@ use crate::probe;
 use crate::procfs::{self, hostname};
 use crate::resident::{self, Kind, ResidentService, ServiceError, NATIVE_SERVICE_STOP_SECONDS};
 use crate::resource_policy::{self, Composition};
+use crate::server_binary;
 use crate::timing::{now, sleep, Deadline};
 use crate::{certification, mlog};
 use serde_json::{json, Value};
@@ -828,8 +829,10 @@ impl LifecycleManager {
         let Some(cmdline) = status.get("cmdline").and_then(Value::as_str) else {
             return Some(format!("cannot verify cmdline for pid {pid}"));
         };
-        if !cmdline.contains("server.py") {
-            return Some(format!("pid {pid} is not server.py"));
+        if !lockstatus::is_server_command(cmdline) {
+            return Some(format!(
+                "pid {pid} is not the serving entrypoint (tofu-server or legacy server.py)"
+            ));
         }
         if status.get("projectMatches") == Some(&json!(false)) {
             return Some(format!(
@@ -884,8 +887,8 @@ impl LifecycleManager {
                 && remembered.i64_of("processStartTime") == procfs::start_ticks(candidate)
                 && procfs::cwd(candidate).as_deref() == Some(&*self.project.to_string_lossy())
                 && procfs::cmdline(candidate)
-                    .unwrap_or_default()
-                    .contains("server.py")
+                    .map(|cmdline| lockstatus::is_server_command(&cmdline))
+                    .unwrap_or(false)
                 && procfs::env_value(candidate, "TOFU_MANAGED_BY").as_deref() == Some("supervisor")
             {
                 worker_pid = Some(candidate);
@@ -2076,13 +2079,58 @@ impl LifecycleManager {
                     );
                 }
             };
-        let worker_python = self.select_worker_runtime(s, &mut env);
+        // The serving process is the Rust composition. Python runtime-replica
+        // and bytecode-cache preparation belonged to the retired interpreter
+        // worker; report that truth instead of preparing a runtime nobody runs.
+        s.state.insert(
+            "workerRuntime".into(),
+            json!({
+                "implementation": "rust",
+                "entrypoint": "tofu-server",
+                "python": null,
+                "replica": false,
+                "reason": "the serving worker is the Rust tofu-server composition; no Python runtime replica or bytecode cache is prepared",
+            }),
+        );
+        s.state.insert("workerBytecodeCache".into(), json!({}));
         let args: Vec<String> = s
             .state
             .get("serverArgs")
             .and_then(Value::as_array)
             .map(|items| items.iter().map(value_text).collect())
             .unwrap_or_default();
+        let server_bin = match server_binary::discover(&self.project, &self.source_root, &env) {
+            Some(binary) => binary,
+            None => {
+                return self.replacement_failed(
+                    s,
+                    source,
+                    &format!(
+                        "Rust serving binary 'tofu-server' not found; build it with: {}",
+                        server_binary::BUILD_HINT
+                    ),
+                    retry_inputs,
+                    reset_failed_storage,
+                )
+            }
+        };
+        let listen = server_binary::listen(
+            env.get("BIND_HOST").map(String::as_str),
+            self.port(s),
+            &args,
+        );
+        let argv = match server_binary::serve_argv(&listen, &args) {
+            Ok(argv) => argv,
+            Err(error) => {
+                return self.replacement_failed(
+                    s,
+                    source,
+                    &error,
+                    retry_inputs,
+                    reset_failed_storage,
+                )
+            }
+        };
         let log = match std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -2099,10 +2147,9 @@ impl LifecycleManager {
                 )
             }
         };
-        let mut command = std::process::Command::new(&worker_python);
+        let mut command = std::process::Command::new(&server_bin);
         command
-            .arg("server.py")
-            .args(&args)
+            .args(&argv)
             .current_dir(&self.project)
             .env_clear()
             .envs(&env)
@@ -3373,52 +3420,6 @@ impl LifecycleManager {
                 }
             }
         }
-    }
-
-    /// The interpreter of the next worker and its environment's bytecode prefix
-    /// (`_spawn`'s replica selection and cache activation), with leases held here.
-    fn select_worker_runtime(&self, s: &mut Inner, env: &mut Env) -> String {
-        let suspect = s
-            .state
-            .obj_of("runtimeSuspect")
-            .str_of("generationPath")
-            .to_owned();
-        let runtime = crate::runtime::select_worker_runtime(&self.python, env, &suspect);
-        let worker_python = if runtime.python.is_empty() {
-            self.python.clone()
-        } else {
-            runtime.python.clone()
-        };
-        let runtime_status = runtime.status_object();
-        s.pending_runtime_build = (!runtime.build_pythons.is_empty())
-            .then(|| (runtime.build_root.clone(), runtime.build_pythons.clone()));
-        if runtime.replica {
-            s.worker_leases.extend(runtime.lease_fds);
-            if !suspect.is_empty() {
-                // A newer generation superseded the suspect one.
-                s.state.insert("runtimeSuspect".into(), json!({}));
-            }
-        }
-        s.state
-            .insert("workerRuntime".into(), Value::Object(runtime_status));
-
-        let activation = bytecode_cache::prepare_server_python_cache(
-            &self.project,
-            &self.python,
-            env,
-            None,
-            None,
-        );
-        let bytecode_status = activation.as_status();
-        if activation.managed {
-            if let Some(lease) = activation.lock_fd {
-                s.worker_leases.push(lease);
-            }
-            env.insert("PYTHONPYCACHEPREFIX".into(), activation.pycache_prefix);
-        }
-        s.state
-            .insert("workerBytecodeCache".into(), Value::Object(bytecode_status));
-        worker_python
     }
 
     /// `_note_unready_runtime`: a pre-readiness failure on a replica makes it suspect.

@@ -26,11 +26,16 @@ pub mod proxy_identity;
 pub mod routes;
 pub mod static_http;
 pub mod storage_auth;
+
 use crate::auth::AuthContext;
 use crate::conversation_sse::ConversationSse;
 use crate::routes::NativeRoutes;
 use crate::static_http::StaticOptions;
 use crate::storage_auth::{AuthGate, GateDecision};
+/// The one runtime data root (`.server.lock`, `config/auth.json`, native
+/// storage connection). Exported by name so the composition binary does not
+/// reimplement the path policy.
+pub use auth_mode::data_dir;
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -153,9 +158,9 @@ impl Config {
                 .parse()
                 .expect("static placeholder URI is valid")
         } else {
-            trimmed_upstream.parse().map_err(|error| {
-                format!("TOFU_FRONT_UPSTREAM is not an absolute URI: {error}")
-            })?
+            trimmed_upstream
+                .parse()
+                .map_err(|error| format!("TOFU_FRONT_UPSTREAM is not an absolute URI: {error}"))?
         };
         let static_root = std::env::var("TOFU_FRONT_STATIC")
             .unwrap_or_else(|_| "static".to_string())
@@ -371,15 +376,15 @@ impl FrontHost {
                     GateDecision::Allow(context) => {
                         if is_private_index && context.is_none() {
                             return Ok(with_request_id(
-                                routes::pages::private_index_unauthorized_response(request.method()),
+                                routes::pages::private_index_unauthorized_response(
+                                    request.method(),
+                                ),
                                 &request_id,
                             ));
                         }
                         principal = context
                     }
-                    GateDecision::Unauthorized | GateDecision::NotFound
-                        if is_private_index =>
-                    {
+                    GateDecision::Unauthorized | GateDecision::NotFound if is_private_index => {
                         return Ok(with_request_id(
                             routes::pages::private_index_unauthorized_response(request.method()),
                             &request_id,

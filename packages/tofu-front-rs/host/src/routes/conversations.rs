@@ -8606,14 +8606,7 @@ async fn handle_chat_abort(
     };
     if let Some(execution) = routes.task_execution() {
         match execution.abort_task(owner_id, task_id) {
-            Ok(data) => {
-                return Some(v4_json_response(
-                    method,
-                    StatusCode::OK,
-                    &data,
-                    request_id,
-                ))
-            }
+            Ok(data) => return Some(v4_json_response(method, StatusCode::OK, &data, request_id)),
             Err(error) if error.status == StatusCode::NOT_FOUND => {}
             Err(error) => {
                 return Some(v4_problem(

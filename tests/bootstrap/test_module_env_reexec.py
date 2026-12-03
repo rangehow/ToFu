@@ -8,7 +8,7 @@ import pytest
 pytestmark = pytest.mark.unit
 
 
-@pytest.mark.parametrize('owner', ['server', 'bootstrap', 'entry'])
+@pytest.mark.parametrize('owner', ['server', 'bootstrap'])
 def test_module_launch_survives_environment_reexec(tmp_path, monkeypatch, owner):
     from bootstrap_pkg import env_reexec, server_entry
     from lib.server import server_boot_env
@@ -30,7 +30,6 @@ def test_module_launch_survives_environment_reexec(tmp_path, monkeypatch, owner)
     monkeypatch.delenv('TOFU_DISABLE_ENV_REEXEC', raising=False)
     monkeypatch.setattr(server_boot_env, '_PROJ_DIR', str(tmp_path))
     monkeypatch.setattr(env_reexec, 'BASE_DIR', str(tmp_path))
-    monkeypatch.setattr(server_entry, '_PROJ_DIR', str(tmp_path))
     for key in ('TOFU_SERVER_WORKER', '_TOFU_VIA_BOOTSTRAP', 'TOFU_RUN_SERVER', '_TOFU_REEXEC_PORT'):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(server_entry.os, 'getpid', lambda: 42)
@@ -46,8 +45,6 @@ def test_module_launch_survives_environment_reexec(tmp_path, monkeypatch, owner)
             server_boot_env._tofu_maybe_reexec_into_env()
         elif owner == 'bootstrap':
             env_reexec._tofu_maybe_reexec_into_env()
-        else:
-            server_entry.delegate_server_start([])
     assert calls == [(str(target), [str(target), '-m', 'serverctl_pkg.execution_host',
                                    'serve', '--manager-fd', '4'])]
 

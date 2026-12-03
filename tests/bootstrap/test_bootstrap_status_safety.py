@@ -210,7 +210,12 @@ def test_clean_exit_codes_return_zero_without_repair(tofu_binary: Path, tmp_path
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(('127.0.0.1', 0))
         free_port = s.getsockname()[1]
-    (tmp_path / 'server.py').write_text(f'import sys; sys.stderr.write("stopping\\n"); sys.exit({rc})\n')
+    server = tmp_path / 'target' / 'release' / 'tofu-server'
+    server.parent.mkdir(parents=True)
+    server.write_text(
+        f'#!/usr/bin/env python3\nimport sys; sys.stderr.write("stopping\\n"); sys.exit({rc})\n'
+    )
+    server.chmod(0o755)
     (tmp_path / '.env').write_text(f'BIND_HOST=127.0.0.1\nPORT={free_port}\n')
     res = subprocess.run(
         [str(tofu_binary), 'bootstrap', '--project', str(tmp_path), '--python', sys.executable],

@@ -83,9 +83,7 @@ fn parse_disposition_attr(header_val: &str, key: &str) -> Option<String> {
     let prefix = format!("{key}=");
     for seg in header_val.split(';') {
         let trimmed = seg.trim();
-        if trimmed.len() >= prefix.len()
-            && trimmed[..prefix.len()].eq_ignore_ascii_case(&prefix)
-        {
+        if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(&prefix) {
             let raw = trimmed[prefix.len()..].trim();
             let unquoted = raw
                 .strip_prefix('"')
@@ -176,8 +174,8 @@ enum MultipartState {
 /// `scratch_dir/upload<ext>` with strictly bounded memory.
 struct StreamingMultipartSink {
     scratch_dir: PathBuf,
-    boundary_dash: Vec<u8>,      // b"--<boundary>"
-    part_delim: Vec<u8>,         // b"\r\n--<boundary>"
+    boundary_dash: Vec<u8>, // b"--<boundary>"
+    part_delim: Vec<u8>,    // b"\r\n--<boundary>"
     buf: Vec<u8>,
     state: MultipartState,
     captured: Option<StreamedVideoFile>,
@@ -462,8 +460,14 @@ async fn finalize_streamed_video(
     // Check for existing duplicate document by SHA-256 digest.
     let mut find_payload = Map::new();
     find_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    find_payload.insert("sha256".to_owned(), Value::String(streamed.sha256_hex.clone()));
-    let existing_doc = match routes.query("knowledge.document.find_digest", find_payload).await {
+    find_payload.insert(
+        "sha256".to_owned(),
+        Value::String(streamed.sha256_hex.clone()),
+    );
+    let existing_doc = match routes
+        .query("knowledge.document.find_digest", find_payload)
+        .await
+    {
         Ok(Value::Object(map)) => Some(map),
         Ok(_) => None,
         Err(err) => {
@@ -526,12 +530,15 @@ async fn finalize_streamed_video(
             "height": 0,
             "frame_count": 0,
         });
-        let media_metadata_json = serde_json::to_string(&media_metadata)
-            .unwrap_or_else(|_| "{}".to_owned());
+        let media_metadata_json =
+            serde_json::to_string(&media_metadata).unwrap_or_else(|_| "{}".to_owned());
 
         let mut doc = Map::new();
         doc.insert("id".to_owned(), Value::String(doc_id.clone()));
-        doc.insert("sha256".to_owned(), Value::String(streamed.sha256_hex.clone()));
+        doc.insert(
+            "sha256".to_owned(),
+            Value::String(streamed.sha256_hex.clone()),
+        );
         doc.insert("name".to_owned(), Value::String(streamed.filename.clone()));
         doc.insert("stored_name".to_owned(), Value::String(stored_name));
         doc.insert("kind".to_owned(), Value::String(ext_no_dot.to_owned()));
@@ -570,10 +577,7 @@ async fn finalize_streamed_video(
             .await
         {
             Ok(val) => {
-                let inserted = val
-                    .get("inserted")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                let inserted = val.get("inserted").and_then(Value::as_bool).unwrap_or(true);
                 let persisted = val
                     .get("document")
                     .and_then(Value::as_object)
@@ -607,25 +611,26 @@ async fn finalize_streamed_video(
     let fname_clone = streamed.filename.clone();
     let total_bytes = streamed.total_bytes;
     let _ = tokio::task::spawn_blocking(move || {
-        let _ = update_json_file_atomic::<_, (), String>(&reg_path, json!({}), false, |mut root| {
-            let obj = match root.as_object_mut() {
-                Some(m) => m,
-                None => {
-                    root = Value::Object(Map::new());
-                    root.as_object_mut().expect("object")
-                }
-            };
-            let mut rec = att_clone.clone();
-            rec.insert("video_id".to_owned(), Value::String(vid_clone.clone()));
-            rec.insert("user_id".to_owned(), Value::from(owner_id));
-            rec.insert("name".to_owned(), Value::String(fname_clone));
-            rec.insert("size_bytes".to_owned(), Value::from(total_bytes));
-            rec.insert("status".to_owned(), Value::String(status_clone));
-            rec.insert("attachment".to_owned(), Value::Object(att_clone));
-            rec.insert("updated_at".to_owned(), Value::from(now_seconds()));
-            obj.insert(vid_clone, Value::Object(rec));
-            Ok((Some(root), ()))
-        });
+        let _ =
+            update_json_file_atomic::<_, (), String>(&reg_path, json!({}), false, |mut root| {
+                let obj = match root.as_object_mut() {
+                    Some(m) => m,
+                    None => {
+                        root = Value::Object(Map::new());
+                        root.as_object_mut().expect("object")
+                    }
+                };
+                let mut rec = att_clone.clone();
+                rec.insert("video_id".to_owned(), Value::String(vid_clone.clone()));
+                rec.insert("user_id".to_owned(), Value::from(owner_id));
+                rec.insert("name".to_owned(), Value::String(fname_clone));
+                rec.insert("size_bytes".to_owned(), Value::from(total_bytes));
+                rec.insert("status".to_owned(), Value::String(status_clone));
+                rec.insert("attachment".to_owned(), Value::Object(att_clone));
+                rec.insert("updated_at".to_owned(), Value::from(now_seconds()));
+                obj.insert(vid_clone, Value::Object(rec));
+                Ok((Some(root), ()))
+            });
     })
     .await;
 
@@ -698,12 +703,7 @@ pub(crate) async fn handle_streaming_video_upload(
             }
             Err(_) => {
                 cleanup_dir(&scratch_dir);
-                return v4_internal_error(
-                    method,
-                    "Failed to receive the upload",
-                    path,
-                    request_id,
-                );
+                return v4_internal_error(method, "Failed to receive the upload", path, request_id);
             }
         }
     }

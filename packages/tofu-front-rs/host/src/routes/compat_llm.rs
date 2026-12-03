@@ -119,7 +119,10 @@ pub(crate) async fn handle(
             }
             let mut payload = Map::new();
             payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
-            payload.insert("tenant_id".to_owned(), Value::String(tenant_id_str(Some(ctx))));
+            payload.insert(
+                "tenant_id".to_owned(),
+                Value::String(tenant_id_str(Some(ctx))),
+            );
             let mut models = Vec::new();
             if let Ok(Value::Object(row)) = routes.query("model_routing.get", payload).await {
                 if let Some(offerings) = row
@@ -241,7 +244,10 @@ pub(crate) async fn handle(
             if stream {
                 let (tx, rx) = mpsc::channel::<Bytes>(64);
                 let model_id = target.model_id.clone();
-                let cid = format!("chatcmpl-{}", random_hex(8).unwrap_or_else(|_| "0".to_owned()));
+                let cid = format!(
+                    "chatcmpl-{}",
+                    random_hex(8).unwrap_or_else(|_| "0".to_owned())
+                );
                 let protocol = target.protocol.clone();
                 tokio::spawn(async move {
                     let (line_tx, mut line_rx) = mpsc::channel::<String>(64);
@@ -260,8 +266,14 @@ pub(crate) async fn handle(
                             }
                             if protocol == "anthropic" {
                                 if let Ok(v) = serde_json::from_str::<Value>(d) {
-                                    if v.get("type").and_then(Value::as_str) == Some("content_block_delta") {
-                                        if let Some(txt) = v.get("delta").and_then(|x| x.get("text")).and_then(Value::as_str) {
+                                    if v.get("type").and_then(Value::as_str)
+                                        == Some("content_block_delta")
+                                    {
+                                        if let Some(txt) = v
+                                            .get("delta")
+                                            .and_then(|x| x.get("text"))
+                                            .and_then(Value::as_str)
+                                        {
                                             let chunk = json!({
                                                 "id": cid,
                                                 "object": "chat.completion.chunk",
@@ -269,11 +281,17 @@ pub(crate) async fn handle(
                                                 "model": model_id,
                                                 "choices": [{"index": 0, "delta": {"content": txt}, "finish_reason": Value::Null}],
                                             });
-                                            let _ = tx.send(Bytes::from(format!("data: {chunk}\n\n"))).await;
+                                            let _ = tx
+                                                .send(Bytes::from(format!("data: {chunk}\n\n")))
+                                                .await;
                                         }
                                     }
                                 }
-                            } else if tx.send(Bytes::from(format!("data: {d}\n\n"))).await.is_err() {
+                            } else if tx
+                                .send(Bytes::from(format!("data: {d}\n\n")))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -283,7 +301,17 @@ pub(crate) async fn handle(
                 });
                 return Some(sse_channel_response(rx, request_id, &[]));
             }
-            match request_bytes("POST", &url, &hdrs, Some(req_bytes), 180, false, 16 * 1024 * 1024).await {
+            match request_bytes(
+                "POST",
+                &url,
+                &hdrs,
+                Some(req_bytes),
+                180,
+                false,
+                16 * 1024 * 1024,
+            )
+            .await
+            {
                 Ok(r) if (200..300).contains(&r.status) => {
                     let raw: Value = serde_json::from_slice(&r.body).unwrap_or_else(|_| json!({}));
                     if target.protocol != "anthropic" && raw.get("choices").is_some() {
@@ -316,7 +344,11 @@ pub(crate) async fn handle(
                 )),
                 Err(e) => Some(openai_error(
                     method,
-                    if e.timed_out { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY },
+                    if e.timed_out {
+                        StatusCode::GATEWAY_TIMEOUT
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    },
                     "upstream_error",
                     &e.detail,
                 )),
@@ -369,7 +401,12 @@ pub(crate) async fn handle(
             let req_model = obj.get("model").and_then(Value::as_str);
             let tenant = tenant_id_str(Some(ctx));
             let target = match resolve_owner_provider_target(
-                routes, owner_id, &tenant, req_model, None, "embedding",
+                routes,
+                owner_id,
+                &tenant,
+                req_model,
+                None,
+                "embedding",
             )
             .await
             {
@@ -387,15 +424,29 @@ pub(crate) async fn handle(
             req_obj.insert("model".to_owned(), Value::String(target.wire_model.clone()));
             let mut hdrs = vec![("Content-Type".to_owned(), "application/json".to_owned())];
             if !target.api_key.is_empty() {
-                hdrs.push(("Authorization".to_owned(), format!("Bearer {}", target.api_key)));
+                hdrs.push((
+                    "Authorization".to_owned(),
+                    format!("Bearer {}", target.api_key),
+                ));
             }
             let url = if target.base_url.ends_with("/embeddings") {
                 target.base_url.clone()
             } else {
                 format!("{}/embeddings", target.base_url)
             };
-            let req_bytes = serde_json::to_vec(&Value::Object(req_obj)).unwrap_or_else(|_| b"{}".to_vec());
-            match request_bytes("POST", &url, &hdrs, Some(req_bytes), 60, false, 16 * 1024 * 1024).await {
+            let req_bytes =
+                serde_json::to_vec(&Value::Object(req_obj)).unwrap_or_else(|_| b"{}".to_vec());
+            match request_bytes(
+                "POST",
+                &url,
+                &hdrs,
+                Some(req_bytes),
+                60,
+                false,
+                16 * 1024 * 1024,
+            )
+            .await
+            {
                 Ok(r) if (200..300).contains(&r.status) => {
                     let raw: Value = serde_json::from_slice(&r.body).unwrap_or_else(|_| json!({}));
                     Some(raw_json_response(method, StatusCode::OK, &raw))
@@ -408,7 +459,11 @@ pub(crate) async fn handle(
                 )),
                 Err(e) => Some(openai_error(
                     method,
-                    if e.timed_out { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY },
+                    if e.timed_out {
+                        StatusCode::GATEWAY_TIMEOUT
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    },
                     "upstream_error",
                     &e.detail,
                 )),
@@ -571,7 +626,11 @@ pub(crate) async fn handle(
                             "usage": {"input_tokens": 0, "output_tokens": 0},
                         }
                     });
-                    let _ = tx.send(Bytes::from(format!("event: message_start\ndata: {start}\n\n"))).await;
+                    let _ = tx
+                        .send(Bytes::from(format!(
+                            "event: message_start\ndata: {start}\n\n"
+                        )))
+                        .await;
                     let (line_tx, mut line_rx) = mpsc::channel::<String>(64);
                     let fut = tokio::spawn(async move {
                         stream_post_lines(&url, &hdrs, req_bytes, 180, line_tx).await
@@ -604,7 +663,11 @@ pub(crate) async fn handle(
                                         "index": 0,
                                         "delta": {"type": "text_delta", "text": txt},
                                     });
-                                    let _ = tx.send(Bytes::from(format!("event: content_block_delta\ndata: {ev}\n\n"))).await;
+                                    let _ = tx
+                                        .send(Bytes::from(format!(
+                                            "event: content_block_delta\ndata: {ev}\n\n"
+                                        )))
+                                        .await;
                                 }
                             }
                         }
@@ -618,7 +681,17 @@ pub(crate) async fn handle(
                 });
                 return Some(sse_channel_response(rx, request_id, &[]));
             }
-            match request_bytes("POST", &url, &hdrs, Some(req_bytes), 180, false, 16 * 1024 * 1024).await {
+            match request_bytes(
+                "POST",
+                &url,
+                &hdrs,
+                Some(req_bytes),
+                180,
+                false,
+                16 * 1024 * 1024,
+            )
+            .await
+            {
                 Ok(r) if (200..300).contains(&r.status) => {
                     let raw: Value = serde_json::from_slice(&r.body).unwrap_or_else(|_| json!({}));
                     if target.protocol == "anthropic" && raw.get("content").is_some() {
@@ -626,8 +699,14 @@ pub(crate) async fn handle(
                     }
                     let (content, usage, finish) =
                         extract_completion_parts(&target.protocol, &raw, &target.model_id);
-                    let in_tok = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    let out_tok = usage.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let in_tok = usage
+                        .get("prompt_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let out_tok = usage
+                        .get("completion_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
                     Some(raw_json_response(
                         method,
                         StatusCode::OK,
@@ -651,7 +730,11 @@ pub(crate) async fn handle(
                 )),
                 Err(e) => Some(anthropic_error(
                     method,
-                    if e.timed_out { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY },
+                    if e.timed_out {
+                        StatusCode::GATEWAY_TIMEOUT
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    },
                     "api_error",
                     &e.detail,
                 )),

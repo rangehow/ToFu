@@ -12,9 +12,7 @@ use crate::routes::http_client::{
     request_bytes, resolve_owner_provider_target, sse_channel_response, stream_post_lines,
     validate_public_fetch_url, ResolvedProviderTarget,
 };
-use crate::routes::tasks::{
-    clear_task_abort_requested, is_task_abort_requested, wake_task_stream,
-};
+use crate::routes::tasks::{clear_task_abort_requested, is_task_abort_requested, wake_task_stream};
 use crate::routes::{
     now_millis, now_seconds, parse_json_body, random_hex, require_owner_id, tenant_id_str,
     v4_bad_request, v4_forbidden, v4_internal_error, v4_json_response, v4_problem_with_code,
@@ -58,18 +56,21 @@ pub(crate) async fn handle(
         return None;
     }
     match path {
-        "/api/v4/chat/completions" => {
-            Some(handle_chat_completions(routes, method, path, headers, body, principal, request_id).await)
-        }
-        "/api/v4/chat/stream-direct" => {
-            Some(handle_chat_stream_direct(routes, method, path, headers, body, principal, request_id).await)
-        }
+        "/api/v4/chat/completions" => Some(
+            handle_chat_completions(routes, method, path, headers, body, principal, request_id)
+                .await,
+        ),
+        "/api/v4/chat/stream-direct" => Some(
+            handle_chat_stream_direct(routes, method, path, headers, body, principal, request_id)
+                .await,
+        ),
         "/api/v4/agent/run" => {
             Some(handle_agent_run(routes, method, path, headers, body, principal, request_id).await)
         }
-        "/api/v4/images/generate" => {
-            Some(handle_images_generate(routes, method, path, headers, body, principal, request_id).await)
-        }
+        "/api/v4/images/generate" => Some(
+            handle_images_generate(routes, method, path, headers, body, principal, request_id)
+                .await,
+        ),
         _ => None,
     }
 }
@@ -194,7 +195,10 @@ pub(crate) fn build_upstream_chat_request(
         let mut body = Map::new();
         body.insert("model".to_owned(), Value::String(target.wire_model.clone()));
         body.insert("messages".to_owned(), Value::Array(anth_msgs));
-        body.insert("max_tokens".to_owned(), Value::from(max_tokens.unwrap_or(4096)));
+        body.insert(
+            "max_tokens".to_owned(),
+            Value::from(max_tokens.unwrap_or(4096)),
+        );
         body.insert("stream".to_owned(), Value::Bool(stream));
         if !sys_parts.is_empty() {
             body.insert("system".to_owned(), Value::String(sys_parts.join("\n\n")));
@@ -270,9 +274,9 @@ pub(crate) fn extract_completion_parts(
                 }
             }
         }
-        let usage = raw.get("usage").cloned().unwrap_or_else(|| {
-            json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
-        });
+        let usage = raw.get("usage").cloned().unwrap_or_else(
+            || json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}),
+        );
         let finish = raw
             .get("stop_reason")
             .and_then(Value::as_str)
@@ -297,9 +301,10 @@ pub(crate) fn extract_completion_parts(
         .and_then(Value::as_str)
         .unwrap_or("stop")
         .to_owned();
-    let usage = raw.get("usage").cloned().unwrap_or_else(|| {
-        json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
-    });
+    let usage = raw
+        .get("usage")
+        .cloned()
+        .unwrap_or_else(|| json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}));
     let _ = fallback_model;
     (text, usage, finish)
 }
@@ -399,7 +404,10 @@ async fn append_task_event(
     let mut payload = Map::new();
     payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
     payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
-    payload.insert("event_type".to_owned(), Value::String(event_type.to_owned()));
+    payload.insert(
+        "event_type".to_owned(),
+        Value::String(event_type.to_owned()),
+    );
     payload.insert("payload".to_owned(), data);
     payload.insert("ts".to_owned(), Value::from(now_millis()));
     let store_clone = Arc::clone(store);
@@ -421,7 +429,10 @@ fn translate_sse_line_to_openai_chunk(
     if trimmed.is_empty() || trimmed.starts_with(':') || trimmed.starts_with("event:") {
         return None;
     }
-    let data_str = trimmed.strip_prefix("data:").map(str::trim).unwrap_or(trimmed);
+    let data_str = trimmed
+        .strip_prefix("data:")
+        .map(str::trim)
+        .unwrap_or(trimmed);
     if data_str == "[DONE]" {
         return None;
     }
@@ -448,10 +459,7 @@ fn translate_sse_line_to_openai_chunk(
                     "finish_reason": Value::Null,
                 }],
             });
-            return Some((
-                Some(delta_text.to_owned()),
-                format!("data: {}\n\n", chunk),
-            ));
+            return Some((Some(delta_text.to_owned()), format!("data: {}\n\n", chunk)));
         }
         return None;
     }
@@ -649,9 +657,7 @@ async fn handle_chat_completions(
                     Ok(Ok(code)) => {
                         let msg = format!("Upstream provider returned HTTP {code}");
                         let err_chunk = json!({"error": {"message": msg, "status": code}});
-                        let _ = tx
-                            .send(Bytes::from(format!("data: {err_chunk}\n\n")))
-                            .await;
+                        let _ = tx.send(Bytes::from(format!("data: {err_chunk}\n\n"))).await;
                         persist_task_upsert(
                             &store,
                             owner_id,
@@ -676,9 +682,7 @@ async fn handle_chat_completions(
                     }
                     Ok(Err(e)) => {
                         let err_chunk = json!({"error": {"message": e.detail}});
-                        let _ = tx
-                            .send(Bytes::from(format!("data: {err_chunk}\n\n")))
-                            .await;
+                        let _ = tx.send(Bytes::from(format!("data: {err_chunk}\n\n"))).await;
                         persist_task_upsert(
                             &store,
                             owner_id,
@@ -755,7 +759,14 @@ async fn handle_chat_completions(
                 None,
             )
             .await;
-            append_task_event(&store, owner_id, &task_id, "error", json!({"error": e.detail})).await;
+            append_task_event(
+                &store,
+                owner_id,
+                &task_id,
+                "error",
+                json!({"error": e.detail}),
+            )
+            .await;
             let status = if e.timed_out {
                 StatusCode::GATEWAY_TIMEOUT
             } else {
@@ -783,7 +794,14 @@ async fn handle_chat_completions(
             None,
         )
         .await;
-        append_task_event(&store, owner_id, &task_id, "error", json!({"error": detail})).await;
+        append_task_event(
+            &store,
+            owner_id,
+            &task_id,
+            "error",
+            json!({"error": detail}),
+        )
+        .await;
         return v4_status_problem(method, StatusCode::BAD_GATEWAY, &detail, path, request_id);
     }
 
@@ -918,9 +936,7 @@ async fn handle_chat_stream_direct(
         }
         if let Ok(Err(e)) = fut.await {
             let err_chunk = json!({"error": {"message": e.detail}});
-            let _ = tx
-                .send(Bytes::from(format!("data: {err_chunk}\n\n")))
-                .await;
+            let _ = tx.send(Bytes::from(format!("data: {err_chunk}\n\n"))).await;
         }
         let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
     });
@@ -1063,8 +1079,14 @@ async fn handle_agent_run(
                         None,
                     )
                     .await;
-                    append_task_event(&store, owner_id, &task_id_bg, "error", json!({"error": msg}))
-                        .await;
+                    append_task_event(
+                        &store,
+                        owner_id,
+                        &task_id_bg,
+                        "error",
+                        json!({"error": msg}),
+                    )
+                    .await;
                 }
                 Ok(target) => {
                     let (url, hdrs, req_body) = build_upstream_chat_request(
@@ -1090,11 +1112,8 @@ async fn handle_agent_run(
                         Ok(resp) if (200..300).contains(&resp.status) => {
                             let raw: Value =
                                 serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({}));
-                            let (content, usage, _) = extract_completion_parts(
-                                &target.protocol,
-                                &raw,
-                                &target.model_id,
-                            );
+                            let (content, usage, _) =
+                                extract_completion_parts(&target.protocol, &raw, &target.model_id);
                             persist_task_upsert(
                                 &store,
                                 owner_id,
@@ -1256,8 +1275,14 @@ async fn handle_agent_run(
                 ) {
                     if let Some(d) = delta_opt {
                         full_text.push_str(&d);
-                        append_task_event(&store, owner_id, &task_id_bg, "delta", json!({"content": d}))
-                            .await;
+                        append_task_event(
+                            &store,
+                            owner_id,
+                            &task_id_bg,
+                            "delta",
+                            json!({"content": d}),
+                        )
+                        .await;
                     }
                     if tx.send(Bytes::from(frame)).await.is_err() {
                         break;
@@ -1399,10 +1424,7 @@ async fn handle_agent_run(
 }
 
 fn decode_base64_std(input: &str) -> Result<Vec<u8>, &'static str> {
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
         return Err("empty base64");
     }
@@ -1487,9 +1509,10 @@ async fn handle_images_generate(
     for key in ["source_images", "history"] {
         if let Some(arr) = obj.get(key).and_then(Value::as_array) {
             for item in arr {
-                let candidate_url = item
-                    .as_str()
-                    .or_else(|| item.as_object().and_then(|o| o.get("url").and_then(Value::as_str)));
+                let candidate_url = item.as_str().or_else(|| {
+                    item.as_object()
+                        .and_then(|o| o.get("url").and_then(Value::as_str))
+                });
                 if let Some(u) = candidate_url {
                     let trimmed = u.trim();
                     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
@@ -1562,7 +1585,8 @@ async fn handle_images_generate(
     } else {
         format!("{}/images/generations", target.base_url)
     };
-    let req_bytes = serde_json::to_vec(&Value::Object(req_payload)).unwrap_or_else(|_| b"{}".to_vec());
+    let req_bytes =
+        serde_json::to_vec(&Value::Object(req_payload)).unwrap_or_else(|_| b"{}".to_vec());
     let resp = match request_bytes(
         "POST",
         &url,
@@ -1608,7 +1632,10 @@ async fn handle_images_generate(
         .and_then(Value::as_str)
         .map(str::to_owned);
 
-    let img_bytes = if let Some(b64) = first.and_then(|f| f.get("b64_json")).and_then(Value::as_str) {
+    let img_bytes = if let Some(b64) = first
+        .and_then(|f| f.get("b64_json"))
+        .and_then(Value::as_str)
+    {
         match decode_base64_std(b64) {
             Ok(b) => b,
             Err(e) => return v4_internal_error(method, e, path, request_id),
@@ -1640,7 +1667,15 @@ async fn handle_images_generate(
                     request_id,
                 )
             }
-            Err(e) => return v4_status_problem(method, StatusCode::BAD_GATEWAY, &e.detail, path, request_id),
+            Err(e) => {
+                return v4_status_problem(
+                    method,
+                    StatusCode::BAD_GATEWAY,
+                    &e.detail,
+                    path,
+                    request_id,
+                )
+            }
         }
     } else {
         return v4_status_problem(
@@ -1679,11 +1714,19 @@ async fn handle_images_generate(
         match write_res {
             Ok(Ok(())) => {
                 out.insert("filename".to_owned(), Value::String(filename.clone()));
-                out.insert("url".to_owned(), Value::String(format!("/api/images/{filename}")));
+                out.insert(
+                    "url".to_owned(),
+                    Value::String(format!("/api/images/{filename}")),
+                );
                 out.insert("saved".to_owned(), Value::Bool(true));
             }
             Ok(Err(e)) => {
-                return v4_internal_error(method, &format!("Failed to save image: {e}"), path, request_id)
+                return v4_internal_error(
+                    method,
+                    &format!("Failed to save image: {e}"),
+                    path,
+                    request_id,
+                )
             }
             Err(e) => return v4_internal_error(method, &e.to_string(), path, request_id),
         }

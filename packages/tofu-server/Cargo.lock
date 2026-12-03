@@ -1443,8 +1443,10 @@ dependencies = [
 name = "tofu-server"
 version = "0.1.0"
 dependencies = [
+ "fs2",
  "http",
  "serde_json",
+ "tofu-db",
  "tofu-execution-host",
  "tofu-front-host",
  "tofu-front-push",

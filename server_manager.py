@@ -247,7 +247,9 @@ def pid_is_server(pid: int) -> bool:
     cmdline = proc_cmdline(pid)
     # An unreadable live process is ambiguous: report it as live so start
     # fails closed.  Stop applies stricter identity checks before signalling.
-    return cmdline is None or 'server.py' in cmdline
+    # `tofu-server` is the current serving entrypoint; `server.py` remains
+    # recognized only so an in-flight pre-cutover process is adopted/stopped.
+    return cmdline is None or 'tofu-server' in cmdline or 'server.py' in cmdline
 
 
 _OFFLINE_STORAGE_COMMAND_LABELS = (

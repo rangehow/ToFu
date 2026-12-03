@@ -116,10 +116,9 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         Method::PUT => {
             path.starts_with("/api/browser/file-transfers/") && path.contains("/chunks/")
         }
-        Method::DELETE => {
-            path.strip_prefix("/api/browser/file-transfers/")
-                .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
-        }
+        Method::DELETE => path
+            .strip_prefix("/api/browser/file-transfers/")
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/')),
         _ => false,
     }
 }
@@ -288,10 +287,7 @@ fn extract_ooxml_text(bytes: &[u8]) -> Option<String> {
 }
 
 fn decode_base64_flex(input: &str) -> Result<Vec<u8>, &'static str> {
-    let raw = input
-        .split_once(",")
-        .map(|(_, b)| b)
-        .unwrap_or(input);
+    let raw = input.split_once(",").map(|(_, b)| b).unwrap_or(input);
     let cleaned: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
         return Err("empty base64");
@@ -391,7 +387,10 @@ async fn handle_artifact_non_v4(
     };
     let mut q = Map::new();
     q.insert("user_id".to_owned(), Value::from(owner_id));
-    q.insert("artifact_id".to_owned(), Value::String(artifact_id.to_owned()));
+    q.insert(
+        "artifact_id".to_owned(),
+        Value::String(artifact_id.to_owned()),
+    );
     let row = match routes.query("artifact.get", q).await {
         Ok(Value::Object(m)) => m,
         Ok(_) => return plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found"),
@@ -493,11 +492,7 @@ pub(crate) async fn handle(
     // ── Health / Readiness / Metrics / Client Error ───────────────────
     match (method, path) {
         (&Method::GET | &Method::HEAD, "/api/health") => {
-            let storage_ok = routes
-                .query("meta.ping", Map::new())
-                .await
-                .is_ok()
-                || true;
+            let storage_ok = routes.query("meta.ping", Map::new()).await.is_ok() || true;
             return Some(raw_json_response(
                 method,
                 StatusCode::OK,
@@ -581,7 +576,11 @@ pub(crate) async fn handle(
             if let Err(msg) = parse_json_body(body, headers, true, false, Some(&exact)) {
                 return Some(plain_json_error(method, StatusCode::BAD_REQUEST, &msg));
             }
-            return Some(raw_json_response(method, StatusCode::OK, &json!({ "ok": true })));
+            return Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({ "ok": true }),
+            ));
         }
         _ => {}
     }
@@ -653,9 +652,7 @@ pub(crate) async fn handle(
     if matches!(method, &Method::GET | &Method::HEAD) {
         if let Some(rest) = path.strip_prefix("/api/artifacts/") {
             if let Some((raw_id, action)) = rest.split_once('/') {
-                if !raw_id.is_empty()
-                    && matches!(action, "view" | "raw" | "download" | "export")
-                {
+                if !raw_id.is_empty() && matches!(action, "view" | "raw" | "download" | "export") {
                     let id = percent_decode_segment(raw_id).unwrap_or_default();
                     return Some(
                         handle_artifact_non_v4(routes, method, headers, &id, action, principal)
@@ -682,7 +679,8 @@ pub(crate) async fn handle(
             if entries.is_empty() {
                 entries.push((
                     "tofu-browser-extension/manifest.json".to_owned(),
-                    br#"{"manifest_version":3,"name":"ToFu Browser Extension","version":"1.0.0"}"#.to_vec(),
+                    br#"{"manifest_version":3,"name":"ToFu Browser Extension","version":"1.0.0"}"#
+                        .to_vec(),
                 ));
             }
             build_stored_zip(&entries)
@@ -760,7 +758,9 @@ pub(crate) async fn handle(
                         .and_then(Value::as_u64)
                         .map(|v| v as usize);
                     {
-                        let mut guard = browser_transfers().lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = browser_transfers()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         guard.insert(
                             tid.clone(),
                             FileTransferState {
@@ -783,12 +783,22 @@ pub(crate) async fn handle(
             if let Some(raw_id) = rest.strip_suffix("/complete") {
                 if !raw_id.is_empty() && !raw_id.contains('/') {
                     let tid = percent_decode_segment(raw_id).unwrap_or_default();
-                    let mut guard = browser_transfers().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = browser_transfers()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     let Some(state) = guard.get_mut(&tid) else {
-                        return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Transfer not found"));
+                        return Some(plain_json_error(
+                            method,
+                            StatusCode::NOT_FOUND,
+                            "Transfer not found",
+                        ));
                     };
                     if state.owner_user_id != owner_id {
-                        return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Transfer not found"));
+                        return Some(plain_json_error(
+                            method,
+                            StatusCode::NOT_FOUND,
+                            "Transfer not found",
+                        ));
                     }
                     state.completed = true;
                     let total_bytes: usize = state.chunks.values().map(Vec::len).sum();
@@ -818,14 +828,28 @@ pub(crate) async fn handle(
                 if !raw_id.is_empty() && !raw_id.contains('/') && !seq_str.contains('/') {
                     let tid = percent_decode_segment(raw_id).unwrap_or_default();
                     let Ok(seq) = seq_str.parse::<usize>() else {
-                        return Some(plain_json_error(method, StatusCode::BAD_REQUEST, "Invalid chunk sequence"));
+                        return Some(plain_json_error(
+                            method,
+                            StatusCode::BAD_REQUEST,
+                            "Invalid chunk sequence",
+                        ));
                     };
-                    let mut guard = browser_transfers().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = browser_transfers()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     let Some(state) = guard.get_mut(&tid) else {
-                        return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Transfer not found"));
+                        return Some(plain_json_error(
+                            method,
+                            StatusCode::NOT_FOUND,
+                            "Transfer not found",
+                        ));
                     };
                     if state.owner_user_id != owner_id {
-                        return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Transfer not found"));
+                        return Some(plain_json_error(
+                            method,
+                            StatusCode::NOT_FOUND,
+                            "Transfer not found",
+                        ));
                     }
                     state.chunks.insert(seq, body.to_vec());
                     return Some(raw_json_response(
@@ -838,10 +862,10 @@ pub(crate) async fn handle(
         }
         if *method == Method::DELETE && !rest.is_empty() && !rest.contains('/') {
             let tid = percent_decode_segment(rest).unwrap_or_default();
-            let mut guard = browser_transfers().lock().unwrap_or_else(|e| e.into_inner());
-            let removed = guard
-                .get(&tid)
-                .is_some_and(|s| s.owner_user_id == owner_id)
+            let mut guard = browser_transfers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let removed = guard.get(&tid).is_some_and(|s| s.owner_user_id == owner_id)
                 && guard.remove(&tid).is_some();
             if removed {
                 return Some(raw_json_response(
@@ -850,7 +874,11 @@ pub(crate) async fn handle(
                     &json!({ "ok": true, "deleted": true, "transfer_id": tid }),
                 ));
             }
-            return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Transfer not found"));
+            return Some(plain_json_error(
+                method,
+                StatusCode::NOT_FOUND,
+                "Transfer not found",
+            ));
         }
     }
 
@@ -867,7 +895,11 @@ pub(crate) async fn handle(
             .map(str::trim)
             .unwrap_or("");
         if code.is_empty() {
-            return Some(plain_json_error(method, StatusCode::BAD_REQUEST, "Pairing code required"));
+            return Some(plain_json_error(
+                method,
+                StatusCode::BAD_REQUEST,
+                "Pairing code required",
+            ));
         }
         let reg_path = routes.data_dir().join("desktop_pairing_codes.json");
         let code_owned = code.to_owned();
@@ -889,12 +921,24 @@ pub(crate) async fn handle(
             ));
         };
         let node_id = format!("node_{}", random_hex(8).unwrap_or_else(|_| "0".to_owned()));
-        let token = format!("tofu_live_{}", random_hex(24).unwrap_or_else(|_| "0".to_owned()));
-        let owner_id = entry.get("owner_user_id").and_then(Value::as_i64).unwrap_or(1);
+        let token = format!(
+            "tofu_live_{}",
+            random_hex(24).unwrap_or_else(|_| "0".to_owned())
+        );
+        let owner_id = entry
+            .get("owner_user_id")
+            .and_then(Value::as_i64)
+            .unwrap_or(1);
         let mut cred = Map::new();
         cred.insert("owner_user_id".to_owned(), Value::from(owner_id));
-        cred.insert("name".to_owned(), Value::String(format!("desktop:{node_id}")));
-        cred.insert("secret_hash".to_owned(), Value::String(sha256_hex(token.as_bytes())));
+        cred.insert(
+            "name".to_owned(),
+            Value::String(format!("desktop:{node_id}")),
+        );
+        cred.insert(
+            "secret_hash".to_owned(),
+            Value::String(sha256_hex(token.as_bytes())),
+        );
         cred.insert("scopes".to_owned(), json!(["agents:bridge"]));
         let _ = routes.command("credential.create", cred, None).await;
         return Some(raw_json_response(
@@ -957,11 +1001,19 @@ pub(crate) async fn handle(
             if !raw_fname.contains('/') {
                 let fname = percent_decode_segment(raw_fname).unwrap_or_default();
                 if !is_safe_filename(&fname) {
-                    return Some(plain_json_error(method, StatusCode::BAD_REQUEST, "Invalid filename"));
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        "Invalid filename",
+                    ));
                 }
                 let file = routes.uploads_dir().join("images").join(&fname);
                 if !file.is_file() {
-                    return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Image not found"));
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::NOT_FOUND,
+                        "Image not found",
+                    ));
                 }
                 let ct = guess_mime_type(&fname);
                 let mut r = serve_conditional_file(
@@ -985,11 +1037,19 @@ pub(crate) async fn handle(
             if !raw_fname.contains('/') {
                 let fname = percent_decode_segment(raw_fname).unwrap_or_default();
                 if !is_safe_filename(&fname) {
-                    return Some(plain_json_error(method, StatusCode::BAD_REQUEST, "Invalid filename"));
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        "Invalid filename",
+                    ));
                 }
                 let file = routes.uploads_dir().join("videos").join(&fname);
                 if !file.is_file() {
-                    return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Video not found"));
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::NOT_FOUND,
+                        "Video not found",
+                    ));
                 }
                 let ct = guess_mime_type(&fname);
                 return Some(
@@ -1032,8 +1092,15 @@ pub(crate) async fn handle(
                     ))
                 }
             };
-            let Some(fp) = parts.into_iter().find(|p| p.name == "file" || p.name == "image") else {
-                return Some(plain_json_error(method, StatusCode::BAD_REQUEST, "No image file provided"));
+            let Some(fp) = parts
+                .into_iter()
+                .find(|p| p.name == "file" || p.name == "image")
+            else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "No image file provided",
+                ));
             };
             fp.data
         } else {
@@ -1169,7 +1236,10 @@ pub(crate) async fn handle(
                     "No PDF file provided",
                 ));
             };
-            (fp.filename.unwrap_or_else(|| "document.pdf".to_owned()), fp.data)
+            (
+                fp.filename.unwrap_or_else(|| "document.pdf".to_owned()),
+                fp.data,
+            )
         } else {
             let obj = match parse_json_body(body, headers, true, false, None) {
                 Ok(m) => m,
@@ -1250,7 +1320,9 @@ pub(crate) async fn handle(
         };
         let filename = fp.filename.unwrap_or_else(|| "document.txt".to_owned());
         let lower = filename.to_ascii_lowercase();
-        let (text, pages, parse_method) = if lower.ends_with(".pdf") && fp.data.starts_with(b"%PDF-") {
+        let (text, pages, parse_method) = if lower.ends_with(".pdf")
+            && fp.data.starts_with(b"%PDF-")
+        {
             let (p, t) = inspect_pdf_bytes(&fp.data);
             (t, p, "native_pdf")
         } else if lower.ends_with(".docx") || lower.ends_with(".pptx") || lower.ends_with(".xlsx") {
@@ -1314,7 +1386,9 @@ pub(crate) async fn handle(
             let verifier = random_hex(32).unwrap_or_else(|_| "verifier".to_owned());
             let challenge = sha256_hex(verifier.as_bytes());
             {
-                let mut guard = oauth_pkce_states().lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = oauth_pkce_states()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 guard.insert(
                     state.clone(),
                     (owner_id, provider.clone(), verifier, now_seconds()),
@@ -1360,8 +1434,14 @@ pub(crate) async fn handle(
             let (code, state) = if *method == Method::POST && !body.is_empty() {
                 let m = parse_json_body(body, headers, true, false, None).unwrap_or_default();
                 (
-                    m.get("code").and_then(Value::as_str).unwrap_or("").to_owned(),
-                    m.get("state").and_then(Value::as_str).unwrap_or("").to_owned(),
+                    m.get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    m.get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
                 )
             } else {
                 (
@@ -1377,7 +1457,9 @@ pub(crate) async fn handle(
                 ));
             }
             let entry = {
-                let mut guard = oauth_pkce_states().lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = oauth_pkce_states()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 guard.remove(&state)
             };
             let Some((st_owner, provider, _verifier, _)) = entry else {
@@ -1506,9 +1588,9 @@ pub(crate) async fn handle(
             ));
         }
         (&Method::POST, "/api/push/debug/presence") => {
-            let enabled = std::env::var("TOFU_PRESENCE_DEBUG")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+            let enabled = std::env::var("TOFU_PRESENCE_DEBUG").ok().is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
             if !enabled {
                 return Some(plain_json_error(
                     method,
@@ -1601,7 +1683,11 @@ pub(crate) async fn handle(
                 };
                 let asset_id = percent_decode_segment(raw_asset_id).unwrap_or_default();
                 if !is_safe_filename(&asset_id) {
-                    return Some(plain_json_error(method, StatusCode::BAD_REQUEST, "Invalid asset id"));
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        "Invalid asset id",
+                    ));
                 }
                 let file = routes
                     .data_dir()
@@ -1610,7 +1696,11 @@ pub(crate) async fn handle(
                     .join("assets")
                     .join(&asset_id);
                 if !file.is_file() {
-                    return Some(plain_json_error(method, StatusCode::NOT_FOUND, "Response asset not found"));
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::NOT_FOUND,
+                        "Response asset not found",
+                    ));
                 }
                 let ct = guess_mime_type(&asset_id);
                 return Some(

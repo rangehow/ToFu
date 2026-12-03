@@ -9,13 +9,21 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
 
+/// True for the serving process argv. `tofu-server` is the current entrypoint;
+/// `server.py` remains recognized only so an in-flight pre-cutover process is
+/// adopted and stopped normally instead of being mistaken for a foreign port
+/// owner. Nothing in this repository spawns `server.py` any more.
+pub fn is_server_command(cmdline: &str) -> bool {
+    cmdline.contains("tofu-server") || cmdline.contains("server.py")
+}
+
 /// `pid_is_server`: an unreadable live process is ambiguous and reads as live.
 pub fn pid_is_server(pid: i64) -> bool {
     if !procfs::pid_is_alive(pid) {
         return false;
     }
     procfs::cmdline(pid)
-        .map(|cmdline| cmdline.contains("server.py"))
+        .map(|cmdline| is_server_command(&cmdline))
         .unwrap_or(true)
 }
 

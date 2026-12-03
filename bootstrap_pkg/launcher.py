@@ -18,7 +18,7 @@ MAX_REPAIR_ROUNDS = 10
 
 
 def _is_external_kill(rc: int) -> bool:
-    """True when server.py died from SIGKILL (rc -9, or shell-style 137)."""
+    """True when the serving process died from SIGKILL (rc -9 or 137)."""
     return rc in (-9, 137)
 
 

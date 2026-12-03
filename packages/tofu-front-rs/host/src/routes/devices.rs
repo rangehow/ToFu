@@ -373,9 +373,9 @@ pub(crate) async fn handle(
             handle_desktop_token_revoke(routes, method, path, &key_id, principal, request_id).await
         }
         DevicesRoute::DesktopBuild => match *method {
-            Method::GET | Method::HEAD => {
-                Some(handle_desktop_build(routes, method, path, headers, principal, request_id).await)
-            }
+            Method::GET | Method::HEAD => Some(
+                handle_desktop_build(routes, method, path, headers, principal, request_id).await,
+            ),
             Method::POST => Some(
                 handle_desktop_build_start(
                     routes, method, path, headers, body, principal, request_id,
@@ -2395,11 +2395,21 @@ async fn handle_desktop_build_start(
             }
         }
         Some(_) => {
-            return v4_bad_request(method, "os must be one of: linux, windows", path, request_id)
+            return v4_bad_request(
+                method,
+                "os must be one of: linux, windows",
+                path,
+                request_id,
+            )
         }
     };
     if !matches!(raw_os.as_str(), "linux" | "windows") {
-        return v4_bad_request(method, "os must be one of: linux, windows", path, request_id);
+        return v4_bad_request(
+            method,
+            "os must be one of: linux, windows",
+            path,
+            request_id,
+        );
     }
     let kind = if raw_os == "linux" {
         "full".to_owned()
@@ -2414,7 +2424,9 @@ async fn handle_desktop_build_start(
                     trimmed
                 }
             }
-            Some(_) => return v4_bad_request(method, "kind must be one of: full", path, request_id),
+            Some(_) => {
+                return v4_bad_request(method, "kind must be one of: full", path, request_id)
+            }
         }
     };
     if kind != "full" {
@@ -2439,16 +2451,12 @@ async fn handle_desktop_build_start(
     let state_clone = build_state.clone();
     let manifest_path = dist_dir.join("manifest.json");
     let _ = tokio::task::spawn_blocking(move || {
-        let _ = crate::routes::update_json_file_atomic(
-            &manifest_path,
-            json!({}),
-            false,
-            |current| {
+        let _ =
+            crate::routes::update_json_file_atomic(&manifest_path, json!({}), false, |current| {
                 let mut obj = current.as_object().cloned().unwrap_or_default();
                 obj.insert(manifest_key.to_owned(), state_clone);
                 Ok::<(Option<Value>, ()), String>((Some(Value::Object(obj)), ()))
-            },
-        );
+            });
     })
     .await;
 

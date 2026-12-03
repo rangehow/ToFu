@@ -94,7 +94,10 @@ async fn synthesize_daily_report(
     let mut tasks = Vec::new();
     let mut streams = Vec::new();
     for conv in &convs {
-        let meta = conv.get("metadata").and_then(Value::as_object).or_else(|| conv.as_object());
+        let meta = conv
+            .get("metadata")
+            .and_then(Value::as_object)
+            .or_else(|| conv.as_object());
         let Some(meta) = meta else { continue };
         let updated = meta
             .get("updated_at")
@@ -1044,7 +1047,12 @@ async fn handle_analyze_post(
             request_id,
         ));
     }
-    let _ = save_daily_report_file(routes, owner_id, &target_date, Value::Object(report.clone()));
+    let _ = save_daily_report_file(
+        routes,
+        owner_id,
+        &target_date,
+        Value::Object(report.clone()),
+    );
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -1172,7 +1180,12 @@ async fn handle_generate_post(
         json!({"status": "generating", "progress": progress}),
     );
     let report = synthesize_daily_report(routes, owner_id, &target_date, y, m, d).await;
-    let _ = save_daily_report_file(routes, owner_id, &target_date, Value::Object(report.clone()));
+    let _ = save_daily_report_file(
+        routes,
+        owner_id,
+        &target_date,
+        Value::Object(report.clone()),
+    );
     set_daily_report_job(
         owner_id,
         &target_date,

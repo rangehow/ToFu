@@ -274,7 +274,10 @@ fn write_openrouter_disk_cache(data_dir: &Path, fetched_at: f64, models: &[Value
 }
 
 fn model_key(model: &Map<String, Value>) -> String {
-    let creator = model.get("creator_id").and_then(Value::as_str).unwrap_or("");
+    let creator = model
+        .get("creator_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let mid = model.get("model_id").and_then(Value::as_str).unwrap_or("");
     format!("{creator}::{mid}")
 }
@@ -494,9 +497,17 @@ fn fill_document_list_pricing(
 }
 
 async fn fetch_openrouter_dataset_live() -> Result<Vec<Value>, String> {
-    let resp = request_bytes("GET", OPENROUTER_MODELS_URL, &[], None, 12, true, 16 * 1024 * 1024)
-        .await
-        .map_err(|e| e.detail)?;
+    let resp = request_bytes(
+        "GET",
+        OPENROUTER_MODELS_URL,
+        &[],
+        None,
+        12,
+        true,
+        16 * 1024 * 1024,
+    )
+    .await
+    .map_err(|e| e.detail)?;
     if !(200..300).contains(&resp.status) {
         return Err(format!("OpenRouter returned HTTP {}", resp.status));
     }
@@ -514,7 +525,17 @@ async fn refresh_aa_block_live(
     let headers = vec![("x-api-key".to_owned(), api_key.to_owned())];
     let now = now_seconds();
     let cache_path = routes.data_dir().join("aa_index").join("models.json");
-    match request_bytes("GET", AA_MODELS_URL, &headers, None, 12, true, 16 * 1024 * 1024).await {
+    match request_bytes(
+        "GET",
+        AA_MODELS_URL,
+        &headers,
+        None,
+        12,
+        true,
+        16 * 1024 * 1024,
+    )
+    .await
+    {
         Ok(resp) if (200..300).contains(&resp.status) => {
             if let Ok(parsed) = serde_json::from_slice::<Value>(&resp.body) {
                 let rows = parsed.get("data").cloned().unwrap_or_else(|| json!([]));
@@ -568,11 +589,7 @@ async fn refresh_aa_block_live(
     }
 }
 
-fn read_aa_cached_block(
-    routes: &NativeRoutes,
-    key_source: &str,
-    key_hint: &str,
-) -> Value {
+fn read_aa_cached_block(routes: &NativeRoutes, key_source: &str, key_hint: &str) -> Value {
     let cache_path = routes.data_dir().join("aa_index").join("models.json");
     if let Ok(text) = std::fs::read_to_string(&cache_path) {
         if let Ok(Value::Object(cached)) = serde_json::from_str::<Value>(&text) {
@@ -690,8 +707,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             };
-            let block =
-                refresh_aa_block_live(routes, &effective_key, key_source, &key_hint).await;
+            let block = refresh_aa_block_live(routes, &effective_key, key_source, &key_hint).await;
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -873,11 +889,9 @@ pub(crate) async fn handle(
                                 .insert("tenant_id".to_owned(), Value::String(tenant_id.clone()));
                             put_payload
                                 .insert("expected_revision".to_owned(), Value::from(revision));
-                            put_payload
-                                .insert("document".to_owned(), Value::Object(doc.clone()));
-                            if let Ok(Value::Object(committed)) = routes
-                                .command("model_routing.put", put_payload, None)
-                                .await
+                            put_payload.insert("document".to_owned(), Value::Object(doc.clone()));
+                            if let Ok(Value::Object(committed)) =
+                                routes.command("model_routing.put", put_payload, None).await
                             {
                                 if let Some(new_rev) =
                                     committed.get("revision").and_then(Value::as_i64)

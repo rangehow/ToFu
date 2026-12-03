@@ -92,7 +92,7 @@ def _require_target_user(user_name: str) -> None:
 def render_config(
     *,
     project_root: Path,
-    python_executable: Path,
+    server_binary: Path,
     user_name: str,
     home_directory: Path,
     port: int,
@@ -102,17 +102,17 @@ def render_config(
 ) -> str:
     """Return a complete validated program config for one target host."""
     project_root = _absolute_path(str(project_root), label="project root")
-    python_executable = _absolute_path(
-        str(python_executable), label="Python executable")
+    server_binary = _absolute_path(
+        str(server_binary), label="tofu-server executable")
     home_directory = _absolute_path(str(home_directory), label="home directory")
     _require_target_user(user_name)
 
     if not (project_root / "server.py").is_file():
         raise ConfigRenderError(
-            f"project root does not contain server.py: {project_root}")
-    if not python_executable.is_file() or not os.access(python_executable, os.X_OK):
+            f"project root does not contain the retained server.py shim: {project_root}")
+    if not server_binary.is_file() or not os.access(server_binary, os.X_OK):
         raise ConfigRenderError(
-            f"Python executable is missing or not executable: {python_executable}")
+            f"tofu-server executable is missing or not executable: {server_binary}")
     if not home_directory.is_dir():
         raise ConfigRenderError(f"home directory does not exist: {home_directory}")
     if not 1 <= port <= 65535:
@@ -127,7 +127,7 @@ def render_config(
         ("PORT", str(port)),
         ("BIND_HOST", bind_host),
         ("HOME", str(home_directory)),
-        ("PYTHONUTF8", "1"),
+        ("TOFU_PROJECT_PATH", str(project_root)),
         ("TOFU_SERVER_WORKER", "1"),
         ("TOFU_MANAGED_BY", "root-supervisord"),
     ]
@@ -151,8 +151,8 @@ def render_config(
     )
     replacements = {
         "@@TOFU_COMMAND@@": " ".join((
-            _command_argument(str(python_executable), label="Python executable"),
-            _command_argument("server.py", label="server entrypoint"),
+            _command_argument(str(server_binary), label="tofu-server executable"),
+            _command_argument("serve", label="server command"),
         )),
         "@@TOFU_PROJECT_DIR@@": _supervisor_percent_escape(str(project_root)),
         "@@TOFU_RUN_USER@@": user_name,
@@ -212,8 +212,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Render Tofu's host-neutral supervisord program template.")
     parser.add_argument("--project-root", required=True, type=Path)
-    parser.add_argument("--python", required=True, type=Path,
-                        dest="python_executable")
+    parser.add_argument("--server-binary", required=True, type=Path,
+                        dest="server_binary")
     parser.add_argument("--user", required=True, dest="user_name")
     parser.add_argument("--home", required=True, type=Path,
                         dest="home_directory")
@@ -231,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         rendered = render_config(
             project_root=args.project_root,
-            python_executable=args.python_executable,
+            server_binary=args.server_binary,
             user_name=args.user_name,
             home_directory=args.home_directory,
             port=args.port,

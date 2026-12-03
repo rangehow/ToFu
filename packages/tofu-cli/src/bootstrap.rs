@@ -38,7 +38,7 @@ extern "C" fn forward_signal_to_child(sig: libc::c_int) {
     }
 }
 
-/// True when `server.py` died from SIGKILL (`-9` or shell-style `137`).
+/// True when the serving process died from SIGKILL (`-9` or shell-style `137`).
 pub fn is_external_kill(rc: i32) -> bool {
     rc == -9 || rc == 137
 }
@@ -66,7 +66,7 @@ fn format_local_timestamp() -> String {
 /// Write durable SIGKILL evidence to stderr and `<project>/logs/watchdog.log` (0600).
 pub fn log_external_kill(project: &Path, rc: i32) {
     let line = format!(
-        "{} [bootstrap] server.py SIGKILLed (exit {rc}) — almost always the \
+        "{} [bootstrap] tofu-server SIGKILLed (exit {rc}) — almost always the \
          container OOM killer (shared cgroup, zero swap). See \
          logs/cgroup_pressure.log for the pressure curve; restarting.",
         format_local_timestamp()
@@ -162,9 +162,14 @@ fn export_marker_env_paths(project: &Path, env: &mut Env) {
     }
 }
 
-/// Launch `server.py` as a supervised foreground child, forwarding stdout and
-/// capturing a 64 KiB rolling tail of stderr.
-pub fn try_start_server(project: &Path, python: &str, base_env: &Env) -> StartOutcome {
+/// Launch the Rust `tofu-server` composition as a supervised foreground child,
+/// forwarding stdout and capturing a 64 KiB rolling tail of stderr.
+pub fn try_start_server(
+    project: &Path,
+    binary: &Path,
+    argv: &[String],
+    base_env: &Env,
+) -> StartOutcome {
     let mut env = base_env.clone();
     env.insert(
         "TOFU_PROJECT_PATH".into(),
@@ -180,9 +185,8 @@ pub fn try_start_server(project: &Path, python: &str, base_env: &Env) -> StartOu
         std::process::id().to_string(),
     );
 
-    let server_script = project.join("server.py");
-    let mut child = match Command::new(python)
-        .arg(&server_script)
+    let mut child = match Command::new(binary)
+        .args(argv)
         .current_dir(project)
         .env_clear()
         .envs(&env)
@@ -193,7 +197,7 @@ pub fn try_start_server(project: &Path, python: &str, base_env: &Env) -> StartOu
         Ok(c) => c,
         Err(err) => {
             return StartOutcome::Crashed {
-                stderr_tail: format!("Failed to spawn server.py: {err}"),
+                stderr_tail: format!("Failed to spawn tofu-server ({}): {err}", binary.display()),
                 rc: 127,
             };
         }
@@ -355,7 +359,7 @@ Start Tofu with automatic dependency diagnosis and bounded repair.
 Server configuration is read from the environment and project .env.
 This repair launcher does not accept server command-line options.
 
-For normal managed startup, prefer: python server.py
+For normal managed startup, prefer: tofu-server serve
 For lifecycle diagnostics, run:  python serverctl.py doctor
 For this help, run:              python bootstrap.py --help"
     );
@@ -388,7 +392,6 @@ fn run_bootstrap_loop(project: &Path, python_override: Option<&str>) -> i32 {
         let has_llm = !cfg.api_keys.is_empty();
         let python = resolve_server_python(project, python_override);
         let prefix = bootstrap_install::python_sys_prefix(&python).unwrap_or_default();
-
         // Pre-bind configured endpoint strictly: never shift ports implicitly.
         if let Err(exc) = TcpListener::bind((host.as_str(), port)) {
             let doctor = format!("{python} {} doctor", project.join("serverctl.py").display());
@@ -405,12 +408,32 @@ fn run_bootstrap_loop(project: &Path, python_override: Option<&str>) -> i32 {
             return 1;
         }
 
+        let server_binary = match tofu_manager::server_binary::discover(project, project, &env) {
+            Some(binary) => binary,
+            None => {
+                eprintln!(
+                    "[bootstrap] ❌ Rust serving binary 'tofu-server' not found. Build it with: {}",
+                    tofu_manager::server_binary::BUILD_HINT
+                );
+                return 1;
+            }
+        };
+        let server_argv =
+            match tofu_manager::server_binary::serve_argv(&format!("{host}:{port}"), &[]) {
+                Ok(argv) => argv,
+                Err(error) => {
+                    eprintln!("[bootstrap] ❌ {error}");
+                    return 2;
+                }
+            };
+
         eprintln!("[bootstrap] 🚀 Starting Tofu (host={host}, port={port})…");
 
-        let (mut stderr_text, mut rc) = match try_start_server(project, &python, &env) {
-            StartOutcome::CleanExit => return 0,
-            StartOutcome::Crashed { stderr_tail, rc } => (stderr_tail, rc),
-        };
+        let (mut stderr_text, mut rc) =
+            match try_start_server(project, &server_binary, &server_argv, &env) {
+                StartOutcome::CleanExit => return 0,
+                StartOutcome::Crashed { stderr_tail, rc } => (stderr_tail, rc),
+            };
 
         // SIGKILL (OOM / external reaper): log & auto-relaunch with linear capped backoff.
         if is_external_kill(rc) {
@@ -423,7 +446,7 @@ fn run_bootstrap_loop(project: &Path, python_override: Option<&str>) -> i32 {
                      (attempt {attempt}/{MAX_EXTERNAL_KILL_RELAUNCHES}, backoff {backoff}s)…"
                 );
                 std::thread::sleep(Duration::from_secs(backoff as u64));
-                match try_start_server(project, &python, &env) {
+                match try_start_server(project, &server_binary, &server_argv, &env) {
                     StartOutcome::CleanExit => return 0,
                     StartOutcome::Crashed {
                         stderr_tail: next_err,
@@ -449,7 +472,7 @@ fn run_bootstrap_loop(project: &Path, python_override: Option<&str>) -> i32 {
                 }
                 None => {
                     eprintln!(
-                        "[bootstrap] ❌ server.py SIGKILLed {MAX_EXTERNAL_KILL_RELAUNCHES}× in a row — \
+                        "[bootstrap] ❌ tofu-server SIGKILLed {MAX_EXTERNAL_KILL_RELAUNCHES}× in a row — \
                          giving up. The container is under sustained memory pressure; \
                          see logs/cgroup_pressure.log and lib/cgroup_guard.py."
                     );
@@ -460,7 +483,7 @@ fn run_bootstrap_loop(project: &Path, python_override: Option<&str>) -> i32 {
 
         // Enter repair mode.
         eprintln!(
-            "[bootstrap] ⚠ server.py crashed (exit code {rc}). Entering dependency repair mode…"
+            "[bootstrap] ⚠ tofu-server crashed (exit code {rc}). Entering dependency repair mode…"
         );
 
         let mut bus = Arc::new(EventBus::new());
@@ -499,16 +522,16 @@ fn run_bootstrap_loop(project: &Path, python_override: Option<&str>) -> i32 {
                 "phase",
                 &json!({
                     "id": "mypyc-retry",
-                    "label": "🔄 Retrying server.py after mypyc fix…",
+                    "label": "🔄 Retrying tofu-server after mypyc fix…",
                     "status": "active",
                 }),
             );
-            bus.emit("log", "Restarting server.py…");
+            bus.emit("log", "Restarting tofu-server…");
             bus.emit_json(
                 "phase",
                 &json!({
                     "id": "handoff-mypyc",
-                    "label": "🔄 Handing off to server.py — this may take a moment…",
+                    "label": "🔄 Handing off to tofu-server — this may take a moment…",
                     "status": "active",
                     "detail": "The server is starting up (database init, migrations, etc.).",
                 }),
@@ -518,7 +541,7 @@ fn run_bootstrap_loop(project: &Path, python_override: Option<&str>) -> i32 {
                 srv.shutdown();
             }
 
-            match try_start_server(project, &python, &env) {
+            match try_start_server(project, &server_binary, &server_argv, &env) {
                 StartOutcome::CleanExit => return 0,
                 StartOutcome::Crashed {
                     stderr_tail: next_err,
@@ -550,16 +573,16 @@ fn run_bootstrap_loop(project: &Path, python_override: Option<&str>) -> i32 {
                 "phase",
                 &json!({
                     "id": "reqtxt-retry",
-                    "label": "🔄 Retrying server.py after requirements.txt install…",
+                    "label": "🔄 Retrying tofu-server after requirements.txt install…",
                     "status": "active",
                 }),
             );
-            bus.emit("log", "Restarting server.py…");
+            bus.emit("log", "Restarting tofu-server…");
             bus.emit_json(
                 "phase",
                 &json!({
                     "id": "handoff",
-                    "label": "🔄 Handing off to server.py — this may take a moment…",
+                    "label": "🔄 Handing off to tofu-server — this may take a moment…",
                     "status": "active",
                     "detail": "The server is starting up (database init, migrations, etc.).",
                 }),
@@ -569,7 +592,7 @@ fn run_bootstrap_loop(project: &Path, python_override: Option<&str>) -> i32 {
                 srv.shutdown();
             }
 
-            match try_start_server(project, &python, &env) {
+            match try_start_server(project, &server_binary, &server_argv, &env) {
                 StartOutcome::CleanExit => return 0,
                 StartOutcome::Crashed {
                     stderr_tail: next_err,
@@ -625,14 +648,14 @@ fn run_bootstrap_loop(project: &Path, python_override: Option<&str>) -> i32 {
             let hint = "No LLM API key configured — cannot auto-diagnose.\n\n\
                         To fix manually:\n  1. pip install -r requirements.txt\n  \
                         2. Configure LLM credentials in .env:\n     LLM_API_KEY=sk-your-key-here\n     \
-                        LLM_BASE_URL=https://api.openai.com/v1\n  3. Re-run: python server.py";
+                        LLM_BASE_URL=https://api.openai.com/v1\n  3. Re-run: tofu-server serve";
             bus.emit("log", hint);
             bus.emit_json(
                 "done",
                 &json!({
                     "success": false,
                     "reason": "No LLM API key configured. Cannot auto-diagnose the error.",
-                    "hint": "Set LLM_API_KEY and LLM_BASE_URL in .env, then run \"pip install -r requirements.txt\" and \"python server.py\".",
+                    "hint": "Set LLM_API_KEY and LLM_BASE_URL in .env, then run \"pip install -r requirements.txt\" and \"tofu-server serve\".",
                 }),
             );
             eprintln!(
@@ -805,16 +828,16 @@ fn run_bootstrap_loop(project: &Path, python_override: Option<&str>) -> i32 {
                 "phase",
                 &json!({
                     "id": format!("retry-{round_num}"),
-                    "label": format!("🔄 Round {round_num}: Retrying server.py…"),
+                    "label": format!("🔄 Round {round_num}: Retrying tofu-server…"),
                     "status": "active",
                 }),
             );
-            bus.emit("log", "Restarting server.py…");
+            bus.emit("log", "Restarting tofu-server…");
             bus.emit_json(
                 "phase",
                 &json!({
                     "id": format!("handoff-{round_num}"),
-                    "label": format!("🔄 Round {round_num}: Handing off to server.py — this may take a moment…"),
+                    "label": format!("🔄 Round {round_num}: Handing off to tofu-server — this may take a moment…"),
                     "status": "active",
                     "detail": "The server is starting up (database init, migrations, etc.).",
                 }),
@@ -824,7 +847,7 @@ fn run_bootstrap_loop(project: &Path, python_override: Option<&str>) -> i32 {
                 srv.shutdown();
             }
 
-            match try_start_server(project, &python, &env) {
+            match try_start_server(project, &server_binary, &server_argv, &env) {
                 StartOutcome::CleanExit => return 0,
                 StartOutcome::Crashed {
                     stderr_tail: next_err,
@@ -928,7 +951,7 @@ pub fn run(args: &[String]) -> i32 {
             _ => {
                 eprintln!(
                     "bootstrap.py: server command-line options are not supported; \
-                     use `python server.py [SERVER_OPTIONS]`, or put persistent \
+                     use `tofu-server serve [OPTIONS]`, or put persistent \
                      settings such as PORT in the project .env."
                 );
                 return 2;

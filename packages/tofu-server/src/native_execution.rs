@@ -122,22 +122,23 @@ impl ExecutionPort for NativeExecution {
                     detail: failure.detail,
                 }
             })?;
-            let receipt = self.host.start(start).map_err(|error| {
-                ExecutionError::NativeRefusal {
-                    endpoint: endpoint.clone(),
-                    status: StatusCode::from_u16(error.status_code())
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                    code: error.code().to_owned(),
-                    detail: error.detail(),
-                }
-            })?;
+            let receipt =
+                self.host
+                    .start(start)
+                    .map_err(|error| ExecutionError::NativeRefusal {
+                        endpoint: endpoint.clone(),
+                        status: StatusCode::from_u16(error.status_code())
+                            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                        code: error.code().to_owned(),
+                        detail: error.detail(),
+                    })?;
             return Ok(ExecutionReceipt {
                 task_id: receipt.task_id,
                 accepted: receipt.accepted,
             });
         }
-        if let Some(task_id) = task_segment(&request.path, "/abort")
-            .or_else(|| chat_abort_task_id(&request.path))
+        if let Some(task_id) =
+            task_segment(&request.path, "/abort").or_else(|| chat_abort_task_id(&request.path))
         {
             let receipt = self
                 .host
@@ -171,11 +172,7 @@ impl ExecutionPort for NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
-    fn start_task(
-        &self,
-        owner_user_id: i64,
-        body: &Value,
-    ) -> Result<Value, TaskExecutionFailure> {
+    fn start_task(&self, owner_user_id: i64, body: &Value) -> Result<Value, TaskExecutionFailure> {
         let owner_user_id = u64::try_from(owner_user_id)
             .ok()
             .filter(|owner| *owner > 0)
@@ -196,11 +193,7 @@ impl TaskExecutionPort for NativeExecution {
         }))
     }
 
-    fn abort_task(
-        &self,
-        owner_user_id: i64,
-        task_id: &str,
-    ) -> Result<Value, TaskExecutionFailure> {
+    fn abort_task(&self, owner_user_id: i64, task_id: &str) -> Result<Value, TaskExecutionFailure> {
         let owner_user_id = u64::try_from(owner_user_id)
             .ok()
             .filter(|owner| *owner > 0)
@@ -321,9 +314,7 @@ fn to_start_request(
     })
 }
 
-fn parse_messages(
-    body: &Value,
-) -> Result<Vec<Message>, TaskExecutionFailure> {
+fn parse_messages(body: &Value) -> Result<Vec<Message>, TaskExecutionFailure> {
     let Some(raw) = body.get("messages") else {
         if let Some(prompt) = body
             .get("prompt")
@@ -337,9 +328,9 @@ fn parse_messages(
             "`messages` is required (or a non-empty `prompt`)",
         ));
     };
-    let rows = raw.as_array().ok_or_else(|| {
-        invalid("messages", "`messages` must be an array of message objects")
-    })?;
+    let rows = raw
+        .as_array()
+        .ok_or_else(|| invalid("messages", "`messages` must be an array of message objects"))?;
     let mut messages = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
         let object = row
@@ -382,7 +373,10 @@ fn parse_messages(
                 .iter()
                 .map(|call| {
                     let call = call.as_object().ok_or_else(|| {
-                        invalid("messages", &format!("message {index} tool call must be an object"))
+                        invalid(
+                            "messages",
+                            &format!("message {index} tool call must be an object"),
+                        )
                     })?;
                     let id = call
                         .get("id")
@@ -503,7 +497,9 @@ mod tests {
         let execution = Arc::new(execution());
         let gate = crate::execution::ExecutionGate::new(execution);
         assert!(gate.refuse(&Method::POST, "/api/v4/tasks/start").is_none());
-        assert!(gate.refuse(&Method::POST, "/api/v4/tasks/t/abort").is_none());
+        assert!(gate
+            .refuse(&Method::POST, "/api/v4/tasks/t/abort")
+            .is_none());
         assert!(gate.refuse(&Method::POST, "/api/v4/chat/abort/t").is_none());
         let refusal = gate
             .refuse(&Method::POST, "/api/v4/tasks/t/tool_result")
@@ -517,10 +513,7 @@ mod tests {
     fn a_python_task_kind_is_a_typed_unsupported_start() {
         let execution = execution();
         let failure = execution
-            .start_task(
-                7,
-                &json!({"kind": "longform-report", "topic": "a topic"}),
-            )
+            .start_task(7, &json!({"kind": "longform-report", "topic": "a topic"}))
             .unwrap_err();
         assert_eq!(failure.status, StatusCode::NOT_IMPLEMENTED);
         assert_eq!(failure.code, "execution_operation_unsupported");
@@ -530,7 +523,9 @@ mod tests {
     #[test]
     fn native_start_requires_identity_and_messages() {
         let execution = execution();
-        let failure = execution.start_task(7, &json!({"kind": "native-turn"})).unwrap_err();
+        let failure = execution
+            .start_task(7, &json!({"kind": "native-turn"}))
+            .unwrap_err();
         assert_eq!(failure.status, StatusCode::BAD_REQUEST);
         assert!(failure.detail.contains("taskId"));
         let failure = execution

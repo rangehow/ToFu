@@ -23,7 +23,7 @@ def _print_cli_help() -> None:
         'Start Tofu with automatic dependency diagnosis and bounded repair.\n'
         'Server configuration is read from the environment and project .env.\n'
         'This repair launcher does not accept server command-line options.\n\n'
-        'For normal managed startup, prefer: python server.py\n'
+        'For normal managed startup, prefer: tofu-server serve\n'
         'For lifecycle diagnostics, run:  python serverctl.py doctor\n'
         'For this help, run:              python bootstrap.py --help'
     )
@@ -44,7 +44,7 @@ if __name__ == '__main__':
     if sys.argv[1:]:
         print(
             'bootstrap.py: server command-line options are not supported; '
-            'use `python server.py [SERVER_OPTIONS]`, or put persistent '
+            'use `tofu-server serve [OPTIONS]`, or put persistent '
             'settings such as PORT in the project .env.',
             file=sys.stderr,
         )

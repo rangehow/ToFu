@@ -72,7 +72,10 @@ impl PaperTaskRecord {
         obj.insert("task_id".to_owned(), Value::String(self.task_id.clone()));
         obj.insert("taskId".to_owned(), Value::String(self.task_id.clone()));
         obj.insert("kind".to_owned(), Value::String(self.kind.clone()));
-        obj.insert("paper_hash".to_owned(), Value::String(self.paper_hash.clone()));
+        obj.insert(
+            "paper_hash".to_owned(),
+            Value::String(self.paper_hash.clone()),
+        );
         obj.insert("status".to_owned(), Value::String(self.status.clone()));
         obj.insert("progress".to_owned(), Value::from(self.progress));
         obj.insert("stage".to_owned(), Value::String(self.stage.clone()));
@@ -212,11 +215,7 @@ fn paper_images_dir(routes: &NativeRoutes, phash: &str) -> PathBuf {
 }
 
 fn is_safe_segment(s: &str) -> bool {
-    !s.is_empty()
-        && !s.contains('/')
-        && !s.contains('\\')
-        && !s.contains("..")
-        && !s.contains('\0')
+    !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains("..") && !s.contains('\0')
 }
 
 /// Extract canonical arXiv identifier (e.g. `2303.08774` or `2303.08774v2`)
@@ -547,15 +546,17 @@ async fn ingest_pdf_bytes_into_library(
     let img_dir = paper_images_dir(routes, &phash);
     let phash_clone = phash.clone();
     let pdf_len = pdf_bytes.len();
-    let (pages, text, images) = tokio::task::spawn_blocking(move || -> Result<(usize, String, Vec<Value>), String> {
-        std::fs::create_dir_all(&pdir).map_err(|e| format!("Failed creating papers dir: {e}"))?;
-        std::fs::write(&pdf_path, &pdf_bytes).map_err(|e| format!("Failed saving PDF: {e}"))?;
-        let (pages, text) = inspect_pdf_bytes(&pdf_bytes);
-        let images = extract_embedded_jpegs(&pdf_bytes, &img_dir, &phash_clone);
-        Ok((pages, text, images))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let (pages, text, images) =
+        tokio::task::spawn_blocking(move || -> Result<(usize, String, Vec<Value>), String> {
+            std::fs::create_dir_all(&pdir)
+                .map_err(|e| format!("Failed creating papers dir: {e}"))?;
+            std::fs::write(&pdf_path, &pdf_bytes).map_err(|e| format!("Failed saving PDF: {e}"))?;
+            let (pages, text) = inspect_pdf_bytes(&pdf_bytes);
+            let images = extract_embedded_jpegs(&pdf_bytes, &img_dir, &phash_clone);
+            Ok((pages, text, images))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
 
     let title = title_hint
         .filter(|s| !s.trim().is_empty())
@@ -604,14 +605,29 @@ async fn run_paper_llm_text(
     system_prompt: &str,
     user_prompt: &str,
 ) -> Result<(String, String), String> {
-    let target = resolve_owner_provider_target(routes, owner_id, tenant, model, None, "chat")
-        .await?;
+    let target =
+        resolve_owner_provider_target(routes, owner_id, tenant, model, None, "chat").await?;
     let messages = vec![json!({"role": "user", "content": user_prompt})];
-    let (url, hdrs, req_body) =
-        build_upstream_chat_request(&target, &messages, Some(system_prompt), false, None, Some(4096), None);
-    let resp = request_bytes("POST", &url, &hdrs, Some(req_body), 120, false, 8 * 1024 * 1024)
-        .await
-        .map_err(|e| e.detail)?;
+    let (url, hdrs, req_body) = build_upstream_chat_request(
+        &target,
+        &messages,
+        Some(system_prompt),
+        false,
+        None,
+        Some(4096),
+        None,
+    );
+    let resp = request_bytes(
+        "POST",
+        &url,
+        &hdrs,
+        Some(req_body),
+        120,
+        false,
+        8 * 1024 * 1024,
+    )
+    .await
+    .map_err(|e| e.detail)?;
     if !(200..300).contains(&resp.status) {
         return Err(format!("Upstream provider HTTP {}", resp.status));
     }
@@ -753,11 +769,21 @@ pub(crate) async fn handle(
                     let phash = percent_decode_segment(raw_hash).unwrap_or_default();
                     let fname = percent_decode_segment(raw_fname).unwrap_or_default();
                     if !is_safe_segment(&phash) || !is_safe_segment(&fname) {
-                        return Some(v4_bad_request(method, "Invalid image path", path, request_id));
+                        return Some(v4_bad_request(
+                            method,
+                            "Invalid image path",
+                            path,
+                            request_id,
+                        ));
                     }
                     let file = paper_images_dir(routes, &phash).join(&fname);
                     if !file.is_file() {
-                        return Some(v4_not_found(method, "Paper image not found", path, request_id));
+                        return Some(v4_not_found(
+                            method,
+                            "Paper image not found",
+                            path,
+                            request_id,
+                        ));
                     }
                     let ct = guess_mime_type(&fname);
                     return Some(
@@ -781,11 +807,21 @@ pub(crate) async fn handle(
             if !raw_fname.contains('/') {
                 let fname = percent_decode_segment(raw_fname).unwrap_or_default();
                 if !is_safe_segment(&fname) {
-                    return Some(v4_bad_request(method, "Invalid PDF filename", path, request_id));
+                    return Some(v4_bad_request(
+                        method,
+                        "Invalid PDF filename",
+                        path,
+                        request_id,
+                    ));
                 }
                 let file = papers_dir(routes).join(&fname);
                 if !file.is_file() {
-                    return Some(v4_not_found(method, "Paper PDF not found", path, request_id));
+                    return Some(v4_not_found(
+                        method,
+                        "Paper PDF not found",
+                        path,
+                        request_id,
+                    ));
                 }
                 return Some(
                     serve_conditional_file(
@@ -817,10 +853,22 @@ pub(crate) async fn handle(
             };
             let parts = match parse_multipart(headers, body) {
                 Ok(p) => p,
-                Err(_) => return Some(v4_bad_request(method, "No PDF file provided", path, request_id)),
+                Err(_) => {
+                    return Some(v4_bad_request(
+                        method,
+                        "No PDF file provided",
+                        path,
+                        request_id,
+                    ))
+                }
             };
             let Some(file_part) = parts.iter().find(|p| p.name == "file") else {
-                return Some(v4_bad_request(method, "No PDF file provided", path, request_id));
+                return Some(v4_bad_request(
+                    method,
+                    "No PDF file provided",
+                    path,
+                    request_id,
+                ));
             };
             let filename = file_part
                 .filename
@@ -862,7 +910,12 @@ pub(crate) async fn handle(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let Some(arxiv_id) = extract_arxiv_id(raw_input) else {
-                return Some(v4_bad_request(method, "Invalid arXiv ID or URL", path, request_id));
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid arXiv ID or URL",
+                    path,
+                    request_id,
+                ));
             };
             let (tx, rx) = mpsc::channel::<Bytes>(32);
             let store = routes.store_arc();
@@ -875,23 +928,36 @@ pub(crate) async fn handle(
                     let frame = format!("event: {stage}\ndata: {payload}\n\n");
                     let _ = tx.send(Bytes::from(frame)).await;
                 }
-                emit(&tx, "progress", json!({"stage": "metadata", "arxiv_id": arxiv_id})).await;
+                emit(
+                    &tx,
+                    "progress",
+                    json!({"stage": "metadata", "arxiv_id": arxiv_id}),
+                )
+                .await;
                 let meta_url = format!(
                     "{}?id_list={}",
                     ARXIV_API_BASE,
                     percent_encode_component(&arxiv_id)
                 );
-                let meta_entry = request_bytes("GET", &meta_url, &[], None, 20, true, MAX_ARXIV_XML_BYTES)
-                    .await
-                    .ok()
-                    .filter(|r| (200..300).contains(&r.status))
-                    .and_then(|r| {
-                        let xml = String::from_utf8_lossy(&r.body);
-                        parse_arxiv_atom_xml(&xml).into_iter().next()
-                    });
-                emit(&tx, "progress", json!({"stage": "download_pdf", "arxiv_id": arxiv_id})).await;
+                let meta_entry =
+                    request_bytes("GET", &meta_url, &[], None, 20, true, MAX_ARXIV_XML_BYTES)
+                        .await
+                        .ok()
+                        .filter(|r| (200..300).contains(&r.status))
+                        .and_then(|r| {
+                            let xml = String::from_utf8_lossy(&r.body);
+                            parse_arxiv_atom_xml(&xml).into_iter().next()
+                        });
+                emit(
+                    &tx,
+                    "progress",
+                    json!({"stage": "download_pdf", "arxiv_id": arxiv_id}),
+                )
+                .await;
                 let pdf_url = format!("https://arxiv.org/pdf/{arxiv_id}.pdf");
-                match request_bytes("GET", &pdf_url, &[], None, 60, true, MAX_PDF_DOWNLOAD_BYTES).await {
+                match request_bytes("GET", &pdf_url, &[], None, 60, true, MAX_PDF_DOWNLOAD_BYTES)
+                    .await
+                {
                     Ok(r) if (200..300).contains(&r.status) => {
                         let bg_routes = NativeRoutes::with_store(store)
                             .with_data_dir(data)
@@ -934,7 +1000,12 @@ pub(crate) async fn handle(
                         }
                     }
                     Ok(r) => {
-                        emit(&tx, "error", json!({"error": format!("arXiv PDF HTTP {}", r.status)})).await;
+                        emit(
+                            &tx,
+                            "error",
+                            json!({"error": format!("arXiv PDF HTTP {}", r.status)}),
+                        )
+                        .await;
                     }
                     Err(e) => {
                         emit(&tx, "error", json!({"error": e.detail})).await;
@@ -958,7 +1029,12 @@ pub(crate) async fn handle(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let Some(arxiv_id) = extract_arxiv_id(raw_input) else {
-                return Some(v4_bad_request(method, "Invalid arXiv ID or URL", path, request_id));
+                return Some(v4_bad_request(
+                    method,
+                    "Invalid arXiv ID or URL",
+                    path,
+                    request_id,
+                ));
             };
             let api_base = obj
                 .get("api_base")
@@ -967,41 +1043,49 @@ pub(crate) async fn handle(
                 .map(str::to_owned)
                 .unwrap_or_else(arxiv_api_base);
             let meta_url = format!("{api_base}?id_list={}", percent_encode_component(&arxiv_id));
-            let meta_entry = request_bytes("GET", &meta_url, &[], None, 20, true, MAX_ARXIV_XML_BYTES)
-                .await
-                .ok()
-                .filter(|r| (200..300).contains(&r.status))
-                .and_then(|r| {
-                    let xml = String::from_utf8_lossy(&r.body);
-                    parse_arxiv_atom_xml(&xml).into_iter().next()
-                });
+            let meta_entry =
+                request_bytes("GET", &meta_url, &[], None, 20, true, MAX_ARXIV_XML_BYTES)
+                    .await
+                    .ok()
+                    .filter(|r| (200..300).contains(&r.status))
+                    .and_then(|r| {
+                        let xml = String::from_utf8_lossy(&r.body);
+                        parse_arxiv_atom_xml(&xml).into_iter().next()
+                    });
             let pdf_url = obj
                 .get("pdf_url")
                 .and_then(Value::as_str)
                 .filter(|s| s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost"))
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("https://arxiv.org/pdf/{arxiv_id}.pdf"));
-            let pdf_resp = match request_bytes("GET", &pdf_url, &[], None, 60, true, MAX_PDF_DOWNLOAD_BYTES).await {
-                Ok(r) if (200..300).contains(&r.status) => r.body,
-                Ok(r) => {
-                    return Some(v4_status_problem(
-                        method,
-                        StatusCode::BAD_GATEWAY,
-                        &format!("arXiv PDF fetch returned HTTP {}", r.status),
-                        path,
-                        request_id,
-                    ))
-                }
-                Err(e) => {
-                    return Some(v4_status_problem(
-                        method,
-                        if e.timed_out { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY },
-                        &e.detail,
-                        path,
-                        request_id,
-                    ))
-                }
-            };
+            let pdf_resp =
+                match request_bytes("GET", &pdf_url, &[], None, 60, true, MAX_PDF_DOWNLOAD_BYTES)
+                    .await
+                {
+                    Ok(r) if (200..300).contains(&r.status) => r.body,
+                    Ok(r) => {
+                        return Some(v4_status_problem(
+                            method,
+                            StatusCode::BAD_GATEWAY,
+                            &format!("arXiv PDF fetch returned HTTP {}", r.status),
+                            path,
+                            request_id,
+                        ))
+                    }
+                    Err(e) => {
+                        return Some(v4_status_problem(
+                            method,
+                            if e.timed_out {
+                                StatusCode::GATEWAY_TIMEOUT
+                            } else {
+                                StatusCode::BAD_GATEWAY
+                            },
+                            &e.detail,
+                            path,
+                            request_id,
+                        ))
+                    }
+                };
             let title = meta_entry
                 .as_ref()
                 .and_then(|m| m.get("title").and_then(Value::as_str))
@@ -1055,7 +1139,12 @@ pub(crate) async fn handle(
                 .map(str::trim)
                 .unwrap_or("");
             if q.is_empty() {
-                return Some(v4_bad_request(method, "query is required", path, request_id));
+                return Some(v4_bad_request(
+                    method,
+                    "query is required",
+                    path,
+                    request_id,
+                ));
             }
             let max_results = obj
                 .get("max_results")
@@ -1073,27 +1162,32 @@ pub(crate) async fn handle(
                 "{api_base}?search_query=all:{}&start=0&max_results={max_results}",
                 percent_encode_component(q)
             );
-            let resp = match request_bytes("GET", &url, &[], None, 20, true, MAX_ARXIV_XML_BYTES).await {
-                Ok(r) if (200..300).contains(&r.status) => r,
-                Ok(r) => {
-                    return Some(v4_status_problem(
-                        method,
-                        StatusCode::BAD_GATEWAY,
-                        &format!("arXiv search returned HTTP {}", r.status),
-                        path,
-                        request_id,
-                    ))
-                }
-                Err(e) => {
-                    return Some(v4_status_problem(
-                        method,
-                        if e.timed_out { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY },
-                        &e.detail,
-                        path,
-                        request_id,
-                    ))
-                }
-            };
+            let resp =
+                match request_bytes("GET", &url, &[], None, 20, true, MAX_ARXIV_XML_BYTES).await {
+                    Ok(r) if (200..300).contains(&r.status) => r,
+                    Ok(r) => {
+                        return Some(v4_status_problem(
+                            method,
+                            StatusCode::BAD_GATEWAY,
+                            &format!("arXiv search returned HTTP {}", r.status),
+                            path,
+                            request_id,
+                        ))
+                    }
+                    Err(e) => {
+                        return Some(v4_status_problem(
+                            method,
+                            if e.timed_out {
+                                StatusCode::GATEWAY_TIMEOUT
+                            } else {
+                                StatusCode::BAD_GATEWAY
+                            },
+                            &e.detail,
+                            path,
+                            request_id,
+                        ))
+                    }
+                };
             let xml = String::from_utf8_lossy(&resp.body);
             let mut papers = parse_arxiv_atom_xml(&xml);
             // Simple title-token relevance rerank so exact matches float to top.
@@ -1101,7 +1195,11 @@ pub(crate) async fn handle(
             let q_tokens: Vec<&str> = q_lower.split_whitespace().collect();
             papers.sort_by(|a, b| {
                 let score = |m: &Map<String, Value>| -> usize {
-                    let t = m.get("title").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                    let t = m
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
                     let exact = usize::from(t.contains(&q_lower)) * 10;
                     let hits = q_tokens.iter().filter(|tok| t.contains(**tok)).count();
                     exact + hits
@@ -1134,11 +1232,21 @@ pub(crate) async fn handle(
                 .map(str::trim)
                 .unwrap_or("");
             if !is_safe_segment(filename) {
-                return Some(v4_bad_request(method, "Valid filename is required", path, request_id));
+                return Some(v4_bad_request(
+                    method,
+                    "Valid filename is required",
+                    path,
+                    request_id,
+                ));
             }
             let pdf_path = papers_dir(routes).join(filename);
             if !pdf_path.is_file() {
-                return Some(v4_not_found(method, "Paper PDF not found", path, request_id));
+                return Some(v4_not_found(
+                    method,
+                    "Paper PDF not found",
+                    path,
+                    request_id,
+                ));
             }
             let phash = obj
                 .get("paper_hash")
@@ -1186,11 +1294,21 @@ pub(crate) async fn handle(
                 .map(str::trim)
                 .unwrap_or("");
             if !is_safe_segment(filename) {
-                return Some(v4_bad_request(method, "Valid filename is required", path, request_id));
+                return Some(v4_bad_request(
+                    method,
+                    "Valid filename is required",
+                    path,
+                    request_id,
+                ));
             }
             let pdf_path = papers_dir(routes).join(filename);
             if !pdf_path.is_file() {
-                return Some(v4_not_found(method, "Paper PDF not found", path, request_id));
+                return Some(v4_not_found(
+                    method,
+                    "Paper PDF not found",
+                    path,
+                    request_id,
+                ));
             }
             let res = tokio::task::spawn_blocking(move || -> std::io::Result<(usize, String)> {
                 let bytes = std::fs::read(&pdf_path)?;
@@ -1251,8 +1369,13 @@ pub(crate) async fn handle(
                 .and_then(Value::as_str)
                 .filter(|s| s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost"))
                 .unwrap_or("https://api2.openreview.net");
-            let url = format!("{}/notes?id={}", api_base.trim_end_matches('/'), percent_encode_component(&forum_id));
-            let resp = match request_bytes("GET", &url, &[], None, 15, true, 2 * 1024 * 1024).await {
+            let url = format!(
+                "{}/notes?id={}",
+                api_base.trim_end_matches('/'),
+                percent_encode_component(&forum_id)
+            );
+            let resp = match request_bytes("GET", &url, &[], None, 15, true, 2 * 1024 * 1024).await
+            {
                 Ok(r) if (200..300).contains(&r.status) => r,
                 Ok(r) => {
                     return Some(v4_status_problem(
@@ -1266,7 +1389,11 @@ pub(crate) async fn handle(
                 Err(e) => {
                     return Some(v4_status_problem(
                         method,
-                        if e.timed_out { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY },
+                        if e.timed_out {
+                            StatusCode::GATEWAY_TIMEOUT
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        },
                         &e.detail,
                         path,
                         request_id,
@@ -1278,7 +1405,9 @@ pub(crate) async fn handle(
                 .get("notes")
                 .and_then(Value::as_array)
                 .and_then(|a| a.first());
-            let content = note.and_then(|n| n.get("content")).and_then(Value::as_object);
+            let content = note
+                .and_then(|n| n.get("content"))
+                .and_then(Value::as_object);
             let field_val = |k: &str| -> Value {
                 content
                     .and_then(|c| c.get(k))
@@ -1413,7 +1542,10 @@ pub(crate) async fn handle(
                 paper_hash,
                 model,
                 "Translate the academic paper accurately into the requested language.",
-                format!("Target language: {lang}\n\n{}", text.chars().take(12_000).collect::<String>()),
+                format!(
+                    "Target language: {lang}\n\n{}",
+                    text.chars().take(12_000).collect::<String>()
+                ),
                 json!({"target_lang": lang}),
             );
             Some(v4_json_response(
@@ -1455,7 +1587,11 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let lang = obj.get("lang").and_then(Value::as_str).unwrap_or("zh").to_owned();
+            let lang = obj
+                .get("lang")
+                .and_then(Value::as_str)
+                .unwrap_or("zh")
+                .to_owned();
             let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
             let task_id = spawn_paper_background_task(
                 routes,
@@ -1466,7 +1602,10 @@ pub(crate) async fn handle(
                 paper_hash,
                 model,
                 "Produce a thorough structured academic reading report in Markdown.",
-                format!("Language: {lang}\n\nPaper:\n{}", text.chars().take(12_000).collect::<String>()),
+                format!(
+                    "Language: {lang}\n\nPaper:\n{}",
+                    text.chars().take(12_000).collect::<String>()
+                ),
                 json!({"lang": lang}),
             );
             Some(v4_json_response(
@@ -1494,7 +1633,12 @@ pub(crate) async fn handle(
                 .unwrap_or("")
                 .trim();
             if question.is_empty() {
-                return Some(v4_bad_request(method, "question is required", path, request_id));
+                return Some(v4_bad_request(
+                    method,
+                    "question is required",
+                    path,
+                    request_id,
+                ));
             }
             let paper_hash = obj
                 .get("paper_hash")
@@ -1607,8 +1751,16 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let mode = obj.get("mode").and_then(Value::as_str).unwrap_or("dialogue").to_owned();
-            let lang = obj.get("lang").and_then(Value::as_str).unwrap_or("zh").to_owned();
+            let mode = obj
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("dialogue")
+                .to_owned();
+            let lang = obj
+                .get("lang")
+                .and_then(Value::as_str)
+                .unwrap_or("zh")
+                .to_owned();
             let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
             let task_id = spawn_paper_background_task(
                 routes,
@@ -1659,7 +1811,11 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let lang = obj.get("lang").and_then(Value::as_str).unwrap_or("zh").to_owned();
+            let lang = obj
+                .get("lang")
+                .and_then(Value::as_str)
+                .unwrap_or("zh")
+                .to_owned();
             let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
             let task_id = spawn_paper_background_task(
                 routes,
@@ -1745,20 +1901,25 @@ pub(crate) async fn handle(
                 .filter(|s| s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost"))
                 .map(str::to_owned)
                 .unwrap_or_else(arxiv_api_base);
-            let q = if title.is_empty() { paper_hash.as_str() } else { title.as_str() };
+            let q = if title.is_empty() {
+                paper_hash.as_str()
+            } else {
+                title.as_str()
+            };
             let url = format!(
                 "{api_base}?search_query=all:{}&start=0&max_results=8",
                 percent_encode_component(q)
             );
-            let papers = match request_bytes("GET", &url, &[], None, 15, true, MAX_ARXIV_XML_BYTES).await {
-                Ok(r) if (200..300).contains(&r.status) => {
-                    parse_arxiv_atom_xml(&String::from_utf8_lossy(&r.body))
-                        .into_iter()
-                        .map(Value::Object)
-                        .collect::<Vec<_>>()
-                }
-                _ => Vec::new(),
-            };
+            let papers =
+                match request_bytes("GET", &url, &[], None, 15, true, MAX_ARXIV_XML_BYTES).await {
+                    Ok(r) if (200..300).contains(&r.status) => {
+                        parse_arxiv_atom_xml(&String::from_utf8_lossy(&r.body))
+                            .into_iter()
+                            .map(Value::Object)
+                            .collect::<Vec<_>>()
+                    }
+                    _ => Vec::new(),
+                };
             Some(v4_json_response(
                 method,
                 StatusCode::OK,

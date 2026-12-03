@@ -121,29 +121,13 @@ pub(crate) async fn handle(
 
     let parts = match parse_multipart(headers, body) {
         Ok(p) => p,
-        Err(_) => {
-            return Some(v4_bad_request(
-                method,
-                "No file provided",
-                path,
-                request_id,
-            ))
-        }
+        Err(_) => return Some(v4_bad_request(method, "No file provided", path, request_id)),
     };
 
     let Some(file_part) = parts.iter().find(|p| p.name == "file") else {
-        return Some(v4_bad_request(
-            method,
-            "No file provided",
-            path,
-            request_id,
-        ));
+        return Some(v4_bad_request(method, "No file provided", path, request_id));
     };
-    let filename = file_part
-        .filename
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("");
+    let filename = file_part.filename.as_deref().map(str::trim).unwrap_or("");
     if filename.is_empty() {
         return Some(v4_bad_request(method, "No filename", path, request_id));
     }
@@ -237,8 +221,16 @@ pub(crate) async fn handle(
         format!("{}/audio/transcriptions", target.base_url)
     };
 
-    let resp = match request_bytes("POST", &url, &hdrs, Some(body_bytes), 120, false, 4 * 1024 * 1024)
-        .await
+    let resp = match request_bytes(
+        "POST",
+        &url,
+        &hdrs,
+        Some(body_bytes),
+        120,
+        false,
+        4 * 1024 * 1024,
+    )
+    .await
     {
         Ok(r) => r,
         Err(e) => {
@@ -247,7 +239,9 @@ pub(crate) async fn handle(
             } else {
                 StatusCode::BAD_GATEWAY
             };
-            return Some(v4_status_problem(method, status, &e.detail, path, request_id));
+            return Some(v4_status_problem(
+                method, status, &e.detail, path, request_id,
+            ));
         }
     };
     if !(200..300).contains(&resp.status) {
@@ -258,15 +252,18 @@ pub(crate) async fn handle(
         return Some(v4_status_problem(
             method,
             StatusCode::BAD_GATEWAY,
-            &format!("Transcription provider HTTP {}: {}", resp.status, preview.trim()),
+            &format!(
+                "Transcription provider HTTP {}: {}",
+                resp.status,
+                preview.trim()
+            ),
             path,
             request_id,
         ));
     }
 
-    let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| {
-        json!({"text": String::from_utf8_lossy(&resp.body).trim()})
-    });
+    let parsed: Value = serde_json::from_slice(&resp.body)
+        .unwrap_or_else(|_| json!({"text": String::from_utf8_lossy(&resp.body).trim()}));
     let text = parsed
         .get("text")
         .and_then(Value::as_str)

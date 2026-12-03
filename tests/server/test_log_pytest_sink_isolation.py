@@ -50,11 +50,13 @@ import uuid
 
 import pytest
 
-# conftest already did ``import server`` at collection time; this is a no-op
-# re-import that returns the cached module.
-import server
-
-pytestmark = pytest.mark.unit
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.skip(
+        reason='server.py is now a pure exec shim with no logging handlers; '
+               'the library-level isolation guard lives in '
+               'tests/log/test_log_isolation_guard.py'),
+]
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _PROD_LOG_DIR = os.path.join(_ROOT, 'logs')

@@ -489,7 +489,10 @@ async fn handle_approve_proposal(
             Value::String(proposal_id.to_owned()),
         );
         update_payload.insert("status".to_owned(), Value::String("applied".to_owned()));
-        update_payload.insert("reason".to_owned(), Value::String("manual approve".to_owned()));
+        update_payload.insert(
+            "reason".to_owned(),
+            Value::String("manual approve".to_owned()),
+        );
         let cmd_id = random_hex(12)
             .ok()
             .map(|s| format!("optimizer.proposal.update:{s}"));
@@ -593,7 +596,10 @@ async fn handle_revert_proposal(
             Value::String(proposal_id.to_owned()),
         );
         update_payload.insert("status".to_owned(), Value::String("reverted".to_owned()));
-        update_payload.insert("reason".to_owned(), Value::String("manual revert".to_owned()));
+        update_payload.insert(
+            "reason".to_owned(),
+            Value::String("manual revert".to_owned()),
+        );
         let cmd_id = random_hex(12)
             .ok()
             .map(|s| format!("optimizer.proposal.update:{s}"));

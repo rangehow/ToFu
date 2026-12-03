@@ -93,7 +93,7 @@ def rendered_host(tmp_path: Path):
     module = _load_renderer()
     text = module.render_config(
         project_root=project,
-        python_executable=Path(sys.executable),
+        server_binary=Path(sys.executable),
         user_name=user_name,
         home_directory=home,
         port=15432,
@@ -123,7 +123,7 @@ def test_repository_keeps_only_a_host_neutral_template():
 
 def test_rendered_command_and_paths_follow_the_target_host(rendered_host):
     program = rendered_host["program"]
-    assert shlex.split(program["command"]) == [sys.executable, "server.py"]
+    assert shlex.split(program["command"]) == [sys.executable, "serve"]
     assert program["directory"] == str(rendered_host["project"])
     assert program["user"] == rendered_host["user"]
     assert program["stdout_logfile"] == str(
@@ -141,7 +141,7 @@ def test_percent_paths_survive_supervisor_expansion_passes(tmp_path: Path):
     module = _load_renderer()
     text = module.render_config(
         project_root=project,
-        python_executable=python_executable,
+        server_binary=python_executable,
         user_name=pwd.getpwuid(os.getuid()).pw_name,
         home_directory=home,
         port=15000,
@@ -151,7 +151,7 @@ def test_percent_paths_survive_supervisor_expansion_passes(tmp_path: Path):
     # Supervisor expands ordinary program fields once and logfile fields twice.
     assert program["directory"] % {} == str(project)
     assert shlex.split(program["command"] % {}) == [
-        str(python_executable), "server.py"]
+        str(python_executable), "serve"]
     assert program["stdout_logfile"] % {} % {} == str(
         project / "logs" / "supervisor_tofu.log")
     environment = program["environment"] % {}
@@ -167,7 +167,7 @@ def test_environment_paths_preserve_quotes_and_backslashes(tmp_path: Path):
     module = _load_renderer()
     text = module.render_config(
         project_root=project,
-        python_executable=Path(sys.executable),
+        server_binary=Path(sys.executable),
         user_name=pwd.getpwuid(os.getuid()).pw_name,
         home_directory=home,
         port=15000,
@@ -189,7 +189,7 @@ def test_environment_path_with_both_quote_styles_fails_closed(tmp_path: Path):
     with pytest.raises(module.ConfigRenderError, match="both quote styles"):
         module.render_config(
             project_root=project,
-            python_executable=Path(sys.executable),
+            server_binary=Path(sys.executable),
             user_name=pwd.getpwuid(os.getuid()).pw_name,
             home_directory=home,
             port=15000,
@@ -217,7 +217,7 @@ def test_rendered_environment_keeps_runtime_and_browser_contract(rendered_host):
         'PORT="15432"',
         'BIND_HOST="0.0.0.0"',
         f'HOME="{rendered_host["home"]}"',
-        'PYTHONUTF8="1"',
+        f'TOFU_PROJECT_PATH="{rendered_host["project"]}"',
         'TOFU_SERVER_WORKER="1"',
         'TOFU_MANAGED_BY="root-supervisord"',
         f'CHROMIUM_EXTRA_LIB_DIRS="{rendered_host["browser"] / "lib"}"',
@@ -239,7 +239,7 @@ def test_missing_optional_browser_bundle_is_not_advertised(tmp_path: Path):
     module = _load_renderer()
     text = module.render_config(
         project_root=project,
-        python_executable=Path(sys.executable),
+        server_binary=Path(sys.executable),
         user_name=pwd.getpwuid(os.getuid()).pw_name,
         home_directory=home,
         port=15000,
@@ -265,7 +265,7 @@ def test_unrepresentable_path_fails_without_overwriting_output(tmp_path: Path):
             sys.executable,
             str(RENDERER),
             "--project-root", str(project),
-            "--python", sys.executable,
+            "--server-binary", sys.executable,
             "--user", pwd.getpwuid(os.getuid()).pw_name,
             "--home", str(home),
             "--output", str(output),
@@ -305,7 +305,7 @@ def test_installer_help_and_dry_run_are_non_mutating_interfaces(tmp_path: Path):
     dry_run = subprocess.run(
         [
             "bash", str(INSTALLER), "--dry-run",
-            "--python", sys.executable,
+            "--server-binary", sys.executable,
             "--user", pwd.getpwuid(os.getuid()).pw_name,
             "--home", str(Path.home()),
             "--port", "15433",
@@ -340,7 +340,7 @@ def test_installer_resolves_a_relocated_checkout_from_its_own_path(tmp_path: Pat
         [
             "bash", str(project / "deploy" / "supervisor" / "install.sh"),
             "--dry-run",
-            "--python", sys.executable,
+            "--server-binary", sys.executable,
             "--user", pwd.getpwuid(os.getuid()).pw_name,
             "--home", str(home),
             "--port", "15434",
@@ -354,7 +354,7 @@ def test_installer_resolves_a_relocated_checkout_from_its_own_path(tmp_path: Pat
     assert result.returncode == 0, result.stderr
     program = _parse(result.stdout)
     assert program["directory"] == str(project)
-    assert shlex.split(program["command"]) == [sys.executable, "server.py"]
+    assert shlex.split(program["command"]) == [sys.executable, "serve"]
     assert program["stdout_logfile"] == str(project / "logs" / "supervisor_tofu.log")
 
 
@@ -522,6 +522,7 @@ def _system_install_fixture(
     command = [
         "bash", str(project / "deploy" / "supervisor" / "install.sh"),
         "--python", sys.executable,
+        "--server-binary", sys.executable,
         "--user", target_user,
         "--home", str(home),
         "--port", "15435",

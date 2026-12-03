@@ -177,7 +177,9 @@ pub(crate) async fn handle(
                         .map(VlmParseTask::to_json)
                 };
                 return match found {
-                    Some(t) => Some(v4_conditional_read_response(method, headers, &t, request_id)),
+                    Some(t) => Some(v4_conditional_read_response(
+                        method, headers, &t, request_id,
+                    )),
                     None => Some(v4_not_found(method, "Task not found", path, request_id)),
                 };
             }

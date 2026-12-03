@@ -6,14 +6,28 @@
 //! is a configuration error because this binary never proxies. Likewise a push
 //! socket secret is refused: the WS `/api/push` door requires the Python
 //! publish bridge, which this composition does not own.
+//!
+//! Production launchers (`tofu-manager`, `tofu ctl`, `supervisor.sh`, the
+//! system-supervisord template and the Docker image) speak `PORT` /
+//! `BIND_HOST`, not `TOFU_FRONT_LISTEN`. Both spellings are accepted here so
+//! one binary replaces `python server.py` without a translation shim. TLS is
+//! not composed: `TOFU_TLS=1` or a certificate variable is a typed refusal,
+//! never a silent HTTP downgrade.
 
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 
 use crate::logging::LogLevel;
 
-/// Default front-door listener, matching `tofu-front-host`.
-pub const DEFAULT_LISTEN: &str = "127.0.0.1:15010";
+/// Default listener used when neither `TOFU_FRONT_LISTEN` nor `PORT` is set.
+/// This is the production Tofu server (not the front-door-only process), so it
+/// keeps the historical all-interface default: `server.py` bound `0.0.0.0`
+/// unless `BIND_HOST` narrowed it.
+pub const DEFAULT_BIND_HOST: &str = "0.0.0.0";
+/// Historical `server.py` / `server_manager` default port.
+pub const DEFAULT_PORT: u16 = 15000;
+/// Native storage connection document inside the selected data root.
+pub const NATIVE_STORAGE_CONNECTION_FILE: &str = "native-storage-connection.json";
 
 /// One storage authority the server connects to.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -32,8 +46,15 @@ pub enum ConfigError {
     UpstreamUnsupported(String),
     /// `TOFU_FRONT_LISTEN` or `--listen` is not a socket address.
     InvalidListen(String),
+    /// `BIND_HOST` is not a resolvable host.
+    InvalidBindHost(String),
+    /// `PORT` is not a TCP port.
+    InvalidPort(String),
     /// `TOFU_FRONT_UPSTREAM` carried a URL this server must not imply it uses.
     PushSocketRequiresBridge,
+    /// This composition has no TLS listener; a TLS request must not silently
+    /// become plaintext HTTP.
+    TlsUnsupported(String),
     /// `TOFUDB_OWNER_ID` is not a positive integer.
     InvalidOwnerId(String),
     /// `--log-level` is not a supported level.
@@ -55,6 +76,17 @@ impl std::fmt::Display for ConfigError {
             Self::InvalidListen(value) => {
                 write!(formatter, "listen address is not a socket address: {value}")
             }
+            Self::InvalidBindHost(value) => {
+                write!(formatter, "BIND_HOST is not a resolvable host: {value}")
+            }
+            Self::InvalidPort(value) => {
+                write!(formatter, "PORT is not a TCP port: {value}")
+            }
+            Self::TlsUnsupported(detail) => write!(
+                formatter,
+                "{detail}; tofu-server composes plaintext HTTP only, and silently serving \
+                 plaintext after a TLS request would downgrade the deployment"
+            ),
             Self::PushSocketRequiresBridge => write!(
                 formatter,
                 "TOFU_PUSH_SECRET is set, but the WS /api/push socket door requires the Python \
@@ -88,6 +120,10 @@ pub struct ServerConfig {
     pub static_root: PathBuf,
     /// SPA entry document served for `/` and `/index.html`.
     pub index_file: PathBuf,
+    /// Data root containing `.server.lock`, `config/auth.json` and the native
+    /// storage connection document. Resolved by the front host's one data-root
+    /// helper, not recomputed here.
+    pub data_dir: PathBuf,
     /// Storage authority. `None` keeps health/static and fail-closed data routes.
     pub storage: Option<StorageConfig>,
     /// Inert in this binary (no proxy), retained so a migrated environment does
@@ -100,10 +136,12 @@ pub struct ServerConfig {
 impl ServerConfig {
     /// Read the composition contract from the environment.
     ///
-    /// Existing variables (shared with the retained application/front door):
-    /// `TOFU_FRONT_LISTEN`, `TOFU_FRONT_UPSTREAM`, `TOFU_FRONT_STATIC`,
+    /// Existing variables (shared with the retained application and its
+    /// launchers): `TOFU_FRONT_LISTEN`, `PORT`, `BIND_HOST`,
+    /// `TOFU_PROJECT_PATH`, `TOFU_FRONT_UPSTREAM`, `TOFU_FRONT_STATIC`,
     /// `TOFU_FRONT_INDEX`, `TOFU_STORAGE_CONNECTION_FILE`, `TOFUDB_OWNER_ID`,
-    /// `TOFU_PUSH_SECRET`, `TOFU_FRONT_PROXY_SECRET`.
+    /// `TOFU_PUSH_SECRET`, `TOFU_FRONT_PROXY_SECRET`, `TOFU_TLS`,
+    /// `TLS_CERTFILE`, `TLS_KEYFILE`.
     pub fn from_env() -> Result<Self, ConfigError> {
         if let Ok(raw) = std::env::var("TOFU_FRONT_UPSTREAM") {
             validate_upstream(&raw)?;
@@ -114,32 +152,15 @@ impl ServerConfig {
         {
             return Err(ConfigError::PushSocketRequiresBridge);
         }
-        let listen =
-            std::env::var("TOFU_FRONT_LISTEN").unwrap_or_else(|_| DEFAULT_LISTEN.to_owned());
-        let listen = listen
-            .trim()
-            .parse()
-            .map_err(|_| ConfigError::InvalidListen(listen))?;
-        let static_root = std::env::var("TOFU_FRONT_STATIC")
-            .unwrap_or_else(|_| "static".to_owned())
-            .into();
-        let index_file = std::env::var("TOFU_FRONT_INDEX")
-            .unwrap_or_else(|_| "index.html".to_owned())
-            .into();
-        let storage = match std::env::var("TOFU_STORAGE_CONNECTION_FILE")
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-        {
-            Some(connection_file) => {
-                let owner_id = read_owner_id()?;
-                Some(StorageConfig {
-                    connection_file: connection_file.into(),
-                    owner_id,
-                })
-            }
-            None => None,
-        };
+        validate_no_tls()?;
+        let listen = resolve_listen()?;
+        let project_root = project_root();
+        let static_root =
+            env_path("TOFU_FRONT_STATIC").unwrap_or_else(|| project_root.join("static"));
+        let index_file =
+            env_path("TOFU_FRONT_INDEX").unwrap_or_else(|| project_root.join("index.html"));
+        let data_dir = tofu_front_host::data_dir();
+        let storage = resolve_storage(&data_dir)?;
         let proxy_secret = std::env::var("TOFU_FRONT_PROXY_SECRET")
             .ok()
             .filter(|value| !value.trim().is_empty());
@@ -147,6 +168,7 @@ impl ServerConfig {
             listen,
             static_root,
             index_file,
+            data_dir,
             storage,
             proxy_secret,
             log_level: LogLevel::Info,
@@ -174,6 +196,113 @@ impl ServerConfig {
             .parse()
             .expect("static placeholder URI is valid")
     }
+}
+
+/// `TOFU_PROJECT_PATH` (set by every launcher) or the process cwd.
+fn project_root() -> PathBuf {
+    std::env::var("TOFU_PROJECT_PATH")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// `TOFU_FRONT_LISTEN` remains the explicit front-door spelling. Otherwise the
+/// launcher contract is `BIND_HOST` + `PORT`, matching `server.py`.
+fn resolve_listen() -> Result<SocketAddr, ConfigError> {
+    let front = std::env::var("TOFU_FRONT_LISTEN").ok();
+    let host = std::env::var("BIND_HOST").ok();
+    let port = std::env::var("PORT").ok();
+    parse_listen(front.as_deref(), host.as_deref(), port.as_deref())
+}
+
+fn trimmed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// Resolve the listener from either the explicit front-door spelling or the
+/// launcher's `BIND_HOST` + `PORT` pair.
+fn parse_listen(
+    front: Option<&str>,
+    host: Option<&str>,
+    port: Option<&str>,
+) -> Result<SocketAddr, ConfigError> {
+    if let Some(raw) = trimmed(front) {
+        return raw
+            .parse()
+            .map_err(|_| ConfigError::InvalidListen(raw.to_owned()));
+    }
+    let host = trimmed(host).unwrap_or(DEFAULT_BIND_HOST);
+    let raw_port = trimmed(port)
+        .map(str::to_owned)
+        .unwrap_or_else(|| DEFAULT_PORT.to_string());
+    let port: u16 = raw_port
+        .parse()
+        .map_err(|_| ConfigError::InvalidPort(raw_port.clone()))?;
+    if port == 0 {
+        return Err(ConfigError::InvalidPort(raw_port));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    (host, port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addresses| addresses.next())
+        .ok_or_else(|| ConfigError::InvalidBindHost(host.to_owned()))
+}
+
+/// One authority: an explicit `TOFU_STORAGE_CONNECTION_FILE`, else the native
+/// storage document inside the selected data root when it exists. A missing
+/// document keeps the declared unconfigured mode; it never opens a fallback.
+fn resolve_storage(data_dir: &Path) -> Result<Option<StorageConfig>, ConfigError> {
+    let connection_file = env_path("TOFU_STORAGE_CONNECTION_FILE").or_else(|| {
+        let native = data_dir.join(NATIVE_STORAGE_CONNECTION_FILE);
+        native.is_file().then_some(native)
+    });
+    match connection_file {
+        Some(connection_file) => Ok(Some(StorageConfig {
+            connection_file,
+            owner_id: read_owner_id()?,
+        })),
+        None => Ok(None),
+    }
+}
+
+fn env_flag_is_on(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on" | "tls" | "https"
+        )
+    })
+}
+
+/// Retained TLS configuration is refused, not ignored: a caller asking for
+/// HTTPS must not receive plaintext HTTP from the same port.
+fn validate_no_tls() -> Result<(), ConfigError> {
+    if env_flag_is_on("TOFU_TLS") {
+        return Err(ConfigError::TlsUnsupported(
+            "TOFU_TLS requests HTTPS/HTTP2".to_owned(),
+        ));
+    }
+    for name in ["TLS_CERTFILE", "TLS_KEYFILE"] {
+        if env_path(name).is_some() {
+            return Err(ConfigError::TlsUnsupported(format!(
+                "{name} configures a TLS certificate"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn read_owner_id() -> Result<u64, ConfigError> {
@@ -233,6 +362,40 @@ mod tests {
                 "https://app.example.com".to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn launcher_port_and_bind_host_map_to_one_listener() {
+        assert_eq!(
+            parse_listen(None, Some("0.0.0.0"), Some("15000")).unwrap(),
+            "0.0.0.0:15000".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_listen(None, Some("127.0.0.1"), Some("0")).unwrap_err(),
+            ConfigError::InvalidPort("0".into())
+        );
+        assert_eq!(
+            parse_listen(None, Some("127.0.0.1"), Some("not-a-port")).unwrap_err(),
+            ConfigError::InvalidPort("not-a-port".into())
+        );
+        assert_eq!(
+            parse_listen(None, None, None).unwrap(),
+            format!("{DEFAULT_BIND_HOST}:{DEFAULT_PORT}")
+                .parse::<SocketAddr>()
+                .unwrap()
+        );
+        assert_eq!(
+            parse_listen(Some("127.0.0.1:0"), None, None).unwrap(),
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap()
+        );
+        assert!(matches!(
+            parse_listen(Some("not-an-address"), None, None),
+            Err(ConfigError::InvalidListen(_))
+        ));
+        assert!(matches!(
+            parse_listen(None, Some("no-such-host.invalid"), Some("15000")),
+            Err(ConfigError::InvalidBindHost(_))
+        ));
     }
 
     #[test]

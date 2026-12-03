@@ -37,12 +37,21 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         in_process_via_tofu: true,
     },
     BinarySpec {
-        binary: "tofu-front-host",
+        binary: "tofu-server",
         subcommand: Some("serve"),
+        package: "packages/tofu-server",
+        package_dirs: &["packages/tofu-server"],
+        build_hint: "cargo build --release --manifest-path packages/tofu-server/Cargo.toml",
+        description: "Rust HTTP/API server composition (front host, storage-backed routes, native execution)",
+        in_process_via_tofu: false,
+    },
+    BinarySpec {
+        binary: "tofu-front-host",
+        subcommand: Some("front-host"),
         package: "packages/tofu-front-rs",
         package_dirs: &["packages/tofu-front-rs", "packages/tofu-front-rs/host"],
         build_hint: "cargo build --release --manifest-path packages/tofu-front-rs/Cargo.toml -p tofu-front-host",
-        description: "Rust HTTP/SSE/WebSocket front-door server",
+        description: "Rust HTTP/SSE/WebSocket front-door server (front-door topology only)",
         in_process_via_tofu: false,
     },
     BinarySpec {
@@ -378,7 +387,7 @@ mod tests {
         let path_dir = root.join("path");
         let spec = find_dispatched_subcommand("serve").unwrap();
 
-        let path_bin = path_dir.join("tofu-front-host");
+        let path_bin = path_dir.join("tofu-server");
         make_exec(&path_bin);
         let r1 = resolve_binary_with(
             spec,
@@ -391,7 +400,7 @@ mod tests {
         assert_eq!(r1.source, "path");
         assert_eq!(r1.path, path_bin);
 
-        let pkg_bin = root.join("packages/tofu-front-rs/target/release/tofu-front-host");
+        let pkg_bin = root.join("packages/tofu-server/target/release/tofu-server");
         make_exec(&pkg_bin);
         let r2 = resolve_binary_with(
             spec,
@@ -404,7 +413,7 @@ mod tests {
         assert_eq!(r2.source, "package-release");
         assert_eq!(r2.path, pkg_bin);
 
-        let release_bin = root.join("target/release/tofu-front-host");
+        let release_bin = root.join("target/release/tofu-server");
         make_exec(&release_bin);
         let r3 = resolve_binary_with(
             spec,
@@ -417,7 +426,7 @@ mod tests {
         assert_eq!(r3.source, "repo-release");
         assert_eq!(r3.path, release_bin);
 
-        let sibling_bin = exe_dir.join("tofu-front-host");
+        let sibling_bin = exe_dir.join("tofu-server");
         make_exec(&sibling_bin);
         let r4 = resolve_binary_with(
             spec,
@@ -454,9 +463,10 @@ mod tests {
     }
 
     #[test]
-    fn all_ten_dispatched_subcommands_are_registered() {
+    fn all_dispatched_subcommands_are_registered() {
         for name in [
             "serve",
+            "front-host",
             "engine",
             "db",
             "sql-authority",

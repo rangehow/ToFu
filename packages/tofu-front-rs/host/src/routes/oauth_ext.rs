@@ -225,11 +225,7 @@ pub(crate) async fn handle(
             let probe = |url: &'static str| async move {
                 match request_bytes("GET", url, &[], None, 8, false, 64 * 1024).await {
                     Ok(r) => {
-                        let location = r
-                            .headers
-                            .get("location")
-                            .cloned()
-                            .unwrap_or_default();
+                        let location = r.headers.get("location").cloned().unwrap_or_default();
                         let body_prefix: String =
                             String::from_utf8_lossy(&r.body).chars().take(500).collect();
                         let blocked = (r.status == 302
@@ -285,7 +281,10 @@ pub(crate) async fn handle(
             payload.insert("owner_user_id".to_owned(), Value::from(owner));
             let stored_rows: Vec<Map<String, Value>> = if has_tokens {
                 match routes.query("oauth_token.list", payload).await {
-                    Ok(Value::Array(arr)) => arr.into_iter().filter_map(|v| v.as_object().cloned()).collect(),
+                    Ok(Value::Array(arr)) => arr
+                        .into_iter()
+                        .filter_map(|v| v.as_object().cloned())
+                        .collect(),
                     Ok(Value::Object(obj)) => obj
                         .get("items")
                         .or_else(|| obj.get("tokens"))
@@ -298,9 +297,10 @@ pub(crate) async fn handle(
                 Vec::new()
             };
             let status_for = |p: &str| -> Value {
-                if let Some(row) = stored_rows.iter().find(|r| {
-                    r.get("provider").and_then(Value::as_str) == Some(p)
-                }) {
+                if let Some(row) = stored_rows
+                    .iter()
+                    .find(|r| r.get("provider").and_then(Value::as_str) == Some(p))
+                {
                     let mut st = unauthenticated_provider_status(p);
                     if let Some(obj) = st.as_object_mut() {
                         obj.insert("authenticated".to_owned(), Value::Bool(true));

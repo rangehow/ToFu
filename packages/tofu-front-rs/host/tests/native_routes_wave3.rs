@@ -3128,5 +3128,7 @@ async fn optimizer_and_daily_report_reads_ascii_etag_and_fallthrough() {
     .await;
     assert_eq!(dr_fall.status, 200);
     assert_eq!(dr_fall.json()["data"]["_inherited"], true);
-    assert!(dr_fall.json()["data"]["quote"].as_str().is_some_and(|q| !q.is_empty()));
+    assert!(dr_fall.json()["data"]["quote"]
+        .as_str()
+        .is_some_and(|q| !q.is_empty()));
 }

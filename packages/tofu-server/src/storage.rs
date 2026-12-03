@@ -169,6 +169,7 @@ mod tests {
         let config = ServerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             static_root: "static".into(),
+            data_dir: std::env::temp_dir().join("tofu-server-test-data"),
             index_file: "index.html".into(),
             storage: None,
             proxy_secret: None,
@@ -184,6 +185,7 @@ mod tests {
         let config = ServerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             static_root: "static".into(),
+            data_dir: std::env::temp_dir().join("tofu-server-test-data"),
             index_file: "index.html".into(),
             storage: Some(crate::config::StorageConfig {
                 connection_file: std::env::temp_dir().join("tofu-server-missing-connection.json"),

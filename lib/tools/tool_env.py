@@ -26,7 +26,6 @@ built-in tool; minting + disposing an env leaves ``tool_registry`` byte-identica
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import secrets

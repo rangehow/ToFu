@@ -524,7 +524,7 @@ impl WatchdogEngine {
             self.aborted = true;
             return json!({
                 "stop": true,
-                "terminal_reason": "aborted",
+                "terminal_reason": "abort",
                 "fire_on_progress": false,
                 "progress_status": Value::Null,
                 "fire_on_beat": false,

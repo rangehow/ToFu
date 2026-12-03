@@ -147,6 +147,21 @@ class QuotaRecovery:
         if handle is not None and gen is not None:
             _bridge.queue_drop('quota_recovery_drop', handle, gen)
 
+    def _ensure_handle(self) -> int:
+        """Return a recovery handle live in the current daemon generation.
+
+        A daemon restart loses the Rust recovery state; wake every waiter and
+        start an empty store so dispatch is not poisoned by a stale handle.
+        """
+        if self._gen != _bridge.live_generation():
+            self._handle = int(_bridge.call('quota_recovery_create', {})['handle'])
+            self._gen = _bridge.daemon_generation()
+            self._has_holds = False
+            for sig in self._signals.values():
+                sig.set()
+            self._signals.clear()
+        return self._handle
+
     def _signal(self, signal_id: int) -> AbortSignal:
         sig = self._signals.get(signal_id)
         if sig is None:
@@ -165,13 +180,13 @@ class QuotaRecovery:
             return False
         with self._lock:
             return bool(_bridge.call('quota_recovery_blocks', {
-                'handle': self._handle, 'slot': _slot_identity(slot),
+                'handle': self._ensure_handle(), 'slot': _slot_identity(slot),
             }))
 
     def still_owns(self, probe, slot) -> bool:
         with self._lock:
             return bool(_bridge.call('quota_recovery_still_owns', {
-                'handle': self._handle,
+                'handle': self._ensure_handle(),
                 'slot': _slot_identity(slot),
                 'hold_ids': list(probe.holds),
             }))
@@ -183,7 +198,7 @@ class QuotaRecovery:
         safe_seconds = float(seconds) if math.isfinite(seconds) else 0.0
         with self._lock:
             res = _bridge.call('quota_recovery_reject', {
-                'handle': self._handle,
+                'handle': self._ensure_handle(),
                 'slot': _slot_identity(slot),
                 'billing': bool(billing),
                 'account_wide': bool(account_wide),
@@ -200,7 +215,7 @@ class QuotaRecovery:
     def recorded(self, slot, evidence) -> None:
         with self._lock:
             res = _bridge.call('quota_recovery_recorded', {
-                'handle': self._handle,
+                'handle': self._ensure_handle(),
                 'slot': _slot_identity(slot),
                 'receipt': str(evidence['receipt']),
             })
@@ -222,7 +237,7 @@ class QuotaRecovery:
                     self._has_holds = True
                 slot_id = _slot_identity(slot)
                 chk = _bridge.call('quota_recovery_check_reserve', {
-                    'handle': self._handle,
+                    'handle': self._ensure_handle(),
                     'slot': slot_id,
                     'stops': _encode_stops(stops),
                     'now': float(now),
@@ -235,7 +250,7 @@ class QuotaRecovery:
                 if flight is None:
                     continue
                 com = _bridge.call('quota_recovery_commit_probe', {
-                    'handle': self._handle,
+                    'handle': self._ensure_handle(),
                     'slot': slot_id,
                     'hold_ids': chk['hold_ids'],
                 })
@@ -303,7 +318,7 @@ class QuotaRecovery:
             if not candidates:
                 return None
             res = _bridge.call('quota_recovery_waiting', {
-                'handle': self._handle, 'candidates': candidates, 'now': float(now),
+                'handle': self._ensure_handle(), 'candidates': candidates, 'now': float(now),
             })
             self._publish(res.get('published_signal_ids'))
             w = res.get('wait')
@@ -330,7 +345,7 @@ class QuotaRecovery:
             self._close_flight(probe.flight)
             with self._lock:
                 res = _bridge.call('quota_recovery_settle', {
-                    'handle': self._handle,
+                    'handle': self._ensure_handle(),
                     'hold_ids': list(probe.holds),
                     'served': bool(served),
                     'now': float(time.time()),

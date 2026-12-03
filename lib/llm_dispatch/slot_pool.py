@@ -24,6 +24,20 @@ class SlotPool(MutableSequence):
         if handle is not None and gen is not None:
             _bridge.queue_drop('slot_pool_drop', handle, gen)
 
+    def _ensure_generation(self) -> int:
+        """Return a handle live in the current daemon generation.
+
+        A daemon restart (binary change, crash recovery, test seam) invalidates
+        every Rust handle.  The pool's Python membership is authoritative, so
+        recreate the handle and re-register the same slots instead of failing
+        the next selection with ``unknown slot_pool handle``.
+        """
+        if self._gen != _bridge.live_generation():
+            self._handle = int(_bridge.call('slot_pool_create', {})['handle'])
+            self._gen = _bridge.daemon_generation()
+            self._replace(self._slots.values())
+        return self._handle
+
     def _encode(self, slots: list, *, reuse_existing: bool = False) -> list[dict]:
         entries = []
         for slot in slots:
@@ -45,7 +59,7 @@ class SlotPool(MutableSequence):
     def _replace(self, slots: Iterable) -> None:
         items = list(slots)
         entries = self._encode(items)
-        _bridge.call('slot_pool_replace', {'handle': self._handle, 'entries': entries})
+        _bridge.call('slot_pool_replace', {'handle': self._ensure_generation(), 'entries': entries})
         self._slots = {entry['slot_id']: slot for entry, slot in zip(entries, items)}
 
     def _resolve(self, ids: list[int]) -> list:
@@ -53,7 +67,7 @@ class SlotPool(MutableSequence):
         return [slots[sid] for sid in ids]
 
     def __len__(self) -> int:
-        return int(_bridge.call('slot_pool_len', {'handle': self._handle}))
+        return int(_bridge.call('slot_pool_len', {'handle': self._ensure_generation()}))
 
     def __iter__(self):
         return iter(self.copy())
@@ -71,7 +85,7 @@ class SlotPool(MutableSequence):
         return repr(self.copy())
 
     def copy(self) -> list:
-        return self._resolve(_bridge.call('slot_pool_ordered_ids', {'handle': self._handle}))
+        return self._resolve(_bridge.call('slot_pool_ordered_ids', {'handle': self._ensure_generation()}))
 
     def index(self, value, *bounds):
         return self.copy().index(value, *bounds)
@@ -88,22 +102,22 @@ class SlotPool(MutableSequence):
     __rmul__ = __mul__
 
     def scope(self, pin: str | None) -> list:
-        return self._resolve(_bridge.call('slot_pool_scope', {'handle': self._handle, 'pin': pin}))
+        return self._resolve(_bridge.call('slot_pool_scope', {'handle': self._ensure_generation(), 'pin': pin}))
 
     def by_provider(self, provider_id: str) -> list:
         return self._resolve(_bridge.call('slot_pool_by_provider', {
-            'handle': self._handle, 'provider_id': provider_id,
+            'handle': self._ensure_generation(), 'provider_id': provider_id,
         }))
 
     def key_stats_key_names(self, namespace: str) -> tuple[str, ...]:
         return tuple(_bridge.call('slot_pool_key_names', {
-            'handle': self._handle, 'namespace': namespace,
+            'handle': self._ensure_generation(), 'namespace': namespace,
         }))
 
     def publish(self, slots: Iterable) -> None:
         items = list(slots)
         entries = self._encode(items, reuse_existing=True)
-        _bridge.call('slot_pool_publish', {'handle': self._handle, 'entries': entries})
+        _bridge.call('slot_pool_publish', {'handle': self._ensure_generation(), 'entries': entries})
         for entry, slot in zip(entries, items):
             self._slots[entry['slot_id']] = slot
 
@@ -112,7 +126,7 @@ class SlotPool(MutableSequence):
         if not own_ids:
             return set()
         removed = set(_bridge.call('slot_pool_withdraw', {
-            'handle': self._handle, 'slot_ids': own_ids,
+            'handle': self._ensure_generation(), 'slot_ids': own_ids,
         }))
         for sid in removed:
             self._slots.pop(sid, None)

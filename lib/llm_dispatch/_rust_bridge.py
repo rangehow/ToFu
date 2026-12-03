@@ -115,6 +115,19 @@ def daemon_generation() -> int:
         return _daemon_generation
 
 
+def live_generation() -> int:
+    """Return the generation of a running daemon, starting one if necessary.
+
+    Handle owners compare their captured generation with this value.  Unlike
+    :func:`daemon_generation`, it also notices a closed daemon whose successor
+    has not started yet, so a stale handle is never sent to the new process.
+    """
+    with _lock:
+        if _daemon_proc is None or _daemon_proc.poll() is not None:
+            _ensure_daemon_locked()
+        return _daemon_generation
+
+
 def _auto_build_cli() -> str:
     global _cached_auto_bin
     sources_mtime = _rust_sources_mtime()

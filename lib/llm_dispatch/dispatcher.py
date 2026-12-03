@@ -78,6 +78,21 @@ class _ContentionStrikesProxy(MutableMapping):
     def _norm_key(key) -> tuple[str, str, str]:
         return (str(key[0]), str(key[1]), str(key[2]))
 
+    def _ensure_handle(self) -> int:
+        """Return a store handle live in the current daemon generation.
+
+        A daemon restart loses the Rust store; wake every waiter (its gate no
+        longer exists) and start an empty store rather than failing dispatch
+        with ``unknown contention_store handle``.
+        """
+        if self._gen != _bridge.live_generation():
+            self.handle = int(_bridge.call('contention_store_create', {})['handle'])
+            self._gen = _bridge.daemon_generation()
+            for sig in self._signals.values():
+                sig.set()
+            self._signals.clear()
+        return self.handle
+
     def signal_for(self, gate: tuple[str, str, str]) -> AbortSignal:
         sig = self._signals.get(gate)
         if sig is None:
@@ -93,7 +108,7 @@ class _ContentionStrikesProxy(MutableMapping):
 
     def __getitem__(self, key) -> _SharedContentionProbeState:
         gate = self._norm_key(key)
-        st = _bridge.call('contention_store_get', {'handle': self.handle, 'gate': list(gate)})
+        st = _bridge.call('contention_store_get', {'handle': self._ensure_handle(), 'gate': list(gate)})
         if st is None:
             raise KeyError(key)
         return _SharedContentionProbeState(
@@ -109,7 +124,7 @@ class _ContentionStrikesProxy(MutableMapping):
         gate = self._norm_key(key)
         self._signals[gate] = value.opened
         _bridge.call('contention_store_set', {
-            'handle': self.handle,
+            'handle': self._ensure_handle(),
             'gate': list(gate),
             'state': {
                 'strikes': int(value.strikes),
@@ -122,7 +137,7 @@ class _ContentionStrikesProxy(MutableMapping):
 
     def __delitem__(self, key) -> None:
         gate = self._norm_key(key)
-        existed = bool(_bridge.call('contention_store_del', {'handle': self.handle, 'gate': list(gate)}))
+        existed = bool(_bridge.call('contention_store_del', {'handle': self._ensure_handle(), 'gate': list(gate)}))
         sig = self._signals.pop(gate, None)
         if sig is not None:
             sig.set()
@@ -130,13 +145,13 @@ class _ContentionStrikesProxy(MutableMapping):
             raise KeyError(key)
 
     def __iter__(self):
-        return (self._norm_key(g) for g in _bridge.call('contention_store_keys', {'handle': self.handle}))
+        return (self._norm_key(g) for g in _bridge.call('contention_store_keys', {'handle': self._ensure_handle()}))
 
     def __len__(self) -> int:
-        return int(_bridge.call('contention_store_len', {'handle': self.handle}))
+        return int(_bridge.call('contention_store_len', {'handle': self._ensure_handle()}))
 
     def clear(self) -> None:
-        res = _bridge.call('contention_store_clear', {'handle': self.handle})
+        res = _bridge.call('contention_store_clear', {'handle': self._ensure_handle()})
         self.open_gates(res.get('opened_gates'))
         for sig in list(self._signals.values()):
             sig.set()

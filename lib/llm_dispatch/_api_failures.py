@@ -96,7 +96,7 @@ def _emit_log(spec) -> None:
     if not isinstance(spec, dict) or not spec.get('message'):
         return
     fn = getattr(logger, spec.get('level') or 'info', logger.info)
-    fn('%s', spec['message'], exc_info=bool(spec.get('exc_info')))
+    fn(spec['message'], exc_info=bool(spec.get('exc_info')))
 
 
 class DispatchFailurePolicy:

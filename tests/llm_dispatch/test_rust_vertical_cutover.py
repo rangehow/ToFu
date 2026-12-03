@@ -53,6 +53,37 @@ def test_rust_bridge_fails_closed_when_explicit_binary_is_missing(tmp_path):
     assert _rust_bridge.call('version')['crate'] == 'tofu-llm-dispatch'
 
 
+def test_live_slot_pool_handle_recreates_across_a_daemon_restart(tmp_path):
+    """A binary switch restarts the daemon; live Rust handles must self-heal.
+
+    The Python object retains the authoritative membership, so a stale Rust
+    handle must be recreated in the new generation rather than surfacing
+    ``unknown slot_pool handle`` on the next dispatch.
+    """
+    from lib.llm_dispatch.slot import Slot
+    from lib.llm_dispatch.slot_pool import SlotPool
+
+    pool = SlotPool([
+        Slot(key_name='restart-a', api_key='sk-a', model='wire-alpha',
+             capabilities={'text'}, provider_id='provider-a'),
+        Slot(key_name='restart-b', api_key='sk-b', model='wire-alpha',
+             capabilities={'text'}, provider_id='provider-a'),
+    ])
+    before = pool.copy()
+    assert len(before) == 2
+
+    missing = tmp_path / 'does-not-exist-tofu-llm-dispatch-cli'
+    _rust_bridge.set_cli_bin(missing)
+    try:
+        with pytest.raises(RuntimeError, match='not executable'):
+            _rust_bridge.call('version')
+    finally:
+        _rust_bridge.set_cli_bin(None)
+
+    assert _rust_bridge.call('version')['crate'] == 'tofu-llm-dispatch'
+    assert pool.copy() == before
+
+
 def test_direct_cli_subcommand_invocation_produces_valid_json():
     cli_bin = _rust_bridge.resolve_cli_bin()
     proc = subprocess.run(

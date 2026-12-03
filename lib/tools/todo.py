@@ -16,47 +16,7 @@ TODO_MAX_EXPLANATION_CHARS = 2048
 TODO_MAX_RESTORED_ITEMS = 144
 TODO_LIST_COMMANDS = ('create', 'complete', 'load', 'add', 'remove', 'lookup')
 
-TODO_WRITE_TOOL = {
-    'type': 'function',
-    'function': {
-        'name': 'todo_write',
-        'description': (
-            'Update the plan for nontrivial work. Send the FULL current todo list '
-            'each time; the same call creates, updates, or replaces the plan. '
-            'An empty list clears it. No prior plan is required. '
-            'At most one item may be in_progress. Optionally explain a plan change. '
-            'Todo status records progress, not proof of task success.'
-        ),
-        'parameters': {
-            'type': 'object',
-            'properties': {
-                'explanation': {
-                    'type': 'string',
-                    'maxLength': TODO_MAX_EXPLANATION_CHARS,
-                    'description': 'Optional explanation of this update.',
-                },
-                'todos': {
-                    'type': 'array',
-                    'maxItems': TODO_MAX_ITEMS,
-                    'description': 'Full current plan, not a patch.',
-                    'items': {
-                        'type': 'object',
-                        'properties': {
-                            'content': {
-                                'type': 'string', 'minLength': 1,
-                                'maxLength': TODO_MAX_CONTENT_CHARS,
-                                'description': 'A concise actionable step.',
-                            },
-                            'status': {'type': 'string', 'enum': list(VALID_STATUSES)},
-                        },
-                        'required': ['content', 'status'],
-                    },
-                },
-            },
-            'required': ['todos'],
-        },
-    },
-}
+TODO_WRITE_TOOL = _bridge.call('tool_catalog_static', {'module': 'todo_write'})['TODO_WRITE_TOOL']
 
 
 def _normalize_todos(raw, *, restoring: bool = False, board_projection: bool = False) -> list[dict]:

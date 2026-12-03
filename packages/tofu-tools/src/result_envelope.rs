@@ -215,6 +215,11 @@ pub fn model_projection(value: &Map<String, Value>) -> (String, &'static str) {
         let next_action = error
             .and_then(|e| e.get("next_action"))
             .and_then(Value::as_str)
+            .or_else(|| {
+                error
+                    .and_then(|e| e.get("nextAction"))
+                    .and_then(Value::as_str)
+            })
             .unwrap_or("")
             .trim();
         if !code.is_empty() {

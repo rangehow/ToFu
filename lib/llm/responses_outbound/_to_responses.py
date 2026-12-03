@@ -2,19 +2,14 @@
 
 from __future__ import annotations
 
-import json
-
 from lib.conversation_sync.settled_rows import is_settled, memo_get, memo_put, settle
 from lib.llm._rust_bridge import RustRpcError, call as _rust_call
 from lib.llm.conversion import (
-    ProtocolConversionError, checked_conversion, conversion_report, object_arguments,
+    ProtocolConversionError, checked_conversion, conversion_report,
     stop_sequences, tool_name_reverse, validate_request,
 )
-from lib.llm.responses_outbound._message_phase import replay_phase_messages
-from lib.llm.responses_replay import ReplayOrderError, custom_call_indices, ordered_replay
 from lib.llm.tool_call_ids import tool_call_id_contract, wire_tool_call_ids
 from lib.log import get_logger
-from lib.tool_results.tool_history_pairing import adjacent_tool_call_result_pairs
 
 logger = get_logger(__name__)
 
@@ -101,15 +96,6 @@ def _add_stable_prefix_breakpoint(items: list[dict]) -> bool:
     return True
 
 
-def _response_items(msg: dict, *, allow_compaction: bool) -> list[dict]:
-    raw = msg.get('_responses_items') or ()
-    if not raw:
-        return []
-    return _rust_call("responses_out_filter_items", {
-        "items": list(raw), "allow_compaction": bool(allow_compaction),
-    })
-
-
 def _responses_text_format(response_format) -> dict | None:
     return _call_responses_out("responses_out_text_format", {
         "response_format": response_format,
@@ -182,46 +168,25 @@ def _convert_body_to_responses(body: dict, *, profile: str = 'default',
 
     model = body.get('model', '')
     is_gpt_56 = _is_gpt_56(model)
-    from lib.llm.route_features import body_route_profile, route_feature
+    from lib.llm.route_features import body_route_profile
     selected = body_route_profile(body)
-    legacy_public, legacy_stateful = _legacy_feature_gates(body, profile)
-
-    def supports(feature, legacy=legacy_public):
-        declared = route_feature(selected, feature, protocol='responses',
-                                 oauth='codex' if profile == 'codex' else '')
-        return legacy if declared is None else declared
-
-    replay_enabled = responses_reasoning_replay(body, profile=profile)
-    custom_execute = (supports('responses_custom_tool', False) and any(
-        isinstance(tool, dict) and tool.get('type') == 'function'
-        and isinstance(tool.get('function'), dict)
-        and tool['function'].get('name') == 'execute'
-        and tool['function'].get('x-tofu-freeform') is True
-        for tool in body.get('tools') or ()))
-
-    summary_enabled = supports(
-        'responses_reasoning_summary', profile == 'codex' or legacy_public)
-    cache_enabled = supports('responses_prompt_cache', legacy_stateful)
-    compaction_enabled = supports('responses_compaction')
-    breakpoint_mode = str(
-        body.get('_gpt56_breakpoint_mode') or 'implicit').lower()
-    programmatic_mode = str(
-        body.get('_programmatic_tool_calling') or 'off').lower()
-    from lib.tools.programmatic import ACTIVE_PROGRAMMATIC_MODES
-    programmatic_enabled = (
-        supports('responses_programmatic')
-        and programmatic_mode in ACTIVE_PROGRAMMATIC_MODES)
-    _resolved_ptc = str(
-        body.get('_resolved_programmatic_backend') or '').lower()
-    if _resolved_ptc and _resolved_ptc != 'native_openai':
-        programmatic_enabled = False
-    multi_agent_enabled = (
-        supports('responses_multi_agent')
-        and str(body.get('_multi_agent_mode') or '').lower() == 'read_only')
-    _resolved_multi_agent = str(
-        body.get('_resolved_multi_agent_backend') or '').lower()
-    if _resolved_multi_agent and _resolved_multi_agent != 'native_openai':
-        multi_agent_enabled = False
+    # One pure-Rust decision owns every route/profile feature gate, matching
+    # the per-feature legacy defaults this conversion used to enumerate.
+    gates = _call_responses_out("responses_out_feature_gates", {
+        "body": body,
+        "profile": profile,
+        "is_gpt_56": bool(is_gpt_56),
+        "selected": selected if isinstance(selected, dict) else None,
+    })
+    replay_enabled = bool(gates["replay_enabled"])
+    custom_execute = bool(gates["custom_execute"])
+    summary_enabled = bool(gates["summary_enabled"])
+    cache_enabled = bool(gates["cache_enabled"])
+    compaction_enabled = bool(gates["compaction_enabled"])
+    breakpoint_mode = str(gates["breakpoint_mode"] or 'implicit')
+    programmatic_enabled = bool(gates["programmatic_enabled"])
+    multi_agent_enabled = bool(gates["multi_agent_enabled"])
+    default_image_detail = str(gates["default_image_detail"] or '')
     programmatic_names = (_programmatic_eligible_names()
                           if programmatic_enabled else set())
 
@@ -253,9 +218,9 @@ def _convert_body_to_responses(body: dict, *, profile: str = 'default',
         "is_gpt_56": bool(is_gpt_56),
         "replay_enabled": bool(replay_enabled),
         "summary_enabled": bool(summary_enabled),
-        "supports_text_verbosity": bool(supports('responses_text_verbosity')),
-        "supports_reasoning_mode": bool(supports('responses_reasoning_mode')),
-        "supports_safety_identifier": bool(supports('responses_safety_identifier')),
+        "supports_text_verbosity": bool(gates["supports_text_verbosity"]),
+        "supports_reasoning_mode": bool(gates["supports_reasoning_mode"]),
+        "supports_safety_identifier": bool(gates["supports_safety_identifier"]),
         "multi_agent_enabled": bool(multi_agent_enabled),
         "normalized_gpt56_effort": normalized_gpt56_effort,
     })
@@ -296,10 +261,7 @@ def _convert_body_to_responses(body: dict, *, profile: str = 'default',
         programmatic_tool_names=programmatic_names,
         custom_execute=custom_execute,
         lineage=lineage,
-        default_image_detail=(
-            'original' if (supports('responses_image_detail')
-                           and str(body.get('_image_detail') or '').lower()
-                           == 'original') else ''),
+        default_image_detail=default_image_detail,
     )
 
     if cache_enabled:
@@ -317,7 +279,7 @@ def _convert_body_to_responses(body: dict, *, profile: str = 'default',
             out['tools'] = _enable_programmatic_tools(
                 out['tools'], eligible=programmatic_names)
 
-    if supports('responses_cache_breakpoints'):
+    if gates["supports_cache_breakpoints"]:
         marked = _add_stable_prefix_breakpoint(out['input'])
         if breakpoint_mode == 'explicit' and marked:
             out['prompt_cache_options'] = {'mode': 'explicit'}
@@ -341,24 +303,6 @@ def _convert_body_to_responses(body: dict, *, profile: str = 'default',
     return out, reverse
 
 
-def _input_image_part(block: dict, default_image_detail: str) -> dict:
-    return _rust_call("responses_out_input_image_part", {
-        "block": block, "default_image_detail": default_image_detail,
-    })
-
-
-def _function_call_items(msg: dict, reverse: dict,
-                         wire_ids: dict | None = None, *, custom_execute=False) -> list[dict]:
-    res = _call_responses_out("responses_out_function_call_items", {
-        "msg": msg,
-        "reverse": dict(reverse),
-        "wire_ids": dict(wire_ids or {}),
-        "custom_execute": bool(custom_execute),
-    })
-    reverse.update(res["reverse"])
-    return res["items"]
-
-
 def _messages_to_input(messages: list, reverse: dict, *,
                        wire_ids: dict | None = None,
                        replay_response_items: bool = False,
@@ -366,166 +310,45 @@ def _messages_to_input(messages: list, reverse: dict, *,
                        programmatic_tool_names: set[str] | None = None,
                        custom_execute: bool = False,
                        default_image_detail: str = '', lineage=None) -> list:
-    items: list = []
-    ptc_names = programmatic_tool_names or set()
+    """Project chat history onto Responses ``input`` items (pure Rust).
 
-    call_name_by_result_object: dict[int, str] = {}
-    call_caller_by_result_object: dict[int, dict] = {}
-    custom_call_objects = set()
-    for message in messages:
-        if not isinstance(message, dict) or message.get('role') != 'assistant':
-            continue
-        try:
-            indices = custom_call_indices(message)
-        except ReplayOrderError as error:
-            raise ProtocolConversionError(error.code) from None
-        if custom_execute:
-            custom_call_objects.update(id(call) for index, call in enumerate(message.get('tool_calls') or ())
-                                       if index in indices)
-    custom_results = set()
-    for tool_call, result in adjacent_tool_call_result_pairs(messages):
-        if id(tool_call) in custom_call_objects:
-            custom_results.add(id(result))
-        function = tool_call.get('function') or {}
-        name = (str(function.get('name') or '')
-                if isinstance(function, dict) else '')
-        if name:
-            call_name_by_result_object[id(result)] = name
-        caller = tool_call.get('caller')
-        if isinstance(caller, dict):
-            call_caller_by_result_object[id(result)] = dict(caller)
-
-    program_output_bytes: dict[str, int] = {}
-
-    compact_at = None
-    if replay_response_items and allow_compaction:
-        for index, msg in enumerate(messages):
-            if any(item.get('type') == 'compaction'
-                   for item in _response_items(msg, allow_compaction=True)):
-                compact_at = index
-
-    for index, msg in enumerate(messages):
-        role = msg.get('role', '')
-        content = msg.get('_anthropic_content_blocks') or msg.get('content')
-
-        if (compact_at is not None and index < compact_at
-                and role not in ('system', 'developer')):
-            continue
-
-        function_calls = (_function_call_items(msg, reverse, wire_ids, custom_execute=custom_execute)
-                          if role == 'assistant' else [])
-        if role == 'assistant' and (replay_response_items or custom_call_indices(msg)):
-            try:
-                native_order = ordered_replay(
-                    msg, function_calls,
-                    allowed_types=(_REPLAY_RESPONSE_ITEM_TYPES | (
-                        {'compaction'} if allow_compaction else set())
-                        if replay_response_items else set()),
-                    omit_unencrypted_reasoning=not replay_response_items)
-            except ReplayOrderError as error:
-                raise ProtocolConversionError(error.code) from None
-            if native_order is not None:
-                items.extend(native_order)
-                continue
-            if replay_response_items:
-                items.extend(_response_items(
-                    msg, allow_compaction=allow_compaction))
-
-        if role == 'tool':
-            has_images = isinstance(content, list) and any(
-                block.get('type') == 'image_url' for block in content)
-            if has_images:
-                output = [
-                    _input_image_part(block, default_image_detail)
-                    if block['type'] == 'image_url'
-                    else {'type': 'input_text', 'text': block['text']}
-                    for block in content
-                ]
-            else:
-                output = (content if isinstance(content, str)
-                          else json.dumps(content if content is not None else '',
-                                          ensure_ascii=False))
-            caller_present = 'caller' in msg
-            caller = msg.get('caller')
-            if not caller_present or caller is None:
-                caller = call_caller_by_result_object.get(id(msg), caller)
-            call_id = str(msg.get('tool_call_id') or '')
-            call_id = (wire_ids or {}).get(call_id, call_id)
-            tool_name = call_name_by_result_object.get(id(msg), '')
-            is_program = (isinstance(caller, dict)
-                          and caller.get('type') == 'program')
-            if is_program and has_images:
-                raise ProtocolConversionError('programmatic_image_output_unrepresentable')
-            if not has_images and (is_program or tool_name in ptc_names):
-                from lib.tools.programmatic import (
-                    PROGRAMMATIC_MAX_OUTPUT_BYTES,
-                    encode_programmatic_output,
-                )
-                max_bytes = None
-                caller_id = ''
-                if is_program:
-                    caller_id = str(caller.get('caller_id') or '')
-                    used = program_output_bytes.get(caller_id, 0)
-                    max_bytes = max(0, PROGRAMMATIC_MAX_OUTPUT_BYTES - used)
-                output, consumed, _truncated = encode_programmatic_output(
-                    output, max_bytes=max_bytes)
-                if is_program:
-                    program_output_bytes[caller_id] = (
-                        program_output_bytes.get(caller_id, 0) + consumed)
-            tool_output = {
-                'type': ('custom_tool_call_output' if id(msg) in custom_results
-                         else 'function_call_output'),
-                'call_id': call_id,
-                'output': output,
-            }
-            if (isinstance(caller, dict)
-                    and caller.get('type') != 'multi_agent'):
-                tool_output['caller'] = dict(caller)
-            elif (caller_present and caller is not None
-                  and not isinstance(caller, dict)):
-                tool_output['caller'] = caller
-            items.append(tool_output)
-            continue
-
-        api_role = 'developer' if role == 'system' else role
-        content_parts: list = []
-        if isinstance(content, str) and content:
-            part_type = 'output_text' if role == 'assistant' else 'input_text'
-            content_parts.append({'type': part_type, 'text': content})
-        elif isinstance(content, list):
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                btype = block.get('type')
-                if btype == 'text':
-                    part_type = ('output_text' if role == 'assistant'
-                                 else 'input_text')
-                    content_parts.append(
-                        {'type': part_type, 'text': block.get('text', '')})
-                elif btype == 'image_url' and role == 'user':
-                    content_parts.append(_input_image_part(block, default_image_detail))
-
-        phase_messages = replay_phase_messages(msg)
-        if phase_messages:
-            items.extend(phase_messages)
-        elif role != 'assistant' or content_parts:
-            items.append({'type': 'message', 'role': api_role,
-                          'content': content_parts})
-            if lineage is not None:
-                lineage.emit(index, msg.get('content'), content_parts,
-                             message=len(items) - 1, region='input')
-
-        items.extend(function_calls)
-    return items
-
-
-_RESPONSES_TOOL_KEY = ('responses-outbound', 'function-tool')
+    Occurrence-safe tool pairing, replay ordering, programmatic output
+    encoding, image/detail projection and compaction elision are owned by
+    ``responses_out_messages_to_input``. Python replays only the bounded
+    lineage emissions into the projection owner.
+    """
+    result = _call_responses_out("responses_out_messages_to_input", {
+        "messages": messages,
+        "reverse": dict(reverse),
+        "wire_ids": dict(wire_ids or {}),
+        "replay_response_items": bool(replay_response_items),
+        "allow_compaction": bool(allow_compaction),
+        "programmatic_tool_names": sorted(programmatic_tool_names or ()),
+        "custom_execute": bool(custom_execute),
+        "default_image_detail": default_image_detail,
+    })
+    reverse.update(result["reverse"])
+    if lineage is not None:
+        for emit in result.get("lineage_emits") or ():
+            index = int(emit["source_index"])
+            source = messages[index] if index < len(messages) else None
+            lineage.emit(
+                index,
+                source.get('content') if isinstance(source, dict) else None,
+                emit["content_parts"],
+                message=int(emit["item_index"]),
+                region='input',
+            )
+    return result["items"]
 
 
 def _custom_execute_tools(source, converted):
     return _rust_call("responses_out_custom_execute_tools", {
         "source": list(source), "converted": list(converted),
     })
+
+
+_RESPONSES_TOOL_KEY = ('responses-outbound', 'function-tool')
 
 
 def _convert_tools(tools: list, reverse: dict) -> list:

@@ -8,6 +8,7 @@ This domain turns uploaded or remote source material into validated text, durabl
 | Paper library and ingestion | `lib/paper/library.py`, `harvest.py`, paper routes; [research cycle contract](../RESEARCH_CYCLE.md) |
 | Research cycle | `lib/research/`; [research cycle](../RESEARCH_CYCLE.md). Reuses task execution, reader and owner-scoped workspace CAS. |
 | Paper reports/review/insight/QA | focused modules under `lib/paper/`; typed browser owners compose once through `frontend/src/features/paper/panel-owners.ts`; retained report/reader presentation lives only in manifest bundle `paper-reader-presenters` |
+| Paper pure planners (tool epoch, ideate/survey/harvest decisions, citation classification, LaTeX/SyncTeX layout, artifact projections) | `packages/tofu-paper/` (`tofu-paper-cli jsonl`); Python keeps registry assembly, model/HTTP/PDF/TeX transport, and storage I/O |
 | Paper podcast and browser media presentation | `lib/paper/podcast_engine/`, `podcast_runtime.py`; the same typed-owner composition boundary; retained podcast/video presentation lives only in manifest bundle `paper-media-presenters` |
 | Paper text translation (reports, review reading view) | `lib/paper/translate_engine.py`, `translate_runtime.py`; shared `/paper/translate/{start,poll,abort,lookup,cache}` routes |
 | PDF block translation (text, budget, glossary, injected transport) | `lib/pdf_translate/`; [translation contract](../PDF_TRANSLATE.md) |

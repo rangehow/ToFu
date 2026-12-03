@@ -1565,6 +1565,35 @@ mod tests {
     }
 
     #[test]
+    fn test_wire_tool_names_shapes() {
+        let tools = vec![
+            json!("not-an-object"),
+            json!({"type": "function", "name": "anthropic_fn"}),
+            json!({"type": "function", "function": {"name": "openai_fn"}}),
+            json!({"type": "namespace", "name": "ns", "tools": [
+                {"type": "function", "name": "deferred_fn"},
+                {"type": "namespace", "name": "inner", "tools": [
+                    {"function": {"name": "deep_fn"}}
+                ]}
+            ]}),
+            json!({"type": "custom", "name": "custom_fn"}),
+            json!({"type": "tool_search", "name": "search"}),
+            json!({"type": "programmatic_tool_calling", "name": "ptc"}),
+            json!({"type": "function", "function": {"name": ""}}),
+        ];
+        assert_eq!(
+            wire_tool_names(&tools),
+            vec![
+                "anthropic_fn",
+                "custom_fn",
+                "deep_fn",
+                "deferred_fn",
+                "openai_fn"
+            ]
+        );
+    }
+
+    #[test]
     fn test_longcat_classifier() {
         assert_eq!(
             classify_longcat_tool_text(

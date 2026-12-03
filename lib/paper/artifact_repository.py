@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lib.identity import require_user_id
+from lib.paper._rust_bridge import call as _rust_call, sanitize_json
 from lib.paper.contracts import (
     PAPER_FANIN_MAX_PAPERS,
     PAPER_FANIN_MAX_TEXT_CHARS,
@@ -39,6 +40,29 @@ def _document(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
+def _normalize_projection(kind: str, value: Any) -> dict[str, Any]:
+    """Normalize one storage projection through the Rust repository planner."""
+    if not isinstance(value, Mapping):
+        return {}
+    normalized = _rust_call(
+        'normalize_paper_artifact_projection',
+        {'kind': kind, 'value': sanitize_json(value)},
+    )
+    return normalized if isinstance(normalized, dict) else {}
+
+
+def _report_from_normalized(value: Any) -> 'PaperReport':
+    data = value if isinstance(value, dict) else {}
+    return PaperReport(
+        paper_hash=str(data.get('paper_hash') or ''),
+        lang=str(data.get('lang') or ''),
+        report=str(data.get('report') or ''),
+        model=str(data.get('model') or ''),
+        meta=_document(data.get('meta')),
+        created_at=int(data.get('created_at') or 0),
+    )
+
+
 @dataclass(frozen=True)
 class PaperReport:
     paper_hash: str
@@ -50,14 +74,7 @@ class PaperReport:
 
     @classmethod
     def from_projection(cls, value: Mapping[str, Any]) -> 'PaperReport':
-        return cls(
-            paper_hash=str(value.get('paper_hash') or ''),
-            lang=str(value.get('lang') or ''),
-            report=str(value.get('report') or ''),
-            model=str(value.get('model') or ''),
-            meta=_document(value.get('meta')),
-            created_at=int(value.get('created_at') or 0),
-        )
+        return _report_from_normalized(_normalize_projection('report', value))
 
 
 @dataclass(frozen=True)
@@ -69,19 +86,20 @@ class PaperReportReopen:
 
     @classmethod
     def from_projection(cls, value: Mapping[str, Any]) -> 'PaperReportReopen':
-        report_value = value.get('report')
+        normalized = _normalize_projection('report_reopen', value)
+        report_value = normalized.get('report')
         report = (
-            PaperReport.from_projection(report_value)
+            _report_from_normalized(report_value)
             if isinstance(report_value, Mapping)
             else None
         )
         siblings = {}
-        offered_siblings = value.get('siblings')
-        if isinstance(offered_siblings, list):
-            for offered in offered_siblings:
+        offered_siblings = normalized.get('siblings')
+        if isinstance(offered_siblings, Mapping):
+            for lang, offered in offered_siblings.items():
                 if not isinstance(offered, Mapping):
                     continue
-                sibling = PaperReport.from_projection(offered)
+                sibling = _report_from_normalized(offered)
                 if sibling.lang:
                     siblings[sibling.lang] = sibling
         return cls(report=report, siblings=siblings)
@@ -97,12 +115,13 @@ class PaperTranslation:
 
     @classmethod
     def from_projection(cls, value: Mapping[str, Any]) -> 'PaperTranslation':
+        data = _normalize_projection('translation', value)
         return cls(
-            paper_hash=str(value.get('paper_hash') or ''),
-            lang=str(value.get('lang') or ''),
-            text=str(value.get('text') or ''),
-            model=str(value.get('model') or ''),
-            created_at=int(value.get('created_at') or 0),
+            paper_hash=str(data.get('paper_hash') or ''),
+            lang=str(data.get('lang') or ''),
+            text=str(data.get('text') or ''),
+            model=str(data.get('model') or ''),
+            created_at=int(data.get('created_at') or 0),
         )
 
 
@@ -118,14 +137,15 @@ class PaperNote:
 
     @classmethod
     def from_projection(cls, value: Mapping[str, Any]) -> 'PaperNote':
+        data = _normalize_projection('note', value)
         return cls(
-            note_id=str(value.get('id') or ''),
-            paper_hash=str(value.get('paper_hash') or ''),
-            lang=str(value.get('lang') or ''),
-            anchor=_document(value.get('anchor')),
-            note=str(value.get('note') or ''),
-            created_at=int(value.get('created_at') or 0),
-            updated_at=int(value.get('updated_at') or 0),
+            note_id=str(data.get('note_id') or ''),
+            paper_hash=str(data.get('paper_hash') or ''),
+            lang=str(data.get('lang') or ''),
+            anchor=_document(data.get('anchor')),
+            note=str(data.get('note') or ''),
+            created_at=int(data.get('created_at') or 0),
+            updated_at=int(data.get('updated_at') or 0),
         )
 
     def to_projection(self) -> dict[str, Any]:
@@ -158,20 +178,21 @@ class PaperPodcast:
 
     @classmethod
     def from_projection(cls, value: Mapping[str, Any]) -> 'PaperPodcast':
+        data = _normalize_projection('podcast', value)
         return cls(
-            paper_hash=str(value.get('paper_hash') or ''),
-            mode=str(value.get('mode') or ''),
-            lang=str(value.get('lang') or ''),
-            voice=str(value.get('voice') or ''),
-            status=str(value.get('status') or ''),
-            script=_document(value.get('script_json')),
-            file_path=str(value.get('file_path') or ''),
-            duration_sec=float(value.get('duration_sec') or 0),
-            model=str(value.get('model') or ''),
-            tts_model=str(value.get('tts_model') or ''),
-            meta=_document(value.get('meta')),
-            created_at=int(value.get('created_at') or 0),
-            updated_at=int(value.get('updated_at') or 0),
+            paper_hash=str(data.get('paper_hash') or ''),
+            mode=str(data.get('mode') or ''),
+            lang=str(data.get('lang') or ''),
+            voice=str(data.get('voice') or ''),
+            status=str(data.get('status') or ''),
+            script=_document(data.get('script')),
+            file_path=str(data.get('file_path') or ''),
+            duration_sec=float(data.get('duration_sec') or 0),
+            model=str(data.get('model') or ''),
+            tts_model=str(data.get('tts_model') or ''),
+            meta=_document(data.get('meta')),
+            created_at=int(data.get('created_at') or 0),
+            updated_at=int(data.get('updated_at') or 0),
         )
 
     def to_projection(self) -> dict[str, Any]:

@@ -2578,6 +2578,7 @@ fallback until their cutovers delete them.
 
 | Owner | Rust port | Python binding (parity seam) | Parity evidence |
 |---|---|---|---|
+| Paper research pipeline (`lib/paper/tools.py`, `ideate.py`, `survey.py`, `harvest.py`, `citations.py`, `latex_layout.py`, `artifact_repository.py`, `library_repository.py`, report section/deepen planners) | `packages/tofu-paper` (rlib; `tofu-paper-cli jsonl`) | Python keeps tool-registry assembly and wire tokenization (`build_paper_full_tool_context`, `local_wire_tools`), LLM dispatch, HTTP/PDF/TeX subprocess transport, library/artifact storage I/O, and message-carrier lifecycle; Rust owns epoch config/selection/policy/hash/telemetry, tool schemas and result projection, ideate ladder/candidate/verdict settlement, survey input shaping and three-tier gap verification, harvest batch/cache/entry/parse classification, citation selection classification, artifact/library projection normalization, and SyncTeX/MediaBox/section page queries | `cargo test` (47); `tests/paper/test_paper_full_tools.py`, `test_paper_ideate*.py`, `test_paper_survey*.py`, `test_paper_harvest*.py`, `test_paper_citations.py`, `test_latex_layout.py`, artifact/library repository and report/deepen suites |
 | MCP client (`packages/tofu-mcp`, sole client — `lib/mcp/client/_bridge.py` and `_coerce.py` deleted; `queue_policy.py`, `stdio_environment.py`, `transport.py`, `result_content.py`, `documents.py`, `bridge_relay.py`, `health_probe.py`, `browser_credentials.py`, `client/_install.py`, `client/_vendor.py`, `vendored.py`, `tool_search.py`, `progressive.py`, `connector_guidance.py`, `updates.py`, the registry edition filter) | `packages/tofu-mcp` (rmcp 3.11.0 client; binary `tofu-mcp-host`) | `lib/mcp/rust_host.py` (`RustMCPHost`, `RustMCPBridge`, host-to-binding callbacks; fail-closed `local_bridge()`) | `cargo test` (109); ten `tests/mcp_protocol/test_rust_*.py` suites, and `test_rust_coverage_map.py` proves every surviving (`COVERS`) and retired (`RETIRED_COVERS`, 23 files deleted) `tests/mcp_protocol` oracle file is Rust-backed |
 | Channel stdio host (`packages/tofu-channel-stdio`, sole core-side stdio host — Python `StdioLink` deleted from `lib/channels/protocol/stdio.py`; `_Peer` and `serve` kept) | `packages/tofu-channel-stdio` (std threads; binary `tofu-channel-stdio-link`) | `lib/channels/protocol/rust_stdio.py` (`RustStdioLink`, `link_binary`), fail-closed `stdio.stdio_link` and `AdapterHost.from_stdio` | `cargo test` (32, including a 26-step differential against test-only `_OracleStdioLink`); `tests/channels/conformance/` (`test_conformance.py`, `test_protocol_contract.py`, `test_rust_stdio_link.py`, `test_rust_stdio_selection.py`) all run against Rust `tofu-channel-stdio-link` with zero Python fallback |
 | Conversation-sync leaves (`lib/conversation_sync/`: cursor codec, cancellation envelope, attempt identity, public settings, execution-identity filters/binding, stored Turn-image decoding, incremental `DerivedRows` memo) | `packages/tofu-conversation-sync` (PyO3 abi3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (14); native parity (149); snapshot/turn-image/projection integration (405) |
@@ -3650,3 +3651,78 @@ change the guard under a running shell).
 provider-schema suites (54 passed), and the interruption-receipt suite (18
 unit cases passed before its storage fixture required the compiled
 `tofu-sql-authority` binary, which this checkout does not provide).
+
+## Phase 5 leaf: LLM pure owners (Wave 32)
+
+**Problem.** `packages/tofu-llm` already held the pure wire and stream
+planners, but `lib/llm` still carried live Python duplicates, and several
+Rust ops had no Python caller: non-stream parse/normalize/`<think>` stripping,
+reasoning extraction and tool-call usage; Responses feature gates and full
+chat-history projection; attempt-header merging; callable wire-tool-name
+traversal; payload-capture bounds; and SSE pre-flight fallback/404/cache-probe
+decisions. Those are deterministic planners, not transport.
+
+**Decision.** The Python owners now delegate through the existing
+`tofu-llm-cli` JSON-lines bridge:
+
+| Python owner | Rust op |
+|---|---|
+| `_sse_core.activate_native_orchestration_fallback` | `sse_native_orchestration_fallback` |
+| `_sse_core.activate_subscription_transient_retry` | `sse_subscription_404_retry` |
+| `_sse_core._cache_probe_stable_ttls` | `sse_cache_probe_stable_ttls` |
+| `chat._parse_nonstream_response` + post-processing | `nonstream_parse_and_normalize` |
+| `chat._attempt_headers`, `_sse_core` header merge | `wire_build_attempt_headers` |
+| `request.wire_tool_names` | `wire_tool_names` |
+| `responses_outbound._convert_body_to_responses` gates | `responses_out_feature_gates` |
+| `responses_outbound._messages_to_input` | `responses_out_messages_to_input` |
+| `payload_capture.ProviderPayloadCapture` | `payload_capture_*` handle ops |
+
+Python keeps HTTP/socket/subprocess ownership, credential resolution, the
+exception classes, the sync/async retry and sleep loops, and the settled-row
+memoization in `request.py` and the Responses `convert_tools` row projection.
+`nonstream_parse_and_normalize` returns the bounded error decision; Python still
+raises the shared exception taxonomy from it.
+
+**Alternatives rejected.** *Port settled-row identity and per-row memoization
+to Rust.* Rejected: the bridge returns fresh JSON values, so the copy-on-write,
+one-row-per-settled-message contract (`_convert_tools`, request sealing) would
+be lost; the Python row caches remain the cheaper owner. *Move the per-SSE-line
+diagnostics ring into the daemon.* Rejected: one IPC round trip per line would
+regress the streaming hot path. *Move request sealing and its digests.*
+Rejected: they must reproduce byte-exact Python `json.dumps` output and resume
+over settled rows. *Keep a Python fallback implementation beside each wired
+op.* Rejected: two implementations are two truths; the bridge fails closed.
+
+**Incidental fix.** `@budgeted_nonstream_chat` was attached to
+`_add_nonstream_tool_usage`, which never receives `model_budget_admit`. As a
+result `chat()` opened no `NonStreamBudgetScope`: zero-budget calls reached the
+provider, successful attempts never settled, and finite allowances could be
+overrun. The decorator now sits on `chat`. This fixed the 15 pre-existing
+`tests/llm/test_nonstream_budget.py` failures and
+`test_nonstream_request_receipt.py::test_frame_names_the_budget_adjusted_sent_bytes`.
+
+**Verification.** `cargo test --locked --offline` in `packages/tofu-llm`:
+46 passed, including new non-stream shape/tool-call, Responses feature-gate,
+tool-name-budget, lineage/tool-pairing and cache-probe/fallback unit tests.
+Python: 262 passed across the Responses outbound/replay/tool/image/freeform,
+Responses tool-reuse, non-stream chat, non-stream budget and provider-policy
+suites. The full `tests/llm` sweep (4 workers) ended at **2,922 passed, 75
+failed, 84 errors**; the 16 pre-existing non-stream budget/receipt failures are
+now fixed. Every remaining failing module sampled on `main`'s archive
+(`test_request_robustness`, `test_programmatic_interface_policy`,
+`test_background_lifecycle_wire`, `test_llm_replay_scenarios`,
+`test_untimed_quota_invocation`, `test_reasoning_controls_app_browser`,
+`test_incremental_request_build`, `test_tool_wire_name_budget`,
+`test_no_read_timeout_abort`, `test_request_preparation_purity`,
+`test_openai_gpt56_contract`, `test_invalid_encrypted_turn`,
+`test_upstream_turn_replay`, `test_programmatic_local_backend`,
+`test_stream_interruption_visibility`, `test_slot_adapt_body_idempotent`)
+reproduces the same failures on `main`, so they are pre-existing product or
+fixture drift, not this cutover. `test_sync_stream_socket_cancel` failed only
+under the parallel sweep and passes alone in the lane.
+
+**Remaining.** `stream.py`/`astream.py` keep raw byte iteration, the retry
+sleep/callback loop and transport-exception mapping; `request.py` keeps
+settled-row sealing and byte-exact digests; `llm_errors.py` keeps the exception
+classes; `request_repair.py` keeps config-file persistence and locks;
+`diagnostics.py` keeps the per-line ring in Python for hot-path locality.

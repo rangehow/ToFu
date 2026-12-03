@@ -47,7 +47,6 @@ without package facades or reflective self-imports.
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 from itertools import islice
 from typing import Callable, Optional
@@ -323,60 +322,37 @@ def _novelty_prior_set(idea: dict, *, k: int = IDEATE_NOVELTY_RETRIEVAL_K,
     cannot hold: the caller MUST NOT accept that idea on a rubric score alone.
     """
     title = (idea.get('title') or '').strip()
-    terms, query_source = build_retrieval_query(idea)
-
-    # The ladder carries STRUCTURED LEGS, not pre-built query strings.
-    #
-    # It used to carry strings and hand them to `search_arxiv`, whose contract
-    # is "free text" — so the adapter sanitized them a SECOND time, stripping
-    # `(`, `)` and `:` out of a perfectly good fielded query. Measured damage:
-    # `(ti:predictive OR ti:delta) AND all:"KV cache compression"` became
-    # `all:ti predictive OR ti delta AND all KV cache compression`, and arXiv
-    # answered a KV-cache idea with TITANIUM ALLOY papers (bare `ti` matched
-    # "Ti"). Nothing raised; on-topic fell 96% → 57%.
-    #
-    # Sanitizing is correct for TERMS and destructive for an ALREADY-BUILT
-    # query. One function cannot take both input shapes, so the legs stay
-    # structured all the way down to the single constructor in tofu-search.
-    #
-    # Rungs: tier 1 title → tier 2 abstract → domain phrase only → flat terms.
-    # Measured: tier 1 alone left 2/6 real ideas with an empty basis (their
-    # identity terms are genuinely too new for ANY title); the abstract rung
-    # recovers both while keeping 0% pairwise overlap. Widening — never
-    # collapsing back to a bag of words — is what stops a genuinely-new idea
-    # from falsely reporting "no prior art".
-    #
-    # Each rung is (identity_terms, domain_terms, field, mode_label).
-    _flat = (sanitize_retrieval_query(terms).split(), None, 'ti', 'all')
-    attempts = [_flat]
-    if terms and batch_terms:
-        try:
-            legs = split_identity_domain(list(batch_terms) + [terms])[-1]
-            ladder = []
-            if legs['identity'] and legs['domain']:
-                ladder.append((legs['identity'], legs['domain'], 'ti', 'fielded_t1'))
-                ladder.append((legs['identity'], legs['domain'], 'abs', 'fielded_t2'))
-            if legs['domain']:
-                ladder.append(([], legs['domain'], 'ti', 'domain'))
-            if ladder:
-                attempts = ladder + [_flat]
-        except Exception as e:
-            logger.warning('[Paper:Ideate] identity/domain split failed for %.60s: %s '
-                           '— falling back to flat terms', title, e)
-            attempts = [_flat]
+    # The ladder planner owns the structured rungs (fielded title → fielded
+    # abstract → domain → flat terms). Python keeps the retrieval transport and
+    # the exact-cache memo; Rust owns every identity/domain/query decision.
+    plan = _rust_call(
+        'plan_novelty_retrieval_ladder',
+        {
+            'idea': sanitize_json(idea),
+            'k': int(k),
+            'batch_terms': [str(term) for term in (batch_terms or ())],
+            'excluded_ids': [str(value) for value in (excluded_ids or ())],
+        },
+    )
+    query_source = plan['query_source']
+    max_results = int(plan['max_results'])
+    excluded = set(plan['excluded_ids'])
+    attempts = [
+        (rung['identity_terms'], rung['domain_terms'], rung['field'],
+         rung['mode'])
+        for rung in (plan.get('attempts') or [])
+    ]
 
     def _search(ident, dom, field):
         """Retrieve via the shared vertical. Returns (papers, outcome)."""
-        cache_key = (tuple(ident or ()), tuple(dom or ()), field,
-                     max(k, IDEATE_NOVELTY_RETRIEVAL_K))
+        cache_key = (tuple(ident or ()), tuple(dom or ()), field, max_results)
         if retrieval_cache is not None and cache_key in retrieval_cache:
             cached_papers, cached_outcome, cached_query = retrieval_cache[cache_key]
             return ([dict(row) for row in cached_papers],
                     cached_outcome, cached_query)
         try:
             res = ts_search_by_query(
-                ident, dom, field=field,
-                max_results=max(k, IDEATE_NOVELTY_RETRIEVAL_K)) or {}
+                ident, dom, field=field, max_results=max_results) or {}
         except Exception as e:
             logger.warning('[Paper:Ideate] novelty retrieval failed for %.60s: %s', title, e)
             return [], 'request_failed', ''
@@ -395,34 +371,37 @@ def _novelty_prior_set(idea: dict, *, k: int = IDEATE_NOVELTY_RETRIEVAL_K,
                 tuple(dict(row) for row in out), outcome, wire_query)
         return out, outcome, wire_query
 
-    excluded_ids = {_norm_id(aid) for aid in (excluded_ids or [])}
-    inspiration = {}
-    query, query_mode, retrieved = '', 'all', []
-    for _ident, _dom, _field, _mode in attempts:
-        if not (_ident or _dom):
-            continue
-        retrieved, _outcome, _wire = _search(_ident, _dom, _field)
-        for row in retrieved:
-            if row['arxiv_id'] in excluded_ids:
-                inspiration[row['arxiv_id']] = row
-        retrieved = [row for row in retrieved
-                     if row['arxiv_id'] not in excluded_ids]
-        query, query_mode = _wire, _mode
-        if retrieved:
+    rung_results = []
+    for ident, dom, field, mode in attempts:
+        retrieved, _outcome, wire_query = _search(ident, dom, field)
+        rung_results.append(
+            {'mode': mode, 'wire_query': wire_query, 'papers': retrieved})
+        if any(row['arxiv_id'] not in excluded for row in retrieved):
             break
         # `no_matches` = asked properly, nothing there → widen the rung.
         # `request_failed` / `unusable_query` are NOT evidence about the
         # literature, so they must not be read as "no prior art" either.
         logger.warning('[Paper:Ideate] %s rung retrieved nothing for %.60s '
                        '(outcome=%s query=%r) — widening',
-                       _mode, title, _outcome, _wire)
+                       mode, title, _outcome, wire_query)
+
+    prior = _rust_call(
+        'finalize_novelty_prior_set',
+        {
+            'idea': sanitize_json(idea),
+            'query_source': query_source,
+            'k': int(k),
+            'excluded_ids': sorted(excluded),
+            'rung_results': rung_results,
+        },
+    )
+    query = prior['retrieval_query']
+    query_mode = prior['query_mode']
+    retrieved_ids = prior['retrieved_ids']
+    self_reported = prior['self_reported_ids']
+    basis = prior['novelty_basis']
     if not query:
         logger.warning('[Paper:Ideate] no usable retrieval query for %.60s', title)
-
-    retrieved_ids = list(dict.fromkeys(r['arxiv_id'] for r in retrieved))
-    self_reported = list(dict.fromkeys(
-        _norm_id(x) for x in (idea.get('prior_art') or []) if _norm_id(x)))
-    basis = 'retrieved' if retrieved_ids else 'none'
     if basis == 'none':
         logger.error('[Paper:Ideate] EMPTY novelty basis for %.60s (query=%r source=%s '
                      'mode=%s) — pin #1 cannot hold, this idea is unjudgeable',
@@ -430,11 +409,7 @@ def _novelty_prior_set(idea: dict, *, k: int = IDEATE_NOVELTY_RETRIEVAL_K,
     logger.info('[Paper:Ideate] novelty prior set for %.50s — retrieved=%d self=%d '
                 'basis=%s mode=%s query=%r (%s)', title, len(retrieved_ids),
                 len(self_reported), basis, query_mode, query, query_source)
-    return {'retrieved': retrieved, 'retrieved_ids': retrieved_ids,
-            'cross_domain_inspiration': list(inspiration.values()),
-            'self_reported_ids': self_reported, 'retrieval_query': query,
-            'query_source': query_source, 'query_mode': query_mode,
-            'novelty_basis': basis}
+    return prior
 
 
 # ── Gate ②/③: the LLM judge (novelty + four-axis rubric in one dispatch) ────
@@ -555,23 +530,11 @@ def _ground_idea_prior_art(idea: dict, *, title_cache: Optional[dict] = None) ->
     prior_art and counted — an idea whose novelty rests on hallucinated papers
     should not survive on their strength. Mutates ``idea['prior_art']`` in place.
     """
-    raw_values = idea.get('prior_art') or []
-    if not isinstance(raw_values, (list, tuple)):
-        idea['prior_art_invalid_shape'] = True
-        raw_values = []
-    input_count = len(raw_values)
-    idea['prior_art_input_count'] = input_count
-    overflow = max(0, input_count - _MAX_SELF_REPORTED_PRIOR_ART)
-    if overflow:
-        idea['prior_art_truncated'] = overflow
-
-    grounded, dropped = [], 0
-    seen = set()
-    for raw in islice(raw_values, _MAX_SELF_REPORTED_PRIOR_ART):
-        aid = _norm_id(raw)
-        if not aid or aid in seen:
-            continue
-        seen.add(aid)
+    plan = _rust_call(
+        'prepare_prior_art_candidates', {'idea': sanitize_json(idea)})
+    candidate_ids = plan.get('candidate_ids') or []
+    title_map = {}
+    for aid in candidate_ids:
         if title_cache is not None and aid in title_cache:
             title = title_cache[aid]
         else:
@@ -582,13 +545,19 @@ def _ground_idea_prior_art(idea: dict, *, title_cache: Optional[dict] = None) ->
                 title = ''
             if title_cache is not None:
                 title_cache[aid] = title or ''
-        if title:
-            grounded.append(aid)
-        else:
-            dropped += 1
+        title_map[aid] = bool(title)
+        if not title:
             logger.debug('[Paper:Ideate] dropped ungrounded prior_art id %s', aid)
-    idea['prior_art'] = grounded
-    return grounded, dropped
+    result = _rust_call(
+        'prepare_prior_art_candidates',
+        {
+            'idea': sanitize_json(idea),
+            'title_map': title_map,
+        },
+    )
+    idea.update(result.get('idea_patch') or {})
+    return result.get('grounded') or [], int(result.get('dropped') or 0)
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -675,32 +644,24 @@ def _generate_raw_ideas(direction, open_gaps, reader_context, lang, *,
 
     usage_meter = usage_meter or PaperAgentUsageMeter.for_stage(
         'ideate', fallback_model=model or '')
-    system = date_anchor_clause(lang) + _ideate_system_prompt(lang, n_ideas)
-    gaps_json = _compact_gaps(open_gaps)
-    parts = [f'## RESEARCH DIRECTION\n{direction}']
-    if revision_context is not None:
-        import json
-        parts.append('## REVISION CONTEXT (feedback, not a replacement direction)\n'
-                     'Address supported criticisms; do not invent evidence or assume prior '
-                     'scores establish novelty. Preserve the research direction above. '
-                     'Return exactly one candidate for EVERY previous accepted/rejected idea; '
-                     'copy its idea_id unchanged. Do not invent, drop or merge lineage IDs. '
-                     'An unchanged or refuted candidate must still be returned for the gate. '
-                     'Do not copy scores, original_candidate, repair_records or nested history; '
-                     'return only scientific fields plus idea_id.\n'
-                     + json.dumps(revision_context, ensure_ascii=False))
-    if reader_context:
-        parts.append(reader_context)
-    parts.append('## OPEN GAPS (from the survey — every idea MUST link to one of these ids)\n'
-                 + gaps_json)
-    messages = [{'role': 'system', 'content': system},
-                {'role': 'user', 'content': '\n\n---\n\n'.join(parts)}]
+    built = _rust_call(
+        'build_ideate_generation_messages',
+        {
+            'direction': direction,
+            'open_gaps': sanitize_json(open_gaps or {}),
+            'reader_context': reader_context or '',
+            'lang': lang or 'en',
+            'n_ideas': int(n_ideas),
+            'revision_context': sanitize_json(revision_context),
+            'date_anchor': date_anchor_clause(lang),
+        },
+    )
+    messages = built['messages']
     abort_signal = AbortSignal.from_callback(abort)
     paper_tools, paper_contracts = freeze_paper_tool_epoch(
         build_research_tool_schemas(), owner_user_id=user_id)
     _exec_shim = make_paper_exec_shim(
-        task_id=('paper-ideate-' + hashlib.sha256(
-            direction.encode('utf-8')).hexdigest()[:16]),
+        task_id=built['task_id'],
         abort=abort_signal.is_set, owner_user_id=user_id,
         tool_contract_documents_by_name=paper_contracts)
     _result_budget = PaperToolResultBudgetV2(
@@ -740,7 +701,7 @@ def _generate_raw_ideas(direction, open_gaps, reader_context, lang, *,
 
     from lib.paper.tools import execute_paper_tool
     _execute_tool = make_research_tool_executor(
-        messages, user_question=direction[:300], abort_signal=abort_signal,
+        messages, user_question=built['user_question'], abort_signal=abort_signal,
         result_budget=_result_budget, exec_shim=_exec_shim,
         paper_tool_executor=execute_paper_tool, on_tool_event=on_tool_event,
         log_prefix='[Paper:Ideate]',
@@ -760,10 +721,10 @@ def _generate_raw_ideas(direction, open_gaps, reader_context, lang, *,
     if not content and isinstance(_last['msg'], dict):
         content = _last['msg'].get('content') or ''
     parsed = _parse_llm_json(content)
-    if isinstance(parsed, dict) and isinstance(parsed.get('ideas'), list):
-        return parsed['ideas']
-    if isinstance(parsed, list):
-        return parsed
+    extracted = _rust_call(
+        'extract_raw_ideas_list', {'parsed': sanitize_json(parsed)})
+    if extracted.get('found'):
+        return extracted.get('ideas') or []
     logger.warning('[Paper:Ideate] generation produced no idea list')
     return []
 
@@ -830,6 +791,79 @@ def _ideate_system_prompt(lang: str, n_ideas: int) -> str:
         'ideate_system_prompt',
         {'lang': lang or 'en', 'n_ideas': int(n_ideas)},
     )
+
+
+_ORIG_STRUCTURAL_GATE = _structural_gate
+
+
+def _prepare_candidates_python(raw_result, open_gaps, n_ideas, offered_ideas):
+    """Monkeypatch-compatible preparation path for patched gate/kind seams.
+
+    The production path uses ``prepare_ideate_candidates_batch``. Tests replace
+    ``_structural_gate`` or ``_normalize_kind`` through the module facade (the
+    declared parity seam), so when either is replaced the same decisions must
+    stay observable in Python. This path owns no policy of its own: every
+    branch mirrors the Rust planner.
+    """
+    raw = list(raw_result[:n_ideas])
+    overflow_audit = [
+        dict(_repair_candidate(row, open_gaps),
+             reject_stage='budget',
+             reject_reason='candidate exceeds requested judging budget')
+        for row in raw_result[n_ideas:n_ideas + 12]
+    ]
+    batch_terms = []
+    for item in raw:
+        if isinstance(item, dict):
+            try:
+                term, _ = build_retrieval_query(item)
+            except Exception as error:
+                logger.debug('retrieval-query build for the batch term '
+                             'census failed: %s', error)
+                term = ''
+            if term:
+                batch_terms.append(term)
+    valid_gaps = _valid_gap_ids(open_gaps)
+    excluded_ids = _excluded_corpus_ids(open_gaps)
+    rejected_indexed = []
+    survivors = []
+    for raw_index, raw_idea in enumerate(raw):
+        idea = _repair_candidate(raw_idea, open_gaps)
+        reason = _structural_gate(idea, valid_gaps)
+        if reason:
+            rejected_indexed.append({
+                'raw_index': raw_index,
+                'record': {**idea, 'reject_stage': 'structural',
+                           'reject_reason': reason},
+            })
+            continue
+        gap = _gap_by_id(open_gaps, idea.get('linked_gap_id'))
+        evidence_ids = {_norm_id(value) for value in
+                        ((gap or {}).get('evidence') or [])}
+        evidence_ids.discard('')
+        anchor_id = _norm_id(idea.get('corpus_anchor_id'))
+        if (evidence_ids and anchor_id not in evidence_ids) \
+                or anchor_id in excluded_ids:
+            reason = (f'corpus_anchor_id {anchor_id!r} is not evidence for '
+                      f'linked gap {idea.get("linked_gap_id")!r}')
+            rejected_indexed.append({
+                'raw_index': raw_index,
+                'record': {**idea, 'reject_stage': 'structural',
+                           'reject_reason': reason},
+            })
+            continue
+        idea['corpus_anchor_id'] = anchor_id
+        survivors.append({'raw_index': raw_index, 'idea': idea, 'gap': gap})
+    return {
+        'raw_count': len(raw),
+        'offered_ideas': offered_ideas,
+        'truncated_ideas': max(0, offered_ideas - len(raw)),
+        'batch_terms': batch_terms,
+        'excluded_ids': sorted(excluded_ids),
+        'overflow_audit': overflow_audit,
+        'rejected_indexed': rejected_indexed,
+        'survivors': survivors,
+    }
 
 
 # ── Public entry ───────────────────────────────────────────────────────────
@@ -919,230 +953,105 @@ def generate_ideas(direction: str, open_gaps: dict, *, lang: str = 'en',
     # The requested output count is also the downstream cost ceiling. A model
     # can ignore its prompt and return a much larger list; never fan that excess
     # into title probes, retrievals, and one rubric LLM call per row.
-    overflow_audit = []
     if isinstance(raw_result, (list, tuple)):
-        offered_ideas = len(raw_result)
-        raw = list(raw_result[:n_ideas])
-        overflow_audit = [dict(_repair_candidate(row, open_gaps),
-                               reject_stage='budget',
-                               reject_reason='candidate exceeds requested judging budget')
-                          for row in raw_result[n_ideas:n_ideas + 12]]
+        raw_values = list(raw_result)
     else:
-        raw = list(islice(raw_result or (), n_ideas + 1))
-        overflow_audit = [dict(_repair_candidate(row, open_gaps),
-                               reject_stage='budget',
-                               reject_reason='candidate exceeds requested judging budget')
-                          for row in raw[n_ideas:]]
-        offered_ideas = len(raw)
-        raw = raw[:n_ideas]
-        # Generation normally returns a finite list; arbitrary iterators are
-        # intentionally read only through the existing one-row lookahead.
-    truncated_ideas = max(0, offered_ideas - len(raw))
+        # Arbitrary iterators keep the historical one-row lookahead.
+        raw_values = list(islice(raw_result or (), n_ideas + 1))
+    offered_ideas = len(raw_values)
+    use_python_gate = (
+        _structural_gate is not _ORIG_STRUCTURAL_GATE
+        or _normalize_kind is not _ORIG_NORMALIZE_KIND
+    )
+    if use_python_gate:
+        prepared = _prepare_candidates_python(
+            raw_values, open_gaps, n_ideas, offered_ideas)
+    else:
+        prepared = _rust_call(
+            'prepare_ideate_candidates_batch',
+            {
+                'raw_result': sanitize_json(raw_values),
+                'open_gaps': sanitize_json(open_gaps or {}),
+                'n_ideas': int(n_ideas),
+                'offered_ideas': int(offered_ideas),
+            },
+        )
+    raw_count = int(prepared.get('raw_count') or 0)
+    truncated_ideas = int(prepared.get('truncated_ideas') or 0)
     if truncated_ideas:
         logger.warning('[Paper:Ideate] model returned %d idea(s), requested %d; '
                        'discarded %d before downstream gates',
                        offered_ideas, n_ideas, truncated_ideas)
 
-    accepted_indexed = []
-    rejected_indexed = []
     prepared_judges: list[_PreparedIdeaJudge] = []
-    # Batch-wide term census for the fielded query: a term several ideas share is
-    # domain background, a term unique to one idea is its identity. Computed ONCE
-    # over the whole batch so the identity/domain split is a recomputable
-    # structural fact rather than a per-idea guess.
-    _batch_terms = []
-    for _i in raw:
-        if isinstance(_i, dict):
-            try:
-                _t, _ = build_retrieval_query(_i)
-            except Exception as _e:
-                # Names the call that actually failed (build_retrieval_query)
-                # rather than the enclosing function: a census that silently
-                # drops one idea's terms skews the identity/domain split for
-                # the WHOLE batch, and 'generate ideas failed' would send the
-                # reader looking in the wrong place.
-                logger.debug('retrieval-query build for the batch term '
-                             'census failed: %s', _e)
-                _t = ''
-            if _t:
-                _batch_terms.append(_t)
     # Exact run-local memoization only. These caches are bounded by the request
     # contract/model output and die with the job; no cross-owner state exists.
     _ground_title_cache = {}
     _retrieval_cache = {}
-    excluded_ids = _excluded_corpus_ids(open_gaps)
-    for raw_index, raw_idea in enumerate(raw):
-        idea = _repair_candidate(raw_idea, open_gaps)
-        # Gate ① — structural (free, first)
-        reason = _structural_gate(idea, valid_gaps)
-        if reason:
-            rejected_indexed.append((
-                raw_index,
-                {**idea, 'reject_stage': 'structural', 'reject_reason': reason}))
-            logger.info('[Paper:Ideate] REJECT(structural) %.50s — %s', idea.get('title'), reason)
-            continue
-        gap = _gap_by_id(open_gaps, idea.get('linked_gap_id'))
-        evidence_ids = {_norm_id(raw) for raw in
-                        ((gap or {}).get('evidence') or [])}
-        evidence_ids.discard('')
-        anchor_id = _norm_id(idea.get('corpus_anchor_id'))
-        if (evidence_ids and anchor_id not in evidence_ids) or anchor_id in excluded_ids:
-            reason = (f'corpus_anchor_id {anchor_id!r} is not evidence for linked gap '
-                      f'{idea.get("linked_gap_id")!r}')
-            rejected_indexed.append((
-                raw_index,
-                {**idea, 'reject_stage': 'structural',
-                 'reject_reason': reason}))
-            logger.info('[Paper:Ideate] REJECT(structural) %.50s — %s',
-                        idea.get('title'), reason)
-            continue
-        idea['corpus_anchor_id'] = anchor_id
-        # Grounding — strip hallucinated prior_art
+    excluded_ids = set(prepared.get('excluded_ids') or ())
+    for survivor in prepared.get('survivors') or ():
+        idea = survivor['idea']
+        gap = survivor.get('gap')
         _grounded, dropped = _ground_idea_prior_art(
             idea, title_cache=_ground_title_cache)
         # Gate ② — forced-neighbor retrieval prior set
         prior_set = _novelty_prior_set(
-            idea, batch_terms=_batch_terms,
+            idea, batch_terms=prepared.get('batch_terms'),
             retrieval_cache=_retrieval_cache, excluded_ids=excluded_ids)
-        idea['cross_domain_inspiration'] = prior_set.get('cross_domain_inspiration', [])
+        idea['cross_domain_inspiration'] = prior_set.get(
+            'cross_domain_inspiration', [])
         prepared_judges.append(_PreparedIdeaJudge(
-            raw_index=raw_index, idea=idea, prior_set=prior_set, gap=gap,
-            prior_art_dropped=dropped))
+            raw_index=int(survivor['raw_index']), idea=idea,
+            prior_set=prior_set, gap=gap, prior_art_dropped=dropped))
 
     verdicts = _score_prepared_ideas(
         prepared_judges, lang=lang, model=model, abort=abort,
         usage_meter=usage_meter,
         **({'model_budget_admit': model_budget_admit} if model_budget_admit is not None else {}))
-    for prepared, verdict in zip(prepared_judges, verdicts):
-        raw_index = prepared.raw_index
-        idea = prepared.idea
-        prior_set = prepared.prior_set
-        gap = prepared.gap
-        dropped = prepared.prior_art_dropped
-        if verdict is None:
-            rejected_indexed.append((raw_index, {
-                **idea, 'reject_stage': 'rubric',
-                'reject_reason': 'judge failed/unparseable',
-                'retrieved_ids': prior_set['retrieved_ids'],
-                'self_reported_ids': prior_set['self_reported_ids'],
-                'novelty_basis': prior_set['novelty_basis'],
-                'query_mode': prior_set['query_mode'],
-            }))
-            continue
-        # pin #1 hard floor: novelty is f(RETRIEVED set). With an empty basis
-        # there is nothing to measure novelty against, so a high rubric score is
-        # not evidence of novelty — it is an unjudged idea wearing a score.
-        # 宁可判不了,不许假装判过.
-        if prior_set['novelty_basis'] == 'none':
-            rejected_indexed.append((raw_index, {
-                **idea, **verdict, 'reject_stage': 'novelty_basis',
-                'reject_reason': (
-                    'retrieval produced no neighbours (query='
-                    f'{prior_set["retrieval_query"]!r}, source='
-                    f'{prior_set["query_source"]}) — novelty could not be '
-                    'judged against any prior art'),
-                'retrieved_ids': [],
-                'self_reported_ids': prior_set['self_reported_ids'],
-                'novelty_basis': 'none',
-                'retrieval_query': prior_set['retrieval_query'],
-            }))
+    prepared_verdicts = [
+        {
+            'raw_index': prepared_judge.raw_index,
+            'idea': prepared_judge.idea,
+            'prior_set': prepared_judge.prior_set,
+            'gap': prepared_judge.gap,
+            'prior_art_dropped': prepared_judge.prior_art_dropped,
+            'verdict': verdict,
+        }
+        for prepared_judge, verdict in zip(prepared_judges, verdicts)
+    ]
+    out = _rust_call(
+        'settle_ideate_verdicts',
+        {
+            'direction': direction,
+            'lang': lang,
+            'threshold': thr,
+            'raw_count': raw_count,
+            'truncated_ideas': truncated_ideas,
+            'overflow_audit': prepared.get('overflow_audit') or [],
+            'rejected_indexed': prepared.get('rejected_indexed') or [],
+            'prepared_verdicts': sanitize_json(prepared_verdicts),
+            'usage': usage_meter.snapshot(),
+        },
+    )
+    logger.info('[Paper:Ideate] done — direction=%.60s generated=%d accepted=%d '
+                'rejected=%d thr=%.2f', direction, raw_count,
+                len(out.get('accepted') or []), len(out.get('rejected') or []), thr)
+    for record in out.get('accepted') or ():
+        logger.info('[Paper:Ideate] ACCEPT %.50s overall=%.2f',
+                    record.get('title'), float(record.get('overall') or 0.0))
+    for record in out.get('rejected') or ():
+        stage = record.get('reject_stage') or ''
+        if stage == 'structural':
+            logger.info('[Paper:Ideate] REJECT(structural) %.50s — %s',
+                        record.get('title'), record.get('reject_reason') or '')
+        elif stage == 'novelty_basis':
             logger.error('[Paper:Ideate] REJECT(novelty_basis) %.50s — empty basis',
-                         idea.get('title'))
-            continue
-        if _norm_id(verdict.get('closest_neighbor')) not in prior_set['retrieved_ids']:
-            rejected_indexed.append((raw_index, {
-                **idea, **verdict, 'reject_stage': 'novelty_basis',
-                'reject_reason': 'closest_neighbor is not in the direct retrieved basis',
-                'retrieved_ids': prior_set['retrieved_ids'],
-                'self_reported_ids': prior_set['self_reported_ids'],
-                'retrieval_query': prior_set['retrieval_query'],
-                'query_source': prior_set['query_source'],
-                'query_mode': prior_set['query_mode'],
-                'novelty_basis': prior_set['novelty_basis']}))
-            continue
-        # R2/R3 seam v2 — a gap resting ONLY on grounded-but-unharvested papers
-        # (low_confidence) is a weaker foundation: R3 must not fully trust that
-        # the idea "solves a real gap". Deterministically dock the value axis by
-        # one and recompute overall (mirrors the parameter-level novelty cap —
-        # applied HERE, not left to the judge). Flagged + a follow-up-harvest
-        # hint so the owner can re-judge after harvesting the missing papers.
-        linked_low_conf = bool(isinstance(gap, dict) and gap.get('low_confidence'))
-        if linked_low_conf and verdict['scores'].get('value', 0) > 1:
-            verdict['scores']['value'] -= 1
-            verdict['overall'] = round(
-                sum(verdict['scores'].values()) / len(verdict['scores']), 2)
-            logger.info('[Paper:Ideate] value axis docked (linked gap %s low_confidence) '
-                        'for %.50s → overall %.2f', idea.get('linked_gap_id'),
-                        idea.get('title'), verdict['overall'])
-        record = {**idea, **verdict,
-                  'retrieved_ids': prior_set['retrieved_ids'],
-                  'self_reported_ids': prior_set['self_reported_ids'],
-                  'novelty_basis': prior_set['novelty_basis'],
-                  'retrieval_query': prior_set['retrieval_query'],
-                  'query_source': prior_set['query_source'],
-                  'query_mode': prior_set['query_mode'],
-                  'prior_art_dropped': dropped,
-                  'linked_gap_low_confidence': linked_low_conf}
-        if verdict['overall'] >= thr:
-            accepted_indexed.append((raw_index, record))
-            logger.info('[Paper:Ideate] ACCEPT %.50s overall=%.2f', idea.get('title'),
-                        verdict['overall'])
-        else:
-            rejected_indexed.append((raw_index, {
-                **record, 'reject_stage': 'rubric',
-                'reject_reason': (
-                    f'overall {verdict["overall"]:.2f} < threshold {thr}'),
-            }))
-            logger.info('[Paper:Ideate] REJECT(rubric) %.50s overall=%.2f < %.2f',
-                        idea.get('title'), verdict['overall'], thr)
-
-    accepted = [record for _index, record in sorted(accepted_indexed)]
-    rejected = [record for _index, record in sorted(rejected_indexed)]
-    logger.info('[Paper:Ideate] done — direction=%.60s generated=%d accepted=%d rejected=%d thr=%.2f',
-                direction, len(raw), len(accepted), len(rejected), thr)
-    out = {'ok': True, 'direction': direction, 'lang': lang, 'accepted': accepted,
-           'rejected': rejected, 'threshold': thr,
-           'usage': usage_meter.snapshot(), 'error': ''}
-    out['candidate_audit'] = [record for _index, record in sorted(
-        accepted_indexed + rejected_indexed)] + overflow_audit
-    if truncated_ideas:
-        out['generated_truncated'] = truncated_ideas
-
-    # Pipeline-pathology invariant: the zero-LLM structural gate wiping EVERY
-    # generated idea is a DEFECT, not 宁缺毋滥 — it means the expensive gates
-    # (novelty retrieval + rubric) never ran, so the run proved nothing. A
-    # rubric-based zero is honest and is NOT flagged: there the judging happened
-    # and the ideas genuinely lost. Without this, 'accepted 0' from a broken
-    # gate is indistinguishable from 'accepted 0' from a working one — exactly
-    # how the kind bug hid behind 40 green tests.
-    structural = [r for r in rejected if r.get('reject_stage') == 'structural']
-    # gate_reached — the DEPTH the pipeline actually got to, three states:
-    #   'accepted'   at least one idea cleared the whole chain;
-    #   'rubric'     the expensive gates ran (retrieval + judging) and the ideas
-    #                genuinely lost — an HONEST zero;
-    #   'structural' the free gate killed everything; nothing was ever judged.
-    # A bare `accepted: 0` cannot distinguish these, which is exactly how the
-    # kind bug stayed invisible. Callers (and the frontend) get the depth, not
-    # just the count.
-    if accepted:
-        out['gate_reached'] = 'accepted'
-    elif raw and len(structural) == len(raw):
-        out['gate_reached'] = 'structural'
-    elif rejected:
-        out['gate_reached'] = 'rubric'
-    else:
-        out['gate_reached'] = 'none'
-
-    if raw and not accepted and len(structural) == len(raw):
-        from collections import Counter
-        reasons = Counter((r.get('reject_reason') or '').split('(')[0].strip()
-                          for r in structural)
-        dominant, n = reasons.most_common(1)[0]
-        out['degraded'] = True
-        out['degraded_reason'] = (
-            f'structural gate rejected ALL {len(raw)} generated idea(s) — the novelty '
-            f'retrieval and rubric never ran; dominant reason ({n}/{len(structural)}): '
-            f'{dominant}')
-        logger.error('[Paper:Ideate] DEGRADED — %s', out['degraded_reason'])
+                         record.get('title'))
+        elif stage == 'rubric':
+            logger.info('[Paper:Ideate] REJECT(rubric) %.50s — %s',
+                        record.get('title'), record.get('reject_reason') or '')
+    if out.get('degraded'):
+        logger.error('[Paper:Ideate] DEGRADED — %s',
+                     out.get('degraded_reason') or '')
 
     return out

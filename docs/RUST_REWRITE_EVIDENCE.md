@@ -12,9 +12,10 @@ sole lifecycle manager and the Python supervisor daemon (`supervisor.py` HTTP
 server + `server_manager.LifecycleManager`) has been retired and deleted; see
 [Phase 2 progress](#phase-2-progress-manager-and-lifecycle).
 [Phase 3a](#phase-3a-rust-storagev2-client), the Rust storage.v2 client, is
-implemented and differentially verified but not yet wired in; two Phase 5
-leaf owners, the MCP client and the channel stdio host, have complete
-parity-tested ports, also not yet wired in
+implemented, differentially verified and wired into the Python boundary
+through a PyO3 extension (2026-12-03); two Phase 5 leaf owners, the MCP client
+and the channel stdio host, have complete parity-tested ports, also not yet
+wired in
 ([Phase 5 progress](#phase-5-progress-leaf-owners)). The independent Phase 5
 leaf [tofu-search](#phase-5-leaf-tofu-search) has its first two steps in
 (native text kernels; URL, authority, citation and HTML-extraction layers); on
@@ -789,19 +790,20 @@ still carry the Python copies of the metadata (validated, not deleted; they go
 with their owners in Phases 1–5), and no CPU-sized pool was introduced
 anywhere (open question under "Async runtime").
 
-**Phase 3a (Rust storage.v2 client): implemented 2026-11-18, not yet wired
-in.** The owner's model-routing keys are now read in Rust (read-only port)
-and `command()` fails closed without a redactor.
+**Phase 3a (Rust storage.v2 client): implemented 2026-11-18, wired into the
+Python boundary 2026-12-03.** The owner's model-routing keys are read in Rust
+(read-only port) and the Rust `command()` fails closed without a redactor.
 `packages/tofu-storage-client` is the one client for P1c/P1d, P4 and P5;
 coverage, differential evidence and decisions are in
 [Phase 3a: Rust storage.v2 client](#phase-3a-rust-storagev2-client). The pure
 retry/deadline decision tables from `lib/storage/retry.py` and
-`lib/storage/deadline_policy.py` now have a Rust implementation in
+`lib/storage/deadline_policy.py` have a Rust implementation in
 `packages/tofu-storage-client/src/policy.rs`, with the `tofu-storage-policy`
 oracle driver and `tests/storage/test_storage_policy_native_parity.py`
 (47 fixture cases across classic attempts, transient retry, v2 growth/replay
-and observed-service deadlines). Python remains the caller and the authority;
-there is no binding, selector, or live traffic change.
+and observed-service deadlines). `lib/storage/v2_client.py` is now a thin
+facade over the compiled extension; it keeps the Python owners listed in
+"Python boundary" below and no transport, pool or replay loop.
 
 **Phase 3b (Rust SQL authority): candidate evidence only; not on this tree.**
 The SQL `storage.v1` supervisor and online maintenance still launch the
@@ -2830,8 +2832,9 @@ taxonomy). They are embedded at compile time, so a contract edit rebuilds the
 crate. `contract_tests` and `test_rust_contract_projection_matches_python`
 check these values against the Python projections and the catalog.
 
-Verification: `cargo test` (30 cases, including a scripted peer for replay,
-streaming, pipelining, health, recovery and cancellation),
+Verification: `cargo test --locked --offline --features python` (58 lib cases,
+20 scripted-peer client cases, 5 policy cases, including replay, streaming,
+pipelining, health, recovery, cold-Hello cancellation and codec containment),
 `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`.
 `tests/storage/test_storage_v2_rust_client_differential.py` runs one recorded
 corpus through both clients. Each client gets its own real `tofu-db serve` in
@@ -2860,6 +2863,72 @@ matches:
 
 Two values are normalized: commit wall clocks (`*_at_ms`) and the watch
 epoch, because each authority has its own.
+
+### Python boundary (PyO3, 2026-12-03)
+
+**Problem.** `lib/storage/v2_client.py` still held a second transport, pool and
+replay loop after the Rust client was verified, so two clients could drift and
+the production path paid Python socket plumbing.
+
+**Decision.** `packages/tofu-storage-client` builds an abi3 extension
+(`python` feature, `src/python.rs`) registered with
+`scripts/build_native_extensions.py`. `lib/storage/v2_client.py` resolves it
+through `lib/storage/_v2_native.py` and fails closed with the build command
+when it is absent; there is no Python transport fallback.
+
+The boundary keeps only process-local owners:
+
+- credential redaction (`lib/tool_results/credential_redaction.py`) runs
+  before dispatch; the extension's `command` entry accepts the already-redacted
+  payload while the Rust-only `StorageV2Client::command` still refuses one
+  without an installed `WriteRedactor`;
+- committed-event publication and wake hints (`lib/storage/commit_events.py`)
+  run from the `StorageObserver` callback; a publication failure is re-raised
+  after the RPC returns because the command already committed;
+- metrics/logging/slow-wait presentation (`lib/observability`,
+  `lib/storage/deadline_policy.py`, `lib/storage/retry.py`);
+- readiness formatting (`eventBatchComposition`) and the frame-admission port
+  the resource controller binds (the Rust transport has its own response
+  bounds; the process budget stays exposed);
+- the asyncio guard: a call on an event-loop thread passes
+  `wait_for_authority=false`, keeping its attempt bound;
+- finite-number admission (`validate_finite_json_numbers`) and the stable
+  `StorageError` mapping.
+
+Callbacks are narrow: `set_observer` receives the Python observer,
+`bind_runtime_recovery` receives the supervisor resolver, and
+`PyCancellation` wraps the Rust token. The supervisor-owned embedded engine is
+the one remaining transport adapter (`lib/storage/v2_embedded_client.py`): its
+`request`/`request_many` return daemon-shaped envelopes to the same Rust pool
+and replay loop, while commit watches and checkpoint control stay on the
+runtime handle because they are engine FFI primitives, not semantic operations.
+
+**Cancellation and the GIL.** `Cancellation` moved to `src/cancel.rs` and is
+bound during the TCP Hello handshake as well as the exchange, so a supervisor
+Stop releases a peer that accepted TCP but never answered Hello (regression
+test `a_cold_hello_is_cancellable` and the Python cold-watch tests). Every
+blocking native call releases the GIL (`py.detach`), including checkpoint
+capability/control: keeping it made the differential's Python loopback proxy
+unable to forward the probe, which surfaced as a false `database_unavailable`
+(`test_checkpoint_capability_does_not_hold_the_gil_against_a_python_peer`).
+
+**Alternatives considered.** *A JSON-lines child process*: rejected for the
+hot path — every RPC would pay JSON framing and pipe latency, and the
+runtime-recovery callback could not cross without a second protocol. *Keep a
+Python fallback*: rejected because it recreates the duplicate client the
+cutover exists to remove.
+
+**Verification.** `cargo test --locked --offline --features python` (58 lib,
+20 client and 5 policy cases), `cargo clippy --all-targets --features python
+-- -D warnings`, `cargo fmt --check`; the extension is built/installed by
+`scripts/build_native_extensions.py --crates tofu-storage-client` (offline
+cargo build, abi3). Python
+`tests/storage/test_storage_v2_client.py` (public boundary),
+`tests/storage/test_storage_v2_client_native_parity.py` (facade vs raw
+extension on the recorded pre-cutover corpus),
+`tests/storage/test_storage_v2_embedded_client.py`, the policy, recovery,
+pool, congestion, cancellation and error-containment suites, and
+`test_storage_v2_rust_client_differential.py` against real daemons.
 
 ### Write-time redaction stays in `command()`
 
@@ -3030,10 +3099,13 @@ dispatch test. Python:
 
 ### Remaining for this leaf
 
-- The storage.v2 client remains the production Python client; the Rust client
-  is complete and differentially verified (Phase 3a) but is not yet wired
-  through PyO3, so `lib/storage/v2_client.py` still holds its own transport,
-  pool and retry loop.
+- `lib/storage/v2_client.py` is the thin PyO3 boundary over the Rust client.
+  Remaining Python there is deliberate process-local ownership: credential
+  redaction, committed-event publication, metrics/logging, readiness
+  formatting, cancellation-object adaptation and the asyncio guard.
+- `lib/storage/v2_embedded_client.py` keeps the supervisor-owned runtime
+  adapter plus its two engine FFI primitives (commit watch and checkpoint
+  control). It holds no pool or replay loop.
 - `lib/storage/supervisor.py` keeps process spawn/reap, stderr draining,
   embedded-runtime fencing, binary discovery and monitor threads.
 - `lib/storage/admitted_engine.py` still stages and leases engine copies;

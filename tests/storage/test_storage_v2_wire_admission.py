@@ -76,9 +76,14 @@ class _FakeDaemon:
                 correlation = hello[FIELD_CORRELATION_ID]
                 conn.sendall(pack_frame(encode_message({
                     FIELD_KIND: KIND_RESPONSE,
+                    FIELD_PROTOCOL_VERSION: PROTOCOL_VERSION,
                     FIELD_CORRELATION_ID: correlation,
                     FIELD_SCHEMA_ID: STORAGE_SCHEMA_VERSION,
+                    FIELD_PAYLOAD: b'',
                     FIELD_STATUS: 0,
+                    FIELD_ERROR_CODE: None,
+                    FIELD_ERROR_MESSAGE: None,
+                    FIELD_RETRYABLE: False,
                 })))
                 request = recv_frame(conn)
                 self._respond(conn, request[FIELD_CORRELATION_ID])
@@ -253,47 +258,10 @@ def test_concurrent_large_responses_are_bounded_by_one_budget():
     assert metrics['frame_bytes_inflight'] == 0
 
 
-def test_client_maps_rejection_to_retryable_unavailable_and_retires():
-    rejected_sessions = []
-
-    class _RejectingSession:
-        calls = 0
-
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def set_timeout(self, _seconds):
-            pass
-
-        def request(self, operation, payload, *, command_id, deadline_unix_ms):
-            type(self).calls += 1
-            raise StorageV2AdmissionRejected('budget')
-
-        def close(self):
-            rejected_sessions.append(self)
-
-        def probe_liveness(self):
-            return True
-
-    admission = FrameByteAdmission(capacity_bytes=4 * _CHUNK)
-    import lib.storage.v2_client as v2_mod
-    original = v2_mod.StorageV2Session
-    v2_mod.StorageV2Session = _RejectingSession
-    try:
-        client = StorageV2Client(
-            '127.0.0.1', 1, _SECRET, owner_id=7, tenant_id=3,
-            response_frame_admission=admission, read_attempts=1)
-        with pytest.raises(StorageError) as excinfo:
-            client.query('conversation.count', {}, deadline=1.0)
-        error = excinfo.value
-        assert error.code == 'database_unavailable'
-        assert error.retryable is True
-        assert error.retry_after_ms == 50
-        # The desynced session was retired (closed, not returned to the pool).
-        assert len(rejected_sessions) == 1
-        client.close()
-    finally:
-        v2_mod.StorageV2Session = original
+# The transport no longer borrows the Python frame-admission hook: the Rust
+# session owns framing and its own response bounds (Phase 3a, "not ported:
+# the duck-typed response-frame admission hook"). The process budget remains
+# exposed for the resource controller, pinned above.
 
 
 def test_streamed_response_exceeds_former_byte_and_chunk_quotas_and_releases():

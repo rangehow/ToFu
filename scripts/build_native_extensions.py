@@ -4,10 +4,10 @@
 Authority: docs/MONOREPO.md ("Owned artifacts" and "Workspace and verification")
 and .github/workflows/native-python-extensions.yml.
 
-This script owns the single registry of all nine native Python extension crates
+This script owns the single registry of all ten native Python extension crates
 (`tofu-memory`, `tofu-conversation-sync`, `tofu-model-routing`, `tofu-llm-dispatch`,
 `tofu-scheduler`, `tofu-turn-lifecycle`, `tofu-event-log`, `tofu-repo-kernel`,
-`tofu-search`). It reports whether the active interpreter runs native code or
+`tofu-search`, `tofu-storage-client`). It reports whether the active interpreter runs native code or
 falls back to Python, compiles offline into an isolated output directory via
 Cargo or maturin/uv without mutating `.venv`, verifies staged imports and
 dual-path bindings, and installs into a target site-packages directory only when
@@ -297,6 +297,27 @@ NATIVE_EXTENSIONS: tuple[ExtensionSpec, ...] = (
             'packages/tofu-search/tests/test_native_parity.py',
         ),
         binding_probe_module='tofu_search._native_kernels',
+    ),
+    ExtensionSpec(
+        name='tofu-storage-client',
+        kind='pyo3_module',
+        package_dir='packages/tofu-storage-client',
+        cargo_manifest='packages/tofu-storage-client/Cargo.toml',
+        cargo_lib_name='tofu_storage_client',
+        import_name='tofu_storage_client',
+        abi3=True,
+        cargo_features=('python',),
+        dual_path_modules=(
+            'lib/storage/_v2_native.py',
+        ),
+        parity_tests=(
+            'tests/storage/test_storage_policy_native_parity.py',
+            'tests/storage/test_storage_v2_client_native_parity.py',
+        ),
+        # The boundary imports the extension lazily and fails closed, so the
+        # generic module-level `_native` probe cannot run before a client is
+        # constructed; the cargo suite and the two parity files are the probe.
+        binding_probe_module=None,
     ),
 )
 

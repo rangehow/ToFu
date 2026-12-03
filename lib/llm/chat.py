@@ -10,12 +10,11 @@ preserves the transport fault-injection seam while deferring the HTTP import.
 """
 
 import json
-import re
 import uuid
 
 import lib as _lib
 from lib.log import get_logger
-from lib.llm.diagnostic_timing import current_timing, timed_call, timed_stage, timing_stage
+from lib.llm.diagnostic_timing import current_timing, timed_call, timing_stage
 from lib.llm.nonstream_budget import budgeted_nonstream_chat
 
 logger = get_logger(__name__)
@@ -45,39 +44,32 @@ def _attempt_headers(*, api_protocol, api_key, extra_headers, oauth, base_url,
                      required_headers=None):
     """Headers for one physical attempt: protocol credentials, caller extras,
     the prompt-cache affinity carrier, the trace id and the Responses
-    multi-agent beta marker."""
-    from lib.llm._transport import headers
-    from lib.llm.cache_affinity import merge_cache_affinity_headers
-    if api_protocol == 'anthropic':
-        from lib.llm.anthropic_outbound import anthropic_headers
+    multi-agent beta marker. The whole merge is pure-Rust
+    ``wire_build_attempt_headers``.
+    """
+    from lib.llm._rust_bridge import call as _rust_call
+    gateway_headers = None
+    if api_protocol == 'anthropic' and oauth != 'claude':
         from lib.llm.gateway_shape import gateway_anthropic_headers
-        hdrs = anthropic_headers(api_key, extra_headers)
-        if oauth == 'claude':
-            hdrs.pop('Authorization', None)
-        else:
-            hdrs.update(gateway_anthropic_headers(base_url))
-    else:
-        hdrs = headers()
-        if api_key:
-            hdrs['Authorization'] = f'Bearer {api_key}'
-        if extra_headers:
-            hdrs.update(extra_headers)
-    merge_cache_affinity_headers(
-        hdrs, inference_profile, protocol=api_protocol, oauth=oauth,
-        key=cache_affinity_key)
-    from lib.llm.request_repair import merge_required_request_headers
-    merge_required_request_headers(hdrs, required_headers)
-    hdrs['M-TraceId'] = trace_id
-    if (api_protocol == 'responses' and isinstance(body.get('multi_agent'), dict)
-            and body['multi_agent'].get('enabled')):
-        beta_key = next((key for key in hdrs
-                         if key.lower() == 'openai-beta'),
-                        'OpenAI-Beta')
-        beta = str(hdrs.get(beta_key) or '')
-        marker = 'responses_multi_agent=v1'
-        if marker not in beta:
-            hdrs[beta_key] = f'{beta},{marker}' if beta else marker
-    return hdrs
+        gateway_headers = gateway_anthropic_headers(base_url)
+    return _rust_call("wire_build_attempt_headers", {
+        "api_protocol": api_protocol,
+        "api_key": api_key or '',
+        "default_api_key": (_lib.LLM_API_KEYS[0] if _lib.LLM_API_KEYS else ''),
+        "extra_headers": extra_headers,
+        "oauth": oauth,
+        "gateway_anthropic_headers": gateway_headers,
+        "inference_profile": inference_profile,
+        "cache_affinity_key": cache_affinity_key,
+        "required_headers": required_headers,
+        "trace_id": trace_id,
+        "content_encoding": '',
+        "multi_agent_enabled": (
+            api_protocol == 'responses'
+            and isinstance(body.get('multi_agent'), dict)
+            and bool(body['multi_agent'].get('enabled'))),
+        "include_trace_id_for_codex": True,
+    })
 
 
 def _parse_nonstream_response(resp, *, responses, anthropic, cloak_reverse,
@@ -85,74 +77,49 @@ def _parse_nonstream_response(resp, *, responses, anthropic, cloak_reverse,
                               log_prefix, credential_present, allowed_custom_names=()):
     """Parse, normalize and validate one successful non-stream provider reply.
 
-    Returns ``(data, first_choice, message)``. Protocol converters share the
-    HTTP error envelope, and malformed shapes never become an empty assistant
-    turn.
+    Pure-Rust ``nonstream_parse_and_normalize`` owns protocol normalization,
+    shape validation, ``<think>`` stripping, reasoning extraction and tool-call
+    usage projection. Python keeps only the HTTP JSON boundary (whose invalid
+    document message names the response body) and raises the shared provider
+    error taxonomy from the Rust decision.
     """
+    from lib.llm._rust_bridge import call as _rust_call
     from lib.llm.llm_errors import (
         _ERR_BODY_LIMIT, _classify_http_error, decode_error_body,
-        provider_error_http_status,
     )
     try:
-        data = timed_call('response_parse', resp.json)
+        parsed = timed_call('response_parse', resp.json)
     except (ValueError, json.JSONDecodeError) as e:
         raise Exception(
             f'API returned invalid JSON (HTTP {resp.status_code}): '
             f'{decode_error_body(resp)[:_ERR_BODY_LIMIT]}'
         ) from e
-    if not isinstance(data, dict):
-        raise Exception(
-            'API returned invalid response shape: top-level JSON must be an object')
-    if responses:
-        from lib.llm.responses_outbound import responses_response_to_openai
-        data = timed_call('response_normalize', responses_response_to_openai,
-            data, tool_name_reverse=name_reverse, reasoning_replay=reasoning_replay,
-            allowed_custom_names=allowed_custom_names)
-    elif anthropic:
-        from lib.llm.anthropic_outbound import anthropic_response_to_openai
-        data = timed_call('response_normalize', anthropic_response_to_openai, data)
-        if cloak_reverse:
-            from lib.oauth.outbound import restore_claude_tool_names
-            for choice in data.get('choices') or []:
-                restore_claude_tool_names(
-                    (choice.get('message') or {}).get('tool_calls'), cloak_reverse)
-    if data.get('error') is not None:
-        # Do not manufacture an empty assistant turn from malformed provider
-        # JSON, and do not assume the provider's error field is well shaped.
-        converted_error = data.get('error')
-        error_message = (converted_error.get('message', '')
-                         if isinstance(converted_error, dict) else '')
-        if not isinstance(error_message, str) or not error_message:
-            error_message = 'provider returned an invalid response'
-        error_status = provider_error_http_status(converted_error) or 500
-        error_body = (json.dumps({'error': converted_error}, ensure_ascii=False)
-                      if isinstance(converted_error, dict) else error_message)
-        _classify_http_error(error_status, error_body, model, log_prefix,
-                             max_tokens=max_tokens,
-                             credential_present=credential_present)
-    choices = data.get('choices')
-    if choices is None:
-        choices = []
-    if not isinstance(choices, list):
-        raise Exception(
-            'API returned invalid response shape: choices must be an array')
-    if not choices:
-        raise Exception(
-            f'API returned no choices: {json.dumps(data)[:500]}'
-        )
-    first_choice = choices[0]
-    if not isinstance(first_choice, dict):
-        raise Exception(
-            'API returned invalid response shape: choices[0] must be an object')
-    raw_message = first_choice.get('message')
-    if raw_message is None:
-        message = {}
-    elif isinstance(raw_message, dict):
-        message = raw_message
-    else:
-        raise Exception(
-            'API returned invalid response shape: choices[0].message must be an object')
-    return data, first_choice, message
+    result = timed_call('response_normalize', _rust_call,
+        'nonstream_parse_and_normalize', {
+            'parsed_data': parsed,
+            'status_code': int(resp.status_code),
+            'protocol': ('responses' if responses else
+                         'anthropic' if anthropic else 'openai'),
+            'cloak_reverse': cloak_reverse,
+            'tool_name_reverse': name_reverse,
+            'reasoning_replay': bool(reasoning_replay),
+            'allowed_custom_names': sorted(allowed_custom_names or ()),
+            'model': model,
+            'max_tokens': int(max_tokens or 0),
+            'credential_present': bool(credential_present),
+        })
+    if result.get('ok'):
+        for warning in result.get('warnings') or ():
+            logger.warning('%s', warning)
+        return result
+    if result.get('error_kind') == 'provider_error':
+        _classify_http_error(
+            int(result.get('error_status') or 500),
+            result.get('error_body') or '',
+            model, log_prefix, max_tokens=max_tokens,
+            credential_present=credential_present)
+    raise Exception(result.get('message') or
+                    'API returned invalid response shape')
 
 
 def _send_nonstream_attempt(budget, body, send, args, kwargs, *, desktop):
@@ -188,22 +155,6 @@ def _prepare_request_body_for_transport(body, *, provider_id, log_prefix,
 
 
 @budgeted_nonstream_chat
-@timed_stage('chat_total')
-def _add_nonstream_tool_usage(message, usage):
-    """Expose canonical calls and their replay witness through the tuple API."""
-    calls = message.get('tool_calls')
-    if calls is None:
-        return
-    if isinstance(calls, dict):
-        calls = [calls]
-    elif not isinstance(calls, list):
-        raise Exception('API returned invalid response shape: tool_calls must be an array')
-    if calls:
-        usage['_tool_calls'] = calls
-        if message.get('_responses_items'):
-            usage['_responses_items'] = message['_responses_items']
-
-
 def chat(messages, model=None, *, max_tokens=4096, temperature=0,
          thinking_enabled=None, preset='low', effort=None, extra=None,
          thinking_depth=None,
@@ -651,27 +602,21 @@ def chat(messages, model=None, *, max_tokens=4096, temperature=0,
             knowledge_model=knowledge_model,
             route_output_limit_key=route_output_limit_key)
 
-    data, first_choice, msg = _parse_nonstream_response(
+    parsed = _parse_nonstream_response(
         resp, responses=_responses, anthropic=_anthropic,
         cloak_reverse=_cloak_reverse, name_reverse=_resp_reverse,
         reasoning_replay=_resp_replay, model=model, max_tokens=max_tokens,
         log_prefix=log_prefix,
         credential_present=_has_outbound_credential(hdrs),
         allowed_custom_names=_resp_custom_names)
-    raw_content = msg.get('content', '')
-    if raw_content is None:
-        content = ''
-    elif isinstance(raw_content, str):
-        content = raw_content
-    else:
-        raise Exception(
-            'API returned invalid response shape: assistant content must be text or null')
-    raw_usage = data.get('usage', {})
-    if isinstance(raw_usage, dict):
-        usage = raw_usage
-    else:
-        logger.warning('[chat] Ignoring malformed non-object usage payload')
-        usage = {}
+    content = parsed.get('content') or ''
+    if parsed.get('think_stripped'):
+        raw_len, new_len = parsed['think_stripped']
+        logger.debug('[chat] Stripped <think> tags from non-stream response '
+                     '(%d → %d chars)', raw_len, new_len)
+    # The Rust owner already projected finish_reason, _tool_calls,
+    # _responses_items and _reasoning_content into this usage map.
+    usage = parsed.get('usage') or {}
     # Stamp canonical cache keys from vendor spellings (see _sse_core note).
     canonicalize_usage_cache_keys(usage)
     usage.update(body.usage_evidence(trace_id))
@@ -684,42 +629,7 @@ def chat(messages, model=None, *, max_tokens=4096, temperature=0,
     if _reasoning_resolution:
         usage['_reasoning_resolution'] = _reasoning_resolution
 
-    _finish_reason = first_choice.get('finish_reason', '')
-    if isinstance(_finish_reason, str) and _finish_reason:
-        usage['finish_reason'] = _finish_reason
-    elif _finish_reason not in ('', None):
-        logger.warning('[chat] Ignoring malformed non-string finish_reason')
-
-    # Strip MiniMax-style <think>...</think> tags
-    if content and '<think>' in content:
-        raw_len = len(content)
-        content = re.sub(r'<think>[\s\S]*?</think>\s*', '', content).strip()
-        if '<think>' in content:
-            content = content[:content.index('<think>')].strip()
-        if len(content) != raw_len:
-            logger.debug('[chat] Stripped <think> tags from non-stream response '
-                        '(%d → %d chars)', raw_len, len(content))
-
-    _add_nonstream_tool_usage(msg, usage)
-    # DeepSeek V4 thinking-mode tool calls require the complete reasoning
-    # content to be echoed on the assistant message in every later request.
-    # The streaming path already preserves this field; expose it to callers
-    # of the non-streaming helper as private dispatch metadata as well.
-    _reasoning_content = (msg.get('reasoning_content')
-                          or msg.get('thinking')
-                          or msg.get('reasoning'))
-    if not _reasoning_content and isinstance(msg.get('reasoning_details'), list):
-        _reasoning_parts = []
-        for part in msg['reasoning_details']:
-            if not isinstance(part, dict):
-                continue
-            _reasoning_part = part.get('thinking') or part.get('text')
-            if isinstance(_reasoning_part, str):
-                _reasoning_parts.append(_reasoning_part)
-        _reasoning_content = ''.join(_reasoning_parts)
-    if isinstance(_reasoning_content, str) and _reasoning_content:
-        usage['_reasoning_content'] = _reasoning_content
-
+    _reasoning_content = usage.get('_reasoning_content')
     usage['trace_id'] = trace_id
     if resp_trace and resp_trace != trace_id:
         usage['resp_trace_id'] = resp_trace

@@ -56,7 +56,7 @@ from lib.llm._rust_bridge import (
 )
 from lib.llm._sse_framer import SSEEvent
 from lib.llm.llm_errors import ProviderToolCallFloodError as ProviderToolCallFloodError
-from lib.llm._transport import StreamProgress, chat_url, headers
+from lib.llm._transport import StreamProgress, chat_url
 from lib.llm.cache import add_cache_breakpoints
 from lib.llm.diagnostics import RawSSEDumper
 from lib.llm.stream_result import (
@@ -90,7 +90,6 @@ from lib.llm.llm_errors import (
 from lib.llm.request_repair import (
     apply_learned_request_facts,
     mark_status_line_refusal,
-    merge_required_request_headers,
 )
 from lib.log import get_logger
 from lib.model_info import (
@@ -141,37 +140,12 @@ _CACHE_PROBE_ROUND: dict = {}
 
 
 def _cache_probe_stable_ttls(body):
-    """Collect every ``cache_control`` marker's ttl + a coarse location, so the
-    analyzer can tell a stable-block ttl flip (1h↔absent) from a body change.
+    """``{loc, ttl}`` for every ``cache_control`` marker, in wire order.
 
-    Returns a list of ``{loc, ttl}`` in wire order. ``ttl`` is ``''`` for a
-    bare ``{'type':'ephemeral'}`` marker (5-minute default). Best-effort.
+    Pure-Rust projection owned by ``sse_cache_probe_stable_ttls``; the analyzer
+    compares rounds to tell a stable-block ttl flip from a body change.
     """
-    out = []
-
-    def _scan(container, loc):
-        if isinstance(container, dict):
-            cc = container.get('cache_control')
-            if isinstance(cc, dict):
-                out.append({'loc': loc, 'ttl': cc.get('ttl', '')})
-            content = container.get('content')
-            if isinstance(content, list):
-                for j, blk in enumerate(content):
-                    _scan(blk, f'{loc}.content[{j}]')
-        # else: str content carries no marker
-
-    # Anthropic path: system + tools live at the top level; messages below.
-    sysblk = body.get('system')
-    if isinstance(sysblk, list):
-        for i, blk in enumerate(sysblk):
-            _scan(blk, f'system[{i}]')
-    tools = body.get('tools')
-    if isinstance(tools, list):
-        for i, t in enumerate(tools):
-            _scan(t, f'tools[{i}]')
-    for i, m in enumerate(body.get('messages') or []):
-        _scan(m, f'messages[{i}]')
-    return out
+    return _rust_call("sse_cache_probe_stable_ttls", {"body": body})
 
 
 def _maybe_dump_cache_probe(body, task_id, log_prefix='', routing=None):
@@ -307,39 +281,33 @@ def activate_native_orchestration_fallback(
     shape statuses and unmistakable PTC/Multi-agent field names qualify. A bad
     model, prompt, token limit, or unrelated schema therefore keeps its normal
     error classification instead of being hidden by a local retry.
+
+    The classification is pure-Rust ``sse_native_orchestration_fallback``;
+    ``catalog_has_spawn_agents`` stays Python because it binds the local Swarm
+    execution authority.
     """
-    if status_code not in (400, 404, 422):
-        return False
-    lower = str(error_text or '').casefold()
-    changed: list[str] = []
-
-    ptc_signals = (
-        'programmatic_tool_calling', 'programmatic tool calling',
-        'allowed_callers',
-    )
-    if (plan.programmatic_backend == 'native_openai'
-            and any(signal in lower for signal in ptc_signals)
-            and bool(canonical_body.get('_programmatic_eligible_tools'))):
-        canonical_body['_force_local_programmatic'] = True
-        changed.append('PTC')
-
-    multi_agent_signals = (
-        'multi_agent', 'multi-agent', 'max_concurrent_subagents',
-        'responses_multi_agent',
-    )
-    if (plan.multi_agent_backend == 'native_openai'
-            and any(signal in lower for signal in multi_agent_signals)):
+    has_spawn_agents = False
+    if status_code in (400, 404, 422) and plan.multi_agent_backend == 'native_openai':
         from lib.swarm.routing import catalog_has_spawn_agents
-        authority = canonical_body.get('_executable_tool_catalog')
-        if catalog_has_spawn_agents(authority):
-            canonical_body['_force_local_multi_agent'] = True
-            changed.append('Multi-agent')
-
-    if not changed:
+        has_spawn_agents = catalog_has_spawn_agents(
+            canonical_body.get('_executable_tool_catalog'))
+    decision = _rust_call("sse_native_orchestration_fallback", {
+        "status_code": int(status_code),
+        "error_text": str(error_text or ''),
+        "programmatic_backend": str(plan.programmatic_backend or ''),
+        "multi_agent_backend": str(plan.multi_agent_backend or ''),
+        "has_programmatic_eligible_tools": bool(
+            canonical_body.get('_programmatic_eligible_tools')),
+        "has_spawn_agents": bool(has_spawn_agents),
+    })
+    if not decision.get("activated"):
         return False
-    logger.warning(
-        'Native %s rejected by provider (HTTP %d); retrying with local '
-        'orchestration', ' + '.join(changed), status_code)
+    if decision.get("force_local_programmatic"):
+        canonical_body['_force_local_programmatic'] = True
+    if decision.get("force_local_multi_agent"):
+        canonical_body['_force_local_multi_agent'] = True
+    logger.warning('%s', decision.get("warning") or
+                   'native orchestration rejected; retrying locally')
     return True
 
 
@@ -403,15 +371,18 @@ def activate_subscription_transient_retry(
     rides the transport's existing attempt loop (same route, same body) —
     it is NOT a model switch and consumes no fallback budget.
     """
-    if status_code != 404 or not oauth:
-        return False
     absorbed = int(canonical_body.get('_subscription_404_absorbed') or 0)
-    if absorbed >= SUBSCRIPTION_404_MAX_RETRIES:
+    decision = _rust_call("sse_subscription_404_retry", {
+        "status_code": int(status_code),
+        "oauth": str(oauth or ''),
+        "absorbed": absorbed,
+    })
+    if not decision.get("retry"):
         return False
-    canonical_body['_subscription_404_absorbed'] = absorbed + 1
-    logger.warning('Subscription upstream returned a transient 404 '
-                   '(absorb %d/%d); retrying the same route',
-                   absorbed + 1, SUBSCRIPTION_404_MAX_RETRIES)
+    canonical_body['_subscription_404_absorbed'] = int(
+        decision.get("next_absorbed") or (absorbed + 1))
+    logger.warning('%s', decision.get("warning") or
+                   'Subscription upstream returned a transient 404; retrying the same route')
     return True
 
 
@@ -477,8 +448,7 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
     from lib.llm.route_features import body_route_profile, route_feature
     _route_inference_profile = body_route_profile(body)
     from lib.llm.cache_affinity import (
-        cache_affinity_evidence, cache_affinity_key,
-        merge_cache_affinity_headers)
+        cache_affinity_evidence, cache_affinity_key)
     _cache_affinity_key = cache_affinity_key(body)
 
     # All routes use the local verified continuation owner. Legacy native
@@ -734,42 +704,31 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
     _context_lineage = _admitted_request.context_diagnostics()
     if _context_lineage:
         _context_lineage['traceId'] = trace_id
-    if api_protocol == 'anthropic':
-        from lib.llm.anthropic_outbound import anthropic_headers
-        hdrs = anthropic_headers(api_key, extra_headers)
-        if oauth == 'claude':
-            # Subscription tokens are rejected on Authorization: Bearer
-            # (401 since 2026); the token must ride x-api-key only.
-            hdrs.pop('Authorization', None)
-        else:
-            from lib.llm.gateway_shape import gateway_anthropic_headers
-            hdrs.update(gateway_anthropic_headers(base_url))
-    else:
-        hdrs = headers()
-        if api_key:
-            hdrs['Authorization'] = f'Bearer {api_key}'
-        if extra_headers:
-            hdrs.update(extra_headers)
-    merge_cache_affinity_headers(
-        hdrs, _route_inference_profile, protocol=api_protocol, oauth=oauth,
-        key=_cache_affinity_key)
-    merge_required_request_headers(hdrs, _required_headers)
-    if oauth != 'codex':
-        # Gateway trace correlation. chatgpt.com has no consumer for it, and
-        # first-party Codex requests never carry it; plan.trace_id still
-        # correlates local logs and archives.
-        hdrs['M-TraceId'] = trace_id
-    if _admitted_request.content_encoding:
-        hdrs['Content-Encoding'] = _admitted_request.content_encoding
-    if (api_protocol == 'responses'
+    # One pure-Rust merge owns protocol credentials, caller extras, the
+    # prompt-cache affinity carrier, required learned headers, the trace id
+    # (never for first-party Codex) and the Responses multi-agent beta marker.
+    _gateway_headers = None
+    if api_protocol == 'anthropic' and oauth != 'claude':
+        from lib.llm.gateway_shape import gateway_anthropic_headers
+        _gateway_headers = gateway_anthropic_headers(base_url)
+    hdrs = _rust_call("wire_build_attempt_headers", {
+        "api_protocol": api_protocol,
+        "api_key": api_key or '',
+        "default_api_key": (_lib.LLM_API_KEYS[0] if _lib.LLM_API_KEYS else ''),
+        "extra_headers": extra_headers,
+        "oauth": oauth,
+        "gateway_anthropic_headers": _gateway_headers,
+        "inference_profile": _route_inference_profile,
+        "cache_affinity_key": _cache_affinity_key,
+        "required_headers": _required_headers,
+        "trace_id": trace_id,
+        "content_encoding": _admitted_request.content_encoding,
+        "multi_agent_enabled": (
+            api_protocol == 'responses'
             and isinstance(body.get('multi_agent'), dict)
-            and body['multi_agent'].get('enabled')):
-        beta_key = next((key for key in hdrs
-                         if key.lower() == 'openai-beta'), 'OpenAI-Beta')
-        beta = str(hdrs.get(beta_key) or '')
-        marker = 'responses_multi_agent=v1'
-        if marker not in beta:
-            hdrs[beta_key] = f'{beta},{marker}' if beta else marker
+            and bool(body['multi_agent'].get('enabled'))),
+        "include_trace_id_for_codex": False,
+    })
 
     if _request_activity_sink is not None:
         try:

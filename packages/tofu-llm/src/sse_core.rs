@@ -2107,3 +2107,63 @@ fn is_truthy(v: &Value) -> bool {
         Value::Object(m) => !m.is_empty(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cache_probe_stable_ttls_wire_order() {
+        let body = json!({
+            "system": [{"type": "text", "text": "s",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            "tools": [{"name": "t", "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi",
+                 "cache_control": {"type": "ephemeral", "ttl": "5m"}}]}],
+        });
+        assert_eq!(
+            sse_cache_probe_stable_ttls(&body),
+            vec![
+                json!({"loc": "system[0]", "ttl": "1h"}),
+                json!({"loc": "tools[0]", "ttl": ""}),
+                json!({"loc": "messages[0].content[0]", "ttl": "5m"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_native_fallback_is_narrow() {
+        let activated = sse_native_orchestration_fallback(
+            400,
+            "unsupported allowed_callers",
+            "native_openai",
+            "local_swarm",
+            true,
+            false,
+        );
+        assert_eq!(activated["activated"], true);
+        assert_eq!(activated["force_local_programmatic"], true);
+        assert_eq!(activated["force_local_multi_agent"], false);
+
+        let unrelated = sse_native_orchestration_fallback(
+            400,
+            "unsupported temperature",
+            "native_openai",
+            "native_openai",
+            true,
+            true,
+        );
+        assert_eq!(unrelated["activated"], false);
+
+        let retry = sse_subscription_404_retry(404, "codex", 0);
+        assert_eq!(retry["retry"], true);
+        assert_eq!(retry["next_absorbed"], 1);
+        let exhausted = sse_subscription_404_retry(
+            404,
+            "codex",
+            SUBSCRIPTION_404_MAX_RETRIES,
+        );
+        assert_eq!(exhausted["retry"], false);
+    }
+}

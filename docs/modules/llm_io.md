@@ -7,7 +7,20 @@ compaction beta headers. Existing native compaction items, opaque reasoning,
 source attribution and billing remain compatible; capability declarations do
 not select another summary algorithm.
 
-This domain compiles owner-authorized v2 routes, emits canonical requests, and normalizes upstream results. Entity/selection rules live in [`../MODEL_REGISTRATION.md`](../MODEL_REGISTRATION.md); `lib.llm` and `lib.llm_dispatch` are lazy execution facades, not configuration authorities. Provider terminal tool-text classification lives in `lib/llm/terminal_tool_text.py`; the standalone harness reuses it, while task recovery owns retries and never imports the CLI runtime or executes text packets. Historical reasoning continuity: body cleanup retains the settled-Turn label. Messages signatures and redacted thinking are source-private reasoning on Responses, not portable task state: checked conversion reports their omission even for a failed/live retained Turn, without rewriting status or stored history. Native Messages replay remains byte-exact. Chat gateways retain their exact signed-extension contract; ambiguous or collapsed signed sequences still refuse. Native server tools, opaque compaction and unknown execution blocks remain mandatory. `test_protocol_conversion_checked.py`, `test_failed_turn_responses_portability.py` and `test_completed_turn_reasoning.py` verify the builder/adapter boundary and caller immutability.
+This domain compiles owner-authorized v2 routes, emits canonical requests, and normalizes upstream results. Entity/selection rules live in [`../MODEL_REGISTRATION.md`](../MODEL_REGISTRATION.md); `lib.llm` and `lib.llm_dispatch` are lazy execution facades, not configuration authorities.
+
+Pure wire and stream planners run in `packages/tofu-llm` through the persistent
+JSON-lines `tofu-llm-cli` bridge (`lib/llm/_rust_bridge.py`). The package owns
+SSE framing/accumulation, provider stream/result state, HTTP error
+classification, request repair, request/wire translation, non-stream response
+normalization (including `<think>` stripping, reasoning extraction and tool-call
+usage), Responses feature gates and chat-history projection, attempt-header
+merging, callable wire-tool-name traversal, payload-capture bounds and the
+SSE pre-flight fallback decisions. Python keeps only HTTP/socket/subprocess
+ownership, credential resolution, the exception classes, settled-row
+memoization in `lib/llm/request.py`, and the sync/async retry loops. Change the
+Rust owner and its unit tests first; do not add a second Python implementation
+of a decision the package already owns. Provider terminal tool-text classification lives in `lib/llm/terminal_tool_text.py`; the standalone harness reuses it, while task recovery owns retries and never imports the CLI runtime or executes text packets. Historical reasoning continuity: body cleanup retains the settled-Turn label. Messages signatures and redacted thinking are source-private reasoning on Responses, not portable task state: checked conversion reports their omission even for a failed/live retained Turn, without rewriting status or stored history. Native Messages replay remains byte-exact. Chat gateways retain their exact signed-extension contract; ambiguous or collapsed signed sequences still refuse. Native server tools, opaque compaction and unknown execution blocks remain mandatory. `test_protocol_conversion_checked.py`, `test_failed_turn_responses_portability.py` and `test_completed_turn_reasoning.py` verify the builder/adapter boundary and caller immutability.
 
 ## Responses freeform `execute`
 

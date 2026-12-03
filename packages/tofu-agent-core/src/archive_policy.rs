@@ -339,6 +339,25 @@ pub fn build_worker_wire_frame(
 
 /// Bounded JSON frame encoding matching `NativeProcessClient._encode`.
 pub fn encode_bounded_frame(value: &Value, limit: usize) -> Result<String, CoreError> {
+    fn int_bit_length(val: &serde_json::Number) -> Option<usize> {
+        if let Some(u) = val.as_u64() {
+            Some(if u == 0 {
+                0
+            } else {
+                64 - u.leading_zeros() as usize
+            })
+        } else if let Some(i) = val.as_i64() {
+            let abs = i.unsigned_abs();
+            Some(if abs == 0 {
+                0
+            } else {
+                64 - abs.leading_zeros() as usize
+            })
+        } else {
+            None
+        }
+    }
+
     fn check_depth_and_bounds(
         val: &Value,
         limit: usize,
@@ -351,12 +370,26 @@ pub fn encode_bounded_frame(value: &Value, limit: usize) -> Result<String, CoreE
         *lower += 1;
         match val {
             Value::String(s) => {
-                *lower += s.chars().count();
+                let len = s.chars().count();
+                *lower += len;
                 if *lower > limit {
                     return Err(cfg_err("native frame structure exceeded its budget"));
                 }
-                if s.chars().count() > limit {
+                if len > limit {
                     return Err(cfg_err("native frame string exceeded its budget"));
+                }
+            }
+            Value::Number(n) => {
+                if let Some(bits) = int_bit_length(n) {
+                    *lower += (bits.saturating_sub(1) / 4).saturating_sub(1);
+                    if *lower > limit {
+                        return Err(cfg_err("native frame structure exceeded its budget"));
+                    }
+                    if bits > limit.saturating_mul(4) {
+                        return Err(cfg_err("native frame integer exceeded its budget"));
+                    }
+                } else if *lower > limit {
+                    return Err(cfg_err("native frame structure exceeded its budget"));
                 }
             }
             Value::Array(arr) => {
@@ -372,11 +405,15 @@ pub fn encode_bounded_frame(value: &Value, limit: usize) -> Result<String, CoreE
                     return Err(cfg_err("native frame structure exceeded its budget"));
                 }
                 for (k, v) in map {
-                    *lower += 1 + k.chars().count();
+                    if depth + 1 > 128 {
+                        return Err(cfg_err("native frame structure exceeded its budget"));
+                    }
+                    let klen = k.chars().count();
+                    *lower += 1 + klen;
                     if *lower > limit {
                         return Err(cfg_err("native frame structure exceeded its budget"));
                     }
-                    if k.chars().count() > limit {
+                    if klen > limit {
                         return Err(cfg_err("native frame string exceeded its budget"));
                     }
                     check_depth_and_bounds(v, limit, depth + 1, lower)?;
@@ -398,6 +435,193 @@ pub fn encode_bounded_frame(value: &Value, limit: usize) -> Result<String, CoreE
         return Err(cfg_err("native frame byte budget exceeded"));
     }
     Ok(format!("{encoded}\n"))
+}
+
+// ── Extended archive / image / token-count validators ────────────────
+
+pub fn compute_gzip_limit(
+    max_unpacked: u64,
+    max_metadata: u64,
+    max_members: u64,
+    blocksize: u64,
+    recordsize: u64,
+) -> u64 {
+    max_unpacked
+        .saturating_add(max_metadata)
+        .saturating_add(
+            max_members
+                .saturating_mul(3)
+                .saturating_add(2)
+                .saturating_mul(blocksize),
+        )
+        .saturating_add(recordsize)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn validate_archive_member_entry(
+    name: &str,
+    is_file: bool,
+    is_sparse: bool,
+    already_seen: bool,
+    size: i64,
+    records_count: usize,
+    max_members: usize,
+    total_before: u64,
+    max_unpacked: u64,
+    is_image_member: bool,
+    binary_bytes: u64,
+    retain: bool,
+    max_metadata: u64,
+) -> Result<u64, CoreError> {
+    let bad_path =
+        name.starts_with('/') || name.split('/').any(|part| matches!(part, "" | "." | ".."));
+    if !is_file || is_sparse || already_seen || bad_path || size < 0 || records_count >= max_members
+    {
+        return Err(archive_err("member invalid"));
+    }
+    let size_u64 = size as u64;
+    let total_after = total_before.saturating_add(size_u64);
+    if total_after > max_unpacked {
+        return Err(archive_err("unpacked byte bound exceeded"));
+    }
+    if is_image_member && size_u64 > binary_bytes {
+        return Err(archive_err("executable byte budget exceeded"));
+    }
+    if retain && size_u64 > max_metadata {
+        return Err(archive_err("metadata byte bound exceeded"));
+    }
+    Ok(total_after)
+}
+
+pub fn validate_library_params(
+    archive_sha256: Option<&Value>,
+    application_version: &Value,
+    binary_bytes: &Value,
+    max_unpacked: u64,
+) -> Result<(), CoreError> {
+    if archive_sha256.is_none_or(Value::is_null) {
+        return Err(archive_err("trusted checksum required"));
+    }
+    if application_version.as_str().is_none_or(str::is_empty) {
+        return Err(archive_err("expected version required"));
+    }
+    let bb = parse_exact_u64(binary_bytes);
+    if bb.is_none_or(|n| n < 4 || n > max_unpacked) {
+        return Err(archive_err("library byte budget invalid"));
+    }
+    Ok(())
+}
+
+pub fn validate_host_target(
+    target_arch: Option<&str>,
+    host_os: &str,
+    host_machine: &str,
+) -> Result<(), CoreError> {
+    let host = match host_machine {
+        "x86_64" => Some("x86_64"),
+        "aarch64" => Some("aarch64"),
+        _ => None,
+    };
+    if host_os != "Linux" || target_arch != host || host.is_none() {
+        return Err(archive_err("target does not match host"));
+    }
+    Ok(())
+}
+
+pub fn validate_library_manifest(
+    manifest_files: &[String],
+    contract_member: &str,
+    target_arch: Option<&str>,
+    host_os: &str,
+    host_machine: &str,
+) -> Result<(), CoreError> {
+    if !manifest_files.iter().any(|f| f == contract_member) {
+        return Err(archive_err("selected library extension missing"));
+    }
+    validate_host_target(target_arch, host_os, host_machine)
+}
+
+pub fn validate_duplicate_request(
+    stage: &str,
+    closed: bool,
+    binary_bytes: &Value,
+    image_size: Option<u64>,
+) -> Result<(), CoreError> {
+    match stage {
+        "pre" => {
+            if closed || parse_exact_u64(binary_bytes).is_none_or(|n| n == 0) {
+                return Err(cfg_err(
+                    "shared native image is closed or client bound is invalid",
+                ));
+            }
+            Ok(())
+        }
+        "post" => {
+            if closed {
+                return Err(cfg_err("shared native image is closing"));
+            }
+            let bb = parse_exact_u64(binary_bytes).unwrap_or(0);
+            if image_size.is_some_and(|sz| sz > bb) {
+                return Err(cfg_err("shared native image exceeds client binary bound"));
+            }
+            Ok(())
+        }
+        _ => Err(cfg_err("shared native image request stage invalid")),
+    }
+}
+
+pub fn resolve_library_extension(
+    extension_name: &str,
+    closed: bool,
+    declared_contracts: Option<&[String]>,
+    contract_member: Option<&str>,
+) -> Result<(), CoreError> {
+    if !matches!(
+        extension_name,
+        "optional_token_count" | "optional_flow" | "optional_html_projection"
+    ) {
+        return Err(cfg_err("shared native library extension unsupported"));
+    }
+    if closed {
+        return Err(cfg_err("shared native image is closed"));
+    }
+    if let (Some(declared), Some(cm)) = (declared_contracts, contract_member) {
+        if !declared.iter().any(|d| d == cm) {
+            return Err(cfg_err("native archive selected library extension missing"));
+        }
+    }
+    Ok(())
+}
+
+pub fn token_count_resolve_encoding(
+    encoding: &Value,
+    encodings_spec: &Map<String, Value>,
+) -> Result<Value, CoreError> {
+    let key = match encoding.as_str() {
+        Some("cl100k_base") => "CL100K",
+        Some("o200k_base") => "O200K",
+        _ => return Err(CoreError::value("unsupported native token encoding")),
+    };
+    encodings_spec
+        .get(key)
+        .cloned()
+        .ok_or_else(|| CoreError::value("unsupported native token encoding"))
+}
+
+pub fn token_count_check_status(status: u64, status_spec: &Map<String, Value>) -> Value {
+    let ok_code = status_spec.get("OK").and_then(Value::as_u64);
+    if ok_code == Some(status) {
+        return serde_json::json!({ "ok": true });
+    }
+    let name = status_spec
+        .iter()
+        .find(|(_, v)| v.as_u64() == Some(status))
+        .map(|(k, _)| k.as_str())
+        .unwrap_or("UNKNOWN");
+    serde_json::json!({
+        "ok": false,
+        "error": format!("native token count failed: {name}"),
+    })
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ class RouteAttemptTrace:
         self._pending_cause: str = ''
 
     def _ensure_handle(self) -> int:
-        gen = _bridge.daemon_generation()
+        gen = _bridge.live_generation()
         if self._handle is None or self._gen != gen:
             res = _bridge.call('route_trace_create')
             self._handle = int(res['handle'])

@@ -172,6 +172,41 @@ pub fn evaluate_local_limit_reason(
     None
 }
 
+/// Evaluate local & per-call tool admission for `admit_tool_execution`.
+pub fn evaluate_admit_tool(
+    limits: &Value,
+    budget_reason: Option<&str>,
+    usage_total_tokens: u64,
+    control_tool_calls: u64,
+    admitted: u64,
+    now_s: f64,
+) -> Value {
+    if let Some(r) = budget_reason.filter(|s| !s.is_empty()) {
+        return json!({ "admitted": false, "reason": r });
+    }
+    if let Some(r) =
+        evaluate_local_limit_reason(limits, usage_total_tokens, control_tool_calls, 0, now_s)
+    {
+        return json!({ "admitted": false, "reason": r });
+    }
+    if let Some(cap) = limits
+        .as_object()
+        .and_then(|o| o.get("max_tool_calls"))
+        .and_then(parse_exact_u64)
+    {
+        if admitted >= cap {
+            return json!({
+                "admitted": false,
+                "reason": "execution_tool_budget_exhausted",
+            });
+        }
+    }
+    json!({
+        "admitted": true,
+        "next_admitted": admitted.saturating_add(1),
+    })
+}
+
 /// Intersect two validated execution limit objects (taking the tighter bound per dimension).
 pub fn narrow_limits_maps(current: &Map<String, Value>, incoming: &Map<String, Value>) -> Value {
     let mut out = Map::new();

@@ -1,0 +1,70 @@
+# Rust migration status — 2026-12-03
+
+This is a read-only progress record for the active Python→Rust migration. The
+owner decision is to finish the migration first and restore service
+availability afterwards; this record therefore names the landed Rust owners and
+their verification, not a production-readiness claim.
+
+## Landed in this round
+
+| Lane | Main merge | Scope | Verification |
+|---|---|---|---|
+| `rust-cutover/w14-phase5-tofu-tasks-deep-retire-part2` | `e6c8d9ea` | compaction, tasks-core, tasks-runtime, tasks-handlers RPCs and bridge safety | `cargo test`: 75 + 20 + 48 + 70; `tests/compaction` 1879 passed, the 3 remaining failures reproduce on the prior main |
+| `rust-cutover/w15-phase5-tofu-search-oauth-channels-media-research-deep-retire-part2` | `d289d343` | search fetch/search kernels, OAuth, scheduler, memory, channels, research, slides/media | 7 crates green; `packages/tofu-search` full suite exit 0; scheduler/memory/channels 108 passed, 2 skipped; lane-only regressions fixed |
+| `rust-cutover/w14-phase5-rust-routes-wave8-100pct-complete` | `e7b32d0c` | every indexed HTTP endpoint claimed by `tofu-front-host` | audit 720/720 v4 + 67/67 non-v4; all host test binaries green; desktop/browser idle fallthroughs removed |
+| `rust-cutover/w15-phase5-tofu-orch-conv-swarm-sync-routing-deep-retire-part2` | `186bb5d1` | orchestration, browser, model routing, conversation sync, conversations, swarm, turn lifecycle | 6 crates green; `tests/orchestration` 1150 passed, only 4 failures that also fail on the pre-landing main |
+| `rust-cutover/w18-project-mod-core-native` | `3eecdc46` | run-command capture/settlement planners and write salvage in `tofu-project` | `tofu-project` 71 tests green; 321 targeted Python tests passed |
+| `rust-cutover/w16-desktop-native-state` | `a711806c` | `packages/tofu-desktop` owns desktop agent/command/stream state; Python bridge is RPC-only | 23 Rust tests; desktop focused suites 199 + 203 + 94 + 13 + 2 passed |
+| `rust-cutover/w20-media-native` | `769fed73` | PPTX export through the pure-Rust OOXML writer | 12 Rust tests; 114 targeted slides/motion tests passed with the MiSans fixture |
+| `rust-cutover/w14-phase5-tofu-project-and-tools-deep-retire-part2` | `a125d9f4` | tools registry/gateway/artifact contracts and project Git landing | 43 + 31 + 20 Rust tests; lane-only failures 0; 196 main-baseline failures repaired (288 → 92) |
+| `rust-cutover/w17-tasks-tool-dispatch-native` | `e75c2942` | tool-dispatch settlement, streaming admission, cache-sync and deferred-capability planners | 76 + 52 Rust tests; targeted task suites 146 passed, 2 skipped |
+| `rust-cutover/w19-storage-native` | `12324ec8` | storage supervisor lifecycle and migration-resume planners | 23 Rust tests; 152 targeted storage tests passed |
+
+## Measured size after those merges
+
+From the repository root, tracked files only:
+
+```sh
+git ls-files 'lib/**/*.py' 'routes/**/*.py' 'serverctl_pkg/**/*.py' \
+  'bootstrap_pkg/**/*.py' 'tofu_agent/**/*.py' 'tofu_db/**/*.py' \
+  'tofu_workers/**/*.py' 'export_pkg/**/*.py' | xargs wc -l | tail -1
+# 490336 total
+
+git ls-files 'packages/**/*.rs' | xargs wc -l | tail -1
+# 2272811 total
+```
+
+The Python total is down from the 936,545 physical lines recorded in
+`docs/evidence/rust-migration-status-20261126/README.md`. Most remaining Python
+is thin transport or domain logic whose Rust owner now exists; the literal
+"zero Python" target additionally requires deleting those bridges after every
+caller moves, which is the next phase.
+
+## Active follow-up lanes
+
+- `rust-cutover/w14-phase5-tofu-paper-llm-agent-deep-retire-part2` — paper,
+  LLM transport, dispatch and agent-core logic. Rust crates are green; 16
+  lane-only Python regressions (stream abort/watchdog and reasoning capability
+  projection) are being closed against a measured main baseline.
+- `rust-cutover/w14-phase5-tofu-project-and-tools-deep-retire-part2` — tools
+  registry/gateway and project Git landing. Rust crates are green; wire
+  diagnostic and artifact contract gaps are being closed. Baseline main
+  `tests/tools`: 207 failed, 162 errors; the lane is already below that.
+- `rust-cutover/w21-router-native` — moves Global Router binding, forwarding,
+  office facts, watchdog and proactive plans into Rust.
+- `rust-cutover/w22-project-dispatch-native` — moves project dispatch
+  admission/scope/delegation/continuation into Rust.
+- `rust-cutover/w23-mcp-research-native` — moves MCP protocol/catalog,
+  research and longform pipeline planners into Rust.
+- `rust-cutover/w24-tasks-manager-events-native` — moves task manager
+  registry/persistence/event log/event delivery state machines into Rust.
+- `rust-cutover/w25-tasks-handlers-native` — moves task tool handlers
+  (gateway, project, code execution, misc) into Rust.
+
+## Verification rule used
+
+A lane is landable only when its Rust crates pass and its Python failures are
+no worse than the same tests on the pre-landing main. Failures that reproduce
+on main are recorded as pre-existing rather than hidden by editing tests; tests
+that reached into a deleted Python implementation are updated to the Rust
+owner's public contract.

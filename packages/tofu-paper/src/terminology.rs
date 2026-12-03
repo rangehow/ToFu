@@ -714,3 +714,191 @@ pub fn select_backfill_terms(audit: &Value, max_terms: usize) -> Vec<String> {
     }
     want
 }
+
+// ── Deep Pass 2: Terminology backfill orchestration helpers ───────────────
+
+pub const DEFAULT_MAX_TERMS_PER_CALL: usize = 15;
+
+fn extract_json_object_from_text(text: &str) -> Option<Map<String, Value>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(trimmed) {
+        return Some(m);
+    }
+    // Strip markdown code fence if present, or scan outermost `{...}`.
+    let bytes = trimmed.as_bytes();
+    for (start, &b) in bytes.iter().enumerate() {
+        if b != b'{' {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escape = false;
+        for (idx, &ch) in bytes.iter().enumerate().skip(start) {
+            if in_str {
+                if escape {
+                    escape = false;
+                } else if ch == b'\\' {
+                    escape = true;
+                } else if ch == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        if let Ok(Value::Object(m)) =
+                            serde_json::from_str::<Value>(&trimmed[start..=idx])
+                        {
+                            return Some(m);
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Extract & normalize `{TERM: definition}` pairs (mirrors `terminology_backfill.py:107-163`).
+pub fn parse_and_normalize_termfill_json(
+    raw_obj: Option<&Value>,
+    raw_text: Option<&str>,
+) -> Map<String, Value> {
+    let parsed_map = raw_obj
+        .and_then(Value::as_object)
+        .cloned()
+        .or_else(|| raw_text.and_then(extract_json_object_from_text));
+    let Some(obj) = parsed_map else {
+        return Map::new();
+    };
+    let mut out = Map::new();
+    for (k, v) in obj {
+        let ks = k.trim();
+        let vs_owned = match v {
+            Value::String(s) => s,
+            Value::Null => "None".to_string(),
+            Value::Bool(b) => if b { "True" } else { "False" }.to_string(),
+            other => other.to_string(),
+        };
+        let vs = vs_owned.trim();
+        if !ks.is_empty() && !vs.is_empty() {
+            out.insert(ks.to_string(), Value::String(vs.to_string()));
+        }
+    }
+    out
+}
+
+/// Build the one-shot repair re-ask messages (`terminology_backfill.py:148-151`).
+pub fn build_termfill_repair_messages(messages: &[Value], bad_content: &str) -> Vec<Value> {
+    let mut out = messages.to_vec();
+    out.push(json!({"role": "assistant", "content": bad_content}));
+    out.push(json!({
+        "role": "user",
+        "content": "Your reply was not valid JSON. Reply with ONLY the JSON object {\"TERM\": \"definition\", ...}.",
+    }));
+    out
+}
+
+/// Select gap terms (capped at `max_terms`) and partition them into fixed-size chunks.
+pub fn plan_termfill_chunks(audit: &Value, max_terms: usize, max_terms_per_call: usize) -> Value {
+    let gap_ci = gap_terms(audit);
+    if gap_ci.is_empty() {
+        return json!({
+            "gap_count": 0,
+            "want": [],
+            "capped": false,
+            "chunks": [],
+        });
+    }
+    let cap = if max_terms == 0 {
+        MAX_BACKFILL_TERMS
+    } else {
+        max_terms
+    };
+    let per_call = if max_terms_per_call == 0 {
+        DEFAULT_MAX_TERMS_PER_CALL
+    } else {
+        max_terms_per_call
+    };
+    let want = select_backfill_terms(audit, cap);
+    let chunks: Vec<Vec<String>> = want.chunks(per_call).map(<[String]>::to_vec).collect();
+    json!({
+        "gap_count": gap_ci.len(),
+        "want": want,
+        "capped": gap_ci.len() > want.len(),
+        "chunks": chunks,
+    })
+}
+
+/// Sum normalized paper usage dicts across the 5 standard token keys; returns
+/// `null` when no dict entries are present.
+pub fn sum_paper_usage_dicts(usages: &[Value]) -> Value {
+    let dicts: Vec<&Map<String, Value>> = usages.iter().filter_map(Value::as_object).collect();
+    if dicts.is_empty() {
+        return Value::Null;
+    }
+    let mut out = Map::new();
+    for key in [
+        "prompt_tokens",
+        "completion_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "reasoning_tokens",
+    ] {
+        let total: i64 = dicts
+            .iter()
+            .map(|d| {
+                d.get(key)
+                    .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                    .unwrap_or(0)
+            })
+            .sum();
+        out.insert(key.to_string(), json!(total));
+    }
+    Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn termfill_helpers_work() {
+        let parsed = parse_and_normalize_termfill_json(
+            None,
+            Some("```json\n{\" FOO \": \" A foo bar \", \"\": \"drop\"}\n```"),
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed["FOO"], "A foo bar");
+
+        let plan = plan_termfill_chunks(
+            &json!({
+                "missing": [{"term": "AAA"}, {"term": "BBB"}, {"term": "CCC"}],
+                "dangling": [{"referencedTerm": "DDD"}],
+            }),
+            3,
+            2,
+        );
+        assert_eq!(plan["gap_count"], 4);
+        assert_eq!(plan["capped"], true);
+        assert_eq!(plan["chunks"], json!([["AAA", "BBB"], ["CCC"]]));
+
+        let summed = sum_paper_usage_dicts(&[
+            json!({"prompt_tokens": 10, "completion_tokens": 5}),
+            json!({"prompt_tokens": 20, "reasoning_tokens": 3}),
+        ]);
+        assert_eq!(summed["prompt_tokens"], 30);
+        assert_eq!(summed["completion_tokens"], 5);
+        assert_eq!(summed["reasoning_tokens"], 3);
+        assert_eq!(sum_paper_usage_dicts(&[]), Value::Null);
+    }
+}

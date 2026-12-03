@@ -2305,6 +2305,925 @@ pub fn validate_source_records(files: &[Value], main_file: &str) -> PaperResult<
     }))
 }
 
+// ── Deep Pass 2: LaTeX Layout & Submission Checks Directory/SyncTeX Ops ──
+
+const CHECK_SOURCE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+const CHECK_MAX_SOURCE_FILES: usize = 256;
+const CHECK_MAX_SCAN_ENTRIES: usize = 4096;
+const CHECK_MAX_ROWS: usize = 64;
+const CHECK_MAX_ROWS_PER_RULE: usize = 16;
+const ASSUMED_LETTER_HEIGHT_PT: f64 = 792.0;
+
+const CHECK_SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".tofu",
+    ".texlive",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "build",
+    "dist",
+    "out",
+    "output",
+];
+
+const GRAPHIC_EXTENSIONS: &[&str] = &[
+    ".pdf", ".png", ".jpg", ".jpeg", ".eps", ".ps", ".gif", ".bmp", ".tiff", ".tif", ".svg",
+];
+
+fn mediabox_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"/MediaBox\s*\[\s*([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s*\]")
+            .expect("valid mediabox regex")
+    })
+}
+
+fn pdf_page_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"/Type\s*/Page").expect("valid pdf page regex"))
+}
+
+fn end_document_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\\end\{document\}").expect("valid end document regex"))
+}
+
+fn make_check_row(
+    severity: &str,
+    code: &str,
+    message: &str,
+    file: &str,
+    line: Option<i64>,
+) -> Value {
+    let msg: String = message.chars().take(2000).collect();
+    let f: String = file.chars().take(512).collect();
+    json!({
+        "severity": severity,
+        "code": code,
+        "message": msg,
+        "file": f,
+        "line": line,
+    })
+}
+
+fn check_severity_rank(sev: &str) -> u8 {
+    match sev {
+        "error" => 0,
+        "warning" => 1,
+        "info" => 2,
+        _ => 3,
+    }
+}
+
+/// Op: `find_compile_root_in_dir`
+pub fn find_compile_root_in_dir(workdir: &str) -> PaperResult<Value> {
+    let wd = std::path::Path::new(workdir);
+    let mut tex_files: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(wd) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension()
+                .map(|e| e.to_string_lossy().eq_ignore_ascii_case("tex"))
+                .unwrap_or(false)
+                && p.is_file()
+            {
+                tex_files.push(p);
+            }
+        }
+    }
+    tex_files.sort();
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for tex in tex_files {
+        if let Ok(bytes) = std::fs::read(&tex) {
+            let text = String::from_utf8_lossy(&bytes);
+            if text.contains("\\documentclass") {
+                candidates.push(tex);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(json!({
+            "found": false,
+            "path": Value::Null,
+            "name": Value::Null,
+            "stem": Value::Null,
+            "error": format!("no .tex with \\documentclass under {workdir}"),
+        }));
+    }
+    let mut chosen = candidates[0].clone();
+    'outer: for preferred in ["main.tex", "Main.tex", "paper.tex", "Thesis.tex"] {
+        for c in &candidates {
+            if c.file_name().and_then(|n| n.to_str()) == Some(preferred) {
+                chosen = c.clone();
+                break 'outer;
+            }
+        }
+    }
+    let name = chosen
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = chosen
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(json!({
+        "found": true,
+        "path": chosen.to_string_lossy(),
+        "name": name,
+        "stem": stem,
+        "error": "",
+    }))
+}
+
+fn count_pdf_pages_in_latin1(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut count = 0usize;
+    for m in pdf_page_re().find_iter(s) {
+        let next = bytes.get(m.end()).copied();
+        if next != Some(b's') {
+            count += 1;
+        }
+    }
+    if count > 0 {
+        Some(count)
+    } else {
+        None
+    }
+}
+
+/// Op: `pages_from_pdf_bytes`
+pub fn pages_from_pdf_bytes(payload: &Value) -> PaperResult<Value> {
+    let text: String = if let Some(path) = payload.get("pdf_path").and_then(Value::as_str) {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        bytes.iter().map(|&b| b as char).collect()
+    } else if let Some(b64) = payload.get("data_b64").and_then(Value::as_str) {
+        let bytes = crate::build_ops::base64_decode_strict(b64).unwrap_or_default();
+        bytes.iter().map(|&b| b as char).collect()
+    } else {
+        payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    Ok(match count_pdf_pages_in_latin1(&text) {
+        Some(n) => json!(n),
+        None => Value::Null,
+    })
+}
+
+fn mediabox_height_in_str(s: &str) -> Option<f64> {
+    let cap = mediabox_re().captures(s)?;
+    let y0: f64 = cap.get(2)?.as_str().parse().ok()?;
+    let y1: f64 = cap.get(4)?.as_str().parse().ok()?;
+    let h = y1 - y0;
+    if h.is_finite() && h > 0.0 {
+        Some(h)
+    } else {
+        None
+    }
+}
+
+/// Op: `parse_mediabox_height_text`
+pub fn parse_mediabox_height_text(payload: &Value) -> PaperResult<Value> {
+    if let Some(path) = payload.get("pdf_path").and_then(Value::as_str) {
+        if let Ok(bytes) = std::fs::read(path) {
+            let latin1: String = bytes.iter().map(|&b| b as char).collect();
+            if let Some(h) = mediabox_height_in_str(&latin1) {
+                return Ok(json!(h));
+            }
+        }
+    }
+    if let Some(text) = payload.get("text").and_then(Value::as_str) {
+        if let Some(h) = mediabox_height_in_str(text) {
+            return Ok(json!(h));
+        }
+    }
+    if let Some(chunks) = payload.get("chunks").and_then(Value::as_array) {
+        for chunk in chunks {
+            if let Some(s) = chunk.as_str() {
+                if let Some(h) = mediabox_height_in_str(s) {
+                    return Ok(json!(h));
+                }
+            }
+        }
+    }
+    Ok(Value::Null)
+}
+
+/// Op: `synctex_body_bottom`
+pub fn synctex_body_bottom(payload: &Value) -> PaperResult<Value> {
+    let page = payload.get("page").and_then(Value::as_i64).unwrap_or(0);
+    let text_bottom = payload.get("text_bottom").and_then(Value::as_f64);
+    let page_key = page.to_string();
+
+    if let Some(raw) = payload.get("raw").and_then(Value::as_str) {
+        let parsed = parse_synctex_struct(raw);
+        return Ok(match parsed.body_bottom_on_page(page, text_bottom) {
+            Some(v) => json!(v),
+            None => Value::Null,
+        });
+    }
+
+    let parsed = payload.get("parsed").unwrap_or(&Value::Null);
+    let vs_opt = parsed
+        .get("page_box_vs")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(&page_key))
+        .and_then(Value::as_array);
+
+    if let Some(vs) = vs_opt {
+        if !vs.is_empty() {
+            let vals: Vec<f64> = vs.iter().filter_map(Value::as_f64).collect();
+            let result = match text_bottom {
+                None => vals.into_iter().reduce(f64::max),
+                Some(tb) => vals.into_iter().filter(|&v| v <= tb + 3.0).reduce(f64::max),
+            };
+            return Ok(match result {
+                Some(v) => json!(v),
+                None => Value::Null,
+            });
+        }
+    }
+
+    let fallback = parsed
+        .get("page_bottoms")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(&page_key))
+        .and_then(Value::as_f64);
+    Ok(match fallback {
+        Some(v) => json!(v),
+        None => Value::Null,
+    })
+}
+
+/// Op: `synctex_tags_for_label`
+pub fn synctex_tags_for_label(payload: &Value) -> PaperResult<Value> {
+    let label = payload.get("label").and_then(Value::as_str).unwrap_or("");
+    let norm = |s: &str| -> String {
+        s.replace("/./", "/")
+            .trim_start_matches(['.', '/'])
+            .to_string()
+    };
+    let target = norm(label);
+    let inputs = payload
+        .get("inputs")
+        .or_else(|| payload.get("parsed").and_then(|p| p.get("inputs")))
+        .and_then(Value::as_object);
+
+    let Some(map) = inputs else {
+        return Ok(json!([]));
+    };
+
+    let mut pairs: Vec<(i64, String)> = map
+        .iter()
+        .filter_map(|(k, v)| Some((k.parse::<i64>().ok()?, v.as_str()?.to_string())))
+        .collect();
+    pairs.sort_by_key(|(t, _)| *t);
+
+    let mut tags: Vec<i64> = pairs
+        .iter()
+        .filter_map(|(t, p)| if norm(p) == target { Some(*t) } else { None })
+        .collect();
+    if tags.is_empty() {
+        let base = target.rsplit('/').next().unwrap_or("");
+        tags = pairs
+            .iter()
+            .filter_map(|(t, p)| {
+                let np = norm(p);
+                if np.rsplit('/').next().unwrap_or("") == base {
+                    Some(*t)
+                } else {
+                    None
+                }
+            })
+            .collect();
+    }
+    Ok(json!(tags))
+}
+
+/// Op: `synctex_page_for_line`
+pub fn synctex_page_for_line(payload: &Value) -> PaperResult<Value> {
+    let parsed = payload.get("parsed").unwrap_or(&Value::Null);
+    let line = payload.get("line").and_then(Value::as_i64).unwrap_or(0);
+    let tags: Vec<i64> = payload
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+
+    let hbox = parsed.get("hbox_last_by_line").and_then(Value::as_object);
+    let by_line = parsed.get("by_line").and_then(Value::as_object);
+    let lines_by_tag = parsed.get("lines_by_tag").and_then(Value::as_object);
+
+    let lookup_page = |tag: i64, ln: i64| -> Option<i64> {
+        let key = format!("{tag},{ln}");
+        hbox.and_then(|m| m.get(&key))
+            .or_else(|| by_line.and_then(|m| m.get(&key)))
+            .and_then(|rec| rec.get("page"))
+            .and_then(Value::as_i64)
+    };
+
+    for &t in &tags {
+        if let Some(p) = lookup_page(t, line) {
+            return Ok(json!(p));
+        }
+    }
+    for &t in &tags {
+        let key = t.to_string();
+        let Some(boxed_arr) = lines_by_tag
+            .and_then(|m| m.get(&key))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let boxed: Vec<i64> = boxed_arr.iter().filter_map(Value::as_i64).collect();
+        if boxed.is_empty() {
+            continue;
+        }
+        let idx = boxed.partition_point(|&x| x < line);
+        let mut cands: Vec<i64> = Vec::new();
+        if idx < boxed.len() {
+            cands.push(boxed[idx]);
+        }
+        if idx > 0 {
+            cands.push(boxed[idx - 1]);
+        }
+        if let Some(&best) = cands.iter().min_by_key(|&&ln| ((ln - line).abs(), -ln)) {
+            if let Some(p) = lookup_page(t, best) {
+                return Ok(json!(p));
+            }
+        }
+    }
+    Ok(Value::Null)
+}
+
+/// Op: `finalize_section_page_map_end`
+pub fn finalize_section_page_map_end(payload: &Value) -> PaperResult<Value> {
+    let end_line = payload.get("end_line").and_then(Value::as_i64).unwrap_or(0);
+    let end_page = payload.get("end_page").and_then(Value::as_i64);
+    let Some(v) = payload.get("v").and_then(Value::as_f64) else {
+        return Ok(Value::Null);
+    };
+    let bottom_source = payload
+        .get("bottom_source")
+        .and_then(Value::as_str)
+        .unwrap_or("synctex");
+    let page_height = payload.get("page_height").and_then(Value::as_f64);
+    let text_bottom = payload.get("text_bottom").and_then(Value::as_f64);
+
+    let mut end = Map::new();
+    end.insert("line".to_string(), json!(end_line));
+    end.insert("page".to_string(), json!(end_page));
+    end.insert("v".to_string(), json!(crate::paper_tools::py_round(v, 3)));
+    end.insert(
+        "bottom_source".to_string(),
+        Value::String(bottom_source.to_string()),
+    );
+    if let Some(ph) = page_height.filter(|&x| x != 0.0) {
+        end.insert(
+            "fill_pct".to_string(),
+            json!(crate::paper_tools::py_round(100.0 * v / ph, 1)),
+        );
+        end.insert(
+            "remaining_pt".to_string(),
+            json!(crate::paper_tools::py_round(ph - v, 1)),
+        );
+    }
+    if let Some(tb) = text_bottom.filter(|&x| x != 0.0) {
+        end.insert(
+            "text_area_remaining_pt".to_string(),
+            json!(crate::paper_tools::py_round(tb - v, 1)),
+        );
+        end.insert(
+            "text_area_fill_pct".to_string(),
+            json!(crate::paper_tools::py_round(100.0 * v / tb, 1)),
+        );
+    }
+    Ok(Value::Object(end))
+}
+
+/// Op: `section_page_map_from_dir`
+pub fn section_page_map_from_dir(payload: &Value) -> PaperResult<Value> {
+    let workdir = payload.get("workdir").and_then(Value::as_str).unwrap_or("");
+    let wd = std::path::Path::new(workdir);
+    let root_arg = payload
+        .get("root")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+
+    let root_path = if let Some(r) = root_arg {
+        wd.join(r)
+    } else {
+        let found = find_compile_root_in_dir(workdir)?;
+        if !found.get("found").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(PaperError::runtime_error(
+                found
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("no .tex with \\documentclass"),
+            ));
+        }
+        std::path::PathBuf::from(found["path"].as_str().unwrap_or(""))
+    };
+    let root_name = root_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = root_path
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let Some(synctex_raw) = payload.get("synctex_raw").and_then(Value::as_str) else {
+        return Ok(json!({
+            "error": format!("no {stem}.synctex.gz — compile with -synctex=1 first"),
+            "sections": [],
+            "end": Value::Null,
+        }));
+    };
+    let parsed = parse_synctex_struct(synctex_raw);
+
+    let source_rel = payload
+        .get("file")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&root_name);
+    let source_path = wd.join(source_rel);
+    let Ok(source_bytes) = std::fs::read(&source_path) else {
+        return Ok(json!({
+            "error": format!("cannot read source {source_rel}"),
+            "sections": [],
+            "end": Value::Null,
+        }));
+    };
+    let text = String::from_utf8_lossy(&source_bytes).into_owned();
+
+    let mut tags = parsed.tags_for_label(source_rel);
+    if tags.is_empty() {
+        tags = parsed.tags_for_label(&root_name);
+    }
+
+    let log_text = std::fs::read(wd.join(format!("{stem}.log")))
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).into_owned());
+    let pdf_path = wd.join(format!("{stem}.pdf"));
+    let pdf_bytes = std::fs::read(&pdf_path).ok();
+
+    let mut pages = pages_from_log_text(log_text.as_deref());
+    if pages.is_none() {
+        if let Some(ref pb) = pdf_bytes {
+            let latin1: String = pb.iter().map(|&b| b as char).collect();
+            pages = count_pdf_pages_in_latin1(&latin1).map(|n| n as i64);
+        }
+    }
+
+    let mut page_height = payload.get("mediabox_height").and_then(Value::as_f64);
+    if page_height.is_none() {
+        if let Some(ref pb) = pdf_bytes {
+            let latin1: String = pb.iter().map(|&b| b as char).collect();
+            page_height = mediabox_height_in_str(&latin1);
+        }
+    }
+    let (page_height_val, height_source) = match page_height {
+        Some(h) => (h, "mediabox"),
+        None => (ASSUMED_LETTER_HEIGHT_PT, "assumed_letter"),
+    };
+
+    let geometry_fields = parse_geometry_fields(log_text.as_deref());
+    let text_bottom = text_block_bottom_bp(&geometry_fields);
+    let text_top = text_block_top_bp(&geometry_fields);
+
+    let mut sections: Vec<Value> = Vec::new();
+    let mut n_failed: usize = 0;
+    for (line_no, sec_type, title) in iter_section_headings(&text) {
+        let page = if !tags.is_empty() {
+            parsed.page_for_line(&tags, line_no)
+        } else {
+            None
+        };
+        if page.is_none() {
+            n_failed += 1;
+        }
+        sections.push(json!({
+            "type": sec_type,
+            "title": title,
+            "line": line_no,
+            "page": page,
+        }));
+    }
+
+    let mut end_val = Value::Null;
+    let mut end_line_out: Option<i64> = None;
+    let mut end_page_out: Option<i64> = None;
+    if let Some(m) = end_document_re().find(&text) {
+        let end_line = text[..m.start()].bytes().filter(|&b| b == b'\n').count() as i64 + 1;
+        let end_page = if parsed.max_page > 0 {
+            Some(parsed.max_page)
+        } else {
+            pages
+        };
+        end_line_out = Some(end_line);
+        end_page_out = end_page;
+        let mut v = end_page.and_then(|ep| parsed.body_bottom_on_page(ep, text_bottom));
+        let mut bottom_source = "synctex";
+        if let Some(pdf_v) = payload.get("pdf_content_bottom").and_then(Value::as_f64) {
+            v = Some(pdf_v);
+            bottom_source = "pdf";
+        }
+        if let Some(v_num) = v {
+            end_val = finalize_section_page_map_end(&json!({
+                "end_line": end_line,
+                "end_page": end_page,
+                "v": v_num,
+                "bottom_source": bottom_source,
+                "page_height": page_height_val,
+                "text_bottom": text_bottom,
+            }))?;
+        }
+    }
+
+    Ok(json!({
+        "report": {
+            "pages": pages,
+            "page_height_pt": crate::paper_tools::py_round(page_height_val, 2),
+            "page_height_source": height_source,
+            "text_area_bottom_pt": text_bottom.map(|tb| crate::paper_tools::py_round(tb, 2)),
+            "root": source_rel,
+            "engine": "synctex-offline-local",
+            "sections": sections,
+            "end": end_val,
+            "unresolved": n_failed,
+        },
+        "meta": {
+            "stem": stem,
+            "pdf_exists": pdf_bytes.is_some(),
+            "end_line": end_line_out,
+            "end_page": end_page_out,
+            "page_height": page_height_val,
+            "text_bottom": text_bottom,
+            "text_top": text_top,
+        }
+    }))
+}
+
+type ScannedSourceTriple = (String, String, String);
+
+fn scan_tex_sources_dir_inner(
+    root: &std::path::Path,
+    budget_bytes: usize,
+) -> PaperResult<(Vec<ScannedSourceTriple>, Vec<ScannedSourceTriple>)> {
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|_| PaperError::build_error("source_path", "Source root is unavailable"))?;
+    let skip_set: HashSet<&str> = CHECK_SKIP_DIRS.iter().copied().collect();
+    let mut tex: Vec<ScannedSourceTriple> = Vec::new();
+    let mut bibs: Vec<ScannedSourceTriple> = Vec::new();
+    let mut used_bytes: usize = 0;
+    let mut entries: usize = 0;
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        path: &std::path::Path,
+        depth: usize,
+        canon_root: &std::path::Path,
+        budget_bytes: usize,
+        skip_set: &HashSet<&str>,
+        tex: &mut Vec<ScannedSourceTriple>,
+        bibs: &mut Vec<ScannedSourceTriple>,
+        used_bytes: &mut usize,
+        entries: &mut usize,
+    ) {
+        if depth > 24
+            || *used_bytes > budget_bytes
+            || tex.len() + bibs.len() >= CHECK_MAX_SOURCE_FILES
+        {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.file_type().is_dir() {
+            let Ok(rd) = std::fs::read_dir(path) else {
+                return;
+            };
+            for child in rd.flatten() {
+                *entries += 1;
+                if *entries > CHECK_MAX_SCAN_ENTRIES {
+                    return;
+                }
+                let name = child.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || skip_set.contains(name.as_str()) {
+                    continue;
+                }
+                visit(
+                    &child.path(),
+                    depth + 1,
+                    canon_root,
+                    budget_bytes,
+                    skip_set,
+                    tex,
+                    bibs,
+                    used_bytes,
+                    entries,
+                );
+            }
+            return;
+        }
+        let ext = path
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
+            .unwrap_or_default();
+        if ext != ".tex" && ext != ".ltx" && ext != ".bib" {
+            return;
+        }
+        let Ok(resolved) = std::fs::canonicalize(path) else {
+            return;
+        };
+        if !resolved.starts_with(canon_root) || *used_bytes > budget_bytes {
+            return;
+        }
+        let remaining = budget_bytes.saturating_sub(*used_bytes).saturating_add(1);
+        if meta.len() as usize > remaining {
+            return;
+        }
+        let Ok(data) = std::fs::read(&resolved) else {
+            return;
+        };
+        if data.len() > remaining {
+            return;
+        }
+        *used_bytes += data.len();
+        let relative = resolved
+            .strip_prefix(canon_root)
+            .map(|p| {
+                p.components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .unwrap_or_default();
+        let raw = String::from_utf8_lossy(&data).into_owned();
+        if ext == ".bib" {
+            bibs.push((relative, raw.clone(), raw));
+        } else {
+            let stripped = crate::bib_citations::strip_tex_comments(&raw);
+            tex.push((relative, raw, stripped));
+        }
+    }
+
+    visit(
+        &canon_root,
+        0,
+        &canon_root,
+        budget_bytes,
+        &skip_set,
+        &mut tex,
+        &mut bibs,
+        &mut used_bytes,
+        &mut entries,
+    );
+    tex.sort_by(|a, b| a.0.cmp(&b.0));
+    bibs.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((tex, bibs))
+}
+
+/// Op: `scan_tex_sources_dir`
+pub fn scan_tex_sources_dir(payload: &Value) -> PaperResult<Value> {
+    let root = payload.get("root").and_then(Value::as_str).unwrap_or("");
+    let budget_bytes = payload
+        .get("budget_bytes")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(CHECK_SOURCE_BUDGET_BYTES);
+    let (tex, bibs) = scan_tex_sources_dir_inner(std::path::Path::new(root), budget_bytes)?;
+    let tex_json: Vec<Value> = tex
+        .into_iter()
+        .map(|(path, raw, text)| json!({"path": path, "raw": raw, "text": text}))
+        .collect();
+    let bibs_json: Vec<Value> = bibs
+        .into_iter()
+        .map(|(path, raw, text)| json!({"path": path, "raw": raw, "text": text}))
+        .collect();
+    Ok(json!({
+        "tex": tex_json,
+        "bibs": bibs_json,
+    }))
+}
+
+fn graphics_resolvable(dirs: &[std::path::PathBuf], target: &str) -> bool {
+    let tp = std::path::Path::new(target);
+    let names: Vec<String> = if tp.extension().is_some() {
+        vec![target.to_string()]
+    } else {
+        GRAPHIC_EXTENSIONS
+            .iter()
+            .map(|ext| format!("{target}{ext}"))
+            .collect()
+    };
+    for dir in dirs {
+        for name in &names {
+            if let Ok(cand) = std::fs::canonicalize(dir.join(name)) {
+                if cand.is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Op: `run_source_checks_dir`
+pub fn run_source_checks_dir(payload: &Value) -> PaperResult<Value> {
+    let root_str = payload.get("root").and_then(Value::as_str).unwrap_or("");
+    let main_file = payload
+        .get("main_file")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let budget_bytes = payload
+        .get("budget_bytes")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(CHECK_SOURCE_BUDGET_BYTES);
+
+    let root =
+        std::fs::canonicalize(root_str).unwrap_or_else(|_| std::path::PathBuf::from(root_str));
+    let (tex, bibs) = scan_tex_sources_dir_inner(&root, budget_bytes)?;
+
+    let tex_pairs: Vec<(String, String)> =
+        tex.iter().map(|(p, r, _)| (p.clone(), r.clone())).collect();
+    let bib_pairs: Vec<(String, String)> = bibs
+        .iter()
+        .map(|(p, r, _)| (p.clone(), r.clone()))
+        .collect();
+
+    let audited = crate::bib_citations::audit_citations_from_texts(&tex_pairs, &bib_pairs, &[]);
+    let extra_rows: Vec<Value> = audited
+        .into_iter()
+        .filter(|row| {
+            matches!(
+                row.get("code").and_then(Value::as_str),
+                Some("undefined_citation" | "undefined_reference")
+            )
+        })
+        .take(CHECK_MAX_ROWS_PER_RULE)
+        .collect();
+
+    let res = run_pure_source_checks(&tex_pairs, &extra_rows);
+
+    let mut dirs: Vec<std::path::PathBuf> = vec![root.clone()];
+    if let Some(mp) = root.join(main_file).parent() {
+        let mpb = mp.to_path_buf();
+        if !dirs.contains(&mpb) {
+            dirs.push(mpb);
+        }
+    }
+    if let Some(gp_dirs) = res.get("graphicspath_dirs").and_then(Value::as_array) {
+        for d in gp_dirs {
+            if let Some(ds) = d.as_str() {
+                if let Ok(cand) = std::fs::canonicalize(root.join(ds)) {
+                    if cand.is_dir() && cand.starts_with(&root) && !dirs.contains(&cand) {
+                        dirs.push(cand);
+                    }
+                }
+            }
+        }
+    }
+
+    let ext_list = GRAPHIC_EXTENSIONS
+        .iter()
+        .map(|e| &e[1..])
+        .collect::<Vec<_>>()
+        .join("/.");
+    let mut missing_graphics: Vec<Value> = Vec::new();
+    if let Some(sites) = res.get("includegraphics_sites").and_then(Value::as_array) {
+        for site in sites {
+            let target = site.get("target").and_then(Value::as_str).unwrap_or("");
+            if !graphics_resolvable(&dirs, target) {
+                let file = site.get("file").and_then(Value::as_str).unwrap_or("");
+                let line = site.get("line").and_then(Value::as_i64);
+                missing_graphics.push(make_check_row(
+                    "error",
+                    "includegraphics_missing_file",
+                    &format!(
+                        "\\includegraphics target '{target}' does not resolve under the project (checked .{ext_list} + \\graphicspath)"
+                    ),
+                    file,
+                    line,
+                ));
+                if missing_graphics.len() >= CHECK_MAX_ROWS_PER_RULE {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut rows: Vec<Value> = res
+        .get("rows")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    rows.extend(missing_graphics);
+    rows.sort_by(|a, b| {
+        let ar = check_severity_rank(a.get("severity").and_then(Value::as_str).unwrap_or(""));
+        let br = check_severity_rank(b.get("severity").and_then(Value::as_str).unwrap_or(""));
+        let af = a.get("file").and_then(Value::as_str).unwrap_or("");
+        let bf = b.get("file").and_then(Value::as_str).unwrap_or("");
+        let al = a.get("line").and_then(Value::as_i64).unwrap_or(0);
+        let bl = b.get("line").and_then(Value::as_i64).unwrap_or(0);
+        ar.cmp(&br)
+            .then_with(|| af.cmp(bf))
+            .then_with(|| al.cmp(&bl))
+    });
+    rows.truncate(CHECK_MAX_ROWS);
+    Ok(Value::Array(rows))
+}
+
+/// Op: `build_pdf_size_page_row`
+pub fn build_pdf_size_page_row(payload: &Value) -> PaperResult<Value> {
+    let data_len = payload.get("data_len").and_then(Value::as_u64).unwrap_or(0);
+    let receipt_pdf_size = payload
+        .get("receipt")
+        .and_then(|r| r.get("artifacts"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|a| a.get("name").and_then(Value::as_str) == Some("document.pdf"))
+                .and_then(|a| a.get("size_bytes"))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0);
+    let size = if receipt_pdf_size > 0 {
+        receipt_pdf_size
+    } else {
+        data_len
+    };
+    let pages = payload.get("pages").and_then(Value::as_i64).unwrap_or(0);
+    let build_id: String = payload
+        .get("build_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(12)
+        .collect();
+    let mib = size as f64 / (1024.0 * 1024.0);
+    let page_part = if pages > 0 {
+        format!(", {pages} pages")
+    } else {
+        ", page count unknown (no SyncTeX)".to_string()
+    };
+    Ok(make_check_row(
+        "info",
+        "pdf_size_pages",
+        &format!("PDF {mib:.2} MiB{page_part} (build {build_id})"),
+        "",
+        None,
+    ))
+}
+
+/// Op: `merge_and_cap_check_rows`
+pub fn merge_and_cap_check_rows(payload: &Value) -> PaperResult<Value> {
+    let max_rows = payload
+        .get("max_rows")
+        .and_then(Value::as_u64)
+        .map(|u| u as usize)
+        .unwrap_or(CHECK_MAX_ROWS);
+    let should_sort = payload.get("sort").and_then(Value::as_bool).unwrap_or(true);
+    let mut rows: Vec<Value> = Vec::new();
+    if let Some(groups) = payload.get("row_groups").and_then(Value::as_array) {
+        for g in groups {
+            if let Some(arr) = g.as_array() {
+                rows.extend(arr.iter().cloned());
+            }
+        }
+    }
+    if should_sort {
+        rows.sort_by(|a, b| {
+            let ar = check_severity_rank(a.get("severity").and_then(Value::as_str).unwrap_or(""));
+            let br = check_severity_rank(b.get("severity").and_then(Value::as_str).unwrap_or(""));
+            let af = a.get("file").and_then(Value::as_str).unwrap_or("");
+            let bf = b.get("file").and_then(Value::as_str).unwrap_or("");
+            let al = a.get("line").and_then(Value::as_i64).unwrap_or(0);
+            let bl = b.get("line").and_then(Value::as_i64).unwrap_or(0);
+            ar.cmp(&br)
+                .then_with(|| af.cmp(bf))
+                .then_with(|| al.cmp(&bl))
+        });
+    }
+    rows.truncate(max_rows);
+    Ok(Value::Array(rows))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2335,5 +3254,25 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err2.code.as_deref(), Some("source_path"));
+    }
+
+    #[test]
+    fn pdf_pages_mediabox_and_size_row() {
+        assert_eq!(
+            pages_from_pdf_bytes(&json!({"text": "/Type /Pages /Type /Page /Type/Page"})).unwrap(),
+            2
+        );
+        assert_eq!(
+            parse_mediabox_height_text(&json!({"text": "/MediaBox [0 0 612 792]"})).unwrap(),
+            792.0
+        );
+        let row = build_pdf_size_page_row(&json!({
+            "receipt": {"artifacts": [{"name": "document.pdf", "size_bytes": 1048576}]},
+            "data_len": 10,
+            "pages": 8,
+            "build_id": "abcdef0123456789",
+        }))
+        .unwrap();
+        assert_eq!(row["message"], "PDF 1.00 MiB, 8 pages (build abcdef012345)");
     }
 }

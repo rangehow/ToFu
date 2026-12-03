@@ -27,6 +27,13 @@ transport selection (`credential.rs`), resolved auth state / scope vocabulary
   storage client pool across `StorageAuth`, `ConversationSse`, and
   `NativeRoutes`); without a storage connection those routes stay transparently
   proxied to the upstream application.
+- `RequestGate` is the composition-level capability seam (`FrontHost::
+  with_request_gate`). It runs after authentication and before conversation
+  SSE/native routes, and a `RequestRefusal` is rendered with the existing v4
+  RFC 7807 / plain JSON / static error conventions. No gate is installed by
+  default. The Rust-only `packages/tofu-server` composition installs one to
+  fail closed with a typed `execution_host_unavailable` for resident task
+  execution, instead of letting those paths fall through to `404` or `proxy()`.
 - `routes/mod.rs` is the Phase 5 strangler-highway router. Read routes (`GET`/`HEAD`)
   inspect only the path/query/headers with zero body buffering so proxy fallthroughs
   never consume the request stream. Native mutation routes (`POST`/`PUT`/`PATCH`/`DELETE`)

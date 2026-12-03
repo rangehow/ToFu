@@ -431,6 +431,244 @@ pub fn provider_hold_seconds(
     seconds
 }
 
+/// Extract owner-scoped health targets for credential/account outage lookup or clearing.
+pub fn credential_health_targets(slots: &[CredentialSlotInfo], owner: Option<i64>) -> Vec<Value> {
+    let Some(owner_id) = owner else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for slot in slots {
+        if slot.routing_owner_user_id != owner_id {
+            continue;
+        }
+        if !slot.bound_account_id.is_empty() {
+            out.push(json!({
+                "key_name": slot.key_name,
+                "target_kind": "subscription_account",
+                "owner": owner_id,
+                "tenant": slot.routing_tenant_id,
+                "target_id": slot.bound_account_id,
+                "provider": slot.oauth,
+            }));
+        } else if !slot.route_credential_id.is_empty() {
+            out.push(json!({
+                "key_name": slot.key_name,
+                "target_kind": "credential",
+                "owner": owner_id,
+                "tenant": slot.routing_tenant_id,
+                "target_id": slot.route_credential_id,
+                "provider": "",
+            }));
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct OutageHoldStepInput {
+    #[serde(default)]
+    pub action: String, // "read_pairs" | "absorb" | "probe_delay"
+    #[serde(default)]
+    pub kind: String, // "route" | "endpoint"
+    #[serde(default)]
+    pub held_pairs: Vec<SlotPair>,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub probe_at: f64,
+    #[serde(default)]
+    pub now: f64,
+    #[serde(default)]
+    pub slot: Option<RouteSlotRef>,
+    #[serde(default)]
+    pub pool: Vec<RouteSlotRef>,
+    #[serde(default)]
+    pub default_base_url: String,
+    #[serde(default)]
+    pub log_prefix: String,
+    #[serde(default)]
+    pub status_code: i64,
+    #[serde(default)]
+    pub error_code: String,
+    #[serde(default)]
+    pub gateway_message: String,
+    #[serde(default)]
+    pub error_str: String,
+    #[serde(default)]
+    pub error_base_url: String,
+    #[serde(default)]
+    pub owner: Option<i64>,
+    #[serde(default)]
+    pub slot_routing_owner_user_id: i64,
+    #[serde(default)]
+    pub slot_routing_tenant_id: String,
+    #[serde(default)]
+    pub slot_route_deployment_id: String,
+}
+
+/// Unified state transition for `RouteUnavailableRouting` and `EndpointOutageRouting`.
+pub fn outage_hold_step(inp: &OutageHoldStepInput) -> Value {
+    match inp.action.as_str() {
+        "read_pairs" => {
+            if !inp.held_pairs.is_empty() && inp.now >= inp.probe_at {
+                json!({"cleared": true, "pairs": []})
+            } else {
+                json!({"cleared": false, "pairs": inp.held_pairs})
+            }
+        }
+        "probe_delay" => json!({"delay_s": (inp.probe_at - inp.now).max(0.0)}),
+        "absorb" => {
+            let delay = backoff_delay(inp.count);
+            let next_count = inp.count + 1;
+            let next_probe_at = inp.now + delay;
+            let mut merged: BTreeSet<SlotPair> = inp.held_pairs.iter().cloned().collect();
+            let log_level = if next_count == 1 { "warning" } else { "info" };
+            let err_160: String = inp.error_str.chars().take(160).collect();
+
+            if inp.kind == "endpoint" {
+                let (ep, matched) = match &inp.slot {
+                    Some(slot) => matching_endpoint_pairs(slot, &inp.pool, &inp.default_base_url),
+                    None => (None, Vec::new()),
+                };
+                merged.extend(matched);
+                let ep_label = match &ep {
+                    Some((h, Some(p))) => format!("{h}:{p}"),
+                    Some((h, None)) => format!("{h}:None"),
+                    None => "?".to_owned(),
+                };
+                let (kn, md) = inp
+                    .slot
+                    .as_ref()
+                    .map(|s| (s.key_name.as_str(), s.model.as_str()))
+                    .unwrap_or(("", ""));
+                let err_url = if inp.error_base_url.is_empty() {
+                    "?"
+                } else {
+                    inp.error_base_url.as_str()
+                };
+                let log_msg = format!(
+                    "{} Endpoint unreachable on {}:{} ({}, observation #{}) — network endpoint {} held {:.0}s; slots on other endpoints serve, else it is probed again: {}",
+                    inp.log_prefix, kn, md, err_url, next_count, ep_label, delay, err_160
+                );
+                return json!({
+                    "delay_s": delay,
+                    "next_count": next_count,
+                    "next_probe_at": next_probe_at,
+                    "pairs": merged.into_iter().collect::<Vec<_>>(),
+                    "endpoint": ep.map(|(h, p)| json!([h, p])),
+                    "learned_deployment": Value::Null,
+                    "health_reason": Value::Null,
+                    "log_level": log_level,
+                    "log_message": log_msg,
+                });
+            }
+
+            // kind == "route"
+            if let Some(slot) = &inp.slot {
+                merged.extend(matching_route_pairs(slot, &inp.pool));
+            }
+            let learned_deployment = match inp.owner {
+                Some(o)
+                    if o == inp.slot_routing_owner_user_id
+                        && !inp.slot_route_deployment_id.is_empty() =>
+                {
+                    json!([o, inp.slot_routing_tenant_id, inp.slot_route_deployment_id])
+                }
+                _ => Value::Null,
+            };
+            let health_reason = format!(
+                "route_unavailable:{}",
+                if inp.error_code.is_empty() {
+                    "model_not_found"
+                } else {
+                    inp.error_code.as_str()
+                }
+            );
+            let (kn, md) = inp
+                .slot
+                .as_ref()
+                .map(|s| (s.key_name.as_str(), s.model.as_str()))
+                .unwrap_or(("", ""));
+            let status_label = if inp.status_code != 0 {
+                inp.status_code.to_string()
+            } else {
+                "?".to_owned()
+            };
+            let code_label = if inp.error_code.is_empty() {
+                "?"
+            } else {
+                inp.error_code.as_str()
+            };
+            let msg_body = if !inp.gateway_message.is_empty() {
+                inp.gateway_message.as_str()
+            } else {
+                err_160.as_str()
+            };
+            let log_msg = format!(
+                "{} Model route unavailable on {}:{} (HTTP {}, {}, verdict #{}): {} — provider/wire model held {:.0}s while other eligible routes serve",
+                inp.log_prefix, kn, md, status_label, code_label, next_count, msg_body, delay
+            );
+            json!({
+                "delay_s": delay,
+                "next_count": next_count,
+                "next_probe_at": next_probe_at,
+                "pairs": merged.into_iter().collect::<Vec<_>>(),
+                "learned_deployment": learned_deployment,
+                "health_reason": health_reason,
+                "log_level": log_level,
+                "log_message": log_msg,
+            })
+        }
+        _ => json!({"error": "unknown action"}),
+    }
+}
+
+/// Plan premature-close slot cooling (`_api_hygiene.py::_cool_slot_on_premature_close`).
+pub fn hygiene_plan_premature_close(
+    has_usage_dict: bool,
+    stream_state: &str,
+    usage_stream_state: &str,
+    missing_done: bool,
+    elapsed_ms: &Value,
+    chunks_received: &Value,
+    trace_id: &str,
+) -> Value {
+    if !has_usage_dict && stream_state.is_empty() {
+        return json!({"cool": false});
+    }
+    let effective_state = if !stream_state.is_empty() {
+        stream_state
+    } else {
+        usage_stream_state
+    };
+    if is_unusable_stream_state(effective_state, missing_done).is_none() {
+        return json!({"cool": false});
+    }
+    let label = if !effective_state.is_empty() {
+        effective_state
+    } else {
+        "legacy_missing_done"
+    };
+    let val_to_py_str = |v: &Value| -> String {
+        match v {
+            Value::Null => "0".to_owned(),
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        }
+    };
+    let elapsed_str = val_to_py_str(elapsed_ms);
+    let chunks_str = val_to_py_str(chunks_received);
+    json!({
+        "cool": true,
+        "label": label,
+        "truncation_error": format!(
+            "unusable provider stream state={label} elapsed_ms={elapsed_str} chunks={chunks_str}"
+        ),
+        "audit_event": "premature_close_cooldown",
+        "trace_id": trace_id,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

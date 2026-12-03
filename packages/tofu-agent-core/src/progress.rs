@@ -304,6 +304,37 @@ pub fn compute_nonretryable_failure_signature(
     Some(format!("{code}:{}", &digest[..16]))
 }
 
+/// Extended entry point for `progress_nonretryable_failure_signature` that also
+/// evaluates `execution_status` gating and parses JSON-string payloads directly in Rust.
+pub fn evaluate_nonretryable_failure_signature(p: &Map<String, Value>) -> Option<String> {
+    if let Some(exec_status) = p.get("execution_status").and_then(Value::as_str) {
+        if let Some(allowed) = p.get("failed_statuses").and_then(Value::as_array) {
+            if !allowed.iter().any(|v| v.as_str() == Some(exec_status)) {
+                return None;
+            }
+        }
+    }
+    let code = p.get("code").and_then(Value::as_str).unwrap_or("");
+    if code.is_empty() {
+        return None;
+    }
+    let fn_name = p.get("fn_name");
+    let arguments = p.get("arguments").unwrap_or(&Value::Null);
+    let batch_field = p.get("batch_field").and_then(Value::as_str);
+    let parsed_payload: Option<Value> = match p.get("payload") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+        Some(other) => Some(other.clone()),
+    };
+    compute_nonretryable_failure_signature(
+        code,
+        fn_name,
+        arguments,
+        batch_field,
+        parsed_payload.as_ref(),
+    )
+}
+
 // ── ProgressLedgerV2 ─────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]

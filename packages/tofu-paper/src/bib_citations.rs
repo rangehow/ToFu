@@ -1667,3 +1667,1155 @@ pub fn title_from_pdf_url(url_str: &str) -> String {
         cleaned
     }
 }
+
+// ── Deep Pass 2: Citation Verification, Atom XML, Walking, Audit Pages ───
+
+const CITATION_SIMILARITY_THRESHOLD: f64 = 0.85;
+const CITATION_YEAR_TOLERANCE: i64 = 1;
+const CITATION_MAX_AUTHORS: usize = 8;
+const CITATION_VERIFY_MAX_ENTRIES: usize = 8;
+const CITATION_MAX_SOURCE_FILES: usize = 512;
+const CITATION_MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+const CITATION_MAX_WALK_DEPTH: usize = 5;
+const CITATION_MAX_TEX_BYTES: usize = 2 * 1024 * 1024;
+const PAPER_TITLE_BATCH_MAX_IDS: usize = 20;
+const ARXIV_API_URL: &str = "http://export.arxiv.org/api/query";
+
+fn xml_unescape(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(rel_semi) = s[i..].find(';') {
+                let entity = &s[i + 1..i + rel_semi];
+                let decoded: Option<char> = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    e if e.starts_with("#x") || e.starts_with("#X") => {
+                        u32::from_str_radix(&e[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    e if e.starts_with('#') => e[1..].parse::<u32>().ok().and_then(char::from_u32),
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += rel_semi + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().expect("valid utf8");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn atom_feed_root_tag(xml: &str) -> Result<String, &'static str> {
+    let mut rest = xml.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        if let Some(after_pi) = rest.strip_prefix("<?") {
+            let Some(end) = after_pi.find("?>") else {
+                return Err("malformed XML");
+            };
+            rest = after_pi[end + 2..].trim_start();
+        } else if let Some(after_c) = rest.strip_prefix("<!--") {
+            let Some(end) = after_c.find("-->") else {
+                return Err("malformed XML");
+            };
+            rest = after_c[end + 3..].trim_start();
+        } else if let Some(after_dt) = rest.strip_prefix("<!") {
+            let Some(end) = after_dt.find('>') else {
+                return Err("malformed XML");
+            };
+            rest = after_dt[end + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let Some(after_lt) = rest.strip_prefix('<') else {
+        return Err("malformed XML");
+    };
+    let end = after_lt
+        .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        .ok_or("malformed XML")?;
+    let tag = &after_lt[..end];
+    if tag.is_empty() || !after_lt.contains('>') {
+        return Err("malformed XML");
+    }
+    // Minimal well-formedness check: root closing tag exists unless self-closing.
+    let close_bracket = after_lt.find('>').ok_or("malformed XML")?;
+    let self_closing = close_bracket > 0 && after_lt.as_bytes()[close_bracket - 1] == b'/';
+    if !self_closing && !rest.contains(&format!("</{tag}>")) {
+        return Err("malformed XML");
+    }
+    Ok(tag.to_string())
+}
+
+fn extract_xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let mut blocks = Vec::new();
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let mut pos = 0usize;
+    while let Some(start_rel) = xml[pos..].find(&open_prefix) {
+        let start = pos + start_rel;
+        let after_name = start + open_prefix.len();
+        let next_b = xml.as_bytes().get(after_name).copied();
+        if !matches!(next_b, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            pos = after_name;
+            continue;
+        }
+        let Some(open_end_rel) = xml[after_name..].find('>') else {
+            break;
+        };
+        let content_start = after_name + open_end_rel + 1;
+        if open_end_rel > 0 && xml.as_bytes()[after_name + open_end_rel - 1] == b'/' {
+            pos = content_start;
+            continue;
+        }
+        let Some(close_rel) = xml[content_start..].find(&close_tag) else {
+            break;
+        };
+        blocks.push(&xml[content_start..content_start + close_rel]);
+        pos = content_start + close_rel + close_tag.len();
+    }
+    blocks
+}
+
+fn first_xml_tag_text(block: &str, tag: &str) -> String {
+    extract_xml_blocks(block, tag)
+        .into_iter()
+        .next()
+        .map(xml_unescape)
+        .unwrap_or_default()
+}
+
+fn arxiv_version_suffix_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"v\d+$").expect("valid version regex"))
+}
+
+fn audit_cursor_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^c1:([0-9a-f]{64}):(0|[1-9][0-9]{0,9})$").expect("valid cursor regex")
+    })
+}
+
+fn cite_cmd_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\\(?:cite|citep|citet|citealt|citealp|citeauthor|citeyear|citeyearpar|parencite|textcite|autocite|footcite|smartcite|supercite|nocite)\s*(?:\[[^\]]{0,200}\])*\s*\{([^}]{1,2000})\}",
+        )
+        .expect("valid cite regex")
+    })
+}
+
+/// Op: `parse_arxiv_verify_atom`
+pub fn parse_arxiv_verify_atom(payload: &Value) -> PaperResult<Value> {
+    let xml = payload.get("xml").and_then(Value::as_str).unwrap_or("");
+    let entry = payload.get("entry").unwrap_or(&Value::Null);
+    if xml.trim().is_empty() {
+        return Err(PaperError::build_error(
+            "citation_backend",
+            "arXiv returned empty payload",
+        ));
+    }
+    let root_tag = atom_feed_root_tag(xml)
+        .map_err(|_| PaperError::build_error("citation_backend", "arXiv returned malformed XML"))?;
+    if !root_tag.ends_with("feed") {
+        return Err(PaperError::build_error(
+            "citation_backend",
+            "arXiv returned non-feed XML",
+        ));
+    }
+
+    let title = entry
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let entry_year_str: String = entry
+        .get("year")
+        .map(|v| match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        })
+        .unwrap_or_default()
+        .chars()
+        .take(4)
+        .collect();
+    let entry_year_num = entry_year_str.parse::<i64>().ok();
+
+    let mut best: Option<Value> = None;
+    let mut best_sim: f64 = 0.0;
+
+    for node in extract_xml_blocks(xml, "entry").into_iter().take(5) {
+        let t = strip_arxiv_text(&first_xml_tag_text(node, "title"));
+        let sim = title_similarity(title, &t);
+        if sim > best_sim {
+            let pub_str: String = first_xml_tag_text(node, "published")
+                .chars()
+                .take(4)
+                .collect();
+            let upd_str: String = first_xml_tag_text(node, "updated")
+                .chars()
+                .take(4)
+                .collect();
+            let pub_num = pub_str.parse::<i64>().ok();
+            let upd_num = upd_str.parse::<i64>().ok();
+
+            let mut year_val: Value = match pub_num {
+                Some(y) => json!(y),
+                None => Value::String(String::new()),
+            };
+            if let (Some(ey), Some(py), Some(uy)) = (entry_year_num, pub_num, upd_num) {
+                if (ey - py).abs() > CITATION_YEAR_TOLERANCE
+                    && (ey - uy).abs() <= CITATION_YEAR_TOLERANCE
+                {
+                    year_val = json!(uy);
+                }
+            }
+
+            let authors: Vec<Value> = extract_xml_blocks(node, "author")
+                .into_iter()
+                .take(CITATION_MAX_AUTHORS)
+                .map(|a| {
+                    let name = strip_arxiv_text(&first_xml_tag_text(a, "name"));
+                    json!({"author": {"display_name": name}})
+                })
+                .collect();
+
+            let id_text = first_xml_tag_text(node, "id");
+            let aid = id_text.rsplit("/abs/").next().unwrap_or("");
+            let aid_clean = arxiv_version_suffix_re().replace(aid, "").into_owned();
+            let doi = if !aid_clean.is_empty() {
+                format!("https://doi.org/10.48550/arXiv.{aid_clean}")
+            } else {
+                String::new()
+            };
+
+            best = Some(json!({
+                "id": "",
+                "doi": doi,
+                "display_name": t,
+                "authorships": authors,
+                "publication_year": year_val,
+                "primary_location": {"source": {"display_name": "arXiv"}},
+                "is_retracted": false,
+            }));
+            best_sim = sim;
+        }
+    }
+
+    match best {
+        Some(work) if best_sim >= CITATION_SIMILARITY_THRESHOLD => {
+            Ok(classify_citation(entry, Some(&work), best_sim))
+        }
+        _ => Ok(Value::Null),
+    }
+}
+
+/// Op: `select_and_classify_crossref_items`
+pub fn select_and_classify_crossref_items(payload: &Value) -> PaperResult<Value> {
+    let entry = payload.get("entry").unwrap_or(&Value::Null);
+    let data = payload.get("data").unwrap_or(&Value::Null);
+    let by_doi = payload
+        .get("by_doi")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let title = entry
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+
+    if by_doi {
+        let Some(item) = data.get("message").filter(|v| v.is_object()) else {
+            return Err(PaperError::build_error(
+                "citation_backend",
+                "Crossref returned malformed work payload",
+            ));
+        };
+        let work = crossref_item_to_work(item);
+        let sim = if !title.is_empty() {
+            title_similarity(
+                title,
+                work.get("display_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            )
+        } else {
+            1.0
+        };
+        return Ok(classify_citation(entry, Some(&work), sim));
+    }
+
+    let Some(items) = data
+        .get("message")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("items"))
+        .and_then(Value::as_array)
+    else {
+        return Err(PaperError::build_error(
+            "citation_backend",
+            "Crossref returned malformed search payload",
+        ));
+    };
+
+    let mut best: Option<Value> = None;
+    let mut best_sim: f64 = 0.0;
+    for item in items.iter().take(5) {
+        if !item.is_object() {
+            continue;
+        }
+        let work = crossref_item_to_work(item);
+        let sim = title_similarity(
+            title,
+            work.get("display_name")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        if sim > best_sim {
+            best = Some(work);
+            best_sim = sim;
+        }
+    }
+    match best {
+        Some(work) if best_sim >= CITATION_SIMILARITY_THRESHOLD => {
+            Ok(classify_citation(entry, Some(&work), best_sim))
+        }
+        _ => Ok(Value::Null),
+    }
+}
+
+/// Op: `select_and_classify_openalex_results`
+pub fn select_and_classify_openalex_results(payload: &Value) -> PaperResult<Value> {
+    let entry = payload.get("entry").unwrap_or(&Value::Null);
+    let data = payload.get("data").unwrap_or(&Value::Null);
+    let title = entry
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+
+    let results = data
+        .get("results")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut best: Option<&Value> = None;
+    let mut best_sim: f64 = 0.0;
+    for raw in results.iter().take(5) {
+        if !raw.is_object() {
+            continue;
+        }
+        let sim = title_similarity(
+            title,
+            raw.get("display_name")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        if sim > best_sim {
+            best = Some(raw);
+            best_sim = sim;
+        }
+    }
+    match best {
+        Some(work) if best_sim >= CITATION_SIMILARITY_THRESHOLD => {
+            Ok(classify_citation(entry, Some(work), best_sim))
+        }
+        _ => Ok(classify_citation(entry, None, best_sim)),
+    }
+}
+
+fn citation_safe_join_fs(base: &str, rel_path: &str) -> PaperResult<(String, std::path::PathBuf)> {
+    let rel = rel_path.replace('\\', "/");
+    let rel = rel.trim_start_matches('/').to_string();
+    let short_raw: String = rel_path.chars().take(160).collect();
+    if rel.is_empty() || rel.starts_with("../") || rel.contains("/../") || rel == ".." {
+        return Err(PaperError::build_error(
+            "source_path",
+            format!("Path '{short_raw}' escapes the document root"),
+        ));
+    }
+    let root = std::fs::canonicalize(base).unwrap_or_else(|_| std::path::PathBuf::from(base));
+    let joined = root.join(&rel);
+    let target = std::fs::canonicalize(&joined).unwrap_or(joined);
+    if target != root && !target.starts_with(&root) {
+        return Err(PaperError::build_error(
+            "source_path",
+            format!("Path '{short_raw}' escapes the document root"),
+        ));
+    }
+    Ok((rel, target))
+}
+
+/// Op: `citation_safe_rel_path`
+pub fn citation_safe_rel_path(payload: &Value) -> PaperResult<Value> {
+    let base = payload.get("base").and_then(Value::as_str).unwrap_or("");
+    let rel_path = payload
+        .get("rel_path")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let (rel, target) = citation_safe_join_fs(base, rel_path)?;
+    Ok(json!({
+        "rel": rel,
+        "target": target.to_string_lossy(),
+    }))
+}
+
+fn citation_walk_sources_fs(
+    base: &str,
+    suffixes: &[String],
+    require_complete: bool,
+) -> PaperResult<Vec<String>> {
+    let root = std::fs::canonicalize(base).map_err(|e| {
+        PaperError::build_error("source_path", format!("Cannot walk document root: {e}"))
+    })?;
+    let mut found: Vec<String> = Vec::new();
+    let lower_suffixes: Vec<String> = suffixes.iter().map(|s| s.to_ascii_lowercase()).collect();
+
+    fn walk(
+        current: &std::path::Path,
+        rel_dir: &str,
+        depth: usize,
+        lower_suffixes: &[String],
+        require_complete: bool,
+        found: &mut Vec<String>,
+    ) -> PaperResult<bool> {
+        let rd = match std::fs::read_dir(current) {
+            Ok(it) => it,
+            Err(e) => {
+                if require_complete {
+                    return Err(PaperError::build_error(
+                        "source_path",
+                        format!("Cannot walk document root: {e}"),
+                    ));
+                }
+                return Ok(true);
+            }
+        };
+        let mut dirs: Vec<String> = Vec::new();
+        let mut files: Vec<String> = Vec::new();
+        for entry in rd {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    if require_complete {
+                        return Err(PaperError::build_error(
+                            "source_path",
+                            format!("Cannot walk document root: {e}"),
+                        ));
+                    }
+                    continue;
+                }
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let p = entry.path();
+            let is_dir = std::fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false);
+            if is_dir {
+                if !name.starts_with('.')
+                    && !matches!(
+                        name.as_str(),
+                        "node_modules" | "__pycache__" | "venv" | ".venv"
+                    )
+                {
+                    dirs.push(name);
+                }
+            } else {
+                files.push(name);
+            }
+        }
+        dirs.sort();
+        files.sort();
+
+        if require_complete && !dirs.is_empty() {
+            if depth >= CITATION_MAX_WALK_DEPTH {
+                return Err(PaperError::build_error(
+                    "source_limit",
+                    "Citation source walk exceeds the depth budget",
+                ));
+            }
+            for d in &dirs {
+                if std::fs::symlink_metadata(current.join(d))
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(PaperError::build_error(
+                        "source_path",
+                        "Citation source walk cannot certify symlinked directories",
+                    ));
+                }
+            }
+        }
+
+        for name in files {
+            let lower = name.to_ascii_lowercase();
+            if lower_suffixes.iter().any(|suf| lower.ends_with(suf)) {
+                let rel = if rel_dir.is_empty() {
+                    name
+                } else {
+                    format!("{rel_dir}/{name}")
+                };
+                found.push(rel);
+                if require_complete && found.len() > CITATION_MAX_SOURCE_FILES {
+                    return Err(PaperError::build_error(
+                        "source_limit",
+                        "Citation source walk exceeds the file budget",
+                    ));
+                }
+                if !require_complete && found.len() >= CITATION_MAX_SOURCE_FILES {
+                    return Ok(false);
+                }
+            }
+        }
+
+        if depth < CITATION_MAX_WALK_DEPTH {
+            for d in dirs {
+                let child_rel = if rel_dir.is_empty() {
+                    d.clone()
+                } else {
+                    format!("{rel_dir}/{d}")
+                };
+                let cont = walk(
+                    &current.join(&d),
+                    &child_rel,
+                    depth + 1,
+                    lower_suffixes,
+                    require_complete,
+                    found,
+                )?;
+                if !cont {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    walk(&root, "", 0, &lower_suffixes, require_complete, &mut found)?;
+    Ok(found)
+}
+
+/// Op: `citation_walk_sources`
+pub fn citation_walk_sources(payload: &Value) -> PaperResult<Value> {
+    let base = payload.get("base").and_then(Value::as_str).unwrap_or("");
+    let suffixes: Vec<String> = payload
+        .get("suffixes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let require_complete = payload
+        .get("require_complete")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let found = citation_walk_sources_fs(base, &suffixes, require_complete)?;
+    Ok(json!(found))
+}
+
+/// Op: `citation_default_bib_path`
+pub fn citation_default_bib_path(payload: &Value) -> PaperResult<Value> {
+    let base = payload.get("base").and_then(Value::as_str).unwrap_or("");
+    let main_file = payload
+        .get("main_file")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let bibs = citation_walk_sources_fs(base, &[".bib".to_string()], false)?;
+    let main_dir = if let Some((dir, _)) = main_file.rsplit_once('/') {
+        format!("{dir}/")
+    } else {
+        String::new()
+    };
+    if !main_dir.is_empty() {
+        for rel in &bibs {
+            if rel.starts_with(&main_dir) {
+                return Ok(Value::String(rel.clone()));
+            }
+        }
+    }
+    if let Some(first) = bibs.first() {
+        return Ok(Value::String(first.clone()));
+    }
+    Ok(Value::String(format!("{main_dir}refs.bib")))
+}
+
+/// Op: `format_skipped_verify_row`
+pub fn format_skipped_verify_row(payload: &Value) -> PaperResult<Value> {
+    let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+    let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("");
+    match reason {
+        "no_doi_or_title" => Ok(json!({
+            "key": key,
+            "status": "skipped",
+            "evidence": {
+                "matched_title": "",
+                "matched_year": "",
+                "matched_venue": "",
+                "doi": "",
+                "openalex_id": "",
+                "similarity": 0.0,
+            },
+            "note": "entry has neither DOI nor title",
+        })),
+        "entry_limit" => {
+            let max_entries = payload
+                .get("max_entries")
+                .and_then(Value::as_u64)
+                .unwrap_or(CITATION_VERIFY_MAX_ENTRIES as u64);
+            Ok(json!({
+                "key": key,
+                "status": "skipped",
+                "evidence": {},
+                "reason": "entry_limit",
+                "note": format!("beyond the {max_entries}-entry verification budget"),
+            }))
+        }
+        "deadline" => Ok(json!({
+            "key": key,
+            "status": "skipped",
+            "evidence": {},
+            "reason": "deadline",
+            "note": "verification time budget exhausted",
+        })),
+        _ => {
+            let exc_name = payload
+                .get("exc_name")
+                .and_then(Value::as_str)
+                .unwrap_or("Exception");
+            Ok(json!({
+                "key": key,
+                "status": "skipped",
+                "evidence": {},
+                "reason": "backend_unavailable",
+                "note": format!("backend unavailable: {exc_name}"),
+            }))
+        }
+    }
+}
+
+fn snapshot_citation_sources_fs(
+    base: &str,
+    main_file: &str,
+) -> PaperResult<(Vec<(String, String)>, String)> {
+    let mut paths = citation_walk_sources_fs(
+        base,
+        &[".bib".to_string(), ".tex".to_string(), ".ltx".to_string()],
+        true,
+    )?;
+    paths.sort();
+
+    let mut sources: Vec<(String, String)> = Vec::with_capacity(paths.len());
+    let mut identities: Vec<Value> = Vec::with_capacity(paths.len());
+    let mut total_size: usize = 0;
+
+    for path in paths {
+        let cap = if path.to_ascii_lowercase().ends_with(".bib") {
+            MAX_BIB_BYTES
+        } else {
+            CITATION_MAX_TEX_BYTES
+        };
+        let (_, target) = citation_safe_join_fs(base, &path)?;
+        let data = std::fs::read(&target).map_err(|_| {
+            PaperError::build_error("source_path", format!("Cannot read citation source {path}"))
+        })?;
+        if data.len() > cap {
+            return Err(PaperError::build_error(
+                "source_limit",
+                format!("{path} exceeds the {cap}-byte read budget"),
+            ));
+        }
+        total_size += data.len();
+        if total_size > CITATION_MAX_SOURCE_BYTES {
+            return Err(PaperError::build_error(
+                "source_limit",
+                "Citation sources exceed the total byte budget",
+            ));
+        }
+        let mut h = Sha256::new();
+        h.update(&data);
+        identities.push(json!([path, hex::encode(h.finalize())]));
+        sources.push((path, String::from_utf8_lossy(&data).into_owned()));
+    }
+
+    let real_base = std::fs::canonicalize(base)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| base.to_string());
+    let identity = json!([1, real_base, main_file, identities]);
+    let encoded = serde_json::to_string(&identity).unwrap_or_default();
+    let mut dh = Sha256::new();
+    dh.update(encoded.as_bytes());
+    let digest = hex::encode(dh.finalize());
+    Ok((sources, digest))
+}
+
+/// Op: `plan_citation_audit_page`
+pub fn plan_citation_audit_page(payload: &Value) -> PaperResult<Value> {
+    let base = payload.get("base").and_then(Value::as_str).unwrap_or("");
+    let main_file = payload
+        .get("main_file")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let max_entries_val = payload
+        .get("max_entries")
+        .cloned()
+        .unwrap_or_else(|| json!(CITATION_VERIFY_MAX_ENTRIES));
+    let max_entries = match &max_entries_val {
+        Value::Number(n) if !n.is_f64() => n
+            .as_u64()
+            .map(|u| u as usize)
+            .filter(|&u| (1..=CITATION_VERIFY_MAX_ENTRIES).contains(&u)),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        PaperError::build_error("citation_query", "Invalid citation verification page size")
+    })?;
+
+    let cursor_val = payload
+        .get("cursor")
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    let Some(cursor) = cursor_val.as_str() else {
+        return Err(PaperError::build_error(
+            "citation_cursor",
+            "Invalid citation continuation cursor",
+        ));
+    };
+    if !cursor.is_empty() && (cursor.len() > 80 || !audit_cursor_re().is_match(cursor)) {
+        return Err(PaperError::build_error(
+            "citation_cursor",
+            "Invalid citation continuation cursor",
+        ));
+    }
+
+    let (sources, source_digest) = snapshot_citation_sources_fs(base, main_file)?;
+    let mut start: usize = 0;
+    if !cursor.is_empty() {
+        let caps = audit_cursor_re().captures(cursor).ok_or_else(|| {
+            PaperError::build_error("citation_cursor", "Invalid citation continuation cursor")
+        })?;
+        if caps.get(1).map(|m| m.as_str()) != Some(source_digest.as_str()) {
+            return Err(PaperError::build_error(
+                "citation_source_changed",
+                "Citation sources changed; restart the audit without a cursor",
+            ));
+        }
+        start = caps
+            .get(2)
+            .and_then(|m| m.as_str().parse::<usize>().ok())
+            .unwrap_or(0);
+    }
+
+    let mut bib_files: Vec<String> = Vec::new();
+    let mut tex_files: Vec<String> = Vec::new();
+    let mut tex_pairs: Vec<(String, String)> = Vec::new();
+    let mut entries: Vec<Value> = Vec::new();
+    let mut duplicates: HashSet<String> = HashSet::new();
+    let mut bib_keys: HashSet<String> = HashSet::new();
+
+    for (path, text) in &sources {
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".bib") {
+            bib_files.push(path.clone());
+            let (heads, repeated) = parse_bib_entries(text, MAX_BIB_ENTRIES + 1);
+            if heads.len() > MAX_BIB_ENTRIES {
+                return Err(PaperError::build_error(
+                    "bib_limit",
+                    format!("Bibliography {path} exceeds the entry budget"),
+                ));
+            }
+            for head in heads {
+                if !bib_keys.insert(head.key.clone()) {
+                    duplicates.insert(head.key);
+                }
+            }
+            for dup in repeated {
+                duplicates.insert(dup);
+            }
+            entries.extend(collect_bib_entries(text, path));
+        } else if lower.ends_with(".tex") || lower.ends_with(".ltx") {
+            tex_files.push(path.clone());
+            tex_pairs.push((path.clone(), text.clone()));
+        }
+    }
+
+    if start > 0 && start >= entries.len() {
+        return Err(PaperError::build_error(
+            "citation_cursor",
+            "Citation cursor is past the bibliography",
+        ));
+    }
+
+    let mut cites: HashSet<String> = HashSet::new();
+    for (_, text) in &tex_pairs {
+        let cleaned = strip_tex_comments(text);
+        for cap in cite_cmd_re().captures_iter(&cleaned) {
+            if let Some(m) = cap.get(1) {
+                for key in m.as_str().split(',') {
+                    let k = key.trim();
+                    if !k.is_empty() && k.chars().count() <= 256 {
+                        cites.insert(k.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let end_slice = (start + max_entries).min(entries.len());
+    let batch: Vec<Value> = entries[start..end_slice].to_vec();
+
+    let mut dup_sorted: Vec<String> = duplicates.into_iter().collect();
+    dup_sorted.sort();
+    let mut undefined: Vec<String> = cites
+        .iter()
+        .filter(|k| k.as_str() != "*" && !bib_keys.contains(k.as_str()))
+        .cloned()
+        .collect();
+    undefined.sort();
+    let mut unused: Vec<String> = if cites.contains("*") {
+        Vec::new()
+    } else {
+        bib_keys
+            .iter()
+            .filter(|k| !cites.contains(k.as_str()))
+            .cloned()
+            .collect()
+    };
+    unused.sort();
+
+    let first_bib = bib_files.first().map(String::as_str).unwrap_or("");
+    let bibliography = bibliography_status_from_sources(&tex_pairs, first_bib);
+
+    Ok(json!({
+        "source_digest": source_digest,
+        "start": start,
+        "bib_files": bib_files,
+        "tex_files": tex_files,
+        "entries_total": entries.len(),
+        "batch": batch,
+        "duplicates": dup_sorted,
+        "undefined": undefined,
+        "unused": unused,
+        "bibliography": bibliography,
+    }))
+}
+
+/// Op: `finalize_citation_audit_page`
+pub fn finalize_citation_audit_page(payload: &Value) -> PaperResult<Value> {
+    let plan = payload.get("plan").unwrap_or(&Value::Null);
+    let rows_in = payload
+        .get("rows")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let verify_snapshot = payload
+        .get("verify_snapshot")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let source_digest = plan
+        .get("source_digest")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if verify_snapshot {
+        let base = payload.get("base").and_then(Value::as_str).unwrap_or("");
+        let main_file = payload
+            .get("main_file")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (_, current_digest) = snapshot_citation_sources_fs(base, main_file)?;
+        if current_digest != source_digest {
+            return Err(PaperError::build_error(
+                "citation_source_changed",
+                "Citation sources changed during verification; restart the audit",
+            ));
+        }
+    }
+
+    let start = plan.get("start").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let entries_total = plan
+        .get("entries_total")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let batch = plan
+        .get("batch")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let attempted = rows_in
+        .iter()
+        .position(|r| {
+            matches!(
+                r.get("reason").and_then(Value::as_str),
+                Some("deadline" | "entry_limit")
+            )
+        })
+        .unwrap_or(rows_in.len());
+
+    let mut rows: Vec<Value> = Vec::with_capacity(attempted);
+    for (entry, row) in batch.iter().zip(rows_in.iter()).take(attempted) {
+        let mut r_obj = row.as_object().cloned().unwrap_or_default();
+        r_obj.insert(
+            "source_file".to_string(),
+            entry
+                .get("source_file")
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new())),
+        );
+        r_obj.insert(
+            "line".to_string(),
+            entry.get("line").cloned().unwrap_or(Value::Null),
+        );
+        rows.push(Value::Object(r_obj));
+    }
+
+    let end = start + attempted;
+    let current_cursor = format!("c1:{source_digest}:{start}");
+    let skipped = rows
+        .iter()
+        .any(|r| r.get("status").and_then(Value::as_str) == Some("skipped"));
+    let next_cursor: Value = if end < entries_total {
+        Value::String(format!("c1:{source_digest}:{end}"))
+    } else {
+        Value::Null
+    };
+    let retry_cursor: Value = if skipped {
+        Value::String(current_cursor.clone())
+    } else {
+        Value::Null
+    };
+
+    Ok(json!({
+        "bib_files": plan.get("bib_files").cloned().unwrap_or_else(|| json!([])),
+        "tex_files": plan.get("tex_files").cloned().unwrap_or_else(|| json!([])),
+        "entries_total": entries_total,
+        "verifications": rows,
+        "duplicates": plan.get("duplicates").cloned().unwrap_or_else(|| json!([])),
+        "undefined": plan.get("undefined").cloned().unwrap_or_else(|| json!([])),
+        "unused": plan.get("unused").cloned().unwrap_or_else(|| json!([])),
+        "bibliography": plan.get("bibliography").cloned().unwrap_or_else(|| json!({})),
+        "source_digest": source_digest,
+        "cursor": current_cursor,
+        "next_cursor": next_cursor,
+        "retry_cursor": retry_cursor,
+        "coverage": {
+            "start": start,
+            "end": end,
+            "remaining": entries_total.saturating_sub(end),
+            "complete": start == 0 && end == entries_total && !skipped,
+        },
+    }))
+}
+
+/// Op: `format_citation_audit_card`
+pub fn format_citation_audit_card(payload: &Value) -> PaperResult<Value> {
+    let summary = payload.get("summary").unwrap_or(payload);
+    let has_suspicious = summary
+        .get("has_suspicious")
+        .map(crate::paper_tools::py_truthy)
+        .unwrap_or(false);
+    if !has_suspicious {
+        return Ok(Value::Null);
+    }
+
+    let mut suspicious: Vec<Value> = Vec::new();
+    if let Some(arr) = summary.get("suspicious").and_then(Value::as_array) {
+        for r in arr {
+            let cit = r.get("citation").and_then(Value::as_object);
+            let ev = r.get("evidence").and_then(Value::as_object);
+            let doi = cit
+                .and_then(|c| c.get("doi"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let arxiv_id = cit
+                .and_then(|c| c.get("arxiv_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let title = cit
+                .and_then(|c| c.get("title"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let identifier = doi.or(arxiv_id).or(title).unwrap_or("(unknown)");
+            let kind = if doi.is_some() {
+                "DOI"
+            } else if arxiv_id.is_some() {
+                "arXiv"
+            } else {
+                "title"
+            };
+            suspicious.push(json!({
+                "identifier": identifier,
+                "kind": kind,
+                "reason": ev.and_then(|e| e.get("reason")).and_then(Value::as_str).unwrap_or(""),
+                "checked": ev.and_then(|e| e.get("checked")).and_then(Value::as_str).unwrap_or(""),
+                "claimedTitle": ev.and_then(|e| e.get("claimed_title")).and_then(Value::as_str).unwrap_or(""),
+                "matchedTitle": ev.and_then(|e| e.get("matched_title")).and_then(Value::as_str).unwrap_or(""),
+            }));
+        }
+    }
+
+    Ok(json!({
+        "total": summary.get("total").cloned().unwrap_or_else(|| json!(0)),
+        "counts": summary.get("counts").cloned().unwrap_or_else(|| json!({})),
+        "suspicious": suspicious,
+    }))
+}
+
+/// Op: `plan_arxiv_titles_batch`
+pub fn plan_arxiv_titles_batch(payload: &Value) -> PaperResult<Value> {
+    let raw_ids = payload
+        .get("arxiv_ids")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut requested: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (index, val) in raw_ids.iter().enumerate() {
+        if index >= PAPER_TITLE_BATCH_MAX_IDS {
+            return Err(PaperError::value_error(format!(
+                "arXiv title batch accepts at most {PAPER_TITLE_BATCH_MAX_IDS} ids"
+            )));
+        }
+        let normalized = normalize_arxiv_id(val);
+        if !normalized.is_empty() && seen.insert(normalized.clone()) {
+            requested.push(normalized);
+        }
+    }
+    if requested.is_empty() {
+        return Ok(json!({
+            "requested": [],
+            "url": "",
+        }));
+    }
+    let joined = requested.join(",");
+    // Python `urllib.parse.quote(s)` keeps unreserved ASCII + `/`.
+    const PY_QUOTE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~')
+        .remove(b'/');
+    let id_list = percent_encoding::utf8_percent_encode(&joined, PY_QUOTE_SET).to_string();
+    let url = format!(
+        "{ARXIV_API_URL}?id_list={id_list}&start=0&max_results={}",
+        requested.len()
+    );
+    Ok(json!({
+        "requested": requested,
+        "url": url,
+    }))
+}
+
+/// Op: `parse_arxiv_atom_title`
+pub fn parse_arxiv_atom_title(payload: &Value) -> PaperResult<Value> {
+    let xml = payload.get("xml").and_then(Value::as_str).unwrap_or("");
+    let _ =
+        atom_feed_root_tag(xml).map_err(|_| PaperError::value_error("malformed arXiv Atom XML"))?;
+    let Some(entry) = extract_xml_blocks(xml, "entry").into_iter().next() else {
+        return Ok(Value::String(String::new()));
+    };
+    let title = strip_arxiv_text(&first_xml_tag_text(entry, "title"));
+    Ok(Value::String(title))
+}
+
+/// Op: `parse_arxiv_atom_titles_batch`
+pub fn parse_arxiv_atom_titles_batch(payload: &Value) -> PaperResult<Value> {
+    let xml = payload.get("xml").and_then(Value::as_str).unwrap_or("");
+    let _ =
+        atom_feed_root_tag(xml).map_err(|_| PaperError::value_error("malformed arXiv Atom XML"))?;
+    let requested_set: HashSet<String> = payload
+        .get("requested")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut titles = Map::new();
+    for entry in extract_xml_blocks(xml, "entry") {
+        let id_raw = first_xml_tag_text(entry, "id");
+        let normalized = normalize_arxiv_id(&Value::String(id_raw));
+        if normalized.is_empty() || !requested_set.contains(&normalized) {
+            continue;
+        }
+        let title = strip_arxiv_text(&first_xml_tag_text(entry, "title"));
+        if !title.is_empty() {
+            titles.entry(normalized).or_insert(Value::String(title));
+        }
+    }
+    Ok(Value::Object(titles))
+}
+
+#[cfg(test)]
+mod deep_pass2_tests {
+    use super::*;
+
+    #[test]
+    fn atom_parsing_and_batch_title_planning() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>http://arxiv.org/abs/2501.00001v2</id>
+    <published>2025-01-02T00:00:00Z</published>
+    <updated>2025-01-03T00:00:00Z</updated>
+    <title>Attention Is   All &amp; Everything</title>
+    <author><name>Alice Smith</name></author>
+  </entry>
+</feed>"#;
+        let t = parse_arxiv_atom_title(&json!({"xml": xml})).unwrap();
+        assert_eq!(t, "Attention Is All & Everything");
+
+        let batch = parse_arxiv_atom_titles_batch(&json!({
+            "xml": xml,
+            "requested": ["2501.00001"],
+        }))
+        .unwrap();
+        assert_eq!(batch["2501.00001"], "Attention Is All & Everything");
+
+        let verified = parse_arxiv_verify_atom(&json!({
+            "xml": xml,
+            "entry": {"key": "smith2025", "title": "Attention Is All & Everything", "year": "2025", "authors": ["Alice Smith"]},
+        }))
+        .unwrap();
+        assert_eq!(verified["status"], "verified");
+    }
+
+    #[test]
+    fn citation_audit_card_shapes_suspicious() {
+        let none_card = format_citation_audit_card(&json!({"has_suspicious": false})).unwrap();
+        assert!(none_card.is_null());
+
+        let card = format_citation_audit_card(&json!({
+            "has_suspicious": true,
+            "total": 2,
+            "counts": {"verified": 1, "suspicious": 1, "unverifiable": 0},
+            "suspicious": [{
+                "citation": {"arxiv_id": "9999.99999"},
+                "evidence": {"reason": "not_found", "checked": "arxiv", "claimed_title": "X", "matched_title": ""},
+            }]
+        }))
+        .unwrap();
+        assert_eq!(card["suspicious"][0]["kind"], "arXiv");
+        assert_eq!(card["suspicious"][0]["identifier"], "9999.99999");
+    }
+}

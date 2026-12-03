@@ -1,0 +1,99 @@
+#![forbid(unsafe_code)]
+//! `tofu-server`: one Rust process that composes the native HTTP front and its
+//! explicit gaps.
+//!
+//! Responsibility: start without a Python backend for the indexed API surface
+//! by wiring the owners that already exist:
+//! - HTTP transport, auth gate, native routes and conversation SSE from
+//!   `tofu-front-host` (routes are reused, never reimplemented);
+//! - the loopback storage.v2 client from `tofu-storage-client` (one shared
+//!   session pool) and `tofu-front-push`'s wake hub;
+//! - process lifecycle state ([`lifecycle`]) and a manager boundary
+//!   ([`manager`]) that names the external `tofu-manager` supervisor as the
+//!   restart owner instead of pretending to replace it;
+//! - a resident execution port ([`execution`]) that fails closed with a typed
+//!   `execution_host_unavailable` while `tofu-core-rs` remains an evidence-only
+//!   prototype.
+//!
+//! The server runs `standalone`: a named `TOFU_FRONT_UPSTREAM` is a typed
+//! configuration error, unclaimed paths are `404`, and nothing proxies to or
+//! spawns Python. Entry points: [`compose`], [`server::run_serve`],
+//! [`server::run_check`].
+//!
+//! Known gaps are recorded in `docs/ARCHITECTURE.md`, "Rust-only server
+//! composition": resident task/agent execution, the WS `/api/push` socket
+//! door, manager-owned restart/rollback, and TLS termination.
+
+pub mod composition;
+pub mod config;
+pub mod engine;
+pub mod execution;
+pub mod lifecycle;
+pub mod logging;
+pub mod manager;
+pub mod server;
+pub mod storage;
+
+pub use composition::{compose, BootReport, Composition};
+pub use config::{ConfigError, ServerConfig, StorageConfig};
+pub use engine::{
+    EngineCapability, EngineError, EngineOwner, EnginePort, EngineRoundReceipt, EngineRoundRequest,
+    UnavailableEngine,
+};
+pub use execution::{
+    ExecutionCapability, ExecutionError, ExecutionGate, ExecutionOwner, ExecutionPort,
+    ExecutionReceipt, ExecutionRequest, UnavailableExecution,
+};
+pub use lifecycle::{Lifecycle, LifecycleState};
+pub use logging::{LogLevel, Logger};
+pub use manager::{ExternalSupervisor, ManagerError, ManagerKind, ManagerPort, ManagerStatus};
+pub use storage::{OpenedStorage, StorageError, StorageMode};
+
+/// Typed startup/serve failure. Configuration and storage errors are rendered
+/// by the binary and exit non-zero; nothing is downgraded to a fallback owner.
+#[derive(Debug)]
+pub enum ServerError {
+    Config(ConfigError),
+    Storage(StorageError),
+    /// The retained front host rejected its explicit configuration.
+    Host(String),
+    /// The listener could not bind.
+    Bind(std::io::Error),
+    /// The accept loop ended with a transport error.
+    Serve(String),
+}
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Config(error) => write!(formatter, "configuration: {error}"),
+            Self::Storage(error) => write!(formatter, "{error}"),
+            Self::Host(detail) => write!(formatter, "front host composition: {detail}"),
+            Self::Bind(error) => write!(formatter, "listener bind failed: {error}"),
+            Self::Serve(detail) => write!(formatter, "serve loop failed: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for ServerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Config(error) => Some(error),
+            Self::Storage(error) => Some(error),
+            Self::Bind(error) => Some(error),
+            Self::Host(_) | Self::Serve(_) => None,
+        }
+    }
+}
+
+impl From<ConfigError> for ServerError {
+    fn from(error: ConfigError) -> Self {
+        Self::Config(error)
+    }
+}
+
+impl From<StorageError> for ServerError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}

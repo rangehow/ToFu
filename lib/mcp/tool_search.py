@@ -15,7 +15,7 @@ import hashlib
 import re
 import threading
 import time
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -274,7 +274,7 @@ def record_mcp_tool_used(
         _record_used_name(state, namespaced_name)
 
 
-def _serialize_tools_for_expand(index: CatalogIndex) -> list[dict[str, Any]]:
+def _serialize_index_for_selection(index: CatalogIndex) -> list[dict[str, Any]]:
     return [
         {
             'name': t.name,
@@ -282,28 +282,11 @@ def _serialize_tools_for_expand(index: CatalogIndex) -> list[dict[str, Any]]:
             'short_name': t.short_name,
             'bundle': t.bundle,
             'requires': list(t.requires),
+            'aliases': list(t.aliases),
+            'intents': list(t.intents),
         }
         for t in index.tools
     ]
-
-
-def _expand_dependencies(index: CatalogIndex, names: list[str]) -> list[str]:
-    return list(_rust_call('mcp_expand_bundles_and_deps', {
-        'tools': _serialize_tools_for_expand(index),
-        'names': names,
-        'expand_bundles': False,
-        'expand_deps': True,
-    }))
-
-
-def _expand_bundles(index: CatalogIndex, names: list[str], limit: int) -> list[str]:
-    return list(_rust_call('mcp_expand_bundles_and_deps', {
-        'tools': _serialize_tools_for_expand(index),
-        'names': names,
-        'bundle_limit': int(limit),
-        'expand_bundles': True,
-        'expand_deps': False,
-    }))
 
 
 def _apply_query_phrase_boosts(
@@ -438,46 +421,22 @@ def select_active_mcp_tools(
     if len(index.tools) <= max(1, int(limit or DEFAULT_ACTIVE_LIMIT)):
         return freeze_wire_definitions(
             scope or state_key, [tool.definition for tool in index.tools], _now=now)
-    wanted = max(1, min(int(limit or DEFAULT_ACTIVE_LIMIT), 8))
-
     query_term_counts, _query_digest = _query_profile(query)
-
-    score_by_name: dict[str, float] = defaultdict(float)
-    for term, query_frequency in query_term_counts.items():
-        postings = index.term_postings.get(term)
-        if not postings:
-            continue
-        weight = 1.0 + len(index.tools) / len(postings)
-        for name, tool_frequency in postings:
-            score_by_name[name] += query_frequency * tool_frequency * weight
-
-    qtext = str(query or '').casefold().strip()
-    if qtext and len(qtext) <= index.max_query_boost_chars:
-        _apply_query_phrase_boosts(
-            index, score_by_name, qtext,
-            query_has_terms=bool(query_term_counts),
-        )
-    ranked = sorted(
-        (-score, name) for name, score in score_by_name.items()
-        if score > 0
-    )
-
-    selected = list(dict.fromkeys(retained_used))
-    for _negative, name in ranked:
-        if name not in selected:
-            selected.append(name)
-        if len(selected) >= wanted:
-            break
-    if not selected:
-        selected = list(index.fallback_names[:min(4, wanted)])
+    wanted = max(1, min(int(limit or DEFAULT_ACTIVE_LIMIT), 8))
     cap = max(wanted, len(retained_used))
-    selected = selected[:cap]
-    selected = list(_rust_call('mcp_expand_bundles_and_deps', {
-        'tools': _serialize_tools_for_expand(index),
-        'names': selected,
-        'bundle_limit': int(cap),
-        'expand_bundles': True,
-        'expand_deps': True,
+    selected = list(_rust_call('mcp_select_active_tool_names', {
+        'tools': _serialize_index_for_selection(index),
+        'term_postings': {
+            term: [[name, int(frequency)] for name, frequency in rows]
+            for term, rows in index.term_postings.items()
+        },
+        'fallback_names': list(index.fallback_names),
+        'max_query_boost_chars': int(index.max_query_boost_chars),
+        'query_terms': [[term, int(count)] for term, count in query_term_counts.items()],
+        'qtext': str(query or '').casefold().strip(),
+        'retained_used': list(retained_used),
+        'limit': wanted,
+        'cap': cap,
     }))
 
     definitions = [index.by_name[name].definition for name in selected]

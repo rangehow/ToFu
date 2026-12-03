@@ -1,12 +1,16 @@
 //! Pure-Rust outbound OpenAI Chat Completions → OpenAI Responses API helpers.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::conversion;
+use crate::diagnostics::dumps_py_default;
 use crate::reasoning;
 use crate::responses_replay;
 use crate::rpc::RpcError;
+use crate::wire_utils;
 
 pub const MAX_TOOL_NAME: usize = 64;
 
@@ -300,10 +304,7 @@ pub fn convert_tool_choice(
                 }));
             }
             Some("allowed_tools") => {
-                let mode = obj
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .unwrap_or("auto");
+                let mode = obj.get("mode").and_then(Value::as_str).unwrap_or("auto");
                 let mut converted_tools = Vec::new();
                 if let Some(arr) = obj.get("tools").and_then(Value::as_array) {
                     for entry in arr {
@@ -317,7 +318,9 @@ pub fn convert_tool_choice(
                         let kind = if custom_execute && name == "execute" {
                             "custom"
                         } else {
-                            eobj.get("type").and_then(Value::as_str).unwrap_or("function")
+                            eobj.get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("function")
                         };
                         let truncated = truncate_name(name, reverse)?;
                         converted_tools.push(json!({
@@ -786,5 +789,701 @@ pub fn build_responses_envelope(params: &Value) -> Result<Value, RpcError> {
     Ok(json!({
         "out": Value::Object(out),
         "omitted_report": Value::Object(omitted_report),
+    }))
+}
+
+// ── Feature gates & profile normalization ────────────────────────────────
+
+pub const PROGRAMMATIC_MAX_OUTPUT_BYTES: usize = 1_048_576;
+
+pub fn programmatic_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "content": {"type": "string"},
+            "truncated": {"type": "boolean"},
+        },
+        "required": ["content", "truncated"],
+        "additionalProperties": false,
+    })
+}
+
+fn extract_url_host(url: &str) -> String {
+    let trimmed = url.trim();
+    let after_scheme = match trimmed.find("://") {
+        Some(idx) => &trimmed[idx + 3..],
+        None => return String::new(),
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.to_ascii_lowercase()
+}
+
+pub fn normalize_responses_feature_profile(
+    value: &str,
+    protocol: &str,
+    base_url: &str,
+    oauth: &str,
+) -> String {
+    if !protocol.trim().eq_ignore_ascii_case("responses") {
+        return String::new();
+    }
+    if oauth.trim().eq_ignore_ascii_case("codex") {
+        return "codex".to_owned();
+    }
+    let raw = value.trim().to_ascii_lowercase();
+    if matches!(raw.as_str(), "compatible" | "openai" | "codex") {
+        return if raw == "codex" {
+            "compatible".to_owned()
+        } else {
+            raw
+        };
+    }
+    if extract_url_host(base_url) == "api.openai.com" {
+        "openai".to_owned()
+    } else {
+        "compatible".to_owned()
+    }
+}
+
+pub fn responses_out_feature_gates(params: &Value) -> Value {
+    let body = params.get("body").and_then(Value::as_object);
+    let profile = params
+        .get("profile")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    let is_gpt_56 = params
+        .get("is_gpt_56")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let selected = params.get("selected").filter(|v| v.is_object());
+    let oauth = if profile == "codex" { "codex" } else { "" };
+
+    let feature_profile = body
+        .and_then(|b| b.get("_responses_feature_profile"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let legacy_public = is_gpt_56 && profile != "codex" && feature_profile == "openai";
+    let legacy_stateful =
+        (is_gpt_56 && (legacy_public || feature_profile.is_empty())) || profile == "codex";
+
+    let supports = |feature: &str, legacy: bool| -> bool {
+        wire_utils::route_feature(selected, feature, "responses", oauth).unwrap_or(legacy)
+    };
+
+    let replay_enabled = supports("responses_reasoning_replay", legacy_stateful);
+    let has_freeform_execute = body
+        .and_then(|b| b.get("tools"))
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools.iter().any(|t| {
+                t.as_object().is_some_and(|tobj| {
+                    tobj.get("type").and_then(Value::as_str) == Some("function")
+                        && tobj
+                            .get("function")
+                            .and_then(Value::as_object)
+                            .is_some_and(|f| {
+                                f.get("name").and_then(Value::as_str) == Some("execute")
+                                    && f.get("x-tofu-freeform").and_then(Value::as_bool)
+                                        == Some(true)
+                            })
+                })
+            })
+        });
+    let custom_execute = supports("responses_custom_tool", false) && has_freeform_execute;
+    let summary_enabled = supports(
+        "responses_reasoning_summary",
+        profile == "codex" || legacy_public,
+    );
+    let cache_enabled = supports("responses_prompt_cache", legacy_stateful);
+    let compaction_enabled = supports("responses_compaction", legacy_public);
+    let breakpoint_mode = body
+        .and_then(|b| b.get("_gpt56_breakpoint_mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("implicit")
+        .to_ascii_lowercase();
+    let programmatic_mode = body
+        .and_then(|b| b.get("_programmatic_tool_calling"))
+        .and_then(Value::as_str)
+        .unwrap_or("off")
+        .to_ascii_lowercase();
+    let resolved_ptc = body
+        .and_then(|b| b.get("_resolved_programmatic_backend"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut programmatic_enabled = supports("responses_programmatic", legacy_public)
+        && matches!(programmatic_mode.as_str(), "auto" | "on");
+    if !resolved_ptc.is_empty() && resolved_ptc != "native_openai" {
+        programmatic_enabled = false;
+    }
+    let multi_agent_mode = body
+        .and_then(|b| b.get("_multi_agent_mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let resolved_ma = body
+        .and_then(|b| b.get("_resolved_multi_agent_backend"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut multi_agent_enabled =
+        supports("responses_multi_agent", legacy_public) && multi_agent_mode == "read_only";
+    if !resolved_ma.is_empty() && resolved_ma != "native_openai" {
+        multi_agent_enabled = false;
+    }
+    let default_image_detail = if supports("responses_image_detail", legacy_public)
+        && body
+            .and_then(|b| b.get("_image_detail"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("original"))
+    {
+        "original"
+    } else {
+        ""
+    };
+
+    json!({
+        "legacy_public": legacy_public,
+        "legacy_stateful": legacy_stateful,
+        "replay_enabled": replay_enabled,
+        "custom_execute": custom_execute,
+        "summary_enabled": summary_enabled,
+        "cache_enabled": cache_enabled,
+        "compaction_enabled": compaction_enabled,
+        "breakpoint_mode": breakpoint_mode,
+        "programmatic_enabled": programmatic_enabled,
+        "multi_agent_enabled": multi_agent_enabled,
+        "supports_text_verbosity": supports("responses_text_verbosity", legacy_public),
+        "supports_reasoning_mode": supports("responses_reasoning_mode", legacy_public),
+        "supports_safety_identifier": supports("responses_safety_identifier", legacy_public),
+        "supports_cache_breakpoints": supports("responses_cache_breakpoints", legacy_public),
+        "default_image_detail": default_image_detail,
+    })
+}
+
+pub fn enable_programmatic_tools(tools: &[Value], eligible: &HashSet<String>) -> Vec<Value> {
+    let schema = programmatic_output_schema();
+    let mut converted = Vec::with_capacity(tools.len() + 1);
+    let mut enabled: usize = 0;
+    for tool in tools {
+        let Some(obj) = tool.as_object() else {
+            converted.push(tool.clone());
+            continue;
+        };
+        let mut copied = obj.clone();
+        if copied.get("type").and_then(Value::as_str) == Some("function")
+            && copied
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| eligible.contains(n))
+        {
+            copied.insert(
+                "allowed_callers".to_owned(),
+                json!(["direct", "programmatic"]),
+            );
+            copied.insert("output_schema".to_owned(), schema.clone());
+            enabled += 1;
+        }
+        converted.push(Value::Object(copied));
+    }
+    if enabled > 0 {
+        converted.push(json!({"type": "programmatic_tool_calling"}));
+    }
+    converted
+}
+
+pub fn convert_tools(
+    tools: &[Value],
+    reverse: &mut Map<String, Value>,
+) -> Result<Vec<Value>, RpcError> {
+    let mut converted = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let Some(obj) = tool.as_object() else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) != Some("function") {
+            converted.push(tool.clone());
+            continue;
+        }
+        let func = obj.get("function").and_then(Value::as_object);
+        let raw_name = func
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let name = truncate_name(raw_name, reverse)?;
+        let mut t = Map::new();
+        t.insert("type".to_owned(), Value::String("function".to_owned()));
+        t.insert("name".to_owned(), Value::String(name));
+        if let Some(desc) = func
+            .and_then(|f| f.get("description"))
+            .filter(|v| value_is_truthy(v))
+        {
+            t.insert("description".to_owned(), desc.clone());
+        }
+        if let Some(params) = func.and_then(|f| f.get("parameters")) {
+            t.insert("parameters".to_owned(), params.clone());
+        }
+        let strict = func
+            .and_then(|f| f.get("strict"))
+            .cloned()
+            .unwrap_or(Value::Bool(false));
+        t.insert("strict".to_owned(), strict);
+        converted.push(Value::Object(t));
+    }
+    Ok(converted)
+}
+
+// ── Full messages_to_input ───────────────────────────────────────────────
+
+fn val_to_trimmed_str(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.trim().to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        other => other.to_string().trim().to_owned(),
+    }
+}
+
+/// Occurrence-safe adjacent assistant-tool-call to tool-result pairing.
+/// Returns `(assistant_msg_idx, tool_call_idx, tool_result_msg_idx)`.
+fn adjacent_call_result_pairs(messages: &[Value]) -> Vec<(usize, usize, usize)> {
+    let mut pairs = Vec::new();
+    let mut pos = 0usize;
+    while pos < messages.len() {
+        let Some(msg) = messages[pos].as_object() else {
+            pos += 1;
+            continue;
+        };
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            pos += 1;
+            continue;
+        }
+        let calls = msg
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if calls.is_empty() {
+            pos += 1;
+            continue;
+        }
+        let mut results_by_id: HashMap<String, VecDeque<usize>> = HashMap::new();
+        let mut rpos = pos + 1;
+        while rpos < messages.len() {
+            let Some(rmsg) = messages[rpos].as_object() else {
+                break;
+            };
+            if rmsg.get("role").and_then(Value::as_str) != Some("tool") {
+                break;
+            }
+            if let Some(tid) = rmsg.get("tool_call_id").map(val_to_trimmed_str) {
+                if !tid.is_empty() {
+                    results_by_id.entry(tid).or_default().push_back(rpos);
+                }
+            }
+            rpos += 1;
+        }
+        for (cidx, call) in calls.iter().enumerate() {
+            let Some(cobj) = call.as_object() else {
+                continue;
+            };
+            let cid = cobj.get("id").map(val_to_trimmed_str).unwrap_or_default();
+            if !cid.is_empty() {
+                if let Some(q) = results_by_id.get_mut(&cid) {
+                    if let Some(result_idx) = q.pop_front() {
+                        pairs.push((pos, cidx, result_idx));
+                    }
+                }
+            }
+        }
+        pos = (pos + 1).max(rpos);
+    }
+    pairs
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> (String, bool) {
+    if value.len() <= max_bytes {
+        return (value.to_owned(), false);
+    }
+    if max_bytes == 0 {
+        return (String::new(), true);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    (value[..end].to_owned(), true)
+}
+
+fn text_lane_content(content: &Value) -> Value {
+    if let Some(obj) = content.as_object() {
+        if obj.get("__screenshot__").is_some_and(value_is_truthy) {
+            let fb = obj
+                .get("_text_fallback")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("[Image captured]");
+            return Value::String(fb.to_owned());
+        }
+        if obj.get("__batch_images__").is_some_and(value_is_truthy) {
+            let fb = obj
+                .get("_text_content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("[Images loaded]");
+            return Value::String(fb.to_owned());
+        }
+    }
+    content.clone()
+}
+
+fn encode_programmatic_output(content: &Value, max_bytes: Option<usize>) -> (String, usize, bool) {
+    let degraded = text_lane_content(content);
+    let raw_text = match &degraded {
+        Value::String(s) => s.clone(),
+        Value::Null => dumps_py_default(&Value::String(String::new())),
+        other => dumps_py_default(other),
+    };
+    let (text, truncated) = match max_bytes {
+        Some(limit) => truncate_utf8_bytes(&raw_text, limit),
+        None => (raw_text, false),
+    };
+    let consumed = text.len();
+    let envelope = json!({"content": text, "truncated": truncated});
+    (dumps_py_default(&envelope), consumed, truncated)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn responses_out_messages_to_input(
+    messages: &[Value],
+    reverse: &mut Map<String, Value>,
+    wire_ids: &Map<String, Value>,
+    replay_response_items: bool,
+    allow_compaction: bool,
+    programmatic_tool_names: &HashSet<String>,
+    custom_execute: bool,
+    default_image_detail: &str,
+) -> Result<Value, RpcError> {
+    let mut custom_call_keys: HashSet<(usize, usize)> = HashSet::new();
+    for (m_idx, message) in messages.iter().enumerate() {
+        let Some(mobj) = message.as_object() else {
+            continue;
+        };
+        if mobj.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let indices = responses_replay::custom_call_indices(mobj).map_err(|e| {
+            let code = e.code.unwrap_or(e.message);
+            pce(&code)
+        })?;
+        if custom_execute {
+            for c_idx in indices {
+                custom_call_keys.insert((m_idx, c_idx));
+            }
+        }
+    }
+
+    let mut custom_results: HashSet<usize> = HashSet::new();
+    let mut call_name_by_result: HashMap<usize, String> = HashMap::new();
+    let mut call_caller_by_result: HashMap<usize, Map<String, Value>> = HashMap::new();
+    for (m_idx, c_idx, r_idx) in adjacent_call_result_pairs(messages) {
+        if custom_call_keys.contains(&(m_idx, c_idx)) {
+            custom_results.insert(r_idx);
+        }
+        if let Some(call) = messages[m_idx]
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.get(c_idx))
+            .and_then(Value::as_object)
+        {
+            if let Some(name) = call
+                .get("function")
+                .and_then(Value::as_object)
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+            {
+                if !name.is_empty() {
+                    call_name_by_result.insert(r_idx, name.to_owned());
+                }
+            }
+            if let Some(caller) = call.get("caller").and_then(Value::as_object) {
+                call_caller_by_result.insert(r_idx, caller.clone());
+            }
+        }
+    }
+
+    let mut program_output_bytes: HashMap<String, usize> = HashMap::new();
+
+    let mut compact_at: Option<usize> = None;
+    if replay_response_items && allow_compaction {
+        for (idx, msg) in messages.iter().enumerate() {
+            if let Some(raw) = msg
+                .as_object()
+                .and_then(|m| m.get("_responses_items"))
+                .and_then(Value::as_array)
+            {
+                let filtered = filter_response_items(raw, true);
+                if filtered
+                    .iter()
+                    .any(|it| it.get("type").and_then(Value::as_str) == Some("compaction"))
+                {
+                    compact_at = Some(idx);
+                }
+            }
+        }
+    }
+
+    let mut replay_allowed_types: HashSet<String> = HashSet::new();
+    if replay_response_items {
+        for &t in REPLAY_RESPONSE_ITEM_TYPES {
+            replay_allowed_types.insert(t.to_owned());
+        }
+        if allow_compaction {
+            replay_allowed_types.insert("compaction".to_owned());
+        }
+    }
+
+    let mut items: Vec<Value> = Vec::new();
+    let mut lineage_emits: Vec<Value> = Vec::new();
+
+    for (index, msg) in messages.iter().enumerate() {
+        let Some(msg_obj) = msg.as_object() else {
+            continue;
+        };
+        let role = msg_obj.get("role").and_then(Value::as_str).unwrap_or("");
+        let content = msg_obj
+            .get("_anthropic_content_blocks")
+            .filter(|v| value_is_truthy(v))
+            .or_else(|| msg_obj.get("content"));
+
+        if let Some(cat) = compact_at {
+            if index < cat && !matches!(role, "system" | "developer") {
+                continue;
+            }
+        }
+
+        let function_calls = if role == "assistant" {
+            build_function_call_items(msg, reverse, wire_ids, custom_execute)?
+        } else {
+            Vec::new()
+        };
+
+        if role == "assistant" {
+            let has_custom = !responses_replay::custom_call_indices(msg_obj)
+                .map_err(|e| {
+                    let code = e.code.unwrap_or(e.message);
+                    pce(&code)
+                })?
+                .is_empty();
+            if replay_response_items || has_custom {
+                let native_order = responses_replay::ordered_replay(
+                    msg_obj,
+                    &function_calls,
+                    &replay_allowed_types,
+                    !replay_response_items,
+                )
+                .map_err(|e| {
+                    let code = e.code.unwrap_or(e.message);
+                    pce(&code)
+                })?;
+                if let Some(ordered) = native_order {
+                    items.extend(ordered);
+                    continue;
+                }
+                if replay_response_items {
+                    if let Some(raw) = msg_obj.get("_responses_items").and_then(Value::as_array) {
+                        items.extend(filter_response_items(raw, allow_compaction));
+                    }
+                }
+            }
+        }
+
+        if role == "tool" {
+            let content_list = content.and_then(Value::as_array);
+            let has_images = content_list.is_some_and(|arr| {
+                arr.iter().any(|b| {
+                    b.as_object()
+                        .and_then(|o| o.get("type"))
+                        .and_then(Value::as_str)
+                        == Some("image_url")
+                })
+            });
+            let mut output = if has_images {
+                let parts: Vec<Value> = content_list
+                    .unwrap()
+                    .iter()
+                    .map(|block| {
+                        let btype = block
+                            .as_object()
+                            .and_then(|o| o.get("type"))
+                            .and_then(Value::as_str);
+                        if btype == Some("image_url") {
+                            input_image_part(block, default_image_detail)
+                        } else {
+                            let txt = block
+                                .as_object()
+                                .and_then(|o| o.get("text"))
+                                .cloned()
+                                .unwrap_or_else(|| Value::String(String::new()));
+                            json!({"type": "input_text", "text": txt})
+                        }
+                    })
+                    .collect();
+                Value::Array(parts)
+            } else {
+                match content {
+                    Some(Value::String(s)) => Value::String(s.clone()),
+                    Some(other) if !other.is_null() => Value::String(dumps_py_default(other)),
+                    _ => Value::String(dumps_py_default(&Value::String(String::new()))),
+                }
+            };
+
+            let caller_present = msg_obj.contains_key("caller");
+            let mut caller = msg_obj.get("caller").cloned();
+            if !caller_present || caller.as_ref().is_none_or(Value::is_null) {
+                if let Some(inferred) = call_caller_by_result.get(&index) {
+                    caller = Some(Value::Object(inferred.clone()));
+                }
+            }
+            let raw_call_id = msg_obj
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let call_id = wire_ids
+                .get(raw_call_id)
+                .and_then(Value::as_str)
+                .unwrap_or(raw_call_id)
+                .to_owned();
+            let tool_name = call_name_by_result
+                .get(&index)
+                .map(String::as_str)
+                .unwrap_or("");
+            let is_program = caller
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|c| c.get("type"))
+                .and_then(Value::as_str)
+                == Some("program");
+            if is_program && has_images {
+                return Err(pce("programmatic_image_output_unrepresentable"));
+            }
+            if !has_images && (is_program || programmatic_tool_names.contains(tool_name)) {
+                let mut max_bytes: Option<usize> = None;
+                let mut caller_id = String::new();
+                if is_program {
+                    caller_id = caller
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .and_then(|c| c.get("caller_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let used = program_output_bytes.get(&caller_id).copied().unwrap_or(0);
+                    max_bytes = Some(PROGRAMMATIC_MAX_OUTPUT_BYTES.saturating_sub(used));
+                }
+                let (encoded, consumed, _truncated) =
+                    encode_programmatic_output(&output, max_bytes);
+                output = Value::String(encoded);
+                if is_program {
+                    *program_output_bytes.entry(caller_id).or_insert(0) += consumed;
+                }
+            }
+
+            let out_type = if custom_results.contains(&index) {
+                "custom_tool_call_output"
+            } else {
+                "function_call_output"
+            };
+            let mut tool_output = Map::new();
+            tool_output.insert("type".to_owned(), Value::String(out_type.to_owned()));
+            tool_output.insert("call_id".to_owned(), Value::String(call_id));
+            tool_output.insert("output".to_owned(), output);
+            if let Some(ref cval) = caller {
+                if let Some(cobj) = cval.as_object() {
+                    if cobj.get("type").and_then(Value::as_str) != Some("multi_agent") {
+                        tool_output.insert("caller".to_owned(), Value::Object(cobj.clone()));
+                    }
+                } else if caller_present && !cval.is_null() {
+                    tool_output.insert("caller".to_owned(), cval.clone());
+                }
+            }
+            items.push(Value::Object(tool_output));
+            continue;
+        }
+
+        let api_role = if role == "system" { "developer" } else { role };
+        let mut content_parts: Vec<Value> = Vec::new();
+        if let Some(Value::String(s)) = content {
+            if !s.is_empty() {
+                let part_type = if role == "assistant" {
+                    "output_text"
+                } else {
+                    "input_text"
+                };
+                content_parts.push(json!({"type": part_type, "text": s}));
+            }
+        } else if let Some(Value::Array(arr)) = content {
+            for block in arr {
+                let Some(bobj) = block.as_object() else {
+                    continue;
+                };
+                match bobj.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        let part_type = if role == "assistant" {
+                            "output_text"
+                        } else {
+                            "input_text"
+                        };
+                        let txt = bobj
+                            .get("text")
+                            .cloned()
+                            .unwrap_or_else(|| Value::String(String::new()));
+                        content_parts.push(json!({"type": part_type, "text": txt}));
+                    }
+                    Some("image_url") if role == "user" => {
+                        content_parts.push(input_image_part(block, default_image_detail));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let phase_messages = if role == "assistant" {
+            responses_replay::replay_phase_messages(msg)
+        } else {
+            Vec::new()
+        };
+        if !phase_messages.is_empty() {
+            items.extend(phase_messages);
+        } else if role != "assistant" || !content_parts.is_empty() {
+            let item_index = items.len();
+            items.push(json!({
+                "type": "message",
+                "role": api_role,
+                "content": content_parts,
+            }));
+            lineage_emits.push(json!({
+                "source_index": index,
+                "item_index": item_index,
+                "content_parts": items[item_index]["content"],
+            }));
+        }
+
+        items.extend(function_calls);
+    }
+
+    Ok(json!({
+        "items": items,
+        "reverse": Value::Object(reverse.clone()),
+        "lineage_emits": lineage_emits,
     }))
 }

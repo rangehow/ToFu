@@ -278,6 +278,13 @@ fn start_drives_a_tool_round_and_commits_a_terminal() {
     assert!(snapshot.published_events >= 4);
     assert!(snapshot.terminal.is_some());
     assert!(fixture.store.terminal().is_some());
+
+    let replay = fixture
+        .host
+        .start(start_request(7, "task-1", "attempt-1"))
+        .unwrap();
+    assert!(replay.duplicate);
+    assert_eq!(provider.requests().len(), 2, "a duplicate start reran the engine");
 }
 
 #[test]

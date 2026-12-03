@@ -498,6 +498,22 @@ mod tests {
     }
 
     #[test]
+    fn the_gate_admits_native_start_and_returns_typed_unsupported_instead_of_503() {
+        use tofu_front_host::RequestGate;
+        let execution = Arc::new(execution());
+        let gate = crate::execution::ExecutionGate::new(execution);
+        assert!(gate.refuse(&Method::POST, "/api/v4/tasks/start").is_none());
+        assert!(gate.refuse(&Method::POST, "/api/v4/tasks/t/abort").is_none());
+        assert!(gate.refuse(&Method::POST, "/api/v4/chat/abort/t").is_none());
+        let refusal = gate
+            .refuse(&Method::POST, "/api/v4/tasks/t/tool_result")
+            .expect("tool_result is not native");
+        assert_eq!(refusal.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(refusal.code, "execution_operation_unsupported");
+        assert!(!refusal.detail.contains("execution_host_unavailable"));
+    }
+
+    #[test]
     fn a_python_task_kind_is_a_typed_unsupported_start() {
         let execution = execution();
         let failure = execution

@@ -83,13 +83,27 @@ def attach_gateway_contract_documents(task, search_mode: str) -> bool:
         include_program_action=include_program)
     # Historical call names are admitted for replay, not reintroduced on the
     # model wire. Program policy is still enforced by the shared handler.
-    compatibility_schemas = [execute_tools_schema(), execute_program_schema()]
+    compatibility_schemas = [execute_tools_schema()]
+    if include_program:
+        compatibility_schemas.append(execute_program_schema())
+    # The gateway surface and the compatibility aliases can name the same
+    # schema (``execute_tools``); compile each wire contract once.
+    seen_names: set[str] = set()
+    unique_schemas: list[dict] = []
+    for schema in [*schemas, *compatibility_schemas]:
+        name = str((schema.get('function') or {}).get('name') or '')
+        if name and name in seen_names:
+            continue
+        if name:
+            seen_names.add(name)
+        unique_schemas.append(schema)
+    schemas = unique_schemas
     task['_tool_gateway_names'] = [schema['function']['name']
-                                   for schema in schemas + compatibility_schemas]
+                                   for schema in schemas]
 
     try:
         gateway_documents = compile_execution_contract_documents(
-            schemas + compatibility_schemas,
+            schemas,
             namespace='gateway',
         )
     except Exception as error:
@@ -339,6 +353,23 @@ def _assemble_round_tools(cfg, task, mcfg):
         # A continuation's grant admits its role's catalog, which the role surface above
         # already projected: it keeps its request Turn's tools and wire (docs/ROUTER.md R15).
         allowed = granted_tools(profile, assignment=assignment)
+        # ``GrantedTools`` admits every tool of a granted MCP server through
+        # ``__contains__``; materialize those names for the pure-Rust filter,
+        # which sees only an explicit list.
+        allowed_names = set(allowed)
+        mcp_servers = frozenset(getattr(allowed, 'mcp_servers', ()) or ())
+        if mcp_servers:
+            from lib.mcp.types import parse_namespaced_name
+            candidates = {
+                str((tool.get('function') or {}).get('name') or '')
+                for tool in [*(tool_list or ()), *(cfg.get('_executableToolCatalog') or ()),
+                             *(cfg.get('_mcpAllowedToolCatalog') or ())]
+                if isinstance(tool, dict)
+            }
+            allowed_names |= {
+                name for name in candidates
+                if name and (parse_namespaced_name(name) or ('',))[0] in mcp_servers
+            }
         # A scheduler name or the workspace submit a Worker's grant admits without listing
         # it (derived for grants frozen before) is executable but not direct: search_tools/
         # execute_tools reach it, and the frozen grant's wire, name budget and prompt prefix stay.
@@ -348,7 +379,7 @@ def _assemble_round_tools(cfg, task, mcfg):
                     '_executableToolNamespaceByName', '_toolDiscoveryPolicyByName',
                     '_toolScriptSafeByName', '_executableToolSearchTextByName')
         filtered = _rust_call('orchestrator.filter_dispatch_grant_tools', {
-            'allowed': sorted(allowed),
+            'allowed': sorted(allowed_names),
             'unlisted': sorted(unlisted),
             'tool_list': tool_list,
             'executable_catalog': cfg.get('_executableToolCatalog', []),

@@ -336,6 +336,20 @@ def project_tool_wire(body, *, api_protocol, base_url='', oauth='', log_prefix='
             projection_evidence=_orchestration_sink,
             required_direct_names=_required_direct_names,
             model=body.get('model') or '')
+        # MCP tools are search-only, so a program-tier gateway alone would not
+        # advertise the stable calls gateway the search-only contract names
+        # (``execute_tools``). Keep it alongside the program action only when
+        # MCP tools are withheld; ordinary programmatic turns stay single-gateway.
+        if isinstance(_executable_catalog, list) and isinstance(body.get('tools'), list):
+            from lib.tools.mcp_exposure import withholds_mcp_tools
+            if withholds_mcp_tools(_executable_catalog, _wire_catalog):
+                _gateway_names = {
+                    str((tool.get('function') or {}).get('name') or '')
+                    for tool in body['tools'] if isinstance(tool, dict)
+                }
+                if 'execute_tools' not in _gateway_names:
+                    from lib.tools.gateway import execute_tools_schema
+                    body['tools'].append(execute_tools_schema(include_program=False))
         if isinstance(_orchestration_sink, dict) and _programmatic_exposure == 'code_api':
             _after_names = {str((tool.get('function') or {}).get('name') or '')
                             for tool in body['tools'] if isinstance(tool, dict)}

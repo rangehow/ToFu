@@ -1,0 +1,192 @@
+//! Minimal structured logging for the composition process.
+//!
+//! The server needs one bounded, dependency-free sink that is safe to call from
+//! startup, request-gate and shutdown paths. It writes one line per event to
+//! stderr and, when the binary supplies an explicit path, appends the same line
+//! to that file. Failures to write never abort the server: stderr is the
+//! operator channel, not a durable product store.
+//!
+//! Log verbosity is operational only. It never gates a capability or changes a
+//! response.
+
+use std::fmt::Write as _;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Supported verbosity levels, ordered from most to least verbose.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "debug" | "trace" => Some(Self::Debug),
+            "info" => Some(Self::Info),
+            "warn" | "warning" => Some(Self::Warn),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "DEBUG",
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+}
+
+impl std::fmt::Display for LogLevel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+struct FileSink {
+    path: PathBuf,
+    file: Mutex<std::fs::File>,
+}
+
+/// One process logger. Cloneable through `Arc`.
+pub struct Logger {
+    level: LogLevel,
+    file: Option<FileSink>,
+}
+
+impl Logger {
+    /// Build a logger. `file` is explicit (the binary's `--log-file`); absent
+    /// means stderr only. An explicit file that cannot be opened is a startup
+    /// error, never a silent downgrade.
+    pub fn new(level: LogLevel, file: Option<&Path>) -> std::io::Result<Arc<Self>> {
+        let file = match file {
+            Some(path) => Some(FileSink {
+                path: path.to_path_buf(),
+                file: Mutex::new(OpenOptions::new().create(true).append(true).open(path)?),
+            }),
+            None => None,
+        };
+        Ok(Arc::new(Self { level, file }))
+    }
+
+    pub fn level(&self) -> LogLevel {
+        self.level
+    }
+
+    /// Log one event with structured, non-secret fields.
+    pub fn event(&self, level: LogLevel, event: &str, fields: &[(&str, String)]) {
+        if level < self.level {
+            return;
+        }
+        let mut line = String::with_capacity(96);
+        let _ = write!(
+            line,
+            "ts={} level={} event={}",
+            epoch_seconds(),
+            level,
+            event
+        );
+        for (key, value) in fields {
+            let _ = write!(line, " {key}={}", quote_if_needed(value));
+        }
+        line.push('\n');
+        let _ = std::io::stderr().write_all(line.as_bytes());
+        if let Some(sink) = &self.file {
+            if let Ok(mut file) = sink.file.lock() {
+                let _ = file.write_all(line.as_bytes());
+                let _ = file.flush();
+            }
+        }
+    }
+
+    pub fn info(&self, event: &str, fields: &[(&str, String)]) {
+        self.event(LogLevel::Info, event, fields);
+    }
+
+    pub fn warn(&self, event: &str, fields: &[(&str, String)]) {
+        self.event(LogLevel::Warn, event, fields);
+    }
+
+    pub fn error(&self, event: &str, fields: &[(&str, String)]) {
+        self.event(LogLevel::Error, event, fields);
+    }
+
+    /// Path of the explicit log file, when one was opened. Used by the boot
+    /// report so the operator can see where the auxiliary sink lives.
+    pub fn file_path(&self) -> Option<&Path> {
+        self.file.as_ref().map(|sink| sink.path.as_path())
+    }
+}
+
+impl std::fmt::Debug for Logger {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Logger")
+            .field("level", &self.level)
+            .field("file", &self.file.as_ref().map(|sink| &sink.path))
+            .finish()
+    }
+}
+
+fn epoch_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn quote_if_needed(value: &str) -> String {
+    if value.is_empty() {
+        return "\"\"".to_owned();
+    }
+    if value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'.' | b'_' | b'-' | b'/' | b':' | b'@' | b'+')
+    }) {
+        return value.to_owned();
+    }
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levels_parse_and_order() {
+        assert_eq!(LogLevel::parse("debug"), Some(LogLevel::Debug));
+        assert_eq!(LogLevel::parse("WARNING"), Some(LogLevel::Warn));
+        assert_eq!(LogLevel::parse("error"), Some(LogLevel::Error));
+        assert_eq!(LogLevel::parse("nope"), None);
+        assert!(LogLevel::Debug < LogLevel::Info);
+        assert!(LogLevel::Warn < LogLevel::Error);
+    }
+
+    #[test]
+    fn values_with_spaces_are_json_quoted() {
+        assert_eq!(quote_if_needed("plain-value"), "plain-value");
+        assert_eq!(quote_if_needed("two words"), "\"two words\"");
+        assert_eq!(quote_if_needed(""), "\"\"");
+    }
+
+    #[test]
+    fn explicit_file_sink_is_reported() {
+        let path = std::env::temp_dir().join(format!("tofu-server-log-{}.log", std::process::id()));
+        let logger = Logger::new(LogLevel::Info, Some(&path)).expect("open log file");
+        logger.info("test.event", &[("answer", "42".to_owned())]);
+        assert_eq!(logger.file_path(), Some(path.as_path()));
+        let text = std::fs::read_to_string(&path).expect("log file exists");
+        assert!(text.contains("event=test.event"), "{text}");
+        assert!(text.contains("answer=42"), "{text}");
+        let _ = std::fs::remove_file(path);
+    }
+}

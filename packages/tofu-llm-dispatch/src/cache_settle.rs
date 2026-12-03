@@ -412,6 +412,380 @@ pub fn keys_to_prune(
     drop_keys
 }
 
+// ── Stateful CacheSettleStore (stored on RpcState) ──
+
+#[derive(Clone, Debug, Default)]
+struct CodexTimingEntry {
+    last_send: f64,
+    last_end: f64,
+    pending_write: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PlanBeforeSendInput {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub conv_id: String,
+    #[serde(default)]
+    pub est_tokens: i64,
+    #[serde(default)]
+    pub now: f64,
+    #[serde(default)]
+    pub cache_profile: String,
+    #[serde(default)]
+    pub log_prefix: String,
+    #[serde(default = "default_threshold_tokens")]
+    pub threshold_tokens: i64,
+    #[serde(default)]
+    pub cold_enabled: bool,
+    #[serde(default = "default_window_ms")]
+    pub window_ms: f64,
+    #[serde(default = "default_max_wait_ms")]
+    pub max_wait_ms: f64,
+    #[serde(default = "default_cold_window_ms")]
+    pub cold_window_ms: f64,
+    #[serde(default = "default_cold_max_wait_ms")]
+    pub cold_max_wait_ms: f64,
+    #[serde(default = "default_codex_threshold")]
+    pub codex_threshold_tokens: i64,
+    #[serde(default = "default_codex_send_interval_ms")]
+    pub codex_send_interval_ms: f64,
+    #[serde(default = "default_codex_visibility_ms")]
+    pub codex_visibility_window_ms: f64,
+    #[serde(default = "default_codex_max_wait_ms")]
+    pub codex_max_wait_ms: f64,
+}
+
+fn default_threshold_tokens() -> i64 {
+    30_000
+}
+fn default_window_ms() -> f64 {
+    1500.0
+}
+fn default_max_wait_ms() -> f64 {
+    4000.0
+}
+fn default_cold_window_ms() -> f64 {
+    18000.0
+}
+fn default_cold_max_wait_ms() -> f64 {
+    20000.0
+}
+fn default_codex_threshold() -> i64 {
+    CODEX_AUTO_CACHE_MIN_TOKENS
+}
+fn default_codex_send_interval_ms() -> f64 {
+    4200.0
+}
+fn default_codex_visibility_ms() -> f64 {
+    5000.0
+}
+fn default_codex_max_wait_ms() -> f64 {
+    6000.0
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CacheSettleStore {
+    last_end: BTreeMap<String, (f64, bool)>,
+    codex_timing: BTreeMap<String, CodexTimingEntry>,
+    codex_health: BTreeMap<String, Map<String, Value>>,
+}
+
+impl CacheSettleStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn prune(&mut self, now: f64) {
+        let le_ts: BTreeMap<String, f64> = self
+            .last_end
+            .iter()
+            .map(|(k, &(ts, _))| (k.clone(), ts))
+            .collect();
+        for k in keys_to_prune(&le_ts, now, ENTRY_TTL_S, MAX_ENTRIES) {
+            self.last_end.remove(&k);
+        }
+
+        let ct_ts: BTreeMap<String, f64> = self
+            .codex_timing
+            .iter()
+            .map(|(k, v)| (k.clone(), v.last_end))
+            .collect();
+        for k in keys_to_prune(&ct_ts, now, ENTRY_TTL_S, MAX_ENTRIES) {
+            self.codex_timing.remove(&k);
+        }
+
+        let ch_ts: BTreeMap<String, f64> = self
+            .codex_health
+            .iter()
+            .map(|(k, v)| {
+                let ts = v
+                    .get("last_end")
+                    .and_then(Value::as_f64)
+                    .filter(|&x| x != 0.0)
+                    .or_else(|| v.get("updated").and_then(Value::as_f64))
+                    .unwrap_or(0.0);
+                (k.clone(), ts)
+            })
+            .collect();
+        for k in keys_to_prune(&ch_ts, now, ENTRY_TTL_S, MAX_ENTRIES) {
+            self.codex_health.remove(&k);
+        }
+    }
+
+    pub fn plan_before_send(&mut self, inp: &PlanBeforeSendInput) -> Value {
+        if !inp.enabled || inp.conv_id.is_empty() {
+            return json!({
+                "mode": "none",
+                "wait_s": 0.0,
+                "record_codex_send_after_sleep": false,
+                "log_message": Value::Null,
+            });
+        }
+
+        if uses_codex_cache_timing(&inp.cache_profile)
+            && inp.est_tokens >= inp.codex_threshold_tokens
+        {
+            let (wait_s, reason) = match self.codex_timing.get(&inp.conv_id) {
+                None => (0.0, ""),
+                Some(st) => compute_codex_wait(&CodexWaitRequest {
+                    est_tokens: inp.est_tokens,
+                    threshold_tokens: inp.codex_threshold_tokens,
+                    now: inp.now,
+                    last_send: st.last_send,
+                    last_end: st.last_end,
+                    pending_write: st.pending_write,
+                    send_interval_ms: inp.codex_send_interval_ms,
+                    visibility_window_ms: inp.codex_visibility_window_ms,
+                    max_wait_ms: inp.codex_max_wait_ms,
+                }),
+            };
+            if wait_s > 0.0 {
+                let log_msg = format!(
+                    "{} [CacheSettle] holding {:.2}s for Codex conv={} (~{}k tok; {})",
+                    inp.log_prefix,
+                    wait_s,
+                    inp.conv_id,
+                    inp.est_tokens / 1000,
+                    reason
+                );
+                return json!({
+                    "mode": "codex",
+                    "wait_s": wait_s,
+                    "reason": reason,
+                    "record_codex_send_after_sleep": true,
+                    "log_message": log_msg,
+                });
+            }
+            self.record_codex_send(&inp.conv_id, inp.now);
+            return json!({
+                "mode": "codex",
+                "wait_s": 0.0,
+                "reason": reason,
+                "record_codex_send_after_sleep": false,
+                "log_message": Value::Null,
+            });
+        }
+
+        let (last_ts, last_cold) = match self.last_end.get(&inp.conv_id) {
+            Some(&(ts, cold)) => (Some(ts), cold),
+            None => (None, false),
+        };
+        let (wait_s, elapsed, window_s) = compute_generic_wait(&GenericWaitRequest {
+            enabled: inp.enabled,
+            conv_id: inp.conv_id.clone(),
+            est_tokens: inp.est_tokens,
+            threshold_tokens: inp.threshold_tokens,
+            now: inp.now,
+            last_ts,
+            last_cold,
+            cold_enabled: inp.cold_enabled,
+            window_ms: inp.window_ms,
+            max_wait_ms: inp.max_wait_ms,
+            cold_window_ms: inp.cold_window_ms,
+            cold_max_wait_ms: inp.cold_max_wait_ms,
+        });
+        if wait_s <= 0.0 {
+            return json!({
+                "mode": "generic",
+                "wait_s": 0.0,
+                "record_codex_send_after_sleep": false,
+                "log_message": Value::Null,
+            });
+        }
+        let log_msg = format!(
+            "{} [CacheSettle] holding {:.2}s before big prefix (~{}k tok) conv={} so prior round cache write settles ({:.2}s since prior stream end, window {:.2}s)",
+            inp.log_prefix,
+            wait_s,
+            inp.est_tokens / 1000,
+            inp.conv_id,
+            elapsed,
+            window_s
+        );
+        json!({
+            "mode": "generic",
+            "wait_s": wait_s,
+            "elapsed_s": elapsed,
+            "window_s": window_s,
+            "record_codex_send_after_sleep": false,
+            "log_message": log_msg,
+        })
+    }
+
+    pub fn record_codex_send(&mut self, conv_id: &str, sent_at: f64) {
+        if conv_id.is_empty() {
+            return;
+        }
+        let entry = self.codex_timing.entry(conv_id.to_owned()).or_default();
+        entry.last_send = sent_at;
+        if self.codex_timing.len() > MAX_ENTRIES {
+            self.prune(sent_at);
+        }
+    }
+
+    pub fn record_end(
+        &mut self,
+        conv_id: &str,
+        now: f64,
+        cold_write: bool,
+        cache_profile: &str,
+        pending_write: Option<bool>,
+        enabled: bool,
+    ) {
+        if conv_id.is_empty() || !enabled {
+            return;
+        }
+        if pending_write == Some(false) {
+            self.last_end.remove(conv_id);
+        } else {
+            self.last_end.insert(conv_id.to_owned(), (now, cold_write));
+        }
+        if uses_codex_cache_timing(cache_profile) {
+            let st = self.codex_timing.entry(conv_id.to_owned()).or_default();
+            st.last_end = now;
+            st.pending_write = pending_write.unwrap_or(false);
+        }
+        if self.last_end.len() > MAX_ENTRIES {
+            self.prune(now);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_codex_store(
+        &mut self,
+        conv_id: &str,
+        input_tokens: Option<i64>,
+        cache_read: Option<i64>,
+        wire_bytes: Option<&Value>,
+        wire_region: Option<&Value>,
+        wire_routing: Option<&Value>,
+        now: f64,
+    ) -> Value {
+        if conv_id.is_empty() {
+            return json!({
+                "result": {},
+                "log_level": Value::Null,
+                "log_message": Value::Null,
+            });
+        }
+        let prev = self.codex_health.get(conv_id).cloned();
+        let (result, new_health) = observe_codex_cache(
+            prev.as_ref(),
+            input_tokens,
+            cache_read,
+            wire_bytes,
+            wire_region,
+            wire_routing,
+            now,
+        );
+        if let Value::Object(map) = new_health {
+            self.codex_health.insert(conv_id.to_owned(), map);
+        }
+        if self.codex_health.len() > MAX_ENTRIES {
+            self.prune(now);
+        }
+
+        let status = result.get("status").and_then(Value::as_str).unwrap_or("");
+        let call = result.get("call").and_then(Value::as_i64).unwrap_or(0);
+        let (log_level, log_message) = if matches!(
+            status,
+            "implicit_breakpoint_fallback" | "upstream_cache_miss"
+        ) {
+            let prev_cached = result
+                .get("previous_cached_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let drop_tok = result
+                .get("drop_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let append_only = result
+                .get("wire_append_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (
+                json!("warning"),
+                json!(format!(
+                    "[CodexCache] conv={} call={} status={} cached={}->{} drop={} input={} append_only={}. No change in the captured client prefix or routing; the provider read drop alone does not establish its upstream cause.",
+                    conv_id,
+                    call,
+                    status,
+                    prev_cached,
+                    cache_read.unwrap_or(0),
+                    drop_tok,
+                    input_tokens.unwrap_or(0),
+                    if append_only { "True" } else { "False" }
+                )),
+            )
+        } else if status == "write_visibility_miss" {
+            (
+                json!("info"),
+                json!(format!(
+                    "[CodexCache] conv={} call={} consecutive observed zero reads; write visibility is unverified (input={})",
+                    conv_id,
+                    call,
+                    input_tokens.unwrap_or(0)
+                )),
+            )
+        } else {
+            (Value::Null, Value::Null)
+        };
+
+        json!({
+            "result": result,
+            "log_level": log_level,
+            "log_message": log_message,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.last_end.clear();
+        self.codex_timing.clear();
+        self.codex_health.clear();
+    }
+
+    pub fn health_get(&self, conv_id: &str) -> Option<&Map<String, Value>> {
+        self.codex_health.get(conv_id)
+    }
+
+    pub fn health_set(&mut self, conv_id: String, val: Map<String, Value>) {
+        self.codex_health.insert(conv_id, val);
+    }
+
+    pub fn health_del(&mut self, conv_id: &str) -> bool {
+        self.codex_health.remove(conv_id).is_some()
+    }
+
+    pub fn health_keys(&self) -> Vec<String> {
+        self.codex_health.keys().cloned().collect()
+    }
+
+    pub fn health_clear(&mut self) {
+        self.codex_health.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

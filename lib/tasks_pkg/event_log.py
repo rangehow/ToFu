@@ -39,6 +39,7 @@ from lib.task_replay.task_event_contract import (
     TASK_EVENT_STRUCTURAL_RETENTION_MS,
     TERMINAL_EVENT_TYPES,
 )
+from lib.tasks_pkg.segments import _rust_bridge
 from runtime_guards import deployment_resource_default
 
 
@@ -671,23 +672,22 @@ def _prune_sidecar_event_backlog(
                 'retention_class': retention_class,
             }, None, priority='maintenance', deadline=60)
         response = response or {}
-        if response.get('deferred'):
+        page = _rust_bridge.call(
+            'event_log.plan_prune_page',
+            {'response': response, 'batch_rows': batch_rows},
+            sanitize=True)
+        if page['deferred']:
             return {
                 'deleted': deleted_total,
                 'batches': batches + 1,
                 'remaining': False,
                 'deferred': True,
-                'reason': str(response.get('reason') or 'unavailable'),
-                'required_index': str(response.get('required_index') or ''),
+                'reason': page['reason'] or 'unavailable',
+                'required_index': page['required_index'],
             }
-        deleted = int(response.get('deleted') or 0)
-        deleted_total += deleted
+        deleted_total += page['deleted']
         batches += 1
-        remaining = (
-            bool(response.get('has_more'))
-            if 'has_more' in response
-            else deleted >= batch_rows
-        )
+        remaining = page['remaining']
         if not remaining:
             break
     return {'deleted': deleted_total, 'batches': batches,
@@ -707,7 +707,14 @@ def prune_task_event_retention(
     stream = _prune_sidecar_event_backlog(
         client, now_ms - EVENT_TTL_MS, retention_class='streaming',
         stop=stop, batch_rows=batch_rows)
-    if stream.get('deferred') or stream.get('remaining'):
+    next_tier = _rust_bridge.call(
+        'event_log.plan_retention_next',
+        {
+            'stream_deferred': bool(stream.get('deferred')),
+            'stream_remaining': bool(stream.get('remaining')),
+        },
+        sanitize=True)
+    if not next_tier['run_structural']:
         return stream, {'deleted': 0, 'remaining': False}
     return stream, _prune_sidecar_event_backlog(
         client, now_ms - STRUCTURAL_TTL_MS, retention_class='structural',

@@ -3,6 +3,7 @@
 pub mod documents;
 pub mod helpers;
 pub mod plan;
+pub mod runner;
 pub mod source_ops;
 pub mod transcript;
 
@@ -41,6 +42,7 @@ pub fn dispatch(state: &mut RpcState, op: &str, payload: &Value) -> RpcResult<Va
         "migration.import.certify_rollback_verdict" => {
             return source_ops::op_certify_rollback_verdict(payload)
         }
+        "migration.runner.plan" => return runner::op_plan(payload),
         _ => {}
     }
     if op.starts_with("migration.import.") {

@@ -584,6 +584,22 @@ pub fn op_apply_query_phrase_boosts(payload: &Value) -> RpcResult<Value> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    apply_phrase_boosts(tools, &mut scores, qtext, query_has_terms);
+    Ok(Value::Object(
+        scores
+            .into_iter()
+            .map(|(name, score)| (name, json!(score)))
+            .collect(),
+    ))
+}
+
+/// Exact `_apply_query_phrase_boosts` scoring over an ordered score map.
+fn apply_phrase_boosts(
+    tools: &[Value],
+    scores: &mut IndexMap<String, f64>,
+    qtext: &str,
+    query_has_terms: bool,
+) {
     let use_sparse = query_has_terms && scores.len() * 8 < tools.len() * 7;
     let by_name: HashMap<&str, &Value> = tools
         .iter()
@@ -629,11 +645,125 @@ pub fn op_apply_query_phrase_boosts(payload: &Value) -> RpcResult<Value> {
             scores.insert(name.to_owned(), score);
         }
     }
-    let mut out = Map::new();
-    for (k, v) in scores {
-        out.insert(k, json!(v));
+}
+
+/// `select_active_mcp_tools` ranking over an already-built catalog index.
+///
+/// Query profiling/term counts come from `mcp_query_profile`; process state,
+/// wire freezing and catalog caching stay with the caller.
+pub fn op_select_active_tool_names(payload: &Value) -> RpcResult<Value> {
+    let tools = payload
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let qtext = payload.get("qtext").and_then(Value::as_str).unwrap_or("");
+    let max_boost = payload
+        .get("max_query_boost_chars")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let wanted = payload
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(DEFAULT_ACTIVE_LIMIT)
+        .clamp(1, 8) as usize;
+    let retained: Vec<String> = payload
+        .get("retained_used")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let cap = payload
+        .get("cap")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(wanted)
+        .max(wanted);
+
+    let mut scores: IndexMap<String, f64> = IndexMap::new();
+    if let Some(terms) = payload.get("query_terms").and_then(Value::as_array) {
+        for term_row in terms {
+            let Some(row) = term_row.as_array() else {
+                continue;
+            };
+            let Some(term) = row.first().and_then(Value::as_str) else {
+                continue;
+            };
+            let frequency = row.get(1).and_then(Value::as_f64).unwrap_or(0.0);
+            let Some(postings) = payload
+                .get("term_postings")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get(term))
+                .and_then(Value::as_array)
+                .filter(|rows| !rows.is_empty())
+            else {
+                continue;
+            };
+            let weight = 1.0 + tools.len() as f64 / postings.len() as f64;
+            for posting in postings {
+                let Some(pair) = posting.as_array() else {
+                    continue;
+                };
+                let Some(name) = pair.first().and_then(Value::as_str) else {
+                    continue;
+                };
+                let tool_frequency = pair.get(1).and_then(Value::as_f64).unwrap_or(0.0);
+                *scores.entry(name.to_owned()).or_insert(0.0) +=
+                    frequency * tool_frequency * weight;
+            }
+        }
     }
-    Ok(Value::Object(out))
+
+    let query_has_terms = payload
+        .get("query_terms")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| !rows.is_empty());
+    if !qtext.is_empty() && qtext.chars().count() <= max_boost {
+        apply_phrase_boosts(tools, &mut scores, qtext, query_has_terms);
+    }
+
+    let mut ranked: Vec<(f64, String)> = scores
+        .into_iter()
+        .filter(|(_, score)| *score > 0.0)
+        .map(|(name, score)| (-score, name))
+        .collect();
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut selected: Vec<String> = Vec::new();
+    for name in retained {
+        if !selected.contains(&name) {
+            selected.push(name);
+        }
+    }
+    for (_, name) in ranked {
+        if !selected.contains(&name) {
+            selected.push(name);
+        }
+        if selected.len() >= wanted {
+            break;
+        }
+    }
+    if selected.is_empty() {
+        selected = payload
+            .get("fallback_names")
+            .and_then(Value::as_array)
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .take(wanted.min(4))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    selected.truncate(cap);
+    let selected = expand_selected(tools, selected, Some(cap), true, true);
+    Ok(json!(selected))
 }
 
 pub fn op_expand_bundles_and_deps(payload: &Value) -> RpcResult<Value> {
@@ -665,6 +795,23 @@ pub fn op_expand_bundles_and_deps(payload: &Value) -> RpcResult<Value> {
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
+    Ok(json!(expand_selected(
+        tools,
+        selected_in,
+        bundle_limit,
+        do_bundles,
+        do_deps,
+    )))
+}
+
+/// Bundle and dependency expansion shared by the standalone op and full selection.
+fn expand_selected(
+    tools: &[Value],
+    selected_in: Vec<String>,
+    bundle_limit: Option<usize>,
+    do_bundles: bool,
+    do_deps: bool,
+) -> Vec<String> {
     let mut by_name: HashMap<String, &Value> = HashMap::new();
     let mut by_server_short: HashMap<(String, String), String> = HashMap::new();
     for t in tools {
@@ -775,7 +922,7 @@ pub fn op_expand_bundles_and_deps(payload: &Value) -> RpcResult<Value> {
         }
     }
 
-    Ok(json!(out))
+    out
 }
 
 // ── Progressive Wrappers (lib/mcp/progressive.py) ───────────────────────────
@@ -1038,4 +1185,178 @@ pub fn op_progressive_validate_call(payload: &Value) -> RpcResult<Value> {
         }));
     }
     Ok(json!({"refused": Value::Null, "name": name}))
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn tool(
+        name: &str,
+        short: &str,
+        bundle: &str,
+        requires: &[&str],
+        aliases: &[&str],
+        intents: &[&str],
+    ) -> Value {
+        json!({
+            "name": name,
+            "server_id": "s",
+            "short_name": short,
+            "bundle": bundle,
+            "requires": requires,
+            "aliases": aliases,
+            "intents": intents,
+        })
+    }
+
+    #[test]
+    fn select_ranks_posting_scores_and_respects_limit() {
+        let tools = vec![
+            tool("mcp__s__a", "a", "", &[], &[], &[]),
+            tool("mcp__s__b", "b", "", &[], &[], &[]),
+        ];
+        let out = op_select_active_tool_names(&json!({
+            "tools": tools,
+            "term_postings": {"alpha": [["mcp__s__a", 1]]},
+            "query_terms": [["alpha", 1]],
+            "qtext": "",
+            "max_query_boost_chars": 32,
+            "retained_used": [],
+            "fallback_names": ["mcp__s__b", "mcp__s__a"],
+            "limit": 1,
+            "cap": 1,
+        }))
+        .unwrap();
+        assert_eq!(out, json!(["mcp__s__a"]));
+    }
+
+    #[test]
+    fn select_uses_precomputed_fallback_for_empty_query() {
+        let tools: Vec<Value> = (0..6)
+            .map(|i| {
+                tool(
+                    &format!("mcp__s__t{i}"),
+                    &format!("t{i}"),
+                    "",
+                    &[],
+                    &[],
+                    &[],
+                )
+            })
+            .collect();
+        let out = op_select_active_tool_names(&json!({
+            "tools": tools,
+            "term_postings": {},
+            "query_terms": [],
+            "qtext": "",
+            "max_query_boost_chars": 32,
+            "retained_used": [],
+            "fallback_names": ["mcp__s__t5", "mcp__s__t1", "mcp__s__t3", "mcp__s__t0", "mcp__s__t4"],
+            "limit": 4,
+            "cap": 4,
+        })).unwrap();
+        assert_eq!(
+            out,
+            json!(["mcp__s__t5", "mcp__s__t1", "mcp__s__t3", "mcp__s__t0"])
+        );
+    }
+
+    #[test]
+    fn select_exact_short_name_boost_wins() {
+        let tools = vec![
+            tool("mcp__s__a", "a", "", &[], &[], &[]),
+            tool("mcp__s__b", "target", "", &[], &[], &[]),
+        ];
+        let out = op_select_active_tool_names(&json!({
+            "tools": tools,
+            "term_postings": {"target": [["mcp__s__a", 1], ["mcp__s__b", 1]]},
+            "query_terms": [["target", 1]],
+            "qtext": "target",
+            "max_query_boost_chars": 32,
+            "retained_used": [],
+            "fallback_names": [],
+            "limit": 1,
+            "cap": 1,
+        }))
+        .unwrap();
+        assert_eq!(out, json!(["mcp__s__b"]));
+    }
+
+    #[test]
+    fn select_sparse_phrase_boost_skips_non_posting_tools() {
+        let mut tools: Vec<Value> = (0..10)
+            .map(|i| {
+                tool(
+                    &format!("mcp__s__t{i}"),
+                    &format!("t{i}"),
+                    "",
+                    &[],
+                    &[],
+                    &[],
+                )
+            })
+            .collect();
+        tools.push(tool(
+            "mcp__s__target",
+            "unrelated",
+            "",
+            &[],
+            &["target"],
+            &[],
+        ));
+        let out = op_select_active_tool_names(&json!({
+            "tools": tools,
+            "term_postings": {"alpha": [["mcp__s__t0", 1]]},
+            "query_terms": [["alpha", 1]],
+            "qtext": "target",
+            "max_query_boost_chars": 32,
+            "retained_used": [],
+            "fallback_names": [],
+            "limit": 1,
+            "cap": 1,
+        }))
+        .unwrap();
+        assert_eq!(out, json!(["mcp__s__t0"]));
+    }
+
+    #[test]
+    fn select_expands_bundles_and_dependencies() {
+        let tools = vec![
+            tool("mcp__s__owner", "owner", "kit", &["dep"], &[], &[]),
+            tool("mcp__s__dep", "dep", "", &[], &[], &[]),
+            tool("mcp__s__mate", "mate", "kit", &[], &[], &[]),
+        ];
+        let out = op_select_active_tool_names(&json!({
+            "tools": tools,
+            "term_postings": {"owner": [["mcp__s__owner", 1]]},
+            "query_terms": [["owner", 1]],
+            "qtext": "",
+            "max_query_boost_chars": 32,
+            "retained_used": [],
+            "fallback_names": [],
+            "limit": 1,
+            "cap": 3,
+        }))
+        .unwrap();
+        assert_eq!(out, json!(["mcp__s__dep", "mcp__s__owner", "mcp__s__mate"]));
+    }
+
+    #[test]
+    fn select_overlong_query_still_uses_term_scores() {
+        let tools = vec![tool("mcp__s__a", "a", "", &[], &[], &[])];
+        let out = op_select_active_tool_names(&json!({
+            "tools": tools,
+            "term_postings": {"alpha": [["mcp__s__a", 1]]},
+            "query_terms": [["alpha", 1]],
+            "qtext": "z".repeat(40),
+            "max_query_boost_chars": 8,
+            "retained_used": [],
+            "fallback_names": [],
+            "limit": 1,
+            "cap": 1,
+        }))
+        .unwrap();
+        assert_eq!(out, json!(["mcp__s__a"]));
+    }
 }

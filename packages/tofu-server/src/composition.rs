@@ -1,0 +1,255 @@
+//! One-process composition of the Rust server owners.
+//!
+//! [`compose`] builds the HTTP front (`tofu-front-host`) with:
+//! - `standalone` mode, so unclaimed paths are `404` and nothing proxies;
+//! - the storage-backed auth gate, conversation SSE owner and native domain
+//!   routes when an authority is configured, or fail-closed ports when it is
+//!   not;
+//! - one shared `PushHub` for native wake hints (the WS socket door needs the
+//!   Python publish bridge and is not composed);
+//! - the [`ExecutionGate`] before native routing;
+//! - an in-process [`Lifecycle`] and an explicit [`ManagerPort`] whose default
+//!   names the external supervisor as the restart owner.
+//!
+//! The retained `server.py`/`routes/` tree is not imported, executed or
+//! spawned. `TOFU_FRONT_UPSTREAM` cannot name it (configuration refuses that).
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tofu_front_host::conversation_sse::ConversationSse;
+use tofu_front_host::routes::NativeRoutes;
+use tofu_front_host::storage_auth::{default_owner_id, AuthGate};
+use tofu_front_host::{Config as FrontConfig, FrontHost};
+use tofu_front_push::hub::PushHub;
+
+use crate::config::ServerConfig;
+use crate::engine::{EngineCapability, EnginePort, UnavailableEngine};
+use crate::execution::{ExecutionCapability, ExecutionGate, ExecutionPort, UnavailableExecution};
+use crate::lifecycle::{Lifecycle, LifecycleState};
+use crate::manager::{ExternalSupervisor, ManagerPort, ManagerStatus};
+use crate::storage::{self, OpenedStorage, StorageMode, UnconfiguredStorage};
+use crate::ServerError;
+
+/// Push truth for this composition: native wake delivery exists, the WS socket
+/// door does not (its only publisher bridge is Python).
+pub const PUSH_SOCKET_DOOR_REASON: &str =
+    "the WS /api/push socket door subscribes and publishes through the Python \
+     `tofu.push-bridge/v1`; this Rust-only composition keeps only the in-process \
+     wake hub, so TOFU_PUSH_SECRET is refused instead of silently ignored";
+
+/// Everything one server process owns, assembled and ready to bind.
+pub struct Composition {
+    pub host: Arc<FrontHost>,
+    pub lifecycle: Arc<Lifecycle>,
+    pub execution: Arc<dyn ExecutionPort>,
+    pub engine: Arc<dyn EnginePort>,
+    pub manager: Arc<dyn ManagerPort>,
+    pub listen: SocketAddr,
+    pub static_root: PathBuf,
+    pub index_file: PathBuf,
+    pub storage_mode: StorageMode,
+    pub storage_owner_id: Option<u64>,
+    pub conversation_sse: bool,
+    pub log_file: Option<PathBuf>,
+    _storage: OpenedStorage,
+}
+
+/// Build the composition. Configuration/storage errors are typed and abort
+/// startup; no fallback owner is selected.
+pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
+    let storage = storage::open(&config)?;
+    let owner_id = config
+        .storage
+        .as_ref()
+        .map(|storage| storage.owner_id)
+        .unwrap_or_else(default_owner_id);
+    let execution: Arc<dyn ExecutionPort> = Arc::new(UnavailableExecution);
+    let engine: Arc<dyn EnginePort> = Arc::new(UnavailableEngine);
+    let manager: Arc<dyn ManagerPort> = Arc::new(ExternalSupervisor);
+    let push_hub = Arc::new(PushHub::new());
+
+    let conversation_sse = storage
+        .client
+        .as_ref()
+        .map(|client| ConversationSse::with_storage_client(Arc::clone(client)));
+    let routes = match &conversation_sse {
+        Some(sse) => NativeRoutes::with_storage_client(Arc::clone(
+            storage.client.as_ref().expect("SSE implies a client"),
+        ))
+        .with_wake_broker(Arc::clone(sse.broker()))
+        .with_push_hub(Arc::clone(&push_hub)),
+        None => NativeRoutes::with_store(Arc::new(UnconfiguredStorage))
+            .with_push_hub(Arc::clone(&push_hub)),
+    };
+
+    let front_config = FrontConfig {
+        listen: config.listen,
+        upstream: config.placeholder_upstream(),
+        static_root: config.static_root.clone(),
+        index_file: config.index_file.clone(),
+        push_secret: None,
+        push_bridge: None,
+        proxy_secret: config.proxy_secret.clone(),
+    };
+    let mut host = FrontHost::new(front_config).map_err(ServerError::Host)?;
+    host = host
+        .with_standalone(true)
+        .with_auth(Arc::new(AuthGate::new(storage::auth_owner(
+            &storage, owner_id,
+        ))))
+        .with_native_routes(routes)
+        .with_request_gate(ExecutionGate::new(Arc::clone(&execution)));
+    if let Some(sse) = conversation_sse {
+        host = host.with_conversation_sse(sse);
+    }
+
+    Ok(Composition {
+        host,
+        lifecycle: Lifecycle::new(),
+        execution,
+        engine,
+        manager,
+        listen: config.listen,
+        static_root: config.static_root,
+        index_file: config.index_file,
+        storage_mode: storage.mode,
+        storage_owner_id: config.storage.as_ref().map(|storage| storage.owner_id),
+        conversation_sse: storage.client.is_some(),
+        log_file: None,
+        _storage: storage,
+    })
+}
+
+impl Composition {
+    /// Current boot report, including the observed lifecycle state.
+    pub fn boot_report(&self) -> BootReport {
+        BootReport {
+            listen: self.listen,
+            static_root: self.static_root.clone(),
+            index_file: self.index_file.clone(),
+            storage_mode: self.storage_mode,
+            storage_owner_id: self.storage_owner_id,
+            conversation_sse: self.conversation_sse,
+            execution: self.execution.capability(),
+            engine: self.engine.capability(),
+            manager: self.manager.status(),
+            lifecycle: self.lifecycle.state(),
+            log_file: self.log_file.clone(),
+        }
+    }
+
+    /// Set the auxiliary log file path the binary opened. Diagnostic only.
+    pub fn with_log_file(mut self, path: Option<PathBuf>) -> Self {
+        self.log_file = path;
+        self
+    }
+}
+
+/// JSON-safe startup truth. Every field names a composed owner or an explicit
+/// gap; it never leaks a token or a storage document body.
+#[derive(Clone, Debug)]
+pub struct BootReport {
+    pub listen: SocketAddr,
+    pub static_root: PathBuf,
+    pub index_file: PathBuf,
+    pub storage_mode: StorageMode,
+    pub storage_owner_id: Option<u64>,
+    pub conversation_sse: bool,
+    pub execution: ExecutionCapability,
+    pub engine: EngineCapability,
+    pub manager: ManagerStatus,
+    pub lifecycle: LifecycleState,
+    pub log_file: Option<PathBuf>,
+}
+
+impl BootReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "service": "tofu-server",
+            "version": env!("CARGO_PKG_VERSION"),
+            "mode": "rust-only",
+            "pythonProxy": "disabled",
+            "listen": self.listen.to_string(),
+            "staticRoot": self.static_root.display().to_string(),
+            "indexFile": self.index_file.display().to_string(),
+            "storage": {
+                "mode": self.storage_mode.as_str(),
+                "ownerId": self.storage_owner_id,
+            },
+            "nativeRoutes": { "mounted": true },
+            "conversationSse": { "mounted": self.conversation_sse },
+            "push": {
+                "wakeHub": true,
+                "socketDoor": false,
+                "reason": PUSH_SOCKET_DOOR_REASON,
+            },
+            "execution": {
+                "available": self.execution.available,
+                "owner": self.execution.owner.as_str(),
+                "reason": self.execution.reason,
+            },
+            "engine": {
+                "available": self.engine.available,
+                "owner": self.engine.owner.as_str(),
+                "reason": self.engine.reason,
+            },
+            "manager": {
+                "kind": self.manager.kind.as_str(),
+                "restartSupported": self.manager.restart_supported,
+                "reason": self.manager.reason,
+            },
+            "lifecycle": self.lifecycle.as_str(),
+            "logFile": self.log_file.as_ref().map(|path| path.display().to_string()),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logging::LogLevel;
+
+    fn test_config() -> ServerConfig {
+        ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            static_root: std::env::temp_dir().join("tofu-server-composition-static"),
+            index_file: std::env::temp_dir().join("tofu-server-composition-index.html"),
+            storage: None,
+            proxy_secret: None,
+            log_level: LogLevel::Info,
+        }
+    }
+
+    #[test]
+    fn unconfigured_composition_mounts_native_routes_and_fails_closed() {
+        let composition = compose(test_config()).unwrap();
+        assert_eq!(composition.storage_mode, StorageMode::Unconfigured);
+        assert!(!composition.conversation_sse);
+        let report = composition.boot_report();
+        let json = report.to_json();
+        assert_eq!(json["pythonProxy"], "disabled");
+        assert_eq!(json["nativeRoutes"]["mounted"], true);
+        assert_eq!(json["conversationSse"]["mounted"], false);
+        assert_eq!(json["push"]["wakeHub"], true);
+        assert_eq!(json["push"]["socketDoor"], false);
+        assert_eq!(json["execution"]["available"], false);
+        assert_eq!(json["execution"]["owner"], "resident-python-execution-host");
+        assert_eq!(json["engine"]["available"], false);
+        assert_eq!(json["engine"]["owner"], "tofu-core-rs");
+        assert_eq!(json["manager"]["kind"], "external-supervisor");
+        assert_eq!(json["manager"]["restartSupported"], false);
+        assert_eq!(json["lifecycle"], "starting");
+    }
+
+    #[test]
+    fn upstream_placeholder_is_never_a_configured_python_origin() {
+        let config = test_config();
+        assert_eq!(
+            config.placeholder_upstream().to_string(),
+            "http://127.0.0.1:1/"
+        );
+    }
+}

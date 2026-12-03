@@ -5,6 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from lib.log import get_logger
+from lib.tools import _rust_bridge as _bridge
 
 logger = get_logger(__name__)
 
@@ -12,63 +13,26 @@ NAMES = frozenset({'publish_response_asset', 'publish_response_file', 'publish_r
 
 
 @lru_cache(maxsize=1)
-def _payload_schema_bytes():
-    schema = json.loads((Path(__file__).resolve().parents[2] / 'contracts/rich_response_v1.schema.json').read_text())
-    def expand(value):
-        if isinstance(value, list):
-            return [expand(item) for item in value]
-        if not isinstance(value, dict):
-            return value
-        if '$ref' in value:
-            return expand(schema['$defs'][value['$ref'].split('/')[-1]])
-        return {key: expand(item) for key, item in value.items() if key not in ('$defs', '$id', '$schema')}
-    return json.dumps(expand(schema), separators=(',', ':'))
+def _rich_tools_bytes() -> str:
+    raw = json.loads((Path(__file__).resolve().parents[2] / 'contracts/rich_response_v1.schema.json').read_text())
+    return json.dumps(_bridge.call('rich_response_build_tools', {'raw_schema': raw}), separators=(',', ':'))
 
 
 def _payload_schema():
-    # Cache immutable bytes, not a mutable request-owned schema or authority.
-    return json.loads(_payload_schema_bytes())
+    return json.loads(_rich_tools_bytes())[2]['function']['parameters']['properties']['payload']
 
 
 def build_tools(ctx):
     if not ctx.durable_state_available or not ctx.owner_user_id or not ctx.conv_id:
         return []
-    rows = [
-
-        {'type': 'function', 'function': {'name': 'publish_response_file',
-         'description': 'Publish an existing document or attachment from verified task project roots into an owned durable artifact. Use after generating HTML/Markdown/SVG/text/PDF/ZIP/office files, including self-contained interactive prototypes. A workspace path is not a web URL. Returns verified byte/hash metadata and browser delivery URLs; reference the artifact ID with native open/download actions. Safe preview blocks document scripts by default; script execution is a separate human choice. Multi-file directories are not mounted or dependency-resolved. Never publish private files without user authorization.',
-         'parameters': {'type': 'object', 'properties': {'path': {'type': 'string', 'minLength': 1}, 'title': {'type': 'string', 'maxLength': 300}}, 'required': ['path'], 'additionalProperties': False}}},
-        {'type': 'function', 'function': {'name': 'publish_response_asset',
-         'description': 'Publish a PNG/JPEG/WebP/GIF from verified task project roots as an owned durable response image. Use explicitly after run_command image generation. Never publish shell-output paths automatically.',
-         'parameters': {'type': 'object', 'properties': {'path': {'type': 'string'}, 'alt': {'type': 'string', 'maxLength': 1000}}, 'required': ['path', 'alt'], 'additionalProperties': False}}},
-        {'type': 'function', 'function': {'name': 'publish_rich_response',
-         'description': 'Publish a native interactive workspace: optional stack/grid/tabs layout groups, metric_grid indicators with unknown values and trends, workflow progress and next steps, notice explanations, resource_panel live compute capacity (provider ID from environment_providers/compute_catalog; use connection for an owned connector exposing read-only compute_catalog; for get_queue_resource use provider=queue, connection and exact queue), measured comparison/chart, general data_chart (line/scatter/bar/pie), timing diagram (timeline), table, image gallery, supplied-source citations, server-issued choice_prompt or form_prompt (ask_human free_text/batch), evidence, artifact reference or read-only actions. Prefer native blocks over ASCII diagrams or code-only answers when these components fit the explanation. Data is schema-validated and rendered automatically in this tool card and the artifact panel; retain a concise textual answer as fallback. For inline answers you may also emit the same valid JSON in a tofu-ui fenced block. Only owned same-conversation asset/artifact IDs are permitted. Publish local PNG/JPEG/WebP/GIF through publish_response_asset first; never use workspace paths as image URLs. Relative improvement cannot override failed or unknown acceptance. Citation blocks contain supplied HTTP(S) sources; reference them in prose as [[cite:blockId/sourceId]]. Previews never fetch or claim source verification. choice_prompt/form_prompt only references an existing ask_human interactionId; question/options/answer state come from the owned server turn, never this payload. Use ask_human to create a real question, not invented IDs. Resource panels refresh through the owned task provider connection without model polling; snapshots are historical evidence. No model HTML or JavaScript executes.',
-         'parameters': {'type': 'object', 'properties': {'payload': _payload_schema()}, 'required': ['payload'], 'additionalProperties': False}}},
-    ]
-    return rows
-
+    return json.loads(_rich_tools_bytes())
 
 
 def build_spec():
     """One declaration shared by live assembly and the inventory projection."""
-    from lib.tools.registry._spec import ToolSpec
-    return ToolSpec(
-        'rich_response', build_tools, phase='capability',
-        provides=NAMES, write_tools=NAMES, cacheable_tools=frozenset(),
-
-        discovery_policy='searchable',
-
-        timeout_ms_by_name={name: 120_000 for name in NAMES},
-        category='artifacts',
-        description='Publish owned rich responses, images, documents and attachments',
-        gate='Authenticated durable conversation', handler=handle,
-        native_route_groups=frozenset({'download', 'image_gen', 'produce'}),
-        search_hints={
-            'publish_response_file': 'publish deliver existing local file html markdown document prototype download attachment report 上传 发布 文件 交付 原型 链接 下载 附件',
-            'publish_response_asset': 'publish generated chart image screenshot picture 图表 图片 截图 发布',
-            'publish_rich_response': 'native rich response dynamic dashboard resources queues metric workflow form chart timeline diagram table gallery artifact buttons 动态 界面 仪表盘 资源 队列 表单 进度 富文本 图表 时序图 表格 原生 卡片 按钮',
-        },
-    )
+    from lib.tools.registry._spec import spec_from_descriptor
+    desc = next(d for d in _bridge.call('registry_builtin_specs', {}) if d['key'] == 'rich_response')
+    return spec_from_descriptor(desc, build_tools, handler=handle)
 
 
 def task_roots(task, project_path):

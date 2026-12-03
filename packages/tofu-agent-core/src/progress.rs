@@ -232,20 +232,43 @@ pub fn compute_nonretryable_failure_signature(
                 .and_then(|p| p.get("items"))
                 .and_then(Value::as_array)?;
             let first = items.first()?.as_object()?;
-            if first.len() != 1 || !first.contains_key("failureCodes") {
-                return None;
-            }
-            let fc = first.get("failureCodes")?.as_array()?;
+            let carrier = if first.contains_key("failureCodes") {
+                first
+            } else {
+                first
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .and_then(|nested| nested.first())
+                    .and_then(Value::as_object)?
+            };
+            let fc: Vec<Value> = if carrier.contains_key("failureCodes") {
+                carrier.get("failureCodes")?.as_array()?.clone()
+            } else {
+                // Sparse model projections keep each child error, not the
+                // synthetic failureCodes carrier. Derive the same stable
+                // signature from the child codes in input order.
+                let mut codes = Vec::with_capacity(items.len());
+                for item in items {
+                    let code = item
+                        .get("error")
+                        .and_then(Value::as_object)
+                        .and_then(|e| e.get("code"))
+                        .and_then(Value::as_str)
+                        .or_else(|| item.get("code").and_then(Value::as_str))?;
+                    codes.push(Value::String(code.to_owned()));
+                }
+                codes
+            };
             if fc.is_empty() || fc.len() != batch_len {
                 return None;
             }
-            for item in fc {
+            for item in &fc {
                 let s = item.as_str()?;
                 if s.trim() != s || s.is_empty() || s.chars().count() > 96 {
                     return None;
                 }
             }
-            failure_codes = Some(fc.clone());
+            failure_codes = Some(fc);
             if name_str == "execute" || name_str == "execute_tools" {
                 if let Some(obj) = eff_args.as_object_mut() {
                     if let Some(calls) = obj.get("calls").and_then(Value::as_array) {
@@ -279,6 +302,37 @@ pub fn compute_nonretryable_failure_signature(
     let operation = python_json_dumps_ascii_spaced(&Value::Array(identity));
     let digest = sha256_hex(operation.as_bytes());
     Some(format!("{code}:{}", &digest[..16]))
+}
+
+/// Extended entry point for `progress_nonretryable_failure_signature` that also
+/// evaluates `execution_status` gating and parses JSON-string payloads directly in Rust.
+pub fn evaluate_nonretryable_failure_signature(p: &Map<String, Value>) -> Option<String> {
+    if let Some(exec_status) = p.get("execution_status").and_then(Value::as_str) {
+        if let Some(allowed) = p.get("failed_statuses").and_then(Value::as_array) {
+            if !allowed.iter().any(|v| v.as_str() == Some(exec_status)) {
+                return None;
+            }
+        }
+    }
+    let code = p.get("code").and_then(Value::as_str).unwrap_or("");
+    if code.is_empty() {
+        return None;
+    }
+    let fn_name = p.get("fn_name");
+    let arguments = p.get("arguments").unwrap_or(&Value::Null);
+    let batch_field = p.get("batch_field").and_then(Value::as_str);
+    let parsed_payload: Option<Value> = match p.get("payload") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+        Some(other) => Some(other.clone()),
+    };
+    compute_nonretryable_failure_signature(
+        code,
+        fn_name,
+        arguments,
+        batch_field,
+        parsed_payload.as_ref(),
+    )
 }
 
 // ── ProgressLedgerV2 ─────────────────────────────────────────────────

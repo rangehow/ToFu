@@ -230,6 +230,38 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_lifecycle_and_migration_runner_dispatch() {
+        let mut st = RpcState::new();
+        let deadline = call(
+            &mut st,
+            "storage.supervisor.startup_deadline",
+            json!({"action": "init", "started_at": 1.0, "stall_timeout": 2.0, "hard_timeout": 10.0}),
+        );
+        assert_eq!(deadline["stall_deadline"], json!(3.0));
+
+        let streak = call(
+            &mut st,
+            "storage.supervisor.liveness_streak",
+            json!({"action": "init", "threshold": 3, "budget_seconds": 120.0}),
+        );
+        assert_eq!(streak["state"]["failures"], json!(0));
+
+        let resolved = call(
+            &mut st,
+            "storage.supervisor.resolve_transport",
+            json!({"transport": "auto", "volume_class": "local", "embedded_library": true}),
+        );
+        assert_eq!(resolved["transport"], json!("embedded"));
+
+        let plan = call(
+            &mut st,
+            "migration.runner.plan",
+            json!({"kind": "prefix", "progress": null}),
+        );
+        assert_eq!(plan["mode"], json!("fresh"));
+    }
+
+    #[test]
     fn supervisor_ops_kernel_wait_and_liveness_and_manifest() {
         let mut st = RpcState::new();
         let wait = call(

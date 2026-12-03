@@ -9,10 +9,25 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
 
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::error::{PaperError, PaperResult};
+
+const PY_QUOTE_SAFE_EMPTY: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+pub const PAUSE_SAME_SEGMENT_MS: i64 = 150;
+pub const PAUSE_SAME_SECTION_MS: i64 = 300;
+pub const PAUSE_SECTION_BREAK_MS: i64 = 800;
+pub const MAX_SYNTHESIS_CHUNKS: usize = 160;
+pub const MAX_AUDIO_PART_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_AUDIO_INPUT_BYTES: usize = 192 * 1024 * 1024;
+pub const PODCAST_PHASES: &[&str] = &["source", "script", "audio"];
 
 const SCRIPT_PROMPT_ZH: &str = include_str!("data/podcast_script_zh.txt");
 const SCRIPT_PROMPT_EN: &str = include_str!("data/podcast_script_en.txt");
@@ -858,4 +873,705 @@ pub fn script_plain_text(script: &Value) -> String {
                 .join("\n\n")
         })
         .unwrap_or_default()
+}
+
+// ── Podcast audio planning, stitching, critic, revision, worker payloads ──
+
+fn is_podcast_sentence_end(c: char) -> bool {
+    matches!(c, '。' | '！' | '？' | '；' | '!' | '?' | ';' | '.')
+}
+
+/// Split `text` into <= `max_chars` chunks on sentence boundaries, matching
+/// `lib/paper/podcast_engine/_audio.py:_chunk_text`.
+pub fn podcast_chunk_text(text: &str, max_chars: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_chars.max(1);
+    if trimmed.chars().count() <= cap {
+        return vec![trimmed.to_string()];
+    }
+
+    // Equivalent to `[s for s in re.compile(r'(?<=[。！？；!?;.])\s*').split(text) if s.strip()]`
+    let mut sentences: Vec<String> = Vec::new();
+    let mut seg = String::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(c) = chars.next() {
+        seg.push(c);
+        if is_podcast_sentence_end(c) {
+            if !seg.trim().is_empty() {
+                sentences.push(std::mem::take(&mut seg));
+            } else {
+                seg.clear();
+            }
+            while chars.peek().is_some_and(|nx| nx.is_whitespace()) {
+                chars.next();
+            }
+        }
+    }
+    if !seg.trim().is_empty() {
+        sentences.push(seg);
+    }
+
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for s in sentences {
+        let cur_len = cur.chars().count();
+        let s_len = s.chars().count();
+        if !cur.is_empty() && cur_len + s_len + 1 > cap {
+            chunks.push(cur);
+            cur = s;
+        } else if !cur.is_empty() {
+            cur = format!("{cur} {s}").trim().to_string();
+        } else {
+            cur = s;
+        }
+        while cur.chars().count() > cap {
+            let head: String = cur.chars().take(cap).collect();
+            let tail: String = cur.chars().skip(cap).collect();
+            chunks.push(head);
+            cur = tail.trim().to_string();
+        }
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+fn parse_py_int_worker(val: &Value) -> PaperResult<i64> {
+    match val {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(i)
+            } else if let Some(u) = n.as_u64() {
+                Ok(i64::try_from(u).unwrap_or(i64::MAX))
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() {
+                    Ok(f.trunc() as i64)
+                } else {
+                    Err(PaperError::value_error(
+                        "max_workers must be a positive integer",
+                    ))
+                }
+            } else {
+                Err(PaperError::value_error(
+                    "max_workers must be a positive integer",
+                ))
+            }
+        }
+        Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
+        Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| PaperError::value_error("max_workers must be a positive integer")),
+        _ => Err(PaperError::value_error(
+            "max_workers must be a positive integer",
+        )),
+    }
+}
+
+/// Validate a script and build its bounded segment/chunk synthesis plan.
+pub fn plan_podcast_audio_synthesis(
+    script: &Value,
+    max_chars: usize,
+    max_workers: Option<&Value>,
+    default_workers: Option<usize>,
+) -> PaperResult<Value> {
+    let segments = script
+        .get("segments")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if segments.is_empty() {
+        return Ok(json!({
+            "ok": false,
+            "status": 400,
+            "detail": "script has no segments to synthesize",
+        }));
+    }
+    let mode = match script.get("mode").and_then(Value::as_str) {
+        Some("full") => "full",
+        _ => "short",
+    };
+    let seg_limit = segment_limit(mode);
+    if segments.len() > seg_limit {
+        return Ok(json!({
+            "ok": false,
+            "status": 400,
+            "detail": format!(
+                "{mode} podcast has {} segments; limit is {seg_limit}",
+                segments.len()
+            ),
+        }));
+    }
+    let estimated_seconds: f64 = segments
+        .iter()
+        .map(|seg| estimate_seconds(seg.get("text").and_then(Value::as_str).unwrap_or("")))
+        .sum();
+    let duration_limit = (mode_bounds(mode).2 as f64) * 1.25;
+    if estimated_seconds > duration_limit {
+        return Ok(json!({
+            "ok": false,
+            "status": 400,
+            "detail": format!(
+                "{mode} podcast estimates {estimated_seconds:.0}s; synthesis ceiling is {duration_limit:.0}s"
+            ),
+        }));
+    }
+
+    let mut segment_plans: Vec<Value> = Vec::with_capacity(segments.len());
+    let mut chunk_count = 0usize;
+    for seg in segments {
+        let section = seg.get("section").and_then(Value::as_str).unwrap_or("");
+        let text = seg.get("text").and_then(Value::as_str).unwrap_or("");
+        let chunks = podcast_chunk_text(text, max_chars);
+        chunk_count += chunks.len();
+        segment_plans.push(json!({
+            "section": section,
+            "chunks": chunks,
+        }));
+    }
+    if chunk_count > MAX_SYNTHESIS_CHUNKS {
+        return Ok(json!({
+            "ok": false,
+            "status": 400,
+            "detail": format!(
+                "podcast requires {chunk_count} synthesis chunks; limit is {MAX_SYNTHESIS_CHUNKS}"
+            ),
+        }));
+    }
+
+    let idle_reuse_hint = match max_workers {
+        Some(v) if !v.is_null() => parse_py_int_worker(v)?.clamp(1, 8) as usize,
+        _ => default_workers.unwrap_or(1).clamp(1, 8),
+    };
+
+    Ok(json!({
+        "ok": true,
+        "mode": mode,
+        "segment_plans": segment_plans,
+        "chunk_count": chunk_count,
+        "estimated_seconds": estimated_seconds,
+        "duration_limit": duration_limit,
+        "max_workers": idle_reuse_hint,
+    }))
+}
+
+/// Compute pauses, container summary, size guard, and measured PCM timeline
+/// from synthesized per-segment audio part metadata.
+pub fn plan_podcast_audio_stitch(
+    segment_results: &[Value],
+    segments: &[Value],
+    exact_wav_duration: Option<f64>,
+) -> Value {
+    let mut retained_audio_bytes: usize = 0;
+    let mut pauses: Vec<i64> = Vec::new();
+    let mut containers: BTreeSet<String> = BTreeSet::new();
+    let mut tts_model = String::new();
+    let mut prev_section: Option<String> = None;
+    let mut segment_parts: Vec<[usize; 2]> = Vec::with_capacity(segment_results.len());
+    let mut part_wav_params: Vec<Option<[u64; 4]>> = Vec::new();
+    let mut part_count = 0usize;
+
+    for seg_res in segment_results {
+        let first_part = part_count;
+        let section = seg_res
+            .get("section")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let rows = seg_res
+            .get("parts")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for (chunk_index, row) in rows.iter().enumerate() {
+            let blen = row.get("bytes_len").and_then(Value::as_u64).unwrap_or(0) as usize;
+            retained_audio_bytes = retained_audio_bytes.saturating_add(blen);
+            let model = row.get("model").and_then(Value::as_str).unwrap_or("");
+            if tts_model.is_empty() && !model.is_empty() {
+                tts_model = model.to_string();
+            }
+            let container = row
+                .get("container")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            containers.insert(container.to_string());
+            if part_count == 0 {
+                pauses.push(0);
+            } else if chunk_index > 0 {
+                pauses.push(PAUSE_SAME_SEGMENT_MS);
+            } else if prev_section.as_deref() == Some(section.as_str()) {
+                pauses.push(PAUSE_SAME_SECTION_MS);
+            } else {
+                pauses.push(PAUSE_SECTION_BREAK_MS);
+            }
+            let wp = row
+                .get("wav_params")
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 4)
+                .and_then(|a| {
+                    Some([
+                        a[0].as_u64()?,
+                        a[1].as_u64()?,
+                        a[2].as_u64()?,
+                        a[3].as_u64()?,
+                    ])
+                });
+            part_wav_params.push(wp);
+            part_count += 1;
+        }
+        prev_section = Some(section);
+        segment_parts.push([first_part, part_count]);
+    }
+
+    if retained_audio_bytes > MAX_AUDIO_INPUT_BYTES {
+        return json!({
+            "ok": false,
+            "status": 502,
+            "detail": format!(
+                "TTS parts retain {retained_audio_bytes} bytes; assembly limit is {MAX_AUDIO_INPUT_BYTES}"
+            ),
+        });
+    }
+
+    let containers_vec: Vec<String> = containers.into_iter().collect();
+    let mut timeline = Value::Null;
+    if containers_vec.len() == 1
+        && containers_vec[0] == "wav"
+        && !part_wav_params.is_empty()
+        && part_wav_params.iter().all(Option::is_some)
+        && segment_parts.iter().all(|[first, last]| first < last)
+    {
+        let params_list: Vec<[u64; 4]> = part_wav_params.into_iter().flatten().collect();
+        let first_shape = [params_list[0][0], params_list[0][1], params_list[0][2]];
+        if first_shape[2] > 0
+            && params_list
+                .iter()
+                .all(|p| [p[0], p[1], p[2]] == first_shape)
+        {
+            let rate = first_shape[2] as f64;
+            let mut frames: u64 = 0;
+            let mut starts: Vec<f64> = Vec::with_capacity(params_list.len());
+            let mut ends: Vec<f64> = Vec::with_capacity(params_list.len());
+            for (index, params) in params_list.iter().enumerate() {
+                if index > 0 {
+                    let silence = ((rate * (pauses[index] as f64)) / 1000.0).trunc() as u64;
+                    frames = frames.saturating_add(silence);
+                }
+                starts.push((frames as f64) / rate);
+                frames = frames.saturating_add(params[3]);
+                ends.push((frames as f64) / rate);
+            }
+            let dur = exact_wav_duration.unwrap_or((frames as f64) / rate);
+            let tl_segments: Vec<Value> = segment_parts
+                .iter()
+                .enumerate()
+                .map(|(idx, &[first, last])| {
+                    json!({
+                        "index": idx,
+                        "startSec": starts[first],
+                        "endSec": ends[last - 1],
+                    })
+                })
+                .collect();
+            timeline = json!({
+                "format": "paper.podcast.timeline.v1",
+                "basis": "measured_pcm",
+                "durationSec": dur,
+                "segments": tl_segments,
+            });
+        }
+    }
+
+    let fallback_est: f64 = segments
+        .iter()
+        .map(|s| s.get("est_seconds").and_then(Value::as_f64).unwrap_or(0.0))
+        .sum();
+    let joined_container = if containers_vec.is_empty() {
+        "unknown".to_string()
+    } else {
+        containers_vec.join("+")
+    };
+
+    json!({
+        "ok": true,
+        "retained_audio_bytes": retained_audio_bytes,
+        "pauses": pauses,
+        "containers": containers_vec,
+        "tts_model": tts_model,
+        "segment_parts": segment_parts,
+        "timelineV1": timeline,
+        "fallback_est_seconds": fallback_est,
+        "joined_container": joined_container,
+    })
+}
+
+/// Extract critic issue strings from an LLM critic reply (mirrors `_script.py:_critic_review`).
+pub fn parse_podcast_critic_verdict(content: &str) -> Vec<String> {
+    let trimmed = content.trim();
+    let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) else {
+        return Vec::new();
+    };
+    if end < start {
+        return Vec::new();
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(&trimmed[start..=end]) else {
+        return Vec::new();
+    };
+    let Some(issues) = payload.get("issues").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in issues {
+        let s = match item {
+            Value::String(st) => st.clone(),
+            Value::Null => "None".to_string(),
+            Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+            other => other.to_string(),
+        };
+        if s.trim().is_empty() {
+            continue;
+        }
+        out.push(s.chars().take(200).collect());
+        if out.len() >= 10 {
+            break;
+        }
+    }
+    out
+}
+
+/// Character target instructed to the script generator (en word target * 6).
+pub fn podcast_script_char_target(lang: &str, mode: &str) -> usize {
+    let m = if mode == "full" { "full" } else { "short" };
+    if lang == "zh" {
+        if m == "full" {
+            4500
+        } else {
+            1500
+        }
+    } else {
+        let words = if m == "full" { 2900 } else { 950 };
+        words * 6
+    }
+}
+
+/// Build the revision follow-up message list for `json_repair`, `gate_feedback`,
+/// or `critic_feedback` rounds (mirrors `_script.py` lines 329–388).
+pub fn build_podcast_revision_messages(
+    base_messages: &[Value],
+    reason: &str,
+    lang: &str,
+    script: Option<&Value>,
+    issues: &[String],
+) -> PaperResult<Vec<Value>> {
+    let mut msgs = base_messages.to_vec();
+    let zh = lang == "zh";
+    match reason {
+        "json_repair" => {
+            msgs.push(json!({"role": "assistant", "content": "(上一条回复不是合法 JSON)"}));
+            let prompt = if zh {
+                "上一条回复不是合法的剧本 JSON。只重新输出 JSON 对象本身,不要任何解释、不要代码围栏。"
+            } else {
+                "The previous reply was not valid script JSON. Re-output ONLY the JSON object — no commentary, no fences."
+            };
+            msgs.push(json!({"role": "user", "content": prompt}));
+        }
+        "gate_feedback" => {
+            let script_json = serde_json::to_string(script.unwrap_or(&json!({})))
+                .unwrap_or_else(|_| "{}".to_string());
+            let issue_list = issues
+                .iter()
+                .map(|i| format!("- {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let prompt = if zh {
+                format!(
+                    "上一版剧本未通过质检,请按以下清单逐条修订后重新输出完整 JSON(只输出 JSON):\n{issue_list}"
+                )
+            } else {
+                format!(
+                    "The previous script failed QA. Fix every issue below and re-output the COMPLETE JSON (JSON only):\n{issue_list}"
+                )
+            };
+            msgs.push(json!({"role": "assistant", "content": script_json}));
+            msgs.push(json!({"role": "user", "content": prompt}));
+        }
+        "critic_feedback" => {
+            let script_json = serde_json::to_string(script.unwrap_or(&json!({})))
+                .unwrap_or_else(|_| "{}".to_string());
+            let issue_list = issues
+                .iter()
+                .map(|i| format!("- {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let prompt = if zh {
+                format!(
+                    "审听编辑提出以下意见,请逐条落实后重新输出完整 JSON(只输出 JSON;修订后仍须通过之前的全部质检):\n{issue_list}"
+                )
+            } else {
+                format!(
+                    "The review editor raised the points below. Apply every one and re-output the COMPLETE JSON (JSON only; the revision must still pass all QA gates):\n{issue_list}"
+                )
+            };
+            msgs.push(json!({"role": "assistant", "content": script_json}));
+            msgs.push(json!({"role": "user", "content": prompt}));
+        }
+        other => {
+            return Err(PaperError::value_error(format!(
+                "unknown podcast revision reason: {other}"
+            )));
+        }
+    }
+    Ok(msgs)
+}
+
+/// Safe filesystem voice slug (mirrors `worker.py:_voice_slug`).
+pub fn podcast_voice_slug(voice: &str) -> String {
+    let slug: String = voice
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    if slug.is_empty() {
+        "v".to_string()
+    } else {
+        slug
+    }
+}
+
+/// Client-facing v4 podcast audio URL (mirrors `worker.py:podcast_audio_url`).
+pub fn podcast_audio_url(paper_hash: &str, mode: &str, lang: &str, voice: &str) -> String {
+    let raw_voice = if voice.is_empty() { "-" } else { voice };
+    let quoted = utf8_percent_encode(raw_voice, PY_QUOTE_SAFE_EMPTY).to_string();
+    format!("/api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{quoted}")
+}
+
+/// Build the `phase_started` stepper event (mirrors `worker.py:_phase_started`).
+pub fn podcast_phase_event(phase: &str, started_at: f64) -> PaperResult<Value> {
+    let Some(idx) = PODCAST_PHASES.iter().position(|&p| p == phase) else {
+        return Err(PaperError::value_error(format!(
+            "'{phase}' is not in podcast phases"
+        )));
+    };
+    Ok(json!({
+        "type": "phase_started",
+        "phase": phase,
+        "phase_index": idx + 1,
+        "phase_total": PODCAST_PHASES.len(),
+        "phases": PODCAST_PHASES,
+        "started_at": started_at,
+    }))
+}
+
+/// Assemble terminal payloads, persist metadata, and filename/URL for podcast
+/// worker completion, script-only fallback, abort persistence, and TTS errors.
+#[allow(clippy::too_many_arguments)]
+pub fn build_podcast_terminal_payloads(
+    kind: &str,
+    paper_hash: &str,
+    mode: &str,
+    lang: &str,
+    voice: &str,
+    script: &Value,
+    script_meta: &Value,
+    audio: Option<&Value>,
+    error_status: Option<i64>,
+    error_detail: Option<&str>,
+) -> PaperResult<Value> {
+    let base_meta = script_meta.as_object().cloned().unwrap_or_default();
+    match kind {
+        "script_only" => {
+            let mut meta = base_meta;
+            meta.insert("degrade_reason".into(), json!("no_tts_slot"));
+            let meta_val = Value::Object(meta);
+            Ok(json!({
+                "status": "script_only",
+                "meta": meta_val,
+                "result": {
+                    "script": script,
+                    "meta": meta_val,
+                    "scriptOnly": true,
+                    "audioUrl": "",
+                    "durationSec": 0,
+                },
+                "terminal_event_fields": {
+                    "type": "done",
+                    "script": script,
+                    "meta": meta_val,
+                    "scriptOnly": true,
+                    "reason": "no_tts_slot",
+                    "audioUrl": "",
+                    "durationSec": 0,
+                },
+            }))
+        }
+        "done" => {
+            let audio_obj = audio.and_then(Value::as_object);
+            let ext = audio_obj
+                .and_then(|o| o.get("ext"))
+                .and_then(Value::as_str)
+                .unwrap_or("mp3");
+            let duration_sec = audio_obj
+                .and_then(|o| o.get("duration_sec"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let duration_estimated = audio_obj
+                .and_then(|o| o.get("duration_estimated"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let container = audio_obj
+                .and_then(|o| o.get("container"))
+                .and_then(Value::as_str)
+                .unwrap_or(ext);
+            let mut meta = base_meta;
+            meta.insert("duration_estimated".into(), json!(duration_estimated));
+            meta.insert("container".into(), json!(container));
+            if let Some(tl) = audio_obj.and_then(|o| o.get("timelineV1")) {
+                if !tl.is_null() && !matches!(tl, Value::Object(m) if m.is_empty()) {
+                    meta.insert("timelineV1".into(), tl.clone());
+                }
+            }
+            let meta_val = Value::Object(meta);
+            let audio_url = podcast_audio_url(paper_hash, mode, lang, voice);
+            let fname = format!("{mode}_{lang}_{}.{ext}", podcast_voice_slug(voice));
+            Ok(json!({
+                "status": "done",
+                "filename": fname,
+                "audio_url": audio_url,
+                "meta": meta_val,
+                "audio_ready_event": {
+                    "type": "audio_ready",
+                    "url": audio_url,
+                    "durationSec": duration_sec,
+                    "ext": ext,
+                },
+                "result": {
+                    "script": script,
+                    "meta": meta_val,
+                    "scriptOnly": false,
+                    "audioUrl": audio_url,
+                    "durationSec": duration_sec,
+                },
+                "terminal_event_fields": {
+                    "type": "done",
+                    "script": script,
+                    "meta": meta_val,
+                    "scriptOnly": false,
+                    "audioUrl": audio_url,
+                    "durationSec": duration_sec,
+                },
+            }))
+        }
+        "aborted_persist" => {
+            let has_script = match script {
+                Value::Object(m) => !m.is_empty(),
+                _ => false,
+            };
+            if has_script {
+                let mut meta = base_meta;
+                meta.insert("degrade_reason".into(), json!("aborted_before_audio"));
+                Ok(json!({
+                    "status": "script_only",
+                    "script": script,
+                    "meta": Value::Object(meta),
+                }))
+            } else {
+                Ok(json!({
+                    "status": "aborted",
+                    "script": {},
+                    "meta": Value::Object(Map::new()),
+                }))
+            }
+        }
+        "tts_error" => {
+            let reason = if error_status == Some(503) {
+                "tts_unavailable"
+            } else {
+                "tts_failed"
+            };
+            Ok(json!({
+                "error_detail": error_detail.unwrap_or(""),
+                "error_reason": reason,
+                "terminal_event_fields": {"reason": reason},
+            }))
+        }
+        other => Err(PaperError::value_error(format!(
+            "unknown podcast terminal payload kind: {other}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_text_splits_on_sentences_and_hard_wraps() {
+        let chunks = podcast_chunk_text("第一句。第二句！第三句。", 9);
+        assert_eq!(chunks, vec!["第一句。 第二句！", "第三句。"]);
+        let long = podcast_chunk_text("abcdefghij", 4);
+        assert_eq!(long, vec!["abcd", "efgh", "ij"]);
+    }
+
+    #[test]
+    fn stitch_plan_builds_pcm_timeline() {
+        let seg_res = vec![
+            json!({
+                "section": "cold_open",
+                "parts": [
+                    {"bytes_len": 100, "model": "tts-1", "container": "wav", "wav_params": [1, 2, 1000, 500]},
+                    {"bytes_len": 100, "model": "tts-1", "container": "wav", "wav_params": [1, 2, 1000, 500]},
+                ]
+            }),
+            json!({
+                "section": "method",
+                "parts": [
+                    {"bytes_len": 200, "model": "tts-1", "container": "wav", "wav_params": [1, 2, 1000, 1000]},
+                ]
+            }),
+        ];
+        let plan = plan_podcast_audio_stitch(&seg_res, &[], Some(2.95));
+        assert_eq!(plan["ok"], true);
+        assert_eq!(plan["pauses"], json!([0, 150, 800]));
+        let tl = &plan["timelineV1"];
+        assert_eq!(tl["format"], "paper.podcast.timeline.v1");
+        assert_eq!(tl["segments"][0]["startSec"], 0.0);
+        assert_eq!(tl["segments"][0]["endSec"], 1.15);
+        assert_eq!(tl["segments"][1]["startSec"], 1.95);
+        assert_eq!(tl["segments"][1]["endSec"], 2.95);
+    }
+
+    #[test]
+    fn voice_slug_and_audio_url_match_python() {
+        assert_eq!(podcast_voice_slug("nova/1:2"), "nova_1_2");
+        assert_eq!(podcast_voice_slug(""), "v");
+        assert_eq!(
+            podcast_audio_url("abc", "short", "zh", "a/b"),
+            "/api/v4/paper/podcast/audio/abc/short/zh/a%2Fb"
+        );
+        assert_eq!(
+            podcast_audio_url("abc", "short", "zh", ""),
+            "/api/v4/paper/podcast/audio/abc/short/zh/-"
+        );
+    }
+
+    #[test]
+    fn critic_verdict_and_phase_event_work() {
+        let issues = parse_podcast_critic_verdict(
+            "```json\n{\"issues\": [\"bad number\", \"  \", \"too vague\"]}\n```",
+        );
+        assert_eq!(issues, vec!["bad number", "too vague"]);
+        let ev = podcast_phase_event("script", 123.5).unwrap();
+        assert_eq!(ev["phase_index"], 2);
+        assert_eq!(ev["phase_total"], 3);
+    }
 }

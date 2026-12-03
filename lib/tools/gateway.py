@@ -2,24 +2,17 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections.abc import Mapping
 from typing import Any, Callable
 
 from lib.conversation_sync.settled_rows import (
-    is_settled, memo_get, memo_put, rows_memo, settle_or_none,
+    is_settled, memo_get, memo_put, rows_memo,
 )
 from lib.log import get_logger
 from lib.tools import _rust_bridge as _bridge
-from lib.tools.background_guidance import project_background_tool_guidance
-from lib.tools.contracts import (
-    ToolContractError,
-    clamp_tool_arguments_from_documents,
-    display_text_warning,
-    validate_tool_arguments_from_documents,
-)
+from lib.tools.contracts import clone_decoded_result_schema
 from lib.tools.discovery_vocabulary import CAPABILITY_SEARCH_CONCEPTS  # noqa: F401
 from lib.tools.poll import BACKGROUND_TOOL_NAMES
 
@@ -277,155 +270,100 @@ def fit_tool_schema_budget(
     on_tool_isolated: ToolIsolationReporter | None = None,
 ) -> list[dict[str, Any]]:
     """Fit optional schemas while retaining every valid required capability."""
-    values: list[dict[str, Any]] = []
-    for tool in tools or ():
-        if not isinstance(tool, dict):
-            _report_tool_isolation(
-                on_tool_isolated,
-                tool_name='',
-                stage='budget_preflight',
-                reason_code='non_object_schema',
-                detail=f'expected object, got {type(tool).__name__}',
-            )
-            continue
-        source_schema_error = _source_wire_tool_schema_error(tool, model=model)
-        if source_schema_error:
-            logger.error(
-                '[ToolGateway] omitted invalid tool schema before budget fit: '
-                'tool=%s error=%s',
-                _schema_name(tool) or '?', source_schema_error)
-            _report_tool_isolation(
-                on_tool_isolated,
-                tool_name=_schema_name(tool),
-                stage='budget_preflight',
-                reason_code='invalid_schema',
-                detail=source_schema_error,
-            )
-            continue
-        normalized_tool, repair_paths, normalization_error = (
-            _normalize_provider_tool_schema(tool, model=model)
-        )
-        if normalization_error:
-            logger.error(
-                '[ToolGateway] omitted invalid tool schema before budget fit: '
-                'tool=%s error=%s',
-                _schema_name(tool) or '?', normalization_error)
-            _report_tool_isolation(
-                on_tool_isolated,
-                tool_name=_schema_name(tool),
-                stage='budget_preflight',
-                reason_code='invalid_schema',
-                detail=normalization_error,
-            )
-            continue
-        if repair_paths:
-            logger.warning(
-                '[ToolGateway] projected provider-compatible MFJS schema '
-                'before budget fit: tool=%s paths=%s',
-                _schema_name(tool) or '?', ','.join(repair_paths[:8]))
-        tool = normalized_tool
-        schema_error = _wire_tool_schema_error(tool, model=model)
-        if schema_error:
-            logger.error(
-                '[ToolGateway] omitted invalid tool schema before budget fit: '
-                'tool=%s error=%s', _schema_name(tool) or '?', schema_error)
-            _report_tool_isolation(
-                on_tool_isolated,
-                tool_name=_schema_name(tool),
-                stage='budget_preflight',
-                reason_code='invalid_schema',
-                detail=schema_error,
-            )
-            continue
-        values.append(tool)
+    plan = _bridge.call(
+        'gateway_budget_preflight',
+        {
+            'tools': list(tools or ()),
+            'kimi': _is_kimi(model),
+            'required_names': sorted(str(n) for n in required_names if str(n)),
+            'priority_names': sorted(str(n) for n in priority_names if str(n)),
+        },
+        sanitize=True,
+    )
+    for row in plan['error_logs']:
+        logger.error('[ToolGateway] omitted invalid tool schema before budget fit: tool=%s error=%s',
+                     row['tool'], row['error'])
+    for row in plan['warning_logs']:
+        logger.warning('[ToolGateway] projected provider-compatible MFJS schema before budget fit: tool=%s paths=%s',
+                       row['tool'], row['paths'])
+    for ev in plan['events']:
+        _report_tool_isolation(on_tool_isolated, tool_name=ev['tool_name'], stage=ev['stage'],
+                               reason_code=ev['reason_code'], detail=ev['detail'])
+    values: list[dict[str, Any]] = plan['values']
     budget = max(0, int(budget_tokens or 0))
-    gateway = [tool for tool in values if _schema_name(tool) in GATEWAY_TOOL_NAMES]
     if not budget or tool_schema_tokens(values, model=model) <= budget:
         return values
-    direct = [(index, tool) for index, tool in enumerate(values)
-              if _schema_name(tool) not in GATEWAY_TOOL_NAMES]
-    required = ({str(name) for name in required_names if str(name)}
-                | BACKGROUND_TOOL_NAMES)
-    essential = {
-        *CODE_CORE_DIRECT_TOOL_NAMES, 'web_search', 'fetch_url',
-        'read_tool_artifact', 'search_tool_artifact',
-    }
-    ranked = sorted(
-        (row for row in direct if _schema_name(row[1]) not in required),
-        key=lambda row: (
-            0 if _schema_name(row[1]) in essential else
-            1 if _schema_name(row[1]) in priority_names else 2,
-            row[0],
-        ),
-    )
+    gateway = [values[i] for i in plan['gateway_indices']]
     selected_tools: dict[int, dict[str, Any]] = {}
     compacted_names: list[str] = []
     selected = list(gateway)
-    for index, tool in direct:
-        if _schema_name(tool) not in required:
-            continue
-        selected.append(tool)
-        selected_tools[index] = tool
+    for idx in plan['required_indices']:
+        selected.append(values[idx])
+        selected_tools[idx] = values[idx]
     required_tokens = tool_schema_tokens(selected, model=model)
     if required_tokens > budget:
         logger.warning(
             '[ToolGateway] required direct schemas exceed cost target: '
             'tokens=%d target=%d required=%s; retaining functional floor',
-            required_tokens, budget, ','.join(sorted(required)))
-    for index, tool in ranked:
+            required_tokens, budget, ','.join(plan['required_sorted']))
+    compacted = plan['compacted']
+    compact_errors = plan['compact_errors']
+    for idx in plan['ranked_optional_indices']:
+        tool = values[idx]
         candidate = tool
         if tool_schema_tokens([*selected, candidate], model=model) > budget:
-            candidate = _without_schema_annotations(tool)
-            schema_error = _wire_tool_schema_error(candidate)
-            if schema_error:
-                logger.error(
-                    '[ToolGateway] annotation compaction violated the schema '
-                    'contract; omitting tool=%s error=%s',
-                    _schema_name(tool) or '?', schema_error)
-                _report_tool_isolation(
-                    on_tool_isolated,
-                    tool_name=_schema_name(tool),
-                    stage='annotation_compaction',
-                    reason_code='invalid_schema_after_compaction',
-                    detail=schema_error,
-                )
+            key = str(idx)
+            if key in compact_errors:
+                logger.error('[ToolGateway] annotation compaction violated the schema contract; omitting tool=%s error=%s',
+                             _schema_name(tool) or '?', compact_errors[key])
+                _report_tool_isolation(on_tool_isolated, tool_name=_schema_name(tool),
+                                       stage='annotation_compaction',
+                                       reason_code='invalid_schema_after_compaction',
+                                       detail=compact_errors[key])
                 continue
+            candidate = compacted[key]
             if tool_schema_tokens([*selected, candidate], model=model) > budget:
                 continue
             compacted_names.append(_schema_name(tool))
         selected.append(candidate)
-        selected_tools[index] = candidate
-    result = [selected_tools[index] for index, _tool in direct
-              if index in selected_tools]
-    result.extend(gateway)
-    dropped = [_schema_name(tool) for index, tool in direct
-               if index not in selected_tools]
+        selected_tools[idx] = candidate
+    result = [selected_tools[i] for i in plan['direct_indices'] if i in selected_tools] + gateway
+    dropped = [_schema_name(values[i]) for i in plan['direct_indices'] if i not in selected_tools]
     if compacted_names or dropped:
-        logger.info(
-            '[ToolGateway] schema budget=%d selected=%d compacted=%d (%s) '
-            'dropped=%d (%s)',
-            budget, len(result), len(compacted_names),
-            ','.join(compacted_names[:12]), len(dropped),
-            ','.join(dropped[:12]))
+        logger.info('[ToolGateway] schema budget=%d selected=%d compacted=%d (%s) dropped=%d (%s)',
+                    budget, len(result), len(compacted_names),
+                    ','.join(compacted_names[:12]), len(dropped), ','.join(dropped[:12]))
     return result
 
 
 def _project_decoded_result_schema(keep):
     """``keep`` without its private result declaration, described on the wire."""
-    from lib.tools.contracts import decoded_result_description, serialize_decoded_result_schema
-    projected = dict(keep)
-    declared = projected.pop('decoded_result_schema')
-    if declared is not None and isinstance(keep.get('function'), dict):
-        try:
-            declared = serialize_decoded_result_schema(declared)
-        except ValueError:
-            declared = None
-        if declared is not None:
-            function = dict(keep['function'])
-            function['description'] = decoded_result_description(
-                function.get('description') or '', declared)
-            projected['function'] = function
-    return projected
+    return dict(_bridge.call('project_decoded_result_schema', {'tool': keep}, sanitize=True))
+
+
+def _freeze_decoded_result_declarations(tools: list[Any]) -> list[Any]:
+    """Freeze producer declarations with Python's JSON encoder before the bridge.
+
+    The bridge sanitizes arbitrary Python values (non-string mapping keys,
+    NaN/Infinity, cycles, unsupported objects), which would erase exactly the
+    defects ``serialize_decoded_result_schema`` must refuse.  Canonicalizing
+    here keeps the Python-JSON contract exact; the Rust wire batch still owns
+    description projection and provider-schema normalization.
+    """
+    prepared: list[Any] = []
+    for tool in tools:
+        if isinstance(tool, dict) and tool.get('decoded_result_schema') is not None:
+            try:
+                frozen = clone_decoded_result_schema(tool['decoded_result_schema'])
+            except (TypeError, ValueError):
+                tool = {
+                    key: value for key, value in tool.items()
+                    if key != 'decoded_result_schema'
+                }
+            else:
+                tool = {**tool, 'decoded_result_schema': frozen}
+        prepared.append(tool)
+    return prepared
 
 
 def sanitize_wire_tools(
@@ -438,107 +376,41 @@ def sanitize_wire_tools(
     """Enforce the provider wire contract on a request's ``tools`` array."""
     if not isinstance(tools, list):
         return []
-    from lib.tools.wire_schema import canonicalize_tool_definition
-
-    source_validates_wire = not _is_kimi(model)
-    offenders: list[str] = []
-    repaired_types: list[str] = []
-    repaired_schemas: list[str] = []
-    out: list[dict[str, Any]] | None = None
-    kept_names: set[str] = set()
-    for idx, tool in enumerate(tools):
-        keep = tool
-        drop = False
-        if not isinstance(tool, dict):
-            drop = True
-            offenders.append(f'#{idx}:non-dict({type(tool).__name__})')
-            _report_tool_isolation(
-                on_tool_isolated,
-                tool_name='',
-                stage='wire_preflight',
-                reason_code='non_object_schema',
-                detail=f'expected object, got {type(tool).__name__}',
-            )
-        else:
-            name = _schema_name(tool)
-            if not name:
-                drop = True
-                offenders.append(
-                    f'#{idx}:nameless(keys={sorted(map(str, tool))[:6]})')
-                _report_tool_isolation(
-                    on_tool_isolated,
-                    tool_name='',
-                    stage='wire_preflight',
-                    reason_code='missing_tool_name',
-                    detail='tool schema has no function/name field',
-                )
-            else:
-                clean_key = ('wire-preflight-clean', model)
-                settled = is_settled(tool)
-                if settled and memo_get(tool, clean_key):
-                    keep, repair_paths, schema_error = tool, (), ''
-                else:
-                    source_schema_error = _source_wire_tool_schema_error(
-                        tool, model=model)
-                    if source_schema_error:
-                        keep = tool
-                        repair_paths = ()
-                        normalization_error = source_schema_error
-                    else:
-                        keep, repair_paths, normalization_error = (
-                            _normalize_provider_tool_schema(tool, model=model)
-                        )
-                    schema_error = normalization_error
-                    if not schema_error and (keep is not tool or not source_validates_wire):
-                        schema_error = _wire_tool_schema_error(keep, model=model)
-                    if settled and not schema_error and not repair_paths and keep is tool:
-                        memo_put(tool, clean_key, True)
-                if schema_error:
-                    drop = True
-                    offenders.append(
-                        f'#{idx}:{name}:invalid-schema({schema_error})')
-                    _report_tool_isolation(
-                        on_tool_isolated,
-                        tool_name=name,
-                        stage='wire_preflight',
-                        reason_code='invalid_schema',
-                        detail=schema_error,
-                    )
-                elif repair_paths:
-                    repaired_schemas.append(
-                        f'#{idx}:{name}({",".join(repair_paths[:8])})')
-            if not drop and name in kept_names:
-                drop = True
-                offenders.append(f'#{idx}:{name}:duplicate-name')
-                _report_tool_isolation(
-                    on_tool_isolated,
-                    tool_name=name,
-                    stage='wire_preflight',
-                    reason_code='duplicate_name',
-                    detail='another entry already defines this provider name',
-                )
-            if not drop and isinstance(keep.get('function'), dict) \
-                    and keep.get('type') != 'function':
-                keep = {**keep, 'type': 'function'}
-                repaired_types.append(f'#{idx}:{name}')
-            if not drop and 'decoded_result_schema' in keep:
-                projected = (memo_get(tool, _DECODED_RESULT_PROJECTION_KEY)
-                             if keep is tool and is_settled(tool) else None)
-                if projected is None:
-                    projected = _project_decoded_result_schema(keep)
-                    if keep is tool and is_settled(tool):
-                        projected = memo_put(tool, _DECODED_RESULT_PROJECTION_KEY,
-                                             settle_or_none(projected) or projected)
-                keep = projected
-            if not drop:
-                keep = canonicalize_tool_definition(keep)
-                kept_names.add(name)
-        if out is None and (drop or keep is not tool):
-            out = list(tools[:idx])
-        if out is not None and not drop:
-            out.append(keep)
-    if out is None:
-        return tools
+    clean_key = ('wire-preflight-clean', model)
+    kimi = _is_kimi(model)
+    # Fast path when every entry is settled and already verified clean for this model.
+    if tools and all(
+        isinstance(t, dict) and is_settled(t) and memo_get(t, clean_key)
+        and 'decoded_result_schema' not in t
+        and (not isinstance(t.get('function'), dict) or t.get('type') == 'function')
+        for t in tools
+    ):
+        seen: set[str] = set()
+        if all((n := _schema_name(t)) and n not in seen and not seen.add(n) for t in tools):
+            return tools
+    res = _bridge.call(
+        'gateway_sanitize_wire_batch',
+        {'tools': _freeze_decoded_result_declarations(tools), 'kimi': kimi},
+        sanitize=True,
+    )
+    for ev in res.get('isolation_events') or res.get('isolations') or ():
+        _report_tool_isolation(
+            on_tool_isolated,
+            tool_name=str(ev.get('toolName') or ev.get('tool_name') or ''),
+            stage=str(ev.get('stage') or 'wire_preflight'),
+            reason_code=str(ev.get('reasonCode') or ev.get('reason_code') or 'invalid_schema'),
+            detail=str(ev.get('detail') or ''),
+        )
+    offenders = list(res.get('offenders') or ())
+    repaired_types = list(res.get('repaired_types') or res.get('repairedTypes') or ())
+    repaired_schemas = list(res.get('repaired_schemas') or res.get('repairedSchemas') or ())
+    sanitized = list(res.get('tools') or ())
+    if not offenders and not repaired_types and not repaired_schemas and len(sanitized) == len(tools):
+        if all(isinstance(t, dict) and t == s for t, s in zip(tools, sanitized)):
+            for t in tools:
+                if is_settled(t) and 'decoded_result_schema' not in t:
+                    memo_put(t, clean_key, True)
+            return tools
     if offenders or repaired_types:
         logger.warning(
             '%s[ToolGateway] wire tools invariant enforced: dropped=%s '
@@ -551,6 +423,15 @@ def sanitize_wire_tools(
         logger.debug(
             '%s[ToolGateway] projected %d provider-compatible tool schemas: %s',
             log_prefix or '', len(repaired_schemas), repaired_schemas[:4])
+    # Preserve object identity for unmodified entries (prompt-cache fast paths).
+    orig_by_name = {
+        _schema_name(t): t for t in tools
+        if isinstance(t, dict) and _schema_name(t)
+    }
+    out = []
+    for item in sanitized:
+        orig = orig_by_name.get(_schema_name(item)) if isinstance(item, dict) else None
+        out.append(orig if orig is not None and orig == item else item)
     return out
 
 
@@ -642,50 +523,37 @@ def local_wire_tools(
 ) -> list[dict[str, Any]]:
     """Build a deterministic local surface from a stable schema projection."""
     tools = [tool for tool in (catalog or []) if isinstance(tool, dict)]
-    policy = (discovery_policy_by_name
-              if isinstance(discovery_policy_by_name, dict) else {})
-    names = {_schema_name(tool) for tool in tools}
-    gateways = [tool for tool in gateway_tool_schemas(include_search=include_search)
-                if _schema_name(tool) not in names]
+    budget_exceeded = bool(
+        schema_budget_tokens and tool_schema_tokens(tools, model=model) > schema_budget_tokens
+    )
     try:
-        total = max(len(tools), int(discovery_catalog_size)) \
-            if discovery_catalog_size is not None else len(tools)
+        cat_size = int(discovery_catalog_size) if discovery_catalog_size is not None else None
     except (TypeError, ValueError):
-        total = len(tools)
-    visible_searchable = sum(
-        policy.get(_schema_name(tool), 'eager') == 'searchable'
-        for tool in tools)
+        cat_size = None
     try:
-        searchable = max(visible_searchable, int(searchable_count)) \
-            if searchable_count is not None else visible_searchable
+        s_count = int(searchable_count) if searchable_count is not None else None
     except (TypeError, ValueError):
-        searchable = visible_searchable
-
-    def _fit(surface):
-        if not apply_schema_budget:
-            return list(surface)
-        return fit_tool_schema_budget(
-            list(surface), budget_tokens=schema_budget_tokens, model=model,
-            priority_names=priority_names, required_names=required_names,
-            on_tool_isolated=on_tool_isolated)
-
-    if total < LOCAL_TOOL_SEARCH_MIN_FUNCTIONS or searchable <= 0:
-        budget_pressure = keep_discovery or bool(
-            schema_budget_tokens
-            and tool_schema_tokens(tools, model=model) > schema_budget_tokens)
-        surface = tools
-        if budget_pressure:
-            surface = tools + [g for g in gateways if _schema_name(g) not in names]
-        return _fit(surface)
-
-    eager = [
-        tool for tool in tools
-        if policy.get(_schema_name(tool), 'eager') == 'eager'
-        or _schema_name(tool) in BACKGROUND_TOOL_NAMES
-    ]
-    eager_names = {_schema_name(tool) for tool in eager}
-    surface = eager + [g for g in gateways if _schema_name(g) not in eager_names]
-    return _fit(surface)
+        s_count = None
+    surface = list(_bridge.call(
+        'gateway_plan_local_wire',
+        {
+            'catalog': tools,
+            'discovery_policy_by_name': dict(discovery_policy_by_name) if isinstance(discovery_policy_by_name, dict) else {},
+            'discovery_catalog_size': cat_size,
+            'searchable_count': s_count,
+            'include_search': bool(include_search),
+            'keep_discovery': bool(keep_discovery),
+            'budget_exceeded': budget_exceeded,
+        },
+        sanitize=True,
+    )['surface'])
+    if not apply_schema_budget:
+        return surface
+    return fit_tool_schema_budget(
+        surface, budget_tokens=schema_budget_tokens, model=model,
+        priority_names=priority_names, required_names=required_names,
+        on_tool_isolated=on_tool_isolated,
+    )
 
 
 def full_wire_tools(catalog: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -729,22 +597,11 @@ def ptc_local_wire_tools(
             controls = [tool for tool in catalog or []
                         if isinstance(tool, dict) and _schema_name(tool) in BACKGROUND_TOOL_NAMES]
             return controls + [compiled]
-    gateway_only = str(exposure or '').strip().lower() == 'gateway_only'
-    out = []
-    added_execute = False
-    for tool in catalog or []:
-        if not isinstance(tool, dict):
-            continue
-        name = _schema_name(tool)
-        if name in EXECUTION_GATEWAY_NAMES:
-            if not added_execute:
-                out.append(execute)
-                added_execute = True
-        elif not gateway_only or name in BACKGROUND_TOOL_NAMES:
-            out.append(tool)
-    if not added_execute:
-        out.append(execute)
-    return out
+    return list(_bridge.call(
+        'gateway_plan_ptc_wire',
+        {'catalog': list(catalog or ()), 'tier': str(tier or ''), 'exposure': str(exposure or 'additive')},
+        sanitize=True,
+    ))
 
 
 def _extract_terms(text: str) -> list[str]:
@@ -775,7 +632,7 @@ def search_executable_catalog(
     contract_documents_by_name: dict[str, Any] | None = None,
     visible_names: set[str] | frozenset[str] | None = None,
     disclosed_names: set[str] | frozenset[str] | None = None,
-    execution_gateway: str = EXECUTE_NAME,
+    execution_gateway: str = EXECUTE_TOOLS_NAME,
 ) -> dict[str, Any]:
     """Rank hidden members of the immutable catalog via pure-Rust BM25 + concept search."""
     query_text = str(query or '').strip()
@@ -1007,69 +864,19 @@ def normalize_execute_request(
     program_entry: bool = False,
     unified_entry: bool = False,
 ) -> dict[str, Any]:
-    if unified_entry:
-        try:
-            payload = normalize_unified_execute_payload(payload)
-        except ValueError as exc:
-            return {'calls': [], 'program': None, 'execution': 'auto',
-                    'warnings': [], 'errors': [{'code': 'invalid_request', 'message': str(exc)}]}
-    if program_entry:
-        if (not isinstance(payload, dict) or set(payload) != {'code'}
-                or not isinstance(payload['code'], str) or not payload['code'].strip()):
-            return {'calls': [], 'program': None, 'execution': 'auto',
-                    'warnings': [], 'errors': [{'code': 'invalid_request',
-                    'message': 'execute_program requires only a non-empty code string'}]}
-        payload = {'program': payload['code']}
-    if not isinstance(payload, dict):
-        return {'calls': [], 'program': None, 'execution': 'auto',
-                'warnings': [], 'errors': [{
-                    'code': 'invalid_request',
-                    'message': 'execute_tools arguments must be an object'}]}
-    raw_program = payload.get('program')
-    program = raw_program if isinstance(raw_program, str) else None
-    warnings: list[dict[str, Any]] = []
-    raw_calls = payload.get('calls')
-    if raw_calls is None and any(key in payload for key in ('name', 'tool', 'function')):
-        raw_calls = payload
-        warnings.append({
-            'code': 'wrapped_single_call',
-            'message': 'A top-level tool call was treated as calls[0].',
-        })
-    if program is not None and raw_calls not in (None, [], {}):
-        warnings.append({
-            'code': 'program_preferred_over_calls',
-            'message': ('Both program and calls were supplied; program was '
-                        'executed and calls were ignored.'),
-        })
-        raw_calls = []
-    if raw_calls is None:
-        raw_calls = []
-    elif isinstance(raw_calls, dict):
-        raw_calls = [raw_calls]
-    elif isinstance(raw_calls, str):
-        try:
-            raw_calls = json.loads(raw_calls)
-            if isinstance(raw_calls, dict):
-                raw_calls = [raw_calls]
-        except json.JSONDecodeError as exc:
-            logger.debug('[ToolGateway] calls payload JSON invalid: %s', exc)
-            raw_calls = None
-    if not isinstance(raw_calls, list):
-        return {'calls': [], 'program': program, 'execution': 'auto',
-                'warnings': warnings, 'errors': [{
-                    'code': 'invalid_calls',
-                    'message': 'calls must be an object or array'}]}
-    execution = str(payload.get('execution') or 'auto').lower()
-    errors: list[dict[str, Any]] = []
-    if execution not in ('auto', 'sequential', 'parallel'):
-        errors.append({'code': 'invalid_execution',
-                       'message': 'execution must be auto, sequential, or parallel'})
-        execution = 'auto'
+    prep = _bridge.call(
+        'gateway_prepare_execute_request',
+        {'payload': payload, 'program_entry': bool(program_entry), 'unified_entry': bool(unified_entry)},
+        sanitize=True,
+    )
+    if prep.get('done'):
+        return dict(prep['result'])
+    program = prep.get('program')
+    execution = str(prep.get('execution') or 'auto')
+    warnings = list(prep.get('warnings') or ())
+    errors = list(prep.get('errors') or ())
     normalized = []
-    if len(raw_calls) > 16:
-        errors.append({'code': 'too_many_calls', 'limit': 16, 'actual': len(raw_calls)})
-        raw_calls = raw_calls[:16]
-    for position, raw_call in enumerate(raw_calls):
+    for position, raw_call in enumerate(prep.get('calls') or ()):
         call, error = normalize_gateway_call(
             raw_call, catalog=catalog,
             namespace_by_name=namespace_by_name,

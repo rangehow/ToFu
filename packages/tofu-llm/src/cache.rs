@@ -428,6 +428,297 @@ pub fn plan_cache_breakpoints(
     })
 }
 
+fn value_is_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+    }
+}
+
+/// Derive `MsgMeta` directly from a raw message JSON value.
+pub fn msg_meta_from_raw(msg: &Value, prefill_sentinel: &str) -> MsgMeta {
+    let Some(obj) = msg.as_object() else {
+        return MsgMeta {
+            role: String::new(),
+            has_content_key: false,
+            content_is_none: true,
+            content_is_str: false,
+            str_non_empty: false,
+            str_non_ws: false,
+            content_is_list: false,
+            list_non_empty: false,
+            list_has_cc: false,
+            list_text_indices: Vec::new(),
+            list_last_is_dict: false,
+            has_tool_calls: false,
+            is_prefill: false,
+        };
+    };
+    let role = obj
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let has_content_key = obj.contains_key("content");
+    let content = obj.get("content");
+    let content_is_none = matches!(content, None | Some(Value::Null));
+    let content_is_str = matches!(content, Some(Value::String(_)));
+    let str_non_empty = content
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let str_non_ws = content
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let content_is_list = matches!(content, Some(Value::Array(_)));
+    let list_slice = content.and_then(Value::as_array);
+    let list_non_empty = list_slice.is_some_and(|a| !a.is_empty());
+    let mut list_has_cc = false;
+    let mut list_text_indices = Vec::new();
+    let mut list_last_is_dict = false;
+    if let Some(arr) = list_slice {
+        if !arr.is_empty() {
+            list_last_is_dict = arr.last().is_some_and(Value::is_object);
+            for (j, blk) in arr.iter().enumerate() {
+                if let Some(bobj) = blk.as_object() {
+                    if bobj.contains_key("cache_control") {
+                        list_has_cc = true;
+                    }
+                    if bobj.get("type").and_then(Value::as_str) == Some("text") {
+                        list_text_indices.push(j);
+                    }
+                }
+            }
+        }
+    }
+    let is_prefill = if role == "user" {
+        if let Some(s) = content.and_then(Value::as_str) {
+            s.starts_with(prefill_sentinel)
+        } else if let Some(first_text) = list_slice
+            .and_then(|a| a.first())
+            .and_then(Value::as_object)
+            .and_then(|b| b.get("text"))
+            .and_then(Value::as_str)
+        {
+            first_text.starts_with(prefill_sentinel)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let has_tool_calls = obj.get("tool_calls").is_some_and(value_is_truthy);
+    MsgMeta {
+        role,
+        has_content_key,
+        content_is_none,
+        content_is_str,
+        str_non_empty,
+        str_non_ws,
+        content_is_list,
+        list_non_empty,
+        list_has_cc,
+        list_text_indices,
+        list_last_is_dict,
+        has_tool_calls,
+        is_prefill,
+    }
+}
+
+/// Derive `ToolMeta` directly from a raw tool JSON value.
+pub fn tool_meta_from_raw(tool: &Value) -> ToolMeta {
+    let Some(obj) = tool.as_object() else {
+        return ToolMeta {
+            is_dict: false,
+            has_fn_dict: false,
+            fn_truthy: false,
+            fn_has_cc: false,
+        };
+    };
+    let fn_val = obj.get("function");
+    let fn_obj = fn_val.and_then(Value::as_object);
+    ToolMeta {
+        is_dict: true,
+        has_fn_dict: fn_obj.is_some(),
+        fn_truthy: fn_val.is_some_and(value_is_truthy),
+        fn_has_cc: fn_obj.is_some_and(|f| f.contains_key("cache_control")),
+    }
+}
+
+/// End-to-end cache-breakpoint planning and application for unsettled messages/tools.
+pub fn apply_unsettled(
+    messages_in: &[Value],
+    tools_in: Option<&[Value]>,
+    api_protocol: &str,
+    mid_mode_raw: &str,
+    prefill_sentinel: &str,
+    use_extended_ttl: bool,
+) -> Value {
+    let msg_metas: Vec<MsgMeta> = messages_in
+        .iter()
+        .map(|m| msg_meta_from_raw(m, prefill_sentinel))
+        .collect();
+    let tool_metas: Vec<ToolMeta> = tools_in
+        .map(|ts| ts.iter().map(tool_meta_from_raw).collect())
+        .unwrap_or_default();
+
+    let plan = plan_cache_breakpoints(msg_metas, &tool_metas, api_protocol, mid_mode_raw);
+
+    let cc_stable = if use_extended_ttl {
+        json!({"type": "ephemeral", "ttl": "1h"})
+    } else {
+        json!({"type": "ephemeral"})
+    };
+    let cc_tail = json!({"type": "ephemeral"});
+
+    let mut messages: Vec<Value> = messages_in.to_vec();
+    let mut tools: Option<Vec<Value>> = tools_in.map(|ts| ts.to_vec());
+
+    if let Some(indices) = plan.get("strip_msg_indices").and_then(Value::as_array) {
+        for idx in indices
+            .iter()
+            .filter_map(|v| v.as_u64().map(|u| u as usize))
+        {
+            if let Some(Value::Object(obj)) = messages.get_mut(idx) {
+                if let Some(Value::Array(blocks)) = obj.get_mut("content") {
+                    for blk in blocks.iter_mut() {
+                        if let Some(bobj) = blk.as_object_mut() {
+                            bobj.remove("cache_control");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref mut ts) = tools {
+        if let Some(indices) = plan.get("strip_tool_indices").and_then(Value::as_array) {
+            for idx in indices
+                .iter()
+                .filter_map(|v| v.as_u64().map(|u| u as usize))
+            {
+                if let Some(Value::Object(tobj)) = ts.get_mut(idx) {
+                    if let Some(Value::Object(fobj)) = tobj.get_mut("function") {
+                        fobj.remove("cache_control");
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(indices) = plan.get("omit_content_indices").and_then(Value::as_array) {
+        for idx in indices
+            .iter()
+            .filter_map(|v| v.as_u64().map(|u| u as usize))
+        {
+            if let Some(Value::Object(obj)) = messages.get_mut(idx) {
+                obj.remove("content");
+            }
+        }
+    }
+
+    if let Some(indices) = plan.get("wrap_indices").and_then(Value::as_array) {
+        for idx in indices
+            .iter()
+            .filter_map(|v| v.as_u64().map(|u| u as usize))
+        {
+            if let Some(Value::Object(obj)) = messages.get_mut(idx) {
+                if let Some(text) = obj
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                {
+                    obj.insert(
+                        "content".to_owned(),
+                        json!([{"type": "text", "text": text}]),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(ops) = plan.get("mark_ops").and_then(Value::as_array) {
+        for op in ops {
+            let Some(op_obj) = op.as_object() else {
+                continue;
+            };
+            let Some(idx) = op_obj
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|u| u as usize)
+            else {
+                continue;
+            };
+            let stable = op_obj
+                .get("stable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let marker = if stable { &cc_stable } else { &cc_tail };
+            let kind = op_obj.get("kind").and_then(Value::as_str).unwrap_or("");
+            let Some(Value::Object(msg_obj)) = messages.get_mut(idx) else {
+                continue;
+            };
+            match kind {
+                "mark-text" => {
+                    if let Some(text) = msg_obj
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                    {
+                        msg_obj.insert(
+                            "content".to_owned(),
+                            json!([{"type": "text", "text": text, "cache_control": marker.clone()}]),
+                        );
+                    }
+                }
+                "mark-blocks" => {
+                    if let (Some(chosen), Some(Value::Array(blocks))) = (
+                        op_obj.get("chosen").and_then(Value::as_array),
+                        msg_obj.get_mut("content"),
+                    ) {
+                        for bidx in chosen.iter().filter_map(|v| v.as_u64().map(|u| u as usize)) {
+                            if let Some(Value::Object(bobj)) = blocks.get_mut(bidx) {
+                                bobj.insert("cache_control".to_owned(), marker.clone());
+                            }
+                        }
+                    }
+                }
+                "mark-last" => {
+                    if let Some(Value::Array(blocks)) = msg_obj.get_mut("content") {
+                        if let Some(Value::Object(last)) = blocks.last_mut() {
+                            last.insert("cache_control".to_owned(), marker.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if plan.get("mark_last_tool").and_then(Value::as_bool) == Some(true) {
+        if let Some(ref mut ts) = tools {
+            if let Some(Value::Object(last_tool)) = ts.last_mut() {
+                if let Some(Value::Object(fn_obj)) = last_tool.get_mut("function") {
+                    if !fn_obj.is_empty() {
+                        fn_obj.insert("cache_control".to_owned(), cc_stable);
+                    }
+                }
+            }
+        }
+    }
+
+    json!({
+        "messages": messages,
+        "tools": tools,
+        "bp": plan.get("bp").cloned().unwrap_or(json!(0)),
+        "mid_not_placed_idx": plan.get("mid_not_placed_idx").cloned().unwrap_or(Value::Null),
+        "bp4_not_placed": plan.get("bp4_not_placed").cloned().unwrap_or(json!(false)),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

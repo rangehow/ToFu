@@ -2580,6 +2580,28 @@ fallback until their cutovers delete them.
 | Durable task-event I/O (`lib/tasks_pkg/event_log.py`: `read_events` pagination/cursor/envelope filtering, `read_event_bounds` normalization, `has_terminal_event` probe, append input/fence validation, batch/fallback payloads, stale rejection handling and event-batcher pending payload/byte accounting, batch planning, response classification, prefix/barrier failure state, storage request-frame construction, committed-event envelope parsing and response protocol/correlation/error classification and one-attempt orchestration with timeout/OSError mapping, and native send/receive framing over a real loopback socket and the retry/deadline replay loop) | `packages/tofu-event-log` (PyO3) | Python keeps the session pool/transport callbacks, batcher thread/queue/spill, logger, `EventFormatError` policy and the `_python_*` oracles | native parity (132) |
 | Turn projection helpers (`lib/turn_lifecycle.py`: delta text, preview, injection lanes, provenance, progress classification, steer folding and committed authors, file-change blocks/undo, batch-progress folding, plain-dict row transforms, `_derive_history_rows` orchestration, `_task_projection` base + injection/file/API-round tail, evidence/payload/patch builders, storage-free projection state, frame-failure classification/abort stamping, projection-frame decisions, batch-entry preparation, chunk state machine, durable-row reconciliation and the retry/bisection loop) | `packages/tofu-turn-lifecycle` (PyO3) | Cost, timeline, trace, stable segments, storage calls/durable reads and the event-store oracle stay Python; native `DerivedRows` owns the row memo | `cargo test` (1); native parity (262) |
 
+Durable task-manager and event-delivery planners (2026-12-03). The
+`tofu-tasks-handlers` manager domain now owns the ordered-event envelope and
+phase transition (`prepare_ordered_event`), transport-wait beat dedupe and
+phase composition (`advance_transport_wait_beat`), the complete checkpoint
+witness/CAS conflict/transient retry table (`evaluate_checkpoint_witness`,
+`classify_checkpoint_storage_error`), terminal
+result diagnostics (`classify_terminal_result_diagnostic`), registration base
+fields and routed model resolution (`build_initial_task_fields`,
+`resolve_routed_model_id`), and partial checkpoint admission
+(`plan_partial_checkpoint`). New Wave 24 planners own re-adoption sequence
+reconciliation and retired-frame withholding (`plan_readopt`,
+`plan_withheld_event`), Turn-event append outcomes
+(`plan_terminal_event_outcome`), terminal heavy-state/tool-graph release
+(`plan_heavy_task_release`, `plan_terminal_tool_release`), delivery queue merge
+and run claims (`plan_delivery_submit`, `plan_delivery_run`), event retention
+page/tier admission (`event_log.plan_prune_page`,
+`event_log.plan_retention_next`) and recovery-row folding
+(`fold_recovery_rows`). Python keeps the task/lane containers, storage client
+calls, batcher/coordinator threads, process-local signalling and callbacks.
+`cargo test -p tofu-tasks-handlers` (80); Python manager/event/delivery suites
+including `tests/tasks_pkg/test_manager_events_native.py`.
+
 Desktop bridge cutover (2026-11-30): the last stateful owner behind
 `/api/desktop/poll` moved from Python dictionaries to `packages/tofu-desktop`.
 `DesktopEngine` owns the agent registry and liveness window, last poll,
@@ -2675,7 +2697,7 @@ it, so a generated copy would drift).
 | Keepalive/liveness sweep, idle parking, `tools/list_changed`, reconnects and the breaker, first-connect retry, shutdown disposal, discover-first negotiation | `bridge/lifecycle.rs`, `rmcp_session.rs` (`ServerMessages` client handler) | `_keepalive_loop`, `_probe_liveness`, `_park_idle_stdio_server`, `_handle_server_message`, `_reconnect_server`, `_breaker_*`, `_disconnect_one` |
 | Credential probes, renewal, follow-up notice/replay, browser credential learning | `health_probe.rs`, `browser_credentials.rs`, `bridge/credentials.rs` | `health_probe.py`, `browser_credentials.py`, `_run_cred_probe`, `_renew_expired_credential`, `_credential_followup` |
 | Launcher install and vendored launch, pre-warm markers, npx reconciliation | `launcher.rs`, `vendor.rs` | `client/_install.py`, `client/_vendor.py`, `vendored.py` |
-| Tool search, progressive disclosure, connector guidance, edition filter, catalog projections | `tool_search.rs`, `progressive.rs`, `connector_guidance.rs`, `registry.rs`, `bridge/catalog.rs`, `generated_pyunicode.rs` (CPython casefold/`\w`, `scripts/gen_pyunicode.py --check`) | `tool_search.py`, `progressive.py`, `connector_guidance.py`, `registry.is_opensource_build` |
+| Tool search, progressive disclosure, connector guidance, edition filter, catalog projections | `tool_search.rs`, `progressive.rs`, `connector_guidance.rs`, `registry.rs`, `bridge/catalog.rs`, `generated_pyunicode.rs` (CPython casefold/`\w`, `scripts/gen_pyunicode.py --check`); `tofu-mcp-and-tooling` `search_and_progressive.rs` (`mcp_select_active_tool_names`: term scoring, phrase boosts, fallback, bundle/dependency expansion) | `tool_search.py`, `progressive.py`, `connector_guidance.py`, `registry.is_opensource_build` |
 | Upstream updates | `updates.rs` | `updates.py` |
 | Streamable HTTP and registry fetches through the shared network authority | `network.rs` (`RoutedHttpClient`, rmcp's `StreamableHttpClient`) | `lib/http_transport/outbound_*.py` routing transports |
 
@@ -2963,6 +2985,84 @@ the same session later without changing the retry contract.
 - **Logging and metrics** go through `StorageObserver`: per-call outcome,
   retries, slow waits, committed notices and committed operations. The
   composing process attaches its logger and histogram.
+
+## Phase 5 leaf: storage supervisor and migration planners
+
+Status (2026-12-03): incremental cutover. The Rust owners already held the
+storage.v2 client (`packages/tofu-storage-client`), the offline migration
+documents/digests (`packages/tofu-storage-ops`), event-batch planning and
+fastpath decisions. Two remaining pure control-flow owners moved in this
+phase, and `lib/storage/supervisor.py` keeps only threads, process spawning,
+probes and logging.
+
+### Supervisor lifecycle decisions
+
+**Problem.** `lib/storage/supervisor.py` still decided, in Python, when a
+sidecar startup stalls or expires, whether a probe streak expired, and which
+native transport a configuration selects. Those decisions gate durability and
+restart behaviour, so a Python edit could silently weaken them.
+
+**Decision.** `packages/tofu-storage-ops/src/storage/lifecycle.rs` owns four
+deterministic operations, exposed through the existing JSON-lines bridge:
+
+| Python owner | Rust op |
+|---|---|
+| `_StartupDeadline` | `storage.supervisor.startup_deadline` (`init`, `observe`, `remaining`, `timeout_error`) |
+| `_LivenessStreak` accounting | `storage.supervisor.liveness_streak` (`init`, `served`, `failed`, `evaluate`, `report_due`) |
+| `_configured_transport` | `storage.supervisor.configured_transport` |
+| `_resolve_transport` | `storage.supervisor.resolve_transport` |
+
+The Python classes are thin handles over the same public methods their
+monitors already used. Probe threads, the episode-reporter lease, kernel-wait
+evidence and every log line stay in Python. The Rust planners are clock-free:
+the caller passes `now`, and each call returns the next state, so the
+verified-prefix and startup tests replay deterministically.
+
+**Alternatives considered.** *Move the monitor threads too.* Rejected for this
+phase: they own subprocess liveness and logging, which are Python process
+state, not a pure planner. *Keep the state machines in Python and port only
+the constants.* Rejected: the constants were never the failure mode; the
+branching was.
+
+### Migration runner resume planning
+
+**Problem.** `_run_prefix_domain` and `_run_chained_domain` compared a stored
+verified prefix against a fresh target scan in Python before resuming. That is
+the fail-closed boundary for an interrupted import; the comparison belonged
+with the other Rust migration verifiers.
+
+**Decision.** `packages/tofu-storage-ops/src/migration/runner.rs` owns
+`migration.runner.plan`. It validates the recorded progress shape, compares
+`rows`/`sha256` with the observed target prefix, refuses an incomplete prefix
+without a cursor, and returns `complete`, `resume`, `missing_table` or
+`fresh` plus the cursor/digest the runner continues from. A chained plan seeds
+its digest chain in Rust (`sha256(chain_seed)`) rather than Python. SQLite
+reads, storage.v2 restores and checkpoint writes remain in Python because they
+are I/O ports with callbacks.
+
+**Verification.** `cargo test --locked --offline` in
+`packages/tofu-storage-ops`: 23 cases, including the new startup-deadline,
+liveness-streak, transport-resolution and migration-runner tables and the
+dispatch test. Python:
+`tests/storage/test_storage_startup_control.py`,
+`tests/storage/test_transport_resolution.py`,
+`tests/storage/test_storage_monitor_alignment.py`,
+`tests/storage/test_storage_ops_vertical_cutover.py` and
+`tests/storage/test_storage_v2_client.py` pass.
+
+### Remaining for this leaf
+
+- The storage.v2 client remains the production Python client; the Rust client
+  is complete and differentially verified (Phase 3a) but is not yet wired
+  through PyO3, so `lib/storage/v2_client.py` still holds its own transport,
+  pool and retry loop.
+- `lib/storage/supervisor.py` keeps process spawn/reap, stderr draining,
+  embedded-runtime fencing, binary discovery and monitor threads.
+- `lib/storage/admitted_engine.py` still stages and leases engine copies;
+  `tofu-storage-ops` owns admission collection and digest checks.
+- Event batching already delegates preparation/planning to `tofu_event_log`;
+  `lib/storage/event_batcher.py` keeps the queue, spill files and condition
+  variable.
 
 ## Phase 5 leaf: tofu-search
 

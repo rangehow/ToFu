@@ -1348,3 +1348,769 @@ pub fn report_reopen_sibling_langs(ui_lang: &str) -> [String; 3] {
         checkpoints_lang_key(ui_lang),
     ]
 }
+
+// ── Deep Pass 2: Report Worker/Hooks/Body/Meta, Figures, Markup Ops ──────
+
+fn heading_start_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^#{1,6}\s").expect("valid heading start regex"))
+}
+
+fn leading_h1_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)\A\s*#\s+(.+?)\s*$").expect("valid leading h1 regex"))
+}
+
+/// Op: `clean_and_normalize_report_body`
+pub fn clean_and_normalize_report_body(payload: &Value) -> PaperResult<Value> {
+    let raw = payload.get("text").and_then(Value::as_str).unwrap_or("");
+    let normalize_markdown = payload
+        .get("normalize_markdown")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let mut text = raw.to_string();
+    let mut stripped_preamble_chars: usize = 0;
+    let mut preamble_preview = String::new();
+
+    if let Some(m) = heading_start_re().find(&text) {
+        if m.start() > 0 {
+            let preamble = text[..m.start()].trim();
+            if !preamble.is_empty() {
+                stripped_preamble_chars = preamble.chars().count();
+                preamble_preview = preamble.replace('\n', " ").chars().take(120).collect();
+                text = text[m.start()..].to_string();
+            }
+        }
+    }
+
+    let changes = if normalize_markdown {
+        let (norm_text, md_changes) = normalize_report_markdown_with_changes(&text);
+        text = norm_text;
+        md_changes
+    } else {
+        Vec::new()
+    };
+
+    Ok(json!({
+        "text": text,
+        "stripped_preamble_chars": stripped_preamble_chars,
+        "preamble_preview": preamble_preview,
+        "changes": changes,
+    }))
+}
+
+/// Op: `apply_report_title_heading`
+pub fn apply_report_title_heading(payload: &Value) -> PaperResult<Value> {
+    let raw_text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+    let stored_title = payload
+        .get("stored_title")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let client_title = payload
+        .get("client_title")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let effective_stored = if !stored_title.is_empty() {
+        stored_title
+    } else {
+        client_title
+    };
+    let card_title = extract_title_from_report(raw_text);
+
+    let title = if !is_placeholder_title(effective_stored) {
+        effective_stored.to_string()
+    } else if !card_title.is_empty() {
+        card_title.clone()
+    } else {
+        effective_stored.to_string()
+    };
+
+    let mut text = raw_text.to_string();
+    let action: &str;
+
+    if !title.is_empty() && !text.is_empty() {
+        if let Some(caps) = leading_h1_re().captures(&text) {
+            let first_h1 = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            if is_placeholder_title(first_h1) && !is_placeholder_title(&title) {
+                let whole = caps.get(0).expect("group 0");
+                let mut replaced = String::with_capacity(text.len() + title.len());
+                replaced.push_str(&format!("# {title}"));
+                replaced.push_str(&text[whole.end()..]);
+                text = replaced;
+                action = "replaced_placeholder";
+            } else {
+                action = "skipped_existing_h1";
+            }
+        } else {
+            text = format!("# {title}\n\n{}", text.trim_start());
+            action = "prepended";
+        }
+    } else {
+        action = "no_title";
+    }
+
+    Ok(json!({
+        "text": text,
+        "title": title,
+        "card_title": card_title,
+        "action": action,
+    }))
+}
+
+/// Op: `finalize_review_or_rebuttal_body`
+pub fn finalize_review_or_rebuttal_body(payload: &Value) -> PaperResult<Value> {
+    let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+    let lang = payload.get("lang").and_then(Value::as_str).unwrap_or("");
+    let ui_lang = payload
+        .get("ui_lang")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(lang);
+
+    if crate::review::is_review_lang(lang) {
+        let cleaned = crate::review::finalize_review_body(
+            &crate::review::strip_slop_dashes(&crate::review::smarten_quotes(text)),
+            ui_lang,
+        );
+        let changed = cleaned != text;
+        Ok(json!({
+            "text": cleaned,
+            "changed": changed,
+            "kind": "review",
+            "rebuttal_decision": Value::Null,
+        }))
+    } else if crate::review::is_rebuttal_lang(lang) {
+        let cleaned = crate::review::finalize_rebuttal_body(
+            &crate::review::strip_slop_dashes(&crate::review::smarten_quotes(text)),
+            ui_lang,
+        );
+        let changed = cleaned != text;
+        let decision = crate::review::parse_rebuttal_decision(&cleaned);
+        Ok(json!({
+            "text": cleaned,
+            "changed": changed,
+            "kind": "rebuttal",
+            "rebuttal_decision": decision,
+        }))
+    } else {
+        Ok(json!({
+            "text": text,
+            "changed": false,
+            "kind": "report",
+            "rebuttal_decision": Value::Null,
+        }))
+    }
+}
+
+/// Op: `build_report_meta`
+pub fn build_report_meta(payload: &Value) -> PaperResult<Value> {
+    let model = payload.get("model").and_then(Value::as_str).unwrap_or("");
+    let provider_id = payload
+        .get("provider_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let usage_total = payload
+        .get("usage_total")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let round_count = payload
+        .get("round_count")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let elapsed_s = payload
+        .get("elapsed_s")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let cost = payload.get("cost").and_then(Value::as_object);
+
+    Ok(json!({
+        "model": model,
+        "providerId": provider_id,
+        "rounds": round_count,
+        "elapsedSec": crate::paper_tools::py_round(elapsed_s, 1),
+        "promptTokens": usage_total.get("prompt_tokens").and_then(Value::as_i64).unwrap_or(0),
+        "completionTokens": usage_total.get("completion_tokens").and_then(Value::as_i64).unwrap_or(0),
+        "cacheReadTokens": usage_total.get("cache_read_tokens").and_then(Value::as_i64).unwrap_or(0),
+        "cacheWriteTokens": usage_total.get("cache_write_tokens").and_then(Value::as_i64).unwrap_or(0),
+        "costUsd": cost.and_then(|c| c.get("costUsd")).cloned().unwrap_or(Value::Null),
+        "costCny": cost.and_then(|c| c.get("costCny")).cloned().unwrap_or(Value::Null),
+    }))
+}
+
+/// Op: `accumulate_normalized_usage`
+pub fn accumulate_normalized_usage(payload: &Value) -> PaperResult<Value> {
+    let mut usage_total = payload
+        .get("usage_total")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let round_count = payload
+        .get("round_count")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        + 1;
+    let mut resolved_model = payload
+        .get("resolved_model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut provider_id = payload.get("provider_id").cloned().unwrap_or(Value::Null);
+
+    if let Some(nu) = payload.get("normalized").and_then(Value::as_object) {
+        let add = |map: &mut Map<String, Value>, dst: &str, src: &str| {
+            let cur = map.get(dst).and_then(Value::as_i64).unwrap_or(0);
+            let inc = nu.get(src).and_then(Value::as_i64).unwrap_or(0);
+            map.insert(dst.to_string(), json!(cur + inc));
+        };
+        add(&mut usage_total, "prompt_tokens", "input");
+        add(&mut usage_total, "completion_tokens", "output");
+        add(&mut usage_total, "cache_read_tokens", "cache_read");
+        add(&mut usage_total, "cache_write_tokens", "cache_write");
+        add(&mut usage_total, "reasoning_tokens", "thinking");
+    }
+
+    if let Some(disp) = payload
+        .get("usage")
+        .and_then(|u| u.get("_dispatch"))
+        .and_then(Value::as_object)
+    {
+        if let Some(lm) = disp
+            .get("logical_model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            resolved_model = lm.to_string();
+        } else if let Some(m) = disp
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            resolved_model = m.to_string();
+        }
+        if let Some(pid) = disp
+            .get("provider_id")
+            .filter(|v| crate::paper_tools::py_truthy(v))
+        {
+            provider_id = pid.clone();
+        }
+    }
+
+    Ok(json!({
+        "usage_total": Value::Object(usage_total),
+        "round_count": round_count,
+        "resolved_model": resolved_model,
+        "provider_id": provider_id,
+    }))
+}
+
+/// Op: `build_postpass_second_pass_entry`
+pub fn build_postpass_second_pass_entry(payload: &Value) -> PaperResult<Value> {
+    let mut entry = Map::new();
+    if let Some(src) = payload.get("payload").and_then(Value::as_object) {
+        for (k, v) in src {
+            if !v.is_null() {
+                entry.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if let Some(cost) = payload.get("cost").and_then(Value::as_object) {
+        if !cost.is_empty() {
+            entry.insert(
+                "costCny".to_string(),
+                cost.get("costCny").cloned().unwrap_or(Value::Null),
+            );
+            entry.insert(
+                "costUsd".to_string(),
+                cost.get("costUsd").cloned().unwrap_or(Value::Null),
+            );
+        }
+    }
+    Ok(Value::Object(entry))
+}
+
+/// Op: `build_postpass_events`
+pub fn build_postpass_events(payload: &Value) -> PaperResult<Value> {
+    let kind = payload.get("kind").and_then(Value::as_str).unwrap_or("");
+    let phash = payload.get("phash").and_then(Value::as_str).unwrap_or("");
+    let ui_lang = payload
+        .get("ui_lang")
+        .and_then(Value::as_str)
+        .unwrap_or("en");
+    let res = payload.get("result").unwrap_or(&Value::Null);
+
+    match kind {
+        "insight" => {
+            let second_pass_payload = json!({
+                "fired": res.get("fired").cloned().unwrap_or(Value::Bool(false)),
+                "baseline": res.get("baseline").cloned().unwrap_or(Value::Null),
+                "usage": res.get("usage").cloned().unwrap_or(Value::Null),
+                "agentUsageV1": res.get("agentUsageV1").cloned().unwrap_or(Value::Null),
+            });
+            let has_md = res
+                .get("markdown")
+                .map(crate::paper_tools::py_truthy)
+                .unwrap_or(false);
+            let has_ins = res
+                .get("insight")
+                .map(crate::paper_tools::py_truthy)
+                .unwrap_or(false);
+            if has_md && has_ins {
+                let md = res.get("markdown").cloned().unwrap_or_else(|| json!(""));
+                Ok(json!({
+                    "second_pass_payload": second_pass_payload,
+                    "emitted": true,
+                    "task_patch": {"insight_text": md},
+                    "event": {
+                        "type": "insight",
+                        "paperHash": phash,
+                        "insight": res.get("markdown").cloned().unwrap_or_else(|| json!("")),
+                        "items": res.get("insight").cloned().unwrap_or(Value::Null),
+                        "lang": ui_lang,
+                        "baseline": res.get("baseline").cloned().unwrap_or(Value::Null),
+                        "grounded": res.get("grounded").cloned().unwrap_or_else(|| json!(0)),
+                        "selfref": res.get("selfref").cloned().unwrap_or_else(|| json!(0)),
+                        "anchors": res.get("anchors").cloned().unwrap_or(Value::Null),
+                    },
+                }))
+            } else {
+                Ok(json!({
+                    "second_pass_payload": second_pass_payload,
+                    "emitted": false,
+                    "task_patch": {},
+                    "event": {
+                        "type": "insight_skipped",
+                        "paperHash": phash,
+                        "fired": res.get("fired").cloned().unwrap_or(Value::Bool(false)),
+                        "baseline": res.get("baseline").cloned().unwrap_or(Value::Null),
+                        "llmError": res.get("llmError").cloned().unwrap_or(Value::Bool(false)),
+                    },
+                }))
+            }
+        }
+        "checkpoints" => {
+            let items = res
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let second_pass_payload = json!({
+                "cards": items.len(),
+                "usage": res.get("usage").cloned().unwrap_or(Value::Null),
+            });
+            if !items.is_empty() {
+                Ok(json!({
+                    "second_pass_payload": second_pass_payload,
+                    "emitted": true,
+                    "task_patch": {"checkpoints": items},
+                    "event": {
+                        "type": "checkpoints",
+                        "paperHash": phash,
+                        "items": res.get("items").cloned().unwrap_or_else(|| json!([])),
+                        "lang": ui_lang,
+                    },
+                }))
+            } else {
+                Ok(json!({
+                    "second_pass_payload": second_pass_payload,
+                    "emitted": false,
+                    "task_patch": {},
+                    "event": {
+                        "type": "checkpoints_skipped",
+                        "paperHash": phash,
+                    },
+                }))
+            }
+        }
+        "termfill" => {
+            let second_pass_payload = json!({
+                "closed": res.get("closed").cloned().unwrap_or(Value::Bool(false)),
+                "usage": res.get("usage").cloned().unwrap_or(Value::Null),
+            });
+            let has_md = res
+                .get("markdown")
+                .map(crate::paper_tools::py_truthy)
+                .unwrap_or(false);
+            let closed = res
+                .get("closed")
+                .map(crate::paper_tools::py_truthy)
+                .unwrap_or(false);
+            if has_md && closed {
+                let md = res.get("markdown").cloned().unwrap_or_else(|| json!(""));
+                Ok(json!({
+                    "second_pass_payload": second_pass_payload,
+                    "emitted": true,
+                    "task_patch": {"termfill_text": md},
+                    "event": {
+                        "type": "termfill",
+                        "paperHash": phash,
+                        "addendum": res.get("markdown").cloned().unwrap_or_else(|| json!("")),
+                        "lang": ui_lang,
+                    },
+                }))
+            } else {
+                Ok(json!({
+                    "second_pass_payload": second_pass_payload,
+                    "emitted": false,
+                    "task_patch": {},
+                    "event": {
+                        "type": "termfill_skipped",
+                        "paperHash": phash,
+                    },
+                }))
+            }
+        }
+        other => Err(PaperError::value_error(format!(
+            "unknown postpass kind: {other:?}"
+        ))),
+    }
+}
+
+/// Op: `resolve_canonical_report_body`
+pub fn resolve_canonical_report_body(payload: &Value) -> PaperResult<Value> {
+    let streamed = payload
+        .get("streamed_body")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match payload.get("terminal_body") {
+        None | Some(Value::Null) => Ok(json!({
+            "canonical_body": streamed,
+            "needs_reset": false,
+        })),
+        Some(v) => {
+            let term = v.as_str().unwrap_or("");
+            Ok(json!({
+                "canonical_body": term,
+                "needs_reset": term != streamed,
+            }))
+        }
+    }
+}
+
+/// Op: `build_image_manifest`
+pub fn build_image_manifest(payload: &Value) -> PaperResult<Value> {
+    let images = payload
+        .get("images")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if images.is_empty() {
+        return Ok(Value::String(String::new()));
+    }
+    let lang = payload.get("lang").and_then(Value::as_str).unwrap_or("en");
+    let header = if lang != "zh" {
+        "Image manifest — figures/tables extracted from the paper.\n\
+         Embed each as `![caption](url)` in Markdown where relevant.\n\
+         URLs must be copied VERBATIM from this list.\n"
+    } else {
+        "图像清单 —— 从论文中抽取的图/表。\n\
+         如需引用请在正文中用 `![说明](url)` 嵌入，URL 必须原样照抄。\n"
+    };
+    let mut lines: Vec<String> = vec![header.to_string()];
+    for (idx, img) in images.iter().enumerate() {
+        let url = img.get("url").and_then(Value::as_str).unwrap_or("");
+        if url.is_empty() {
+            continue;
+        }
+        let cap: String = img
+            .get("caption")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .replace('\n', " ")
+            .chars()
+            .take(160)
+            .collect();
+        let page = match img.get("page") {
+            None | Some(Value::Null) => "?".to_string(),
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+        };
+        let src = img.get("source").and_then(Value::as_str).unwrap_or("");
+        let kind = if src.contains("table") {
+            "table"
+        } else {
+            "figure"
+        };
+        lines.push(format!(
+            "{}. [{kind} · p.{page}] {url}\n   caption: {cap}",
+            idx + 1
+        ));
+    }
+    Ok(Value::String(lines.join("\n")))
+}
+
+/// Op: `validate_figure_manifest`
+pub fn validate_figure_manifest(payload: &Value) -> PaperResult<Value> {
+    let data = payload.get("data").unwrap_or(&Value::Null);
+    let expected_version = payload
+        .get("expected_version")
+        .and_then(Value::as_i64)
+        .unwrap_or(8);
+    let require_url = payload
+        .get("require_url")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if data.is_array() {
+        return Ok(json!({
+            "valid": false,
+            "is_legacy_list": true,
+            "images": [],
+        }));
+    }
+    let Some(obj) = data.as_object() else {
+        return Ok(json!({
+            "valid": false,
+            "is_legacy_list": false,
+            "images": [],
+        }));
+    };
+
+    let version_ok = obj.get("version").and_then(Value::as_i64) == Some(expected_version);
+    let complete_ok = obj.get("complete") == Some(&Value::Bool(true));
+
+    let selection_ok =
+        if let Some(exp_sel) = payload.get("expected_selection").filter(|v| !v.is_null()) {
+            obj.get("selection")
+                .map(crate::security_qa::canonical_sort_json)
+                == Some(crate::security_qa::canonical_sort_json(exp_sel))
+        } else {
+            obj.get("selection")
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("max_images"))
+                .map(Value::is_null)
+                .unwrap_or(false)
+        };
+
+    if version_ok && complete_ok && selection_ok {
+        if let Some(imgs) = obj.get("images").and_then(Value::as_array) {
+            let filtered: Vec<Value> = if require_url {
+                imgs.iter()
+                    .filter(|im| {
+                        im.is_object()
+                            && im
+                                .get("url")
+                                .map(crate::paper_tools::py_truthy)
+                                .unwrap_or(false)
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                imgs.clone()
+            };
+            return Ok(json!({
+                "valid": true,
+                "is_legacy_list": false,
+                "images": filtered,
+            }));
+        }
+    }
+
+    Ok(json!({
+        "valid": false,
+        "is_legacy_list": false,
+        "images": [],
+    }))
+}
+
+/// Op: `build_figure_entry`
+pub fn build_figure_entry(payload: &Value) -> PaperResult<Value> {
+    let phash = payload.get("phash").and_then(Value::as_str).unwrap_or("");
+    let index = payload.get("index").and_then(Value::as_u64).unwrap_or(1);
+    let page_index = payload
+        .get("page_index")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let img = payload.get("img").unwrap_or(&Value::Null);
+
+    let media_type = img.get("mediaType").and_then(Value::as_str).unwrap_or("");
+    let ext = if media_type.contains("jpeg") {
+        ".jpg"
+    } else {
+        ".png"
+    };
+    let page_for_name = img
+        .get("page")
+        .and_then(Value::as_i64)
+        .unwrap_or(page_index + 1);
+    let fname = format!("fig_{index:02}_p{page_for_name}{ext}");
+    let entry = json!({
+        "url": format!("/api/paper/images/{phash}/{fname}"),
+        "caption": img.get("caption").and_then(Value::as_str).unwrap_or(""),
+        "page": img.get("page").cloned().unwrap_or(Value::Null),
+        "source": img.get("source").and_then(Value::as_str).unwrap_or(""),
+        "width": img.get("width").cloned().unwrap_or(Value::Null),
+        "height": img.get("height").cloned().unwrap_or(Value::Null),
+    });
+
+    Ok(json!({
+        "fname": fname,
+        "entry": entry,
+    }))
+}
+
+fn html_escape_py(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn stash_inline_single_dollar(
+    input: &str,
+    prefix: &str,
+    suffix: &str,
+    stashed: &mut Vec<String>,
+) -> String {
+    // Matches r"\$(?!\$)((?:[^$\\\n|]|\\.)+?)\$(?!\$)" without lookahead.
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'$' && bytes.get(i + 1) != Some(&b'$') {
+            // Scan inner body: one or more ([^$\\\n|] | \.) where . != \n
+            let mut j = i + 1;
+            let mut found_end: Option<usize> = None;
+            while j < len {
+                let b = bytes[j];
+                if b == b'\n' || b == b'|' {
+                    break;
+                }
+                if b == b'\\' {
+                    if j + 1 < len && bytes[j + 1] != b'\n' {
+                        let next_ch = input[j + 1..].chars().next().expect("utf8");
+                        j += 1 + next_ch.len_utf8();
+                        continue;
+                    }
+                    break;
+                }
+                if b == b'$' {
+                    if j > i + 1 && bytes.get(j + 1) != Some(&b'$') {
+                        found_end = Some(j + 1);
+                    }
+                    break;
+                }
+                let ch = input[j..].chars().next().expect("utf8");
+                j += ch.len_utf8();
+            }
+            if let Some(end) = found_end {
+                let idx = stashed.len();
+                stashed.push(html_escape_py(&input[i..end]));
+                out.push_str(&format!("{prefix}{idx}{suffix}"));
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().expect("utf8");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn math_display_dollar_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)\$\$.+?\$\$").expect("valid $$ regex"))
+}
+
+fn math_display_bracket_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)\\\[.+?\\\]").expect("valid \\[ regex"))
+}
+
+fn math_inline_paren_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\\\(.+?\\\)").expect("valid \\( regex"))
+}
+
+/// Op: `stash_report_math`
+pub fn stash_report_math(payload: &Value) -> PaperResult<Value> {
+    let source = payload.get("source").and_then(Value::as_str).unwrap_or("");
+    let prefix = payload
+        .get("placeholder_prefix")
+        .and_then(Value::as_str)
+        .unwrap_or("\x02TOFU_MATH_");
+    let suffix = payload
+        .get("placeholder_suffix")
+        .and_then(Value::as_str)
+        .unwrap_or("\x03");
+
+    let mut stashed: Vec<String> = Vec::new();
+    let replace_with = |re: &Regex, text: &str, stashed: &mut Vec<String>| -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0usize;
+        for m in re.find_iter(text) {
+            out.push_str(&text[last..m.start()]);
+            let idx = stashed.len();
+            stashed.push(html_escape_py(m.as_str()));
+            out.push_str(&format!("{prefix}{idx}{suffix}"));
+            last = m.end();
+        }
+        out.push_str(&text[last..]);
+        out
+    };
+
+    let s1 = replace_with(math_display_dollar_re(), source, &mut stashed);
+    let s2 = replace_with(math_display_bracket_re(), &s1, &mut stashed);
+    let s3 = stash_inline_single_dollar(&s2, prefix, suffix, &mut stashed);
+    let s4 = replace_with(math_inline_paren_re(), &s3, &mut stashed);
+
+    Ok(json!({
+        "protected_text": s4,
+        "stashed": stashed,
+    }))
+}
+
+#[cfg(test)]
+mod deep_pass2_tests {
+    use super::*;
+
+    #[test]
+    fn clean_title_and_stash_math() {
+        let cleaned = clean_and_normalize_report_body(&json!({
+            "text": "Let me compile this.\n\n## TL;DR\nBody text.",
+            "normalize_markdown": false,
+        }))
+        .unwrap();
+        assert_eq!(cleaned["text"], "## TL;DR\nBody text.");
+        assert!(cleaned["stripped_preamble_chars"].as_u64().unwrap() > 0);
+
+        let titled = apply_report_title_heading(&json!({
+            "text": "# arXiv:2501.00001\n\n## TL;DR\nBody",
+            "stored_title": "Real Paper Title",
+        }))
+        .unwrap();
+        assert_eq!(titled["action"], "replaced_placeholder");
+        assert!(titled["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("# Real Paper Title\n"));
+
+        let stashed = stash_report_math(&json!({
+            "source": "Look at $a < b$ and $$x^2$$ and | $1 | $2 |",
+            "placeholder_prefix": "{{M:",
+            "placeholder_suffix": "}}",
+        }))
+        .unwrap();
+        let arr = stashed["stashed"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0], "$$x^2$$");
+        assert_eq!(arr[1], "$a &lt; b$");
+        assert!(stashed["protected_text"]
+            .as_str()
+            .unwrap()
+            .contains("| $1 | $2 |"));
+    }
+}

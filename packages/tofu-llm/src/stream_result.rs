@@ -3,6 +3,28 @@
 
 use serde_json::{json, Map, Value};
 
+use crate::rpc::RpcError;
+
+pub const MAX_EVIDENCE_DIAGNOSTICS: usize = 4;
+pub const MAX_EVIDENCE_DIAGNOSTIC_CHARS: usize = 240;
+
+const EVIDENCE_NUMERIC_FIELDS: &[&str] = &[
+    "request_elapsed_ms",
+    "transport_byte_count",
+    "sse_event_count",
+    "reasoning_chars",
+    "reasoning_chunks",
+    "content_chars",
+    "content_chunks",
+    "tool_call_count",
+    "tool_argument_chars",
+    "tool_argument_chunks",
+    "malformed_frame_count",
+    "semantic_idle_timeout_ms",
+    "last_semantic_progress_age_ms",
+    "last_transport_activity_age_ms",
+];
+
 pub const GATEWAY_LIMIT_MAX_CHARS: usize = 120;
 pub const GATEWAY_LIMIT_PHRASES: &[&str] = &[
     "当前小时请求过于频繁",
@@ -243,6 +265,16 @@ pub fn project_legacy_stream_usage(
     state: &str,
     evidence: &Map<String, Value>,
 ) -> Map<String, Value> {
+    project_legacy_stream_usage_with_terminal(usage, state, evidence, None, false)
+}
+
+pub fn project_legacy_stream_usage_with_terminal(
+    usage: Option<&Value>,
+    state: &str,
+    evidence: &Map<String, Value>,
+    provider_finish_reason: Option<&str>,
+    include_terminal: bool,
+) -> Map<String, Value> {
     let mut values = usage
         .and_then(Value::as_object)
         .cloned()
@@ -356,5 +388,295 @@ pub fn project_legacy_stream_usage(
     if !matches!(state, "provider_finished" | "client_aborted") {
         values.insert("_stream_anomaly".into(), Value::Bool(true));
     }
+    if include_terminal {
+        values.insert(
+            "_stream_terminal".into(),
+            json!({
+                "state": state,
+                "provider_finish_reason": provider_finish_reason,
+                "finish_seen": get_b("provider_finish_seen"),
+                "done_seen": done_seen,
+                "malformed_frames": malformed,
+                "transport_bytes": get_i("transport_byte_count"),
+                "sse_events": sse_events,
+                "content_chars": get_i("content_chars"),
+                "reasoning_chars": get_i("reasoning_chars"),
+                "tool_calls": get_i("tool_call_count"),
+                "tool_argument_chars": get_i("tool_argument_chars"),
+            }),
+        );
+    }
     values
+}
+
+/// Validate `ProviderStreamEvidence` fields with exact `ValueError` messages.
+pub fn validate_evidence(evidence: &Map<String, Value>) -> Result<Value, RpcError> {
+    for &field_name in EVIDENCE_NUMERIC_FIELDS {
+        if let Some(val) = evidence.get(field_name) {
+            let neg = match val {
+                Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        i < 0
+                    } else if let Some(f) = n.as_f64() {
+                        f < 0.0
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if neg {
+                return Err(RpcError::new(
+                    "ValueError",
+                    format!("{field_name} must be non-negative"),
+                ));
+            }
+        }
+    }
+    if let Some(diags) = evidence.get("diagnostics") {
+        let Some(arr) = diags.as_array() else {
+            return Err(RpcError::new(
+                "ValueError",
+                "stream evidence diagnostic is invalid or too long",
+            ));
+        };
+        if arr.len() > MAX_EVIDENCE_DIAGNOSTICS {
+            return Err(RpcError::new(
+                "ValueError",
+                "stream evidence diagnostics exceed bound",
+            ));
+        }
+        for item in arr {
+            let Some(s) = item.as_str() else {
+                return Err(RpcError::new(
+                    "ValueError",
+                    "stream evidence diagnostic is invalid or too long",
+                ));
+            };
+            if s.chars().count() > MAX_EVIDENCE_DIAGNOSTIC_CHARS {
+                return Err(RpcError::new(
+                    "ValueError",
+                    "stream evidence diagnostic is invalid or too long",
+                ));
+            }
+        }
+    }
+    let cause = evidence
+        .get("tool_payload_missing_cause")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matches!(cause, "" | "gateway_no_payload" | "filtered") {
+        return Err(RpcError::new(
+            "ValueError",
+            "invalid tool payload missing cause",
+        ));
+    }
+    Ok(json!({"valid": true}))
+}
+
+/// Validate `ProviderStreamResult` invariants, synthesizing legacy evidence when absent.
+pub fn validate_result(
+    state: &str,
+    usage: Option<&Value>,
+    provider_finish_reason: Option<&str>,
+    saw_done: bool,
+    saw_finish_reason: bool,
+    malformed_frame_count: i64,
+    evidence: Option<&Map<String, Value>>,
+) -> Result<Value, RpcError> {
+    if malformed_frame_count < 0 {
+        return Err(RpcError::new(
+            "ValueError",
+            "malformed_frame_count must be non-negative",
+        ));
+    }
+    let ev_map: Map<String, Value> = match evidence {
+        Some(m) => m.clone(),
+        None => match legacy_evidence(
+            state,
+            usage,
+            saw_done,
+            saw_finish_reason,
+            malformed_frame_count,
+        ) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        },
+    };
+    validate_evidence(&ev_map)?;
+
+    let ev_done = ev_map
+        .get("done_seen")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ev_finish = ev_map
+        .get("provider_finish_seen")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ev_malformed = ev_map
+        .get("malformed_frame_count")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let ev_semantic_timeout = ev_map
+        .get("semantic_progress_timeout")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if ev_done != saw_done {
+        return Err(RpcError::new(
+            "ValueError",
+            "evidence.done_seen and saw_done must agree",
+        ));
+    }
+    if ev_finish != saw_finish_reason {
+        return Err(RpcError::new(
+            "ValueError",
+            "evidence.provider_finish_seen and saw_finish_reason must agree",
+        ));
+    }
+    if ev_malformed != malformed_frame_count {
+        return Err(RpcError::new(
+            "ValueError",
+            "evidence malformed count and malformed_frame_count must agree",
+        ));
+    }
+    let has_provider_finish = provider_finish_reason.is_some_and(|s| !s.is_empty());
+    if saw_finish_reason != has_provider_finish {
+        return Err(RpcError::new(
+            "ValueError",
+            "saw_finish_reason and provider_finish_reason must agree",
+        ));
+    }
+    if state == "provider_finished" && !saw_finish_reason {
+        return Err(RpcError::new(
+            "ValueError",
+            "provider_finished requires an observed provider finish frame",
+        ));
+    }
+    if state == "malformed_stream" && malformed_frame_count < 1 {
+        return Err(RpcError::new(
+            "ValueError",
+            "malformed_stream requires at least one malformed frame",
+        ));
+    }
+    if state == "premature_close" && saw_finish_reason {
+        return Err(RpcError::new(
+            "ValueError",
+            "premature_close cannot carry an observed provider finish frame",
+        ));
+    }
+    if matches!(state, "empty_response" | "tool_payload_missing") && !saw_finish_reason {
+        return Err(RpcError::new(
+            "ValueError",
+            format!("{state} requires an observed provider finish frame"),
+        ));
+    }
+    if matches!(state, "semantic_progress_timeout" | "no_actionable_output") && !ev_semantic_timeout
+    {
+        return Err(RpcError::new(
+            "ValueError",
+            format!("{state} requires matching typed evidence"),
+        ));
+    }
+    Ok(json!({
+        "valid": true,
+        "evidence": Value::Object(ev_map),
+    }))
+}
+
+/// Build full `ProviderStreamResult` fields from a legacy `(message, finish_reason, usage)` triple.
+pub fn from_legacy(
+    message: Option<&Value>,
+    finish_reason: Option<&str>,
+    usage: Option<&Value>,
+) -> Value {
+    let state = state_from_legacy_usage(finish_reason, usage);
+    let mut values_opt: Option<Map<String, Value>> = usage.and_then(Value::as_object).cloned();
+    let missing_finish = values_opt
+        .as_ref()
+        .is_some_and(|m| truthy(m, "_missing_finish_reason"));
+    let fr_non_empty = finish_reason.filter(|s| !s.is_empty());
+    let saw_finish = fr_non_empty.is_some()
+        && !matches!(
+            fr_non_empty,
+            Some(
+                "premature_close"
+                    | "abnormal_stop"
+                    | "aborted"
+                    | "interrupted"
+                    | "error"
+                    | "timeout"
+            )
+        )
+        && !matches!(
+            state.as_str(),
+            "premature_close"
+                | "client_aborted"
+                | "semantic_progress_timeout"
+                | "no_actionable_output"
+                | "unknown"
+        )
+        && !missing_finish;
+
+    let raw_malformed = values_opt.as_ref().and_then(|m| m.get("_malformed_frames"));
+    let mut malformed_frame_count: i64 = match raw_malformed {
+        None | Some(Value::Null) => 0,
+        Some(Value::Bool(b)) => i64::from(*b),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+            .unwrap_or(0)
+            .max(0),
+        Some(Value::String(s)) => match s.trim().parse::<i64>() {
+            Ok(v) => v.max(0),
+            Err(_) => i64::from(!s.is_empty()),
+        },
+        Some(other) => {
+            let is_t = match other {
+                Value::Array(a) => !a.is_empty(),
+                Value::Object(m) => !m.is_empty(),
+                _ => false,
+            };
+            i64::from(is_t)
+        }
+    };
+    if state == "malformed_stream" {
+        malformed_frame_count = malformed_frame_count.max(1);
+    }
+    if let Some(ref mut vals) = values_opt {
+        vals.insert("_stream_state".to_owned(), Value::String(state.clone()));
+    }
+    let saw_done = values_opt
+        .as_ref()
+        .is_some_and(|m| !m.is_empty() && !truthy(m, "_missing_done"));
+    let usage_val = values_opt.map(Value::Object);
+    let evidence = legacy_evidence(
+        &state,
+        usage_val.as_ref(),
+        saw_done,
+        saw_finish,
+        malformed_frame_count,
+    );
+    let resolved_msg = match message {
+        Some(Value::Object(m)) if !m.is_empty() => Value::Object(m.clone()),
+        Some(v) if !v.is_null() && !matches!(v, Value::Object(m) if m.is_empty()) => v.clone(),
+        _ => json!({"role": "assistant", "content": ""}),
+    };
+    let compat_finish = fr_non_empty.unwrap_or("stop").to_owned();
+    let provider_finish = if saw_finish {
+        fr_non_empty.map(ToOwned::to_owned)
+    } else {
+        None
+    };
+    json!({
+        "message": resolved_msg,
+        "compatibility_finish_reason": compat_finish,
+        "usage": usage_val,
+        "state": state,
+        "provider_finish_reason": provider_finish,
+        "saw_done": saw_done,
+        "saw_finish_reason": saw_finish,
+        "malformed_frame_count": malformed_frame_count,
+        "evidence": evidence,
+    })
 }

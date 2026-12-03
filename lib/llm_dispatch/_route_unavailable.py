@@ -32,18 +32,6 @@ def route_unavailable_reason(error) -> str:
     }))
 
 
-def _route_identity(slot):
-    return (str(slot.routing_provider_id or slot.provider_id or ''),
-            str(slot.base_url or ''), str(slot.model or ''))
-
-
-def _learned_deployment(slot, owner):
-    if (owner is None or slot.routing_owner_user_id != owner
-            or not slot.route_deployment_id):
-        return None
-    return owner, slot.routing_tenant_id, slot.route_deployment_id
-
-
 class RouteUnavailableRouting:
     """Request-local holds on no-channel routes and their probe schedule."""
 
@@ -56,48 +44,55 @@ class RouteUnavailableRouting:
 
     @property
     def pairs(self) -> set[tuple[str, str]]:
-        if self._held and time.monotonic() >= self._probe_at:
+        if not self._held:
+            return set()
+        res = _bridge.call('outage_hold_step', {
+            'action': 'read_pairs', 'held_pairs': [[k, m] for k, m in self._held],
+            'probe_at': float(self._probe_at), 'now': float(time.monotonic()),
+        })
+        if res.get('cleared'):
             self._held.clear()
         return set(self._held)
 
     def absorb(self, error, slot) -> float:
-        delay = float(_bridge.call('outage_backoff_delay', {'count': self.verdicts}))
-        self.verdicts += 1
-        self._probe_at = time.monotonic() + delay
         pool = list(getattr(self._dispatcher, 'slots', None) or ())
-        pairs = _bridge.call('outage_matching_route_pairs', {
-            'slot': _slot_ref(slot),
-            'pool': [_slot_ref(c) for c in pool],
+        res = _bridge.call('outage_hold_step', {
+            'action': 'absorb', 'kind': 'route',
+            'held_pairs': [[k, m] for k, m in self._held],
+            'count': int(self.verdicts), 'now': float(time.monotonic()),
+            'slot': _slot_ref(slot), 'pool': [_slot_ref(c) for c in pool],
+            'error_code': str(getattr(error, 'error_code', '') or ''),
+            'owner': self._owner,
+            'slot_routing_owner_user_id': int(getattr(slot, 'routing_owner_user_id', 0) or 0),
+            'slot_routing_tenant_id': str(getattr(slot, 'routing_tenant_id', '') or ''),
+            'slot_route_deployment_id': str(getattr(slot, 'route_deployment_id', '') or ''),
         })
-        self._held |= {(str(k), str(m)) for k, m in pairs}
-        learned = _learned_deployment(slot, self._owner)
-        if learned is not None:
-            from lib.model_routing.health import (
-                HealthTarget, classify_failure, owner_health_registry)
-            owner, tenant, deployment_id = learned
-            owner_health_registry(owner, tenant).record_failure(
-                HealthTarget(classify_failure(kind=_HEALTH_KIND), deployment_id),
-                reason='route_unavailable:%s' % (
-                    getattr(error, 'error_code', '') or _HEALTH_KIND))
-        return delay
+        self.verdicts = int(res['next_count'])
+        self._probe_at = float(res['next_probe_at'])
+        self._held = {(str(k), str(m)) for k, m in (res.get('pairs') or ())}
+        learned = res.get('learned_deployment')
+        if learned:
+            from lib.model_routing.health import HealthTarget, classify_failure, owner_health_registry
+            owner_health_registry(learned[0], learned[1]).record_failure(
+                HealthTarget(classify_failure(kind=_HEALTH_KIND), learned[2]),
+                reason=str(res['health_reason']))
+        return float(res['delay_s'])
 
     def probe_delay_s(self) -> float:
-        return max(0.0, self._probe_at - time.monotonic())
+        return float(_bridge.call('outage_hold_step', {
+            'action': 'probe_delay', 'probe_at': float(self._probe_at),
+            'now': float(time.monotonic()),
+        })['delay_s'])
 
     def note_success(self, slot) -> None:
         from lib.model_routing.health import (
-            HealthTarget, classify_failure, existing_owner_health_registry,
-            owner_health_learned)
-        if not owner_health_learned():
+            HealthTarget, classify_failure, existing_owner_health_registry, owner_health_learned)
+        if (not owner_health_learned() or self._owner is None
+                or slot.routing_owner_user_id != self._owner or not slot.route_deployment_id):
             return
-        learned = _learned_deployment(slot, self._owner)
-        if learned is None:
-            return
-        owner, tenant, deployment_id = learned
-        registry = existing_owner_health_registry(owner, tenant)
-        if registry is not None:
-            registry.clear_target(HealthTarget(
-                classify_failure(kind=_HEALTH_KIND), deployment_id))
+        reg = existing_owner_health_registry(self._owner, slot.routing_tenant_id)
+        if reg is not None:
+            reg.clear_target(HealthTarget(classify_failure(kind=_HEALTH_KIND), slot.route_deployment_id))
 
 
 def log_route_unavailable(log_prefix, slot, error, *, verdicts, probe_in_s):
@@ -105,7 +100,5 @@ def log_route_unavailable(log_prefix, slot, error, *, verdicts, probe_in_s):
     log('%s Model route unavailable on %s:%s (HTTP %s, %s, verdict #%d): %s '
         '— provider/wire model held %.0fs while other eligible routes serve',
         log_prefix, slot.key_name, slot.model,
-        getattr(error, 'status_code', 0) or '?',
-        getattr(error, 'error_code', '') or '?', verdicts,
-        getattr(error, 'gateway_message', '') or str(error)[:160],
-        probe_in_s)
+        getattr(error, 'status_code', 0) or '?', getattr(error, 'error_code', '') or '?',
+        verdicts, getattr(error, 'gateway_message', '') or str(error)[:160], probe_in_s)

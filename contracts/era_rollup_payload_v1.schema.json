@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tofu.era-rollup-payload/v1",
+  "title": "ToFu Era Rollup Payload v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "covered_episode_start",
+    "covered_episode_end",
+    "macro_summary",
+    "global_milestones",
+    "anchor_terms"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "tofu.era-rollup/v1" },
+    "covered_episode_start": { "type": "integer", "minimum": 1 },
+    "covered_episode_end": { "type": "integer", "minimum": 1 },
+    "macro_summary": { "type": "string", "minLength": 1, "maxLength": 3600 },
+    "global_milestones": {
+      "type": "array",
+      "maxItems": 24,
+      "items": { "type": "string", "minLength": 1, "maxLength": 320 }
+    },
+    "anchor_terms": {
+      "type": "array",
+      "maxItems": 48,
+      "items": { "type": "string", "minLength": 2, "maxLength": 80 }
+    }
+  }
+}

@@ -97,6 +97,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "subagent_status"
         | "read_artifact"
         | "list_artifacts"
+        | "read_tool_artifact"
         // Checklist read-only
         | "todo_list"
         // Knowledge, skills, paper, research, channels, router, orchestration read-only

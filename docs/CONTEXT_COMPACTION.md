@@ -4,6 +4,40 @@ This guide owns the detailed compaction policy referenced by the
 Automatic compaction bounds the request view without rewriting durable Turns. Working-state summaries retain known repository/root attribution for paths as rootname-relative or original absolute paths. A new task worktree is not evidence that every historical path moved. Unknown attribution stays unresolved; fresh environment mappings govern execution.
 Manual compaction of an idle ordinary conversation writes a persistent summary boundary through the conversation command service, guarded against intervening Turns; a protected (coordinator or coordinated-project) conversation, and any conversation whose task is running, schedules a working-view compaction instead and keeps every canonical Turn. They share summarization and token-budget primitives, never persistence semantics.
 
+### Unified Rust context ledger (foundation)
+
+**Problem:** the legacy paths split large tool output at two independent
+boundaries (Python `tool_result_artifacts.py` / `tofu-compaction` and the Rust
+`ArtifactOffloadPort`), while the read path keeps a separate rolling-summary
+policy. Two degradation rules and two cache layouts cannot share one byte-stable
+view.
+
+**Decision:** converge on one append-only ledger owned by `packages/tofu-db`
+with four layers: system prompt, append-only archive (eras/episodes), an
+anchored rule board, and the live stream (L1 skeletons plus the L0 verbatim
+tail). The pure foundation now lives in
+`packages/tofu-db/src/turn/{span_ledger,l1_skeleton,reconcile_watermarks,context_compiler}.rs`;
+`packages/tofu-core-rs/src/engine/seal_codec.rs` owns archive prompt assembly,
+strict validation and deterministic fallback. The L1 dehydrator keeps UTF-8
+boundaries, legal JSON arguments, diagnostic windows and the exact
+Anthropic/Gemini reasoning signatures; the write-time reconciler freezes
+tombstones once and caps the compiled view at four cache breakpoints.
+
+**Status (2026-12-04):** the pure ledger, reconciler, compiler and seal codec
+are implemented and test-covered (28 ledger tests, 7 seal tests). The seven
+`turn.ledger.*` / `turn.compaction.*` / `turn.rule_board.*` / `turn.frame.*`
+storage.v2 operations and the engine/host wiring are **not** registered yet, so
+the legacy compaction paths remain authoritative for production and the new
+tools stay off the advertised tool surface. The next change registers the
+operations in `storage_operations_v1.json` / `tofudb_ir_v1.json`, dispatches
+them in the native authority, and then switches `session.rs` and the Python
+bridge to the shared ledger.
+
+**Alternatives rejected:** keep two offload thresholds (cache and diagnostic
+behavior diverge), compile from a moving summary at read time (write/read
+separation lost), or let the background summarizer mutate the rule board
+(user-authored standing rules would be rewritten by a model).
+
 
 ### Manual admission ownership
 

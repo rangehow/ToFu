@@ -65,6 +65,13 @@ caller moves, which is the next phase.
   command and workspace delivery planners into Rust.
 - `rust-cutover/w30-storage-v2-client-native` — wires the Rust storage.v2
   client into Python and removes the duplicate Python client loop.
+- `rust-cutover/w31-paper-native-part2` — moves remaining paper tool,
+  ideation, survey, harvest, report, citation and layout planners into Rust.
+- `rust-cutover/w32-llm-native-part2` — moves remaining LLM SSE, stream,
+  request, error and outbound conversion logic into Rust.
+- `rust-cutover/w33-native-execution-host` — replaces the Python resident
+  execution host boundary with a Rust `ExecutionPort` backed by the existing
+  engine/runtime/task/storage crates.
 
 ## Verification rule used
 

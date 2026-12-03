@@ -391,3 +391,41 @@ def test_tofu_ctl_prepare_frontend_rejects_unknown_parts(tofu_binary: Path):
     )
     assert result.returncode == 2
     assert 'invalid choice' in result.stderr
+
+
+def test_shim_start_execs_tofu_without_a_python_child(tofu_binary: Path):
+    project = REPO
+    srv, port, recorded = _serve_mock_supervisor({
+        ('GET', '/health'): (200, {'ok': True, 'projects': [os.path.realpath(project)]}),
+        ('POST', '/start'): (200, {
+            'ok': True, 'desired': 'running', 'observed': 'running',
+            'running': True, 'liveness': True, 'ready': True,
+            'pid': 4321, 'port': 15433, 'scheme': 'http',
+        }),
+    }, delay=0.5)
+    try:
+        process = subprocess.Popen(
+            [sys.executable, str(REPO / 'serverctl.py'), 'start'],
+            cwd=project,
+            env=_shim_environment(tofu_binary, TOFU_SUPERVISOR_PORT=str(port)),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            argv0 = ''
+            while time.monotonic() < deadline and process.poll() is None:
+                try:
+                    cmdline = Path(f'/proc/{process.pid}/cmdline').read_bytes().decode('utf-8', 'replace')
+                    argv0 = cmdline.split('\0', 1)[0]
+                except OSError:
+                    argv0 = ''
+                if argv0.rsplit('/', 1)[-1] == 'tofu':
+                    break
+                time.sleep(0.02)
+        finally:
+            stdout, stderr = process.communicate(timeout=15)
+        assert process.returncode == 0, stdout + stderr
+        assert argv0.rsplit('/', 1)[-1] == 'tofu', argv0
+        assert any(path.startswith('/start') for _, path, _ in recorded)
+    finally:
+        srv.shutdown()

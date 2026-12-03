@@ -210,6 +210,21 @@ fn run_bounded(
             stop_and_reap(&mut child, grace);
             break;
         }
+        let bytes = fs::metadata(&stdout_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0)
+            .saturating_add(
+                fs::metadata(&stderr_path)
+                    .map(|meta| meta.len())
+                    .unwrap_or(0),
+            );
+        if bytes > MAX_LOG_BYTES {
+            stop_and_reap(&mut child, grace);
+            let _ = fs::remove_dir_all(&scratch);
+            return Err(format!(
+                "{failure_subject} exceeded the {MAX_LOG_BYTES}-byte log budget"
+            ));
+        }
         if let Ok(Some(_)) = child.try_wait() {
             break;
         }

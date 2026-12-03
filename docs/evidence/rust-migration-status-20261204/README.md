@@ -60,6 +60,41 @@ tooling. It is an evidence record, not a production-readiness claim.
   recreates them on the next `make contracts`, so the zero-Python property
   would not hold.
 
+## Restart-path completion (2026-12-04, later)
+
+The deleted Python tools that still blocked a lifecycle restart were ported:
+
+- `tofu ctl prepare-frontend` validates the Vite graph and authoring digest in
+  Rust (`packages/tofu-cli/src/frontend_artifact.rs`) instead of
+  `scripts/verify_frontend_dist.py`.
+- `scripts/frontend_bundle_canary.mjs` speaks CDP directly, replacing the
+  Python/Playwright canary. The frontend build no longer needs Python.
+- `scripts/note_presentation_registry.mjs` reads the presentation contract from
+  `tofu-tasks-runtime context.registry_specs`; the Python registry reader is
+  gone.
+- The manager execs `tofu ctl prepare-frontend` (not `serverctl.py`) and keys
+  checkout ownership off `packages/tofu-manager/Cargo.toml`.
+- `tofu-server`'s execution request initializer now covers the current
+  `Message` fields (`reasoning_blocks`, `cache_breakpoint`, `is_meta`).
+
+Release binaries were rebuilt and the service was started:
+
+- `tofu ctl status`: desired/running, liveness passing, ready.
+- `/healthz`, `/api/health`, `/api/ready` return 200; a storage-backed
+  `/api/v4/conversations` call returns real rows.
+- `tofu ctl health`: 12/12 compiled Rust binaries, backend `tofudb`, storage
+  lease free. The execution resident is `tofu-engine serve` with
+  `"implementation":"rust"`.
+
+**Interim storage ownership.** The manager's resident storage host still
+invokes the deleted `serverctl_pkg.native_storage_host`. For this start the
+worker was given `TOFU_STORAGE_CONNECTION_FILE` pointing at a `tofu-db serve`
+daemon launched outside the manager. That daemon is held by the current
+session, not by the manager's restart supervisor. Porting the storage resident
+to the Rust `tofu-db serve` path (connection-document publication, stdin
+lifetime, pid/start supervision) is the next required task for a durable
+manager-owned restart.
+
 ## Known follow-ups
 
 - Several Rust crates still expose optional PyO3 binding modules
@@ -71,6 +106,13 @@ tooling. It is an evidence record, not a production-readiness claim.
   history. Entry documents now state that status explicitly.
 - The Overleaf MCP catalog entry still expects the retired `tofu-overleaf-mcp`
   provider; the Rust launcher path is unimplemented.
+- `tofu ctl health`/`doctor` and `support_bundle` still contain Python
+  heredocs for Chromium environment and bytecode-cache inspection; those
+  diagnostics need native ports before they are reliable on this tree.
+- The Python test tree was not converted test-for-test: 5,904 test files and
+  47,590 test functions were deleted. Rust behavioral suites cover the owners
+  they exercised, but no coverage ledger yet maps each retired test to a Rust
+  replacement or an explicit retirement decision.
 - Generated contract artifacts are checked in without a generator. Contract
   changes require hand-updating those artifacts until a Rust/TypeScript
   generator replaces `tofu-xtask`.

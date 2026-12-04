@@ -23,8 +23,11 @@ pub(super) struct Sidecar {
 
 impl Sidecar {
     pub(super) fn start(directory: &Path) -> Self {
-        let backend =
-            Arc::new(Backend::start(Config::for_data_dir(directory.join("sql"))).unwrap());
+        Self::start_with_config(Config::for_data_dir(directory.join("sql")))
+    }
+
+    pub(super) fn start_with_config(config: Config) -> Self {
+        let backend = Arc::new(Backend::start(config).unwrap());
         let server = Server::new(backend.clone(), TOKEN.to_owned(), false);
         let listener = Server::bind().unwrap();
         let server_port = listener.local_addr().unwrap().port();

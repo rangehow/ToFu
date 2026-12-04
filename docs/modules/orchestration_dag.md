@@ -272,6 +272,8 @@ At worker/all-process startup, every non-terminal durable run is settled as `wor
 
 The native `POST /api/v4/orchestrations/tasks/{runId}/resume` can recover an interrupted deterministic control graph on TofuDB and a writable SQLite Sidecar that advertises control recovery. The owner request uses the original definition and input and verifies a complete opening journal with no inherited or entered effects. The selected store verifies the source status and event cursor, then commits the recovery claim and the terminal successor in one transaction. Concurrent calls and later retries return the same successor. The original run keeps its interruption status. Recovery returns a conflict for incomplete evidence, model or tool effects, and other paths that require a different recovery authority.
 
+The native human approval and input routes can resolve an already paused `dg.*` request when the graph contains a single human gate and otherwise only linear deterministic controls. Both TofuDB and writable SQLite verify the original owner, gate identity, unique entered human effect, and source cursor. The transaction commits the decision receipt, `human_resolved`, and the terminal outcome for the same Run. The first accepted answer wins, and retries of that answer remain accepted after restart. An expired approval settles as cancelled. Graphs requiring a model, tool, or nested or branching continuation remain ineligible for this inline path.
+
 ## Invariants
 
 - One graph interpreter; plans and UI projections may inspect but not execute a

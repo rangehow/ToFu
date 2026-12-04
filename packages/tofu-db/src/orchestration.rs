@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::orchestration_control_recovery::{self as recovery, ControlRecovery, ControlSourceHistory};
+use tofu_contracts::orchestration_human_gate::{self as human_gate, HumanGateDecision};
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::conversation_header::TENANT_GLOBAL_OWNER_ID;
@@ -1396,6 +1397,12 @@ fn run_update(
         }
         return recover_control_run(database, tx, id, proof, request.now_ms);
     }
+    if let Some(proof) = p.get(human_gate::FIELD) {
+        if p.contains_key("status") || !label.is_empty() {
+            return Err(invalid_input("invalid durable human decision scope"));
+        }
+        return settle_human_gate(database, tx, id, proof, request.now_ms);
+    }
     let status = text(p, "status", 64)?;
     if !STATUSES.contains(&status) {
         return Err(invalid_input("invalid orchestration run status"));
@@ -1457,6 +1464,62 @@ fn run_update(
     write_run_state(database, tx, &core, &old, &state, request.now_ms)?;
     bounded_response(&json!({"changed":true}))
 }
+fn settle_human_gate(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    id: &str,
+    proof: &Value,
+    now_ms: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let proof: HumanGateDecision = serde_json::from_value(proof.clone())
+        .map_err(|_| invalid_input("invalid durable human decision"))?;
+    let Some((core, mut state)) = read_run(database, tx, id, tx.owner_user_id(), "")? else {
+        return Err(conflict("durable human decision source no longer exists"));
+    };
+    if state.status != "paused"
+        || core.created_at != proof.source_created_at
+        || matches!(core.created_by.as_str(), "chat_goal_mode" | "goal_run")
+        || state.next_event_sequence != proof.source_cursor
+        || text_role::has_resident_role(database, tx, &core, &state, false)?
+    {
+        return Err(conflict("durable human decision source changed"));
+    }
+    let raw = event_page(
+        database,
+        tx,
+        &Request {
+            operation: "orchestration.event.page".into(),
+            payload: Map::from_iter([("run_id".into(), json!(id))]),
+            now_ms,
+        },
+        "",
+    )?
+    .ok_or_else(|| invalid_data("durable human decision returned no source events"))?;
+    let page: Value = decode(&raw, "durable human decision source events")?;
+    let status = proof
+        .terminal_status(&page, now_ms as f64 / 1000.0)
+        .ok_or_else(|| conflict("durable human decision no longer matches the pause"))?;
+    state.final_text = proof.final_text().unwrap_or_default().to_owned();
+    for (offset, event) in proof.events.into_iter().enumerate() {
+        if !append_event(
+            database,
+            tx,
+            &core,
+            &mut state,
+            proof.source_cursor + offset as u64,
+            event,
+            now_ms,
+        )? {
+            return Err(conflict("durable human decision event already exists"));
+        }
+    }
+    state.status = status.into();
+    state.updated_at = now_ms;
+    state.finished_at = now_ms;
+    write_run_state(database, tx, &core, "paused", &state, now_ms)?;
+    bounded_response(&json!({"status":status}))
+}
+
 fn recover_control_run(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,

@@ -344,6 +344,18 @@ impl DispatchEffectPort for RecordingEffects {
         Ok(())
     }
 
+    fn wake_coordinator(
+        &self,
+        _owner: i64,
+        _project: &str,
+        _conversation: &str,
+        key: &str,
+        _brief: &str,
+    ) -> Result<(), String> {
+        self.record("wake", key);
+        Ok(())
+    }
+
     fn spawn_worker(
         &self,
         owner_user_id: i64,
@@ -1213,7 +1225,13 @@ async fn a_coordinator_wake_is_delivered_once_after_the_commit() {
     assert_eq!(report.wake.as_deref(), Some("dag_all_terminal"));
     assert_eq!(report.wake_target.as_deref(), Some("conv-l1"));
     assert!(report.errors.is_empty());
-    assert!(port.calls().is_empty(), "a wake alone starts no worker");
+    assert_eq!(
+        port.calls()
+            .iter()
+            .map(|(kind, _)| kind.as_str())
+            .collect::<Vec<_>>(),
+        ["wake"]
+    );
 }
 
 #[tokio::test]
@@ -1415,4 +1433,79 @@ async fn archive_drains_an_admitted_dag_and_fences_new_work() {
     let archived = call(&routes, Method::GET, lifecycle, query, &Value::Null).await;
     assert_eq!(archived.data["state"], "archived");
     assert_eq!(archived.data["openNodes"], json!([]));
+}
+
+#[tokio::test]
+async fn main_coordinator_archives_only_with_current_grant_and_verified_revision() {
+    let store = DispatchStore::new();
+    let data = tempfile::tempdir().unwrap();
+    let home = data.path().join("router").join("7");
+    std::fs::create_dir_all(&home).unwrap();
+    store.seed_coordinator(7, home.to_str().unwrap(), "main-lead");
+    store.seed_coordinator(7, PROJECT, "project-lead");
+    store.seed_head(7, PROJECT, head_state(2, &["done"]), 1);
+    let mut terminal = node_doc("done", 2, None);
+    terminal["state"] = json!({
+        "status":"succeeded","worker_conv_id":"worker","landed_sha":null,
+        "completed_at_ms":1,"note":"Validated fixture",
+    });
+    store.seed(7, PROJECT, "task_nodes", "done", terminal);
+    let path = data.path().join("lifecycle_approvals.json");
+    let mut approval = json!({"delegations":{"7":{
+        "owner":7,"state":"granted","revision":1,
+        "grantee":{"kind":"global_router","conversationId":"main-lead","bindingRevision":1,"tenant":null},
+    }}});
+    std::fs::write(&path, approval.to_string()).unwrap();
+    let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+        .with_data_dir(data.path().to_owned());
+    let mut args = json!({
+        "projectPath":PROJECT,"action":"archive","expectedRevision":0,"evidenceDagRevision":1,
+        "reason":"Verified closure","idempotencyKey":"archive-autonomous",
+    });
+    assert!(project_dispatch_service::router_project_follow_up(
+        &routes,
+        7,
+        "main-lead",
+        "turn-archive",
+        None,
+        &args,
+    )
+    .await
+    .is_err());
+    args["evidenceDagRevision"] = json!(2);
+    assert!(project_dispatch_service::router_project_follow_up(
+        &routes,
+        7,
+        "project-lead",
+        "turn-archive",
+        None,
+        &args,
+    )
+    .await
+    .is_err());
+    approval["delegations"]["7"]["state"] = json!("revoked");
+    std::fs::write(&path, approval.to_string()).unwrap();
+    assert!(project_dispatch_service::router_project_follow_up(
+        &routes,
+        7,
+        "main-lead",
+        "turn-archive",
+        None,
+        &args,
+    )
+    .await
+    .is_err());
+    approval["delegations"]["7"]["state"] = json!("granted");
+    std::fs::write(path, approval.to_string()).unwrap();
+    let archived = project_dispatch_service::router_project_follow_up(
+        &routes,
+        7,
+        "main-lead",
+        "turn-archive",
+        None,
+        &args,
+    )
+    .await
+    .unwrap();
+    assert_eq!(archived["state"], "archived");
 }

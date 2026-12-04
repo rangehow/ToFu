@@ -304,7 +304,7 @@ pub(super) async fn replay_effects(
         result.wake_target = report.wake_target.or(result.wake_target);
         if !report.errors.is_empty() {
             result.errors.append(&mut report.errors);
-            break;
+            continue;
         }
         let ack = commit_dag_transition_with_cas(
             routes,
@@ -323,7 +323,7 @@ pub(super) async fn replay_effects(
         .await;
         if let Err(error) = ack {
             result.errors.push(error.message());
-            break;
+            continue;
         }
     }
     result

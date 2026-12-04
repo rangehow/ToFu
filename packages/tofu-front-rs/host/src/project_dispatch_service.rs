@@ -733,6 +733,11 @@ pub(crate) async fn change_project_lifecycle(
             }
         }
         let current = lifecycle_from_state(&snapshot.head_state)?;
+        if delegated.is_some() && current.state == tofu_project::project_lifecycle::ProjectFollowUp::Archived
+            && action != FollowUpAction::Archive
+        {
+            return Err(DispatchError::Conflict("Restoring archived follow-up requires the owner".into()));
+        }
         if current.revision != expected_revision {
             return Err(DispatchError::Conflict(
                 "Project follow-up state changed. Reload it before retrying.".into(),

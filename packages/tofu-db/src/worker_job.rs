@@ -1516,6 +1516,12 @@ pub(crate) fn complete(
     job.updated_at_ms = request.now_ms;
     job.terminal_at_ms = request.now_ms;
     put_job(database, transaction, &job)?;
+    if owns_conversation_task(&job.task_id) && job.user_id == transaction.owner_user_id() {
+        let status = if request.terminal_status == "succeeded" { "ok" } else { "error" };
+        crate::scheduler::settle_current_execution(
+            database, transaction, &job.task_id, status, None, request.now_ms,
+        )?;
+    }
     encoded_json_bytes(&json!({"ok": true, "job": job.response()}))
 }
 

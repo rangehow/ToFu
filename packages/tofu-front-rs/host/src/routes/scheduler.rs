@@ -37,6 +37,8 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+mod manual_trigger;
+
 const PROJECT_WAKE_TYPE: &str = "project_wake";
 const CREATOR_GRANT_KEY: &str = "creatorGrant";
 const OWNER_PAUSE_KEY: &str = "ownerPaused";
@@ -1035,8 +1037,7 @@ async fn handle_trigger_task(
                     request_id,
                 ));
             }
-            // Eligible agent task — fall through to Python to execute live turn.
-            None
+            Some(manual_trigger::deliver(routes, &obj, owner_id, task_id, method, path, request_id).await)
         }
         Ok(_) => Some(v4_not_found(method, "Task not found", path, request_id)),
         Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
@@ -1147,38 +1148,9 @@ async fn handle_timer_trigger(
         Err(error) if error.code == "database_not_found" => None,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-    let mut stored = super::conversations::public_settings(
-        metadata.as_ref().and_then(|value| value.get("settings")), false,
+    let config = scheduled_config(
+        routes, &timer["tools_config"], metadata.as_ref().and_then(|value| value.get("settings")),
     );
-    let uses_default_model = ["model", "modelRef", "externalRuntime"].into_iter().all(|field| {
-        match &stored[field] {
-            Value::Null => true,
-            Value::String(value) => value.trim().is_empty(),
-            Value::Object(value) => value.is_empty(),
-            _ => false,
-        }
-    });
-    if metadata.is_some() && uses_default_model {
-        stored["serverModel"] = json!(super::server_config::default_conversation_model(routes));
-    }
-    let mut captured = super::conversations::public_settings(timer.get("tools_config"), false)
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    for key in ["model", "modelRef", "preferredProviderId", "externalRuntime", "serverModel",
-                "planMode", "autoApply", "extraDirs", "readOnlyDirs", "thinkingDepth"] {
-        captured.remove(key);
-    }
-    let mut config = super::conversations::resolve_conv_settings_map(
-        &captured,
-        stored.as_object().unwrap_or(&Map::new()),
-    );
-    if stored["planMode"] == true {
-        config.insert("planMode".into(), json!(true));
-    }
-    for capability in ["autopilot", "autopilotEnabled", "desktopEnabled", "humanGuidanceEnabled"] {
-        config.insert(capability.into(), json!(false));
-    }
     let mut delivery = json!({"config":config,"now":local_iso_now()});
     if let Some(revision) = metadata.as_ref().and_then(|value| value["rev"].as_u64()) {
         delivery["expected_revision"] = json!(revision);
@@ -1217,6 +1189,46 @@ async fn handle_timer_trigger(
         }
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
+}
+
+fn scheduled_config(
+    routes: &NativeRoutes,
+    tools: &Value,
+    settings: Option<&Value>,
+) -> Map<String, Value> {
+    let mut stored = super::conversations::public_settings(
+        settings, false,
+    );
+    let uses_default_model = ["model", "modelRef", "externalRuntime"].into_iter().all(|field| {
+        match &stored[field] {
+            Value::Null => true,
+            Value::String(value) => value.trim().is_empty(),
+            Value::Object(value) => value.is_empty(),
+            _ => false,
+        }
+    });
+    if uses_default_model {
+        stored["serverModel"] = json!(super::server_config::default_conversation_model(routes));
+    }
+    let mut captured = super::conversations::public_settings(Some(tools), false)
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    for key in ["model", "modelRef", "preferredProviderId", "externalRuntime", "serverModel",
+                "planMode", "autoApply", "extraDirs", "readOnlyDirs", "thinkingDepth"] {
+        captured.remove(key);
+    }
+    let mut config = super::conversations::resolve_conv_settings_map(
+        &captured,
+        stored.as_object().unwrap_or(&Map::new()),
+    );
+    if stored["planMode"] == true {
+        config.insert("planMode".into(), json!(true));
+    }
+    for capability in ["autopilot", "autopilotEnabled", "desktopEnabled", "humanGuidanceEnabled"] {
+        config.insert(capability.into(), json!(false));
+    }
+    config
 }
 
 fn timer_delivery_retry(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {

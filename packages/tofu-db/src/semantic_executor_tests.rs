@@ -64,6 +64,18 @@
         assert_eq!(replay["projectExecution"], *execution);
         birth["expected_conversation_revision"] = json!(1);
         assert!(call("turn.create_pair", birth, Some("different-birth")).is_err());
+        let task_id = format!("conversation-attempt:{}", execution["attemptId"].as_str().unwrap());
+        let mut queue = json!({
+            "user_id":11,"attempt_id":execution["attemptId"],"project_assignment":"other",
+            "principal":{"kind":"user","subject_id":"11","owner_user_id":11,"tenant_id":null,"scopes":[]}
+        });
+        assert!(call("turn.attempt.dispatch_worker", queue.clone(), Some("wrong-assignment")).is_err());
+        assert!(call("worker_job.get", json!({"user_id":11,"task_id":task_id}), None).unwrap().is_null());
+        queue["project_assignment"] = json!("assignment");
+        let queued = call("turn.attempt.dispatch_worker", queue.clone(), Some("exact-queue")).unwrap();
+        assert_eq!(queued["attempt"]["taskId"], task_id);
+        let replay = call("turn.attempt.dispatch_worker", queue, Some("exact-queue")).unwrap();
+        assert_eq!(replay["attempt"]["taskId"], task_id);
     }
 
     #[test]
@@ -12193,7 +12205,7 @@
         .unwrap();
         assert_eq!(
             response,
-            json!({"version": crate::generated_storage_operations::STORAGE_SCHEMA_VERSION})
+            json!({"version": crate::generated_storage_operations::STORAGE_SCHEMA_VERSION, "projectConsultationDispatch":1})
         );
         assert_eq!(
             execute(

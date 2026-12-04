@@ -6902,7 +6902,8 @@ fn prepare_transaction_ir_mode(
             TransactionIrStep::SystemSchemaVersion { slot } => {
                 slots[*slot] = Some(Some(
                     serde_json::to_vec(&serde_json::json!({
-                        "version": crate::generated_storage_operations::STORAGE_SCHEMA_VERSION
+                        "version": crate::generated_storage_operations::STORAGE_SCHEMA_VERSION,
+                        "projectConsultationDispatch": 1
                     }))
                     .map_err(|_| {
                         io::Error::new(

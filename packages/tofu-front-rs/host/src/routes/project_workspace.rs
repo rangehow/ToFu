@@ -30,6 +30,8 @@
 //! - `POST` `/api/v4/project/coordination/batches`
 //! - `POST` `/api/v4/project/coordination/batches/dispatch`
 
+mod consultation;
+
 use crate::auth::AuthContext;
 use crate::routes::multipart::{
     extract_zip_entry, multipart_boundary, parse_multipart, parse_zip_directory,
@@ -1833,7 +1835,7 @@ async fn handle_checker_run(
 }
 
 async fn handle_coordination_dispatch_post(
-    _routes: &NativeRoutes,
+    routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -2002,6 +2004,12 @@ async fn handle_coordination_dispatch_post(
             _ => {}
         }
     }
-    // Live multi-domain dispatch / batch / responsibility execution falls through to Python.
+    if let Some((id_field, batch)) = match path {
+        "/api/v4/project/coordination/assignments/dispatch" => Some(("assignmentId", false)),
+        "/api/v4/project/coordination/batches/dispatch" => Some(("batchId", true)),
+        _ => None,
+    } {
+        return Some(consultation::dispatch(routes, method, path, principal.expect("authenticated chat principal"), &parsed, id_field, batch, request_id).await);
+    }
     None
 }

@@ -824,9 +824,8 @@ mod stdin_tests {
         }).unwrap();
         let (prompt, prompts) = mpsc::channel();
         let _events = registry.attach_command_events("t", "call", "op", Arc::new(move |kind, fields| {
-            prompt.send((kind, fields)).ok()?;
             let (confirmed, ack) = mpsc::sync_channel(1);
-            confirmed.send(true).ok()?;
+            prompt.send((kind, fields, confirmed)).ok()?;
             Some(ack)
         })).unwrap();
         let spec = CommandSpec {
@@ -837,7 +836,7 @@ mod stdin_tests {
         };
         let child_cancel = cancel.clone();
         let child = thread::spawn(move || execute_command(&spec, &child_cancel));
-        let (kind, request) = prompts.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (kind, request, _pending_publication) = prompts.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(kind, "stdin_request");
         cancel.cancel("user_abort");
         let id = request["stdinId"].as_str().unwrap();

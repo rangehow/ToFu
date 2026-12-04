@@ -171,10 +171,14 @@ unblocks the call after the durable `custom_tool_call` publication. Foreign,
 duplicate, expired and cancelled callbacks return 404. Interactions start after
 the provider round ends so they can use the Session's committed event stream.
 
-Replacing the old single-provider-call implementation of
-`POST /api/v4/agent/run` with resident admission remains separate work.
-The embedded task launcher, declared idempotent reuse, webhook and sandbox
-modes still need their native execution bindings.
+`POST /api/v4/agent/run` also admits explicit client tool declarations through
+the Rust Session. Supply `stream: true`, `async: true`, or
+`Prefer: respond-async` so the caller can receive the task ID before answering.
+Async callers can read the callback event at `GET /api/v4/tasks/{id}/stream`.
+The task result and event journal retain the interaction without creating a
+saved conversation. The client catalog accepts requests without declared
+idempotent reuse. Webhook, sandbox, and declared idempotent reuse still need
+native execution bindings. The waiter belongs to the live execution process.
 
 ### 6.2 `webhook` (declarative remote functions)
 The tool declares `{url, auth, headers, timeout_s}`. On a call, the server

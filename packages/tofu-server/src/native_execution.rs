@@ -478,6 +478,17 @@ impl ExecutionPort for NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn start_headless_client_task(&self, owner: i64, request: &Value) -> Result<(), TaskExecutionFailure> {
+        let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
+            .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
+        let mut task = to_start_request(owner, request)?;
+        let checkpoint = request.get("checkpoint").filter(|value| value.is_object())
+            .ok_or_else(|| invalid("checkpoint", "Expected the accepted headless task checkpoint."))?;
+        task.context["headlessCheckpoint"] = checkpoint.clone();
+        self.host.start(task).map_err(Self::failure)?;
+        Ok(())
+    }
+
     fn answer_client_tool(
         &self, owner: i64, task: &str, body: &Value,
     ) -> Result<Value, TaskExecutionFailure> {
@@ -623,6 +634,9 @@ fn to_start_request(
     owner_user_id: u64,
     body: &Value,
 ) -> Result<StartRequest, TaskExecutionFailure> {
+    if body.get("headlessCheckpoint").is_some() {
+        return Err(invalid("headlessCheckpoint", "Only the agent route can admit a headless task."));
+    }
     let kind = body
         .get("kind")
         .and_then(Value::as_str)
@@ -851,6 +865,9 @@ fn invalid(field: &str, detail: &str) -> TaskExecutionFailure {
         format!("`{field}`: {detail}"),
     )
 }
+
+#[cfg(all(test, unix))]
+mod headless_test;
 
 #[cfg(test)]
 mod tests {

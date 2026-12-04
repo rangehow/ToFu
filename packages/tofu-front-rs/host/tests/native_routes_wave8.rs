@@ -1623,3 +1623,45 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
     let _ = shutdown_tx.send(());
     srv.abort();
 }
+
+#[tokio::test]
+async fn live_task_stream_reads_indexed_callback_events_and_terminal_checkpoint() {
+    use http_body_util::BodyExt;
+
+    let store = Wave8MockStore::new();
+    let task = "agent-live";
+    store.task_results.lock().unwrap().insert(
+        task.into(),
+        json!({"task_id":task, "user_id":1, "status":"running"}),
+    );
+    store.task_events.lock().unwrap().insert(
+        task.into(),
+        vec![json!({"sequence":1,"event":{"type":"custom_tool_call","callId":"callback-id"}})],
+    );
+    let owner = make_principal(1, "live-owner", &["tasks"]);
+    let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>);
+    let response = routes.handle(
+        &Method::GET, "/api/v4/tasks/agent-live/stream", None, &HeaderMap::new(),
+        Bytes::new(), Some(&owner), "test-live-stream",
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let timeout = std::time::Duration::from_secs(5);
+    let first = tokio::time::timeout(timeout, body.frame()).await.unwrap()
+        .unwrap().unwrap().into_data().unwrap();
+    let first = std::str::from_utf8(&first).unwrap();
+    assert!(first.starts_with("id: 1\ndata: "));
+    let event: Value = serde_json::from_str(first.lines().nth(1).unwrap().strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(event, json!({"type":"custom_tool_call","callId":"callback-id","seq":1}));
+
+    // Older tasks can have terminal records without a matching event.
+    store.task_results.lock().unwrap().insert(
+        task.into(),
+        json!({"task_id":task, "user_id":1, "status":"done", "content":"finished"}),
+    );
+    let remaining = tokio::time::timeout(timeout, body.collect()).await.unwrap().unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_str::<Value>(std::str::from_utf8(&remaining).unwrap().strip_prefix("data: ").unwrap()).unwrap(),
+        json!({"type":"done","status":"done","content":"finished"}),
+    );
+}

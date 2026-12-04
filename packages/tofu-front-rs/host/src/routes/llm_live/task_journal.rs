@@ -39,6 +39,10 @@ impl TaskJournal {
         }
     }
 
+    pub(super) fn checkpoint_receipt(&self) -> Value {
+        json!({"record": self.record, "version": self.version})
+    }
+
     pub async fn checkpoint(
         &mut self,
         status: &str,

@@ -3985,7 +3985,7 @@ fn synthesize_terminal_sse_line(snapshot: &DurableSnapshot) -> String {
     format!("data: {line}\n\n")
 }
 
-async fn handle_task_stream(
+pub(super) async fn handle_task_stream(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -4099,6 +4099,7 @@ async fn handle_task_stream(
     tokio::spawn(async move {
         let notifier = task_notifier(&task_id_owned);
         let mut cursor = requested_cursor.max(0);
+        let mut settled = false;
         let mut last_heartbeat = tokio::time::Instant::now();
         let poll_interval = Duration::from_millis(200);
         let heartbeat_interval = Duration::from_secs(15);
@@ -4140,7 +4141,8 @@ async fn handle_task_stream(
                         .and_then(Value::as_i64)
                         .unwrap_or(cursor);
                     let payload = obj
-                        .get("payload")
+                        .get("event")
+                        .or_else(|| obj.get("payload"))
                         .and_then(Value::as_object)
                         .cloned()
                         .unwrap_or_else(|| obj.clone());
@@ -4189,29 +4191,32 @@ async fn handle_task_stream(
             .await;
 
             if let Ok(Ok(Value::Object(wrapper))) = rec_res {
-                if let Some(rec) = wrapper.get("record").and_then(Value::as_object) {
-                    let st = rec
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if TERMINAL_STATUSES.contains(&st.as_str()) {
-                        let mut term = Map::new();
-                        term.insert("type".to_owned(), Value::String("done".to_owned()));
-                        term.insert("status".to_owned(), Value::String(st));
-                        if let Some(c) = rec.get("content").and_then(Value::as_str) {
-                            if !c.is_empty() {
-                                term.insert("content".to_owned(), Value::String(c.to_owned()));
-                            }
-                        }
-                        if let Some(err) = rec.get("error").filter(|v| !v.is_null()) {
-                            term.insert("error".to_owned(), err.clone());
-                        }
-                        let line = serde_json::to_string(&Value::Object(term))
-                            .unwrap_or_else(|_| "{\"type\":\"done\"}".into());
-                        let _ = tx.send(Bytes::from(format!("data: {line}\n\n"))).await;
-                        break;
+                let rec = wrapper.get("record").and_then(Value::as_object).unwrap_or(&wrapper);
+                let st = rec
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if TERMINAL_STATUSES.contains(&st.as_str()) {
+                    if !settled {
+                        settled = true;
+                        continue;
                     }
+                    let mut term = Map::new();
+                    term.insert("type".to_owned(), Value::String("done".to_owned()));
+                    term.insert("status".to_owned(), Value::String(st));
+                    if let Some(c) = rec.get("content").and_then(Value::as_str) {
+                        if !c.is_empty() {
+                            term.insert("content".to_owned(), Value::String(c.to_owned()));
+                        }
+                    }
+                    if let Some(err) = rec.get("error").filter(|v| !v.is_null()) {
+                        term.insert("error".to_owned(), err.clone());
+                    }
+                    let line = serde_json::to_string(&Value::Object(term))
+                        .unwrap_or_else(|_| "{\"type\":\"done\"}".into());
+                    let _ = tx.send(Bytes::from(format!("data: {line}\n\n"))).await;
+                    break;
                 }
             }
 

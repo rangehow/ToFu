@@ -13,6 +13,8 @@
 //! dispatcher; this adapter does not invent a second projection or queue policy.
 
 mod binding;
+mod headless;
+pub use headless::HeadlessTaskStore;
 pub(crate) use binding::commit_human_guidance_answer;
 pub use binding::{
     claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,

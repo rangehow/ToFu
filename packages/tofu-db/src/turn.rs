@@ -436,13 +436,14 @@ fn apply_attended_input_edit(
     if !changed_text {
         return Ok(projection);
     }
-    for key in ["segments", "originalContent", "translatedContent", "translation",
+    for key in ["originalContent", "translatedContent", "translation",
         "_translateDone", "_translateSkippedReason", "_translateModel", "_translateFailed",
         "_translateError", "_translateTaskId", "_translateStatus", "_translateStatusKind",
         "_translatePartial", "_translatePartialByRound", "_showingTranslation"] {
         projection.remove(key);
     }
     projection.insert("content".into(), update["content"].clone());
+    projection.insert("segments".into(), Value::Array(Vec::new()));
     crate::turn_projection_segments::stabilize_for_patch(&projection, "human", "completed")
 }
 

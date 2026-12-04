@@ -105,7 +105,7 @@ impl Route {
             .query("model_routing.get", request.as_object()?.clone())
             .await
             .ok()?;
-        if row["revision"].as_i64()? != self.revision {
+        if row["revision"].as_i64()? != self.revision || !row["document"].is_object() {
             return None;
         }
         Some(row["document"].take())
@@ -680,5 +680,14 @@ mod tests {
                 "changed field {field}",
             );
         }
+
+        let mut personal_file = token.as_object().unwrap().clone();
+        personal_file.remove("owner_user_id");
+        personal_file.remove("tenant_id");
+        std::fs::write(&local_token, Value::Object(personal_file).to_string()).unwrap();
+        let now = now_seconds();
+        assert!(read_owned_codex_login(config.path(), 1, "", None, now).is_none());
+        assert!(read_owned_codex_login(config.path(), 1, "", Some(1), now).is_some());
+        assert!(read_owned_codex_login(config.path(), 7, "", Some(1), now).is_none());
     }
 }

@@ -1861,7 +1861,11 @@ fn paid_manual_compaction_holds_unknown_usage_and_refuses_duplicate_over_http() 
 fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
     use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
-    let directory = scratch("manual-compaction-http");
+    let directory = scratch(match (paid, complete_usage) {
+        (false, _) => "manual-compaction-free-http",
+        (true, true) => "manual-compaction-paid-http",
+        (true, false) => "manual-compaction-pending-http",
+    });
     let database = Arc::new(Mutex::new(
         AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
     ));

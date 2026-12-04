@@ -1156,8 +1156,16 @@ advances to the next planned group only after the previous group has a usable
 settled response with the exact paper coverage. In the fixture, the remaining
 three summaries cover the final 51 papers and add another 94 tokens, bringing
 the shared ledger to 1,434. A missing receipt holds its group without replay.
-Completing this level covers all mapped paper IDs. Additional reduction levels,
-multi-batch synthesis, and evidence verification remain open.
+Completing this level covers all mapped paper IDs. Fully covered multi-map
+runs can then queue synthesis when the checked summaries fit the existing
+planner. Runs whose original map summaries fit go directly to synthesis.
+Synthesis checks each reduced group against its original planner boundary and
+retains the method rows admitted by every map. The worker reserves a new
+physical ordinal after the confirmed prefix and commits the pending-evidence
+synthesis candidate and its actual usage together. The two-group fixture
+starts synthesis after 1,434 tokens and reports another 94. The direct
+two-map fixture goes from 272 to 366 without a reduction charge. Additional
+reduction levels and evidence verification remain open.
 
 A Research record resume for a verified frozen plan can enqueue the missing
 initial reviews on the selected authority's resident worker. Admission

@@ -36,6 +36,13 @@ storage command resolves races with poll settlement without a separate
 status read. Live readiness checks and manual triggering still require
 their resident execution path.
 
+The SQLite owner session exposes list, summary, status with poll history,
+cancellation, and explicit trigger through the timer authority. The session
+requires the configured owner and exposes only the delivery form of
+`timer.update`. Triggering skips readiness and atomically commits the timer
+transition with the continuation Turn and worker job. If either write fails,
+the timer remains active and a later trigger can retry.
+
 Already-cancelled subprocess jobs return typed cancellation without launch; success requires zero exit code without timeout, cancellation or error. Checking only after launch was rejected because termination cannot undo startup effects; cancellation during launch still joins process-tree cleanup. Scheduled subprocess output is drained in 8 KiB nonblocking reads, retaining at most 50,000 stdout and 10,000 stderr characters before accumulation. Continuous output still observes cancellation and the deadline, without extra reader threads. POSIX timeout/cancellation terminates the process group even after its leader exits, grants at most two seconds for graceful exit, then kills surviving descendants. `tests/scheduler/test_scheduler_process_runner.py` measures parent heap under a 16 MiB dual-stream flood (<2 MiB peak).
 
 Owned task polling uses one terminal snapshot renderer in `lib/scheduler/executor/_await.py`: all status/wait paths return complete terminal evidence, errors/aborts remain partial output, and unavailable or nonterminal states never imply success. Waits require a handle, respect parent cancellation, return early on completion or pending turn input, and are bounded by the caller (60 seconds for the retired `await_task`, `POLL_WAIT_CAP_S` for `poll`); no-ID polling is a dashboard. This replaces length-only/tail-only results that contradicted the tool promise. Executable contract: `tests/scheduler/test_poll_task_results.py`.

@@ -69,6 +69,12 @@ fn run(
                 .ok_or("research_survey_invalid_job")?,
         },
         Some(map::SYNTHESIS_JOB) => Phase::Synthesis,
+        Some(map::MULTI_SYNTHESIS_JOB) => Phase::MultiSynthesis(
+            job["payload"]["surveySynthesisOrdinal"]
+                .as_u64()
+                .filter(|ordinal| *ordinal >= 3)
+                .ok_or("research_survey_invalid_job")?,
+        ),
         _ => return Err("research_survey_invalid_job".into()),
     };
     if job["userId"] != owner || phase.job_id(owner, task) != job_id {
@@ -113,6 +119,7 @@ fn run(
         Phase::Reduce(_) => prepare_reduce(task, run, &request, phase, 1)?,
         Phase::ReduceGroup { group, .. } => prepare_reduce(task, run, &request, phase, group)?,
         Phase::Synthesis => prepare_synthesis(task, run, &request)?,
+        Phase::MultiSynthesis(ordinal) => prepare_multi_synthesis(task, run, &request, ordinal)?,
     };
     let identity = json!([
         survey::SURVEY_VERSION,
@@ -207,6 +214,10 @@ fn run(
             intent: intent.clone(),
         },
         Phase::Synthesis => Transition::ReserveSynthesis(intent.clone()),
+        Phase::MultiSynthesis(ordinal) => Transition::ReserveMultiSynthesis {
+            ordinal,
+            intent: intent.clone(),
+        },
     };
     let receipt = command(version, reserve, "reserve")?;
     let expected_version = version
@@ -280,6 +291,10 @@ fn run(
             settlement,
         },
         Phase::Synthesis => Transition::SettleSynthesis(settlement),
+        Phase::MultiSynthesis(ordinal) => Transition::SettleMultiSynthesis {
+            ordinal,
+            settlement,
+        },
     };
     let receipt = command(expected_version, settle, "settle")?;
     if receipt["attempt_ordinal"] != phase.ordinal() || receipt["changed"] != true {
@@ -427,10 +442,7 @@ fn prepare_synthesis(
         .ok_or("research_survey_unverified_map")?
         .clone();
     let evidence_sha256 = format!("{:x}", Sha256::digest(sorted_bytes(input)));
-    let payload = json!({
-        "direction":request.direction,"lang":request.lang,"summaries":summaries,"method_matrix":matrix,
-        "instruction":"Return survey_md and gap_map (including an open_gaps array) for the inspected papers. Keep original paper IDs and contrary evidence. Gaps are provisional pending evidence verification."
-    });
+    let payload = synthesis_payload(request, &summaries, &matrix);
     Ok(SurveyInput {
         paper_ids: request.seed_arxiv_ids.clone(),
         evidence_sha256,
@@ -475,5 +487,41 @@ fn prepare_reduce(
         evidence_sha256,
         payload,
         reply: SurveyReply::Reduce { group },
+    })
+}
+
+fn prepare_multi_synthesis(
+    task: &str,
+    run: &Value,
+    request: &tofu_contracts::research_discovery_birth::BirthRequest,
+    ordinal: u64,
+) -> Result<SurveyInput, String> {
+    let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let input =
+        map::multi_synthesis_input(task, run, hash).ok_or("research_survey_unverified_map")?;
+    if input.ordinal != ordinal
+        || !survey::synthesis_fits(&input.summaries, input.reduced_from.as_deref())
+    {
+        return Err("research_survey_synthesis_input_not_ready".into());
+    }
+    Ok(SurveyInput {
+        paper_ids: request.seed_arxiv_ids.clone(),
+        evidence_sha256: input.evidence_digest(hash),
+        payload: synthesis_payload(request, &input.summaries, &input.matrix),
+        reply: SurveyReply::Synthesis {
+            summaries: input.summaries,
+            matrix: input.matrix,
+        },
+    })
+}
+
+fn synthesis_payload(
+    request: &tofu_contracts::research_discovery_birth::BirthRequest,
+    summaries: &[Value],
+    matrix: &[Value],
+) -> Value {
+    json!({
+        "direction":request.direction,"lang":request.lang,"summaries":summaries,"method_matrix":matrix,
+        "instruction":"Return survey_md and gap_map (including an open_gaps array) for the inspected papers. Keep original paper IDs and contrary evidence. Gaps are provisional pending evidence verification."
     })
 }

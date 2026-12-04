@@ -73,6 +73,8 @@ mod paper_library_reads;
 mod native_resource_manifest;
 #[path = "support/desktop_registry_reads.rs"]
 mod desktop_registry_reads;
+#[path = "support/timer_sqlite.rs"]
+mod timer_sqlite;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,

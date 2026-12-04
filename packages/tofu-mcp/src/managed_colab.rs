@@ -15,6 +15,9 @@ use rmcp::{
 };
 use serde_json::{json, Value};
 use std::{future::Future, sync::Arc};
+use tofu_resource_fabric::colab_execution::{inspect_output, normalize_inputs, DownloadFile};
+
+mod files;
 
 const MCP: &str = "https://colaboratory.googleapis.com/mcp";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
@@ -64,9 +67,10 @@ pub(crate) async fn refresh(client: Arc<NetworkClient>, form: &str) -> Result<Va
     reply.json().await.map_err(|_| unavailable())
 }
 
-pub(crate) async fn cell(client: Arc<NetworkClient>, request: &Value) -> Result<Value, CallError> {
-    let bearer = text(request, "bearer")?;
-
+async fn service(
+    client: Arc<NetworkClient>,
+    bearer: &str,
+) -> Result<rmcp::service::RunningService<rmcp::RoleClient, ()>, CallError> {
     let mut config = StreamableHttpClientTransportConfig::with_uri(MCP)
         .auth_header(bearer)
         .max_concurrent_requests(usize::MAX);
@@ -74,20 +78,141 @@ pub(crate) async fn cell(client: Arc<NetworkClient>, request: &Value) -> Result<
     config.reinit_on_expired_session = false;
     let transport =
         StreamableHttpClientTransport::with_client(RoutedHttpClient { network: client }, config);
-    let service = tokio::time::timeout(
+    tokio::time::timeout(
         MCP_CONNECT_TIMEOUT,
         ().serve_with_lifecycle(transport, auto_lifecycle()),
     )
     .await
     .map_err(|_| unavailable())?
-    .map_err(|_| unavailable())?;
-    kernel(request, |name, arguments| {
+    .map_err(|_| unavailable())
+}
+
+pub(crate) async fn cell(client: Arc<NetworkClient>, request: &Value) -> Result<Value, CallError> {
+    let bearer = text(request, "bearer")?;
+    let mut request = request.clone();
+    let inputs = if let Some(inputs) = request.get("inputs") {
+        if request["probe"] != false {
+            return Err(unavailable());
+        }
+        let inputs = normalize_inputs(inputs.clone()).map_err(CallError::Invalid)?;
+        let uploaded = async {
+            let connection =
+                files::Connection::open(&client, text(&request, "runtime")?, bearer).await?;
+            connection
+                .upload(
+                    text(&request, "workspace")?,
+                    text(&request, "session_id")?,
+                    inputs,
+                )
+                .await
+        }
+        .await;
+        let receipts = match uploaded {
+            Ok(receipts) => receipts,
+            Err(error) => {
+                return Ok(json!({
+                    "state":"failed", "kernel_closed":true,
+                    "output":{"phase":"input_transfer", "message":error.message()}
+                }))
+            }
+        };
+        let manifest = serde_json::to_string(&receipts).expect("file receipts serialize");
+        let literal = serde_json::to_string(&manifest).expect("manifest literal serializes");
+        request["source"] = json!(format!(
+            "_tofu_colab_inputs = __import__(\"json\").loads({literal})\n{}",
+            text(&request, "source")?,
+        ));
+        receipts
+    } else {
+        Vec::new()
+    };
+    let service = service(client, bearer).await?;
+    let mut receipt = kernel(&request, |name, arguments| {
         service.peer().call_tool(
             CallToolRequestParams::new(name)
                 .with_arguments(arguments.as_object().expect("literal object").clone()),
         )
     })
-    .await
+    .await?;
+    if !inputs.is_empty() {
+        receipt["inputs"] = json!(inputs);
+    }
+    Ok(receipt)
+}
+
+pub(crate) async fn download(
+    client: Arc<NetworkClient>,
+    request: &Value,
+) -> Result<Value, CallError> {
+    let runtime = text(request, "runtime")?;
+    let bearer = text(request, "bearer")?;
+    let run = text(request, "run_id")?;
+    let file: DownloadFile =
+        serde_json::from_value(request["download"].clone()).map_err(|_| unavailable())?;
+    let workspace = text(request, "workspace")?;
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| unavailable())?;
+    let id = u128::from_be_bytes(id);
+    let session_id = format!("transfer-{id:032x}");
+    let source = inspect_output(
+        run,
+        request["shared_files"] == true,
+        &file.path,
+        &session_id,
+    )
+    .map_err(CallError::Invalid)?;
+    let connection = files::Connection::open(&client, runtime, bearer).await?;
+    let service = service(Arc::clone(&client), bearer).await?;
+    let call = |name: &'static str, args: Value| {
+        service.peer().call_tool(
+            CallToolRequestParams::new(name)
+                .with_arguments(args.as_object().expect("literal object").clone()),
+        )
+    };
+    let expected = format!("{runtime}/sessions/{session_id}");
+    let created = payload(
+        call(
+            "create_session",
+            json!({
+                "parent":runtime, "sessionId":session_id,
+            }),
+        )
+        .await
+        .map_err(|_| unavailable())?,
+    )?;
+    if created["name"] != expected {
+        return Err(unavailable());
+    }
+    let inspected = call("execute_code", json!({"session":expected, "code":source})).await;
+    let _ = call("delete_session", json!({"name":expected})).await;
+    let inspected = inspected.map_err(|_| unavailable()).and_then(payload);
+    let result = match inspected {
+        Ok(inspected) if inspected["session"] == expected => {
+            if inspected["executionError"].is_null() {
+                inspected["stdout"]
+                    .as_str()
+                    .ok_or_else(unavailable)
+                    .and_then(|stdout| {
+                        files::RemoteFile::parse(stdout, run, &file.path, &session_id)
+                    })
+            } else {
+                Err(CallError::Invalid(
+                    "Choose a regular output file within this Colab run.".into(),
+                ))
+            }
+        }
+        _ => Err(unavailable()),
+    };
+    // The staging name is allocated by this invocation, even if inspection lost its reply.
+    let staged = result.as_ref().map_or(true, |remote| remote.temporary);
+    let receipt = match result {
+        Ok(remote) => connection.download(workspace, file.to, remote).await,
+        Err(error) => Err(error),
+    };
+    if staged {
+        connection.remove_snapshot(&session_id).await;
+    }
+    receipt.map(|file| json!({"run_id":run, "file":file}))
 }
 
 async fn kernel<F, E>(

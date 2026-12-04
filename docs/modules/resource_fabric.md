@@ -3,8 +3,10 @@
 The Rust front host now serves the resource catalog from the Resource Fabric
 crate and the selected storage authority. The Resources workspace uses that
 snapshot for search, resource detail, connections, and topology. From ordinary
-chat, `resource_query` reads registered resource identities. Active remote
-execution, Colab lifecycle, and migration jobs require their own runtime wiring.
+chat, `resource_query` reads registered resource identities and
+`resource_change` prepares reviews. Approved Colab allocations support isolated
+execution and transfers through `resource_execute`. Workspace and service
+migration still require their own runtime wiring.
 
 The multi-device design ([one Home, equal nodes](../MULTI_DEVICE_NETWORK_DESIGN.md),
 [remote execution](remote_execution.md)) answers *which device executes a
@@ -407,7 +409,8 @@ outbound authority. Delegated roles do not receive the execution tool.
 
 Each run reserves one owner- and conversation-bound receipt before sending
 code. It uses a dedicated Google Jupyter kernel and a directory under
-`~/.tofu-colab/` named by the run ID. Google kernels on the same runtime
+`/content/tofu-runs/` named by the run ID. Existing receipts still resolve
+under `~/.tofu-colab/`. Google kernels on the same runtime
 share the runtime filesystem. The remote wrapper creates an exclusive
 receipt before entering the supplied Python and records terminal status with
 an atomic rename. Colab runs the supplied Python in its hosted kernel.
@@ -420,16 +423,41 @@ Confirmed executions attempt to close their dedicated kernel. A run whose
 state is still unknown can retain its kernel until its next receipt check.
 
 The storage record holds one identity, source digest, and settlement per
-run. The resident lost-reply fixture used 417 JSON bytes for its
-metadata-only settled run. Settled calls retain the provider's text result and truncation indicator
-when delivered. Reconciliation after a lost result retains only terminal
-metadata. The remote directory contains one receipt and the outputs the
-user's code writes. File transfer between Home and Colab still requires its
-own data path.
+run. The resident lost-reply fixture used 437 JSON bytes for its
+metadata-only settled run. Settled calls retain delivered text output,
+truncation information, and each uploaded input's path, byte count, and
+SHA-256. Reconciliation after a lost result retains terminal metadata.
+
+### Home and Colab file transfers
+
+In chat, ask to run with a file from the current Home project or ask to copy
+one output back. For execution, `inputs` pairs each Home-relative `path`
+with an optional Colab-relative `name`. To fetch a file, call the same tool
+with `run_id` and `download` containing the run-relative `path` and
+Home-relative `to`. The resident uses the conversation's selected Home
+project or managed workspace and respects its read-only paths for downloads.
+
+The owner-bound MCP host obtains the selected runtime's short-lived proxy
+credential through the Google runtime API. The shared outbound authority
+sends the file bytes directly to that runtime. The model sees file receipts.
+The Colab kernel checks the uploaded files' SHA-256 before user code starts.
+Home downloads stream to an adjacent private temporary file and publish
+atomically after length and SHA-256 verification. Retrying the same download
+can acknowledge an existing identical file. Different files at the destination
+stay in place. A hidden or legacy Colab output may use a per-transfer snapshot
+that the MCP host removes after the attempt. Abrupt host termination may leave
+temporary files until they are removed or the Colab runtime expires; run files
+and downloaded files have the usual workspace lifetimes.
+
+Putting base64 in tool arguments was rejected because it would put user file
+bytes in chat history and incur model token costs. Replaying an ambiguous
+chunk append was also rejected. A confirmed upload failure settles the run
+before user code, and a new Turn can start a fresh run after the input is fixed.
 
 [Colab runtime API](https://developers.google.com/colab/api/reference/rest),
 [Google web OAuth](https://developers.google.com/identity/protocols/oauth2/web-server)
-and [Colab MCP execution](https://developers.google.com/colab/api/reference/mcp/tools_list/execute_code)
+[Colab MCP execution](https://developers.google.com/colab/api/reference/mcp/tools_list/execute_code)
+and [Colab runtime file access](https://developers.google.com/colab/api/reference/mcp/tools_list/get_runtime)
 define the provider boundary.
 
 ## Verification and limits
@@ -439,6 +467,7 @@ cargo test --locked --offline -p tofu-resource-fabric
 cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.toml --test native_routes_wave7
 cargo check --locked --offline --manifest-path packages/tofu-execution-host/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-core-rs/Cargo.toml --test engine_resident_serve resident_colab_execution
+cargo test --locked --offline --manifest-path packages/tofu-mcp/Cargo.toml --lib managed_colab
 npm run test:unit -- frontend/src/features/devices
 npm run typecheck:modules
 ```

@@ -468,7 +468,11 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         if self.permits_resource_tools(task) {
             tools = tools.with_resource_tools();
             if let Some(host) = self.colab_host(task) {
-                tools = tools.with_resource_execution(self.config.data_root.join("config"), host);
+                tools = tools.with_resource_execution(
+                    self.config.data_root.join("config"),
+                    host,
+                    task.context.as_object(),
+                );
             }
         }
         if let Some(client) = &self.config.storage_client {

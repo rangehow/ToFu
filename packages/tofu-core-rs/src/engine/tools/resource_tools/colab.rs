@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tofu_resource_fabric::{
@@ -22,7 +22,10 @@ use tofu_resource_fabric::{
         Authorization, Body, GrantTokens, OAuthClient, Tokens, AUTHORIZATION_NAMESPACE,
         SECRET_PURPOSE,
     },
-    colab_execution::{valid_run_id, Run, RunResult, Terminal, NAMESPACE},
+    colab_execution::{
+        file_path, normalize_inputs, remote_file_path, valid_run_id, DownloadFile, FileReceipt,
+        InputFile, Run, RunResult, Terminal, NAMESPACE,
+    },
 };
 
 fn before(reason: &str) -> ToolRun {
@@ -41,13 +44,16 @@ fn result(run: &Run) -> ToolRun {
     let Some(result) = &run.result else {
         return unknown(&run.id);
     };
+    let mut output = json!({
+        "run_id":run.id, "runtime":run.runtime,
+        "state":result.state, "output_available":result.output.is_some(),
+        "output":result.output, "kernel_closed":result.kernel_closed,
+    });
+    if !result.inputs.is_empty() {
+        output["inputs"] = json!(result.inputs);
+    }
     ToolRun::Finished {
-        output: json!({
-            "run_id":run.id, "runtime":run.runtime,
-            "state":result.state, "output_available":result.output.is_some(),
-            "output":result.output, "kernel_closed":result.kernel_closed,
-        })
-        .to_string(),
+        output: output.to_string(),
         is_error: result.state == Terminal::Failed,
     }
 }
@@ -211,6 +217,14 @@ fn allocation(ctx: &StorageToolContext<'_>, id: &str) -> Result<(String, String)
     Ok((grant_id, runtime.name))
 }
 
+enum Work<'a> {
+    Probe,
+    Start {
+        source: &'a str,
+        files: Option<(&'a str, &'a [InputFile])>,
+    },
+}
+
 fn call(
     ctx: &StorageToolContext<'_>,
     host: &McpHostClient,
@@ -218,14 +232,21 @@ fn call(
     mut run: Run,
     version: i64,
     bearer: &str,
-    source: Option<&str>,
+    work: Work<'_>,
 ) -> ToolRun {
-    let request = json!({
-        "owner_user_id":ctx.owner_user_id,"bearer":bearer,"runtime":run.runtime,
-        "session_id":run.session_id(),"execution_id":run.execution_id(),
-        "probe":source.is_none(),
-        "source":source.map_or_else(|| run.probe(), |source| run.cell(source)),
+    let (source, files, probe) = match work {
+        Work::Probe => (run.probe(), None, true),
+        Work::Start { source, files } => (run.cell(source), files, false),
+    };
+    let mut request = json!({
+        "owner_user_id":ctx.owner_user_id, "bearer":bearer, "runtime":run.runtime,
+        "session_id":run.session_id(), "execution_id":run.execution_id(), "probe":probe,
+        "source":source,
     });
+    if let Some((workspace, inputs)) = files {
+        request["workspace"] = json!(workspace);
+        request["inputs"] = json!(inputs);
+    }
     let reply = host.request("native_colab_cell", request, Some(cancel));
     let Ok(reply) = reply else {
         return unknown(&run.id);
@@ -260,24 +281,176 @@ fn status(
         Ok(token) => token,
         Err(error) => return before(error),
     };
-    call(ctx, host, cancel, run, version, &token, None)
+    call(ctx, host, cancel, run, version, &token, Work::Probe)
+}
+
+pub(super) struct HomeWorkspace {
+    root: Option<PathBuf>,
+    read_only: Vec<PathBuf>,
+}
+
+impl HomeWorkspace {
+    pub(super) fn from_turn(
+        config: Option<&serde_json::Map<String, Value>>,
+        fallback: &Path,
+    ) -> Self {
+        let remote = config
+            .and_then(|config| config.get("project_remote"))
+            .is_some_and(|value| {
+                !matches!(value, Value::Null | Value::Bool(false)) && value.as_str() != Some("")
+            });
+        let root = (!remote).then(|| {
+            config
+                .and_then(|config| config.get("projectPath"))
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| fallback.to_owned())
+        });
+        let read_only = config
+            .and_then(|config| config.get("readOnlyPaths"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(PathBuf::from)
+            .collect();
+        Self { root, read_only }
+    }
+
+    fn resolve(
+        &self,
+        config_dir: &Path,
+        files: impl IntoIterator<Item = impl AsRef<Path>>,
+        write: bool,
+    ) -> Result<String, &'static str> {
+        let error = "Select a Home project workspace in this conversation to transfer Colab files.";
+        let workspace = self
+            .root
+            .as_ref()
+            .ok_or(error)?
+            .canonicalize()
+            .map_err(|_| error)?;
+        let config = config_dir.canonicalize().map_err(|_| error)?;
+        let data = config_dir
+            .parent()
+            .ok_or(error)?
+            .canonicalize()
+            .map_err(|_| error)?;
+        if !workspace.is_dir()
+            || workspace.parent().is_none()
+            || workspace == data
+            || workspace.starts_with(&config)
+        {
+            return Err(error);
+        }
+        let read_only: Vec<_> = if write {
+            self.read_only
+                .iter()
+                .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for file in files {
+            let path = workspace.join(file);
+            if path.starts_with(&config)
+                || (data.starts_with(&workspace) && path.starts_with(&data))
+            {
+                return Err("Colab file transfers cannot access Tofu server storage.");
+            }
+            if read_only.iter().any(|root| path.starts_with(root)) {
+                return Err("The selected Home destination is read-only in this conversation.");
+            }
+        }
+        workspace.into_os_string().into_string().map_err(|_| error)
+    }
+}
+
+fn download(
+    ctx: &StorageToolContext<'_>,
+    host: &McpHostClient,
+    config_dir: &Path,
+    workspace: &HomeWorkspace,
+    id: &str,
+    value: Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    let Ok(mut file) = serde_json::from_value::<DownloadFile>(value) else {
+        return before("Supply download.path inside the Colab run and download.to inside Home.");
+    };
+    file.path = match remote_file_path(&file.path) {
+        Ok(path) => path,
+        Err(error) => return before(&error),
+    };
+    file.to = match file_path(&file.to) {
+        Ok(path) => path,
+        Err(error) => return before(&error),
+    };
+    let workspace = match workspace.resolve(config_dir, [&file.to], true) {
+        Ok(workspace) => workspace,
+        Err(error) => return before(error),
+    };
+    let run = match open_run(ctx, id) {
+        Ok(Some((run, _))) => run,
+        Ok(None) => return before("No Colab run with that ID was found for this conversation."),
+        Err(error) => return before(error),
+    };
+    let bearer = match active_token(ctx, host, config_dir, &run.grant_id, cancel) {
+        Ok(bearer) => bearer,
+        Err(error) => return before(error),
+    };
+    let request = json!({
+        "owner_user_id":ctx.owner_user_id, "bearer":bearer, "runtime":run.runtime,
+        "run_id":run.id, "shared_files":run.shared_files, "workspace":workspace, "download":file,
+    });
+    match host.request("native_colab_download", request, Some(cancel)) {
+        Ok(reply) if reply["run_id"] == id
+            && serde_json::from_value::<FileReceipt>(reply["file"].clone())
+                .is_ok_and(|receipt| receipt.path == file.to) =>
+        {
+            ToolRun::Finished { output: reply.to_string(), is_error:false }
+        }
+        Err(error) if matches!(error.kind.as_str(), "invalid" | "error") => ToolRun::Finished {
+            output: error.message,
+            is_error: true,
+        },
+        _ => ToolRun::LostAfterEntry {
+            detail: format!("The Home copy for Colab run {id} is unconfirmed. Repeat the download with the same paths to verify it."),
+        },
+    }
 }
 
 pub(in crate::engine::tools) fn execute(
     ctx: &StorageToolContext<'_>,
     host: &McpHostClient,
     config_dir: &Path,
+    workspace: &HomeWorkspace,
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
     if let Err(result) = ctx.verify_owner() {
         return result;
     }
-    if let Some(id) = args["run_id"].as_str() {
-        if !valid_run_id(id) || args.get("code").is_some() || args.get("allocation_id").is_some() {
-            return before("Supply only a valid run_id when checking a Colab receipt.");
+    if args.get("run_id").is_some() {
+        let Some(id) = args["run_id"].as_str().filter(|id| valid_run_id(id)) else {
+            return before("Supply a valid Colab run_id.");
+        };
+        if ["code", "allocation_id", "inputs"]
+            .iter()
+            .any(|key| args.get(key).is_some())
+        {
+            return before(
+                "Supply run_id to check a receipt. Add only download to fetch an output.",
+            );
         }
-        return status(ctx, host, config_dir, cancel, id);
+        return match args.get("download") {
+            Some(file) => download(ctx, host, config_dir, workspace, id, file.clone(), cancel),
+            None => status(ctx, host, config_dir, cancel, id),
+        };
+    }
+    if args.get("download").is_some() {
+        return before("Downloading a Colab output requires its run_id.");
     }
     let Some(allocation_id) = args["allocation_id"]
         .as_str()
@@ -288,16 +461,37 @@ pub(in crate::engine::tools) fn execute(
     let Some(code) = args["code"].as_str().filter(|code| !code.trim().is_empty()) else {
         return before("Python source is required to start a Colab run.");
     };
+    let inputs = match args.get("inputs") {
+        Some(inputs) => match normalize_inputs(inputs.clone()) {
+            Ok(inputs) => inputs,
+            Err(error) => return before(&error),
+        },
+        None => Vec::new(),
+    };
+    let workspace = if inputs.is_empty() {
+        None
+    } else {
+        match transfer_workspace(workspace, config_dir) {
+            Ok(workspace) => Some(workspace),
+            Err(error) => return before(error),
+        }
+    };
     let code_sha256 = format!("{:x}", Sha256::digest(code.as_bytes()));
     // A model retry can carry a fresh tool-call ID. Within one task the
     // same allocation and source still refer to the same execution.
-    let identity = json!([
+    let mut identity = json!([
         ctx.owner_user_id,
         ctx.conversation_id,
         ctx.task_id,
         allocation_id,
         code_sha256
     ]);
+    if !inputs.is_empty() {
+        identity
+            .as_array_mut()
+            .expect("run identity array")
+            .push(json!(inputs));
+    }
     let digest = format!("{:x}", Sha256::digest(identity.to_string()));
     let id = format!("crun-{}", &digest[..32]);
     match open_run(ctx, &id) {
@@ -330,6 +524,7 @@ pub(in crate::engine::tools) fn execute(
         grant_id,
         runtime,
         code_sha256,
+        shared_files: true,
         result: None,
     };
     // Do not use a replayable command ID for this claim. A duplicate CAS
@@ -339,5 +534,16 @@ pub(in crate::engine::tools) fn execute(
         Ok(version) => version,
         Err(_) => return unknown(&run.id),
     };
-    call(ctx, host, cancel, run, version, &token, Some(code))
+    call(
+        ctx,
+        host,
+        cancel,
+        run,
+        version,
+        &token,
+        Work::Start {
+            source: code,
+            files: workspace.as_deref().map(|path| (path, inputs.as_slice())),
+        },
+    )
 }

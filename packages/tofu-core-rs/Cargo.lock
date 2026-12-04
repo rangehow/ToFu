@@ -2477,6 +2477,7 @@ name = "tofu-mcp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "futures",
  "getrandom 0.4.3",
  "http",
@@ -2485,6 +2486,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rmcp",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2492,6 +2494,7 @@ dependencies = [
  "tofu-channels-router",
  "tofu-core-lib",
  "tofu-core-rs",
+ "tofu-resource-fabric",
  "tofu-search-native",
  "tofu-storage-client",
  "tofu-turn-lifecycle",

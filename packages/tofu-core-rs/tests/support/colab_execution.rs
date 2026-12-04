@@ -7,6 +7,9 @@ fn resident_colab_execution_reconciles_a_lost_reply_without_replaying_code() {
 
     let root = unique_test_dir("colab-execution");
     let data = root.join("data");
+    let workspace = root.join("project");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("sample.csv"), "fixture-file-bytes").unwrap();
     let config = data.join("config");
     fs::create_dir_all(&config).unwrap();
     let key = URL_SAFE.encode([7u8; 32]);
@@ -33,12 +36,18 @@ while IFS= read -r line; do
       printf r >> "$4/requests"
       printf '{"id":%s,"result":{"access_token":"fresh-fixture-bearer","refresh_token":"rotated-refresh","expires_in":3600,"token_type":"Bearer"}}\n' "$id";;
     *'"method":"native_colab_cell"'*'"bearer":"fresh-fixture-bearer"'*'"runtime":"runtimes/assigned"'*'"probe":false'*)
+      case "$line" in *'"workspace":'*'/project"'*'"inputs":[{"path":"sample.csv","name":"input.csv"}]'*) ;; *) exit 7;; esac
+      case "$line" in *'fixture-file-bytes'*) exit 7;; esac
       printf e >> "$4/requests"
       printf '{"id":%s,"error":{"kind":"unavailable","message":"fixture lost response"}}\n' "$id";;
     *'"method":"native_colab_cell"'*'"bearer":"fresh-fixture-bearer"'*'"runtime":"runtimes/assigned"'*'"probe":true'*)
-      case "$line" in *'print(2+2)'*) exit 8;; esac
+      case "$line" in *'print(2+2)'*|*'"inputs":'*) exit 8;; esac
       printf p >> "$4/requests"
       printf '{"id":%s,"result":{"state":"succeeded","output":null,"kernel_closed":true}}\n' "$id";;
+    *'"method":"native_colab_download"'*'"bearer":"fresh-fixture-bearer"'*'"run_id":"crun-'*'"shared_files":true'*'"workspace":'*'/project"'*'"download":{"path":"report.bin","to":"results/report.bin"}'*)
+      run=$(printf '%s' "$line" | sed -n 's/.*"run_id":"\(crun-[0-9a-f]*\)".*/\1/p')
+      printf d >> "$4/requests"
+      printf '{"id":%s,"result":{"run_id":"%s","file":{"path":"results/report.bin","bytes":5,"sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}}}\n' "$id" "$run";;
     *) printf '{"id":%s,"result":null}\n' "$id";;
   esac
 done
@@ -89,10 +98,9 @@ done
     }
 
     let provider_client = db.client();
-    let recovery_turn = Arc::new(AtomicBool::new(false));
-    let provider_recovery = Arc::clone(&recovery_turn);
-    let execute_sent = AtomicBool::new(false);
-    let probe_sent = AtomicBool::new(false);
+    let stage = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let provider_stage = Arc::clone(&stage);
+    let sent = std::array::from_fn::<_, 3, _>(|_| AtomicBool::new(false));
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
         assert!(request["tools"]
@@ -101,36 +109,36 @@ done
             .iter()
             .any(|spec| spec["function"]["name"] == "resource_execute"));
         assert!(!request.to_string().contains("fixture-bearer"));
-        let reconcile = provider_recovery.load(Ordering::SeqCst);
-        let already_sent = if reconcile {
-            &probe_sent
-        } else {
-            &execute_sent
-        };
-        let response = if already_sent.swap(true, Ordering::SeqCst) {
+        assert!(!request.to_string().contains("fixture-file-bytes"));
+        let stage = provider_stage.load(Ordering::SeqCst);
+        let response = if sent[stage].swap(true, Ordering::SeqCst) {
+            if stage == 2 {
+                assert!(request.to_string().contains("results/report.bin"));
+            }
             format!(
                 "{}{}",
                 sse_text("Checked the Colab receipt."),
                 sse_finish("stop")
             )
         } else {
-            let arguments = if reconcile {
+            let arguments = if stage != 0 {
                 let stored = provider_client.query("record.list",json!({
                     "namespace":colab_execution::NAMESPACE,"prefix":format!("{OWNER_ID}:"),"user_id":OWNER_ID,"limit":10,
                 }).as_object(),None,None).unwrap();
-                json!({"run_id":stored[0]["value"]["id"]})
+                let mut arguments = json!({"run_id":stored[0]["value"]["id"]});
+                if stage == 2 {
+                    arguments["download"] = json!({"path":"report.bin","to":"results/report.bin"});
+                }
+                arguments
             } else {
-                json!({"allocation_id":allocation,"code":"print(2+2)"})
+                json!({"allocation_id":allocation,"code":"print(2+2)",
+                    "inputs":[{"path":"sample.csv","name":"input.csv"}]})
             };
             format!(
                 "{}{}",
                 sse_tool_call_at(
                     0,
-                    if reconcile {
-                        "probe-colab"
-                    } else {
-                        "start-colab"
-                    },
+                    ["start-colab", "probe-colab", "download-colab"][stage],
                     "resource_execute",
                     &arguments.to_string()
                 ),
@@ -168,12 +176,13 @@ done
             stderr_path: log.clone(),
         }
     };
+    let config_for_turn = json!({"model":"gpt-4.1","projectPath":workspace});
     let child = spawn();
     let (_, _, first) = enqueue_turn(
         &client,
         conversation,
         "Run the approved Colab allocation.",
-        json!({"model":"gpt-4.1"}),
+        config_for_turn.clone(),
         "colab-run",
     );
     let terminal = |task: &str| {
@@ -190,12 +199,12 @@ done
     assert_eq!(fs::read(config.join("requests")).unwrap(), b"re");
     child.terminate_and_expect_clean_exit();
     let child = spawn();
-    recovery_turn.store(true, Ordering::SeqCst);
+    stage.store(1, Ordering::SeqCst);
     let (_, _, second) = enqueue_turn(
         &client,
         conversation,
         "Check the receipt.",
-        json!({"model":"gpt-4.1"}),
+        config_for_turn.clone(),
         "colab-check",
     );
     assert_eq!(terminal(&second)["status"], "succeeded");
@@ -212,6 +221,16 @@ done
         "Colab metadata-only run record: {} JSON bytes",
         runs[0]["value"].to_string().len()
     );
+    stage.store(2, Ordering::SeqCst);
+    let (_, _, third) = enqueue_turn(
+        &client,
+        conversation,
+        "Copy the run output into the project.",
+        config_for_turn,
+        "colab-download",
+    );
+    assert_eq!(terminal(&third)["status"], "succeeded");
+    assert_eq!(fs::read(config.join("requests")).unwrap(), b"repd");
     child.terminate_and_expect_clean_exit();
     drop(provider);
     db.shutdown();

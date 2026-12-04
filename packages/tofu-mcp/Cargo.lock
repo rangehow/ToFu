@@ -1677,6 +1677,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+]
+
+[[package]]
 name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1972,6 +1983,7 @@ dependencies = [
  "tofu-core-lib",
  "tofu-db",
  "tofu-storage-client",
+ "tofu-turn-lifecycle",
  "tokio",
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
@@ -1989,6 +2001,20 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tofu-db",
+ "uuid",
+]
+
+[[package]]
+name = "tofu-turn-lifecycle"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
  "uuid",
 ]
 

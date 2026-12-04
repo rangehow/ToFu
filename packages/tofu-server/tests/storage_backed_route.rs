@@ -830,6 +830,57 @@ fn conversation_stop_fences_a_send_that_has_no_attempt_yet() {
 }
 
 #[test]
+fn ordinary_browser_send_persists_a_worker_job_through_native_storage() {
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+    let root = scratch("native-browser-send");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1", authority.port, TOKEN.as_bytes(), 1, Some(1),
+    )).unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let server = start_server_in(root, authority.port, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let conversation = "native-browser-conversation";
+    let route = format!("/api/v4/conversations/{conversation}/turns");
+    let submit = |command_id: &str, status: u16| -> Value {
+        let response = request_with_body(
+            server.address, "POST", &route, None,
+            &json!({
+                "commandId":command_id,"inputTurn":null,"actor":"assistant","kind":"reply","laneId":"main",
+                "message":{"text":"Run this native Turn","images":[],"_msgId":command_id,"ctx":{"roots":[]}},
+                "config":{"model":"fixture","modelRef":null,"projectPaths":[],"projectPath":"","autopilot":false},
+                "conversation":{"allowCreate":true,"title":"Native browser fixture","settings":{}}
+            }).to_string(),
+        );
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let accepted = submit("stable-send", 200)["data"].clone();
+    assert_eq!(accepted["conversationId"], conversation);
+    assert_eq!(accepted["submittedTurn"]["projection"]["content"], "Run this native Turn");
+    let task = accepted["attempt"]["taskId"].as_str().unwrap();
+    let attempt = accepted["attempt"]["attemptId"].as_str().unwrap();
+    assert_eq!(task, format!("conversation-attempt:{attempt}"));
+    assert!(!accepted["turn"]["turnId"].as_str().unwrap().is_empty());
+    let replay = submit("stable-send", 200)["data"].clone();
+    assert_eq!(replay["idempotentReplay"], true);
+    assert_eq!(replay["attempt"]["attemptId"], attempt);
+    assert_eq!(replay["attempt"]["taskId"], task);
+    assert_eq!(submit("competing-send", 409)["code"], "turn_in_progress");
+    let query = json!({"user_id":1,"task_id":task});
+    let job = client.query("worker_job.get", query.as_object(), None).unwrap();
+    assert_eq!(job["status"], "queued");
+    assert_eq!(job["payload"]["attemptId"], attempt);
+    assert_eq!(job["payload"]["principal"]["owner_user_id"], 1);
+    assert_eq!(job["payload"]["principal"]["tenant_id"], "1");
+}
+
+#[test]
 fn motion_creation_publishes_and_serves_an_owned_film() {
     use std::os::unix::fs::PermissionsExt;
     let authority = fake_authority();

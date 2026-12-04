@@ -244,6 +244,42 @@ fn verify_reads(root: PathBuf, owner: Value, foreign: Value) {
         let expected = raw_fixture(artifact);
         assert_eq!(body, expected);
 
+        let download_path = format!("/api/artifacts/{artifact}/download");
+        let download = read(&download_path);
+        let (headers, body) = download.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{download}");
+        assert_eq!(body, expected);
+        assert!(headers.contains("cache-control: private, no-store"));
+        assert!(headers.contains("x-content-type-options: nosniff"));
+        assert!(headers.contains("default-src 'none'; sandbox"));
+        assert!(!headers.contains("warning:"));
+        if fixture_format(artifact) == "html" {
+            assert!(headers.contains("content-type: text/plain"));
+            assert!(headers.contains(&format!("attachment; filename=\"{artifact}.txt\"")));
+            let interactive = read(&format!("{download_path}?interactive=1"));
+            let (headers, body) = interactive.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("HTTP/1.1 200 "), "{interactive}");
+            assert!(headers.contains("content-type: text/html"));
+            assert!(headers.contains(&format!("attachment; filename=\"{artifact}\"")));
+            assert!(headers.contains("warning: 299 tofu "));
+            assert_eq!(body, expected);
+            let inert = read(&format!("{download_path}?interactive=true"));
+            assert!(inert.contains("content-type: text/plain"));
+            assert!(!inert.contains("warning:"));
+        } else {
+            assert!(headers.contains("content-type: text/markdown"));
+            assert!(headers.contains(&format!("attachment; filename=\"{artifact}\"")));
+        }
+        let head_download = request_with_token(address, "HEAD", &download_path, token);
+        let (headers, body) = head_download.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{head_download}");
+        assert!(headers.contains(&format!("content-length: {}", expected.len())));
+        assert!(body.is_empty());
+        json_response(
+            &read(&format!("/api/artifacts/{foreign_artifact}/download")),
+            404,
+        );
+
         let head = request_with_token(
             address,
             "HEAD",
@@ -354,7 +390,7 @@ fn sqlite_artifact_claim_survives_turn_removal_and_rejects_reused_conversations(
     assert_ne!(original, replacement, "dedup crossed artifact owners");
     let replacement_uri = format!("{ARTIFACTS}/{replacement}");
     json_response(&read_foreign(&previous_uri), 404);
-    for action in ["raw", "view"] {
+    for action in ["raw", "view", "download"] {
         json_response(
             &read_foreign(&format!("/api/artifacts/{original}/{action}")),
             404,
@@ -441,7 +477,7 @@ fn artifact_text_delivery_requires_an_active_conversation_and_inline_text() {
         "published-file-artifact",
         "published-asset-artifact",
     ] {
-        for action in ["raw", "view"] {
+        for action in ["raw", "view", "download"] {
             json_response(
                 &get(server.address, &format!("/api/artifacts/{id}/{action}")),
                 404,
@@ -455,4 +491,21 @@ fn artifact_text_delivery_requires_an_active_conversation_and_inline_text() {
     assert!(view.contains("<svg xmlns="));
     assert!(view.contains("<title>Preview</title>"));
     assert!(!view.contains("ignored SVG script"));
+    let download = get(
+        server.address,
+        "/api/artifacts/inline-svg-artifact/download",
+    );
+    let (headers, body) = download.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 "), "{download}");
+    assert!(headers.contains("content-type: text/plain"));
+    assert!(headers.contains("attachment; filename=\"SVG Preview.txt\""));
+    assert!(body.contains("ignored SVG script"));
+    let interactive = get(
+        server.address,
+        "/api/artifacts/inline-svg-artifact/download?interactive=1",
+    );
+    let (headers, original) = interactive.split_once("\r\n\r\n").unwrap();
+    assert!(headers.contains("content-type: image/svg+xml"));
+    assert!(headers.contains("warning: 299 tofu "));
+    assert_eq!(original, body);
 }

@@ -1104,6 +1104,12 @@ remain retained when their rubric is malformed or the evaluation needs revision.
 Both storage selections serve the published index through the default Research
 records list. SQLite scopes the prefix and any cursor to the configured owner.
 
+The same owner-scoped paper library reads on SQLite serve the browser shelf,
+reader and bounded Survey input batches. The batch projection returns
+up to the requested number of text characters and records the original parsed
+length.
+The reader omits the retired Babel translation cache.
+
 The resident `produce_research` tool can start a discovery run from three or
 more explicit arXiv seeds already parsed in the caller's paper library. Birth
 atomically writes the run, index, original model budget and harvest job. It

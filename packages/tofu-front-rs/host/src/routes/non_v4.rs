@@ -437,6 +437,7 @@ async fn handle_inline_artifact(
     method: &Method,
     artifact_id: &str,
     action: &str,
+    query: Option<&str>,
     principal: Option<&AuthContext>,
 ) -> Response<BoxBody> {
     let Some(owner_id) = require_owner_id(principal) else {
@@ -487,6 +488,15 @@ async fn handle_inline_artifact(
     let Some(Value::String(mut content)) = row.remove("content") else {
         return missing();
     };
+    if action == "download" {
+        return inline_artifact_download(
+            method,
+            artifact_id,
+            &row,
+            content,
+            query_param(query, "interactive").as_deref() == Some("1"),
+        );
+    }
     let preview = action == "view";
     let mime = if preview {
         let mut state = tofu_core_utils::rpc::RpcState;
@@ -537,6 +547,75 @@ async fn handle_inline_artifact(
     response
         .headers_mut()
         .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+}
+
+fn inline_artifact_download(
+    method: &Method,
+    artifact_id: &str,
+    row: &Map<String, Value>,
+    content: String,
+    interactive: bool,
+) -> Response<BoxBody> {
+    let metadata_unavailable = || {
+        plain_json_error(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Artifact download failed",
+        )
+    };
+    let Ok(metadata) = tofu_core_utils::artifacts::dispatch(
+        &mut tofu_core_utils::rpc::RpcState,
+        "art_download_metadata",
+        &json!({
+            "artifact_id": artifact_id,
+            "format": row.get("format"),
+            "title": row.get("title"),
+            "interactive": interactive,
+        }),
+    ) else {
+        return metadata_unavailable();
+    };
+    let Some(filename) = metadata["filename"].as_str() else {
+        return metadata_unavailable();
+    };
+    let Some(mime) = metadata["mime"]
+        .as_str()
+        .and_then(|mime| HeaderValue::from_str(mime).ok())
+    else {
+        return metadata_unavailable();
+    };
+    let mut response = text_body_response(
+        method,
+        StatusCode::OK,
+        "application/octet-stream",
+        "private, no-store",
+        content.into_bytes(),
+    );
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, mime);
+    headers.insert(
+        CONTENT_DISPOSITION,
+        attachment_content_disposition(filename),
+    );
+    headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    if let Some(warning) = metadata["warning"]
+        .as_str()
+        .filter(|warning| !warning.is_empty())
+    {
+        let Ok(value) = HeaderValue::from_str(&format!("299 tofu \"{warning}\"")) else {
+            return metadata_unavailable();
+        };
+        headers.insert(HeaderName::from_static("warning"), value);
+    }
     response
 }
 
@@ -593,7 +672,7 @@ async fn handle_artifact_non_v4(
             "private, no-store",
             content.into_bytes(),
         ),
-        "download" | "export" => {
+        "export" => {
             let ext = match kind {
                 "html" | "text/html" => "html",
                 "svg" | "image/svg+xml" => "svg",
@@ -810,9 +889,10 @@ pub(crate) async fn handle(
             if let Some((raw_id, action)) = rest.split_once('/') {
                 if !raw_id.is_empty() && matches!(action, "view" | "raw" | "download" | "export") {
                     let id = percent_decode_segment(raw_id).unwrap_or_default();
-                    if matches!(action, "view" | "raw") {
+                    if action != "export" {
                         return Some(
-                            handle_inline_artifact(routes, method, &id, action, principal).await,
+                            handle_inline_artifact(routes, method, &id, action, query, principal)
+                                .await,
                         );
                     }
                     return Some(
@@ -1159,24 +1239,31 @@ pub(crate) async fn handle(
             None
         };
         let now = now_seconds();
-        let (manifest_resync_required, commands) =
-            match super::devices::poll_device(routes, principal, frame, batches, now).await {
-                Ok(value) => value,
-                Err(_) => {
-                    return Some(plain_json_error(
-                        method,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Desktop poll could not be processed",
-                    ));
-                }
-            };
+        let poll = match super::devices::poll_device(routes, principal, frame, batches, now).await {
+            Ok(value) => value,
+            Err(_) => {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Desktop poll could not be processed",
+                ));
+            }
+        };
+        if let (Some(version), Some(fingerprint)) = (negotiated_version, &poll.pending_fingerprint) {
+            return Some(raw_json_response(method, StatusCode::OK, &json!({
+                "protocol_version": version,
+                "server_time": now,
+                "commands": [],
+                "node": {"state": "pending_confirmation", "fingerprint": fingerprint},
+            })));
+        }
         routes.note_desktop_poll();
         if let Some(version) = negotiated_version {
             return Some(raw_json_response(method, StatusCode::OK, &json!({
                 "protocol_version": version,
                 "server_time": now,
-                "commands": commands,
-                "manifest_resync_required": manifest_resync_required,
+                "commands": poll.commands,
+                "manifest_resync_required": poll.manifest_resync_required,
             })));
         }
         let node_id = frame
@@ -1189,7 +1276,7 @@ pub(crate) async fn handle(
             "ok": true,
             "node_id": node_id,
             "commands": [],
-            "manifest_resync_required": manifest_resync_required,
+            "manifest_resync_required": poll.manifest_resync_required,
             "server_time_ms": now_millis(),
         });
         return Some(raw_json_response(method, StatusCode::OK, &reply));

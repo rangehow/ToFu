@@ -28,11 +28,17 @@ The Home poll registers a negotiated v3 node in the command engine only after
 checking its active registry binding and bridge credential. The engine
 identifies the connection by owner, tenant, node and credential. A re-paired
 node cannot replay or settle work claimed under the previous credential.
+While the presented bridge credential is waiting for Home confirmation,
+the v3 poll returns the pending state and that binding's fingerprint with
+an empty command list. The pending poll leaves presence and command state untouched.
 Each poll applies stream frames before final results and takes pending commands
 using the Home's current permission ceiling. Commands carry the original node
 ID on the wire. The legacy flat frame supports presence and manifest updates.
 The HTTP poll body allowance combines the contract's result and stream byte
 budgets with the front door's request allowance for registration and framing.
+The command stream inspector reassembles received frames from the Home
+buffer. A stream keeps its owner and tenant binding through replay expiry,
+including after the command caller has collected the result.
 | Agent permission policy | `lib/desktop_agent/_permissions.py` |
 | Remote project binding | `lib/desktop/remote.py`, `lib/conv_config/` |
 | Cross-node resource inventory, workspace resolution, placement, service topology, version and receipt decisions | `packages/tofu-resource-fabric/`; [resource fabric](resource_fabric.md) |

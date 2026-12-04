@@ -37,7 +37,8 @@ use crate::routes::{
     now_millis, now_seconds, optional_str, parse_json_body, percent_decode_path,
     percent_decode_segment, query_param, random_hex, require_owner_id, serve_conditional_file,
     sha256_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_forbidden,
-    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
+    v4_json_response, v4_json_response_with_headers, v4_not_found, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized,
     NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
@@ -308,21 +309,43 @@ pub(crate) async fn handle(
             }
             handle_desktop_status(routes, method, path, query, headers, principal, request_id).await
         }
-        DevicesRoute::DesktopStream(_cmd_id) => {
+        DevicesRoute::DesktopStream(cmd_id) => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
-            if require_owner_id(principal).is_none() {
+            let Some(owner) = require_owner_id(principal) else {
                 return Some(v4_unauthorized(method, path, request_id));
-            }
-            Some(v4_problem_with_code(
-                method,
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "unknown or expired command stream",
-                path,
-                request_id,
-            ))
+            };
+            let stream =
+                routes
+                    .desktop_commands
+                    .command_stream(owner, &tenant_id_str(principal), &cmd_id);
+            Some(match stream {
+                Ok(stream) if !stream.is_null() => v4_json_response_with_headers(
+                    method,
+                    StatusCode::OK,
+                    &stream,
+                    request_id,
+                    Some("private, no-store"),
+                    &[],
+                ),
+                Ok(_) => v4_problem_with_code(
+                    method,
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "unknown or expired command stream",
+                    path,
+                    request_id,
+                ),
+                Err(_) => v4_problem_with_code(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "desktop_stream_unavailable",
+                    "desktop command stream unavailable",
+                    path,
+                    request_id,
+                ),
+            })
         }
         DevicesRoute::DesktopNode(node_id) => match *method {
             Method::PATCH => {

@@ -5,6 +5,97 @@ use tofu_sql_authority::backend::{Backend, Config};
 use tofu_sql_authority::ops::registry;
 use tofu_sql_authority::payload::Payload;
 
+fn invoke(
+    backend: &Backend,
+    operation: &str,
+    command_id: &str,
+    value: Value,
+) -> Result<Value, tofu_sql_authority::error::StorageError> {
+    use sha2::{Digest, Sha256};
+
+    let digest = hex::encode(Sha256::digest(value.to_string()));
+    let spec = &registry()[operation];
+    let payload = value.as_object().unwrap();
+    backend
+        .command(
+            operation,
+            &digest,
+            Some(command_id),
+            &|session| {
+                let result = (spec.handler)(session, payload)?;
+                match spec.after {
+                    Some(after) => after(session, operation, payload, result),
+                    None => Ok(result),
+                }
+            },
+            Instant::now() + Duration::from_secs(10),
+            spec.receipt_required,
+            spec.transaction_timeout_s,
+        )
+        .map(|mut result| if result["_storageCommitContract"].is_string() { result["value"].take() } else { result })
+}
+
+#[test]
+fn stopped_sql_turn_birth_returns_the_abort_receipt_without_sync_or_worker_writes() {
+    use sha2::{Digest, Sha256};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let directory = tempfile::tempdir().unwrap();
+    let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();
+    let conversation = "stop-before-sql-birth";
+    let cutoff = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let key = format!("11:{:x}", Sha256::digest(conversation));
+    let fence = invoke(
+        &backend,
+        "record.put",
+        "stop-fence",
+        json!({
+            "user_id":11,"namespace":"conversation.pending_abort.v1","key":key,
+            "expected_version":0,
+            "value":{"owner":11,"conversationId":conversation,"occurredAt":cutoff as f64 / 1000.0},
+        }),
+    )
+    .unwrap();
+    assert_eq!(fence["version"], 1);
+    let send = |command: &str, ingress_ms| {
+        invoke(
+            &backend,
+            "turn.create_pair",
+            command,
+            json!({
+                "conversation_id":conversation,"user_id":11,"command_id":command,
+                "input_projection":{"content":"Test a stopped send"},
+                "conversation_defaults":{"allowCreate":true},
+                "dispatch_mode":"conversation_executor","dispatch_worker":true,
+                "config":{"_dispatchRequestStartedAtMs":ingress_ms,"model":"fixture"},
+            }),
+        )
+    };
+    assert_eq!(send("old", cutoff - 1).unwrap(), json!({"aborted":true}));
+    let absent =
+        backend
+            .query(
+                |session| {
+                    assert!(session.fetch_one("SELECT task_id FROM storage_worker_jobs", &[])?.is_none());
+                    assert!(session.fetch_one(
+                "SELECT sync_sequence FROM storage_conversation_changes WHERE conversation_id=? AND user_id=?",
+                &tofu_sql_authority::params![conversation, 11i64],
+            )?.is_none());
+                    (registry()["conversation.get"].handler)(
+                        session,
+                        json!({"conv_id":conversation,"user_id":11}).as_object().unwrap(),
+                    )
+                },
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap();
+    assert!(absent.is_null(), "{absent}");
+    let new = send("new", cutoff + 1).unwrap();
+    assert_eq!(new["attempt"]["commandId"], "new");
+    assert!(new["attempt"]["taskId"].is_string());
+    backend.close();
+}
+
 #[test]
 fn worker_dispatch_and_turn_birth_commit_or_roll_back_together() {
     let directory = tempfile::tempdir().unwrap();

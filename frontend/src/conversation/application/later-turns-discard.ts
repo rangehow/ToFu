@@ -22,6 +22,7 @@ export type LaterTurnsRefusalKind = 'later_turns_unacknowledged' | 'later_turns_
 export interface LaterTurnsRefusal {
   readonly kind: LaterTurnsRefusalKind;
   readonly closure: LaterTurnsClosure;
+  readonly reviewRevision?: number;
 }
 
 export interface LaterTurnsChoiceOption {
@@ -58,7 +59,10 @@ export function laterTurnsRefusal(error: unknown): LaterTurnsRefusal | null {
     const closure = assertConversationSyncSchema<LaterTurnsClosure>(
       'LaterTurnsClosure', body.laterTurns);
     if (closure.count !== closure.turnIds.length) return null;
-    return { kind, closure };
+    const revision = body.laterTurnsReviewRevision;
+    return typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 0
+      ? { kind, closure, reviewRevision: revision }
+      : { kind, closure };
   } catch {
     return null;
   }
@@ -116,10 +120,11 @@ export async function reviewLaterTurnsDiscard(
 
 /** A distinct, bounded command identity for each acknowledged closure. */
 export function laterTurnsDiscardCommandId(
-  baseCommandId: string, turnIds: readonly string[],
+  baseCommandId: string, turnIds: readonly string[], reviewRevision?: number,
 ): string {
   let hash = 0x811c9dc5;
-  for (const char of [...turnIds].sort().join('\n')) {
+  const identity = [...turnIds].sort().join('\n');
+  for (const char of reviewRevision === undefined ? identity : `${reviewRevision}\n${identity}`) {
     hash = Math.imul(hash ^ char.charCodeAt(0), 0x01000193) >>> 0;
   }
   return `${baseCommandId}:discard-${turnIds.length}-${hash.toString(16).padStart(8, '0')}`;

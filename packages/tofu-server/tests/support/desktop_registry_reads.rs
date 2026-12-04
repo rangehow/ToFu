@@ -678,11 +678,22 @@ fn adapter_stop_leaves_neighbor_routing_and_clears_its_catalog_in_sqlite() {
         ),
         200,
     );
+    for reference in ["retired-secret", "shared-secret"] {
+        sidecar.seed("model_routing.secret.put", json!({
+            "owner_user_id":1,"tenant_id":"","secret_reference":reference,
+            "ciphertext":"opaque-test-fixture","updated_at":1.0,
+        }), reference);
+    }
     let revision = sidecar.seed("model_routing.commit", json!({
         "owner_user_id":1,"tenant_id":"","expected_revision":0,"updated_at":1.0,
         "document":{
             "contract_version":"tofu.model-routing/v2","revision":1,
-            "creators":[],"models":[],"offerings":[],"deployments":[],"credentials":[],
+            "creators":[],"models":[],"offerings":[],"deployments":[],
+                    "credentials":[
+                        {"credential_id":"retired","provider_access_id":"adapter-a","secret_reference":"retired-secret"},
+                        {"credential_id":"also-shared","provider_access_id":"adapter-a","secret_reference":"shared-secret"},
+                        {"credential_id":"neighbor","provider_access_id":"adapter-b","secret_reference":"shared-secret"}
+                    ],
             "providers":[{"provider_id":"adapter_adapter-","name":"Adapter","scope":"owner","brand":"adapter"}],
             "provider_accesses":[
                 {"provider_id":"adapter_adapter-","provider_access_id":"adapter-a","enabled":true},
@@ -762,6 +773,11 @@ fn adapter_stop_leaves_neighbor_routing_and_clears_its_catalog_in_sqlite() {
         after["document"]["connections"][0]["adapter"]["agent_id"],
         "adapter-neighbor"
     );
+    let secret = |reference| sidecar.query_fixture("model_routing.secret.get", json!({
+        "owner_user_id":1,"tenant_id":"","secret_reference":reference,
+    }));
+    assert!(secret("retired-secret").is_null());
+    assert_eq!(secret("shared-secret")["secret_reference"], "shared-secret");
 }
 
 fn verify_paired_revocation(

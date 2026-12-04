@@ -1439,6 +1439,11 @@ pub async fn resolve_decision(
         project_path,
         Some(port),
         |snapshot| {
+            if snapshot.decisions.contains_key(&decision_id)
+                && !live_redline_decisions(snapshot, now_ms).iter().any(|card| card.decision_id == decision_id)
+            {
+                return Err(DispatchError::Conflict("The decision is no longer live in this project revision".into()));
+            }
             let decision =
                 resolve_redline_by_owner(&mut snapshot.decisions, &decision_id, &chosen, now_ms)
                     .map_err(|error| {
@@ -1495,6 +1500,9 @@ pub async fn rework_memo(
         project_path,
         port,
         |snapshot| {
+            if !lifecycle_from_state(&snapshot.head_state)?.admits_new_work() {
+                return Err(DispatchError::Conflict("Restore project follow-up before requesting rework".into()));
+            }
             let directive = trigger_optimistic_memo_rework(
                 &mut snapshot.memos,
                 &memo_id,

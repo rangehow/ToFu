@@ -24,6 +24,7 @@ use crate::generated_tofudb_ir::{
 use crate::versioned_document::{self, PutRequest};
 
 pub(crate) mod discovery_publication;
+pub(crate) mod discovery_birth;
 
 const ARTIFACT_LOGICAL_NAMESPACE: &str = "research_artifacts";
 const WORKSPACE_LOGICAL_NAMESPACE: &str = "research_workspaces";

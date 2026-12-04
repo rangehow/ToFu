@@ -4703,6 +4703,125 @@ fn public_starts_and_closes_a_durable_human_gate(sqlite: bool) {
     let gate_id = gate["request_id"].as_str().unwrap();
     assert!(gate_id.starts_with(&format!("dg.{id}.")));
 
+    let stoppable = app.request("POST", tasks, token, Some(launch.clone()), 201);
+    let stop_id = stoppable["data"]["start"]["id"].as_str().unwrap();
+    let stop_route = format!("{tasks}/{stop_id}");
+    let stop = format!("{stop_route}/abort");
+    let stop_events = format!("{stop_route}/events");
+    let pending = app.request("GET", &stop_events, token, None, 200);
+    let pending = pending["data"]["events"].as_array().unwrap();
+    let stopped_gate = pending.last().unwrap()["request_id"].as_str().unwrap();
+    if let Some(sidecar) = &sidecar {
+        let write_schema = |sql| {
+            sidecar
+                .backend
+                .command(
+                    "test.human_gate_stop_fault",
+                    "fixture-only",
+                    None,
+                    &|session| {
+                        session.execute(sql, &[])?;
+                        Ok(Value::Null)
+                    },
+                    Instant::now() + WATCHDOG,
+                    false,
+                    None,
+                )
+                .unwrap();
+        };
+        write_schema(concat!(
+            "CREATE TRIGGER force_human_gate_stop_failure BEFORE INSERT ON orchestration_run_events ",
+            "WHEN NEW.type = 'flow_complete' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure completing human Stop'); END",
+        ));
+        app.request("POST", &stop, token, None, 500);
+        let still_waiting = app.request("GET", &stop_events, token, None, 200);
+        assert_eq!(still_waiting["data"]["status"], "paused");
+        assert_eq!(still_waiting["data"]["events"].as_array().unwrap(), pending);
+        write_schema("DROP TRIGGER force_human_gate_stop_failure");
+    }
+    let stopped = app.request("POST", &stop, token, None, 200);
+    assert_eq!(stopped["data"]["mutation"]["reason"], "accepted");
+    assert_eq!(stopped["data"]["mutation"]["resource_status"], "aborted");
+    assert_eq!(stopped["data"]["mutation"]["resource_terminal"], true);
+    app.request("POST", &stop, token, None, 409);
+    app.request(
+        "POST",
+        "/api/v4/orchestrations/run/human-input",
+        token,
+        Some(json!({"requestId":stopped_gate,"response":"Cannot reopen"})),
+        409,
+    );
+    let stopped = app.request("GET", &stop_events, token, None, 200);
+    let stopped_log = stopped["data"]["events"].as_array().unwrap();
+    assert_eq!(stopped["data"]["status"], "aborted");
+    assert_eq!(stopped_log.len(), 8);
+    assert_eq!(stopped_log[5]["decision_answer"], Value::Null);
+    assert_eq!(stopped_log[6]["type"], "human_resolved");
+    assert_eq!(stopped_log[6]["resolution"], "cancelled");
+    assert_eq!(stopped_log[6]["cancelled_by_owner"], true);
+    assert!(stopped_log[6].get("continuation_expired").is_none());
+    assert_eq!(stopped_log[7]["lifecycle_status"], "aborted");
+
+    let mut approval = launch.clone();
+    approval["definition"]["nodes"][1]["params"]["mode"] = json!("approve");
+    let approve_stop = app.request("POST", tasks, token, Some(approval.clone()), 201);
+    let approve_stop = approve_stop["data"]["start"]["id"].as_str().unwrap();
+    app.request(
+        "POST",
+        &format!("{tasks}/{approve_stop}/abort"),
+        token,
+        None,
+        200,
+    );
+    let cancelled_approval = app.request(
+        "GET",
+        &format!("{tasks}/{approve_stop}/events"),
+        token,
+        None,
+        200,
+    );
+    assert_eq!(
+        cancelled_approval["data"]["events"][6]["cancelled_by_owner"],
+        true
+    );
+    assert_eq!(cancelled_approval["data"]["events"][6]["mode"], "approve");
+    let approval = app.request("POST", tasks, token, Some(approval), 201);
+    let racing_id = approval["data"]["start"]["id"].as_str().unwrap();
+    let racing_stop = format!("{tasks}/{racing_id}/abort");
+    let racing_events = format!("{tasks}/{racing_id}/events");
+    let wait = app.request("GET", &racing_events, token, None, 200);
+    let race_gate = wait["data"]["events"].as_array().unwrap().last().unwrap()["request_id"]
+        .as_str()
+        .unwrap();
+    let stop_won = thread::scope(|scope| {
+        let answer = scope.spawn(|| {
+            app.request_one_of(
+                "POST",
+                "/api/v4/orchestrations/run/human-approve",
+                token,
+                Some(json!({"requestId":race_gate,"approved":true})),
+                &[200, 409],
+            )
+        });
+        let stop = app.request_one_of("POST", &racing_stop, token, None, &[200, 409]);
+        let accepted_stop = stop["data"]["mutation"]["ok"] == true;
+        let accepted_answer = answer.join().unwrap()["data"]["mutation"]["ok"] == true;
+        assert_ne!(accepted_stop, accepted_answer);
+        accepted_stop
+    });
+    let settled = app.request("GET", &racing_events, token, None, 200);
+    assert_eq!(
+        settled["data"]["status"],
+        if stop_won { "aborted" } else { "done" }
+    );
+    let log = settled["data"]["events"].as_array().unwrap();
+    assert_eq!(log.len(), 8);
+    assert_eq!(
+        log[6]["resolution"],
+        if stop_won { "cancelled" } else { "approved" }
+    );
+
     let mut unsupported = launch;
     unsupported["definition"]["nodes"]
         .as_array_mut()
@@ -4725,6 +4844,12 @@ fn public_starts_and_closes_a_durable_human_gate(sqlite: bool) {
         db.write_storage_config(&storage);
     }
     let app = ComposedHttp::start_with_resident(&root, &storage, None);
+    let stopped_after_restart = app.request("GET", &stop_events, token, None, 200);
+    assert_eq!(
+        stopped_after_restart["data"]["events"],
+        stopped["data"]["events"]
+    );
+    app.request("POST", &stop, token, None, 409);
     let after_restart = app.request("GET", &event_route, token, None, 200);
     assert_eq!(
         after_restart["data"]["events"]
@@ -4867,6 +4992,7 @@ fn public_resolves_one_durable_human_gate(sqlite: bool) {
     let input = seed_gate("input-run", "input", false, false, false);
     let reject = seed_gate("reject-run", "approve", false, false, false);
     let expired = seed_gate("expired-run", "approve", false, false, true);
+    seed_gate("expire-with-stop", "approve", false, false, true);
     let detail_expiry = seed_gate("expire-on-detail", "approve", false, false, true);
     seed_gate("expire-on-events", "approve", false, false, true);
     seed_gate("expire-on-list", "approve", false, false, true);
@@ -4993,6 +5119,28 @@ fn public_resolves_one_durable_human_gate(sqlite: bool) {
     resolve(approval_path, &reject, "approved", json!(false), 200);
     resolve(approval_path, &expired, "approved", json!(true), 200);
     let tasks = "/api/v4/orchestrations/tasks";
+    app.request(
+        "POST",
+        &format!("{tasks}/expire-with-stop/abort"),
+        token,
+        None,
+        409,
+    );
+    let expired_stop = app.request(
+        "GET",
+        &format!("{tasks}/expire-with-stop/events"),
+        token,
+        None,
+        200,
+    );
+    assert_eq!(expired_stop["data"]["status"], "aborted");
+    assert_eq!(
+        expired_stop["data"]["events"][6]["continuation_expired"],
+        true
+    );
+    assert!(expired_stop["data"]["events"][6]
+        .get("cancelled_by_owner")
+        .is_none());
     resolve(approval_path, &legacy_expiry, "approved", json!(true), 409);
     let legacy_path = format!("{tasks}/legacy-expiry");
     let legacy = thread::scope(|scope| {

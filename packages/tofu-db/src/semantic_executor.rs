@@ -4196,6 +4196,36 @@ fn compile_record(
                 },
             )
         }
+        "record.put" if matches!(payload.get("expected_version").and_then(Value::as_str),
+            Some(tofu_contracts::research_discovery_birth::BIRTH_PROTOCOL | tofu_contracts::research_discovery_birth::HARVEST_PROTOCOL)) =>
+        {
+            use tofu_contracts::research_discovery_birth::{self as birth, BirthRequest};
+            let logical_key = required_text(&payload, "key", 512)?;
+            let task = tofu_contracts::research_review_dispatch::scoped_task(owner_user_id, logical_key)
+                .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
+            if namespace != tofu_contracts::research_discovery::RUNS
+                || payload.get("user_id").is_some_and(|user| user.as_u64() != Some(owner_user_id))
+                || !task.starts_with("research-")
+            {
+                return Err(SemanticExecutionError::AuthorityScopeMismatch);
+            }
+            let request = if payload["expected_version"] == birth::BIRTH_PROTOCOL {
+                let request: BirthRequest = serde_json::from_value(payload["research_birth"].clone())
+                    .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+                if !birth::valid_request(&request) || birth::task_id(&request) != task {
+                    return Err(SemanticExecutionError::InvalidPayload);
+                }
+                Some(request)
+            } else {
+                None
+            };
+            (
+                vec![TransactionIrStep::ResearchDiscoveryBirth {
+                    task: task.to_owned(), request, updated_at_ms: now_unix_ms, slot: 0,
+                }],
+                TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
+            )
+        }
         "record.put" if payload.get("expected_version").and_then(Value::as_str)
             == Some(tofu_contracts::research_review_dispatch::protocol()) =>
         {

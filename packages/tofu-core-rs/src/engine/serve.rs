@@ -95,6 +95,7 @@ const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_una
 #[path = "serve/orchestration_text_role.rs"]
 mod orchestration_text_role;
 mod research_review;
+mod research_harvest;
 #[path = "serve/project_consultation.rs"]
 mod project_consultation;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
@@ -1388,6 +1389,7 @@ struct ServeContext {
     owner_user_id: u64,
     data_root: PathBuf,
     provider_base_url: Option<String>,
+    research_harvest_available: bool,
     worker_id: String,
     registry: Arc<ActiveTurnRegistry>,
     human_gates: Arc<PendingHumanGateRegistry>,
@@ -2230,6 +2232,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         orchestration_text_role::execute(ctx, &job, task_id, &claim);
         return;
     }
+    if job["taskKind"] == tofu_contracts::research_discovery_birth::HARVEST_JOB {
+        research_harvest::execute(ctx, &job, task_id, &claim);
+        return;
+    }
     if job["taskKind"] == tofu_contracts::research_review_dispatch::JOB_KIND {
         research_review::execute(ctx, &job, task_id, &claim);
         return;
@@ -2583,6 +2589,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     let conversation_input_allowed = ProductionToolPort::permits_conversation_input(Some(&attempt_config));
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
         let mut builtins: HashSet<String> = super::tools::builtin_tool_schemas().into_keys().collect();
+        builtins.insert("produce_research".to_owned());
         builtins.extend(ProductionToolPort::resource_specs().into_iter()
             .chain([ProductionToolPort::resource_execute_spec()])
             .filter_map(|spec| spec["function"]["name"].as_str().map(str::to_owned)));
@@ -2610,6 +2617,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if resource_tools_allowed {
         let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
         if let Some(specs) = specs.as_array_mut() {
+            specs.retain(|tool| tool["function"]["name"] != "produce_research");
+            if ctx.research_harvest_available {
+                specs.push(super::tools::research_discovery::specification());
+            }
             ProductionToolPort::advertise_resources(specs, colab_host.is_some());
         }
     }
@@ -2740,6 +2751,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     .with_pyhost(ctx.pyhost.clone());
     if resource_tools_allowed {
         tools = tools.with_resource_tools();
+        if ctx.research_harvest_available {
+            tools = tools.with_research_discovery(&model);
+        }
         if let Some(host) = colab_host {
             tools = tools.with_resource_execution(colab_config, host, Some(&attempt_config));
         }
@@ -3315,8 +3329,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
     let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
     let mut kinds = vec![CONVERSATION_ATTEMPT_KIND];
-    if authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedWorkerClaims"] == 1 {
+    let research_harvest_available = authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedWorkerClaims"] == 1;
+    if research_harvest_available {
         kinds.push(tofu_contracts::research_review_dispatch::JOB_KIND);
+        kinds.push(tofu_contracts::research_discovery_birth::HARVEST_JOB);
     }
     if can_execute_roles { kinds.push(orchestration_text_role::KIND); }
     if can_execute_chains {
@@ -3554,6 +3570,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         owner_user_id: authority.owner_user_id,
         data_root: config.data_root.clone(),
         provider_base_url: config.provider_base_url.clone(),
+        research_harvest_available,
         worker_id: worker_id.clone(),
         registry: Arc::clone(&registry),
         human_gates: Arc::clone(&handler.human_gates),

@@ -4318,18 +4318,44 @@ impl ComposedHttp {
         self.request_one_of(method, path, token, body, &[status])
     }
 
-    fn request_one_of(&self, method: &str, path: &str, token: &str, body: Option<Value>, statuses: &[u16]) -> Value {
+    fn request_one_of(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+        statuses: &[u16],
+    ) -> Value {
+        self.request_with_auth(
+            method,
+            path,
+            &format!("Authorization: Bearer {token}"),
+            body,
+            statuses,
+        )
+    }
+
+    fn request_with_auth(
+        &self,
+        method: &str,
+        path: &str,
+        auth_header: &str,
+        body: Option<Value>,
+        statuses: &[u16],
+    ) -> Value {
         let body = body.map(|json| json.to_string()).unwrap_or_default();
         let mut socket = TcpStream::connect(self.address).unwrap();
         socket.set_read_timeout(Some(WATCHDOG)).unwrap();
         write!(socket,
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{auth_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             self.address, body.len()
         ).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         assert!(
-            statuses.iter().any(|status| response.starts_with(&format!("HTTP/1.1 {status} "))),
+            statuses
+                .iter()
+                .any(|status| response.starts_with(&format!("HTTP/1.1 {status} "))),
             "{method} {path}: expected {statuses:?}, received {response}"
         );
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
@@ -4341,6 +4367,153 @@ impl Drop for ComposedHttp {
         let _ = self.shutdown.take().unwrap().send(());
         self.server.take().unwrap().join().unwrap();
     }
+}
+
+#[test]
+fn public_desktop_poll_confirms_only_the_bound_pending_node() {
+    let root = unique_test_dir("native-pending-desktop-poll");
+    let storage = root.join("storage.json");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    db.write_storage_config(&storage);
+    let client = db.client();
+    let node_id = "pending-gpu-01";
+    let credential = "matching-desktop-credential";
+    let token = "tofu_live_pending_desktop_fixture";
+    let stale = "tofu_live_stale_desktop_fixture";
+    let foreign = "tofu_live_foreign_desktop_fixture";
+    let admin = "tofu_live_desktop_owner_fixture";
+    for (owner, key, bearer, scopes) in [
+        (OWNER_ID, credential, token, json!(["agents:bridge"])),
+        (
+            OWNER_ID,
+            "old-desktop-credential",
+            stale,
+            json!(["agents:bridge"]),
+        ),
+        (
+            OWNER_ID + 1,
+            "foreign-desktop-credential",
+            foreign,
+            json!(["agents:bridge"]),
+        ),
+        (OWNER_ID, "desktop-owner", admin, json!(["admin"])),
+    ] {
+        client.command("credential.create", json!({
+            "owner_user_id":owner,"tenant_id":"","credential_id":key,"name":key,
+            "prefix":"tofu_live_","scopes":scopes,"rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(bearer)),
+        }).as_object(), Some(key), None).unwrap();
+    }
+    let foreign_credential = client
+        .query(
+            "credential.validate",
+            json!({
+                "secret_hash":format!("{:x}", sha2::Sha256::digest(foreign)),
+                "now":now_unix_ms() as f64 / 1000.0
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(foreign_credential["owner_user_id"], OWNER_ID + 1);
+    let fingerprint_for = |key| {
+        let digest = format!(
+            "{:X}",
+            sha2::Sha256::digest(format!("tofu-node-fingerprint/v1\0{node_id}\0{key}"))
+        );
+        format!("{}-{}", &digest[..4], &digest[4..8])
+    };
+    let fingerprint = fingerprint_for(credential);
+    client.command("record.put", json!({
+        "namespace":"desktop.node.v1","key":format!("{OWNER_ID}:{node_id}"),"user_id":OWNER_ID,"expected_version":0,
+        "value":{
+            "version":1,"owner":OWNER_ID,"nodeId":node_id,"state":"pending","credentialId":credential,
+            "fingerprint":fingerprint,"name":"Pending GPU","platform":"linux","kind":"server","origin":"pairing",
+            "pairedAt":now_unix_ms() as f64 / 1000.0,"confirmedAt":null,"replacement":null,
+            "conflict":null,"predecessor":null
+        }
+    }).as_object(), Some("pending-node-fixture"), None).unwrap();
+    let app = ComposedHttp::start(&root, &storage);
+    let poll = json!({"agent":{
+        "agent_id":node_id,"protocol_version":3,"execution_slots":1,"active_command_ids":[],
+        "protocol_features":{"resource_manifest":1}
+    }});
+    let poll_with = |node_token, frame, statuses: &[u16]| {
+        app.request_with_auth(
+            "POST",
+            "/api/desktop/poll",
+            &format!("X-Bridge-Secret: {node_token}"),
+            Some(frame),
+            statuses,
+        )
+    };
+    let pending = poll_with(token, poll.clone(), &[200]);
+    assert_eq!(pending["protocol_version"], 3);
+    assert!(pending["server_time"].as_f64().unwrap() > 0.0);
+    assert_eq!(pending["commands"], json!([]));
+    assert_eq!(
+        pending["node"],
+        json!({"state":"pending_confirmation","fingerprint":fingerprint})
+    );
+    let mut bare = poll.clone();
+    bare["agent"]
+        .as_object_mut()
+        .unwrap()
+        .remove("protocol_features");
+    assert_eq!(poll_with(token, bare, &[200])["node"], pending["node"]);
+    for wrong in [stale, foreign, admin] {
+        let response = poll_with(wrong, poll.clone(), &[200, 401, 403, 503]);
+        assert!(response.get("node").is_none(), "{response}");
+        assert!(!response.to_string().contains(&fingerprint));
+    }
+    app.request(
+        "POST",
+        &format!("/api/v4/desktop/nodes/{node_id}/confirm"),
+        admin,
+        Some(json!({"name":"Confirmed GPU"})),
+        200,
+    );
+    let active = poll_with(token, poll.clone(), &[200]);
+    assert!(active.get("node").is_none());
+    assert_eq!(active["protocol_version"], 3);
+    assert_eq!(active["commands"], json!([]));
+    assert_eq!(active["manifest_resync_required"], true);
+    let node_key = format!("{OWNER_ID}:{node_id}");
+    let row = client
+        .query(
+            "record.get",
+            json!({
+                "namespace":"desktop.node.v1","key":node_key,"user_id":OWNER_ID,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let replacement_fingerprint = fingerprint_for("old-desktop-credential");
+    let mut node = row["value"].clone();
+    node["replacement"] = json!({
+        "credentialId":"old-desktop-credential","fingerprint":replacement_fingerprint,
+        "pairedAt":now_unix_ms() as f64 / 1000.0,"name":"Replacement GPU","platform":"linux","kind":"server"
+    });
+    client.command("record.put", json!({
+        "namespace":"desktop.node.v1","key":node_key,"user_id":OWNER_ID,"expected_version":row["version"],
+        "value":node
+    }).as_object(), Some("pending-replacement-fixture"), None).unwrap();
+    let replacement = poll_with(stale, poll.clone(), &[200]);
+    assert_eq!(
+        replacement["node"],
+        json!({"state":"pending_confirmation","fingerprint":replacement_fingerprint})
+    );
+    assert_eq!(replacement["commands"], json!([]));
+    let current = poll_with(token, poll, &[200]);
+    assert!(current.get("node").is_none());
+    assert!(!current.to_string().contains(&replacement_fingerprint));
+    drop(app);
+    drop(client);
+    db.shutdown();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

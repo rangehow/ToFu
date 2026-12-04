@@ -28,6 +28,9 @@ The Home poll registers a negotiated v3 node in the command engine only after
 checking its active registry binding and bridge credential. The engine
 identifies the connection by owner, tenant, node and credential. A re-paired
 node cannot replay or settle work claimed under the previous credential.
+While the presented bridge credential is waiting for Home confirmation,
+the v3 poll returns the pending state and that binding's fingerprint with
+an empty command list. The pending poll leaves presence and command state untouched.
 Each poll applies stream frames before final results and takes pending commands
 using the Home's current permission ceiling. Commands carry the original node
 ID on the wire. The legacy flat frame supports presence and manifest updates.

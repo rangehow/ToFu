@@ -2,7 +2,7 @@
 
 use super::{
     ceiling_tiers, fabric::observe_manifest, read_device_policy, read_node_row, require_owner_id,
-    sha256_hex, tenant_id_str, AuthContext, NativeRoutes, RouteStorageError,
+    sha256_hex, tenant_id_str, AuthContext, NativeRoutes, RouteStorageError, BRIDGE_SCOPE,
 };
 use serde_json::{json, Map, Value};
 use tofu_desktop::state::AgentRegistration;
@@ -23,30 +23,78 @@ impl CommandBinding {
     }
 }
 
+pub(in crate::routes) struct DevicePollReply {
+    pub(in crate::routes) manifest_resync_required: bool,
+    pub(in crate::routes) commands: Value,
+    pub(in crate::routes) pending_fingerprint: Option<String>,
+}
+
+impl DevicePollReply {
+    fn ready(manifest_resync_required: bool, commands: Value) -> Self {
+        Self {
+            manifest_resync_required,
+            commands,
+            pending_fingerprint: None,
+        }
+    }
+}
+
+async fn pending_fingerprint(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    frame: &Map<String, Value>,
+) -> Result<Option<String>, RouteStorageError> {
+    if !principal.scopes.contains(BRIDGE_SCOPE) {
+        return Ok(None);
+    }
+    let (Some(owner), Some(node_id)) = (
+        require_owner_id(Some(principal)),
+        frame.get("agent_id").and_then(Value::as_str),
+    ) else {
+        return Ok(None);
+    };
+    let Some((node, _)) = read_node_row(routes, owner, node_id).await? else {
+        return Ok(None);
+    };
+    if node.get("nodeId").and_then(Value::as_str) != Some(node_id) {
+        return Ok(None);
+    }
+    Ok(tofu_desktop::pending_poll_fingerprint(&node, &principal.key_id).map(ToOwned::to_owned))
+}
+
 pub(in crate::routes) async fn poll_device(
     routes: &NativeRoutes,
     principal: &AuthContext,
     frame: &Map<String, Value>,
     batches: Option<(&[Value], &[Value])>,
     now: f64,
-) -> Result<(bool, Value), RouteStorageError> {
+) -> Result<DevicePollReply, RouteStorageError> {
     let observed = observe_manifest(routes, principal, frame).await?;
+    if observed.is_none() && batches.is_some() {
+        if let Some(fingerprint) = pending_fingerprint(routes, principal, frame).await? {
+            return Ok(DevicePollReply {
+                manifest_resync_required: false,
+                commands: json!([]),
+                pending_fingerprint: Some(fingerprint),
+            });
+        }
+    }
     let (Some(resync), Some((results, streams))) = (observed, batches) else {
-        return Ok((observed.unwrap_or(false), json!([])));
+        return Ok(DevicePollReply::ready(observed.unwrap_or(false), json!([])));
     };
     let (Some(owner), Some(node_id)) = (
         require_owner_id(Some(principal)),
         frame.get("agent_id").and_then(Value::as_str),
     ) else {
-        return Ok((resync, json!([])));
+        return Ok(DevicePollReply::ready(resync, json!([])));
     };
     let (policy, _) = read_device_policy(routes, owner).await?;
     // Re-read the binding after awaiting manifest and policy I/O.
     let Some((node, _)) = read_node_row(routes, owner, node_id).await? else {
-        return Ok((resync, json!([])));
+        return Ok(DevicePollReply::ready(resync, json!([])));
     };
     if node["state"] != "active" || node["credentialId"].as_str() != Some(&principal.key_id) {
-        return Ok((resync, json!([])));
+        return Ok(DevicePollReply::ready(resync, json!([])));
     }
     let binding = CommandBinding::new(
         owner,
@@ -96,7 +144,7 @@ pub(in crate::routes) async fn poll_device(
             command["target_agent_id"] = Value::from(node_id);
         }
     }
-    Ok((resync, commands))
+    Ok(DevicePollReply::ready(resync, commands))
 }
 
 #[cfg(test)]

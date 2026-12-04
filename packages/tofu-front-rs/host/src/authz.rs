@@ -288,7 +288,6 @@ mod tests {
         // change cannot silently turn a capability into a route gate.
         for scope in [
             "files",
-            "capabilities",
             "agents:bridge",
             "agents:mcp",
             "agents:trading",
@@ -303,6 +302,21 @@ mod tests {
                 "{scope} unexpectedly became a route scope"
             );
         }
+    }
+
+    #[test]
+    fn resource_listing_requires_capabilities_scope() {
+        let path = "/api/v4/resources";
+        assert_eq!(
+            decide("GET", path, Some(&context(&["usage"]))),
+            AuthDecision::Forbidden {
+                missing_scope: "capabilities".to_owned(),
+            }
+        );
+        assert_eq!(
+            decide("GET", path, Some(&context(&["capabilities"]))),
+            AuthDecision::Allow
+        );
     }
 
     #[test]

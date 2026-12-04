@@ -38,6 +38,10 @@ fn fake_authority_for_project(project: Option<PathBuf>) -> FakeAuthority {
 }
 
 fn authority_with_database(database: Option<Arc<Mutex<AuthorityDatabase>>>) -> FakeAuthority {
+    authority_with_owner(database, 1)
+}
+
+fn authority_with_owner(database: Option<Arc<Mutex<AuthorityDatabase>>>, owner: u64) -> FakeAuthority {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake authority");
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -47,13 +51,13 @@ fn authority_with_database(database: Option<Arc<Mutex<AuthorityDatabase>>>) -> F
             let Ok(stream) = stream else { return };
             let shared = Arc::clone(&shared);
             let database = database.clone();
-            thread::spawn(move || serve(stream, shared, database.as_deref()));
+            thread::spawn(move || serve(stream, shared, database.as_deref(), owner));
         }
     });
     FakeAuthority { port, seen }
 }
 
-fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Option<&Mutex<AuthorityDatabase>>) {
+fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Option<&Mutex<AuthorityDatabase>>, owner: u64) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
     let Ok(Message::Hello(hello)) = read_frame(&mut reader) else {
@@ -83,7 +87,7 @@ fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Op
         if let Some(database) = database {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .unwrap().as_millis() as u64;
-            let scope = AuthenticatedScope { owner_id: 1, tenant_id: Some(1) };
+            let scope = AuthenticatedScope { owner_id: owner, tenant_id: Some(1) };
             let result = admit_request(&request, protocol, scope, now)
                 .map_err(|error| error.code())
                 .and_then(|admitted| execute_admitted_request(&mut database.lock().unwrap(), admitted, now)
@@ -1841,25 +1845,55 @@ fn compact_honors_current_and_historical_project_bindings_from_real_storage() {
 
 #[test]
 fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_http() {
+    manual_compaction_over_http(false, true);
+}
+
+#[test]
+fn paid_manual_compaction_reserves_settles_and_commits_over_http() {
+    manual_compaction_over_http(true, true);
+}
+
+#[test]
+fn paid_manual_compaction_holds_unknown_usage_and_refuses_duplicate_over_http() {
+    manual_compaction_over_http(true, false);
+}
+
+fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
     use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
     let directory = scratch("manual-compaction-http");
     let database = Arc::new(Mutex::new(
         AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
     ));
-    let authority = authority_with_database(Some(database));
+    let owner = if paid { 2 } else { 1 };
+    let authority = authority_with_owner(Some(database), owner);
     let client = StorageV2Client::new(ClientConfig::new(
         "127.0.0.1",
         authority.port,
         TOKEN.as_bytes(),
-        1,
+        owner,
         Some(1),
     ))
     .unwrap();
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let wallet = "manual-compact-wallet";
+    let key = "tofu_live_manual_compact_fixture";
+    if paid {
+        use sha2::{Digest, Sha256};
+        let account = client.command("tenant.user.create", json!({
+            "user_id":wallet, "email":"manual-compact@example.test", "password_hash":"fixture",
+            "display_name":"Paid Compaction", "role":"user", "created_at":100,
+        }).as_object(), Some("manual-wallet-owner"), None).unwrap();
+        assert_eq!(account["owner_user_id"], owner);
+        client.command("credential.create", json!({
+            "owner_user_id":owner,"tenant_id":"","credential_id":"compact-test-key","account_user_id":wallet,
+            "name":"Compaction fixture","prefix":"tofu_live_","secret_hash":format!("{:x}",Sha256::digest(key)),
+            "scopes":["conversations"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
+        }).as_object(),Some("manual-wallet-key"),None).unwrap();
+    }
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = provider.local_addr().unwrap();
-    let base_url = format!("http://{address}/v1");
+    let base_url = if paid { format!("http://localhost:{}/v1", address.port()) } else { format!("http://{address}/v1") };
     let conversation = "manual-compact-http";
     let mut routing = json!({
         "contract_version": "tofu.model-routing/v2",
@@ -1877,7 +1911,7 @@ fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_htt
     });
     let put_routing = |document: &Value, expected: u64| {
         let payload = json!({
-            "owner_user_id":1,"tenant_id":"","expected_revision":expected,"document":document,"updated_at":11.0
+            "owner_user_id":owner,"tenant_id":"","expected_revision":expected,"document":document,"updated_at":11.0
         });
         client
             .command(
@@ -1899,7 +1933,7 @@ fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_htt
         ("manual-latest", "human", "LATEST_MUST_STAY_VERBATIM"),
     ] {
         let payload = json!({
-            "conversation_id":conversation,"user_id":1,"command_id":id,"turn_id":id,"actor":actor,
+            "conversation_id":conversation,"user_id":owner,"command_id":id,"turn_id":id,"actor":actor,
             "projection":{"content":text},
             "conversation_defaults":{"allowCreate":true,"settings":{"model":"local/fold"}}
         });
@@ -1907,19 +1941,27 @@ fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_htt
             .command("turn.append_settled", payload.as_object(), Some(id), None)
             .unwrap();
     }
-    let before = json!({"conv_id":conversation,"user_id":1,"derive_messages":true});
+    let before = json!({"conv_id":conversation,"user_id":owner,"derive_messages":true});
     let original = client
         .query("conversation.get", before.as_object(), None, None)
         .unwrap();
-    let server = start_server_in(directory, authority.port, |_, command| {
+    let server = start_server_in(directory, authority.port, |root, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
+        let config = root.join("data/config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("server_config.json"), "{}").unwrap();
+        if paid {
+            command.env("TOFU_AUTH_MODE", "multi-user").env("TOFUDB_OWNER_ID", owner.to_string())
+                .env("TOFU_RELAY_BILLING", "true");
+            std::fs::write(config.join("pricing.json"), r#"{"default_margin":0.2}"#).unwrap();
+        }
     });
     let compact = || {
         let response = request_with_body(
             server.address,
             "POST",
             &format!("/api/v4/conversations/{conversation}/compact"),
-            None,
+            paid.then_some(key),
             "{}",
         );
         let body: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -1927,8 +1969,13 @@ fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_htt
     };
     provider.set_nonblocking(true).unwrap();
     let (response, rejection) = compact();
-    assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
-    assert_eq!(rejection["code"], "compaction_requires_execution_host");
+    if paid {
+        assert!(response.starts_with("HTTP/1.1 402 "), "{response}");
+        assert_eq!(rejection["code"], "insufficient_funds");
+    } else {
+        assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
+        assert_eq!(rejection["code"], "compaction_requires_execution_host");
+    }
     assert!(matches!(provider.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     assert!(!authority
         .seen
@@ -1943,16 +1990,27 @@ fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_htt
         original
     );
 
-    routing["revision"] = json!(2);
-    routing["offerings"][0]["actual_pricing"]["input"] = json!(0);
-    put_routing(&routing, 1);
+    if paid {
+        client.command("billing.wallet.apply", json!({
+            "user_id":wallet,"kind":"topup","amount_micro":50000,"ref_type":"deposit",
+            "ref_id":"paid-compaction-funds","ledger_id":"paid-compaction-funds"
+        }).as_object(),Some("paid-compaction-funds"),None).unwrap();
+    } else {
+        routing["revision"] = json!(2);
+        routing["offerings"][0]["actual_pricing"]["input"] = json!(0);
+        put_routing(&routing, 1);
+    }
     provider.set_nonblocking(false).unwrap();
     let (seen_tx, seen_rx) = mpsc::channel();
     let serving = thread::spawn(move || {
-        for usage in [
-            json!({"prompt_tokens":5700}),
-            json!({"prompt_tokens":5700,"completion_tokens":21,"total_tokens":5721}),
-        ] {
+        let mut responses = Vec::new();
+        if !paid || !complete_usage {
+            responses.push(json!({"prompt_tokens":5700}));
+        }
+        if complete_usage {
+            responses.push(json!({"prompt_tokens":5700,"completion_tokens":21,"total_tokens":5721}));
+        }
+        for usage in responses {
             let (stream, _) = provider.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1989,21 +2047,44 @@ fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_htt
         assert!(matches!(provider.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     });
 
-    let (response, rejection) = compact();
-    assert!(response.starts_with("HTTP/1.1 502 "), "{response}");
-    assert_eq!(rejection["code"], "compaction_summary_failed");
-    assert_eq!(
-        client
-            .query("conversation.get", before.as_object(), None, None)
-            .unwrap(),
-        original
-    );
-    assert!(!authority
-        .seen
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|(op, _)| op == "turn.compact"));
+    if !paid {
+        let (response, rejection) = compact();
+        assert!(response.starts_with("HTTP/1.1 502 "), "{response}");
+        assert_eq!(rejection["code"], "compaction_summary_failed");
+        assert_eq!(
+            client
+                .query("conversation.get", before.as_object(), None, None)
+                .unwrap(),
+            original
+        );
+        assert!(!authority
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(op, _)| op == "turn.compact"));
+    }
+
+    if !complete_usage {
+        let (response, pending) = compact();
+        assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
+        assert_eq!(pending["code"], "billing_pending_usage");
+        let (line, _) = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(line.starts_with("POST /v1/chat/completions "));
+        serving.join().unwrap();
+        let (response, duplicate) = compact();
+        assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
+        assert_eq!(duplicate["code"], "compaction_already_admitted");
+        assert_eq!(client.query("conversation.get", before.as_object(), None, None).unwrap(), original);
+        let balance = client.query("billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None).unwrap();
+        assert_eq!(balance["balance_micro"], 50000 - 19661);
+        let captured = authority.seen.lock().unwrap();
+        assert_eq!(captured.iter().filter(|(op, _)| op == "compaction_archive.create").count(), 1);
+        assert!(!captured.iter().any(|(op, payload)| op == "billing.wallet.settle"
+            || op == "turn.compact"
+            || (op == "billing.wallet.apply" && payload["kind"] == "request_invoice")));
+        return;
+    }
 
     let (response, success) = compact();
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
@@ -2019,13 +2100,13 @@ fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_htt
     );
     assert_eq!(
         success["receipt"]["summary"]["route"]["modelRoutingRevision"],
-        2
+        if paid { 1 } else { 2 }
     );
     assert_eq!(
         success["receipt"]["summary"]["route"]["providerAttempts"],
         1
     );
-    for _ in 0..2 {
+    for _ in 0..if paid { 1 } else { 2 } {
         let (line, request) = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(line.starts_with("POST /v1/chat/completions "));
         assert_eq!(request["model"], "fold-wire");
@@ -2036,6 +2117,25 @@ fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_htt
     }
 
     serving.join().unwrap();
+    let billable = success["receipt"]["summary"]["route"]["billableMicro"].as_i64();
+    assert_eq!(billable, Some(if paid { 6840 } else { 0 }));
+    if paid {
+        let balance = client.query("billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None).unwrap();
+        assert_eq!(balance["balance_micro"], 50000 - 6840);
+        let captured = authority.seen.lock().unwrap();
+        let steps: Vec<_> = captured.iter().filter(|(op,payload)| {
+            matches!(op.as_str(),"billing.wallet.apply" | "billing.wallet.settle" | "turn.compact")
+              && (op != "billing.wallet.apply" || payload["kind"] != "topup")
+        }).map(|(op,body)| (op.as_str(),body["kind"].as_str())).collect();
+        assert_eq!(steps, [
+            ("billing.wallet.apply",Some("reserve")), // Denied before the top-up.
+            ("billing.wallet.apply",Some("reserve")),
+            ("billing.wallet.apply",Some("request_admission")),
+            ("billing.wallet.apply",Some("request_invoice")),
+            ("billing.wallet.settle",None),
+            ("turn.compact",None),
+        ]);
+    }
     let current = client
         .query("conversation.get", before.as_object(), None, None)
         .unwrap();
@@ -2051,7 +2151,7 @@ fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_htt
         .iter()
         .any(|m| m["_turnId"] == "manual-latest" && m["content"] == "LATEST_MUST_STAY_VERBATIM"));
     let archive_request = json!({
-        "archive_id":success["archiveId"],"conversation_id":conversation,"user_id":1,"include_post_messages":true,
+        "archive_id":success["archiveId"],"conversation_id":conversation,"user_id":owner,"include_post_messages":true,
     });
     let archive = client
         .query(

@@ -61,6 +61,12 @@ impl TaskExecutionFailure {
 pub const MAX_HUMAN_GATE_REQUEST_ID_LENGTH: usize = 256;
 pub const MAX_HUMAN_GATE_RESPONSE_LENGTH: usize = 8000;
 
+/// Billing identity and current margin resolved by the authenticated HTTP owner.
+pub struct CompactionBilling {
+    pub wallet: String,
+    pub margin: f64,
+}
+
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
     fn supports_durable_orchestration_role(&self, _owner: i64) -> bool {
@@ -69,6 +75,7 @@ pub trait TaskExecutionPort: Send + Sync {
 
     fn compact_idle_conversation(
         &self, _owner: i64, _tenant: &str, _conversation: &str, _document: &Value,
+        _billing: Option<&CompactionBilling>,
     ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::CONFLICT,

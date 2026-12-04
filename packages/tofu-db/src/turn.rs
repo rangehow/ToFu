@@ -464,11 +464,16 @@ pub(crate) fn valid_resume_input_update(update: &Map<String, Value>) -> bool {
 }
 
 pub(crate) fn valid_attended_input_edit(update: &Map<String, Value>) -> bool {
-    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs"))
+    use tofu_contracts::document_attachments::submitted_document_ids;
+
+    let attachments = submitted_document_ids(update.get("attachments").unwrap_or(&Value::Null));
+    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs" | "attachments"))
+        && attachments.is_ok()
         && update.get("replyQuotes").is_none_or(valid_reply_quotes)
         && update.get("convRefs").is_none_or(valid_conversation_references)
         && update.get("content").and_then(Value::as_str).is_some_and(|text| {
             !text.trim().is_empty() || update.get("convRefs").is_some_and(has_conversation_references)
+                || attachments.is_ok_and(|ids| !ids.is_empty())
         })
         && update.get("contextSnapshot").is_none_or(|context| {
             valid_resume_input_update(&Map::from_iter([("contextSnapshot".into(), context.clone())]))
@@ -5655,6 +5660,15 @@ pub(crate) fn create_pair(
             },
         )?;
     }
+    let mut input_projection = request.input_projection.clone();
+    if request.dispatch_principal.is_some() {
+        if let Some(attachments) = input_projection.get("attachments") {
+            let retained = crate::knowledge::retain_turn_documents(
+                database, transaction, attachments, request.committed_at_ms,
+            )?;
+            input_projection.insert("attachments".into(), Value::Array(retained));
+        }
+    }
     let output_ordinal = input_ordinal
         .checked_add(1)
         .ok_or_else(|| invalid_data("turn lane ordinal overflow"))?;
@@ -5710,7 +5724,7 @@ pub(crate) fn create_pair(
         ),
         (
             "projection".into(),
-            Value::Object(request.input_projection.clone()),
+            Value::Object(input_projection.clone()),
         ),
         ("projectionRevision".into(), json!(1)),
         ("settlement".into(), submitted_settlement.clone()),
@@ -5784,7 +5798,7 @@ pub(crate) fn create_pair(
             input_attempt,
             // Byte counting only: a serialization failure must not panic the
             // commit path; a failed count records zero for the metric.
-            serde_json::to_vec(&request.input_projection).map_or(0, |bytes| bytes.len()),
+            serde_json::to_vec(&input_projection).map_or(0, |bytes| bytes.len()),
             request.committed_at_ms,
         )?;
         append_attempt_event(
@@ -5796,7 +5810,7 @@ pub(crate) fn create_pair(
                 attempt_id: request.input_attempt_id.as_deref().unwrap(),
                 projection_revision: 1,
                 event_type: "terminal_settlement",
-                payload: json!({"status":"completed", "settlement":submitted_settlement, "projection":request.input_projection}),
+                payload: json!({"status":"completed", "settlement":submitted_settlement, "projection":input_projection}),
                 occurred_at_ms: request.created_at_ms,
                 publish_conversation_sync: false,
             },
@@ -14002,9 +14016,13 @@ pub(crate) fn attempt_create(
             || json_truthy(&public["runId"]) || json_truthy(&parent["runId"])
             || !parent["projection"]["content"].as_str().is_some_and(|text| {
                 !text.trim().is_empty() || has_conversation_references(&parent["projection"]["convRefs"])
+                    || (&parent["projection"]["attachments"]).as_array().is_some_and(|entries| !entries.is_empty())
             })
-            || ["images", "attachments", "videos", "pdfTexts"].iter()
+            || ["images", "videos", "pdfTexts"].iter()
                 .any(|key| json_truthy(&parent["projection"][*key]))
+            || (json_truthy(&parent["projection"]["attachments"])
+                && (request.operation != "regenerate"
+                    || !tofu_contracts::document_attachments::valid_retained_documents(&parent["projection"]["attachments"])))
             || parent["projection"].get("convRefs").is_some_and(|refs| {
                 json_truthy(refs) && (request.operation != "regenerate" || !valid_conversation_references(refs))
             })
@@ -14013,6 +14031,11 @@ pub(crate) fn attempt_create(
             })
         {
             return Err(typed_conflict(TurnConflictKind::ParentInvalid));
+        }
+        if let Some(echo) = request.input_update.as_ref().and_then(|update| update.get("attachments")) {
+            if !tofu_contracts::document_attachments::matches_document_echo(echo, &parent["projection"]["attachments"]) {
+                return Err(typed_conflict(TurnConflictKind::ParentInvalid));
+            }
         }
         if request.input_update.is_some() && (parent["status"] != "completed"
             || parent["laneId"] != public["laneId"]

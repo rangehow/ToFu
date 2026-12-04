@@ -43,6 +43,12 @@ requires the configured owner and exposes only the delivery form of
 transition with the continuation Turn and worker job. If either write fails,
 the timer remains active and a later trigger can retry.
 
+Check-now resumes an active timer whose readiness poll already committed
+`ready`. The delivery transaction rechecks the verdict and returns its
+committed reason with the worker task. It leaves poll history and budget
+untouched. A timer that still needs a new readiness poll returns
+`timer_readiness_unavailable` until a native poll executor is composed.
+
 Already-cancelled subprocess jobs return typed cancellation without launch; success requires zero exit code without timeout, cancellation or error. Checking only after launch was rejected because termination cannot undo startup effects; cancellation during launch still joins process-tree cleanup. Scheduled subprocess output is drained in 8 KiB nonblocking reads, retaining at most 50,000 stdout and 10,000 stderr characters before accumulation. Continuous output still observes cancellation and the deadline, without extra reader threads. POSIX timeout/cancellation terminates the process group even after its leader exits, grants at most two seconds for graceful exit, then kills surviving descendants. `tests/scheduler/test_scheduler_process_runner.py` measures parent heap under a 16 MiB dual-stream flood (<2 MiB peak).
 
 Owned task polling uses one terminal snapshot renderer in `lib/scheduler/executor/_await.py`: all status/wait paths return complete terminal evidence, errors/aborts remain partial output, and unavailable or nonterminal states never imply success. Waits require a handle, respect parent cancellation, return early on completion or pending turn input, and are bounded by the caller (60 seconds for the retired `await_task`, `POLL_WAIT_CAP_S` for `poll`); no-ID polling is a dashboard. This replaces length-only/tail-only results that contradicted the tool promise. Executable contract: `tests/scheduler/test_poll_task_results.py`.
@@ -692,14 +698,14 @@ he checks items off himself.
   is not cancelled; every counted item weighs the same. Floor means 100 only
   when everything counted is done. The server computes it on every view.
 - A goal can map to one Coordinator request (`link`: project, Coordinator,
-  `request.delegation.attemptId`, the owner's request Turn). Its Workers are
-  evidence items read fresh on every view, through one bounded source-cohort
-  read (`ProjectDispatchRepository.request_rows`) and the owner's live-task
-  set. No attempt, delivery or transcript is read: grant revoked → cancelled;
-  reworked by a later Worker → cancelled (superseded); Coordinator review
-  accept → completed; no execution → pending; live task → in progress
-  (running); review rework or reject → in progress; otherwise in progress
-  (awaiting review). A settled request is reported as such and is not turned
+  `request.delegation.attemptId`, the owner's request Turn). The native link
+  and goal-list routes read the selected owner's exact source cohort and
+  settlement from the project dispatch store. Worker state uses that evidence
+  and the owner's running jobs. A revoked or superseded grant is cancelled,
+  Coordinator acceptance completes the item, and rejection cancels it. A
+  Worker without execution is pending. Running, rework and awaiting review
+  are in progress. Worker evidence uses no attempt, delivery or transcript.
+  A settled request is reported as such and is not turned
   into done items. The owner's status on a Worker item is stored as an
   override (`origin` evidence, `manual`); "follow Worker" removes it.
 - Bounded load (DB measurement 2026-11-08: 249 concurrent calendar scans

@@ -223,14 +223,11 @@ pub(crate) async fn handle(
             handle_timer_cancel(routes, method, path, &timer_id, principal, request_id).await,
         ),
         SchedulerRoute::TimerTrigger(timer_id) => Some(
-            handle_timer_trigger(routes, method, path, &timer_id, principal, request_id).await
+            handle_timer_delivery(routes, method, path, &timer_id, false, principal, request_id).await,
         ),
-        SchedulerRoute::TimerCheck(timer_id) => {
-            handle_timer_inactive_or_fallthrough(
-                routes, method, path, &timer_id, principal, request_id,
-            )
-            .await
-        }
+        SchedulerRoute::TimerCheck(timer_id) => Some(
+            handle_timer_delivery(routes, method, path, &timer_id, true, principal, request_id).await,
+        ),
     }
 }
 
@@ -1110,11 +1107,12 @@ async fn handle_timer_cancel(
     }
 }
 
-async fn handle_timer_trigger(
+async fn handle_timer_delivery(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     timer_id: &str,
+    only_if_ready: bool,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
@@ -1143,6 +1141,9 @@ async fn handle_timer_trigger(
             &format!("Timer is not active (status={status})"), path, request_id,
         );
     }
+    if only_if_ready && timer["last_poll_decision"] != "ready" {
+        return timer_readiness_unavailable(method, path, request_id);
+    }
     let conversation = timer["conv_id"].as_str().unwrap_or("");
     let metadata = match routes.query(
         "conversation.get", Map::from_iter([
@@ -1162,6 +1163,9 @@ async fn handle_timer_trigger(
     if let Some(revision) = metadata.as_ref().and_then(|value| value["rev"].as_u64()) {
         delivery["expected_revision"] = json!(revision);
     }
+    if only_if_ready {
+        delivery["only_if_ready"] = json!(true);
+    }
     let mut payload = timer_payload;
     payload.insert("delivery".into(), delivery);
     let nonce = match random_hex(16) {
@@ -1170,10 +1174,17 @@ async fn handle_timer_trigger(
     };
     match routes.command("timer.update", payload, Some(format!("timer.deliver:{nonce}"))).await {
         Ok(value) => match value["outcome"].as_str() {
-            Some("started") => v4_json_response(
-                method, StatusCode::OK,
-                &json!({"execution_task_id":value["execution_task_id"]}), request_id,
-            ),
+            Some("started") => {
+                let mut response = json!({"execution_task_id":value["execution_task_id"]});
+                if only_if_ready {
+                    response["ready"] = json!(true);
+                    response["decision"] = json!("ready");
+                    response["reason"] = value["reason"].clone();
+                    response["delivery"] = json!("started");
+                }
+                v4_json_response(method, StatusCode::OK, &response, request_id)
+            }
+            Some("not_ready") => timer_readiness_unavailable(method, path, request_id),
             Some("missing") => v4_not_found(method, "Timer not found", path, request_id),
             Some("inactive") => v4_problem_with_code(
                 method, StatusCode::CONFLICT, "timer_inactive",
@@ -1245,51 +1256,15 @@ fn timer_delivery_retry(method: &Method, path: &str, request_id: &str) -> Respon
     )
 }
 
-async fn handle_timer_inactive_or_fallthrough(
-    routes: &NativeRoutes,
-    method: &Method,
-    path: &str,
-    timer_id: &str,
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Option<Response<BoxBody>> {
-    let Some(ctx) = principal else {
-        return Some(v4_unauthorized(method, path, request_id));
-    };
-    let Some(owner_id) = require_owner_id(principal) else {
-        return Some(v4_unauthorized(method, path, request_id));
-    };
-    if !ctx.has_scope("admin") {
-        return Some(v4_forbidden(
-            method,
-            "Admin scope required",
-            path,
-            request_id,
-        ));
-    }
-    let mut get_payload = Map::new();
-    get_payload.insert("timer_id".to_owned(), Value::String(timer_id.to_owned()));
-    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    match routes.query("timer.get", get_payload).await {
-        Ok(Value::Null) => Some(v4_not_found(method, "Timer not found", path, request_id)),
-        Ok(Value::Object(obj)) => {
-            let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
-            if status != "active" {
-                return Some(v4_problem_with_code(
-                    method,
-                    StatusCode::CONFLICT,
-                    "timer_inactive",
-                    &format!("Timer is not active (status={status})"),
-                    path,
-                    request_id,
-                ));
-            }
-            // Active timer — fall through to Python to run readiness check / continuation delivery.
-            None
-        }
-        Ok(_) => Some(v4_not_found(method, "Timer not found", path, request_id)),
-        Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
-    }
+fn timer_readiness_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "timer_readiness_unavailable",
+        "The timer requires a readiness poll before its continuation can start",
+        path,
+        request_id,
+    )
 }
 
 #[cfg(test)]

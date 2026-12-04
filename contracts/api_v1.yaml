@@ -36086,6 +36086,8 @@ paths:
         in the poll log. ``ready=false`` leaves the watcher active with ``decision``/``reason``; ``ready=true``
         delivers the continuation as a background poll would and names the lane in ``delivery`` (``started``,
         ``steered`` or ``queued``). ``/trigger`` delivers without checking.
+        A committed ready verdict is delivered without consuming another poll.
+        If the timer needs a new poll and the readiness executor is unavailable, the request returns 503.
       parameters:
       - name: timer_id
         in: path
@@ -36140,6 +36142,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '409':
+          description: Timer inactive or the continuation lane cannot accept delivery yet
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '429':
           description: Too Many Requests
           headers:
@@ -36155,6 +36163,12 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '500':
           description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Timer readiness or continuation execution is unavailable
           content:
             application/problem+json:
               schema:

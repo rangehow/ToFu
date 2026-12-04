@@ -123,6 +123,11 @@ live progress and provider usage, drains a requested stop, and settles a
 request interrupted after entry without sending it again. PostgreSQL model
 role starts still return 501.
 
+The storage operations catalog requires a receipt when the authenticated SQL
+transport marks the terminal role checkpoint with `_nativeRoleCheckpoint`.
+The sidecar still verifies the owner, lease and accepted checkpoint version
+before it publishes the checkpoint and replay event.
+
 The shared graph planner prepares an ordered chain of fresh, tool-free text
 roles with explicit models. It resolves typed text input references against
 the start seed and the already-settled prefix of the same graph. An out-of-order

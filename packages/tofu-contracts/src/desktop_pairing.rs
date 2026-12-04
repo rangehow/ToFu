@@ -406,6 +406,46 @@ pub fn sqlite_ceiling(owner: u64, payload: &serde_json::Map<String, Value>) -> O
     Some(id)
 }
 
+/// A defaults update may carry active desktop witnesses. Clearing defaults
+/// and the browser-only form need only the current policy revision.
+pub fn sqlite_defaults(owner: u64, operation: &str, payload: &serde_json::Map<String, Value>) -> bool {
+    let Some(policy) = payload.get("value") else { return false };
+    let Some(defaults) = policy["defaults"].as_object() else { return false };
+    if payload.get("namespace").and_then(Value::as_str) != Some(DEVICE_POLICY)
+        || payload.get("key").and_then(Value::as_str) != Some(owner.to_string().as_str())
+        || payload.get("user_id").is_some_and(|id| id.as_u64() != Some(owner))
+        || payload.get("tenant_id").is_some_and(|id| id != "")
+        || payload.get("expected_version").and_then(Value::as_u64).is_none()
+        || policy["owner"] != owner
+        || policy["version"] != 1
+        || defaults.len() != DEVICE_KINDS.len()
+        || !DEVICE_KINDS.iter().all(|kind| defaults.get(*kind).is_some_and(|target| {
+            target.is_null() || target.as_str().is_some_and(|id| !id.is_empty() && id.chars().count() <= 256)
+        }))
+    {
+        return false;
+    }
+    match operation {
+        "record.put" => payload.keys().all(|key| {
+            matches!(key.as_str(), "namespace" | "key" | "value" | "expected_version" | "user_id" | "tenant_id")
+        }),
+        "record.device_policy_commit" => {
+            payload.get("owner").and_then(Value::as_u64) == Some(owner)
+                && payload.get("check_only").is_some_and(Value::is_boolean)
+                && payload.get("nodes").and_then(Value::as_array).is_some_and(|nodes| {
+                    (1..=2).contains(&nodes.len()) && nodes.iter().all(|node| {
+                        node["active"] == true
+                            && node.get("next").is_none()
+                            && node["id"].as_str().is_some_and(node_id)
+                            && node["credential"].as_str().is_some_and(valid_bridge_id)
+                            && node["version"].as_u64().is_some_and(|version| version > 0)
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
 pub fn renames_current_node(row: &Value, witness: &Value) -> bool {
     if row["version"] != witness["version"] {
         return false;

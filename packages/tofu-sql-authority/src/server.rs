@@ -449,6 +449,7 @@ impl Server {
                     if !self.read_only_preview {
                         health["ownerScopedDesktopPairing"] = json!(1);
                         health["ownerScopedDesktopConfirmation"] = json!(1);
+                        health["ownerScopedDesktopDefaults"] = json!(1);
                         health["ownerScopedDesktopReplacement"] = json!(1);
                         health["ownerScopedOrchestrationRoleAdmission"] = json!(1);
                         health["ownerScopedOrchestrationRoleExecution"] = json!(1);

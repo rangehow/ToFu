@@ -852,6 +852,9 @@ Decision:
 - A SQLite Home ceiling write checks the active incarnation and the current
   policy revision in one transaction. The write can update its node's ceiling
   and replay marker. Replaying the same write does not advance the revision.
+- SQLite commits default selections at the current policy revision. A new
+  computer or server target must have a matching active node witness.
+  Clearing a default preserves the remaining defaults and ceilings.
 - Permissions (`lib/desktop/device_policy.py`): one owner-scoped record in
   portable record CAS (`desktop.device_policy.v1`) holds per-node ceilings and
   per-kind defaults; its version is the `rev`. A node without a stored ceiling

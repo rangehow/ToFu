@@ -1465,6 +1465,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "serde_json",
+ "serde_yaml",
  "sha2",
  "tofu-browser",
  "tofu-contracts",

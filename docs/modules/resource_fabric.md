@@ -560,8 +560,9 @@ binding. A changed routing revision requires a new review.
 Creating a second model registry was rejected because the current model
 routing document already owns deployment and credential bindings. The
 finished resource record keeps the reviewed connection IDs and addresses and
-the committed revision. Only the pending cutover keeps the candidate
-document. Provider credential bytes stay in the existing secret authority.
+the committed revision. The route fixture measured 667 JSON bytes for its
+settled model cutover. Only the pending cutover keeps the candidate document.
+Provider credential bytes stay in the existing secret authority.
 
 ## Verification and limits
 

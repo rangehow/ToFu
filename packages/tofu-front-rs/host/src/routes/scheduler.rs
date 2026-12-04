@@ -1147,9 +1147,20 @@ async fn handle_timer_trigger(
         Err(error) if error.code == "database_not_found" => None,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-    let stored = super::conversations::public_settings(
+    let mut stored = super::conversations::public_settings(
         metadata.as_ref().and_then(|value| value.get("settings")), false,
     );
+    let uses_default_model = ["model", "modelRef", "externalRuntime"].into_iter().all(|field| {
+        match &stored[field] {
+            Value::Null => true,
+            Value::String(value) => value.trim().is_empty(),
+            Value::Object(value) => value.is_empty(),
+            _ => false,
+        }
+    });
+    if metadata.is_some() && uses_default_model {
+        stored["serverModel"] = json!(super::server_config::default_conversation_model(routes));
+    }
     let mut captured = super::conversations::public_settings(timer.get("tools_config"), false)
         .as_object()
         .cloned()

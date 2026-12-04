@@ -1104,6 +1104,17 @@ remain retained when their rubric is malformed or the evaluation needs revision.
 Both storage selections serve the published index through the default Research
 records list. SQLite scopes the prefix and any cursor to the configured owner.
 
+The resident `produce_research` tool can start a discovery run from three or
+more explicit arXiv seeds already parsed in the caller's paper library. Birth
+atomically writes the run, index, original model budget and harvest job. It
+pins the selected conversation model, the original two-judge policy, and the
+parsed-text digest of each saved source. Retrying the same tool operation
+returns its original job. The worker checks the pinned sources again before
+committing the harvest checkpoint. A changed or missing source leaves a failed
+harvest without a model charge. The cached harvest records zero Research
+model tokens and stops at Survey. The fixture pins three source witnesses in
+841 JSON bytes and adds their single digest to the harvest artifact.
+
 A Research record resume for a verified frozen plan can enqueue the missing
 initial reviews on the selected authority's resident worker. Admission
 returns HTTP 202 and repeated requests observe the same active job. The worker
@@ -1112,9 +1123,9 @@ requests explicit stream usage and sends each new judge request once. Only
 provider-reported input, output and matching total counts settle the request.
 The worker publishes issue-free results after the last required review.
 Unconfirmed usage stays attached to its intent, and a later resume returns a
-conflict once the worker has stopped. This path requires a producer-created
-evaluation plan and three acknowledged stages. Production creation of that
-plan in the earlier Discovery recipe remains pending.
+conflict once the worker has stopped. This path requires three acknowledged
+stages and an evaluation plan bound to their actual model ledger. Survey and
+ideation are still needed to reach that stage from a new cached harvest.
 
 The transition adds at most three retained review response and usage pairs to
 the run, plus the existing two physical journal records per entered slot. In

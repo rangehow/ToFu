@@ -486,11 +486,21 @@ impl SessionTransport for SqlSession {
                 == crate::contract::research_budget()["x-tofu-review-dispatch"].as_str()
             && payload.get("research_review").is_some_and(Value::is_object)
             && research_keyed_record(self.owner, payload);
+        let cached_discovery_protocol = &crate::contract::research_budget()["x-tofu-cached-discovery"];
+        let cached_discovery = operation == "record.put" && self.worker_owner_scope
+            && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
+            && (
+                (payload.get("expected_version") == Some(&cached_discovery_protocol["birth"])
+                    && payload.get("research_birth").is_some_and(Value::is_object))
+                || payload.get("expected_version") == Some(&cached_discovery_protocol["harvest"])
+            )
+            && payload.get("tenant_id").is_none_or(|value| value == "")
+            && research_keyed_record(self.owner, payload);
         let kind = if myday_record {
             Some(if operation == "record.put" { "command" } else { "query" })
         } else if research_index {
             Some("query")
-        } else if role_admission || discovery_publication || discovery_review {
+        } else if role_admission || discovery_publication || discovery_review || cached_discovery {
             Some("command")
         } else if self.turn_event_owner_scope && operation == "turn.attempt.create"
             && payload.get("operation").and_then(Value::as_str) == Some("regenerate")
@@ -566,7 +576,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && !manual_record && !myday_record && !discovery_publication && !discovery_review)
+            || (operation == "record.put" && !manual_record && !myday_record && !discovery_publication && !discovery_review && !cached_discovery)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {

@@ -62,6 +62,13 @@ fn sqlite_timer_controls_use_the_owned_authority() {
     json_response(&post("/api/v4/timer/foreign/cancel"), 404);
     json_response(&post("/api/v4/timer/foreign/trigger"), 404);
 
+    let conversation = || {
+        sidecar.query_fixture(
+            "conversation.get",
+            json!({"conv_id":"timer-owned-conversation","user_id":1,"derive_messages":false}),
+        )
+    };
+    let before = conversation();
     sidecar.execute_fixture_sql(
         "CREATE TRIGGER abort_fixture_timer_delivery BEFORE UPDATE OF status ON storage_timers
          WHEN NEW.id='trigger-me' AND NEW.status='triggered'
@@ -75,6 +82,7 @@ fn sqlite_timer_controls_use_the_owned_authority() {
     let status = json_response(&get(address, "/api/v4/timer/trigger-me/status"), 200);
     assert_eq!(status["data"]["timer"]["status"], "active");
     assert_eq!(status["data"]["timer"]["poll_count"], 1);
+    assert_eq!(conversation(), before);
     sidecar.execute_fixture_sql("DROP TRIGGER abort_fixture_timer_delivery");
 
     let delivered = json_response(&post("/api/v4/timer/trigger-me/trigger"), 200);
@@ -104,13 +112,20 @@ fn sqlite_timer_controls_use_the_owned_authority() {
     for payload in [
         json!({"user_id":2,"timer_id":"foreign"}),
         json!({"user_id":1,"tenant_id":"another","timer_id":"trigger-me"}),
-        json!({"timer_id":"trigger-me"}),
     ] {
         let error = storage
             .query("timer.get", payload.as_object(), None, None)
             .unwrap_err();
         assert_eq!(error.code, "database_forbidden");
     }
+    let bound_read = |id| {
+        let payload = json!({"timer_id":id});
+        storage
+            .query("timer.get", payload.as_object(), None, None)
+            .unwrap()
+    };
+    assert_eq!(bound_read("trigger-me")["user_id"], 1);
+    assert!(bound_read("foreign").is_null());
     let other_update = json!({"user_id":1,"timer_id":"cancel-me","status":"active"});
     let error = storage
         .command(

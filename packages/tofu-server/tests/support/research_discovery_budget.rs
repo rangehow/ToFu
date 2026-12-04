@@ -12,13 +12,13 @@ fn digest(value: &Value) -> String {
 
 #[test]
 fn budgeted_discovery_resumes_at_the_pending_publication_stage() {
-    verify_budgeted_publication(true, true);
+    verify_budgeted_publication(true, Scenario::Publish);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_budgeted_discovery_resumes_at_the_pending_publication_stage() {
-    verify_budgeted_publication(false, true);
+    verify_budgeted_publication(false, Scenario::Publish);
 }
 
 fn start_native_authority(root: &Path) -> RunningServer {
@@ -64,10 +64,28 @@ fn start_native_authority(root: &Path) -> RunningServer {
 
 #[test]
 fn legacy_paid_evaluation_without_a_durable_review_receipt_is_not_replayed() {
-    verify_budgeted_publication(true, false);
+    verify_budgeted_publication(true, Scenario::OldPaidEvaluation);
 }
 
-fn verify_budgeted_publication(sqlite: bool, evaluated: bool) {
+#[test]
+fn sqlite_review_dispatch_preserves_one_shot_send_and_provider_charges() {
+    verify_budgeted_publication(true, Scenario::ReviewDispatch);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_review_dispatch_preserves_one_shot_send_and_provider_charges() {
+    verify_budgeted_publication(false, Scenario::ReviewDispatch);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scenario {
+    Publish,
+    OldPaidEvaluation,
+    ReviewDispatch,
+}
+
+fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
     use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 
     let root = scratch(if sqlite {
@@ -126,6 +144,14 @@ fn verify_budgeted_publication(sqlite: bool, evaluated: bool) {
     record["status"] = json!("running");
     record["updated_at"] = json!(11);
     record["checkpoint"] = json!({"version":1,"stages":{}});
+    if scenario == Scenario::ReviewDispatch {
+        record["research_progress"] = json!({"schema_version":1,"run_id":task,
+            "stage":"ideate","activity":"stage_done"});
+        record["checkpoint"]["evaluation_plan_v1"] = json!({
+            "model":"fixture","primary_judges":2,"budget_binding_digest":binding_digest,
+            "previous_attempt_ordinal":3
+        });
+    }
     for (name, version, contract, artifact) in [
         (
             "harvest",
@@ -152,7 +178,7 @@ fn verify_budgeted_publication(sqlite: bool, evaluated: bool) {
             json!({"review_usage":{"total_tokens":3},"research_cycle":{"status":"done"}}),
         ),
     ] {
-        if evaluated || name != "evaluate" {
+        if scenario == Scenario::Publish || name != "evaluate" {
             record["checkpoint"]["stages"][name] = json!({"ok":true,"checkpoint_version":version,
                 "checkpoint_contract":contract,"artifact":artifact});
         }
@@ -189,6 +215,9 @@ fn verify_budgeted_publication(sqlite: bool, evaluated: bool) {
     let mut consumed = 0;
     let mut final_receipt = None;
     for (ordinal, tokens) in [(1, 7), (2, 8), (3, 5), (4, 3)] {
+        if ordinal == 4 && scenario == Scenario::ReviewDispatch {
+            break;
+        }
         for phase in ["dispatch_intent", "settled"] {
             let settled = phase == "settled";
             if settled {
@@ -212,7 +241,134 @@ fn verify_budgeted_publication(sqlite: bool, evaluated: bool) {
     let path = format!("/api/v4/research/records/{task}/resume");
     let resume = || request_with_body(server.address, "POST", &path, None, "{}");
     let before = get("research.runs.v1", &run_key);
-    if !evaluated {
+    if scenario == Scenario::ReviewDispatch {
+        let dispatch = |client: &StorageV2Client,
+                        key: &str,
+                        id: &str,
+                        version: u64,
+                        transition: Value| {
+            let payload = json!({"namespace":"research.runs.v1","key":key,"user_id":1,
+            "expected_version":"research-review-dispatch/v1","research_review":{
+                "version":version,"producer_id":"33333333333333333333333333333333","transition":transition
+            }});
+            client.command("record.put", payload.as_object(), Some(id), None)
+        };
+        let command =
+            |key, id, version, transition| dispatch(&storage, key, id, version, transition);
+        let nonce = "44444444444444444444444444444444";
+        let request = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let reserve = |slot, reserved_tokens| {
+            json!({"reserve":{
+                "slot":slot,"request_digest":request,"nonce":nonce,"reserved_tokens":reserved_tokens
+            }})
+        };
+        let foreign_key = format!("2:{task}");
+        assert!(command(&foreign_key, "cross-owner", 1, reserve(1, 20)).is_err());
+        assert!(command(&run_key, "old-alive", 1, reserve(1, 20)).is_err());
+        assert_eq!(get("research.runs.v1", &run_key), before);
+        old.kill().unwrap();
+        old.wait().unwrap();
+        assert!(command(&run_key, "over-budget", 1, reserve(1, 81)).is_err());
+        let journal = |phase: &str| {
+            let key = format!("1:{key_tail}-{:020}-{phase}", 4);
+            if let Some(sidecar) = &sidecar {
+                sidecar.query_fixture(
+                    "record.get",
+                    json!({
+                        "namespace":"research.physical_model_attempts.v1","key":key,"user_id":1
+                    }),
+                )
+            } else {
+                get("research.physical_model_attempts.v1", &key)
+            }
+        };
+
+        if let Some(sidecar) = &sidecar {
+            sidecar.execute_fixture_sql("CREATE TRIGGER fail_review_state BEFORE UPDATE ON storage_records
+                WHEN NEW.namespace='research.runs.v1' BEGIN SELECT RAISE(ABORT, 'forced review state failure'); END");
+            assert!(command(&run_key, "injected-partial-write", 1, reserve(1, 20)).is_err());
+            assert_eq!(get("research.runs.v1", &run_key), before);
+            assert!(journal("dispatch_intent").is_null());
+            sidecar.execute_fixture_sql("DROP TRIGGER fail_review_state");
+        }
+        let contender = StorageV2Client::new(read_connection_file(&config).unwrap()).unwrap();
+        contender.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let results = {
+            let barrier = std::sync::Barrier::new(2);
+            let compete = |client, id| {
+                barrier.wait();
+                dispatch(client, &run_key, id, 1, reserve(1, 20))
+            };
+            let (first, second) = thread::scope(|s| {
+                let first = s.spawn(|| compete(&storage, "first-reserve"));
+                let second = compete(&contender, "concurrent-reserve");
+                (first.join().unwrap(), second)
+            });
+            [first, second]
+        };
+        let accepted: Vec<_> = results.into_iter().filter_map(Result::ok).collect();
+        assert_eq!(
+            accepted.len(),
+            1,
+            "concurrent requests granted two send leases"
+        );
+        let admitted = accepted.into_iter().next().unwrap();
+        assert_eq!(
+            admitted,
+            json!({"version":2,"changed":true,"attempt_ordinal":4})
+        );
+        let pending = get("research.runs.v1", &run_key);
+        assert_eq!(
+            pending["value"]["checkpoint"]["review_dispatch_v1"]["pending"]["attempt_ordinal"],
+            4
+        );
+        assert!(command(&run_key, "stale-cas", 1, reserve(1, 20)).is_err());
+        assert!(command(&run_key, "current-replay", 2, reserve(1, 20)).is_err());
+        assert_eq!(get("research.runs.v1", &run_key), pending);
+
+        let settle = |nonce, prompt, completion, total| {
+            json!({"settle":{
+                "slot":1,"request_digest":request,"nonce":nonce,"attempt_ordinal":4,"model":"fixture",
+                "response":"provider actually charged for a malformed rubric",
+                "usage":{"prompt_tokens":prompt,"completion_tokens":completion,"total_tokens":total}
+            }})
+        };
+        assert!(command(&run_key, "wrong-nonce", 2, settle("other", 5, 4, 9)).is_err());
+        assert!(command(&run_key, "bad-meter", 2, settle(nonce, 5, 4, 10)).is_err());
+        assert_eq!(get("research.runs.v1", &run_key), pending);
+        let settled = command(&run_key, "settle", 2, settle(nonce, 19, 6, 25)).unwrap();
+        assert_eq!(
+            settled,
+            json!({"version":3,"changed":true,"attempt_ordinal":4})
+        );
+        let saved = get("research.runs.v1", &run_key);
+        assert_eq!(
+            saved["value"]["checkpoint"]["review_dispatch_v1"]["consumed_tokens"],
+            45
+        );
+        assert!(saved["value"]["checkpoint"]["review_dispatch_v1"]["pending"].is_null());
+        assert_eq!(
+            saved["value"]["checkpoint"]["review_dispatch_v1"]["settled"][0]["receipt"]["response"],
+            "provider actually charged for a malformed rubric"
+        );
+        assert_eq!(
+            command(&run_key, "settled-replay", 3, settle(nonce, 19, 6, 25)).unwrap(),
+            json!({"version":3,"changed":false})
+        );
+        assert!(command(&run_key, "settled-slot", 3, reserve(1, 20)).is_err());
+        assert!(command(&run_key, "charged-budget", 3, reserve(2, 56)).is_err());
+        assert_eq!(get("research.runs.v1", &run_key), saved);
+        let intent = journal("dispatch_intent");
+        let terminal = journal("terminal");
+        assert_eq!(intent["version"], 1);
+        assert_eq!(intent["value"]["reserved_tokens"], 20);
+        assert_eq!(intent["value"]["account_observed_tokens"], 20);
+        assert_eq!(terminal["version"], 1);
+        assert_eq!(terminal["value"]["reported_tokens"], 25);
+        assert_eq!(terminal["value"]["account_observed_tokens"], 45);
+        return;
+    }
+    if scenario == Scenario::OldPaidEvaluation {
         old.kill().unwrap();
         old.wait().unwrap();
         let (key, value) = final_receipt.unwrap();

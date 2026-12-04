@@ -1,4 +1,4 @@
-//! Owner-scoped HTTP serving of retained knowledge asset originals.
+//! Owner-scoped HTTP serving of retained knowledge assets and activity.
 use super::knowledge_batch_upload::{json_response, seed_other, OTHER_KEY};
 use super::*;
 use sha2::{Digest, Sha256};
@@ -6,13 +6,14 @@ use tofu_storage_client::{
     read_connection_file, ClientConfig, KnownCredentialRedactor, StorageV2Client,
 };
 
+const ACTIVITY: &str = "/api/v4/knowledge/activity";
 const ASSET: &str = "/api/v4/knowledge/assets/retained-image";
 const MIME: &str = "image/x-portable-pixmap";
 const ORIGINAL: &str = "P3\n1 1\n255\n0 64 255\n";
 const NAME: &str = "retained-image.ppm";
 
 #[test]
-fn serves_knowledge_asset_original_through_sqlite() {
+fn serves_knowledge_asset_and_activity_through_sqlite() {
     let root = scratch("knowledge-asset-sqlite");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
     seed_other(|operation, payload, id| sidecar.seed(operation, payload, id));
@@ -26,7 +27,7 @@ fn serves_knowledge_asset_original_through_sqlite() {
 }
 
 #[test]
-fn serves_knowledge_asset_original_through_tofu_db() {
+fn serves_knowledge_asset_and_activity_through_tofu_db() {
     let root = scratch("knowledge-asset-tofudb");
     let database = Arc::new(Mutex::new(
         AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
@@ -55,10 +56,7 @@ fn serves_knowledge_asset_original_through_tofu_db() {
 }
 
 fn verify_original(root: PathBuf, connection: Value, foreign_connection: Value) {
-    let connection_file = root.join("asset-fixture-connection.json");
-    std::fs::write(&connection_file, connection.to_string()).unwrap();
-    let client = StorageV2Client::new(read_connection_file(&connection_file).unwrap()).unwrap();
-    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let client = fixture_storage(&root.join("owner-storage.json"), &connection);
     let document_id = "asset-document";
     let receipt = client.command(
         "knowledge.document.create",
@@ -72,6 +70,7 @@ fn verify_original(root: PathBuf, connection: Value, foreign_connection: Value) 
                     "id":"retained-image","kind":"image","ordinal":0,"mime_type":MIME,"stored_name":NAME,
                     "sha256":format!("{:x}",Sha256::digest(ORIGINAL)),"size_bytes":ORIGINAL.len(),
                     "width":1,"height":1,"page":1,"created_at":100,"updated_at":100,
+                    "enrichment_status":"pending",
                 }]
             }
         }).as_object(), Some("seed-asset-original"), None,
@@ -100,7 +99,7 @@ fn verify_original(root: PathBuf, connection: Value, foreign_connection: Value) 
 
     let other = start_server_at_connection(
         scratch(&format!("{}-foreign-asset", server.address.port())),
-        foreign_connection,
+        foreign_connection.clone(),
         |_, cmd| {
             cmd.env("TOFUDB_OWNER_ID", "2")
                 .env("TOFU_AUTH_MODE", "multi-user");
@@ -114,6 +113,81 @@ fn verify_original(root: PathBuf, connection: Value, foreign_connection: Value) 
         404,
     );
 
+    seed_activity_document(&client, 1, "asset-shared", "shared", &["running", "failed"]);
+    seed_activity_document(&client, 1, "asset-draft", "draft", &["pending", "failed"]);
+    seed_activity_document(
+        &client,
+        1,
+        "asset-attachment",
+        "attachment",
+        &["running", "no_vision"],
+    );
+
+    let foreign_activity = || request_with_token(other.address, "GET", ACTIVITY, Some(OTHER_KEY));
+    let assert_activity = |response: String, pending_assets, asset_issues| {
+        let result = json_response(&response, 200);
+        assert_eq!(
+            result["data"],
+            json!({
+                "pending_assets":pending_assets,"asset_issues":asset_issues,"visual_enrichment":false,
+            })
+        );
+    };
+    assert_activity(get(server.address, ACTIVITY), 2, 1);
+    assert_activity(foreign_activity(), 0, 0);
+
+    let foreign_storage = fixture_storage(&root.join("foreign-storage.json"), &foreign_connection);
+    seed_activity_document(
+        &foreign_storage,
+        2,
+        "foreign-asset-library",
+        "library",
+        &["pending", "failed", "no_vision"],
+    );
+    assert_activity(foreign_activity(), 1, 2);
+    assert_activity(get(server.address, ACTIVITY), 2, 1);
+
+    json_response(
+        &request(
+            server.address,
+            "DELETE",
+            "/api/v4/knowledge/documents/asset-shared",
+        ),
+        200,
+    );
+    assert_activity(get(server.address, ACTIVITY), 1, 0);
+
+    let set_enabled = |address, token, enabled| {
+        let response = request_with_body(
+            address,
+            "POST",
+            "/api/v4/knowledge/settings",
+            token,
+            &json!({"enabled":enabled}).to_string(),
+        );
+        let state = json_response(&response, 200);
+        assert_eq!(state["data"]["enabled"], enabled);
+        assert_eq!(state["data"]["available"], enabled);
+        assert_eq!(state["data"]["visual_enrichment"], false);
+        assert!(!state["data"]["documents"].as_array().unwrap().is_empty());
+    };
+    let assert_state = |address, token, enabled| {
+        let response = request_with_token(address, "GET", "/api/v4/knowledge", token);
+        let state = json_response(&response, 200);
+        assert_eq!(state["data"]["enabled"], enabled);
+        assert_eq!(state["data"]["available"], enabled);
+    };
+
+    set_enabled(server.address, None, false);
+    assert_state(server.address, None, false);
+    assert_state(other.address, Some(OTHER_KEY), true);
+    assert_activity(get(server.address, ACTIVITY), 1, 0);
+    set_enabled(other.address, Some(OTHER_KEY), false);
+    set_enabled(server.address, None, true);
+    assert_state(server.address, None, true);
+    assert_state(other.address, Some(OTHER_KEY), false);
+    assert_activity(foreign_activity(), 1, 2);
+
     let outside = root.join("outside-assets");
     std::fs::create_dir(&outside).unwrap();
     std::fs::rename(&asset, outside.join(NAME)).unwrap();
@@ -123,4 +197,45 @@ fn verify_original(root: PathBuf, connection: Value, foreign_connection: Value) 
     std::fs::remove_dir(&assets).unwrap();
     std::os::unix::fs::symlink(&outside, &assets).unwrap();
     json_response(&get(server.address, ASSET), 404);
+}
+
+fn fixture_storage(path: &Path, connection: &Value) -> StorageV2Client {
+    std::fs::write(path, connection.to_string()).unwrap();
+    let client = StorageV2Client::new(read_connection_file(path).unwrap()).unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    client
+}
+
+fn seed_activity_document(
+    client: &StorageV2Client,
+    owner: u64,
+    id: &str,
+    scope: &str,
+    statuses: &[&str],
+) {
+    let assets = statuses
+        .iter()
+        .enumerate()
+        .map(|(i, status)| {
+            let asset_id = format!("{id}-{i}");
+            json!({
+                "id":asset_id,"ordinal":i,"kind":"image","mime_type":MIME,
+                "stored_name":format!("{asset_id}.ppm"),"size_bytes":ORIGINAL.len(),
+                "sha256":format!("{:x}",Sha256::digest(ORIGINAL)),
+                "enrichment_status":status,"created_at":100,"updated_at":100,
+            })
+        })
+        .collect::<Vec<_>>();
+    let result = client.command(
+        "knowledge.document.create",
+        json!({
+            "user_id":owner,"document_id":id,"document":{
+                "id":id,"name":"fixture.ppm","kind":"image","stored_name":format!("{id}.source"),
+                "sha256":format!("{:x}",Sha256::digest(id)),"size_bytes":ORIGINAL.len(),
+                "method":"fixture","text_chars":0,"chunk_count":0,"scope":scope,
+                "created_at":100,"updated_at":100,"chunks":[],"assets":assets,
+            },
+        }).as_object(), Some(id), None,
+    ).unwrap();
+    assert_eq!(result["document"]["id"], id);
 }

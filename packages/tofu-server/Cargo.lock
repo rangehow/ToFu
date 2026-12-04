@@ -2404,6 +2404,7 @@ dependencies = [
  "tofu-licensing",
  "tofu-llm",
  "tofu-model-routing",
+ "tofu-oauth",
  "tofu-orchestration",
  "tofu-project",
  "tofu-research",
@@ -2539,6 +2540,23 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "url",
+]
+
+[[package]]
+name = "tofu-oauth"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "getrandom 0.2.17",
+ "hex",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
+ "uuid",
 ]
 
 [[package]]

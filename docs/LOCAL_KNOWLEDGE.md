@@ -191,9 +191,11 @@ model request is bounded and honest about partial coverage:
   limits, and supported formats; accepts `page`, `page_size`, `query`,
   `category`, and `sort`
 - `GET /api/v4/knowledge/activity` — index-backed lightweight enrichment counts
-  for polling; it does not rescan or return the document catalogue
+  for polling on TofuDB and SQLite. Counts cover the current owner's library
+  and shared assets without returning the document catalogue.
 - `POST /api/v4/knowledge/settings` — independently control model retrieval and
-  consent-gated visual enrichment
+  consent-gated visual enrichment. The `enabled` retrieval setting is persisted
+  by the current user's TofuDB or SQLite authority.
 - `POST /api/v4/knowledge/documents` — upload and index one batch
 - `POST /api/v4/knowledge/search` — authenticated lexical retrieval preview
   from the selected TofuDB or SQLite index. Results include the owner's library

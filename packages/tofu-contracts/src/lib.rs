@@ -13,4 +13,5 @@ pub mod orchestration_role_chain;
 pub mod pending_guidance;
 pub mod project_dispatch;
 pub mod research_discovery;
+pub mod research_review_dispatch;
 pub mod wire;

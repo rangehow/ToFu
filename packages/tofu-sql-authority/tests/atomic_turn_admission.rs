@@ -201,6 +201,95 @@ fn attended_sql_regenerate_rolls_back_the_attempt_if_worker_queueing_fails() {
 }
 
 #[test]
+fn attended_sql_discard_rechecks_the_review_and_rolls_back_the_exact_suffix() {
+    let directory = tempfile::tempdir().unwrap();
+    let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();
+    let conversation = "browser-regenerate-discard";
+    invoke(&backend, "conversation.create", "new-conversation", json!({
+        "conv_id":conversation,"user_id":11,
+    })).unwrap();
+    let append = |id, actor, kind, text| invoke(&backend, "turn.append_settled", id, json!({
+        "conversation_id":conversation,"user_id":11,"command_id":id,"turn_id":id,
+        "actor":actor,"kind":kind,"projection":{"content":text},
+    })).unwrap();
+    let input = append("input", "human", "input", "Original question");
+    let reply = append("reply", "assistant", "reply", "Original answer");
+    let later = append("later", "human", "input", "Old preview");
+    let principal = json!({"kind":"user","subject_id":"account:browser",
+        "owner_user_id":11,"tenant_id":"7","scopes":[]});
+    let mut payload = json!({
+        "conversation_id":conversation,"user_id":11,"command_id":"regenerate-discard","turn_id":"reply",
+        "expected_conversation_revision":later["conversationRevision"],
+        "expected_projection_revision":reply["turn"]["projectionRevision"],
+        "expected_input_projection_revision":input["turn"]["projectionRevision"],
+        "input_update":{"content":"Edited question"},
+        "operation":"regenerate","dispatch_mode":"conversation_executor",
+        "target_actor":"assistant","target_kind":"reply","dispatch_principal":principal,
+        "config":{"model":"fixture","_dispatchRequestStartedAtMs":1000,
+            "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}},
+    });
+    let retry = |id, body: &Value| invoke(&backend, "turn.attempt.create", id, body.clone());
+    let review = retry("review", &payload).unwrap();
+    assert_eq!(review["error"]["kind"], "later_turns_unacknowledged");
+    assert_eq!(review["laterTurns"]["turnIds"], json!(["later"]));
+    assert_eq!(review["laterTurns"]["turns"][0]["preview"], "Old preview");
+    let rewritten = invoke(&backend, "turn.projection.update", "rewritten", json!({
+        "conversation_id":conversation,"user_id":11,"turn_id":"later",
+        "expected_projection_revision":later["turn"]["projectionRevision"],
+        "projection":{"content":"Changed under the same Turn ID"},
+    })).unwrap();
+    payload["expected_conversation_revision"] = rewritten["conversationRevision"].clone();
+    payload["discard_later_turn_ids"] = review["laterTurns"]["turnIds"].clone();
+    payload["reviewed_conversation_revision"] = review["laterTurnsReviewRevision"].clone();
+    let renewed = retry("outdated-confirmation", &payload).unwrap();
+    assert_eq!(renewed["error"]["kind"], "later_turns_changed");
+    assert_eq!(renewed["laterTurns"]["turnIds"], json!(["later"]));
+    assert_eq!(renewed["laterTurns"]["turns"][0]["preview"], "Changed under the same Turn ID");
+    payload["reviewed_conversation_revision"] = renewed["laterTurnsReviewRevision"].clone();
+    let fixture = |sql: &str| backend.command("test.fixture", "", None, &|session| {
+        session.execute(sql, &[])?;
+        Ok(Value::Null)
+    }, Instant::now() + Duration::from_secs(10), false, None).unwrap();
+    fixture("UPDATE storage_conversation_turns SET status='running' WHERE turn_id='later'");
+    assert_eq!(retry("live-tail", &payload).unwrap_err().code, "database_conflict");
+    fixture("UPDATE storage_conversation_turns SET status='completed' WHERE turn_id='later'");
+    let branch = invoke(&backend, "turn.branch.create", "saved-branch", json!({
+        "conversation_id":conversation,"user_id":11,"parent_turn_id":"later",
+        "expected_projection_revision":rewritten["turn"]["projectionRevision"],
+    })).unwrap();
+    payload["expected_conversation_revision"] = branch["conversationRevision"].clone();
+    payload["reviewed_conversation_revision"] = branch["conversationRevision"].clone();
+    assert_eq!(retry("saved-branch", &payload).unwrap_err().code, "turn_lane_advanced");
+    let removed_branch = invoke(&backend, "turn.branch.delete", "delete-saved-branch", json!({
+        "conversation_id":conversation,"user_id":11,"parent_turn_id":"later",
+        "lane_id":branch["lane"]["laneId"],
+    })).unwrap();
+    assert_eq!(removed_branch["deletedTurnIds"], json!([]));
+    payload["expected_conversation_revision"] = removed_branch["conversationRevision"].clone();
+    let unbranched_review = retry("review-unbranched-tail", &payload).unwrap();
+    assert_eq!(unbranched_review["error"]["kind"], "later_turns_changed");
+    payload["reviewed_conversation_revision"] = unbranched_review["laterTurnsReviewRevision"].clone();
+    fixture("CREATE TRIGGER reject_discard_enqueue BEFORE INSERT ON storage_worker_jobs BEGIN SELECT RAISE(ABORT, 'forced queue failure'); END");
+    assert!(retry("failed-confirmation", &payload).is_err());
+    let read = |id| backend.query(|session| {
+        (registry()["turn.get"].handler)(session, json!({
+            "conversation_id":conversation,"turn_id":id,"user_id":11,
+        }).as_object().unwrap())
+    }, Instant::now() + Duration::from_secs(10)).unwrap();
+    assert_eq!(read("later")["projection"]["content"], "Changed under the same Turn ID");
+    assert_eq!(read("input"), input["turn"]);
+    assert_eq!(read("reply"), reply["turn"]);
+    fixture("DROP TRIGGER reject_discard_enqueue");
+    let accepted = retry("approved", &payload).unwrap();
+    assert_eq!(accepted["deletedTurnIds"], json!(["later"]));
+    assert_eq!(accepted["submittedTurn"]["projection"]["content"], "Edited question");
+    assert!(accepted["attempt"]["taskId"].is_string());
+    assert!(read("later").is_null());
+    assert_eq!(retry("replay", &payload).unwrap()["attempt"], accepted["attempt"]);
+    backend.close();
+}
+
+#[test]
 fn worker_dispatch_and_turn_birth_commit_or_roll_back_together() {
     let directory = tempfile::tempdir().unwrap();
     let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();

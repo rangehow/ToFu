@@ -50,6 +50,7 @@ export interface TurnOperationOptions {
   humanResponse?: unknown;
   /** The owner's acknowledgement naming exactly the later Turns to discard. */
   discardLaterTurnIds?: readonly string[];
+  discardLaterTurnsReviewRevision?: number;
 }
 
 
@@ -197,6 +198,10 @@ export function buildTurnOperationRequest(
   }
   if (options?.discardLaterTurnIds) {
     request.discardLaterTurnIds = [...options.discardLaterTurnIds];
+    const revision = options.discardLaterTurnsReviewRevision;
+    if (typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 0) {
+      request.config = { ...turnProjectionRecord(request.config), discardLaterTurnsReviewRevision: revision };
+    }
   }
   return request;
 }

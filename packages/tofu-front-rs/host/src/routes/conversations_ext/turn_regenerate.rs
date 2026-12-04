@@ -6,7 +6,7 @@ use tofu_conversation_sync::command_policy::{
 
 use super::turn_submit::{meaningful, ordinary_config, protected, scoped_tenant, AdmissionError};
 use super::*;
-use crate::routes::{sha256_hex, v4_json_response, v4_problem_with_code};
+use crate::routes::{raw_json_response, sha256_hex, v4_json_response, v4_problem_with_code};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn submit(
@@ -52,6 +52,19 @@ pub(super) async fn submit(
     let Some(config) = parsed.get("config").and_then(Value::as_object) else {
         return bad_request("config object required");
     };
+    let acknowledged = normalized
+        .get("discardLaterTurnIds")
+        .filter(|ids| !ids.is_null());
+    let review_revision = config
+        .get("discardLaterTurnsReviewRevision")
+        .and_then(Value::as_u64);
+    if acknowledged
+        .and_then(Value::as_array)
+        .is_some_and(|ids| !ids.is_empty())
+        && review_revision.is_none()
+    {
+        return bad_request("A reviewed conversation revision is required to discard later Turns");
+    }
     let input = match parsed.get("inputUpdate") {
         None | Some(Value::Null) => None,
         Some(Value::Object(input)) => {
@@ -101,13 +114,18 @@ pub(super) async fn submit(
     {
         return bad_request("expectedInputProjectionRevision requires an input edit");
     }
-    if parsed.iter().any(|(field, value)| match field.as_str() {
-        "commandId" | "operation" | "expectedProjectionRevision" | "config" | "resumeAnchor" => {
-            false
-        }
-        "discardLaterTurnIds" => meaningful(value),
-        "inputUpdate" | "expectedInputProjectionRevision" => false,
-        _ => true,
+    if parsed.keys().any(|field| {
+        !matches!(
+            field.as_str(),
+            "commandId"
+                | "operation"
+                | "expectedProjectionRevision"
+                | "config"
+                | "resumeAnchor"
+                | "discardLaterTurnIds"
+                | "inputUpdate"
+                | "expectedInputProjectionRevision"
+        )
     }) || protected(conversation_id, config)
         || [
             "externalRuntime",
@@ -170,6 +188,7 @@ pub(super) async fn submit(
         "resume_anchor":parsed.get("resumeAnchor"),
         "input_update":input.as_ref().map(|(projection, _)| projection),
         "expected_input_projection_revision":input.as_ref().map(|(_, revision)| revision),
+        "discard_later_turn_ids":acknowledged, "reviewed_conversation_revision":review_revision,
         "dispatch_principal":config["_conversationExecutionIdentity"]["principal"], "config":config,
     });
     let receipt_id = format!(
@@ -185,6 +204,9 @@ pub(super) async fn submit(
         .await
     {
         Ok(Value::Object(mut result)) => {
+            if result.get("laterTurns").is_some_and(Value::is_object) {
+                return raw_json_response(method, StatusCode::CONFLICT, &Value::Object(result));
+            }
             let aborted = result.get("aborted") == Some(&Value::Bool(true));
             if aborted {
                 result.insert("conversationRevision".into(), json!(conversation_revision));

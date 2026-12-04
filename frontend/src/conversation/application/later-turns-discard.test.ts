@@ -39,6 +39,17 @@ function ports(choice: string | null) {
 }
 
 describe('laterTurnsRefusal', () => {
+  it('reads the revision of the authority snapshot the owner is reviewing', () => {
+    const response = refusalError('later_turns_unacknowledged');
+    expect(laterTurnsRefusal({ ...response, body: {
+      ...response.body, laterTurnsReviewRevision: 23,
+    } })?.reviewRevision).toBe(23);
+    expect(laterTurnsRefusal({ ...response, body: {
+      ...response.body, laterTurnsReviewRevision: -1,
+    } })?.reviewRevision).toBeUndefined();
+    expect(laterTurnsDiscardCommandId('retry', ['b'], 23))
+      .not.toBe(laterTurnsDiscardCommandId('retry', ['b'], 24));
+  });
   it('reads the typed 409 closure from a failed createAttempt', () => {
     const refusal = laterTurnsRefusal(refusalError('later_turns_unacknowledged'));
     expect(refusal?.kind).toBe('later_turns_unacknowledged');

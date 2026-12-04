@@ -496,7 +496,8 @@ impl SessionTransport for SqlSession {
             && (
                 (payload.get("expected_version") == Some(&cached_discovery_protocol["birth"])
                     && payload.get("research_birth").is_some_and(Value::is_object))
-                || payload.get("expected_version") == Some(&cached_discovery_protocol["harvest"])
+                || (payload.get("expected_version") == Some(&cached_discovery_protocol["harvest"])
+                    && payload.get("worker_claim").is_some_and(Value::is_object))
             )
             && payload.get("tenant_id").is_none_or(|value| value == "")
             && research_keyed_record(self.owner, payload);

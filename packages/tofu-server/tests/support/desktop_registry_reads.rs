@@ -273,6 +273,46 @@ fn desktop_token_revoke_disconnects_a_paired_sqlite_node() {
     );
 }
 
+#[test]
+fn desktop_patch_persists_a_paired_sqlite_node_name() {
+    let root = scratch("desktop-rename-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let server = start_server_at_connection(root, json!({
+        "host":"127.0.0.1", "port":sidecar.authority.port, "token":TOKEN,
+        "backend":"sqlite", "protocol":"storage.v1", "ownerId":1,
+    }), |_, _| {});
+    let node = "rename-fixture";
+    let code = json_response(&request_with_body(
+        server.address, "POST", "/api/v4/desktop/pair-code", None, "{}",
+    ), 201);
+    let paired = json_response(&request_with_body(
+        server.address, "POST", "/api/desktop/pair", None,
+        &json!({"code":code["data"]["code"], "node_id":node, "name":"Before"}).to_string(),
+    ), 201);
+    let read = || sidecar.query_fixture("record.get", json!({
+        "namespace":"desktop.node.v1", "key":format!("1:{node}"),
+    }));
+    for (name, state) in [("Pending name", "pending"), ("Confirmed name", "active")] {
+        if state == "active" {
+            json_response(&request_with_body(server.address, "POST",
+                &format!("/api/v4/desktop/nodes/{node}/confirm"), None, "{}",
+            ), 200);
+        }
+        let before = read();
+        assert_eq!(json_response(&request_with_body(server.address, "PATCH",
+            &format!("/api/v4/desktop/nodes/{node}"), None,
+            &json!({"name":format!(" {name} ")}).to_string(),
+        ), 200)["data"], json!({"node_id":node, "state":state}));
+        let after = read();
+        let mut expected = before["value"].clone();
+        expected["name"] = json!(name);
+        assert_eq!(after["value"], expected);
+        assert_eq!(after["version"].as_u64(), before["version"].as_u64().map(|v| v+1));
+    }
+    let token = paired["data"]["token"].as_str().unwrap();
+    json_response(&desktop_poll(server.address, token, node), 200);
+}
+
 fn verify_paired_revocation(
     server: &RunningServer,
     before_revoke: impl Fn(&str, &str, &str),

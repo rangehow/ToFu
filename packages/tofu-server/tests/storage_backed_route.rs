@@ -33,8 +33,7 @@ fn fake_authority() -> FakeAuthority {
 }
 
 fn fake_authority_for_project(project: Option<PathBuf>) -> FakeAuthority {
-    let database =
-        project.map(|root| Arc::new(Mutex::new(AuthorityDatabase::initialize(&root).unwrap())));
+    let database = project.map(|root| Arc::new(Mutex::new(AuthorityDatabase::initialize(&root).unwrap())));
     authority_with_database(database)
 }
 
@@ -54,11 +53,7 @@ fn authority_with_database(database: Option<Arc<Mutex<AuthorityDatabase>>>) -> F
     FakeAuthority { port, seen }
 }
 
-fn serve(
-    stream: TcpStream,
-    seen: Arc<Mutex<Vec<(String, Value)>>>,
-    database: Option<&Mutex<AuthorityDatabase>>,
-) {
+fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Option<&Mutex<AuthorityDatabase>>) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
     let Ok(Message::Hello(hello)) = read_frame(&mut reader) else {
@@ -86,20 +81,13 @@ fn serve(
             .unwrap()
             .push((request.operation.clone(), payload.clone()));
         if let Some(database) = database {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
-            let scope = AuthenticatedScope {
-                owner_id: 1,
-                tenant_id: Some(1),
-            };
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap().as_millis() as u64;
+            let scope = AuthenticatedScope { owner_id: 1, tenant_id: Some(1) };
             let result = admit_request(&request, protocol, scope, now)
                 .map_err(|error| error.code())
-                .and_then(|admitted| {
-                    execute_admitted_request(&mut database.lock().unwrap(), admitted, now)
-                        .map_err(|error| error.code())
-                });
+                .and_then(|admitted| execute_admitted_request(&mut database.lock().unwrap(), admitted, now)
+                    .map_err(|error| error.code()));
             let (status, payload, error_code) = match result {
                 Ok(payload) => (0, payload, None),
                 Err(code) => (1, Vec::new(), Some(code.to_owned())),
@@ -107,15 +95,9 @@ fn serve(
             let response = Message::Response(Response {
                 correlation_id: request.correlation_id,
                 schema_id: request.schema_id,
-                payload,
-                status,
-                error_message: error_code.clone(),
-                error_code,
-                retryable: false,
+                payload, status, error_message: error_code.clone(), error_code, retryable: false,
             });
-            if write_frame(&mut writer, &response).is_err() {
-                return;
-            }
+            if write_frame(&mut writer, &response).is_err() { return; }
             continue;
         }
         let answer = match request.operation.as_str() {
@@ -475,16 +457,8 @@ fn standalone_server_drains_checkpoints_and_dispatches_repairs_through_storage()
     use tofu_project::git_landing_engine::queue::LandingQueue;
 
     fn git(path: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .current_dir(path)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let output = Command::new("git").current_dir(path).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
@@ -496,29 +470,14 @@ fn standalone_server_drains_checkpoints_and_dispatches_repairs_through_storage()
     std::fs::create_dir(&canonical).unwrap();
     git(&canonical, &["init", "-qb", "development"]);
     git(&canonical, &["config", "user.name", "Integration Test"]);
-    git(
-        &canonical,
-        &["config", "user.email", "tests@example.invalid"],
-    );
+    git(&canonical, &["config", "user.email", "tests@example.invalid"]);
     std::fs::write(canonical.join("file.txt"), "base\n").unwrap();
     git(&canonical, &["add", "."]);
     git(&canonical, &["commit", "-qm", "base"]);
     for (branch, path) in [("main", &target), ("writer", &writer)] {
-        git(
-            &canonical,
-            &["worktree", "add", "-qb", branch, path.to_str().unwrap()],
-        );
+        git(&canonical, &["worktree", "add", "-qb", branch, path.to_str().unwrap()]);
     }
-    git(
-        &canonical,
-        &[
-            "worktree",
-            "add",
-            "--quiet",
-            "--detach",
-            ready.to_str().unwrap(),
-        ],
-    );
+    git(&canonical, &["worktree", "add", "--quiet", "--detach", ready.to_str().unwrap()]);
     std::fs::write(target.join("file.txt"), "target edit\n").unwrap();
     git(&target, &["commit", "-qam", "target edit"]);
     std::fs::write(writer.join("file.txt"), "writer edit\n").unwrap();
@@ -533,56 +492,32 @@ fn standalone_server_drains_checkpoints_and_dispatches_repairs_through_storage()
     });
     assert!(get(server.address, "/api/health").starts_with("HTTP/1.1 200"));
     let storage = tofu_front_host::storage_auth::open_storage_client(
-        &server
-            .data_dir
-            .parent()
-            .unwrap()
-            .join("storage-connection.json"),
-        1,
-    )
-    .unwrap();
+        &server.data_dir.parent().unwrap().join("storage-connection.json"), 1,
+    ).unwrap();
     let create = json!({"conv_id":"conversation","user_id":1,"settings":{
         "model":"gpt-4.1","projectPath":canonical,
     }});
-    storage
-        .command(
-            "conversation.create",
-            create.as_object(),
-            Some("integration-conversation"),
-            None,
-        )
+    storage.command("conversation.create", create.as_object(), Some("integration-conversation"), None)
         .unwrap();
     let env = || std::env::vars().collect();
     assert!(LandingQueue::checkpoint(&canonical, "conversation", 1, env()).is_err());
     let submitted = LandingQueue::checkpoint(&writer, "conversation", 1, env()).unwrap();
     assert_eq!(submitted["sourceTip"], git(&writer, &["rev-parse", "HEAD"]));
     let independent = LandingQueue::checkpoint(&ready, "conversation", 1, env()).unwrap();
-    assert!(independent["branch"]
-        .as_str()
-        .unwrap()
-        .starts_with("tofu/checkpoints/"));
+    assert!(independent["branch"].as_str().unwrap().starts_with("tofu/checkpoints/"));
 
     let deadline = Instant::now() + Duration::from_secs(15);
     let queue = LandingQueue::open(&target, env()).unwrap();
     let (request, task) = loop {
-        let dispatch = authority
-            .seen
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(operation, _)| operation == "turn.create_pair")
-            .map(|(_, body)| body.clone());
+        let dispatch = authority.seen.lock().unwrap().iter()
+            .find(|(operation, _)| operation == "turn.create_pair").map(|(_, body)| body.clone());
         let state = queue.status().unwrap();
         if let Some(request) = dispatch.filter(|_| target.join("independent.txt").exists()) {
             if let Some(task) = state["records"]["writer"]["repair"]["taskId"].as_str() {
                 break (request, task.to_owned());
             }
         }
-        assert!(
-            Instant::now() < deadline,
-            "integration service did not dispatch and drain: {}",
-            server.stderr.lock().unwrap()
-        );
+        assert!(Instant::now() < deadline, "integration service did not dispatch and drain: {}", server.stderr.lock().unwrap());
         thread::sleep(Duration::from_millis(30));
     };
     assert_eq!(request["conversation_id"], "conversation");
@@ -591,19 +526,11 @@ fn standalone_server_drains_checkpoints_and_dispatches_repairs_through_storage()
     assert_eq!(request["dispatch_worker"], true);
     assert_eq!(request["require_lane_idle"], true);
     let key = json!({"task_id":task,"user_id":1});
-    let job = storage
-        .query("worker_job.get", key.as_object(), None, None)
-        .unwrap();
+    let job = storage.query("worker_job.get", key.as_object(), None, None).unwrap();
     assert_eq!(job["status"], "queued", "{job}");
-    assert!(request["config"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
+    assert!(request["config"]["tools"].as_array().unwrap().iter()
         .any(|tool| tool["function"]["name"] == "integration_checkpoint"));
-    assert_eq!(
-        std::fs::read_to_string(target.join("file.txt")).unwrap(),
-        "target edit\n"
-    );
+    assert_eq!(std::fs::read_to_string(target.join("file.txt")).unwrap(), "target edit\n");
 
     drop(server);
     std::fs::remove_dir_all(fixture).unwrap();
@@ -764,10 +691,7 @@ fn scene_regeneration_and_revert_reach_the_native_owner_over_http() {
         let scene = job.join("scenes/s1");
         std::fs::create_dir_all(scene.join(".versions")).unwrap();
         for (path, contents) in [
-            (
-                "job.json",
-                r#"{"user_id":1,"state":"done","width":640,"height":360}"#,
-            ),
+            ("job.json", r#"{"user_id":1,"state":"done","width":640,"height":360}"#),
             ("scenes.json", r#"[{"id":"s1","start":0,"end":1.5}]"#),
             ("scenes/s1/index.html", "current scene"),
             ("scenes/s1/s1.mp4", "prior clip"),
@@ -783,43 +707,28 @@ fn scene_regeneration_and_revert_reach_the_native_owner_over_http() {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
             path
         };
-        let render = install_fixture(
-            "render-fixture",
-            r#"#!/bin/sh
+        let render = install_fixture("render-fixture", r#"#!/bin/sh
 for out do :; done
 cat index.html > "$out"
-"#,
-        );
-        let ffprobe = install_fixture(
-            "probe-fixture",
-            r#"#!/bin/sh
+"#);
+        let ffprobe = install_fixture("probe-fixture", r#"#!/bin/sh
 printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"h264","r_frame_rate":"30/1","width":640,"height":360,"duration":"1.5"}]}'
-"#,
-        );
-        let ffmpeg = install_fixture(
-            "codec-fixture",
-            r#"#!/bin/sh
+"#);
+        let ffmpeg = install_fixture("codec-fixture", r#"#!/bin/sh
 while [ "$1" != -i ]; do shift; done
 src=$2
 for out do :; done
 cat "$src" > "$out"
-"#,
-        );
-        command
-            .env("TOFU_FFMPEG", ffmpeg)
+"#);
+        command.env("TOFU_FFMPEG", ffmpeg)
             .env("TOFU_FFPROBE", ffprobe)
             .env("TOFU_HYPERFRAMES_BIN", render);
     });
 
-    let send = |parent, scene, op, body| {
-        request_with_body(
-            server.address,
-            "POST",
-            &format!("/api/v4/motion/videos/{parent}/scenes/{scene}/{op}"),
-            None,
-            body,
-        )
-    };
+    let send = |parent, scene, op, body| request_with_body(
+        server.address, "POST", &format!("/api/v4/motion/videos/{parent}/scenes/{scene}/{op}"),
+        None, body,
+    );
     let parse = |response: &str| {
         assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
@@ -834,10 +743,7 @@ cat "$src" > "$out"
                 assert_eq!(view["data"]["status"], "done", "{view}");
                 break view;
             }
-            assert!(
-                Instant::now() < deadline,
-                "motion task did not settle: {view}"
-            );
+            assert!(Instant::now() < deadline, "motion task did not settle: {view}");
             thread::sleep(Duration::from_millis(10));
         }
     };
@@ -846,133 +752,70 @@ cat "$src" > "$out"
     let invalid = send("film", "s1", "revert", r#"{"version":0}"#);
     assert!(invalid.starts_with("HTTP/1.1 400 "), "{invalid}");
 
-    let file = |name: &str| {
-        server
-            .data_dir
-            .join(Path::new("motion_video/jobs/film"))
-            .join(name)
-    };
+    let file = |name: &str| server.data_dir.join(Path::new("motion_video/jobs/film")).join(name);
     let regen = wait(parse(&send("film", "s1", "regen", "{}")));
     assert_eq!(regen["data"]["result"]["regen_of"], "film");
-    assert_eq!(
-        std::fs::read_to_string(file("final.mp4")).unwrap(),
-        "current scene"
-    );
+    assert_eq!(std::fs::read_to_string(file("final.mp4")).unwrap(), "current scene");
     let revert = wait(parse(&send("film", "s1", "revert", r#"{"version":1}"#)));
     assert_eq!(revert["data"]["result"]["version"], 1);
-    assert_eq!(
-        std::fs::read_to_string(file("final.mp4")).unwrap(),
-        "archived scene"
-    );
-    assert_eq!(
-        std::fs::read_to_string(file("scenes/s1/index.html")).unwrap(),
-        "archived scene"
-    );
+    assert_eq!(std::fs::read_to_string(file("final.mp4")).unwrap(), "archived scene");
+    assert_eq!(std::fs::read_to_string(file("scenes/s1/index.html")).unwrap(), "archived scene");
 }
 
 #[test]
 fn public_project_consultation_queues_exact_association_and_isolates_batch_failures() {
-    use sha2::{Digest, Sha256};
     use tofu_db::generated_storage_operations::STORAGE_SCHEMA_VERSION;
+    use sha2::{Digest, Sha256};
     use tofu_db::protocol::{NegotiatedProtocol, Request, PROTOCOL_VERSION};
     use tofu_project::dispatch_repo_core::{repo_batch_assignment_id, repo_batch_requests_derive};
 
     let directory = scratch("public-project-consultation");
-    let database = Arc::new(Mutex::new(
-        AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
-    ));
+    let database = Arc::new(Mutex::new(AuthorityDatabase::initialize(&directory.join("db")).unwrap()));
     let project = directory.join("project");
     std::fs::create_dir(&project).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
     let timestamp = now.as_secs_f64();
     let call = |owner, operation: &str, body: Value, command: Option<&str>| {
         let schema = STORAGE_SCHEMA_VERSION;
         let request = Request {
-            correlation_id: [9; 16],
-            deadline_unix_ms: now.as_millis() as u64 + 300_000,
-            owner_id: owner,
-            tenant_id: Some(1),
-            command_id: command.map(str::to_owned),
-            schema_id: schema,
-            operation: operation.to_owned(),
-            payload: serde_json::to_vec(&body).unwrap(),
+            correlation_id: [9; 16], deadline_unix_ms: now.as_millis() as u64 + 300_000,
+            owner_id: owner, tenant_id: Some(1), command_id: command.map(str::to_owned),
+            schema_id: schema, operation: operation.to_owned(), payload: serde_json::to_vec(&body).unwrap(),
         };
-        let protocol = NegotiatedProtocol {
-            protocol_version: PROTOCOL_VERSION,
-            schema_id: schema,
-        };
-        let scope = AuthenticatedScope {
-            owner_id: owner,
-            tenant_id: Some(1),
-        };
+        let protocol = NegotiatedProtocol { protocol_version: PROTOCOL_VERSION, schema_id: schema };
+        let scope = AuthenticatedScope { owner_id: owner, tenant_id: Some(1) };
         let admitted = admit_request(&request, protocol, scope, now.as_millis() as u64).unwrap();
-        let bytes = execute_admitted_request(
-            &mut database.lock().unwrap(),
-            admitted,
-            now.as_millis() as u64,
-        )
-        .unwrap_or_else(|error| panic!("{operation}: {error:?}"));
+        let bytes = execute_admitted_request(&mut database.lock().unwrap(), admitted, now.as_millis() as u64)
+            .unwrap_or_else(|error| panic!("{operation}: {error:?}"));
         serde_json::from_slice::<Value>(&bytes).unwrap()
     };
-    for id in [
-        "lead",
-        "worker",
-        "supported",
-        "stopped",
-        "unsupported",
-        "invalid-one",
-        "invalid-two",
-    ] {
-        call(
-            1,
-            "conversation.create",
-            json!({"conv_id":id,"user_id":1,"settings":{"projectPath":project}}),
-            Some(id),
-        );
+    for id in ["lead", "worker", "supported", "stopped", "unsupported", "invalid-one", "invalid-two"] {
+        call(1, "conversation.create", json!({"conv_id":id,"user_id":1,"settings":{"projectPath":project}}), Some(id));
     }
-    let source = call(
-        1,
-        "turn.append_settled",
-        json!({
-            "conversation_id":"lead","user_id":1,"command_id":"human-source",
-            "actor":"human","kind":"input","projection":{"content":"human"},"turn_id":"source",
-        }),
-        Some("human-source"),
-    );
-    let project_key = format!(
-        "1:{:x}",
-        Sha256::digest(project.to_str().unwrap().as_bytes())
-    );
+    let source = call(1, "turn.append_settled", json!({
+        "conversation_id":"lead","user_id":1,"command_id":"human-source",
+        "actor":"human","kind":"input","projection":{"content":"human"},"turn_id":"source",
+    }), Some("human-source"));
+    let project_key = format!("1:{:x}", Sha256::digest(project.to_str().unwrap().as_bytes()));
     let route = |verb: &str| format!("/api/v4/project/coordination/{verb}/dispatch");
-    call(
-        1,
-        "record.put",
-        json!({
-            "namespace":"project.coordination.binding.v1","key":project_key,"expected_version":0,
-            "value":{"projectPath":project,"conversationId":"lead","revision":8,"availability":"available"},
-        }),
-        Some("binding"),
-    );
+    call(1, "record.put", json!({
+        "namespace":"project.coordination.binding.v1","key":project_key,"expected_version":0,
+        "value":{"projectPath":project,"conversationId":"lead","revision":8,"availability":"available"},
+    }), Some("binding"));
     let witness = json!({"conversationId":"lead","turnId":"source","projectionRevision":source["turn"]["projectionRevision"]});
     let budget = json!({"deadline":timestamp+180.0,"maxTokens":800,"maxModelRequests":1});
-    let request = |recipient| {
-        json!({
-            "projectPath":project,"coordinatorId":"lead","recipientId":recipient,
-            "authorizationSource":witness,"brief":"Compare both choices","model":"frozen-model","budget":budget,
-        })
-    };
+    let request = |recipient| json!({
+        "projectPath":project,"coordinatorId":"lead","recipientId":recipient,
+        "authorizationSource":witness,"brief":"Compare both choices","model":"frozen-model","budget":budget,
+    });
     let grant = json!({
         "owner":1,"tenant":null,"subject":"user:1","createdAt":timestamp-5.0,"revoked":false,
         "revision":2,"bindingRevision":8,"lifecycleVersion":1,
     });
-    let assignment = |id: &str, request: Value| {
-        json!({
-            "collection":"assignments","id":id,"expected_version":0,
-            "value":{"id":id,"request":request,"grant":grant,"execution":null},
-        })
-    };
+    let assignment = |id: &str, request: Value| json!({
+        "collection":"assignments","id":id,"expected_version":0,
+        "value":{"id":id,"request":request,"grant":grant,"execution":null},
+    });
     let batch = |id: &str, recipients: &[&str], invalid: bool| {
         let workers: Vec<Value> = recipients.iter().map(|recipient| {
             json!({"recipientId":recipient,"brief":"Compare","model":"frozen-model","budget":budget})
@@ -983,14 +826,8 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
             "budget":{"deadline":timestamp+180.0,"maxTokens":800*workers.len(),"maxModelRequests":workers.len()},
         });
         let children = repo_batch_requests_derive(&batch_request).unwrap();
-        let ids: Vec<_> = (0..children.len())
-            .map(|index| repo_batch_assignment_id(id, index).unwrap())
-            .collect();
-        let mut rows: Vec<_> = ids
-            .iter()
-            .zip(children)
-            .map(|(id, request)| assignment(id, request))
-            .collect();
+        let ids: Vec<_> = (0..children.len()).map(|index| repo_batch_assignment_id(id, index).unwrap()).collect();
+        let mut rows: Vec<_> = ids.iter().zip(children).map(|(id, request)| assignment(id, request)).collect();
         if invalid {
             rows[1]["value"]["grant"]["tenant"] = json!("foreign");
         }
@@ -1006,69 +843,34 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     let (invalid_ids, invalid_children) = batch(invalid_id, &["invalid-one", "invalid-two"], true);
     let mut too_many = request("unsupported");
     too_many["budget"]["maxModelRequests"] = json!(2);
-    let mut changes = vec![
-        assignment("single", request("worker")),
-        assignment("unsupported", too_many),
-    ];
+    let mut changes = vec![assignment("single", request("worker")), assignment("unsupported", too_many)];
     changes.extend(children);
     changes.extend(invalid_children);
-    call(
-        1,
-        "project.dispatch.commit",
-        json!({
-            "user_id":1,"project_path":project,"head":{},"expected_revision":0,"changes":changes,
-        }),
-        Some("grants"),
-    );
+    call(1, "project.dispatch.commit", json!({
+        "user_id":1,"project_path":project,"head":{},"expected_revision":0,"changes":changes,
+    }), Some("grants"));
     let mut foreign = assignment("foreign", request("worker"));
     foreign["value"]["grant"]["owner"] = json!(2);
-    call(
-        2,
-        "project.dispatch.commit",
-        json!({
-            "user_id":2,"project_path":project,"head":{},"expected_revision":0,"changes":[foreign],
-        }),
-        Some("foreign-grant"),
-    );
+    call(2, "project.dispatch.commit", json!({
+        "user_id":2,"project_path":project,"head":{},"expected_revision":0,"changes":[foreign],
+    }), Some("foreign-grant"));
     // A genuine pre-existing pending Turn blocks its own batch child.
-    call(
-        1,
-        "turn.create_pair",
-        json!({
-            "user_id":1,"conversation_id":"stopped","command_id":"busy",
-            "expected_conversation_revision":0,"input_actor":"human","input_kind":"input",
-            "input_projection":{"content":"human lane owner"},"config":{},
-        }),
-        Some("busy"),
-    );
+    call(1, "turn.create_pair", json!({
+        "user_id":1,"conversation_id":"stopped","command_id":"busy",
+        "expected_conversation_revision":0,"input_actor":"human","input_kind":"input",
+        "input_projection":{"content":"human lane owner"},"config":{},
+    }), Some("busy"));
     let authority = authority_with_database(Some(database.clone()));
     let server = start_server("real-project-consultation", authority.port);
     let post = |kind: &str, field: &str, id: &str, status: u16| {
-        let response = request_with_body(
-            server.address,
-            "POST",
-            &route(kind),
-            None,
-            &json!({"projectPath":project,field:id}).to_string(),
-        );
-        assert!(
-            response.starts_with(&format!("HTTP/1.1 {status} ")),
-            "{response}\n{:?}",
-            authority.seen.lock().unwrap()
-        );
+        let response = request_with_body(server.address, "POST", &route(kind), None,
+            &json!({"projectPath":project,field:id}).to_string());
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}\n{:?}", authority.seen.lock().unwrap());
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
-    let read = |id: &str| {
-        call(
-            1,
-            "project.dispatch.get",
-            json!({
-                "user_id":1,"project_path":project,"collection":"assignments","id":id,
-            }),
-            None,
-        )["value"]
-            .clone()
-    };
+    let read = |id: &str| call(1, "project.dispatch.get", json!({
+        "user_id":1,"project_path":project,"collection":"assignments","id":id,
+    }), None)["value"].clone();
 
     let unsupported = post("assignments", "assignmentId", "unsupported", 501);
     assert_eq!(unsupported["code"], "project_dispatch_scope_unavailable");
@@ -1083,28 +885,17 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     assert_eq!(first, replay);
     let attempt = first["execution"]["attemptId"].as_str().unwrap();
     let task = format!("conversation-attempt:{attempt}");
-    let job = call(
-        1,
-        "worker_job.get",
-        json!({"user_id":1,"task_id":task}),
-        None,
-    );
+    let job = call(1, "worker_job.get", json!({"user_id":1,"task_id":task}), None);
     assert_eq!(job["taskId"], task);
     assert_eq!(job["payload"]["attemptId"], attempt);
-    assert_eq!(
-        read("single")["execution"]["attemptId"],
-        first["execution"]["attemptId"]
-    );
+    assert_eq!(read("single")["execution"]["attemptId"], first["execution"]["attemptId"]);
     assert_eq!(first["execution"]["status"], "pending");
     assert_eq!(first["execution"]["taskId"], task);
 
     let partial = post("batches", "batchId", batch_id, 200)["data"].clone();
     assert_eq!(partial["dispatches"][0]["status"], "accepted");
     assert_eq!(partial["dispatches"][1]["status"], "deferred");
-    assert_eq!(
-        partial["assignments"][0]["execution"]["attemptId"],
-        read(&ids[0])["execution"]["attemptId"]
-    );
+    assert_eq!(partial["assignments"][0]["execution"]["attemptId"], read(&ids[0])["execution"]["attemptId"]);
     assert!(read(&ids[1])["execution"].is_null());
     let replay = post("batches", "batchId", batch_id, 200)["data"].clone();
     assert_eq!(partial, replay);
@@ -1114,25 +905,13 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
 fn public_project_dispatch_preserves_typed_refusal_on_an_authority_without_consultations() {
     let authority = fake_authority();
     let server = start_server("project-dispatch-unsupported", authority.port);
-    let response = request_with_body(
-        server.address,
-        "POST",
-        "/api/v4/project/coordination/assignments/dispatch",
-        None,
-        r#"{"assignmentId":"one","projectPath":"/project"}"#,
-    );
+    let response = request_with_body(server.address, "POST",
+        "/api/v4/project/coordination/assignments/dispatch", None,
+        r#"{"assignmentId":"one","projectPath":"/project"}"#);
     assert!(response.starts_with("HTTP/1.1 501 "), "{response}");
-    assert!(
-        response.contains("project_dispatch_scope_unavailable"),
-        "{response}"
-    );
-    assert!(authority
-        .seen
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|(operation, _)| operation != "turn.create_pair"
-            && operation != "turn.attempt.dispatch_worker"));
+    assert!(response.contains("project_dispatch_scope_unavailable"), "{response}");
+    assert!(authority.seen.lock().unwrap().iter().all(|(operation, _)|
+        operation != "turn.create_pair" && operation != "turn.attempt.dispatch_worker"));
 }
 
 #[cfg(unix)]

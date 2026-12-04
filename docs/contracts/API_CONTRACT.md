@@ -1530,6 +1530,9 @@ The Rust rich-action endpoint `GET /api/response-assets/artifacts/{id}` requires
 `conversationId` to match the stored origin for an owned inline artifact. A
 metadata request returns `{artifactId}`. Adding `download=1` rechecks the origin
 and serves the stored bytes with the inline attachment policy.
+The same download endpoints accept persisted Markdown and plain-text response
+files in the selected owner storage. They verify the publication's owner,
+filename, media type, byte count and SHA-256 before serving the snapshot.
 No dependency fetching, directory hosting, storage migration or second lifecycle
 is introduced. Preview/code-consent presentation follows [the render contract](../RENDER_CONTRACT.md#native-rich-responses-and-published-assets).
 

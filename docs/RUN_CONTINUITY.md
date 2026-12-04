@@ -29,6 +29,16 @@ Verify `test_worker_exit_recovery`, the continuity suites and the public native
 Goal process-loss qualification, including one unchanged file publication and
 exact original-price fees across registered actors.
 
+The resident Rust worker also checks for durable cancellation when it
+takes over an entered Attempt after process death. When the takeover
+claim already sees Stop, the worker settles the Turn as `user_abort` and
+preserves the committed partial response. Automatic continuation requires
+the source job's acknowledged completion receipt with no cancellation
+request. Reading that receipt covers Stop committed while source retirement
+was in progress. Relying on the claim snapshot alone would miss that race.
+The resident integration suite exercises this with a killed worker,
+an owner Stop, and a reopened TofuDB authority.
+
 ## Restart-paused conversations resume by themselves
 
 *(running contract; owner `lib/conversations/restart_resume.py`)*

@@ -94,7 +94,9 @@ impl Wave8MockStore {
             json!({
                 "id": id,
                 "title": title,
-                "type": kind,
+                "source": "inline_fence",
+                "format": kind,
+                "conv_id": "wave8-artifact-conversation",
                 "content": content,
             }),
         );
@@ -199,10 +201,20 @@ impl ApiStoragePort for Wave8MockStore {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let arts = self.artifacts.lock().unwrap();
-                Ok(arts
-                    .get(&(owner, id.to_owned()))
-                    .cloned()
-                    .unwrap_or(Value::Null))
+                let Some(mut artifact) = arts.get(&(owner, id.to_owned())).cloned() else {
+                    return Ok(Value::Null);
+                };
+                if payload.get("include_content").and_then(Value::as_bool) != Some(true) {
+                    artifact.as_object_mut().unwrap().remove("content");
+                }
+                Ok(artifact)
+            }
+            "conversation.get" => {
+                if owner == 1 && payload["conv_id"] == "wave8-artifact-conversation" {
+                    Ok(json!({"id": "wave8-artifact-conversation"}))
+                } else {
+                    Ok(Value::Null)
+                }
             }
             "oauth_token.list" => {
                 let guard = self.oauth_tokens.lock().unwrap();
@@ -1777,8 +1789,10 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
     )
     .await;
     assert_eq!(st_art, 200);
-    assert!(hdr_art.contains_key("content-security-policy"));
-    assert_eq!(art_body, b"<h1>Wave8</h1>");
+    assert!(hdr_art["content-security-policy"].contains("script-src 'none'"));
+    let art_body = std::str::from_utf8(&art_body).unwrap();
+    assert!(art_body.starts_with("<!doctype html>"));
+    assert!(art_body.contains("<h1>Wave8</h1>"));
 
     let (st_zip, _, zip_bytes) = send_http_raw(
         addr,

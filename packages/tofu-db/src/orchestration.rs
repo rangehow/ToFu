@@ -1558,14 +1558,17 @@ fn settle_human_gate(
     let status = proof
         .terminal_status(&page, now_ms as f64 / 1000.0)
         .ok_or_else(|| conflict("durable human decision no longer matches the pause"))?;
-    state.final_text = proof.final_text().unwrap_or_default().to_owned();
-    for (offset, event) in proof.events.into_iter().enumerate() {
+    if !proof.legacy_expiry && !proof.owner_cancel {
+        state.final_text = proof.final_text().unwrap_or_default().to_owned();
+    }
+    let cursor = proof.source_cursor;
+    for (offset, event) in proof.into_new_events().enumerate() {
         if !append_event(
             database,
             tx,
             &core,
             &mut state,
-            proof.source_cursor + offset as u64,
+            cursor + offset as u64,
             event,
             now_ms,
         )? {

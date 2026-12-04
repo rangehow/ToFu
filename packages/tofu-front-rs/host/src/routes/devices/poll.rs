@@ -1,0 +1,271 @@
+//! Authenticated desktop poll transport for the Home command engine.
+
+use super::dispatch::CommandBinding;
+use super::{
+    ceiling_tiers, fabric::observe_manifest, read_device_policy, read_node_row, require_owner_id,
+    tenant_id_str, AuthContext, NativeRoutes, RouteStorageError,
+};
+use serde_json::{json, Map, Value};
+use tofu_desktop::state::AgentRegistration;
+
+pub(in crate::routes) async fn poll_device(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    frame: &Map<String, Value>,
+    batches: Option<(&[Value], &[Value])>,
+    now: f64,
+) -> Result<(bool, Value), RouteStorageError> {
+    let observed = observe_manifest(routes, principal, frame).await?;
+    let (Some(resync), Some((results, streams))) = (observed, batches) else {
+        return Ok((observed.unwrap_or(false), json!([])));
+    };
+    let (Some(owner), Some(node_id)) = (
+        require_owner_id(Some(principal)),
+        frame.get("agent_id").and_then(Value::as_str),
+    ) else {
+        return Ok((resync, json!([])));
+    };
+    let (policy, _) = read_device_policy(routes, owner).await?;
+    // Re-read the binding after awaiting manifest and policy I/O.
+    let Some((node, _)) = read_node_row(routes, owner, node_id).await? else {
+        return Ok((resync, json!([])));
+    };
+    if node["state"] != "active" || node["credentialId"].as_str() != Some(&principal.key_id) {
+        return Ok((resync, json!([])));
+    }
+    let binding = CommandBinding::new(
+        owner,
+        &tenant_id_str(Some(principal)),
+        node_id,
+        &principal.key_id,
+    );
+    let engine = &routes.desktop_commands.engine;
+    let engine_unavailable = |_| {
+        RouteStorageError::new(
+            "desktop_engine_unavailable",
+            "Desktop command queue is unavailable",
+            true,
+            None,
+            None,
+        )
+    };
+    engine
+        .register_agent(AgentRegistration {
+            agent_id: &binding.agent_key,
+            meta: frame,
+            user_id: &binding.owner_scope,
+            key_id: &principal.key_id,
+            now,
+            merged_manifest: Value::Null,
+            resync_required: resync,
+        })
+        .map_err(engine_unavailable)?;
+    if !streams.is_empty() {
+        engine
+            .resolve_streams(streams, &binding.agent_key, &binding.owner_scope, now)
+            .map_err(engine_unavailable)?;
+    }
+    if !results.is_empty() {
+        let settled = engine.resolve_results(results, &binding.agent_key, &binding.owner_scope);
+        if settled["count"].as_u64().is_some_and(|count| count > 0) {
+            routes.desktop_commands.completed.notify_waiters();
+        }
+    }
+    let mut commands = engine
+        .take_pending_commands(
+            &binding.agent_key,
+            &binding.owner_scope,
+            ceiling_tiers(&policy, node_id),
+            now,
+        )
+        .map_err(engine_unavailable)?;
+    if let Some(commands) = commands.as_array_mut() {
+        for command in commands {
+            command["target_agent_id"] = Value::from(node_id);
+        }
+    }
+    Ok((resync, commands))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::{now_seconds, ApiStoragePort};
+    use bytes::Bytes;
+    use http::{header::CONTENT_TYPE, HeaderMap, Method, StatusCode};
+    use http_body_util::BodyExt;
+    use std::sync::{Arc, Mutex};
+    use tofu_desktop::state::NewCommand;
+
+    struct PollStore {
+        key: Mutex<&'static str>,
+    }
+
+    impl ApiStoragePort for PollStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            assert_eq!(operation, "record.get");
+            assert_eq!(payload["user_id"], 1);
+            match payload["namespace"].as_str().unwrap() {
+                super::super::NODE_REGISTRY_NAMESPACE => Ok(json!({
+                    "version": 1,
+                    "value": {"version":1,"owner":1,"nodeId":"gpu-01","state":"active",
+                        "credentialId": *self.key.lock().unwrap(),"name":"GPU"}
+                })),
+                super::super::DEVICE_POLICY_NAMESPACE => {
+                    let mut policy = super::super::empty_policy_record(1);
+                    policy.get_mut("ceilings").unwrap()["gpu-01"] = json!({
+                        "write": false, "exec": true, "gui": false, "egress": false, "codex_login": false
+                    });
+                    Ok(json!({"version":1,"value":policy}))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            _: &str,
+            _: &Map<String, Value>,
+            _: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            panic!("a poll without inventory does not persist a manifest")
+        }
+    }
+
+    async fn poll(routes: &NativeRoutes, key: &str, tenant: &str, batches: Value) -> Value {
+        let principal = AuthContext {
+            key_id: key.to_owned(),
+            name: "test bridge".to_owned(),
+            scopes: ["agents:bridge".to_owned()].into_iter().collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: Some(tenant.to_owned()),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+        let envelope = json!({
+            "agent": {"agent_id":"gpu-01", "protocol_version":3, "execution_slots":0,
+                "protocol_features":{"resource_manifest":1}, "capabilities":{"exec":true,"codex_login":true},
+                "active_command_ids":batches["active"].as_array().cloned().unwrap_or_default()},
+            "results": batches["results"].as_array().cloned().unwrap_or_default(),
+            "streams": batches["streams"].as_array().cloned().unwrap_or_default(),
+        });
+        let response = routes
+            .handle(
+                &Method::POST,
+                "/api/desktop/poll",
+                None,
+                &headers,
+                Bytes::from(serde_json::to_vec(&envelope).unwrap()),
+                Some(&principal),
+                "poll-test",
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_poll_replays_and_settles_only_the_bound_desktop() {
+        let store = Arc::new(PollStore {
+            key: Mutex::new("bridge-1"),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let binding = CommandBinding::new(1, "tenant-1", "gpu-01", "bridge-1");
+        let engine = &routes.desktop_commands.engine;
+        for (id, cmd_type) in [
+            ("cmd-1", "project_run_command"),
+            ("cmd-2", "codex_login_read"),
+        ] {
+            engine
+                .enqueue_command(NewCommand {
+                    cmd_type: cmd_type.to_owned(),
+                    params: json!({}),
+                    target_agent_id: Some(binding.agent_key.clone()),
+                    user_id: binding.owner_scope.clone(),
+                    cmd_id: id.to_owned(),
+                    ttl: None,
+                    stream_limits: None,
+                    fire_and_forget: false,
+                    now: now_seconds(),
+                })
+                .unwrap();
+        }
+
+        assert_eq!(
+            poll(&routes, "wrong-key", "tenant-1", json!({})).await["commands"],
+            json!([])
+        );
+        assert_eq!(
+            poll(&routes, "bridge-1", "tenant-2", json!({})).await["commands"],
+            json!([])
+        );
+        let first = poll(&routes, "bridge-1", "tenant-1", json!({})).await;
+        assert_eq!(first["commands"].as_array().unwrap().len(), 1);
+        let command = &first["commands"][0];
+        assert_eq!(command["id"], "cmd-1");
+        assert_eq!(command["type"], "project_run_command");
+        assert_eq!(command["target_agent_id"], "gpu-01");
+        assert_eq!(command["home_tiers"]["exec"], true);
+        assert_eq!(command["home_tiers"]["codex_login"], false);
+        assert!(engine.command_snapshot("cmd-2", false)["error"]
+            .as_str()
+            .unwrap()
+            .contains("permission_denied"));
+        assert_eq!(
+            poll(&routes, "bridge-1", "tenant-1", json!({})).await["commands"],
+            first["commands"]
+        );
+        assert_eq!(
+            poll(&routes, "bridge-1", "tenant-1", json!({"active":["cmd-1"]})).await["commands"],
+            json!([])
+        );
+
+        let completed = json!({
+            "results":[{"id":"cmd-1","result":{"exit_code":0},"error":null}],
+            "streams":[{"cmd_id":"cmd-1","seq":1,"stream":"stdout","data":"complete","done":false},
+                {"cmd_id":"cmd-1","seq":2,"stream":"meta","data":"","done":true}],
+        });
+        *store.key.lock().unwrap() = "bridge-2";
+        for (key, tenant) in [("bridge-1", "tenant-1"), ("bridge-2", "tenant-1")] {
+            assert_eq!(
+                poll(&routes, key, tenant, completed.clone()).await["commands"],
+                json!([])
+            );
+            assert_ne!(engine.command_snapshot("cmd-1", false)["settled"], true);
+            assert!(engine.stream_snapshot("cmd-1").is_null());
+        }
+        *store.key.lock().unwrap() = "bridge-1";
+        assert_eq!(
+            poll(&routes, "bridge-1", "tenant-1", completed.clone()).await["commands"],
+            json!([])
+        );
+        assert_eq!(
+            engine.command_snapshot("cmd-1", false)["result"],
+            json!({"exit_code":0})
+        );
+        let streams = engine.stream_frames("cmd-1", 0, now_seconds()).unwrap();
+        assert_eq!(streams[0].as_array().unwrap().len(), 2);
+        assert_eq!(streams[1], true);
+        poll(&routes, "bridge-1", "tenant-1", completed).await;
+        assert_eq!(
+            engine.stream_frames("cmd-1", 0, now_seconds()).unwrap(),
+            streams
+        );
+    }
+}

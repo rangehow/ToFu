@@ -984,6 +984,13 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
             "messages": [{"role": "user", "content": "Hello Wave7"}],
         }),
     );
+    store.records.lock().unwrap().insert(
+        ("desktop.node.v1".into(), "1:gpu-01".into()),
+        (json!({
+            "version": 1, "owner": 1, "nodeId": "gpu-01", "state": "active",
+            "credentialId": "bridge-1", "name": "GPU"
+        }), 1),
+    );
 
     let routes = NativeRoutes::with_store(store)
         .with_data_dir(data_dir.clone())
@@ -999,6 +1006,10 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
     tokens.insert(
         "tok-limited".to_owned(),
         make_principal(2, "key_limited", &["conversations"], false),
+    );
+    tokens.insert(
+        "tok-bridge".to_owned(),
+        make_principal(1, "bridge-1", &["agents:bridge"], false),
     );
     let gate = Arc::new(AuthGate::with_policy(
         Arc::new(TestValidator { tokens }),
@@ -1034,6 +1045,22 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
         ("Authorization", "Bearer tok-limited"),
         ("Content-Type", "application/json"),
     ];
+    let desktop_poll = serde_json::to_vec(&json!({
+        "agent": {"agent_id":"gpu-01", "protocol_version":3, "execution_slots":0,
+            "active_command_ids":[], "protocol_features":{"resource_manifest":1}},
+        "results": [{"id":"previous-command", "result":{"stdout":"x".repeat(3 * 1024 * 1024)}, "error":null}],
+        "streams": []
+    })).unwrap();
+    let (status, _, reply) = send_raw(
+        front_addr,
+        "POST",
+        "/api/desktop/poll",
+        &[("X-Bridge-Secret", "tok-bridge"), ("Content-Type", "application/json")],
+        &desktop_poll,
+    ).await;
+    assert_eq!(status, 200);
+    assert_eq!(reply["protocol_version"], 3);
+    assert_eq!(reply["commands"], json!([]));
 
     // 1. Unauthenticated refusal on protected Wave 7 routes -> 401
     let (st, _, _) = send_raw(front_addr, "GET", "/api/v4/server-config", &[], b"").await;
@@ -1607,6 +1634,46 @@ async fn resource_change_requires_owner_approval_and_recovers_a_lost_apply_reply
     assert_eq!(*revision, 1);
     assert_eq!(config["service_nodes"].as_array().unwrap().len(), 1);
     assert_eq!(config["grants"], json!([]));
+}
+
+#[tokio::test]
+async fn home_workspace_registration_publishes_a_path_binding_and_explicit_access() {
+    let scratch = tempfile::tempdir().unwrap();
+    let data = scratch.path().join("data");
+    let root = scratch.path().join("project");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let store = Wave7MockStore::new();
+    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data.clone());
+    let author = make_principal(1, "chat", &["capabilities"], false);
+    let admin = make_principal(1, "owner", &["admin"], false);
+    let collection = "/api/v4/resources/changes";
+    let (status, bad) = resource_change_request(&routes, Method::POST, collection, &author,
+        json!({"operation":"register_workspace","name":"Storage","workspace_root":data})).await;
+    assert_eq!(status, StatusCode::CREATED, "{bad}");
+    let bad = format!("{collection}/{}/confirm", bad["data"]["id"].as_str().unwrap());
+    let (status, refused) = resource_change_request(&routes, Method::POST, &bad, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, draft) = resource_change_request(&routes, Method::POST, collection, &author,
+        json!({"operation":"register_workspace","name":"Project","workspace_root":root,"workspace_write":true})).await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    assert!(store.records.lock().unwrap().get(&("resource_fabric_config".into(), "1".into())).is_none());
+    let preview = &draft["data"]["preview"];
+    let id = draft["data"]["id"].as_str().unwrap();
+    let confirm = format!("{collection}/{id}/confirm");
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &author, json!({})).await.0, StatusCode::FORBIDDEN);
+    let (status, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["data"]["state"], "applied");
+    let records = store.records.lock().unwrap();
+    let config = &records[&("resource_fabric_config".into(), "1".into())].0;
+    assert_eq!(config["home_roots"][0]["resource_id"], preview["resource_id"]);
+    assert_eq!(config["home_roots"][0]["read_only"], false);
+    assert_eq!(config["workspaces"][0]["id"], preview["workspace_id"]);
+    assert_eq!(config["workspaces"][0]["bindings"][0]["mode"], "read_write");
+    assert_eq!(config["grants"][0]["capabilities"], json!(["workspace.read","workspace.search","workspace.write"]));
+    let bytes = records[&("resource_fabric.change.v1".into(), format!("1:{id}"))].0.to_string().len();
+    eprintln!("Settled Home workspace registration: {bytes} JSON bytes");
 }
 
 #[tokio::test]

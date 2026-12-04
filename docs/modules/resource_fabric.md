@@ -330,9 +330,20 @@ The main workspace remains reachable at `#/devices`. Its default view is a
 searchable catalog. Connection settings and topology open on demand. Chat
 handoff preserves the existing draft and requires the user to send it.
 `resource_query` returns registration identities without credentials,
-configuration bodies, or claims about live placement. It is advertised in
-ordinary owner conversations with storage when the tool engine supports
-conversation interaction.
+or configuration bodies. It is advertised in ordinary owner conversations
+with storage when the tool engine supports conversation interaction.
+The optional `placement` request resolves a workspace, execution
+requirements, model service, dependency service, and an observed network
+target using the owner’s inventory and existing placement authorities. The
+response is compact and contains the selected resource and transport IDs.
+Runtime requirements need fresh toolchain evidence before ranking. Network
+placement starts from the selected execution or storage node, with Home as
+the default. The query never starts probes or launches work.
+
+Sending every observed node, capability, and relationship to the model was
+rejected in favor of returning the requested plan from a single tool call.
+Ranking nodes before checking required toolchains was rejected because a
+higher-ranked node without the runtime could hide an eligible node.
 
 ### Reviewing and applying registrations
 
@@ -358,7 +369,22 @@ One change adds one owner-scoped control record. A pending apply stores
 one versioned configuration copy. Terminal states discard that copy and
 retain the intent, approval identity and final status. Status reads make
 no durable writes. External-service registration starts with unknown
-health and no invocation grant. A configured SSH workspace is read-only.
+health and no invocation grant. An SSH workspace starts read-only unless
+the owner explicitly approves write access to its registered root.
+
+### Registering a Home workspace in chat
+
+Specify the workspace name and its existing Home directory in the
+conversation. `register_workspace` returns a review with the directory and
+the requested access. Approval checks the canonical directory and saves its
+resource, root grant, and primary logical binding together. The default is
+read-only. An explicit write request appears in the review. The Home server’s
+own storage is excluded.
+
+An automatically registered current directory was rejected because a
+conversation may use an unintended working directory. The saved logical ID
+survives a later move and can be used in resource placement queries.
+The settled route fixture used a 265-byte approval record.
 
 ### Google Colab discovery and allocation
 

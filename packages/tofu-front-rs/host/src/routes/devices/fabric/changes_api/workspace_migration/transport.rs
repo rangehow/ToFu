@@ -34,11 +34,12 @@ impl Endpoint {
     async fn bind(
         routes: &NativeRoutes,
         owner: i64,
+        tenant: &str,
         inventory: &Inventory,
         endpoint: &WorkspaceEndpoint,
     ) -> Result<Self, Failure> {
         let access = if endpoint.uses_native_bridge() {
-            let link = registered_resource_node_link(routes, owner, endpoint.node.as_str())
+            let link = registered_resource_node_link(routes, owner, tenant, endpoint.node.as_str())
                 .await?
                 .ok_or_else(|| {
                     Failure::Refused(
@@ -78,7 +79,7 @@ impl Endpoint {
             }
             Access::Native(link) => routes
                 .workspace_bridge
-                .call(link, VERSION, self.command(None), None)
+                .call(routes, link, VERSION, self.command(None), None)
                 .await?
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)),
         }
@@ -105,6 +106,7 @@ impl Endpoint {
                 let sent = routes
                     .workspace_bridge
                     .call(
+                        routes,
                         link,
                         EXPORT,
                         self.command(Some(version.clone())),
@@ -139,6 +141,7 @@ impl Endpoint {
                 routes
                     .workspace_bridge
                     .call(
+                        routes,
                         link,
                         IMPORT,
                         self.command(Some(version.clone())),
@@ -161,13 +164,14 @@ impl MoveIo {
     pub(super) async fn bind(
         routes: &NativeRoutes,
         owner: i64,
+        tenant: &str,
         inventory: &Inventory,
         placement: &WorkspaceMove,
         lease: Arc<OwnedFd>,
     ) -> Result<Self, Failure> {
         let (source, target) = tokio::try_join!(
-            Endpoint::bind(routes, owner, inventory, &placement.source),
-            Endpoint::bind(routes, owner, inventory, &placement.target),
+            Endpoint::bind(routes, owner, tenant, inventory, &placement.source),
+            Endpoint::bind(routes, owner, tenant, inventory, &placement.target),
         )?;
         let directory = routes.data_dir();
         let placement = placement.clone();

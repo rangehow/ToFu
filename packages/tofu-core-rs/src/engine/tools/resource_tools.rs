@@ -10,10 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_resource_fabric::changes::{
     change_key, ChangeIntent, ChangeRecord, Settlement, NAMESPACE,
 };
-use tofu_resource_fabric::{inventory::NativeNodeProjection, registered, NodeId};
+use tofu_resource_fabric::{inventory::NativeNodeProjection, placement_advice, registered, NodeId};
 
 const DESCRIPTION: &str =
-    "Find a registered Tofu resource by name or stable ID. Returns registration facts.";
+    "Find a registered Tofu resource by name or stable ID, or plan where granted resources can be used.";
 
 fn execution_schema() -> Value {
     json!({
@@ -44,7 +44,10 @@ fn execution_schema() -> Value {
 fn query_schema() -> Value {
     json!({
         "type": "object",
-        "properties": {"query": {"type": "string", "description": "Part of a resource ID, name, type, or node name."}},
+        "properties": {
+            "query": {"type": "string", "description": "Part of a resource ID, name, type, or node name."},
+            "placement": placement_advice::schema(),
+        },
         "additionalProperties": false
     })
 }
@@ -205,6 +208,13 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         Ok(inventory) => inventory,
         Err(_) => return invalid_registration(),
     };
+    if let Some(request) = args.get("placement") {
+        let (output, is_error) = match placement_advice::report(&inventory, request, now) {
+            Ok(decision) => (decision, false),
+            Err(error) => (json!(error), true),
+        };
+        return ToolRun::Finished { output: output.to_string(), is_error };
+    }
     let needle = args
         .get("query")
         .and_then(Value::as_str)
@@ -252,7 +262,7 @@ fn change_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "operation": {"type": "string", "enum": ["register_ssh", "register_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service", "move_model_endpoint", "rollback_model_endpoint", "deploy_oci_service"]},
+            "operation": {"type": "string", "enum": ["register_ssh", "register_workspace", "register_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service", "move_model_endpoint", "rollback_model_endpoint", "deploy_oci_service"]},
             "workspace_id":{"type":"string","description":"The stable workspace ID to move."},
             "alias":{"type":"string","description":"The binding to move when the workspace has several."},
             "target_resource_id":{"type":"string","description":"The registered workspace resource that will receive the verified copy."},
@@ -289,8 +299,8 @@ fn change_schema() -> Value {
             "port": {"type": "integer", "description": "SSH port, defaults to 22."},
             "host_key_sha256": {"type": "string", "description": "For register_ssh, the verified OpenSSH SHA-256 fingerprint."},
             "known_hosts": {"type": "string", "description": "Optional absolute trust file on Home; omit to use its default."},
-            "workspace_root": {"type": "string", "description": "Optional absolute POSIX path to register as a workspace."},
-            "workspace_write":{"type":"boolean","description":"Grant write access only when the owner asks for it for the exact SSH workspace root."}
+            "workspace_root": {"type": "string", "description": "Absolute Home directory for register_workspace, or optional SSH directory for register_ssh."},
+            "workspace_write":{"type":"boolean","description":"Grant write access only when the owner asks for it for the exact workspace root."}
         },
         "required": ["operation"],
         "additionalProperties": false

@@ -1101,6 +1101,17 @@ pub enum TransactionIrStep {
     EntityRequireAbsent {
         key: EntityKey,
     },
+    ResearchDiscoveryBirth {
+        request: tofu_contracts::research_discovery_birth::BirthRequest,
+        updated_at_ms: u64,
+        slot: usize,
+    },
+    ResearchDiscoveryHarvest {
+        task: String,
+        claim: crate::worker_job::PublicationClaim,
+        updated_at_ms: u64,
+        slot: usize,
+    },
     ResearchReviewTransition {
         task: String,
         command: tofu_contracts::research_review_dispatch::DispatchCommand,
@@ -3304,6 +3315,21 @@ impl TransactionIr {
                     }
                 }
                 TransactionIrStep::EntityRequireAbsent { .. } => {}
+                TransactionIrStep::ResearchDiscoveryBirth { request, slot, .. } => {
+                    if self.operation != "record.put"
+                        || !tofu_contracts::research_discovery_birth::valid_request(request)
+                    {
+                        return Err(invalid_input("Invalid Research discovery admission"));
+                    }
+                    validate_worker_job_slot(&mut initialized_slots, *slot)?;
+                }
+                TransactionIrStep::ResearchDiscoveryHarvest { task, claim, slot, .. } => {
+                    if self.operation != "record.put" || !task.starts_with("research-") || task.len() > 160 {
+                        return Err(invalid_input("Invalid Research discovery harvest"));
+                    }
+                    claim.validate()?;
+                    validate_worker_job_slot(&mut initialized_slots, *slot)?;
+                }
                 TransactionIrStep::ResearchReviewTransition { task, slot, .. } => {
                     if self.operation != "record.put" || task.is_empty() || task.len() > 160
                         || !task.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
@@ -5525,6 +5551,12 @@ impl TransactionIr {
             }
             let identity_bytes = match step {
                 TransactionIrStep::EntityRequireAbsent { key } => key.encoded().len(),
+                TransactionIrStep::ResearchDiscoveryBirth { request, .. } => {
+                    serde_json::to_vec(request).map_err(io::Error::other)?.len()
+                }
+                TransactionIrStep::ResearchDiscoveryHarvest { task, claim, .. } => {
+                    task.len() + claim.worker_id.len()
+                }
                 TransactionIrStep::ResearchReviewTransition { task, command, .. } => {
                     task.len() + serde_json::to_vec(command).map_err(io::Error::other)?.len()
                 }
@@ -6484,6 +6516,8 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::AutomationRunCancel { .. }
                 | TransactionIrStep::AutomationRunApprove { .. }
                 | TransactionIrStep::WorkerJobEnqueue { .. }
+                | TransactionIrStep::ResearchDiscoveryBirth { .. }
+                | TransactionIrStep::ResearchDiscoveryHarvest { .. }
                 | TransactionIrStep::WorkerJobGet { .. }
                 | TransactionIrStep::WorkerJobClaimNext { .. }
                 | TransactionIrStep::WorkerJobClaimHorizon { .. }
@@ -8557,6 +8591,16 @@ fn prepare_transaction_ir_mode(
             }
             TransactionIrStep::EntityRead { key, slot } => {
                 slots[*slot] = Some(database.entity_get(&mut transaction, key)?);
+            }
+            TransactionIrStep::ResearchDiscoveryBirth { request, updated_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::research::discovery_birth::admit(
+                    database, &mut transaction, request, *updated_at_ms,
+                )?));
+            }
+            TransactionIrStep::ResearchDiscoveryHarvest { task, claim, updated_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::research::discovery_birth::harvest(
+                    database, &mut transaction, task, claim, *updated_at_ms,
+                )?));
             }
             TransactionIrStep::ResearchReviewTransition { task, command, updated_at_ms, slot } => {
                 slots[*slot] = Some(Some(crate::research::discovery_publication::transition_review(

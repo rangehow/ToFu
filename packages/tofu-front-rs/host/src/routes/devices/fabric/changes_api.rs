@@ -308,7 +308,7 @@ pub(in crate::routes::devices) async fn confirm(
                     path,
                     request_id,
                 },
-                &principal.key_id,
+                principal,
                 record,
             )
             .await;
@@ -346,6 +346,27 @@ pub(in crate::routes::devices) async fn confirm(
         record.settlement = if revision != record.base_revision {
             Settlement::RevisionChanged { revision }
         } else {
+            if let ChangeIntent::RegisterWorkspace { workspace_root, .. } = &record.intent {
+                let root = workspace_root.trim().to_owned();
+                let data = routes.data_dir();
+                let verified = tokio::task::spawn_blocking(move || {
+                    let path = std::path::Path::new(&root);
+                    let resolved = path.canonicalize().map_err(|_| "Choose an existing Home directory.")?;
+                    let protected = data.canonicalize().map_err(|_| "Home server storage could not be verified.")?;
+                    if resolved != path || !resolved.is_dir() {
+                        return Err("Choose the canonical path of an existing Home directory.");
+                    }
+                    if resolved.starts_with(&protected) || protected.starts_with(&resolved) {
+                        return Err("The workspace directory overlaps Home server storage.");
+                    }
+                    Ok(())
+                }).await;
+                match verified {
+                    Ok(Ok(())) => {},
+                    Ok(Err(message)) => return v4_bad_request(method, message, path, request_id),
+                    Err(_) => return storage(integrity_err("The Home workspace verification worker stopped.")),
+                }
+            }
             let default_trust_file = if record.intent.needs_default_known_hosts() {
                 let default_path = std::env::var_os("HOME")
                     .map(std::path::PathBuf::from)

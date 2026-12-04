@@ -571,18 +571,21 @@ fn settle_human_gate(
         );
     };
     scoped.insert("status".into(), json!(status));
-    scoped.insert(
-        "final".into(),
-        json!(proof.final_text().unwrap_or_default()),
-    );
+    if !proof.legacy_expiry && !proof.owner_cancel {
+        scoped.insert(
+            "final".into(),
+            json!(proof.final_text().unwrap_or_default()),
+        );
+    }
     let mut event_payload = Payload::from_iter([
         ("run_id".into(), json!(id)),
         ("user_id".into(), json!(owner)),
     ]);
-    for (offset, event) in proof.events.into_iter().enumerate() {
+    let cursor = proof.source_cursor;
+    for (offset, event) in proof.into_new_events().enumerate() {
         event_payload.insert(
             "sequence".into(),
-            json!(proof.source_cursor + offset as u64),
+            json!(cursor + offset as u64),
         );
         event_payload.insert("event".into(), event);
         if !append_event(session, &event_payload)? {

@@ -1510,12 +1510,16 @@ owned by [`response_file_v1.schema.json`](../../contracts/response_file_v1.schem
 Artifact metadata/lifecycle, raw/view/export and downloads recheck the live
 conversation owner for every source, including legacy artifacts. Missing, foreign
 or deleted conversations are unavailable. Private bytes are never browser-cached.
-`GET /api/artifacts/{id}/view` previews Markdown as well as HTML/SVG, sharing the PDF body's lazy renderer.
-Raw Markdown HTML stays escaped, missing rendering falls back to escaped source, and the existing view CSP remains authoritative.
+`GET /api/artifacts/{id}/view` uses the shared Rust artifact document builder
+for owned inline Markdown, HTML and SVG. Markdown uses the escaped-source
+fallback when no rendered body is available. Default previews are private,
+sandboxed HTML with scripts blocked.
 `GET /api/artifacts/{id}/download` is a raw attachment carve-out: verified original
 bytes, safe filename, `nosniff`, and `private, no-store`. HTML/SVG download defaults
 to inert text; `interactive=1` explicitly selects the original executable format
-and carries a warning. Binary-envelope artifacts have no raw/view/source exposure.
+and carries a warning. Binary-envelope artifacts have no raw/view/source exposure. The Rust inline
+`GET /api/artifacts/{id}/raw` route serves stored Markdown, HTML and SVG as
+inert text after checking the current conversation owner.
 Owned rich actions resolve through `/api/response-assets/artifacts/{id}` with the
 origin conversation; download reads decode the same snapshot, never its source path.
 No dependency fetching, directory hosting, storage migration or second lifecycle

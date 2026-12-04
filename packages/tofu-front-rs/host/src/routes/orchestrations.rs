@@ -1379,7 +1379,7 @@ async fn handle_abort_task(
             ));
         }
     };
-    let Some(run) = run_opt else {
+    let Some(mut run) = run_opt else {
         let mutation = orch_mutation_envelope(
             "abort_run",
             false,
@@ -1399,6 +1399,9 @@ async fn handle_abort_task(
             request_id,
         ));
     };
+    if let Err(error) = observe_human_gate_expiry(routes, owner_id, &tenant, &mut run).await {
+        return Some(crate::routes::v4_storage_problem(method, &error, path, request_id, false));
+    }
     let status = run
         .get("status")
         .and_then(Value::as_str)
@@ -1425,6 +1428,43 @@ async fn handle_abort_task(
             mutation,
             request_id,
         ));
+    }
+    if tenant.is_empty() && status == "paused" {
+        match stop_paused_human_gate(routes, owner_id, run_id, &Value::Object(run)).await {
+            Ok(Some(receipt)) if receipt["status"] == "aborted" => {
+                let mutation = orch_mutation_envelope(
+                    "abort_run",
+                    true,
+                    "accepted",
+                    run_id,
+                    "aborted",
+                    Some(true),
+                    Some(true),
+                    false,
+                    false,
+                );
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"mutation":mutation,"request_id":request_id}),
+                    request_id,
+                ));
+            }
+            Ok(Some(_)) => {
+                return Some(v4_internal_error(
+                    method,
+                    "RunServiceError",
+                    path,
+                    request_id,
+                ))
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Some(crate::routes::v4_storage_problem(
+                    method, &error, path, request_id, false,
+                ))
+            }
+        }
     }
     use super::orchestrations_ext::durable_role;
     if tenant.is_empty() && durable_role::is_run_id(run_id) {
@@ -1815,31 +1855,46 @@ fn durable_human_effect(
     Some(effect_key)
 }
 
+enum HumanGateSettlement<'a> {
+    Answer(&'a Value),
+    Expiry { event: &'a Value, legacy: bool },
+    Stop,
+}
+
 fn human_gate_decision_payload(
     run: &Value,
     page: &Value,
     gate: &Value,
-    answer: &Value,
     now: f64,
-    expiry_event: Option<&Value>,
+    settlement: HumanGateSettlement<'_>,
 ) -> Option<(Value, String)> {
     use tofu_orchestration::engine_runtime::execution_finish_plan;
     use tofu_orchestration::journal::fingerprint;
     use tofu_orchestration::lifecycle::classify_terminal_outcome;
-    use tofu_orchestration::recovery_runtime::plan_continuation_resolution;
+    use tofu_orchestration::recovery_runtime::{
+        plan_cancel_human_wait, plan_continuation_resolution,
+    };
 
     let gate_id = gate["request_id"].as_str()?;
     let mode = gate["mode"].as_str()?;
     let generation = fingerprint(&json!(gate_id));
-    let decision = plan_continuation_resolution(
-        gate_id,
-        answer,
-        mode,
-        "paused",
-        page["events"].as_array()?,
-        now,
-        &generation[..32],
-    );
+    let answer = match settlement {
+        HumanGateSettlement::Answer(answer) => answer,
+        _ => &Value::Null,
+    };
+    let decision = if matches!(settlement, HumanGateSettlement::Stop) {
+        plan_cancel_human_wait(gate, &generation[..32])?
+    } else {
+        plan_continuation_resolution(
+            gate_id,
+            answer,
+            mode,
+            "paused",
+            page["events"].as_array()?,
+            now,
+            &generation[..32],
+        )
+    };
     if decision["action"] != "claim" {
         return None;
     }
@@ -1851,13 +1906,86 @@ fn human_gate_decision_payload(
     let outcome = classify_terminal_outcome(engine_status, "", "", "", None, &[], &[]);
     let context = decision["record"]["result"]["context"].as_str()?;
     let finish = execution_finish_plan(&outcome.as_dict(), 0, 0.0, context, &Value::Null);
-    let proof = json!({
+    let resolved = match settlement {
+        HumanGateSettlement::Expiry { event, .. } => event,
+        _ => &decision["resolved_request"],
+    };
+    let mut proof = json!({
         "source_created_at":run["created_at"],"source_cursor":page["next_cursor"],
         "request_id":gate_id,"mode":mode,"answer":answer,
-        "events":[decision["claim"],expiry_event.unwrap_or(&decision["resolved_request"]),finish["flow_complete_event"]],
+        "events":[decision["claim"],resolved,finish["flow_complete_event"]],
     });
+    match settlement {
+        HumanGateSettlement::Expiry { legacy: true, .. } => proof["legacy_expiry"] = json!(true),
+        HumanGateSettlement::Stop => proof["owner_cancel"] = json!(true),
+        _ => {}
+    }
     let receipt_id = format!("orchestration-human-decision:{}", fingerprint(&proof));
     Some((proof, receipt_id))
+}
+
+async fn stop_paused_human_gate(
+    routes: &NativeRoutes,
+    owner: i64,
+    run_id: &str,
+    run: &Value,
+) -> Result<Option<Value>, crate::routes::RouteStorageError> {
+    use tofu_contracts::orchestration_human_gate::{pause, FIELD};
+    use tofu_orchestration::engine_runtime::prepare_human_gate_continuation;
+
+    if matches!(
+        run["created_by"].as_str(),
+        Some("goal_run" | "chat_goal_mode")
+    ) {
+        return Ok(None);
+    }
+    let Some(input) = run["input"].as_str() else {
+        return Ok(None);
+    };
+    let Ok(flow) = prepare_human_gate_continuation(&run["definition"], input) else {
+        return Ok(None);
+    };
+    let mut scope = boundary_payload(owner, "");
+    scope.insert("run_id".into(), json!(run_id));
+    let page = routes
+        .query("orchestration.event.page", scope.clone())
+        .await?;
+    let Some(opening) = page["events"]
+        .as_array()
+        .filter(|_| page["caught_up"] == true && page["cursor_reset"] == false)
+    else {
+        return Ok(None);
+    };
+    // If a reply won before this page was read, report the terminal conflict.
+    if opening
+        .last()
+        .is_some_and(|event| event["type"] == "flow_complete")
+    {
+        return Err(crate::routes::RouteStorageError::new(
+            "database_conflict",
+            "The human wait has already settled",
+            false,
+            None,
+            None,
+        ));
+    }
+    let Some(gate) = pause(opening) else {
+        return Ok(None);
+    };
+    if durable_human_effect(run_id, run, &flow, opening, gate).is_none() {
+        return Ok(None);
+    }
+    let now = crate::routes::now_millis() as f64 / 1000.0;
+    let Some((proof, receipt)) =
+        human_gate_decision_payload(run, &page, gate, now, HumanGateSettlement::Stop)
+    else {
+        return Ok(None);
+    };
+    scope.insert(FIELD.into(), proof);
+    routes
+        .command("orchestration.run.update_status", scope, Some(receipt))
+        .await
+        .map(Some)
 }
 
 async fn observe_human_gate_expiry(
@@ -1866,7 +1994,7 @@ async fn observe_human_gate_expiry(
     tenant: &str,
     run: &mut Map<String, Value>,
 ) -> Result<(), crate::routes::RouteStorageError> {
-    use tofu_contracts::orchestration_human_gate::{pause, FIELD};
+    use tofu_contracts::orchestration_human_gate::{legacy_expiry_pause, pause, FIELD};
     use tofu_orchestration::engine_runtime::prepare_human_gate_continuation;
     use tofu_orchestration::recovery_runtime::plan_expire_wait;
 
@@ -1893,10 +2021,24 @@ async fn observe_human_gate_expiry(
     let now = crate::routes::now_millis() as f64 / 1000.0;
     let expiry = plan_expire_wait(last, now);
     let mut latest;
-    if expiry["action"] == "claim_and_update" {
-        let Some(gate) = pause(events) else {
+    let legacy = expiry["action"] == "update_only";
+    if legacy || expiry["action"] == "claim_and_update" {
+        let opening = if legacy {
+            &events[..events.len() - 1]
+        } else {
+            events
+        };
+        let gate = if legacy {
+            legacy_expiry_pause(events)
+        } else {
+            pause(events)
+        };
+        let Some(gate) = gate else {
             return Ok(());
         };
+        if legacy && plan_expire_wait(gate, now)["action"] != "claim_and_update" {
+            return Ok(());
+        }
         latest = if run.contains_key("definition") {
             Value::Object(run.clone())
         } else {
@@ -1915,16 +2057,16 @@ async fn observe_human_gate_expiry(
             let Ok(flow) = prepare_human_gate_continuation(&latest["definition"], input) else {
                 return Ok(());
             };
-            if durable_human_effect(run_id, &latest, &flow, events, gate).is_none() {
+            if durable_human_effect(run_id, &latest, &flow, opening, gate).is_none() {
                 return Ok(());
             }
+            let expiry_event = if legacy { last } else { &expiry["event"] };
             let Some((proof, receipt)) = human_gate_decision_payload(
                 &latest,
                 &page,
                 gate,
-                &Value::Null,
                 now,
-                Some(&expiry["event"]),
+                HumanGateSettlement::Expiry { event: expiry_event, legacy },
             ) else {
                 return Ok(());
             };
@@ -2103,7 +2245,7 @@ async fn resolve_durable_human_gate(
     }
     let now = crate::routes::now_millis() as f64 / 1000.0;
     let Some((proof, receipt_id)) =
-        human_gate_decision_payload(&run, &page, gate, &answer, now, None)
+        human_gate_decision_payload(&run, &page, gate, now, HumanGateSettlement::Answer(&answer))
     else {
         return conflict();
     };

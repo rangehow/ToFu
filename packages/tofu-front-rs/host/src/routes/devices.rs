@@ -49,8 +49,12 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 mod distribution;
+mod dispatch;
 mod fabric;
-pub(super) use fabric::{observe_manifest, ResourcePresence};
+mod poll;
+pub(in crate::routes) use dispatch::DesktopCommands;
+pub(super) use fabric::ResourcePresence;
+pub(super) use poll::poll_device;
 
 const DEVICE_POLICY_NAMESPACE: &str = "desktop.device_policy.v1";
 const NODE_REGISTRY_NAMESPACE: &str = "desktop.node.v1";
@@ -542,6 +546,13 @@ async fn read_device_policy(
     routes: &NativeRoutes,
     owner: i64,
 ) -> Result<(Map<String, Value>, i64), RouteStorageError> {
+    read_device_policy_from_store(routes.route_store(), owner).await
+}
+
+async fn read_device_policy_from_store(
+    store: &super::RouteStore,
+    owner: i64,
+) -> Result<(Map<String, Value>, i64), RouteStorageError> {
     let mut payload = Map::new();
     payload.insert(
         "namespace".to_owned(),
@@ -549,7 +560,7 @@ async fn read_device_policy(
     );
     payload.insert("key".to_owned(), Value::String(owner.to_string()));
     payload.insert("user_id".to_owned(), Value::from(owner));
-    let raw = routes.query("record.get", payload).await?;
+    let raw = store.query("record.get", payload).await?;
     if raw.is_null() {
         return Ok((empty_policy_record(owner), 0));
     }
@@ -2979,7 +2990,7 @@ pub(crate) async fn resource_node_link(
     if !principal.scopes.contains(BRIDGE_SCOPE) {
         return Ok(None);
     }
-    let Some(link) = registered_resource_node_link(routes, owner, node).await? else {
+    let Some(link) = registered_resource_node_link(routes, owner, &tenant_id_str(Some(principal)), node).await? else {
         return Ok(None);
     };
     if link.credential != principal.key_id {
@@ -2993,6 +3004,7 @@ pub(crate) async fn resource_node_link(
 pub(crate) async fn registered_resource_node_link(
     routes: &NativeRoutes,
     owner: i64,
+    tenant: &str,
     node: &str,
 ) -> Result<Option<super::desktop_workspace::Link>, RouteStorageError> {
     let Some((record, _)) = read_node_row(routes, owner, node).await? else {
@@ -3003,6 +3015,7 @@ pub(crate) async fn registered_resource_node_link(
     };
     Ok(Some(super::desktop_workspace::Link {
         owner,
+        tenant: tenant.into(),
         node: node.into(),
         credential: credential.into(),
     }))
@@ -3010,6 +3023,14 @@ pub(crate) async fn registered_resource_node_link(
 
 async fn read_node_row(
     routes: &NativeRoutes,
+    owner: i64,
+    node_id: &str,
+) -> Result<Option<(Map<String, Value>, i64)>, RouteStorageError> {
+    read_node_row_from_store(routes.route_store(), owner, node_id).await
+}
+
+async fn read_node_row_from_store(
+    store: &super::RouteStore,
     owner: i64,
     node_id: &str,
 ) -> Result<Option<(Map<String, Value>, i64)>, RouteStorageError> {
@@ -3026,7 +3047,7 @@ async fn read_node_row(
         Value::String(format!("{owner}:{node_id}")),
     );
     payload.insert("user_id".to_owned(), Value::from(owner));
-    let raw = routes.query("record.get", payload).await?;
+    let raw = store.query("record.get", payload).await?;
     if raw.is_null() {
         return Ok(None);
     }

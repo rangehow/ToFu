@@ -291,6 +291,7 @@ pub struct NativeRoutes {
     resource_presence: devices::ResourcePresence,
     #[cfg(unix)]
     pub(crate) workspace_bridge: desktop_workspace::WorkspaceBridge,
+    desktop_commands: Arc<devices::DesktopCommands>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
     resource_oci_runtime: Option<Arc<dyn resource_oci_runtime::OciRuntime>>,
@@ -399,6 +400,7 @@ impl NativeRoutes {
             resource_presence: devices::ResourcePresence::default(),
             #[cfg(unix)]
             workspace_bridge: Default::default(),
+            desktop_commands: Arc::new(devices::DesktopCommands::default()),
             colab_transport: None,
             resource_endpoint_probe: None,
             resource_oci_runtime: None,
@@ -969,11 +971,15 @@ impl NativeRoutes {
     }
 
     /// Maximum request body bytes collected for a claimed mutation route.
-    /// Multipart upload routes receive a 32 MiB ceiling (with per-handler exact
-    /// limits); JSON routes keep the 2 MiB ceiling.
+    /// Multipart uploads have a 32 MiB ceiling. Bridge polls include their
+    /// protocol payload budgets in addition to ordinary JSON framing.
     pub fn max_mutation_body_bytes(&self, method: &Method, path: &str) -> usize {
         if *method == Method::POST && path == "/api/browser/poll" {
             return tofu_browser::bridge::MAX_POLL_BODY_BYTES;
+        }
+        if *method == Method::POST && path == "/api/desktop/poll" {
+            return crate::MAX_NATIVE_JSON_BODY_BYTES
+                + tofu_desktop::config::poll_output_byte_budget();
         }
         if (*method == Method::POST
             && matches!(

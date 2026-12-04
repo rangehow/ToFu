@@ -274,6 +274,10 @@ The native `POST /api/v4/orchestrations/tasks/{runId}/resume` can recover an int
 
 Native durable task starts admit one human gate surrounded by linear deterministic controls. TofuDB and writable SQLite atomically create the paused Run and its opening journal, including the entered human effect and the `dg.*` request. The task detail and event routes can read that pause after restart. The approval and input routes verify the original owner, gate identity, unique entered human effect, and source cursor before atomically committing the decision receipt, `human_resolved`, and the terminal outcome for the same Run. The first accepted answer wins, and retries of that answer remain accepted after restart. Task detail, list, and event reads also settle overdue approval waits as cancelled with no recorded answer. The store checks the deadline and arbitrates races with replies using the same transaction. Input waits have no approval deadline. Graphs requiring a model, tool, or nested or branching continuation require a different executor.
 
+Older runtimes wrote the expiry event separately from the aborted state. When an overdue approval still has exactly that matching event at the end of its pause journal, reads preserve the event and the Run's existing final text while atomically recording the missing receipt and terminal state.
+
+Stop can also close a supported Run paused on an approval or an input. The owner stop records cancellation with no answer and preserves any final text already on the Run. A stop and a concurrent answer share the same event cursor fence. An approval that has already expired uses the deadline settlement, and a later stop reports that the Run is terminal.
+
 ## Invariants
 
 - One graph interpreter; plans and UI projections may inspect but not execute a

@@ -9,7 +9,7 @@ use super::{
     write_config_command, NativeRoutes, ReviewRequest, RouteStorageError,
 };
 use crate::routes::{now_millis, v4_bad_request, v4_problem_with_code, v4_storage_problem};
-use crate::BoxBody;
+use crate::{auth::AuthContext, BoxBody};
 use http::{Response, StatusCode};
 use rustix::fs::{flock, open, openat, FlockOperation, Mode, OFlags};
 use serde_json::{Map, Value};
@@ -37,7 +37,7 @@ impl From<RouteStorageError> for Failure {
 pub(super) async fn confirm(
     routes: &NativeRoutes,
     request: &ReviewRequest<'_>,
-    approver: &str,
+    principal: &AuthContext,
     record: ChangeRecord,
 ) -> Response<BoxBody> {
     let ReviewRequest {
@@ -45,7 +45,8 @@ pub(super) async fn confirm(
         path,
         request_id,
     } = *request;
-    match settle(routes, approver, record).await {
+    let tenant = crate::routes::tenant_id_str(Some(principal));
+    match settle(routes, &principal.key_id, &tenant, record).await {
         Ok(record) => response(method, path, request_id, &record, true, StatusCode::OK),
         Err(Failure::Refused(reason)) => v4_bad_request(method, &reason, path, request_id),
         Err(Failure::Storage(error)) => v4_storage_problem(method, &error, path, request_id, false),
@@ -186,6 +187,7 @@ async fn plan(
 async fn settle(
     routes: &NativeRoutes,
     approver: &str,
+    tenant: &str,
     mut record: ChangeRecord,
 ) -> Result<ChangeRecord, Failure> {
     let owner = record.owner as i64;
@@ -236,7 +238,15 @@ async fn settle(
         let version = if let Some(version) = rollback_version {
             version
         } else {
-            let io = MoveIo::bind(routes, owner, &current, &placement, Arc::clone(&lease)).await?;
+            let io = MoveIo::bind(
+                routes,
+                owner,
+                tenant,
+                &current,
+                &placement,
+                Arc::clone(&lease),
+            )
+            .await?;
             io.source_version(routes).await.map_err(|error| {
                 if error.kind() == io::ErrorKind::NotConnected {
                     Failure::CopyUnavailable(error.to_string())
@@ -273,8 +283,15 @@ async fn settle(
                 .and_then(|()| placement.apply(&mut config))
             {
                 Ok(()) => {
-                    let io = MoveIo::bind(routes, owner, &current, &placement, Arc::clone(&lease))
-                        .await?;
+                    let io = MoveIo::bind(
+                        routes,
+                        owner,
+                        tenant,
+                        &current,
+                        &placement,
+                        Arc::clone(&lease),
+                    )
+                    .await?;
                     if copy {
                         io.copy(routes, &version).await
                     } else {
@@ -339,8 +356,15 @@ async fn settle(
                 placement
                     .revalidate(&current, copy, now())
                     .map_err(Failure::Refused)?;
-                let io =
-                    MoveIo::bind(routes, owner, &current, &placement, Arc::clone(&lease)).await?;
+                let io = MoveIo::bind(
+                    routes,
+                    owner,
+                    tenant,
+                    &current,
+                    &placement,
+                    Arc::clone(&lease),
+                )
+                .await?;
                 let verified = io.verify_copies(routes, &version).await;
                 if let Err(error) = verified {
                     if error.kind() != io::ErrorKind::InvalidData

@@ -1,23 +1,17 @@
 //! Authenticated, ephemeral native workspace streams. The desktop command
 //! authority delivers the offer and returns a small verified tree receipt.
-use super::{now_seconds, NativeRoutes};
+use super::NativeRoutes;
 use crate::{auth::AuthContext, BoxBody, BoxError};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
-use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
     io,
     os::unix::net::UnixStream as LocalStream,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Mutex,
     task::{Context, Poll},
-    time::Duration,
-};
-use tofu_desktop::{
-    state::{AgentRegistration, NewCommand},
-    DesktopEngine,
 };
 use tofu_resource_fabric::{
     migration::TreeVersion,
@@ -26,25 +20,18 @@ use tofu_resource_fabric::{
 use tokio::{
     io::{AsyncBufRead, AsyncWriteExt, BufReader},
     net::UnixStream,
-    sync::Notify,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Link {
     pub owner: i64,
+    pub tenant: String,
     pub node: String,
     pub credential: String,
 }
 
 #[derive(Default)]
-struct OwnerBridge {
-    desktop: DesktopEngine,
-    changed: Notify,
-}
-
-#[derive(Default)]
 pub(crate) struct WorkspaceBridge {
-    owners: Mutex<HashMap<i64, Arc<OwnerBridge>>>,
     streams: Mutex<HashMap<String, StreamOffer>>,
 }
 
@@ -56,65 +43,24 @@ struct StreamOffer {
 
 struct Active<'a> {
     bridge: &'a WorkspaceBridge,
-    owner: Arc<OwnerBridge>,
     id: String,
 }
 
 impl Drop for Active<'_> {
     fn drop(&mut self) {
         self.bridge.streams.lock().unwrap().remove(&self.id);
-        self.owner.desktop.retire_command(&self.id);
     }
 }
 
 impl WorkspaceBridge {
-    fn owner(&self, owner: i64) -> Arc<OwnerBridge> {
-        self.owners
-            .lock()
-            .unwrap()
-            .entry(owner)
-            .or_default()
-            .clone()
-    }
-
-    pub(crate) fn poll(
-        &self,
-        link: &Link,
-        frame: &Map<String, Value>,
-        results: &[Value],
-        ceilings: Value,
-    ) -> Result<Value, tofu_desktop::DesktopError> {
-        let owner = self.owner(link.owner);
-        let owner_id = link.owner.to_string();
-        let now = now_seconds();
-        owner.desktop.register_agent(AgentRegistration {
-            agent_id: &link.node,
-            meta: frame,
-            user_id: &owner_id,
-            key_id: &link.credential,
-            now,
-            merged_manifest: Value::Null,
-            resync_required: false,
-        })?;
-        owner
-            .desktop
-            .resolve_results(results, &link.node, &owner_id);
-        let next = owner
-            .desktop
-            .take_pending_commands(&link.node, &owner_id, ceilings, now)?;
-        owner.changed.notify_waiters();
-        Ok(next)
-    }
-
     pub(crate) async fn call(
         &self,
+        routes: &NativeRoutes,
         link: &Link,
         command: &'static str,
         params: NativeWorkspaceCommand,
         stream: Option<LocalStream>,
     ) -> io::Result<Option<TreeVersion>> {
-        let owner = self.owner(link.owner);
-        let owner_id = link.owner.to_string();
         let mut nonce = [0; 16];
         use ring::rand::SecureRandom;
         ring::rand::SystemRandom::new()
@@ -122,7 +68,6 @@ impl WorkspaceBridge {
             .map_err(|_| unavailable())?;
         let active = Active {
             bridge: self,
-            owner: owner.clone(),
             id: hex::encode(nonce),
         };
         if let Some(stream) = stream {
@@ -141,50 +86,17 @@ impl WorkspaceBridge {
             );
         }
         let params = serde_json::to_value(params).map_err(io::Error::other)?;
-        owner
-            .desktop
-            .enqueue_command(NewCommand {
-                cmd_type: command.into(),
-                params,
-                target_agent_id: Some(link.node.clone()),
-                user_id: owner_id,
-                cmd_id: active.id.clone(),
-                ttl: None,
-                stream_limits: None,
-                fire_and_forget: false,
-                now: now_seconds(),
-            })
-            .map_err(|_| unavailable())?;
-
-        let expiry = tokio::time::sleep(Duration::from_secs_f64(
-            tofu_desktop::config::command_ttl_s(),
-        ));
-        tokio::pin!(expiry);
-        loop {
-            let changed = owner.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let record = owner.desktop.command_snapshot(&active.id, false);
-            if record.is_null() {
-                return Err(unavailable());
-            }
-            if record["settled"] == true {
-                if record["error"].is_string() {
-                    return Err(unavailable());
-                }
-                let result = &record["result"];
-                if command == VERSION && result["missing"] == true {
-                    return Ok(None);
-                }
-                return serde_json::from_value(result["version"].clone())
-                    .map(Some)
-                    .map_err(|_| unavailable());
-            }
-            tokio::select! {
-                _ = &mut expiry => return Err(unavailable()),
-                _ = &mut changed => {}
-            }
+        let result = routes
+            .desktop_commands
+            .workspace_command(link, command, active.id.clone(), params)
+            .await
+            .ok_or_else(unavailable)?;
+        if command == VERSION && result["missing"] == true {
+            return Ok(None);
         }
+        serde_json::from_value(result["version"].clone())
+            .map(Some)
+            .map_err(|_| unavailable())
     }
 
     fn claim(&self, method: &Method, id: &str, principal: &AuthContext) -> Option<StreamOffer> {
@@ -194,6 +106,7 @@ impl WorkspaceBridge {
         let mut offers = self.streams.lock().unwrap();
         let offer = offers.get(id).filter(|offer| {
             principal.owner_user_id == Some(offer.link.owner)
+                && super::tenant_id_str(Some(principal)) == offer.link.tenant
                 && principal.key_id == offer.link.credential
                 && &offer.method == method
         })?;

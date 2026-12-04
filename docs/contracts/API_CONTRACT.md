@@ -1060,6 +1060,8 @@ the request body or resolving authentication. The worker job carries the
 admitted owner and tenant. Project and Worker
 bindings, external runtimes, media inputs, and active-lane injection have
 separate admission rules.
+Both storage authorities return an aborted receipt when Stop wins before
+Turn birth, without publishing a replay event or enqueuing a worker.
 
 The generated browser's default `GET /api/v4/conversations/{id}/sync` reads
 the same authority while a resident job is queued or running. The reference

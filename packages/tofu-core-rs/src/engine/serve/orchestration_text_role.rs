@@ -20,7 +20,12 @@ pub(super) const KIND: &str = "orchestration-text-role";
 pub(super) const CHAIN_KIND: &str = chain::JOB_KIND;
 pub(super) const FIRST_EDGE_KIND: &str = chain::FIRST_EDGE_JOB_KIND;
 pub(super) const CHECKLIST_KIND: &str = chain::CHECKLIST_JOB_KIND;
+pub(super) const FIRST_EDGE_CHECKLIST_KIND: &str = chain::FIRST_EDGE_CHECKLIST_JOB_KIND;
 const CONTRACT: &str = "tofu.orchestration-text-role-job/v1";
+
+pub(super) fn handles_job(kind: &str) -> bool {
+    kind == KIND || chain::is_role_chain_job_kind(kind)
+}
 
 pub(super) fn execute(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) {
     if let Err(message) = run(ctx, job, task_id, claim) {
@@ -31,14 +36,11 @@ pub(super) fn execute(ctx: &ServeContext, job: &Value, task_id: &str, claim: &Wo
 fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> Result<(), String> {
     let payload = &job["payload"];
     let chain_identity = chain::task_identity(task_id);
-    let checklist_role = job["taskKind"] == CHECKLIST_KIND;
+    let job_kind = job["taskKind"].as_str().unwrap_or_default();
+    let checklist_role = chain::is_checklist_job_kind(job_kind);
+    let first_edge_role = chain::is_first_edge_job_kind(job_kind);
     let (run_id, index, contract) = if let Some((run_id, index)) = chain_identity {
-        if payload["stepIndex"] != index
-            || !matches!(
-                job["taskKind"].as_str(),
-                Some(CHAIN_KIND | FIRST_EDGE_KIND | CHECKLIST_KIND)
-            )
-        {
+        if payload["stepIndex"] != index || !chain::is_role_chain_job_kind(job_kind) {
             return Err("The worker job does not match its accepted orchestration step".into());
         }
         (run_id, index, chain::JOB_CONTRACT)
@@ -73,13 +75,14 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
             plan_text_role_chain_with_tools(
                 &run["definition"],
                 input,
+                first_edge_role,
                 chain::permits_checklist_tools,
             )
         } else {
             plan_text_role_chain(&run["definition"], input)
         }
         .map_err(|error| format!("Could not recover the accepted role chain: {error:?}"))?;
-        if planned.has_branches() != (job["taskKind"] == FIRST_EDGE_KIND) {
+        if planned.has_branches() != first_edge_role {
             return Err("The accepted role chain topology changed".into());
         }
         let prior = settled_role_outputs(&query, run_id, user, index)?;

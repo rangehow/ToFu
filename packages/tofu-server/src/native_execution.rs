@@ -646,6 +646,13 @@ impl TaskExecutionPort for NativeExecution {
         )
     }
 
+    fn supports_durable_orchestration_first_edge_checklist(&self, owner: i64) -> bool {
+        self.supports_orchestration_jobs(
+            owner, "orchestration-first-edge-checklist-role-chain",
+            Some("ownerScopedOrchestrationFirstEdgeChecklist"),
+        )
+    }
+
     fn compact_idle_conversation(
         &self,
         owner: i64,

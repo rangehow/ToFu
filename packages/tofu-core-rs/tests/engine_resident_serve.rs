@@ -4545,15 +4545,25 @@ fn public_durable_orchestration_negotiates_resident_and_replays_after_api_reopen
 
 #[test]
 fn public_tofudb_checklist_tool_role_preserves_effects_after_stop_and_reopen() {
-    public_checklist_tool_role_preserves_effects_after_stop_and_reopen(false);
+    public_checklist_tool_role_preserves_effects_after_stop_and_reopen(false, false);
 }
 
 #[test]
 fn public_sqlite_checklist_tool_role_preserves_effects_after_stop_and_reopen() {
-    public_checklist_tool_role_preserves_effects_after_stop_and_reopen(true);
+    public_checklist_tool_role_preserves_effects_after_stop_and_reopen(true, false);
 }
 
-fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bool) {
+#[test]
+fn public_tofudb_first_edge_checklist_tool_role_resumes_without_reexecution() {
+    public_checklist_tool_role_preserves_effects_after_stop_and_reopen(false, true);
+}
+
+#[test]
+fn public_sqlite_first_edge_checklist_tool_role_resumes_without_reexecution() {
+    public_checklist_tool_role_preserves_effects_after_stop_and_reopen(true, true);
+}
+
+fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bool, branched: bool) {
     let root = unique_test_dir("public-orchestration-checklist");
     let storage = root.join("storage.json");
     let data = root.join("data");
@@ -4593,16 +4603,21 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
         let user = messages.iter().find(|message| message["role"] == "user").unwrap();
         let scenario = user["content"].as_str().unwrap();
         let ungranted = scenario.ends_with("ungranted");
-        let names = body["tools"].as_array().unwrap().iter()
+        let names = body["tools"].as_array().into_iter().flatten()
             .map(|tool| tool["function"]["name"].as_str().unwrap()).collect::<Vec<_>>();
-        assert_eq!(names, ["todo_write"]);
+        assert!(!scenario.contains("Do not take the alternate branch"), "{scenario}");
         let finish_round = |reason| {
             sse_finish(reason)
                 + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n"
                 + "data: [DONE]\n\n"
         };
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
-        if let Some(tool) = messages.iter().find(|message| message["role"] == "tool") {
+        if names.is_empty() {
+            assert!(branched && scenario.contains("Prepare branch context"), "{scenario}");
+            sse_chunk(&mut socket, &sse_text("Durable predecessor output")).unwrap();
+            sse_chunk(&mut socket, &finish_round("stop")).unwrap();
+        } else if let Some(tool) = messages.iter().find(|message| message["role"] == "tool") {
+            assert_eq!(names, ["todo_write"]);
             assert_eq!(tool["tool_call_id"], "checklist-call");
             let content = tool["content"].as_str().unwrap();
             if ungranted {
@@ -4619,6 +4634,10 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
             sse_chunk(&mut socket, &sse_text("Checklist applied by the worker")).unwrap();
             sse_chunk(&mut socket, &finish_round("stop")).unwrap();
         } else {
+            assert_eq!(names, ["todo_write"]);
+            if branched {
+                assert!(scenario.contains("Durable predecessor output"), "{scenario}");
+            }
             let sse = if ungranted {
                 sse_tool_call("checklist-call", "todo_list", "{}")
             } else {
@@ -4639,7 +4658,8 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
     let child = spawn("role-checklist-original");
     let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
     let path = "/api/v4/orchestrations/tasks";
-    let definition = |tools: Value| json!({
+    let definition = |tools: Value| {
+        let mut graph = json!({
         "name":"Apply role-local checklist",
         "nodes":[
             {"id":"start","type":"control","kind":"start"},
@@ -4649,7 +4669,29 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
             {"id":"stop","type":"control","kind":"stop"}
         ],
         "edges":[{"from":"start","to":"checklist"},{"from":"checklist","to":"stop"}],
-    });
+        });
+        if branched {
+            graph["nodes"][1]["params"]["io"] = json!({
+                "inputs":[{"name":"predecessor","type":"text","from":"draft.text"},
+                    {"name":"scenario","type":"text","from":"start"}],
+            });
+            graph["nodes"].as_array_mut().unwrap().extend([
+                json!({"id":"branch","type":"control","kind":"branch","params":{"classifier":null}}),
+                json!({"id":"draft","type":"role","role":"general","params":{
+                    "objective":"Prepare branch context","model_override":"gpt-4.1","tools":[]
+                }}),
+                json!({"id":"alternate","type":"role","role":"general","params":{
+                    "objective":"Do not take the alternate branch","model_override":"gpt-4.1","tools":["todo_write"]
+                }}),
+            ]);
+            graph["edges"] = json!([
+                {"from":"start","to":"draft"},{"from":"draft","to":"branch"},
+                {"from":"branch","to":"checklist"},{"from":"branch","to":"alternate"},
+                {"from":"checklist","to":"stop"},{"from":"alternate","to":"stop"},
+            ]);
+        }
+        graph
+    };
     app.request("POST", path, token, Some(json!({"definition":definition(json!(["run_command"]))})), 501);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let start = |app: &ComposedHttp, scenario: &str| {
@@ -4667,7 +4709,7 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
         })
     };
     let assert_effect = |client: &StorageV2Client, id: &str, graph: &Value| {
-        let task = tofu_contracts::orchestration_role_chain::task_id(id, 0);
+        let task = tofu_contracts::orchestration_role_chain::task_id(id, usize::from(branched));
         let raw = client.query("event.list", json!({"task_id":task,"after_sequence":0,"limit":64}).as_object(),
             None, None).unwrap();
         let rows = raw.as_array().unwrap();
@@ -4684,10 +4726,27 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
         assert_eq!(events.iter().filter(|event| {
             event["type"] == "step_tool_event" && event["event"]["type"] == "tool_complete"
         }).count(), 1);
+        if branched {
+            assert_eq!(events.iter().filter(|event| event["type"] == "flow_start").count(), 1);
+            assert_eq!(events.iter().filter(|event| event["type"] == "flow_complete").count(), 1);
+            let picks = events.iter().enumerate().filter(|(_, event)| event["type"] == "branch_pick")
+                .collect::<Vec<_>>();
+            assert_eq!(picks.len(), 1);
+            let (index, pick) = picks[0];
+            assert_eq!(pick["node_id"], "branch");
+            assert_eq!(pick["chosen"], "checklist");
+            assert_eq!(events[index - 1]["type"], "step_complete");
+            assert_eq!(events[index - 1]["node_id"], "draft");
+            assert_eq!(events[index - 1]["output"], "Durable predecessor output");
+            assert_eq!(events[index + 1]["type"], "step_start");
+            assert_eq!(events[index + 1]["node_id"], "checklist");
+            assert!(events.iter().all(|event| event["node_id"] != "alternate"));
+        }
     };
     let done = start(&app, "normal");
     let graph = settle(&app, &done, "done");
-    let completion = graph["events"].as_array().unwrap().iter().find(|event| event["type"] == "step_complete").unwrap();
+    let completion = graph["events"].as_array().unwrap().iter()
+        .find(|event| event["type"] == "step_complete" && event["node_id"] == "checklist").unwrap();
     assert_eq!(completion["output"], "Checklist applied by the worker");
     assert_eq!(completion["outputProjection"]["usage"]["total_tokens"], 32);
     assert_effect(&client, &done, &graph);
@@ -4710,7 +4769,7 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
     let recovered = settle(&app, &interrupted, "error");
     assert_eq!(recovered["run"]["error"], "The worker stopped after entering the model invocation.");
     assert_effect(&client, &interrupted, &recovered);
-    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert_eq!(calls.load(Ordering::SeqCst), if branched { 9 } else { 6 });
 
     // The ordinary Session can send an additional closing round after a
     // refused tool. Keep its provider observations out of the restart proof.
@@ -4720,7 +4779,7 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
         event["type"] == "step_tool_event" && event["event"]["type"] == "tool_complete"
             && event["event"]["isError"] == true
     }));
-    let denied_task = tofu_contracts::orchestration_role_chain::task_id(&ungranted, 0);
+    let denied_task = tofu_contracts::orchestration_role_chain::task_id(&ungranted, usize::from(branched));
     let denied_replay = client.query("event.list", json!({
         "task_id":denied_task,"after_sequence":0,"limit":64,
     }).as_object(), None, None).unwrap();

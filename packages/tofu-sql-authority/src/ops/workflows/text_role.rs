@@ -31,7 +31,7 @@ fn matches_job(task_id: &str, job: &Value) -> bool {
         return false;
     }
     match chain::task_identity(task_id) {
-        Some((_, index)) => matches!(job["taskKind"].as_str(), Some(chain::JOB_KIND | chain::FIRST_EDGE_JOB_KIND | chain::CHECKLIST_JOB_KIND))
+        Some((_, index)) => job["taskKind"].as_str().is_some_and(chain::is_role_chain_job_kind)
             && payload["contract"] == chain::JOB_CONTRACT && payload["stepIndex"] == index,
         None => job["taskKind"] == TASK_KIND && payload["contract"] == CONTRACT,
     }
@@ -55,7 +55,7 @@ pub(super) fn prepare<'a>(value: &'a Value, tenant: &str, sqlite: bool) -> OpRes
         .as_object()
         .filter(|fields| fields.len() == 6 && match fields.get("version").and_then(Value::as_u64) {
             Some(1) => true,
-            Some(2 | 3 | 4) => sqlite,
+            Some(2..=5) => sqlite,
             _ => false,
         })
     else {
@@ -82,6 +82,7 @@ pub(super) fn prepare<'a>(value: &'a Value, tenant: &str, sqlite: bool) -> OpRes
         Some(2) => Some(Cursor::new(definition).ok_or_else(|| crate::error::StorageError::protocol("Invalid linear role chain"))?),
         Some(3) => Some(Cursor::first_edge(definition).ok_or_else(|| crate::error::StorageError::protocol("Invalid first-edge role chain"))?),
         Some(4) => Some(Cursor::with_checklist(definition).ok_or_else(|| crate::error::StorageError::protocol("Invalid checklist role chain"))?),
+        Some(5) => Some(Cursor::first_edge_with_checklist(definition).ok_or_else(|| crate::error::StorageError::protocol("Invalid first-edge checklist role chain"))?),
         _ => None,
     };
     let mut roles = nodes.iter().filter(|node| node["type"] == "role");

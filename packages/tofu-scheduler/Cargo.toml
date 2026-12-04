@@ -23,6 +23,7 @@ default = []
 python = ["dep:pyo3"]
 
 [dependencies]
+tofu-contracts = { path = "../tofu-contracts" }
 chrono = "0.4"
 chrono-tz = "0.10"
 pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }

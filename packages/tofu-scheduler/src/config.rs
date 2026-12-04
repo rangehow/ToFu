@@ -5,23 +5,12 @@ use serde_json::{json, Map, Value};
 
 use crate::authority::json_truthy;
 use crate::contract::{
-    RpcError, CONTINUATION_POLICY_KEYS, CONTINUATION_TOOL_CHOICES, PREFERENCE_BLOCKS,
+    RpcError, CONTINUATION_POLICY_KEYS, PREFERENCE_BLOCKS,
 };
 
-pub fn capture_continuation_policy(config: &Value) -> Value {
-    let Some(map) = config.as_object() else {
-        return json!({});
-    };
-    let mut out = Map::new();
-    for key in CONTINUATION_POLICY_KEYS {
-        if let Some(val) = map.get(key) {
-            if !PREFERENCE_BLOCKS.contains(&key) || val.is_object() {
-                out.insert(key.to_owned(), val.clone());
-            }
-        }
-    }
-    Value::Object(out)
-}
+pub use tofu_contracts::continuation_policy::{
+    capture_continuation_policy, extract_continuation_tools_config,
+};
 
 pub fn continuation_policy(tools_config: &Value) -> Value {
     let Some(map) = tools_config.as_object() else {
@@ -51,23 +40,6 @@ pub fn continuation_policy(tools_config: &Value) -> Value {
         policy.insert("preset".into(), preset);
     }
     Value::Object(policy)
-}
-
-pub fn extract_continuation_tools_config(parent_config: &Value) -> Value {
-    let mut out = Map::new();
-    if let Some(parent_map) = parent_config.as_object() {
-        for key in CONTINUATION_TOOL_CHOICES {
-            if let Some(val) = parent_map.get(key) {
-                out.insert(key.to_owned(), val.clone());
-            }
-        }
-    }
-    if let Value::Object(policy) = capture_continuation_policy(parent_config) {
-        for (k, v) in policy {
-            out.insert(k, v);
-        }
-    }
-    Value::Object(out)
 }
 
 fn tool_or_conv(tools_config: &Value, conv_settings: &Value, key: &str, default: Value) -> Value {

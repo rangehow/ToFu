@@ -235,3 +235,216 @@ fn public_sqlite_desktop_device_waits_list_and_cancel_by_owner() {
     drop(reopened);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn sqlite_desktop_device_waits_registration_is_fenced_and_atomic() {
+    let (root, storage, sidecar, app) = fixture();
+    let fixture_command = |operation: &str, command: &str, payload: Value| {
+        let spec = &tofu_sql_authority::ops::registry()[operation];
+        let mut result = sidecar
+            .backend
+            .command(
+                operation,
+                &format!("{:x}", Sha256::digest(payload.to_string())),
+                Some(command),
+                &|session| {
+                    let payload = payload.as_object().unwrap();
+                    let result = (spec.handler)(session, payload)?;
+                    match spec.after {
+                        Some(after) => after(session, operation, payload, result),
+                        None => Ok(result),
+                    }
+                },
+                Instant::now() + WATCHDOG,
+                spec.receipt_required,
+                spec.transaction_timeout_s,
+            )
+            .unwrap();
+        if result["_storageCommitContract"].is_string() {
+            result["value"].take()
+        } else {
+            result
+        }
+    };
+    let node = "registered-wait-desktop";
+    let device_hash = format!("{:x}", Sha256::digest(format!("id:{node}")));
+    let device_key = &device_hash[..32];
+    let conversation = "device-wait-registration";
+    fixture_command(
+        "record.put",
+        "fixture-active-node",
+        json!({
+            "namespace":"desktop.node.v1","key":format!("{OWNER_ID}:{node}"),"expected_version":0,
+            "value":{"version":1,"owner":OWNER_ID,"nodeId":node,"state":"active"},
+        }),
+    );
+    fixture_command(
+        "conversation.create",
+        "fixture-create-wait-conversation",
+        json!({
+            "conv_id":conversation,"user_id":OWNER_ID,"settings":{"desktopEnabled":true},
+        }),
+    );
+    let birth = fixture_command(
+        "turn.create_pair",
+        "fixture-birth-wait-conversation",
+        json!({
+            "conversation_id":conversation,"user_id":OWNER_ID,"command_id":"fixture-birth-wait-conversation",
+            "input_projection":{"content":"Wait for the selected device when offline"},
+            "dispatch_mode":"conversation_executor","dispatch_worker":true,
+            "config":{"model":"wait-model","schedulerEnabled":true,"desktopEnabled":true,"toolSchemas":[{}],"_attended":true},
+        }),
+    );
+    let attempt = &birth["attempt"]["attemptId"];
+    let turn = &birth["turn"]["turnId"];
+    let task = &birth["attempt"]["taskId"];
+    let worker = "desktop-wait-resident-fixture";
+    let job = fixture_command(
+        "worker_job.claim_next",
+        "fixture-claim-wait-attempt",
+        json!({
+            "worker_id":worker,"task_kinds":["conversation-attempt"],"now_ms":now_unix_ms(),
+        }),
+    );
+    assert_eq!(job["taskId"], *task, "{job}");
+    let claim = json!({"worker_id":worker,"fencing_token":job["fencingToken"]});
+    let started = fixture_command(
+        "turn.attempt.start",
+        "fixture-start-wait-attempt",
+        json!({
+            "user_id":OWNER_ID,"attempt_id":attempt,"task_id":task,"worker_claim":claim,
+        }),
+    );
+    assert_eq!(started["status"], "running", "{started}");
+    let mut body = json!({
+        "namespace":WAITS,
+        "device_wait_registration":{
+            "conversationId":conversation,"turnId":turn,"attemptId":attempt,"workerClaim":claim,
+            "device":{"selector":node,"agentId":node,"name":null,"key":device_key},"reason":"Wait for fixture desktop",
+        },
+    });
+    let client = sidecar.client(&storage);
+    let register =
+        |id, payload: &Value| client.command("record.put", payload.as_object(), Some(id), None);
+    for (field, value) in [
+        ("conversationId", json!("other-conversation")),
+        ("turnId", json!("other-turn")),
+        (
+            "workerClaim",
+            json!({"worker_id":"another-worker","fencing_token":1}),
+        ),
+    ] {
+        let mut changed = body.clone();
+        changed["device_wait_registration"][field] = value;
+        assert_eq!(
+            register(field, &changed).unwrap_err().code,
+            "database_conflict"
+        );
+    }
+    let set_desktop_enabled = |enabled| {
+        fixture_command(
+            "conversation.settings.update",
+            if enabled {
+                "enable-device-wait"
+            } else {
+                "disable-device-wait"
+            },
+            json!({"conv_id":conversation,"user_id":OWNER_ID,"updates":{"desktopEnabled":enabled}}),
+        )
+    };
+    assert_eq!(set_desktop_enabled(false)["applied"], true);
+    assert_eq!(
+        register("attended-without-saved-desktop", &body)
+            .unwrap_err()
+            .code,
+        "database_forbidden",
+    );
+    assert_eq!(set_desktop_enabled(true)["applied"], true);
+    let mut forged = body.clone();
+    forged["tenant_id"] = json!("foreign");
+    assert_eq!(
+        register("foreign-tenant", &forged).unwrap_err().code,
+        "database_forbidden"
+    );
+
+    let write_schema = |sql: &str| {
+        sidecar
+            .backend
+            .command(
+                "test.device_wait_registration_schema",
+                "",
+                None,
+                &|session| {
+                    session.execute(sql, &[])?;
+                    Ok(Value::Null)
+                },
+                Instant::now() + WATCHDOG,
+                false,
+                None,
+            )
+            .unwrap()
+    };
+    let history = || {
+        app.request(
+            "GET",
+            &format!("{LIST}?includeClosed=true"),
+            OWNER_TOKEN,
+            None,
+            200,
+        )["data"]["waits"]
+            .clone()
+    };
+    let original_history = history();
+    write_schema(concat!(
+        "CREATE TRIGGER force_device_wait_registration_failure BEFORE INSERT ON storage_records ",
+        "WHEN NEW.namespace='desktop.device_wait.pending.v1' BEGIN ",
+        "SELECT RAISE(ABORT, 'test-only pending pointer write failure'); END"
+    ));
+    assert!(register("atomic-wait-registration", &body).is_err());
+    assert_eq!(history(), original_history);
+    write_schema("DROP TRIGGER force_device_wait_registration_failure");
+    let admitted = register("atomic-wait-registration", &body).unwrap();
+    assert_eq!(admitted["created"], true);
+    assert_eq!(
+        admitted["wait"]["source"],
+        json!({"taskId":task,"turnId":turn})
+    );
+    assert_eq!(
+        admitted["wait"]["wake"]["toolsConfig"],
+        json!({"model":"wait-model","schedulerEnabled":true})
+    );
+    assert_eq!(
+        register("atomic-wait-registration", &body).unwrap(),
+        admitted
+    );
+    body["device_wait_registration"]["reason"] = json!("A new call reuses the pending wait");
+    let repeated = register("second-wait-registration", &body).unwrap();
+    assert_eq!(repeated, json!({"wait":admitted["wait"],"created":false}));
+    drop(client);
+    drop(app);
+    drop(sidecar);
+    let sidecar = SqlSidecar::start(&root, &storage);
+    let app = ComposedHttp::start(&root, &storage);
+    let wait_id = admitted["wait"]["waitId"].as_str().unwrap();
+    let listed = app.request("GET", LIST, OWNER_TOKEN, None, 200);
+    assert_eq!(
+        listed["data"]["waits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|wait| wait["waitId"] == wait_id)
+            .count(),
+        1
+    );
+    let cancelled = app.request(
+        "POST",
+        &format!("{LIST}/{wait_id}/cancel"),
+        OWNER_TOKEN,
+        Some(json!({})),
+        200,
+    );
+    assert_eq!(cancelled["data"]["state"], "cancelled");
+    drop(app);
+    drop(sidecar);
+    fs::remove_dir_all(root).unwrap();
+}

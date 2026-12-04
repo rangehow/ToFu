@@ -311,7 +311,7 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
             1,
             "concurrent requests granted two send leases"
         );
-        let admitted = &accepted[0];
+        let admitted = accepted.into_iter().next().unwrap();
         assert_eq!(
             admitted,
             json!({"version":2,"changed":true,"attempt_ordinal":4})

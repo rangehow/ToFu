@@ -557,7 +557,10 @@ fn desktop_sqlite_mints_an_owned_bridge_token_once() {
     );
     let minted = json_response(
         &request_with_body(
-            server.address, "POST", "/api/v4/desktop/token", None,
+            server.address,
+            "POST",
+            "/api/v4/desktop/token",
+            None,
             &json!({"name":" Minted bridge "}).to_string(),
         ),
         201,
@@ -571,16 +574,50 @@ fn desktop_sqlite_mints_an_owned_bridge_token_once() {
         StorageV2Client::new(read_connection_file(&root.join("storage-connection.json")).unwrap())
             .unwrap();
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    for (owner, tenant, scope) in [
+        (2, "", "agents:bridge"),
+        (1, "foreign", "agents:bridge"),
+        (1, "", "admin"),
+    ] {
+        let forged = json!({
+            "owner_user_id":owner, "tenant_id":tenant, "scopes":[scope],
+            "credential_id":"forged", "metadata":{},
+        });
+        assert_eq!(
+            client
+                .command(
+                    "credential.create",
+                    forged.as_object(),
+                    Some("forged-bridge-mint"),
+                    None
+                )
+                .unwrap_err()
+                .code,
+            "database_forbidden"
+        );
+    }
     let data = json_response(&get(server.address, "/api/v4/desktop/devices"), 200);
     let credentials = data["data"]["tokens"].as_array().unwrap();
     let credential = credentials.iter().find(|item| item["id"] == key).unwrap();
     assert!(credential.get("token").is_none());
     assert!(credential.get("secret_hash").is_none());
     let denied = json!({"owner_user_id":2,"tenant_id":"","credential_id":key});
-    assert_eq!(client.query("credential.get", denied.as_object(), None, None).unwrap_err().code,
-        "database_forbidden");
+    assert_eq!(
+        client
+            .query("credential.get", denied.as_object(), None, None)
+            .unwrap_err()
+            .code,
+        "database_forbidden"
+    );
     json_response(&desktop_poll(server.address, token, "mint-fixture"), 200);
-    json_response(&request(server.address, "DELETE", &format!("/api/v4/desktop/token/{key}")), 200);
+    json_response(
+        &request(
+            server.address,
+            "DELETE",
+            &format!("/api/v4/desktop/token/{key}"),
+        ),
+        200,
+    );
     json_response(&desktop_poll(server.address, token, "mint-fixture"), 401);
 }
 

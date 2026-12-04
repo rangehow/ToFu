@@ -463,6 +463,10 @@ Decision: one node model.
   the caller's nodes (`NodeListing`): live registry entries with declared
   tiers, plus paired credentials no live node uses (offline). Tools address a
   node by `device` (node ID or name); with one online node it is the default.
+- The standalone `POST /api/v4/desktop/token` endpoint mints a bridge token
+  for the authenticated owner. SQLite checks the owner and bridge-only scope
+  before creating the credential. The response contains the secret once,
+  and later device listings expose the credential's public metadata.
 - `DELETE /api/v4/desktop/token/<id>` revokes the bridge credential within
   the caller's owner and tenant. SQLite and TofuDB use one storage transaction
   to remove its binding and settle the node registration. Revoking the current

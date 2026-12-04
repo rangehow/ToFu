@@ -585,7 +585,7 @@ impl SessionTransport for SqlSession {
         }
         let owned_credential_operation = match operation {
             "credential.get" | "credential.list" => Some("query"),
-            "credential.revoke" => Some("command"),
+            "credential.create" | "credential.revoke" => Some("command"),
             _ => None,
         };
         if owned_credential_operation.is_some()
@@ -593,6 +593,12 @@ impl SessionTransport for SqlSession {
                 || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
         {
             return Ok(refusal("database_forbidden", "Credential request escaped the configured owner"));
+        }
+        if operation == "credential.create"
+            && (payload.get("scopes") != Some(&json!(["agents:bridge"]))
+                || !payload.get("metadata").and_then(Value::as_object).is_some_and(Map::is_empty))
+        {
+            return Ok(refusal("database_forbidden", "SQLite credential creation requires a bridge token"));
         }
         let resource_storage = crate::contract::resource_fabric_records();
         let resource_kind = if matches!(operation, "record.get" | "record.list" | "record.put")

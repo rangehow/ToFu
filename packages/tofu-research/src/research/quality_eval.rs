@@ -1690,6 +1690,12 @@ pub fn revision_merge_review(
 
 // ── Telemetry (`lib/research/telemetry.py`) ─────────────────────────────────
 
+pub(super) const RESEARCH_USAGE_COUNTERS: [&str; 13] = [
+    "calls", "priced_calls", "unmetered_calls", "prompt_tokens", "completion_tokens",
+    "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "total_tokens",
+    "agent_tokens", "agent_token_budget", "agent_dispatches", "agent_dispatch_budget",
+];
+
 pub fn aggregate_research_usage(
     survey_usage: &Value,
     ideate_usage: &Value,
@@ -1724,23 +1730,8 @@ pub fn aggregate_research_usage(
             if e.is_object() { e.clone() } else { json!({}) },
         );
     }
-    let additive = [
-        "calls",
-        "priced_calls",
-        "unmetered_calls",
-        "prompt_tokens",
-        "completion_tokens",
-        "cache_read_tokens",
-        "cache_write_tokens",
-        "reasoning_tokens",
-        "total_tokens",
-        "agent_tokens",
-        "agent_token_budget",
-        "agent_dispatches",
-        "agent_dispatch_budget",
-    ];
     let mut total = Map::new();
-    for key in additive {
+    for key in RESEARCH_USAGE_COUNTERS {
         let sum: i64 = stages
             .values()
             .filter_map(Value::as_object)

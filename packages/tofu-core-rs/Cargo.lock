@@ -1161,6 +1161,8 @@ dependencies = [
  "tofu-browser",
  "tofu-contracts",
  "tofu-db",
+ "tofu-project",
+ "tofu-resource-fabric",
  "tofu-storage-client",
  "tofu-tools",
  "url",
@@ -1195,6 +1197,31 @@ dependencies = [
  "uuid",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "tofu-project"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "fs2",
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+]
+
+[[package]]
+name = "tofu-resource-fabric"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

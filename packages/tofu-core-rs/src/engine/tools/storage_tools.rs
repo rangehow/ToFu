@@ -51,7 +51,7 @@ pub struct StorageToolContext<'a> {
 }
 
 impl StorageToolContext<'_> {
-    fn verify_owner(&self) -> Result<(), ToolRun> {
+    pub(super) fn verify_owner(&self) -> Result<(), ToolRun> {
         if self.owner_user_id == 0 || self.owner_user_id != self.client.owner_id() {
             return Err(ToolRun::RefusedBeforeEntry {
                 reason: format!(
@@ -151,7 +151,7 @@ fn slugify(input: &str) -> String {
     }
 }
 
-fn storage_err_run(action: &str, err: StorageError) -> ToolRun {
+pub(super) fn storage_err_run(action: &str, err: StorageError) -> ToolRun {
     ToolRun::Finished {
         output: format!("Error ({action}): [{}] {}", err.code, err.message),
         is_error: true,

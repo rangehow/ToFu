@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFabricPanelState, renderFabricPanel } from './fabric_panel';
+import { renderResourceCatalog } from './resource_catalog';
 import type { DevicesStore } from './live';
 import type { FabricSnapshot } from './model';
 
@@ -197,4 +198,23 @@ describe('Resource Center 2.0 panel', () => {
     );
     expect(panel).toBeNull();
   });
+});
+
+it('searches resources by node and passes the selected stable resource ID to chat', () => {
+  const ask = vi.fn();
+  const center = sampleFabric().resource_center!;
+  const state = { query: '', expanded: new Set<string>() };
+  const catalog = renderResourceCatalog(center, state, ask);
+  document.body.append(catalog);
+  const input = catalog.querySelector<HTMLInputElement>('input[type=search]')!;
+  input.value = 'GPU Server';
+  input.dispatchEvent(new Event('input'));
+  const results = catalog.querySelectorAll('details');
+  expect(results).toHaveLength(3);
+  expect(catalog.textContent).toContain('A100');
+  const model = [...results].find(row => row.textContent?.includes('local-llm'));
+  model?.querySelector<HTMLButtonElement>('button')?.click();
+  expect(ask.mock.calls[0]?.[0]).toMatchObject({ id: 'gpu-01.llm', name: 'local-llm' });
+  expect(state.query).toBe('GPU Server');
+  catalog.remove();
 });

@@ -28,6 +28,7 @@ pub mod pyhost;
 pub mod registry;
 pub mod search;
 pub mod storage_tools;
+mod resource_tools;
 pub mod web;
 
 use std::collections::HashMap;
@@ -433,6 +434,31 @@ impl ToolPort for ProductionToolPort {
                         fs_ops::tool_apply_patch(&self.workspace, &self.file_mutex, &args);
                     ToolRun::Finished { output, is_error }
                 }
+                "integration_checkpoint" => {
+                    if !args.as_object().is_some_and(|args| args.iter().all(|(key, value)| key == "note" && value.is_string())) {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "integration_checkpoint accepts an optional note".into(),
+                        };
+                    }
+                    let Some(owner) = i64::try_from(self.owner_user_id).ok()
+                        .filter(|owner| *owner > 0 && self.storage_client.is_some())
+                    else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "integration_checkpoint requires an owned conversation".into(),
+                        };
+                    };
+                    match tofu_project::git_landing_engine::queue::LandingQueue::checkpoint(
+                        &self.workspace, &self.conversation_id, owner, std::env::vars().collect(),
+                    ) {
+                        Ok(mut receipt) => {
+                            if let Some(note) = args.get("note") {
+                                receipt["note"] = note.clone();
+                            }
+                            ToolRun::Finished { output: receipt.to_string(), is_error: false }
+                        }
+                        Err(error) => ToolRun::Finished { output: error.to_string(), is_error: true },
+                    }
+                }
                 "list_dir" | "list_files" => {
                     let (output, is_error) = search::tool_list_dir(&self.workspace, &args);
                     ToolRun::Finished { output, is_error }
@@ -489,6 +515,9 @@ impl ToolPort for ProductionToolPort {
                 },
             },
             ToolRoute::Storage => match call.name.as_str() {
+                "resource_query" if self.tool_schemas.contains_key("resource_query") => {
+                    self.run_storage_tool(call, |ctx| resource_tools::query(ctx, &args))
+                }
                 "search_memories" | "recall_memory" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_search_memories(ctx, &args, cancel)
                 }),

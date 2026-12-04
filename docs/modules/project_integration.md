@@ -1021,12 +1021,11 @@ writing and checks projected bytes again before advancing HEAD. Generated
 outputs that require regeneration and directory/type conflicts retain their
 owning reconciliation workflows.
 
-For a landing that changes only the i18n generated family, the publisher
-exports the merged locale inputs, generator and artifacts to a temporary
-directory and runs the generator in check mode before taking the index lock.
-It publishes the verified merge tree and returns a refusal if the catalogs
-are stale. Checking the source branch alone could miss changes contributed
-by the target branch.
+For landings that change locale or stylesheet sources, the publisher exports
+the merged inputs, generators and artifacts to a temporary directory and
+runs each affected generator in check mode before taking the index lock.
+Stylesheet validation uses the checkout's installed Node dependencies.
+The publisher refuses stale generated content in the merge tree.
 
 ### Resolve overlapping local edits
 
@@ -1051,17 +1050,23 @@ space because it contains working file contents.
 ### Native merge queue
 
 Give the queue its own checkout of the integration branch and keep writers
-in separate worktrees. `tofu-project-cli queue-landing <branch> --into
-<checkout> --owner <conversation> --user-id <id>` is the submission
-command for the producer that saved the verified source commit. It pins
-that commit in Git and writes the intent to `tofu-merge-queue.json` in the
-common Git directory before returning. A newer submission from the same
-owner must contain the pending commit. A later Git commit on the writer
-branch needs its own submission.
+in separate worktrees. In a native agent Turn, `integration_checkpoint`
+submits the verified commit in that Turn's writer worktree. It pins the
+commit and writes the intent to `tofu-merge-queue.json` in the common Git
+directory before returning. A detached writer receives a checkpoint
+branch at the same commit. The tool requires a clean writer worktree with
+its changes committed. A newer submission from the same owner must contain
+the pending commit. A later Git commit needs its own checkpoint.
+`tofu-project-cli queue-landing <branch> --into <checkout> --owner
+<conversation> --user-id <id>` remains available for local producers.
 
-`tofu-project-cli serve-landing-queue --into <checkout>
---repair-dispatcher <executable>` runs the driver under a service supervisor.
-It reconciles at startup and rechecks for durable changes after one second
+In production, configure `TOFU_INTEGRATION_CHECKOUT` on `tofu-server` with
+the dedicated linked checkout. Startup binds the queue there and uses the
+server's selected storage authority. The integration branch must already
+be checked out in the dedicated checkout. The server leaves developer
+checkouts and their branch bindings in place.
+
+The driver reconciles at startup and rechecks for durable changes after one second
 of idle time, including changes made while the driver was stopped. Startup
 resumes an interrupted publication. Before publication the driver checks
 that its checkout still owns the destination branch and is clean. Each
@@ -1070,7 +1075,16 @@ A merge advances the branch by compare-and-swap. If a crash interrupts
 queue settlement, the source's ancestry in the current head proves the
 previous publication succeeded.
 
-The repair executable receives a JSON object on stdin with `commandId`,
+The server verifies the originating conversation's owner and project,
+then creates a nonhuman operator Turn and its resident job in the same
+storage transaction. A busy lane retries without steering its current
+Turn. Repair runs in the source branch's worktree with the conversation's
+saved execution model. The agent verifies, commits and calls
+`integration_checkpoint` to resubmit the repair.
+
+`tofu-project-cli serve-landing-queue --into <checkout>
+--repair-dispatcher <executable>` can also run the driver with a local
+dispatcher. The executable receives a JSON object on stdin with `commandId`,
 `owner`, `ownerUserId`, `repository`, `branch`, `source`, `targetRef`,
 `target`, `reason`, and `paths`. It checks the owner's current project and
 workspace binding with the dispatch authority, delivers one nonhuman repair
@@ -1083,10 +1097,8 @@ commits and submits again. The driver publishes ready branches independently
 of the repair executable.
 
 `landing-queue-status` reads the pending intents. `drain-landing-queue`
-runs one publication pass using the same exclusive driver lease. The
-launcher, the checkpoint producer and the executable that connects repair
-requests to the application's dispatch authority are deployment
-dependencies. Green Spine verification retains its separate ref and state.
+runs one publication pass using the same exclusive driver lease. Green
+Spine verification retains its separate ref and state.
 
 **Problem.** When the landing checkout also hosts ongoing work, a user
 or agent must coordinate unpublished edits before a branch can land.

@@ -39153,16 +39153,14 @@ paths:
         documented: true
         owner: routes/api_v1/devices.py
         handler: update_device_defaults
-  /api/v4/devices/fabric:
+  /api/v4/resources:
     get:
-      operationId: api_v1_devices_v4_device_fabric_4_get
+      operationId: resources_list
       tags:
       - capabilities
       summary: The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces,
         services, graph)
-      description: Projects existing node registries, live manifests, SSH hosts, model services, distributed
-        workspaces, network observations and exports through the Rust tofu-fabric authority. Never returns
-        secrets or credentials.
+      description: Projects the owner’s node registry, manifests, workspace bindings, and registered resources through the native Rust Resource Fabric. The projection omits edit configuration.
       parameters: []
       responses:
         '200':
@@ -39185,7 +39183,60 @@ paths:
                   remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
                   and empty responses retain their declared boundaries.
         '503':
-          description: Resource Fabric binary or storage unavailable
+          description: Resource inventory storage unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources
+        transport: http
+        responseContract: tofu.api/v4
+        summary: The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces,
+          services, graph)
+        tags:
+        - capabilities
+        scope: capabilities
+        public: false
+        requiredScopes:
+        - capabilities
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
+        handler: get
+  /api/v4/devices/fabric:
+    get:
+      operationId: api_v1_devices_v4_device_fabric_4_get
+      tags:
+      - capabilities
+      summary: The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces,
+        services, graph)
+      description: Projects the owner’s node registry, manifests, workspace bindings, and registered resources through the native Rust Resource Fabric.
+      parameters: []
+      responses:
+        '200':
+          description: Resource Center 2.0 projection
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '503':
+          description: Resource inventory storage unavailable
           content:
             application/problem+json:
               schema:
@@ -39205,8 +39256,8 @@ paths:
         public: false
         requiredScopes: null
         documented: true
-        owner: routes/api_v1/devices.py
-        handler: device_fabric
+        owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
+        handler: get
   /api/v4/devices/fabric/config:
     put:
       operationId: api_v1_devices_v4_update_device_fabric_config_5_put
@@ -39307,8 +39358,8 @@ paths:
         public: false
         requiredScopes: null
         documented: true
-        owner: routes/api_v1/devices.py
-        handler: update_device_fabric_config
+        owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
+        handler: put
   /api/v4/devices/fabric/ssh-hosts/{node_id}/discover:
     post:
       operationId: api_v1_devices_v4_discover_ssh_host_6_post
@@ -39376,7 +39427,7 @@ paths:
         public: false
         requiredScopes: null
         documented: true
-        owner: routes/api_v1/devices.py
+        owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
         handler: discover_ssh_host
   /api/v4/browser/status:
     get:

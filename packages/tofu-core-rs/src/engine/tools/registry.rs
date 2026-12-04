@@ -100,6 +100,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "subagent_status"
         | "read_artifact"
         | "list_artifacts"
+        | "resource_query"
         | "read_tool_artifact"
         // Checklist read-only
         | "todo_list"
@@ -140,7 +141,8 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         // ── Native filesystem, search, shell, patch, git ──────────────────────
         "read_file" | "read_files" | "write_file" | "edit_file" | "multi_edit" | "delete_file"
         | "move_file" | "apply_patch" | "list_dir" | "list_files" | "glob" | "grep_search"
-        | "search_files" | "run_command" | "git_status" | "git_diff" | "git_log" => {
+        | "search_files" | "run_command" | "git_status" | "git_diff" | "git_log"
+        | "integration_checkpoint" => {
             Some(ToolRoute::Native)
         }
 
@@ -152,7 +154,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "delete_memory" | "merge_memories" | "schedule_create" | "schedule_list"
         | "schedule_manage" | "spawn_agents" | "spawn_subagent" | "get_agent_result"
         | "list_agents" | "subagent_status" | "manage_agents" | "terminate_subagent"
-        | "store_artifact" | "read_artifact" | "list_artifacts" => Some(ToolRoute::Storage),
+        | "store_artifact" | "read_artifact" | "list_artifacts" | "resource_query" => Some(ToolRoute::Storage),
 
         // ── Interactive checklist & human gates ───────────────────────────────
         "todo_write" | "todo_list" | "ask_human" | "ask_user_question" | "request_approval" => {
@@ -400,6 +402,10 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
 /// to coerce types and reject missing required parameters before effect entry.
 pub fn builtin_tool_schemas() -> HashMap<String, Value> {
     let mut map = HashMap::new();
+    map.insert(
+        "integration_checkpoint".into(),
+        json!({"type":"object","properties":{"note":{"type":"string"}},"additionalProperties":false}),
+    );
     for (name, spec) in super::browser::specifications() {
         map.insert(name.to_owned(), spec["function"]["parameters"].clone());
     }

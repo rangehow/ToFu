@@ -238,3 +238,62 @@ fn refuses_to_replace_a_film_that_changed_after_rendering_started() {
     assert_eq!(job.read("final.mp4"), "concurrent subtitle publication");
     assert_eq!(job.read("scenes/scene-01/scene-01.mp4"), "old clip");
 }
+
+#[test]
+fn unchanged_scene_author_output_does_not_render_or_create_a_snapshot() {
+    let film = Film::fixture();
+    let mut calls = 0;
+    let result = revise_scene(
+        &film.request(SceneChange::Rewrite("leave the composition unchanged")),
+        &mut |command| {
+            calls += 1;
+            assert_eq!(command.get_program(), "ffprobe-fixture");
+            assert_eq!(
+                command.get_args().last(),
+                Some(film.0.join("final.mp4").as_os_str())
+            );
+            codec(command)
+        },
+        &mut |input| Ok(format!("\n{}\n", input.current_html)),
+        || false,
+    )
+    .unwrap();
+    assert!(!result.applied);
+    assert_eq!(result.version, None);
+    assert_eq!(result.duration, 3.0);
+    assert_eq!(calls, 1);
+    assert_eq!(
+        film.read("scenes/scene-01/index.html"),
+        "current composition"
+    );
+    assert_eq!(
+        film.read("scenes/scene-01/.versions/versions.json"),
+        r#"[{"version":1}]"#
+    );
+    assert_eq!(film.read("final.mp4"), "published film");
+}
+
+#[test]
+fn a_linked_motion_job_cannot_redirect_its_owner_to_another_film() {
+    let film = Film::fixture();
+    let link = film.0.join("redirected-film");
+    std::os::unix::fs::symlink(&film.0, &link).unwrap();
+    let request = SceneRevisionRequest {
+        workdir: &link,
+        ..film.request(SceneChange::Render)
+    };
+    let error = admit_scene_revision(&link, 1, "scene-01", SceneChange::Render)
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    let error = revise_scene(
+        &request,
+        &mut |_| panic!("a linked job must not reach the codecs"),
+        &mut no_author,
+        || false,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert_eq!(film.read("final.mp4"), "published film");
+}

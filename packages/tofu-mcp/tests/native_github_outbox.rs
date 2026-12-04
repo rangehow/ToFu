@@ -1,0 +1,319 @@
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tofu_db::daemon::{serve_supervised, DaemonConfig};
+use tofu_db::engine::Engine;
+use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+const STORAGE_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+const OWNER: u64 = 7;
+const ITEM: &str = "ob0123456789abcdef0123456789abcdef";
+const THREAD: &str = "github:foo/bar#12";
+const TEXT: &str = "[Tofu 代发] approved fixture";
+
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+struct Storage {
+    lease: Option<UnixStream>,
+    daemon: Option<std::thread::JoinHandle<()>>,
+    client: Arc<StorageV2Client>,
+}
+
+impl Storage {
+    fn start(directory: &Path) -> Self {
+        let database = directory.join("db");
+        drop(Engine::initialize(&database).unwrap());
+        let config =
+            DaemonConfig::new(&database, OWNER, Some(1), &mut STORAGE_SECRET.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let daemon = std::thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let ready: Value = serde_json::from_str(&line).unwrap();
+        let port = ready["port"].as_u64().unwrap() as u16;
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new(
+                "127.0.0.1",
+                port,
+                STORAGE_SECRET,
+                OWNER,
+                Some(1),
+            ))
+            .unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let config = json!({
+            "host": "127.0.0.1", "port": port, "owner_user_id": OWNER, "tenant_id": 1,
+            "token": std::str::from_utf8(STORAGE_SECRET).unwrap()
+        });
+        std::fs::write(directory.join("storage.json"), config.to_string()).unwrap();
+        Self {
+            lease: Some(lease),
+            daemon: Some(daemon),
+            client,
+        }
+    }
+
+    fn put(&self, key: &str, value: Value) {
+        let payload = json!({"namespace": "channels.v1", "key": key, "value": value});
+        self.client
+            .command("record.put", payload.as_object(), None, None)
+            .unwrap();
+    }
+
+    fn get(&self, key: &str) -> Value {
+        let payload = json!({"namespace": "channels.v1", "key": key});
+        self.client
+            .query("record.get", payload.as_object(), None, None)
+            .unwrap()
+    }
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        self.lease.take();
+        self.daemon.take().unwrap().join().unwrap();
+    }
+}
+
+fn https_fixture(directory: &Path) -> (Process, u64) {
+    let key = directory.join("tls-key.pem");
+    let cert = directory.join("tls-cert.pem");
+    let ca = directory.join("tls-ca.pem");
+    let ca_key = directory.join("tls-ca-key.pem");
+    let csr = directory.join("tls-request.pem");
+    let extensions = directory.join("tls-ext.cnf");
+    std::fs::write(&extensions, "basicConstraints=critical,CA:FALSE\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n").unwrap();
+    fn run(command: &mut Command) {
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "could not create local TLS fixture certificate"
+        );
+    }
+    run(Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=ToFu GitHub test CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-keyout",
+        ])
+        .arg(&ca_key)
+        .arg("-out")
+        .arg(&ca));
+    run(Command::new("openssl")
+        .args([
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-keyout",
+        ])
+        .arg(&key)
+        .arg("-out")
+        .arg(&csr));
+    run(Command::new("openssl")
+        .args(["x509", "-req", "-in"])
+        .arg(&csr)
+        .arg("-CA")
+        .arg(&ca)
+        .arg("-CAkey")
+        .arg(&ca_key)
+        .args(["-CAcreateserial", "-days", "1", "-out"])
+        .arg(&cert)
+        .arg("-extfile")
+        .arg(&extensions));
+    let program = r#"
+import https from 'node:https';
+import {readFileSync} from 'node:fs';
+let posted = 0;
+const server = https.createServer({
+  key: readFileSync(process.argv[1]), cert: readFileSync(process.argv[2]),
+}, (req, res) => {
+  if (req.method !== 'POST' || req.url !== '/repos/foo/bar/issues/12/comments' ||
+    req.headers.authorization !== 'Bearer native-mock-github-token-one' ||
+    req.headers['x-github-api-version'] !== '2022-11-28') {
+    process.exitCode = 2;
+    res.writeHead(403).end();
+    return;
+  }
+  let bytes = '';
+  req.setEncoding('utf8');
+  req.on('data', chunk => { bytes += chunk; });
+  req.on('end', () => {
+    const body = JSON.parse(bytes).body;
+    if (++posted !== 1 || body !== '[Tofu 代发] approved fixture\n\n<!-- tofuOutbox:ob0123456789abcdef0123456789abcdef -->') {
+      process.exitCode = 3;
+      res.writeHead(422).end();
+      return;
+    }
+    res.writeHead(201, {'content-type':'application/json'}).end(JSON.stringify({
+      id:321, created_at:'2025-01-02T00:00:00Z', user:{id:19}, body,
+    }));
+  });
+});
+server.listen(0,'127.0.0.1', () => process.stdout.write(JSON.stringify({port:server.address().port}) + '\n'));
+process.stdin.once('end', () => { if (posted !== 1) process.exitCode = 4; server.close(); });
+process.stdin.resume();
+"#;
+    let mut process = Process(
+        Command::new("node")
+            .args(["--input-type=module", "--eval", program])
+            .arg(&key)
+            .arg(&cert)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(process.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port = serde_json::from_str::<Value>(&line).unwrap()["port"]
+        .as_u64()
+        .unwrap();
+    (process, port)
+}
+
+#[test]
+fn approved_outbox_item_is_posted_once_by_the_resident_child_and_keeps_its_receipt() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path();
+    let (mut github, port) = https_fixture(config);
+    let storage = Storage::start(config);
+    std::fs::write(config.join("server_config.json"), "{}").unwrap();
+    std::fs::write(
+        config.join(".credentials_vault.key"),
+        "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+    )
+    .unwrap();
+    std::fs::write(config.join("credentials_vault.json"), json!({
+        "entries": {"channel.u7.github.token": {
+            "ct": "gAAAAABlU_EAAAECAwQFBgcICQoLDA0OD5VMxsr9elVxDA1r_k9V1uVi9MmX_kyz2LHW8Y-3z-fROVNMSA0Yx-N6hDt_dB9SnPrt3tYEZRnCFIxTnnadml4="
+        }}
+    }).to_string()).unwrap();
+    storage.put(
+        "u7/account/github",
+        json!({
+            "enabled": true, "identity":{"uid":"19"},
+            "credential":{"name":"channel.u7.github.token","managed":true},
+            "apiBaseUrl": format!("https://127.0.0.1:{port}")
+        }),
+    );
+    let item_key = format!("u7/outbox/{ITEM}");
+    let old_key = format!("u7/outbox-active/{THREAD}/{:020}-{ITEM}", 0);
+    let new_key = format!("u7/outbox-active/{THREAD}/{:020}-{ITEM}", 1);
+    let mut draft = json!({"id":ITEM,"thread":THREAD,"state":"draft","queueSeq":0,"text":TEXT});
+    storage.put(&item_key, draft.clone());
+    storage.put(&old_key, json!({"itemId":ITEM}));
+    storage.put(
+        &format!("u7/thread/{THREAD}"),
+        json!({"key":THREAD,"outboxSeq":0}),
+    );
+
+    let mut host = Process(
+        Command::new(env!("CARGO_BIN_EXE_tofu-mcp-host"))
+            .args(["--native-network-owner", "7", "--native-network-config"])
+            .arg(config)
+            .arg("--channel-storage-config")
+            .arg(config.join("storage.json"))
+            .env("SSL_CERT_FILE", config.join("tls-ca.pem"))
+            .env_remove("http_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTPS_PROXY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = host.0.stdin.take().unwrap();
+    let mut replies = BufReader::new(host.0.stdout.take().unwrap());
+    let send_wake = |id, input: &mut std::process::ChildStdin, replies: &mut BufReader<_>| {
+        writeln!(
+            input,
+            "{}",
+            json!({"id":id,"method":"channel_outbox_wake","params":{"owner_user_id":OWNER}})
+        )
+        .unwrap();
+        input.flush().unwrap();
+        let mut reply = String::new();
+        replies.read_line(&mut reply).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap(),
+            json!({"id":id,"result":{"woken":true}})
+        );
+    };
+    send_wake(1, &mut input, &mut replies);
+    assert_eq!(storage.get(&item_key)["value"]["state"], "draft");
+
+    draft["state"] = json!("queued");
+    draft["queueSeq"] = json!(1);
+    let approval = json!({
+        "namespace":"channels.v1","user_id":OWNER,"channels_approval":{
+            "item_id":ITEM,"item_version":1,"previous_queue_seq":0,"thread_version":1,
+            "item":draft,"thread":{"key":THREAD,"outboxSeq":1}
+        }
+    });
+    storage
+        .client
+        .command("record.put", approval.as_object(), None, None)
+        .unwrap();
+    send_wake(2, &mut input, &mut replies);
+    send_wake(3, &mut input, &mut replies);
+
+    let due = Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = storage.get(&item_key);
+        if row["value"]["state"] == "sent" && storage.get(&new_key).is_null() {
+            assert_eq!(
+                row["value"]["externalId"],
+                "1735776000200000000000000000321"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < due,
+            "local GitHub receipt did not settle: {:?}",
+            row["value"]["state"]
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(storage.get(&old_key).is_null());
+    send_wake(4, &mut input, &mut replies);
+    drop(input);
+    assert!(host.0.wait().unwrap().success());
+    github.0.stdin.take();
+    assert!(github.0.wait().unwrap().success());
+}

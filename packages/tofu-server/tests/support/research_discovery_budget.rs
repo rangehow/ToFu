@@ -12,13 +12,13 @@ fn digest(value: &Value) -> String {
 
 #[test]
 fn budgeted_discovery_resumes_at_the_pending_publication_stage() {
-    verify_budgeted_publication(true);
+    verify_budgeted_publication(true, true);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_budgeted_discovery_resumes_at_the_pending_publication_stage() {
-    verify_budgeted_publication(false);
+    verify_budgeted_publication(false, true);
 }
 
 fn start_native_authority(root: &Path) -> RunningServer {
@@ -62,7 +62,12 @@ fn start_native_authority(root: &Path) -> RunningServer {
     authority
 }
 
-fn verify_budgeted_publication(sqlite: bool) {
+#[test]
+fn legacy_paid_evaluation_without_a_durable_review_receipt_is_not_replayed() {
+    verify_budgeted_publication(true, false);
+}
+
+fn verify_budgeted_publication(sqlite: bool, evaluated: bool) {
     use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 
     let root = scratch(if sqlite {
@@ -147,8 +152,10 @@ fn verify_budgeted_publication(sqlite: bool) {
             json!({"review_usage":{"total_tokens":3},"research_cycle":{"status":"done"}}),
         ),
     ] {
-        record["checkpoint"]["stages"][name] = json!({"ok":true,"checkpoint_version":version,
-            "checkpoint_contract":contract,"artifact":artifact});
+        if evaluated || name != "evaluate" {
+            record["checkpoint"]["stages"][name] = json!({"ok":true,"checkpoint_version":version,
+                "checkpoint_contract":contract,"artifact":artifact});
+        }
     }
     put("research.runs.v1", &run_key, record);
     put(
@@ -205,6 +212,20 @@ fn verify_budgeted_publication(sqlite: bool) {
     let path = format!("/api/v4/research/records/{task}/resume");
     let resume = || request_with_body(server.address, "POST", &path, None, "{}");
     let before = get("research.runs.v1", &run_key);
+    if !evaluated {
+        old.kill().unwrap();
+        old.wait().unwrap();
+        let (key, value) = final_receipt.unwrap();
+        put("research.physical_model_attempts.v1", &key, value);
+        let response = resume();
+        assert!(
+            response.starts_with("HTTP/1.1 501")
+                && response.contains("research_resume_runtime_required"),
+            "{response}"
+        );
+        assert_eq!(get("research.runs.v1", &run_key), before);
+        return;
+    }
     let alive = resume();
     old.kill().unwrap();
     old.wait().unwrap();

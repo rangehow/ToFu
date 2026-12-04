@@ -14,12 +14,15 @@ use std::sync::Arc;
 
 use http::{Method, StatusCode};
 use serde_json::{json, Value};
-use tofu_execution_host::engine::ActiveTurnRegistry;
+use tofu_execution_host::engine::{ActiveTurnRegistry, PendingHumanGateRegistry};
 use tofu_execution_host::{
     AbortRequest, ExecutionHostPort, HostError, Message, NativeExecutionHost, ReasoningBlock, Role,
     StartRequest, TaskIdentity, ToolCall,
 };
-use tofu_front_host::routes::execution::{TaskExecutionFailure, TaskExecutionPort};
+use tofu_front_host::routes::execution::{
+    TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
+    MAX_HUMAN_GATE_RESPONSE_LENGTH,
+};
 
 use crate::execution::{
     ExecutionCapability, ExecutionError, ExecutionOwner, ExecutionPort, ExecutionReceipt,
@@ -30,16 +33,58 @@ use crate::execution::{
 pub struct NativeExecution {
     host: Arc<NativeExecutionHost>,
     commands: Option<Arc<ActiveTurnRegistry>>,
+    human_gates: Option<Arc<PendingHumanGateRegistry>>,
 }
 
 impl NativeExecution {
     pub fn new(host: Arc<NativeExecutionHost>) -> Self {
-        Self { host, commands: None }
+        Self { host, commands: None, human_gates: None }
     }
 
     pub(crate) fn with_command_registry(mut self, commands: Arc<ActiveTurnRegistry>) -> Self {
         self.commands = Some(commands);
         self
+    }
+
+    pub(crate) fn with_human_gates(mut self, human_gates: Arc<PendingHumanGateRegistry>) -> Self {
+        self.human_gates = Some(human_gates);
+        self
+    }
+
+    fn answer_guidance(
+        &self,
+        owner: u64,
+        guidance_id: &str,
+        response: &str,
+    ) -> Result<Value, TaskExecutionFailure> {
+        if guidance_id.trim().is_empty() || guidance_id.chars().count() > MAX_HUMAN_GATE_REQUEST_ID_LENGTH
+            || response.trim().is_empty() || response.chars().count() > MAX_HUMAN_GATE_RESPONSE_LENGTH {
+            return Err(TaskExecutionFailure::new(
+                StatusCode::BAD_REQUEST, "invalid_request", "Invalid guidance response",
+                "A valid guidanceId and non-empty response are required.",
+            ));
+        }
+        let gates = self.human_gates.as_ref()
+            .ok_or_else(|| Self::unsupported("human-response", "no human guidance registry is composed"))?;
+        let missing = || TaskExecutionFailure::new(
+            StatusCode::NOT_FOUND, "not_found", "Not found", "Guidance request not found or expired",
+        );
+        match gates.answer_owned(owner, guidance_id, response) {
+            Ok(Some(_)) => Ok(json!({"guidanceId": guidance_id})),
+            Ok(None) => Err(missing()),
+            Err(error) => {
+                let status = match error.code.as_str() {
+                    "database_not_found" => return Err(missing()),
+                    "database_invalid_payload" => StatusCode::BAD_REQUEST,
+                    "database_conflict" | "turn_projection_stale" => StatusCode::CONFLICT,
+                    "database_forbidden" => StatusCode::FORBIDDEN,
+                    _ => StatusCode::SERVICE_UNAVAILABLE,
+                };
+                Err(TaskExecutionFailure::new(
+                    status, error.code, "Guidance response rejected", error.message,
+                ))
+            }
+        }
     }
 
     pub fn host(&self) -> &Arc<NativeExecutionHost> {
@@ -125,6 +170,7 @@ impl ExecutionPort for NativeExecution {
             });
         }
         if request.path == "/api/v4/tasks/start"
+            || (self.human_gates.is_some() && request.path == "/api/v4/chat/human-response")
             || task_segment(&request.path, "/abort").is_some()
             || chat_abort_task_id(&request.path).is_some()
             || (self.commands.is_some()
@@ -186,6 +232,21 @@ impl ExecutionPort for NativeExecution {
                 task_id: receipt.task_id,
                 accepted: receipt.accepted,
             });
+        }
+        if request.path == "/api/v4/chat/human-response" {
+            let params = request.body.as_ref().and_then(Value::as_object)
+                .filter(|params| params.len() == 2)
+                .and_then(|params| Some((params.get("guidanceId")?.as_str()?, params.get("response")?.as_str()?)))
+                .ok_or_else(|| ExecutionError::NativeRefusal {
+                    endpoint: endpoint.clone(), status: StatusCode::BAD_REQUEST,
+                    code: "invalid_request".to_owned(),
+                    detail: "human-response requires guidanceId and response.".to_owned(),
+                })?;
+            self.answer_guidance(owner_user_id, params.0.trim(), params.1)
+                .map_err(|failure| ExecutionError::NativeRefusal {
+                    endpoint, status: failure.status, code: failure.code, detail: failure.detail,
+                })?;
+            return Ok(ExecutionReceipt { task_id: params.0.trim().to_owned(), accepted: true });
         }
         if let Some(task_id) = chat_background_task_id(&request.path) {
             let params = request.body.as_ref().and_then(Value::as_object)
@@ -266,6 +327,17 @@ impl ExecutionPort for NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn answer_human_guidance(
+        &self,
+        owner: i64,
+        guidance_id: &str,
+        response: &str,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
+            .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
+        self.answer_guidance(owner, guidance_id, response)
+    }
+
     fn background_task_command(
         &self,
         owner: i64,

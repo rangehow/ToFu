@@ -89,12 +89,13 @@ fn native_execution(
     };
     let factory = Arc::new(NativeEnginePortsFactory::new(engine_config));
     let commands = factory.command_registry().cloned().expect("native factory owns live commands");
+    let human_gates = Arc::clone(factory.human_gates());
     let launcher: Arc<dyn SessionLauncher> = Arc::new(CoreSessionLauncher::new(factory));
     let host = Arc::new(NativeExecutionHost::with_event_sink(
         launcher,
         Arc::new(NullEventSink),
     ));
-    Arc::new(NativeExecution::new(host).with_command_registry(commands))
+    Arc::new(NativeExecution::new(host).with_command_registry(commands).with_human_gates(human_gates))
 }
 
 /// Build the composition. Configuration/storage errors are typed and abort

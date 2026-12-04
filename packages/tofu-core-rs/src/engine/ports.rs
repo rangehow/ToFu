@@ -38,7 +38,24 @@ pub trait ProviderPort: Send + Sync {
     ) -> ProviderOutcome;
 }
 
+/// A waiting tool whose request must be committed and published before it runs.
+pub struct PreparedHumanGuidance<'a> {
+    pub question: String,
+    pub response_type: String,
+    pub options: Vec<Value>,
+    pub wait: Box<dyn FnOnce() -> ToolRun + Send + 'a>,
+}
+
 pub trait ToolPort: Send + Sync {
+    fn prepare_human_guidance<'a>(
+        &'a self,
+        _call: &ToolCall,
+        _guidance_id: &str,
+        _cancel: &'a CancelToken,
+    ) -> Result<Option<PreparedHumanGuidance<'a>>, String> {
+        Ok(None)
+    }
+
     fn effect_class(&self, name: &str) -> EffectClass;
     /// Runs one call. Must observe `cancel` and report `Cancelled{entered}`
     /// itself; the engine never abandons a running call.

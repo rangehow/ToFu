@@ -704,9 +704,11 @@ impl Loop<'_> {
     /// calls at once (one thread per call, no pool), then settle in order.
     fn run_tools(&mut self, round: u32, calls: &[ToolCall], mut pre_executed: PreExecutedMap) {
         let mut effective_calls: Vec<ToolCall> = calls.to_vec();
-        let mut admitted: Vec<(usize, ExecutionEffect)> = Vec::new();
+        let mut admitted = Vec::new();
         let mut settled: Vec<Option<(ExecutionEffect, ToolRun)>> = vec![None; calls.len()];
         let active_model = self.fallback.model_for_request(false).to_owned();
+        let tools = self.ports.tools;
+        let cancel = self.cancel;
 
         for (index, raw_call) in calls.iter().enumerate() {
             let policy = RecoveryPolicy::from(self.ports.tools.effect_class(&raw_call.name));
@@ -842,7 +844,30 @@ impl Loop<'_> {
                             }
                         }
                     }
-                    admitted.push((index, effect));
+                    let guidance_id = format!("hg_{}", effect.operation_id);
+                    match tools.prepare_human_guidance(call, &guidance_id, cancel) {
+                        Ok(Some(prompt)) => {
+                            self.emit("human_guidance_request", json!({
+                                "roundNum": round,
+                                "toolCallId": call.id,
+                                "guidanceId": guidance_id,
+                                "question": prompt.question,
+                                "responseType": prompt.response_type,
+                                "options": prompt.options,
+                            }));
+                            if self.commit_pending_events() {
+                                admitted.push((index, effect, Some(prompt.wait)));
+                            } else {
+                                settled[index] = Some((effect, ToolRun::RefusedBeforeEntry {
+                                    reason: "human question could not be published".into(),
+                                }));
+                            }
+                        }
+                        Ok(None) => admitted.push((index, effect, None)),
+                        Err(reason) => {
+                            settled[index] = Some((effect, ToolRun::RefusedBeforeEntry { reason }));
+                        }
+                    }
                 }
                 EntryDecision::Refused { effect, reason } => {
                     let reason = match reason {
@@ -858,16 +883,17 @@ impl Loop<'_> {
                 }
             }
         }
-        let tools = self.ports.tools;
-        let cancel = self.cancel;
         let runs: Vec<(usize, ExecutionEffect, ToolRun)> = std::thread::scope(|scope| {
             let handles: Vec<_> = admitted
                 .into_iter()
-                .map(|(index, effect)| {
+                .map(|(index, effect, guidance)| {
                     let call = &effective_calls[index];
                     scope.spawn(move || {
                         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            tools.run_in_round(call, round, cancel)
+                            match guidance {
+                                Some(wait) => wait(),
+                                None => tools.run_in_round(call, round, cancel),
+                            }
                         }))
                         .unwrap_or_else(|_| ToolRun::LostAfterEntry {
                             detail: "tool executor panicked after entry".into(),
@@ -1109,18 +1135,21 @@ impl Loop<'_> {
     /// the Turn: the terminal carries the verdict and commits on its own, as
     /// Python's `record_task_event` failures do.
     fn flush_events(&mut self) {
+        self.commit_pending_events();
+    }
+
+    fn commit_pending_events(&mut self) -> bool {
         if self.pending_events.is_empty() {
-            return;
+            return true;
         }
         let events = std::mem::take(&mut self.pending_events);
-        if self
-            .retry_transient(|store| store.record_events(&events))
-            .is_ok()
-        {
-            for event in &events {
-                self.ports.sink.publish(event);
-            }
+        if self.retry_transient(|store| store.record_events(&events)).is_err() {
+            return false;
         }
+        for event in &events {
+            self.ports.sink.publish(event);
+        }
+        true
     }
 
     /// Replay-safe storage calls wait out transient errors while the

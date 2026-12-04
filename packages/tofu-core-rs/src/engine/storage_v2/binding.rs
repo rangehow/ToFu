@@ -418,6 +418,36 @@ pub fn create_successor_attempt(
         .map_err(storage_error)
 }
 
+/// Store the owner reply through the live Turn projection authority.
+pub(crate) fn commit_human_guidance_answer(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+    turn_id: &str,
+    guidance_id: &str,
+    response: &str,
+) -> Result<(), StoreError> {
+    if client.owner_id() != owner_user_id || conversation_id.is_empty() || turn_id.is_empty() {
+        return Err(refused("Invalid human guidance Turn identity"));
+    }
+    let receipt = Sha256::digest(format!("{guidance_id}\0{response}").as_bytes());
+    let command_id = format!("guidance-answer:{receipt:x}");
+    let payload = json!({
+        "user_id": owner_user_id,
+        "conversation_id": conversation_id,
+        "turn_id": turn_id,
+        "expected_projection_revision": 0,
+        "human_guidance_answer": {
+            "guidanceId": guidance_id,
+            "response": response,
+            "commandId": command_id,
+        }
+    });
+    client.command("turn.projection.update", payload.as_object(), Some(&command_id), None)
+        .map_err(storage_error)?;
+    Ok(())
+}
+
 /// Dispatch an accepted Attempt onto the durable worker queue (`turn.attempt.dispatch_worker`).
 pub fn dispatch_attempt_worker(
     client: &StorageV2Client,

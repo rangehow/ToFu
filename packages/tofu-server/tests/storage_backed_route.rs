@@ -1073,9 +1073,9 @@ fn ordinary_browser_regenerate_persists_one_attempt_on_the_existing_reply() {
     store("conversation.create", "regenerate-fixture", json!({
         "conv_id":conversation,"user_id":1,"settings":{"model":"fixture"},
     }));
-    store("turn.append_settled", "input-fixture", json!({
+    let original = store("turn.append_settled", "input-fixture", json!({
         "conversation_id":conversation,"user_id":1,"command_id":"input","turn_id":"original-input",
-        "actor":"human","kind":"input","projection":{"content":"Original input"},
+        "actor":"human","kind":"input","projection":{"content":"Original input","timestamp":123},
     }));
     let source = store("turn.append_settled", "reply-fixture", json!({
         "conversation_id":conversation,"user_id":1,"command_id":"answer","turn_id":"original-answer",
@@ -1095,18 +1095,30 @@ fn ordinary_browser_regenerate_persists_one_attempt_on_the_existing_reply() {
         assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
-    let mut editing = body.clone();
-    editing["inputUpdate"] = json!({"content":"changed"});
-    assert_eq!(submit(&editing, 501)["code"], "execution_operation_unsupported");
-    let result = submit(&body, 200)["data"].clone();
+    let mut editing = body;
+    editing["inputUpdate"] = json!({
+        "content":"Edited input","images":[],"timestamp":999,
+        "segments":[{"type":"text","blockId":"text:terminal","text":"Original input"}],
+        "contextSnapshot":{"blockId":"turn-context","snapshot":{"model":"fixture"}},
+    });
+    assert_eq!(submit(&editing, 400)["code"], "bad_request");
+    editing["expectedInputProjectionRevision"] = original["turn"]["projectionRevision"].clone();
+    let mut deleting = editing.clone();
+    deleting["discardLaterTurnIds"] = json!(["unsafe-delete"]);
+    assert_eq!(submit(&deleting, 501)["code"], "execution_operation_unsupported");
+    let result = submit(&editing, 200)["data"].clone();
     assert_eq!(result["conversationId"], conversation);
     assert_eq!(result["turn"]["turnId"], "original-answer");
     assert_eq!(result["turn"]["status"], "pending");
     assert_eq!(result["attempt"]["operation"], "regenerate");
+    assert_eq!(result["submittedTurn"]["turnId"], "original-input");
+    assert_eq!(result["submittedTurn"]["projection"]["content"], "Edited input");
+    assert_eq!(result["submittedTurn"]["projection"]["segments"][0]["text"], "Edited input");
+    assert_eq!(result["submittedTurn"]["projection"]["timestamp"], 123);
     let task = result["attempt"]["taskId"].as_str().unwrap();
     assert_eq!(task, format!("conversation-attempt:{}", result["attempt"]["attemptId"].as_str().unwrap()));
-    assert_eq!(submit(&body, 200)["data"]["attempt"], result["attempt"]);
-    let mut stale = body.clone();
+    assert_eq!(submit(&editing, 200)["data"]["attempt"], result["attempt"]);
+    let mut stale = editing;
     stale["commandId"] = json!("stale-browser-retry");
     assert_eq!(submit(&stale, 409)["code"], "turn_projection_stale");
     let query = json!({"user_id":1,"task_id":task});

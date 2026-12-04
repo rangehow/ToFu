@@ -3081,7 +3081,7 @@ fn resident_regenerates_an_owned_reply_from_its_original_input_without_a_checkpo
     command("conversation.create", "conversation", json!({
         "conv_id":conversation,"user_id":OWNER_ID,"title":"Regenerate",
     }));
-    command("turn.append_settled", "input", json!({
+    let original = command("turn.append_settled", "input", json!({
         "conversation_id":conversation,"user_id":OWNER_ID,"command_id":"input","turn_id":"input",
         "actor":"human","kind":"input","projection":{"content":"Original user prompt"},
     }));
@@ -3127,6 +3127,31 @@ fn resident_regenerates_an_owned_reply_from_its_original_input_without_a_checkpo
         (read_worker_job(&client, task)["status"] == "succeeded").then_some(())
     });
     assert!(requests.try_recv().is_err());
+    let snapshot = client.query("conversation.get", json!({
+        "user_id":OWNER_ID,"conv_id":conversation,"include_messages":false,
+    }).as_object(), None, None).unwrap();
+    let edited = command("turn.attempt.create", "edited-regenerate", json!({
+        "conversation_id":conversation,"user_id":OWNER_ID,"command_id":"edited-regenerate","turn_id":"reply",
+        "operation":"regenerate","dispatch_mode":"conversation_executor",
+        "expected_conversation_revision":snapshot["metadata"]["rev"],
+        "expected_projection_revision":settled["projectionRevision"],
+        "expected_input_projection_revision":original["turn"]["projectionRevision"],
+        "input_update":{"content":"Edited user prompt","contextSnapshot":{"snapshot":{"model":"gpt-4.1"}}},
+        "target_actor":"assistant","target_kind":"reply","dispatch_principal":principal,
+        "config":{"model":"gpt-4.1","protocol":"openai","apiKey":"test-key",
+            "_dispatchRequestStartedAtMs":now_unix_ms(),
+            "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}},
+    }));
+    assert_eq!(edited["submittedTurn"]["turnId"], "input");
+    assert_eq!(edited["submittedTurn"]["projection"]["content"], "Edited user prompt");
+    let edited_task = edited["attempt"]["taskId"].as_str().unwrap();
+    let edited_request = requests.recv_timeout(WATCHDOG).unwrap();
+    let edited_messages = edited_request["messages"].as_array().unwrap();
+    assert!(edited_messages.iter().any(|msg| msg["content"] == "Edited user prompt"));
+    assert!(edited_messages.iter().all(|msg| msg["content"] != "Original user prompt"));
+    wait_until("edited regenerate worker success", || {
+        (read_worker_job(&client, edited_task)["status"] == "succeeded").then_some(())
+    });
     child.terminate_and_expect_clean_exit();
     drop(db);
     fs::remove_dir_all(root).unwrap();

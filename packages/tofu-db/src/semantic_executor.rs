@@ -2033,6 +2033,9 @@ fn compile_turn(
     }
     if admitted.operation.name == "turn.attempt.dispatch_worker" {
         let attempt_id = required_text(&payload, "attempt_id", 128)?.to_owned();
+        let project_assignment = payload.get("project_assignment").map(|_| {
+            required_text(&payload, "project_assignment", 128).map(str::to_owned)
+        }).transpose()?;
         let principal = payload
             .get("principal")
             .and_then(Value::as_object)
@@ -2095,7 +2098,14 @@ fn compile_turn(
         if priority > MAX_WORKER_JOB_PRIORITY as u64 {
             return Err(SemanticExecutionError::InvalidPayload);
         }
-        let now_ms = worker_job_now(&payload, now_unix_ms)?;
+        let now_ms = if project_assignment.is_some() {
+            if payload.contains_key("now_ms") {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            now_unix_ms
+        } else {
+            worker_job_now(&payload, now_unix_ms)?
+        };
         return Ok(TransactionIr {
             tenant_id,
             owner_user_id: user_id,
@@ -2104,6 +2114,7 @@ fn compile_turn(
             steps: vec![TransactionIrStep::TurnAttemptDispatchWorker {
                 request: crate::turn::AttemptDispatchWorkerRequest {
                     attempt_id,
+                    project_assignment,
                     user_id,
                     principal: Value::Object(principal.clone()),
                     tenant_label,

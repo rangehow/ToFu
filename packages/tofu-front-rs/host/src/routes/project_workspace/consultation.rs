@@ -1,0 +1,528 @@
+//! Public dispatch for existing, finite tool-free project consultation grants.
+
+use super::*;
+use crate::routes::RouteStorageError;
+use sha2::{Digest, Sha256};
+use tofu_project::dispatch_continuation_delegation::cont_execution_status;
+use tofu_project::dispatch_repo_core::{
+    svc_build_view, svc_project_result, svc_validate_bound_exec,
+};
+use tofu_project::dispatch_retry::{
+    plan_assignment_retry, plan_batch_retry, AssignmentRetry, OwnedConversation, RetryEvidence,
+    RetryPlan, RetryPrincipal, RetryRefusal,
+};
+
+enum Error {
+    InvalidInput,
+    Missing,
+    Unsupported,
+    Refused(RetryRefusal),
+    Storage(RouteStorageError),
+}
+
+impl From<RouteStorageError> for Error {
+    fn from(error: RouteStorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl Error {
+    fn problem(&self, method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+        let (status, code, detail) = match self {
+            Self::InvalidInput => (StatusCode::BAD_REQUEST, "bad_request", "A project path and dispatch identity are required."),
+            Self::Missing => (StatusCode::NOT_FOUND, "not_found", "The dispatch record does not exist in the owned project."),
+            Self::Unsupported | Self::Refused(RetryRefusal::RequiresSpecializedAdmission) => (
+                StatusCode::NOT_IMPLEMENTED,
+                "project_dispatch_scope_unavailable",
+                "This authority can only queue an existing single-request tool-free project consultation.",
+            ),
+            Self::Refused(RetryRefusal::Forbidden) => (StatusCode::FORBIDDEN, "forbidden", "The dispatch grant is outside this owner or tenant."),
+            Self::Refused(_) => (StatusCode::CONFLICT, "project_dispatch_refused", "The project dispatch grant or its live evidence changed."),
+            Self::Storage(error) => return v4_storage_problem(method, error, path, request_id, true),
+        };
+        v4_problem_with_code(method, status, code, detail, path, request_id)
+    }
+
+    fn child_status(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Unsupported | Self::Refused(RetryRefusal::RequiresSpecializedAdmission) => {
+                ("deferred", "")
+            }
+            Self::Refused(
+                RetryRefusal::Revoked | RetryRefusal::Stopped | RetryRefusal::Expired,
+            ) => ("aborted", ""),
+            Self::Refused(_) => ("deferred", ""),
+            _ => ("unknown", "dispatch_unconfirmed"),
+        }
+    }
+}
+
+struct Conversation {
+    id: String,
+    metadata: Value,
+    stop: Option<f64>,
+}
+
+impl Conversation {
+    fn witness(&self, owner: i64) -> OwnedConversation<'_> {
+        OwnedConversation {
+            id: &self.id,
+            owner,
+            canonical_project: self.metadata["settings"]["projectPath"]
+                .as_str()
+                .unwrap_or(""),
+            metadata: &self.metadata,
+            last_stop_seconds: self.stop,
+        }
+    }
+}
+
+struct Candidate {
+    id: String,
+    version: u64,
+    row: Value,
+    coordinator: Conversation,
+    recipient: Conversation,
+    source_turn: Value,
+}
+
+impl Candidate {
+    fn witness<'a>(&'a self, context: &'a Dispatch<'_>, binding: &'a Value) -> AssignmentRetry<'a> {
+        AssignmentRetry {
+            id: &self.id,
+            record_version: self.version,
+            assignment: &self.row,
+            evidence: RetryEvidence {
+                binding,
+                coordinator: self.coordinator.witness(context.principal.owner),
+                recipient: self.recipient.witness(context.principal.owner),
+                source_turn: &self.source_turn,
+                source_owner: context.principal.owner,
+                dependencies: &[],
+                now_seconds: context.now,
+            },
+        }
+    }
+}
+
+struct Dispatch<'a> {
+    routes: &'a NativeRoutes,
+    project: String,
+    principal: RetryPrincipal<'a>,
+    now: f64,
+}
+
+fn object(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => unreachable!("internal dispatch payload is an object"),
+    }
+}
+
+fn supported(request: &Value) -> bool {
+    request["budget"]["maxModelRequests"].as_u64() == Some(1)
+        && ["profile", "delegation", "coordinatorWake"]
+            .iter()
+            .all(|field| request[*field].is_null())
+        && ["dependencies", "attachments", "acceptance"]
+            .iter()
+            .all(|field| {
+                request
+                    .get(*field)
+                    .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+            })
+        && ["steerId", "ownerDelegation", "guidanceId"]
+            .iter()
+            .all(|field| request["authorizationSource"].get(*field).is_none())
+}
+
+fn identity(value: &Value) -> Result<&str, Error> {
+    value
+        .as_str()
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+        })
+        .ok_or(Error::InvalidInput)
+}
+
+impl Dispatch<'_> {
+    async fn document(&self, collection: &str, id: &str) -> Result<Value, Error> {
+        let record = self
+            .routes
+            .query(
+                "project.dispatch.get",
+                object(json!({
+                    "user_id":self.principal.owner, "project_path":self.project,
+                    "collection":collection, "id":id,
+                })),
+            )
+            .await?;
+        if record.is_null() {
+            return Err(Error::Missing);
+        }
+        Ok(record)
+    }
+
+    async fn record(&self, namespace: &str, identity: &str) -> Result<Value, Error> {
+        let key = format!(
+            "{}:{:x}",
+            self.principal.owner,
+            Sha256::digest(identity.as_bytes())
+        );
+        let record = self
+            .routes
+            .query(
+                "record.get",
+                object(json!({
+                    "namespace":namespace,"key":key,"user_id":self.principal.owner,
+                })),
+            )
+            .await?;
+        Ok(record["value"].clone())
+    }
+
+    async fn conversation(&self, id: &str) -> Result<Conversation, Error> {
+        let conversation = self
+            .routes
+            .query(
+                "conversation.get",
+                object(json!({
+                    "conv_id":id,"user_id":self.principal.owner,"derive_messages":false,
+                })),
+            )
+            .await?;
+        let mut latest = None;
+        for namespace in ["project.dispatch.stop.v1", "conversation.pending_abort.v1"] {
+            let stop = self.record(namespace, id).await?;
+            if stop.is_null() {
+                continue;
+            }
+            let time = stop["occurredAt"]
+                .as_f64()
+                .filter(|time| time.is_finite() && *time >= 0.0)
+                .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
+            if stop["owner"] != self.principal.owner || stop["conversationId"] != id {
+                return Err(Error::Refused(RetryRefusal::InvalidRecord));
+            }
+            latest = Some(latest.map_or(time, |previous: f64| previous.max(time)));
+        }
+        Ok(Conversation {
+            id: id.into(),
+            metadata: conversation["metadata"].clone(),
+            stop: latest,
+        })
+    }
+
+    fn require_owner(&self, row: &Value) -> Result<(), Error> {
+        if row["grant"]["owner"] != self.principal.owner
+            || row["grant"].get("tenant") != Some(&json!(self.principal.tenant))
+        {
+            return Err(Error::Refused(RetryRefusal::Forbidden));
+        }
+        Ok(())
+    }
+
+    async fn candidate(&self, id: &str, record: Value) -> Result<Candidate, Error> {
+        let row = &record["value"];
+        self.require_owner(row)?;
+        let request = &row["request"];
+        let text = |field| {
+            request[field]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or(Error::Refused(RetryRefusal::InvalidRecord))
+        };
+        let coordinator = self.conversation(text("coordinatorId")?).await?;
+        let recipient = self.conversation(text("recipientId")?).await?;
+        let source_turn = self
+            .routes
+            .query(
+                "turn.get",
+                object(json!({
+                    "conversation_id":coordinator.id, "user_id":self.principal.owner,
+                    "turn_id":request["authorizationSource"]["turnId"],"include_projection":false,
+                })),
+            )
+            .await?;
+        let version = record["version"]
+            .as_u64()
+            .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
+        Ok(Candidate {
+            id: id.into(),
+            row: row.clone(),
+            version,
+            coordinator,
+            recipient,
+            source_turn,
+        })
+    }
+
+    async fn enqueue(&self, row: &Value, association: &Value) -> Result<(), Error> {
+        let refusal = || Error::Refused(RetryRefusal::InvalidRecord);
+        let attempt_id = association["attemptId"].as_str().ok_or_else(refusal)?;
+        let task_id = format!("conversation-attempt:{attempt_id}");
+        let attempt = self.routes.query("turn.attempt.get", object(json!({
+            "user_id":self.principal.owner,"attempt_id":attempt_id,"include_execution_config":true,
+        }))).await?;
+        let expected_admission = json!({
+            "version":1,"owner":self.principal.owner,"tenant":self.principal.tenant,
+            "projectPath":self.project,"assignmentId":row["id"],"revision":row["grant"]["revision"],
+            "recipientId":row["request"]["recipientId"],
+        });
+        if attempt["config"]["_projectConsultationV1"]
+            .as_str()
+            .is_none()
+            || attempt["config"]["_projectDispatchAdmission"] != expected_admission
+        {
+            return Err(Error::Unsupported);
+        }
+        if attempt["attemptId"] != attempt_id
+            || attempt["turnId"] != association["turnId"]
+            || attempt["conversationId"] != row["request"]["recipientId"]
+        {
+            return Err(refusal());
+        }
+        let queued = self.routes.command("turn.attempt.dispatch_worker", object(json!({
+            "user_id":self.principal.owner, "attempt_id":attempt_id,
+            "principal":{
+                "kind":"user", "subject_id":self.principal.owner.to_string(),
+                "owner_user_id":self.principal.owner,"tenant_id":self.principal.tenant,"scopes":[],
+            },
+            "project_assignment":row["id"],
+        })), Some(format!("project-consultation-queue:{attempt_id}"))).await?;
+        if queued["attempt"]["attemptId"] != attempt_id || queued["attempt"]["taskId"] != task_id {
+            return Err(refusal());
+        }
+        Ok(())
+    }
+
+    async fn apply(&self, row: &Value, plan: RetryPlan) -> Result<(&'static str, Value), Error> {
+        let mut view = row.clone();
+        let association = match plan {
+            RetryPlan::Deferred => return Ok(("deferred", view)),
+            RetryPlan::Existing(association) => association,
+            RetryPlan::Admit(draft) => {
+                let payload = draft
+                    .consultation_birth_payload()
+                    .ok_or(Error::Unsupported)?;
+                let id = row["id"]
+                    .as_str()
+                    .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
+                let birth_command = format!(
+                    "project-consultation-birth:{id}:{}:{}",
+                    draft.assignment_record_version(),
+                    draft.recipient_revision()
+                );
+                match self
+                    .routes
+                    .command("turn.create_pair", object(payload), Some(birth_command))
+                    .await
+                {
+                    Ok(response) if response["aborted"] == true => return Ok(("aborted", view)),
+                    Ok(response) => response["projectExecution"].clone(),
+                    Err(error) if error.http_status() == StatusCode::CONFLICT => {
+                        // Another retry may have finished atomic birth after our read.
+                        let current = self.document("assignments", id).await?;
+                        self.require_owner(&current["value"])?;
+                        if current["value"]["request"] != row["request"]
+                            || current["value"]["grant"] != row["grant"]
+                        {
+                            return Err(Error::Refused(RetryRefusal::InvalidRecord));
+                        }
+                        let execution = current["value"]["execution"].clone();
+                        if execution.is_null() {
+                            return Ok(("deferred", current["value"].clone()));
+                        }
+                        view = current["value"].clone();
+                        execution
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        };
+        self.enqueue(&view, &association).await?;
+        view["execution"] = association;
+        Ok(("accepted", view))
+    }
+
+    async fn assignment_view(&self, row: &Value) -> Result<Value, Error> {
+        let association = &row["execution"];
+        if association.is_null() {
+            return Ok(assignment_view(row, &Value::Null));
+        }
+        let recipient = row["request"]["recipientId"]
+            .as_str()
+            .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
+        let attempt = self
+            .routes
+            .query(
+                "turn.attempt.get",
+                object(json!({
+                    "user_id":self.principal.owner,"attempt_id":association["attemptId"],
+                })),
+            )
+            .await?;
+        let turn = self.routes.query("turn.get", object(json!({
+            "user_id":self.principal.owner,"conversation_id":recipient,"turn_id":association["turnId"],
+        }))).await?;
+        if attempt.is_null() || turn.is_null() {
+            return Ok(assignment_view(row, &Value::Null));
+        }
+        svc_validate_bound_exec(&turn, &attempt, association, recipient)
+            .map_err(|_| Error::Refused(RetryRefusal::InvalidRecord))?;
+        let revision = turn["modelContextRevision"].as_u64().or_else(|| {
+            turn["projectionRevision"]
+                .as_u64()?
+                .checked_sub(turn["_modelContextDisplayOffset"].as_u64().unwrap_or(0))
+        });
+        let execution = json!({
+            "turnId":association["turnId"],"attemptId":association["attemptId"],
+            "taskId":attempt["taskId"].as_str().unwrap_or(""),
+            "status":cont_execution_status(&attempt, &turn, "lead_hold"),
+            "resultRevision":revision,"result":svc_project_result(&turn["projection"], false, None),
+        });
+        Ok(assignment_view(row, &execution))
+    }
+
+    async fn assignment(&self, id: &str) -> Result<Value, Error> {
+        let row = self.document("assignments", id).await?;
+        self.require_owner(&row["value"])?;
+        if !supported(&row["value"]["request"]) {
+            return Err(Error::Unsupported);
+        }
+        let candidate = self.candidate(id, row).await?;
+        let binding = self
+            .record("project.coordination.binding.v1", &self.project)
+            .await?;
+        let plan = plan_assignment_retry(
+            self.principal,
+            &self.project,
+            &candidate.witness(self, &binding),
+        )
+        .map_err(Error::Refused)?;
+        let (status, row) = self.apply(&candidate.row, plan).await?;
+        let mut result = self.assignment_view(&row).await?;
+        result["dispatch"] = json!(status);
+        Ok(result)
+    }
+
+    async fn batch(&self, id: &str) -> Result<Value, Error> {
+        let manifest = self.document("batches", id).await?;
+        let manifest = &manifest["value"];
+        let members = manifest["assignmentIds"]
+            .as_array()
+            .filter(|members| {
+                (1..=tofu_project::dispatch_retry::MAX_BATCH_ASSIGNMENTS).contains(&members.len())
+            })
+            .ok_or(Error::Refused(RetryRefusal::ManifestChanged))?;
+        let mut candidates = Vec::with_capacity(members.len());
+        for member in members {
+            let id = identity(member).map_err(|_| Error::Refused(RetryRefusal::ManifestChanged))?;
+            let row = self.document("assignments", id).await?;
+            candidates.push(self.candidate(id, row).await?);
+        }
+        let binding = self
+            .record("project.coordination.binding.v1", &self.project)
+            .await?;
+        let witnesses = candidates
+            .iter()
+            .map(|row| row.witness(self, &binding))
+            .collect::<Vec<_>>();
+        let plans = plan_batch_retry(self.principal, &self.project, id, manifest, &witnesses)
+            .map_err(Error::Refused)?;
+        if candidates
+            .iter()
+            .all(|child| !supported(&child.row["request"]))
+        {
+            return Err(Error::Unsupported);
+        }
+        let mut assignments = Vec::with_capacity(members.len());
+        let mut dispatches = Vec::with_capacity(members.len());
+        for (child, plan) in candidates.iter().zip(plans) {
+            let outcome = if supported(&child.row["request"]) {
+                match plan {
+                    Ok(plan) => self.apply(&child.row, plan).await,
+                    Err(refusal) => Err(Error::Refused(refusal)),
+                }
+            } else {
+                Err(Error::Unsupported)
+            };
+            let (status, reason, row) = match outcome {
+                Ok((status, row)) => (status, "", row),
+                Err(error) => {
+                    let (status, reason) = error.child_status();
+                    (status, reason, child.row.clone())
+                }
+            };
+            match self.assignment_view(&row).await {
+                Ok(view) => {
+                    assignments.push(view);
+                    dispatches
+                        .push(json!({"assignmentId":child.id,"status":status,"reason":reason}));
+                }
+                Err(_) => {
+                    assignments.push(assignment_view(&row, &Value::Null));
+                    dispatches.push(json!({"assignmentId":child.id,"status":"unknown","reason":"dispatch_unconfirmed"}));
+                }
+            }
+        }
+        Ok(
+            json!({"batchId":id,"request":manifest["request"],"assignments":assignments,"dispatches":dispatches}),
+        )
+    }
+}
+
+fn assignment_view(row: &Value, execution: &Value) -> Value {
+    svc_build_view(row, execution, &Value::Null, None, None, false, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn dispatch(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    auth: &AuthContext,
+    input: &Map<String, Value>,
+    id_field: &str,
+    batch: bool,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let result = async {
+        let id = identity(&input[id_field])?;
+        let raw_path = input["projectPath"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty() && !text.contains('\0'))
+            .ok_or(Error::InvalidInput)?;
+        let capability = routes.query("system.schema_version", Map::new()).await?;
+        if capability["projectConsultationDispatch"] != 1 {
+            return Err(Error::Unsupported);
+        }
+        let context = Dispatch {
+            routes,
+            project: expand_user_abs(raw_path).to_string_lossy().into_owned(),
+            principal: RetryPrincipal {
+                owner: auth
+                    .owner_user_id
+                    .ok_or(Error::Refused(RetryRefusal::Forbidden))?,
+                tenant: auth.tenant_id.as_deref(),
+                human: true,
+                chat_scope: auth.has_scope("chat"),
+            },
+            now: now_seconds(),
+        };
+        if batch {
+            context.batch(id).await
+        } else {
+            context.assignment(id).await
+        }
+    }
+    .await;
+    match result {
+        Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
+        Err(error) => error.problem(method, path, request_id),
+    }
+}

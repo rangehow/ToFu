@@ -102,8 +102,6 @@ pub fn prepare_subtitle_revision(
     if entries.is_empty() || skipped != 0 {
         return Err(invalid("the film has no valid timed subtitle sidecar"));
     }
-    let cues: Vec<_> = entries.iter().map(srt::SrtEntry::to_value).collect();
-    let subtitles = subtitle::build_ass_from_cues(&cues, &style);
     let previous = probe(request.ffprobe, &published, run)?;
     let duration = previous["duration"]
         .as_f64()
@@ -120,57 +118,21 @@ pub fn prepare_subtitle_revision(
     fs::create_dir(request.candidate_dir)?;
     let result = (|| {
         let stage = request.candidate_dir.canonicalize()?;
-        let ass = subtitles["ass"]
-            .as_str()
-            .ok_or_else(|| invalid("ASS compilation failed"))?;
-        fs::write(stage.join("subtitles.ass"), ass)?;
-        let media = stage.join("final.mp4");
-        let subtitle_filter = stage_subtitle_filter(&stage, &manifest)?;
-        let output = run(Command::new(request.ffmpeg)
-            .current_dir(&stage)
-            .args(["-nostdin", "-loglevel", "warning", "-n", "-i"])
-            .arg(&master)
-            .arg("-i")
-            .arg(&published)
-            .args(["-map", "0:v:0", "-map", "1:a?", "-vf", subtitle_filter])
-            .args([
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-crf",
-                "18",
-                "-preset",
-                "medium",
-                "-c:a",
-                "copy",
-                "-movflags",
-                "+faststart",
-            ])
-            .arg(&media))?;
-        if !output.status.success() {
-            return Err(io::Error::other("subtitle codec failed"));
-        }
-        if concat::font_burn_failed(&String::from_utf8_lossy(&output.stderr)) {
-            return Err(invalid("subtitle renderer could not find a fallback font"));
-        }
-        let media_digest = sha256_file(&owned_input(&stage, "final.mp4")?)?;
-        let verified = probe(request.ffprobe, &media, run)?;
-        verify_media(&verified, width, height, duration, audio)?;
-        subtitle_frames::verify_subtitle_frames(
-            request.ffmpeg,
-            &master,
-            &media,
+        let verified = burn_verified_subtitles(
+            &SubtitleBurn {
+                stage: &stage,
+                master: &master,
+                previous: Some(&published),
+                audio,
+                duration,
+                manifest: &manifest,
+                style: &style,
+                ffmpeg: request.ffmpeg,
+                ffprobe: request.ffprobe,
+            },
             &entries,
-            &style,
             run,
         )?;
-        if sha256_file(&media)? != media_digest {
-            return Err(invalid(
-                "the subtitle candidate changed during codec verification",
-            ));
-        }
-        File::open(&media)?.sync_all()?;
         let style = stage.join("subtitle_style.json");
         fs::write(
             &style,
@@ -180,19 +142,116 @@ pub fn prepare_subtitle_revision(
         )?;
         File::open(&style)?.sync_all()?;
         Ok(SubtitleRevision {
-            media,
+            media: verified.media,
             style,
-            media_digest,
+            media_digest: verified.digest,
             source,
             style_digest: sha256_file(&stage.join("subtitle_style.json"))?,
             owner: request.owner_user_id,
-            duration: verified["duration"].as_f64().unwrap_or(duration),
+            duration: verified.duration,
         })
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(request.candidate_dir);
     }
     result
+}
+
+pub(super) struct SubtitleBurn<'a> {
+    pub(super) stage: &'a Path,
+    pub(super) master: &'a Path,
+    pub(super) previous: Option<&'a Path>,
+    pub(super) audio: bool,
+    pub(super) duration: f64,
+    pub(super) manifest: &'a Value,
+    pub(super) style: &'a Value,
+    pub(super) ffmpeg: &'a Path,
+    pub(super) ffprobe: &'a Path,
+}
+
+pub(super) struct VerifiedSubtitleBurn {
+    media: PathBuf,
+    digest: String,
+    pub(super) duration: f64,
+}
+
+pub(super) fn burn_verified_subtitles(
+    request: &SubtitleBurn<'_>,
+    entries: &[srt::SrtEntry],
+    run: &mut dyn FnMut(&mut Command) -> io::Result<Output>,
+) -> io::Result<VerifiedSubtitleBurn> {
+    let cues: Vec<_> = entries.iter().map(srt::SrtEntry::to_value).collect();
+    let subtitles = subtitle::build_ass_from_cues(&cues, request.style);
+    let ass = subtitles["ass"]
+        .as_str()
+        .ok_or_else(|| invalid("ASS compilation failed"))?;
+    fs::write(request.stage.join("subtitles.ass"), ass)?;
+    let media = request.stage.join("final.mp4");
+    let subtitle_filter = stage_subtitle_filter(request.stage, request.manifest)?;
+    let mut command = Command::new(request.ffmpeg);
+    command
+        .current_dir(request.stage)
+        .args(["-nostdin", "-loglevel", "warning", "-n", "-i"])
+        .arg(request.master);
+    if let Some(previous) = request.previous {
+        command.arg("-i").arg(previous);
+    }
+    command.args(["-map", "0:v:0"]);
+    if request.previous.is_some() {
+        command.args(["-map", "1:a?", "-c:a", "copy"]);
+    } else {
+        command.arg("-an");
+    }
+    let output = run(command
+        .args([
+            "-vf",
+            subtitle_filter,
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "18",
+            "-preset",
+            "medium",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&media))?;
+    if !output.status.success() {
+        return Err(io::Error::other("subtitle codec failed"));
+    }
+    if concat::font_burn_failed(&String::from_utf8_lossy(&output.stderr)) {
+        return Err(invalid("subtitle renderer could not find a fallback font"));
+    }
+    let digest = sha256_file(&owned_input(request.stage, "final.mp4")?)?;
+    let verified = probe(request.ffprobe, &media, run)?;
+    verify_media(
+        &verified,
+        request.style["width"].as_i64().unwrap_or_default(),
+        request.style["height"].as_i64().unwrap_or_default(),
+        request.duration,
+        request.audio,
+    )?;
+    subtitle_frames::verify_subtitle_frames(
+        request.ffmpeg,
+        request.master,
+        &media,
+        entries,
+        request.style,
+        run,
+    )?;
+    if sha256_file(&media)? != digest {
+        return Err(invalid(
+            "the subtitle candidate changed during codec verification",
+        ));
+    }
+    File::open(&media)?.sync_all()?;
+    Ok(VerifiedSubtitleBurn {
+        media,
+        digest,
+        duration: verified["duration"].as_f64().unwrap_or(request.duration),
+    })
 }
 
 pub(super) fn stage_subtitle_filter(stage: &Path, manifest: &Value) -> io::Result<&'static str> {

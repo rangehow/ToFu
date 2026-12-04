@@ -215,8 +215,6 @@ const EXECUTION_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v4/chat/stdin-response"),
     ("POST", "/api/v4/chat/human-response"),
     ("POST", "/api/v4/motion/videos"),
-    ("POST", "/api/v4/project/coordination/assignments/dispatch"),
-    ("POST", "/api/v4/project/coordination/batches/dispatch"),
     ("POST", "/api/v4/agents/swarm/abort/{task_id}"),
     ("POST", "/api/v4/swarm/abort/{task_id}"),
     (
@@ -309,7 +307,6 @@ mod tests {
             ("POST", "/api/v4/chat/abort/task-1"),
             ("POST", "/api/v4/chat/stdin-response"),
             ("POST", "/api/v4/motion/videos"),
-            ("POST", "/api/v4/project/coordination/batches/dispatch"),
             ("POST", "/api/v4/swarm/abort/t1"),
         ] {
             assert!(
@@ -320,6 +317,8 @@ mod tests {
         for (method, path) in [
             ("POST", "/api/v4/channels/outbox/item/approve"),
             ("POST", "/api/v4/orchestrations/tasks"),
+            ("POST", "/api/v4/project/coordination/assignments/dispatch"),
+            ("POST", "/api/v4/project/coordination/batches/dispatch"),
             ("POST", "/api/v4/research/actions/t1/resume"),
             ("POST", "/api/v4/orchestrations/run"),
             ("POST", "/api/v4/motion/videos/v1/scenes/s1/regen"),

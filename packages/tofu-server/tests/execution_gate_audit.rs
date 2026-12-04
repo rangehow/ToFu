@@ -106,9 +106,9 @@ fn audit_checkpoint_dependent_research_recovery() {
     // The front host checks the durable publication receipt for this route.
     assert!(!is_execution_request(&Method::POST, record_path));
     assert!(gate.refuse(&Method::POST, record_path).is_none());
-    let action = gate
-        .refuse(&Method::POST, "/api/v4/research/actions/audit-id/resume")
-        .expect("action continuations require resident execution");
-    assert_eq!(action.status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(action.code, "execution_operation_unsupported");
+    let action_path = "/api/v4/research/actions/audit-id/resume";
+    // Action resume checks acknowledged provider evidence and delegates the
+    // workspace and terminal commit to the storage authority.
+    assert!(!is_execution_request(&Method::POST, action_path));
+    assert!(gate.refuse(&Method::POST, action_path).is_none());
 }

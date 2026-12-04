@@ -94,6 +94,7 @@
   "x-github": {
     "description": "GitHub REST facts used by lib/channels/github (docs/CHANNELS.md C8): the pinned API version, the default API base, page sizes (GET /notifications per_page max 50; comment lists max 100), the documented minimum wait after a secondary rate limit without retry-after, the documented pause between mutative requests, the content kinds encoded in event IDs and the outbox marker embedded in posted comments.",
     "apiVersion": "2022-11-28",
+    "accountProbeRequestTimeoutMs": 30000,
     "defaultApiBaseUrl": "https://api.github.com",
     "notificationsPerPage": 50,
     "listPerPage": 100,

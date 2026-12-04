@@ -440,6 +440,19 @@ fn vault_reads_the_current_credential_only_for_the_enabled_owner_and_origin() {
         vault.resolve(&request).unwrap().unwrap().as_str(),
         "native-mock-github-token-two"
     );
+    put(
+        &store.client,
+        "u7/account/github",
+        json!({
+            "enabled":true, "identity":{"uid":"19"}, "credential":{
+                "name":"channel.u7.github.token", "managed":true,
+                "verifiedFingerprint":tofu_channels_router::channels::github::token_fingerprint("native-mock-github-token-one")
+            }
+        }),
+    );
+    assert!(vault.resolve(&request).unwrap().is_none());
+    write_vault(config_dir, TOKEN_ONE);
+    assert!(vault.resolve(&request).unwrap().is_some());
     request.owner_id = 8;
     assert!(vault.resolve(&request).unwrap().is_none());
     request.owner_id = 7;

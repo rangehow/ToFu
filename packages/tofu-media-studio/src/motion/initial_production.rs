@@ -54,6 +54,12 @@ struct StoredRequest {
     // Keep the original request encoding and task ID when burning is disabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     burn_in: bool,
+    #[serde(default, skip_serializing_if = "is_first_attempt")]
+    attempt: u64,
+}
+
+fn is_first_attempt(attempt: &u64) -> bool {
+    *attempt == 0
 }
 
 #[derive(Debug)]
@@ -80,9 +86,9 @@ pub struct InitialVideoResult {
     pub scenes: usize,
 }
 
-/// The scope and exact input identify a single durable job. Only the winning
-/// acceptance publishes its immutable request. Callers may re-submit an
-/// unfinished job to the renderer, which takes a separate nonblocking lock.
+/// The scope and exact input identify a durable sequence of attempts. Repeat
+/// submissions reuse an unfinished or successful attempt and open a new
+/// attempt after a durable failure or cancellation.
 pub fn accept_initial_video(
     data_dir: &Path,
     tenant_id: u64,
@@ -105,49 +111,70 @@ pub fn accept_initial_video_with_subtitles(
         ));
     }
     storyboard_for(spec)?;
-    let request = StoredRequest {
+    let mut request = StoredRequest {
         version: 1,
         tenant_id,
         owner_user_id,
         spec: spec.clone(),
         burn_in,
+        attempt: 0,
     };
-    let encoded = serde_json::to_vec(&request)?;
-    let task_id = format!("{INITIAL_TASK_PREFIX}{:x}", Sha256::digest(&encoded));
+    let mut encoded = serde_json::to_vec(&request)?;
+    let first_task_id = task_id_for(&encoded);
     let jobs = directory(
         &directory(&data_dir.canonicalize()?, "motion_video")?,
         "jobs",
     )?;
     let _lock = lock(&jobs.join(".initial-admission.lock"), false)?;
-    let workdir = jobs.join(&task_id);
-    if let Some(meta) = metadata(&workdir)? {
+    // The atomically admitted jobs are the lineage. Walking it under the
+    // admission lock avoids a separate head pointer that can lag on restart.
+    let (task_id, workdir) = loop {
+        let task_id = task_id_for(&encoded);
+        let workdir = jobs.join(&task_id);
+        let Some(meta) = metadata(&workdir)? else {
+            break (task_id, workdir);
+        };
         if !meta.is_dir()
             || serde_json::from_slice::<StoredRequest>(&read(&workdir.join(REQUEST))?)? != request
         {
             return Err(invalid("motion production request identity changed"));
         }
         let state = job_manifest(&workdir, tenant_id, owner_user_id)?;
-        return Ok(InitialVideoAcceptance {
-            task_id,
-            workdir,
-            deduped: true,
-            terminal: is_terminal(&state),
-        });
-    }
+        match state["state"].as_str() {
+            Some("queued" | "running" | "done") => {
+                return Ok(InitialVideoAcceptance {
+                    task_id,
+                    workdir,
+                    deduped: true,
+                    terminal: is_terminal(&state),
+                });
+            }
+            Some("failed" | "aborted") => {
+                request.attempt = request
+                    .attempt
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("motion production attempt number overflow"))?;
+                encoded = serde_json::to_vec(&request)?;
+            }
+            _ => return Err(invalid("invalid motion production state")),
+        }
+    };
     let staging_name = format!(".{task_id}.accept");
     clear_directory(&jobs.join(&staging_name))?;
     let staging = directory(&jobs, &staging_name)?;
     let result = (|| {
         write_new(&staging.join(REQUEST), &encoded)?;
         write_new(&staging.join("transcription.srt"), spec.srt.as_bytes())?;
-        write_new(
-            &staging.join(MANIFEST),
-            &serde_json::to_vec(&json!({
-                "schema_version":1, "task_id":task_id, "user_id":owner_user_id, "tenant_id":tenant_id,
-                "source_kind":"scenes", "width":spec.width, "height":spec.height, "quality":spec.quality,
+        let mut manifest = json!({
+            "schema_version":1, "task_id":task_id, "user_id":owner_user_id, "tenant_id":tenant_id,
+            "source_kind":"scenes", "width":spec.width, "height":spec.height, "quality":spec.quality,
             "narration":false, "burn_in":burn_in, "state":"queued", "initial_production_version":1,
-            }))?,
-        )?;
+        });
+        if request.attempt > 0 {
+            manifest["initial_attempt"] = json!(request.attempt);
+            manifest["initial_request_task_id"] = json!(first_task_id);
+        }
+        write_new(&staging.join(MANIFEST), &serde_json::to_vec(&manifest)?)?;
         sync_directory(&staging)?;
         fs::rename(&staging, &workdir)?;
         sync_directory(&jobs)
@@ -162,6 +189,10 @@ pub fn accept_initial_video_with_subtitles(
         deduped: false,
         terminal: false,
     })
+}
+
+fn task_id_for(encoded: &[u8]) -> String {
+    format!("{INITIAL_TASK_PREFIX}{:x}", Sha256::digest(encoded))
 }
 
 /// A second executor receives WouldBlock while the original worker holds the
@@ -192,11 +223,8 @@ pub fn render_initial_video(
         || manifest["height"] != stored.spec.height
         || manifest["quality"] != stored.spec.quality
         || manifest["burn_in"] != stored.burn_in
-        || manifest["task_id"]
-            != format!(
-                "{INITIAL_TASK_PREFIX}{:x}",
-                Sha256::digest(serde_json::to_vec(&stored)?)
-            )
+        || manifest["initial_attempt"].as_u64().unwrap_or(0) != stored.attempt
+        || manifest["task_id"] != task_id_for(&serde_json::to_vec(&stored)?)
     {
         return Err(invalid("motion production inputs changed after admission"));
     }

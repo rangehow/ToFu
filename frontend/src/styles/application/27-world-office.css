@@ -21,7 +21,7 @@
 }
 /* The stage host: the camera pans and zooms inside it, so it never scrolls. Drag pans, wheel and pinch zoom. */
 .w-office { position: absolute; inset: 0; overflow: hidden; outline: none; }
-.w-office:focus-visible { box-shadow: inset 0 0 0 var(--space-0) var(--studio-brass); }
+.w-office:focus-visible { box-shadow: inset 0 0 0 var(--control-edge-inset) var(--studio-brass); }
 .w-office .evo-stage-canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; touch-action: none; }
 .w-office .evo-stage-targets { position: absolute; inset: 0; pointer-events: none; }
 .w-office .evo-target {
@@ -39,7 +39,7 @@
   top: 46%;
   width: min(30em, calc(100% - var(--space-8)));
   margin: 0;
-  padding: var(--space-6) var(--space-7);
+  padding: var(--space-6);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -56,30 +56,12 @@
   transform: translate(-50%, -50%);
 }
 .w-empty[hidden] { display: none; }
-.w-empty-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: var(--space-0) var(--space-3);
-  border-radius: var(--radius-pill);
-  border: 1px solid color-mix(in srgb, var(--studio-brass) 35%, transparent);
-  background: color-mix(in srgb, var(--studio-brass) 14%, transparent);
-  color: var(--studio-brass-bright);
-  font-size: var(--font-size-xs);
-  font-weight: var(--weight-semibold);
-  letter-spacing: 0.04em;
-}
 .w-empty-title {
   margin: 0;
-  font-size: var(--font-size-2xl);
+  font-size: var(--font-size-4xl);
   font-weight: var(--weight-bold);
   letter-spacing: -0.015em;
   color: var(--studio-cream);
-}
-.w-empty-copy {
-  margin: 0;
-  max-width: 34ch;
-  font-size: var(--font-size-md);
-  color: var(--studio-cream-muted);
 }
 .w-empty-actions {
   display: flex;
@@ -90,12 +72,14 @@
   margin-top: var(--space-2);
   pointer-events: auto;
 }
-.w-empty-actions[hidden] { display: none; }
 .w-empty-primary {
   background: var(--studio-brass-bright);
   border-color: var(--studio-brass);
   color: var(--studio-ink);
   font-weight: var(--weight-semibold);
+}
+.w-empty-actions button {
+  min-block-size: var(--control-h-md);
 }
 .w-empty-primary:hover {
   background: var(--studio-cream);
@@ -112,7 +96,7 @@
   border-color: var(--studio-brass);
   color: var(--studio-brass-bright);
 }
-.w-empty-retry[hidden] { display: none; }
+.w-empty-primary[hidden] { display: none; }
 
 /* Loading card: floats over the painted floor while the first reads answer, with their real progress. */
 .w-loader {

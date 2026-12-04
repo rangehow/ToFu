@@ -1037,6 +1037,17 @@ written, and editable, by many people.
   marker before any resend (no clock comparison between GitHub and this
   host). Redirects repeat the same request on the same origin; the token
   never leaves the configured origin.
+- **Native outbox executor.** The `native-outbox` feature of
+  `tofu-channels-router` exposes the text-comment pass in
+  `channels/github_sender.rs`. The pass consumes the approved owner's
+  existing `channels.v1` active index and claims each item using storage.v2
+  CAS. It persists the provider receipt before deleting the active index.
+  Recovery claims a receipt from paginated history only when both the owner's
+  GitHub user ID and the marker match. A negative read keeps an ambiguous item
+  pending because a delayed or removed comment can be absent from history.
+  The pass accepts the established outbound policy and credential resolver
+  through `GitHubOutbound`; the resident composition must bind that port and
+  schedule startup/wake/retry passes before enabling actual delivery.
 - **Rate limits.** `retry-after`, else `x-ratelimit-remaining: 0` until
   `x-ratelimit-reset` (measured against the response's `Date`, so local clock
   skew cannot shorten the wait), else (`429` or a secondary-limit message) at

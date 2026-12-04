@@ -28,3 +28,19 @@ jobs:
         run: cargo fetch --locked --manifest-path "${{ matrix.manifest }}"
       - name: Run tests offline
         run: cargo test --workspace --locked --offline --manifest-path "${{ matrix.manifest }}"
+
+  engine-lifecycle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch locked engine dependencies
+        working-directory: packages/tofu-core-rs
+        run: cargo fetch --locked
+      - name: Verify resident execution and restart recovery
+        working-directory: packages/tofu-core-rs
+        run: >-
+          cargo test --locked --offline
+          --test engine_resident_serve
+          --test engine_restart_projection
+          --test engine_storage_v2

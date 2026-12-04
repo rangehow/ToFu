@@ -310,7 +310,7 @@ fn request_with_body(
 
 #[test]
 fn debug_messages_projects_owned_storage_without_an_execution_host() {
-    use tofu_db::generated_storage_v2::STORAGE_SCHEMA_VERSION;
+    use tofu_db::generated_storage_operations::STORAGE_SCHEMA_VERSION;
     use tofu_db::protocol::{NegotiatedProtocol, Request, PROTOCOL_VERSION};
 
     let directory = scratch("debug-messages");

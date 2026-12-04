@@ -1845,15 +1845,20 @@ fn compact_honors_current_and_historical_project_bindings_from_real_storage() {
 
 #[test]
 fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_http() {
-    manual_compaction_over_http(false);
+    manual_compaction_over_http(false, true);
 }
 
 #[test]
 fn paid_manual_compaction_reserves_settles_and_commits_over_http() {
-    manual_compaction_over_http(true);
+    manual_compaction_over_http(true, true);
 }
 
-fn manual_compaction_over_http(paid: bool) {
+#[test]
+fn paid_manual_compaction_holds_unknown_usage_and_refuses_duplicate_over_http() {
+    manual_compaction_over_http(true, false);
+}
+
+fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
     use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
     let directory = scratch("manual-compaction-http");
@@ -1888,7 +1893,7 @@ fn manual_compaction_over_http(paid: bool) {
     }
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = provider.local_addr().unwrap();
-    let base_url = format!("http://{address}/v1");
+    let base_url = if paid { format!("http://localhost:{}/v1", address.port()) } else { format!("http://{address}/v1") };
     let conversation = "manual-compact-http";
     let mut routing = json!({
         "contract_version": "tofu.model-routing/v2",
@@ -1942,11 +1947,12 @@ fn manual_compaction_over_http(paid: bool) {
         .unwrap();
     let server = start_server_in(directory, authority.port, |root, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
+        let config = root.join("data/config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("server_config.json"), "{}").unwrap();
         if paid {
             command.env("TOFU_AUTH_MODE", "multi-user").env("TOFUDB_OWNER_ID", owner.to_string())
                 .env("TOFU_RELAY_BILLING", "true");
-            let config = root.join("data/config");
-            std::fs::create_dir_all(&config).unwrap();
             std::fs::write(config.join("pricing.json"), r#"{"default_margin":0.2}"#).unwrap();
         }
     });
@@ -1998,10 +2004,12 @@ fn manual_compaction_over_http(paid: bool) {
     let (seen_tx, seen_rx) = mpsc::channel();
     let serving = thread::spawn(move || {
         let mut responses = Vec::new();
-        if !paid {
+        if !paid || !complete_usage {
             responses.push(json!({"prompt_tokens":5700}));
         }
-        responses.push(json!({"prompt_tokens":5700,"completion_tokens":21,"total_tokens":5721}));
+        if complete_usage {
+            responses.push(json!({"prompt_tokens":5700,"completion_tokens":21,"total_tokens":5721}));
+        }
         for usage in responses {
             let (stream, _) = provider.accept().unwrap();
             stream
@@ -2057,6 +2065,27 @@ fn manual_compaction_over_http(paid: bool) {
             .any(|(op, _)| op == "turn.compact"));
     }
 
+    if !complete_usage {
+        let (response, pending) = compact();
+        assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
+        assert_eq!(pending["code"], "billing_pending_usage");
+        let (line, _) = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(line.starts_with("POST /v1/chat/completions "));
+        serving.join().unwrap();
+        let (response, duplicate) = compact();
+        assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
+        assert_eq!(duplicate["code"], "compaction_already_admitted");
+        assert_eq!(client.query("conversation.get", before.as_object(), None, None).unwrap(), original);
+        let balance = client.query("billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None).unwrap();
+        assert_eq!(balance["balance_micro"], 50000 - 19661);
+        let captured = authority.seen.lock().unwrap();
+        assert_eq!(captured.iter().filter(|(op, _)| op == "compaction_archive.create").count(), 1);
+        assert!(!captured.iter().any(|(op, payload)| op == "billing.wallet.settle"
+            || op == "turn.compact"
+            || (op == "billing.wallet.apply" && payload["kind"] == "request_invoice")));
+        return;
+    }
+
     let (response, success) = compact();
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     let success = &success["data"];
@@ -2099,6 +2128,7 @@ fn manual_compaction_over_http(paid: bool) {
               && (op != "billing.wallet.apply" || payload["kind"] != "topup")
         }).map(|(op,body)| (op.as_str(),body["kind"].as_str())).collect();
         assert_eq!(steps, [
+            ("billing.wallet.apply",Some("reserve")), // Denied before the top-up.
             ("billing.wallet.apply",Some("reserve")),
             ("billing.wallet.apply",Some("request_admission")),
             ("billing.wallet.apply",Some("request_invoice")),

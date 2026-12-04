@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,7 +27,7 @@ use tofu_core_rs::engine::{
         ModelRoutingStore, ResolvedProviderRoute, RouteLookup, StorageProviderResolver,
     },
     provider_wire::{
-        HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
+        ResilientStreamingProvider, RetryBackoffConfig, StreamingTransportPort, WireEndpointTarget,
     },
     types::{Message, ProviderOutcome, Role},
 };
@@ -76,7 +76,7 @@ fn settlement_unavailable() -> TaskExecutionFailure {
     refused(
         StatusCode::CONFLICT,
         "compaction_requires_execution_host",
-        "This compaction needs a verified zero-price local model or a direct billing owner.",
+        "This compaction needs a verified model route and an authenticated billing account when the model charges for usage.",
     )
 }
 
@@ -89,6 +89,7 @@ struct CompactionRoute {
 impl CompactionRoute {
     fn load(
         client: &Arc<StorageV2Client>,
+        config_dir: &Path,
         owner: u64,
         tenant: &str,
         model: &str,
@@ -100,14 +101,23 @@ impl CompactionRoute {
             .ok()
             .flatten()
             .ok_or_else(settlement_unavailable)?;
-        let route = StorageProviderResolver::for_storage_client(client.clone(), PathBuf::new())
-            .resolve(&lookup)
+        let route =
+            StorageProviderResolver::for_storage_client(client.clone(), config_dir.to_owned())
+                .resolve(&lookup)
+                .map_err(|_| settlement_unavailable())?;
+        let uri = route
+            .base_url
+            .parse::<Uri>()
             .map_err(|_| settlement_unavailable())?;
+        let local = route.keyless_local
+            && route.api_key.is_empty()
+            && route.extra_headers.is_empty()
+            && (is_numeric_loopback(&route.base_url) || uri.host() == Some("localhost"));
         if authority["revision"].as_u64() != Some(route.revision)
-            || !route.keyless_local
-            || !route.api_key.is_empty()
-            || !route.extra_headers.is_empty()
-            || !is_numeric_loopback(&route.base_url)
+            || !uri
+                .authority()
+                .is_some_and(|authority| !authority.as_str().contains('@'))
+            || (!local && uri.scheme_str() != Some("https"))
         {
             return Err(settlement_unavailable());
         }
@@ -283,16 +293,10 @@ fn ensure_idle_plain_text(messages: &[Value]) -> Result<(), TaskExecutionFailure
 fn summary_provider(
     route: ResolvedProviderRoute,
     request_id: &str,
-) -> Result<ResilientStreamingProvider<HttpStreamingTransport>, TaskExecutionFailure> {
+    transport: Arc<dyn StreamingTransportPort>,
+) -> ResilientStreamingProvider<Arc<dyn StreamingTransportPort>> {
     let model = route.logical_model_id.clone();
-    let rejected = || {
-        refused(
-            StatusCode::BAD_GATEWAY,
-            "compaction_summary_failed",
-            "The provider did not return a complete summary with observed token usage.",
-        )
-    };
-    Ok(ResilientStreamingProvider {
+    ResilientStreamingProvider {
         routes: HashMap::from([(
             model.clone(),
             vec![WireEndpointTarget::from_resolved(
@@ -300,7 +304,7 @@ fn summary_provider(
                 DEFAULT_MAX_OUTPUT_TOKENS,
             )],
         )]),
-        transport: HttpStreamingTransport::new().map_err(|_| rejected())?,
+        transport,
         retry: RetryBackoffConfig {
             max_total_attempts: 1,
             max_retries_per_endpoint: 0,
@@ -314,11 +318,11 @@ fn summary_provider(
         trace_id: request_id.to_owned(),
         sleep_fn: None,
         circuit_breaker: None,
-    })
+    }
 }
 
 fn summarize_once(
-    provider: &ResilientStreamingProvider<HttpStreamingTransport>,
+    provider: &ResilientStreamingProvider<Arc<dyn StreamingTransportPort>>,
     model: String,
     prompt: Vec<Message>,
 ) -> (ProviderOutcome, u32) {
@@ -355,19 +359,20 @@ fn pending_billing(request_id: &str, pending_usage: bool) -> TaskExecutionFailur
 }
 
 pub(crate) fn compact(
-    client: Option<&Arc<StorageV2Client>>,
+    storage: Option<&(Arc<StorageV2Client>, PathBuf)>,
     owner: i64,
     tenant: &str,
     conversation: &str,
     document: &Value,
     account: Option<&CompactionBilling>,
+    network: Option<Arc<dyn StreamingTransportPort>>,
 ) -> Result<Value, TaskExecutionFailure> {
     let owner_scope = u64::try_from(owner)
         .ok()
         .filter(|owner| *owner != 0)
         .ok_or_else(settlement_unavailable)?;
-    let client = client
-        .filter(|client| client.owner_id() == owner_scope)
+    let (client, config_dir) = storage
+        .filter(|(client, _)| client.owner_id() == owner_scope)
         .ok_or_else(settlement_unavailable)?;
     let messages = document["messages"]
         .as_array()
@@ -412,7 +417,7 @@ pub(crate) fn compact(
         route,
         context_window,
         price,
-    } = CompactionRoute::load(client, owner_scope, tenant, model)?;
+    } = CompactionRoute::load(client, config_dir, owner_scope, tenant, model)?;
     let account = if price.is_free() {
         None
     } else {
@@ -439,7 +444,9 @@ pub(crate) fn compact(
     let route_revision = route.revision;
     let offering_id = route.offering_id.clone();
     let deployment_id = route.deployment_id.clone();
-    let provider = summary_provider(route, &request_id)?;
+    let redactor = route.credential_redactor();
+    let transport = network.ok_or_else(settlement_unavailable)?;
+    let provider = summary_provider(route, &request_id, transport);
     let billing = if let Some(account) = account {
         let held = price
             .reserve(context_window, output, account.margin)
@@ -533,7 +540,7 @@ pub(crate) fn compact(
         )
         .ok_or_else(unknown_usage)?;
     let billable = settle(Some(&quote))?;
-    let summary = summary_verdict(&outcome).map_err(|_| summary_failed())?;
+    let summary = redactor.redact(&summary_verdict(&outcome).map_err(|_| summary_failed())?);
     let route_evidence = json!({
         "offeringId":offering_id, "deploymentId":deployment_id,
         "modelRoutingRevision":route_revision, "billableMicro":billable, "providerAttempts":attempts,
@@ -579,7 +586,7 @@ pub(crate) fn compact(
     }));
     receipt["summary"]["complete"] = Value::Bool(true);
     receipt["summary"]["accepted"] = Value::Bool(true);
-    receipt["summary"]["providerUsage"] = usage.clone();
+    receipt["summary"]["providerUsage"] = quote["usage"].clone();
     receipt["summary"]["route"] = route_evidence;
     let command_id = format!("manual-compaction:{request_id}");
     let mut commit = build_turn_compaction_payload(

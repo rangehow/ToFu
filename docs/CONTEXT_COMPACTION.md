@@ -61,9 +61,11 @@ protection. Executable specifications are the manual engine, core boundary and
 coordinator lifecycle tests.
 
 The Rust HTTP route compacts an ordinary idle conversation with a settled
-plain-text transcript and the owner's saved, keyless loopback model. Prices
-for input, output, cache reads and cache writes come from the same routing
-revision used by the single provider exchange. Paid requests require the
+plain-text transcript and the owner's saved model. Remote HTTPS requests
+use the shared native outbound route policy and its credential handling.
+Keyless loopback models also support local HTTP. Prices for input, output,
+cache reads and cache writes come from the same routing revision used by the
+single provider exchange. Paid requests require the
 authenticated account's wallet and active billing. The authority reserves a
 budget before sending, admits one paid exchange per source revision, and
 settles the frozen price and usage before publishing the compaction. If

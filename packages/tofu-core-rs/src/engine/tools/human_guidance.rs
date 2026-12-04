@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::super::cancel::CancelToken;
 use super::super::ports::PreparedHumanGuidance;
@@ -14,10 +14,12 @@ use super::ProductionToolPort;
 
 impl ProductionToolPort {
     /// Delegated actors use the project decision gate for human interaction.
-    pub fn permits_conversation_input(context: &Value) -> bool {
+    pub fn permits_conversation_input(context: Option<&Map<String, Value>>) -> bool {
+        let Some(context) = context else { return true };
         let delegated = ["dagNodeId", "dag_node_id"].iter().any(|key| {
-            context[*key]
-                .as_str()
+            context
+                .get(*key)
+                .and_then(Value::as_str)
                 .is_some_and(|value| !value.trim().is_empty())
         });
         let role = context
@@ -153,5 +155,26 @@ impl ProductionToolPort {
                 }
             }),
         }))
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    #[test]
+    fn delegated_actors_cannot_request_conversation_input() {
+        for context in [
+            json!({"sessionRole": "project_coordinator_l1"}),
+            json!({"session_role": "task_worker_l2"}),
+            json!({"dag_node_id": "actual-node", "sessionRole": "l0"}),
+        ] {
+            assert!(!ProductionToolPort::permits_conversation_input(
+                context.as_object()
+            ));
+        }
+        assert!(ProductionToolPort::permits_conversation_input(
+            json!({"sessionRole":"l0"}).as_object()
+        ));
     }
 }

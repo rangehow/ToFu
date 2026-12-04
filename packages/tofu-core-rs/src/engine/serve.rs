@@ -2322,7 +2322,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     .with_web(turn_web_cfg, ctx.search_cli.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_pyhost(ctx.pyhost.clone());
-    if ProductionToolPort::permits_conversation_input(&attempt_config) && !conversation_id.is_empty() {
+    if ProductionToolPort::permits_conversation_input(Some(&attempt_config)) && !conversation_id.is_empty() {
         tools = tools.with_command_stdin()
             .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
     }

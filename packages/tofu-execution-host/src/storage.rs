@@ -268,7 +268,7 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             Some(Arc::clone(&self.command_registry)),
             None,
         );
-        if ProductionToolPort::permits_conversation_input(&task.context)
+        if ProductionToolPort::permits_conversation_input(task.context.as_object())
             && !task.identity.conversation_id.is_empty()
         {
             tools = tools.with_command_stdin();

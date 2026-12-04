@@ -99,6 +99,7 @@ enum DevicesRoute {
     FabricChangeCreate,
     FabricChange(String),
     FabricChangeConfirm(String),
+    FabricChangePrepare(String),
 }
 
 fn match_route(path: &str) -> Option<DevicesRoute> {
@@ -118,6 +119,12 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
         "/api/v4/desktop/client-diag" => Some(DevicesRoute::ClientDiag),
         _ => {
             if let Some(rest) = path.strip_prefix("/api/v4/resources/changes/") {
+                if let Some(id) = rest.strip_suffix("/prepare") {
+                    if !id.is_empty() && !id.contains('/') {
+                        return Some(DevicesRoute::FabricChangePrepare(id.into()));
+                    }
+                    return None;
+                }
                 let (id, confirm) = rest.strip_suffix("/confirm").map_or((rest, false), |id| (id, true));
                 if !id.is_empty() && !id.contains('/') {
                     return Some(if confirm {
@@ -215,7 +222,8 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             | DevicesRoute::ClientDiag
             | DevicesRoute::FabricSshDiscover(_)
             | DevicesRoute::FabricChangeCreate
-            | DevicesRoute::FabricChangeConfirm(_),
+            | DevicesRoute::FabricChangeConfirm(_)
+            | DevicesRoute::FabricChangePrepare(_),
         ) => *method == Method::POST,
         Some(DevicesRoute::Defaults | DevicesRoute::Ceiling(_) | DevicesRoute::FabricConfig) => {
             *method == Method::PUT
@@ -271,7 +279,10 @@ pub(crate) async fn handle(
         DevicesRoute::FabricChangeConfirm(id) if method == Method::POST => Some(
             fabric::changes_api::confirm(routes, method, path, &id, principal, request_id).await
         ),
-        DevicesRoute::FabricChangeCreate | DevicesRoute::FabricChange(_) | DevicesRoute::FabricChangeConfirm(_) => None,
+        DevicesRoute::FabricChangePrepare(id) if method == Method::POST => Some(
+            fabric::changes_api::prepare(routes, method, path, &id, principal, request_id).await
+        ),
+        DevicesRoute::FabricChangeCreate | DevicesRoute::FabricChange(_) | DevicesRoute::FabricChangeConfirm(_) | DevicesRoute::FabricChangePrepare(_) => None,
         DevicesRoute::FabricSshDiscover(node_id) => {
             if *method != Method::POST {
                 return None;

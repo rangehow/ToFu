@@ -91,7 +91,7 @@ pub(super) async fn resume(
         return conflict(method, path, request_id, "Research record identity changed");
     }
     match record["status"].as_str() {
-        Some("error" | "aborted" | "interrupted") => {}
+        Some("error" | "aborted" | "interrupted" | "pending" | "running") => {}
         Some("done" | "degraded") => {
             return conflict(
                 method,
@@ -103,16 +103,14 @@ pub(super) async fn resume(
         _ => return unsupported(method, path, request_id),
     }
 
-    // Budgeted jobs remain under their original discovery execution owner,
-    // even when the checkpoint seems to contain all stage results.
     let budget_key = format!("{owner}:{:x}", Sha256::digest(task.as_bytes()));
-    match routes
-        .query("record.get", lookup(BUDGET_NAMESPACE, &budget_key))
-        .await
-    {
-        Ok(row) if row.is_null() => {}
-        Ok(_) => return unsupported(method, path, request_id),
+    let budgeted = match routes.query("record.get", lookup(BUDGET_NAMESPACE, &budget_key)).await {
+        Ok(row) => !row.is_null(),
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let active = matches!(record["status"].as_str(), Some("pending" | "running"));
+    if active != budgeted || (budgeted && !record["checkpoint"]["stages"]["publish"].is_null()) {
+        return unsupported(method, path, request_id);
     }
     let mutation_time = now_millis();
     let mut publication = None;
@@ -208,7 +206,9 @@ pub(super) async fn resume(
         ("user_id".into(), json!(owner)),
         (
             "expected_version".into(),
-            json!(if publishes_artifacts {
+            json!(if budgeted {
+                tofu_contracts::research_discovery::publication_protocol()
+            } else if publishes_artifacts {
                 "research-published-resume/v2"
             } else {
                 "research-published-resume/v1"

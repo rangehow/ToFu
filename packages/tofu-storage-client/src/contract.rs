@@ -23,6 +23,16 @@ const EXECUTION_IDENTITY: &str =
 const WORKER_JOB_LIFECYCLE: &str = include_str!("../../../contracts/worker_job_lifecycle_v1.json");
 const TOOL_RESULT_QUERY: &str = include_str!("../../../contracts/tool_result_query_v1.json");
 
+pub(crate) fn research_publication() -> &'static Value {
+    static PUBLICATION: OnceLock<Value> = OnceLock::new();
+    PUBLICATION.get_or_init(|| {
+        let mut schema: Value = serde_json::from_str(include_str!(
+            "../../../contracts/research_model_budget_v1.schema.json"
+        )).expect("Research budget contract");
+        schema["x-tofu-publication"].take()
+    })
+}
+
 /// One bounded-progress rule (`applicationSemantics.boundedProgressOperations`).
 #[derive(Clone, Debug)]
 pub struct BoundedProgress {

@@ -1101,6 +1101,10 @@ pub enum TransactionIrStep {
     EntityRequireAbsent {
         key: EntityKey,
     },
+    ResearchDiscoveryPublication {
+        task: String,
+        evidence: tofu_contracts::research_discovery::PublicationEvidence,
+    },
     EntityPut {
         key: EntityKey,
         value: Vec<u8>,
@@ -3294,6 +3298,13 @@ impl TransactionIr {
                     }
                 }
                 TransactionIrStep::EntityRequireAbsent { .. } => {}
+                TransactionIrStep::ResearchDiscoveryPublication { task, .. } => {
+                    if self.operation != "record.put" || task.is_empty() || task.len() > 160
+                        || !task.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+                    {
+                        return Err(invalid_input("Invalid Discovery publication guard"));
+                    }
+                }
                 TransactionIrStep::EntityDelete { condition, .. } => {
                     if let Some(slot) = referenced_slot(*condition) {
                         if !initialized_slots.get(slot).copied().unwrap_or(false) {
@@ -5500,6 +5511,9 @@ impl TransactionIr {
             }
             let identity_bytes = match step {
                 TransactionIrStep::EntityRequireAbsent { key } => key.encoded().len(),
+                TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
+                    task.len() + evidence.request_digest.len() + evidence.stages_digest.len()
+                }
                 TransactionIrStep::ArtifactCreate { request, .. } => {
                     if request.artifact_id.is_empty()
                         || request.artifact_id.chars().count() > 256
@@ -8526,6 +8540,9 @@ fn prepare_transaction_ir_mode(
             }
             TransactionIrStep::EntityRead { key, slot } => {
                 slots[*slot] = Some(database.entity_get(&mut transaction, key)?);
+            }
+            TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
+                crate::research::discovery_publication::verify(database, &mut transaction, task, evidence)?;
             }
             TransactionIrStep::EntityRequireAbsent { key } => {
                 if database.entity_get(&mut transaction, key)?.is_some() {

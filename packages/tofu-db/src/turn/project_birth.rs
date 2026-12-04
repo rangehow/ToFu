@@ -8,6 +8,7 @@ pub(crate) const MODE: &str = "project_dispatch_birth_v1";
 const BINDINGS: &str = "project.coordination.binding.v1";
 const STOP_RECORDS: [&str; 2] = ["project.dispatch.stop.v1", "conversation.pending_abort.v1"];
 const ADMISSION: &str = "_projectDispatchAdmission";
+pub(crate) const CONSULTATION: &str = "_projectConsultationV1";
 
 fn put(
     database: &AuthorityDatabase,
@@ -304,6 +305,7 @@ pub(super) fn create_pair(
             "version":1,"owner":owner,"tenant":birth.tenant,"projectPath":birth.project,
             "assignmentId":birth.assignment_id,"revision":grant["revision"],"recipientId":request.conversation_id
         },
+        (CONSULTATION): (requests == 1).then(|| request_fingerprint(frozen)),
         "model":model,"executionLimits":{
             "max_tokens":tokens, "max_model_requests":requests,"max_tool_calls":0,"deadline":deadline
         },
@@ -346,4 +348,139 @@ pub(super) fn create_pair(
     response["projectExecution"] = execution;
     response["_needsStart"] = json!(false);
     encode_response(&response)
+}
+
+fn request_fingerprint(request: &Value) -> String {
+    format!("{:x}", Sha256::digest(request.to_string().as_bytes()))
+}
+
+/// Reserve the complete grant before the only admitted physical model request.
+/// The Turn entry transaction shares the assignment write and all live witnesses.
+pub(super) fn reserve_model(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    attempt: &Map<String, Value>,
+    conversation_id: &str,
+    task_id: &str,
+    now_ms: u64,
+) -> io::Result<Value> {
+    let config = attempt
+        .get("_config")
+        .ok_or_else(|| invalid_data("Missing project config"))?;
+    let admission = &config[ADMISSION];
+    let owner = transaction.owner_user_id();
+    let id = admission["assignmentId"]
+        .as_str()
+        .ok_or_else(|| invalid_input("Missing assignment identity"))?;
+    let project = admission["projectPath"]
+        .as_str()
+        .ok_or_else(|| invalid_input("Missing project identity"))?;
+    let project_key = format!("{owner}:{:x}", Sha256::digest(project.as_bytes()));
+    let assignment_key = format!("{project_key}:assignments:{id}");
+    let receipt_key = format!("{project_key}:birth_receipts:{id}");
+    let (receipt, _) = record(database, transaction, contract::DOCUMENTS, &receipt_key)?
+        .ok_or_else(|| conflict("Missing verified project birth receipt"))?;
+    let execution = json!({"turnId":attempt["turnId"],"attemptId":attempt["attemptId"]});
+    let (mut row, version) = record(database, transaction, contract::DOCUMENTS, &assignment_key)?
+        .ok_or_else(|| conflict("Project grant disappeared"))?;
+    let grant = &row["grant"];
+    let request = &row["request"];
+    let budget = &request["budget"];
+    let created = grant["createdAt"]
+        .as_f64()
+        .filter(|n| *n > 0.0)
+        .ok_or_else(|| conflict("Project grant date changed"))?;
+    let deadline = budget["deadline"]
+        .as_f64()
+        .filter(|n| *n > now_ms as f64 / 1000.0)
+        .ok_or_else(|| conflict("Project grant expired"))?;
+    let tokens = budget["maxTokens"]
+        .as_u64()
+        .filter(|n| (1..=i32::MAX as u64).contains(n))
+        .ok_or_else(|| conflict("Project token allowance changed"))?;
+    if receipt["execution"] != execution
+        || row["execution"] != execution
+        || row["id"] != id
+        || admission["owner"] != owner
+        || admission["recipientId"] != conversation_id
+        || grant["owner"] != owner
+        || grant["tenant"] != admission["tenant"]
+        || grant["revision"] != admission["revision"]
+        || grant["revoked"] != false
+        || request["recipientId"] != conversation_id
+        || request["projectPath"] != project
+        || request["model"] != config["model"]
+        || budget["maxModelRequests"] != 1
+        || config[CONSULTATION] != request_fingerprint(request)
+        || config["executionLimits"]
+            != json!({
+                "max_tokens":tokens,"max_model_requests":1,"max_tool_calls":0,"deadline":deadline
+            })
+        || row
+            .get("modelAttempts")
+            .is_some_and(|events| !events.as_array().is_some_and(Vec::is_empty))
+    {
+        return Err(conflict(
+            "Project consultation dispatch authorization changed or was consumed",
+        ));
+    }
+    let coordinator = request["coordinatorId"]
+        .as_str()
+        .ok_or_else(|| conflict("Missing project Coordinator identity"))?;
+    let (binding, _) = record(database, transaction, BINDINGS, &project_key)?
+        .ok_or_else(|| conflict("Project coordination binding disappeared"))?;
+    if binding["projectPath"] != project
+        || binding["conversationId"] != coordinator
+        || binding["availability"] != "available"
+        || binding["revision"] != grant["bindingRevision"]
+    {
+        return Err(conflict("Project coordination binding changed"));
+    }
+    for participant in [coordinator, conversation_id] {
+        assigned_path(database, transaction, participant, project)?;
+        let key = format!("{owner}:{:x}", Sha256::digest(participant.as_bytes()));
+        for namespace in STOP_RECORDS {
+            if let Some((stop, _)) = record(database, transaction, namespace, &key)? {
+                if stop["owner"] != owner
+                    || stop["conversationId"] != participant
+                    || stop["occurredAt"]
+                        .as_f64()
+                        .is_none_or(|time| time >= created || time < 0.0)
+                {
+                    return Err(conflict("Project participant stopped after grant"));
+                }
+            }
+        }
+    }
+    let source = &request["authorizationSource"];
+    let source_id = source["turnId"]
+        .as_str()
+        .ok_or_else(|| conflict("Missing project source Turn"))?;
+    let source_turn =
+        get_with_projection(database, transaction, coordinator, source_id, false, None)?
+            .ok_or_else(|| conflict("Project source Turn disappeared"))?;
+    let source_turn: Value = serde_json::from_slice(&source_turn)
+        .map_err(|_| invalid_data("Malformed project source Turn"))?;
+    if source_turn["actor"] != "human"
+        || source_turn["projectionRevision"] != source["projectionRevision"]
+    {
+        return Err(conflict("Project human source Turn changed"));
+    }
+
+    let nonce = format!("{:x}", Sha256::digest(task_id.as_bytes()));
+    let event = json!({
+        "root_task_id":task_id,"attempt_task_id":task_id,"attempt_ordinal":1,
+        "reserved_tokens":tokens,"phase":"dispatch_intent","reported_tokens":0,
+        "usage_complete":false,"account_observed_tokens":0,"account_nonce":&nonce[..32],
+    });
+    row["modelAttempts"] = json!([event]);
+    put(database, transaction, assignment_key, version, &row, now_ms)?;
+    Ok(json!({"event":event,"brief":request_brief(&row)?,"deadline":deadline,"tokens":tokens}))
+}
+
+fn request_brief(row: &Value) -> io::Result<&str> {
+    row["request"]["brief"]
+        .as_str()
+        .filter(|brief| !brief.trim().is_empty())
+        .ok_or_else(|| conflict("Missing project consultation brief"))
 }

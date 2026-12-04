@@ -553,3 +553,85 @@ esac
         "codec child was not reaped"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn scene_regeneration_and_revert_reach_the_native_owner_over_http() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    let authority = fake_authority();
+    let server = start_server_with("motion-scene", authority.port, |root, command| {
+        let job = root.join("data/motion_video/jobs/film");
+        let scene = job.join("scenes/s1");
+        std::fs::create_dir_all(scene.join(".versions")).unwrap();
+        for (path, contents) in [
+            ("job.json", r#"{"user_id":1,"state":"done","width":640,"height":360}"#),
+            ("scenes.json", r#"[{"id":"s1","start":0,"end":1.5}]"#),
+            ("scenes/s1/index.html", "current scene"),
+            ("scenes/s1/s1.mp4", "prior clip"),
+            ("scenes/s1/.versions/1.html", "archived scene"),
+            ("scenes/s1/.versions/versions.json", r#"[{"version":1}]"#),
+            ("final.mp4", "prior film"),
+        ] {
+            std::fs::write(job.join(path), contents).unwrap();
+        }
+        let install_fixture = |name: &str, contents: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let render = install_fixture("render-fixture", r#"#!/bin/sh
+for out do :; done
+cat index.html > "$out"
+"#);
+        let ffprobe = install_fixture("probe-fixture", r#"#!/bin/sh
+printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"h264","r_frame_rate":"30/1","width":640,"height":360,"duration":"1.5"}]}'
+"#);
+        let ffmpeg = install_fixture("codec-fixture", r#"#!/bin/sh
+while [ "$1" != -i ]; do shift; done
+src=$2
+for out do :; done
+cat "$src" > "$out"
+"#);
+        command.env("TOFU_FFMPEG", ffmpeg)
+            .env("TOFU_FFPROBE", ffprobe)
+            .env("TOFU_HYPERFRAMES_BIN", render);
+    });
+
+    let send = |parent, scene, op, body| request_with_body(
+        server.address, "POST", &format!("/api/v4/motion/videos/{parent}/scenes/{scene}/{op}"),
+        None, body,
+    );
+    let parse = |response: &str| {
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let wait = |receipt: Value| {
+        let task = receipt["data"]["task_id"].as_str().unwrap();
+        let path = format!("/api/v4/motion/videos/poll/{task}?cursor=0");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let view = parse(&get(server.address, &path));
+            if view["data"]["done"] == true {
+                assert_eq!(view["data"]["status"], "done", "{view}");
+                break view;
+            }
+            assert!(Instant::now() < deadline, "motion task did not settle: {view}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let missing = send("film", "missing", "regen", "{}");
+    assert!(missing.starts_with("HTTP/1.1 404 "), "{missing}");
+    let invalid = send("film", "s1", "revert", r#"{"version":0}"#);
+    assert!(invalid.starts_with("HTTP/1.1 400 "), "{invalid}");
+
+    let file = |name: &str| server.data_dir.join(Path::new("motion_video/jobs/film")).join(name);
+    let regen = wait(parse(&send("film", "s1", "regen", "{}")));
+    assert_eq!(regen["data"]["result"]["regen_of"], "film");
+    assert_eq!(std::fs::read_to_string(file("final.mp4")).unwrap(), "current scene");
+    let revert = wait(parse(&send("film", "s1", "revert", r#"{"version":1}"#)));
+    assert_eq!(revert["data"]["result"]["version"], 1);
+    assert_eq!(std::fs::read_to_string(file("final.mp4")).unwrap(), "archived scene");
+    assert_eq!(std::fs::read_to_string(file("scenes/s1/index.html")).unwrap(), "archived scene");
+}

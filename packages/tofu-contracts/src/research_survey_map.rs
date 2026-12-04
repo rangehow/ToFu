@@ -14,11 +14,14 @@ pub const SYNTHESIS_JOB: &str = "research-survey-synthesis";
 pub const SYNTHESIS_STATE: &str = "survey_synthesis_v1";
 pub const MAP_BATCH_JOB: &str = "research-survey-map-batch";
 const MAP_BATCHES: &str = "survey_map_batches_v1";
+pub const REDUCE_JOB: &str = "research-survey-reduce";
+pub const REDUCE_STATE: &str = "survey_reduce_v1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
     Map,
     MapBatch(u64),
+    Reduce(u64),
     Synthesis,
 }
 
@@ -27,6 +30,7 @@ impl Phase {
         match self {
             Self::Map => JOB_KIND,
             Self::MapBatch(_) => MAP_BATCH_JOB,
+            Self::Reduce(_) => REDUCE_JOB,
             Self::Synthesis => SYNTHESIS_JOB,
         }
     }
@@ -41,6 +45,7 @@ impl Phase {
     pub fn name(self) -> &'static str {
         match self {
             Self::Map | Self::MapBatch(_) => "map",
+            Self::Reduce(_) => "reduce",
             Self::Synthesis => "synthesis",
         }
     }
@@ -54,6 +59,7 @@ impl Phase {
                 .and_then(|index| usize::try_from(index).ok())
                 .and_then(|index| checkpoint[MAP_BATCHES].get(index))
                 .unwrap_or(&Value::Null),
+            Self::Reduce(_) => &checkpoint[REDUCE_STATE],
             Self::Synthesis => &checkpoint[SYNTHESIS_STATE],
         }
     }
@@ -62,6 +68,7 @@ impl Phase {
         let checkpoint = &mut run["checkpoint"];
         match self {
             Self::Map => checkpoint[STATE] = json!(state),
+            Self::Reduce(_) => checkpoint[REDUCE_STATE] = json!(state),
             Self::Synthesis => checkpoint[SYNTHESIS_STATE] = json!(state),
             Self::MapBatch(ordinal) => {
                 let index = usize::try_from(ordinal.checked_sub(2)?).ok()?;
@@ -83,6 +90,7 @@ impl Phase {
     pub fn response_key(self) -> &'static str {
         match self {
             Self::Map | Self::MapBatch(_) => "map_summary",
+            Self::Reduce(_) => "reduce_summary",
             Self::Synthesis => "synthesis",
         }
     }
@@ -90,7 +98,7 @@ impl Phase {
     pub fn ordinal(self) -> u64 {
         match self {
             Self::Map => 1,
-            Self::MapBatch(ordinal) => ordinal,
+            Self::MapBatch(ordinal) | Self::Reduce(ordinal) => ordinal,
             Self::Synthesis => 2,
         }
     }
@@ -147,6 +155,14 @@ pub enum Transition {
         ordinal: u64,
         settlement: Settlement,
     },
+    ReserveReduce {
+        ordinal: u64,
+        intent: Intent,
+    },
+    SettleReduce {
+        ordinal: u64,
+        settlement: Settlement,
+    },
 }
 
 impl Transition {
@@ -154,6 +170,9 @@ impl Transition {
         match self {
             Self::Reserve(_) | Self::Settle(_) => Phase::Map,
             Self::ReserveSynthesis(_) | Self::SettleSynthesis(_) => Phase::Synthesis,
+            Self::ReserveReduce { ordinal, .. } | Self::SettleReduce { ordinal, .. } => {
+                Phase::Reduce(*ordinal)
+            }
             Self::ReserveMapBatch { ordinal, .. } | Self::SettleMapBatch { ordinal, .. } => {
                 Phase::MapBatch(*ordinal)
             }
@@ -163,7 +182,10 @@ impl Transition {
     pub fn is_settlement(&self) -> bool {
         matches!(
             self,
-            Self::Settle(_) | Self::SettleSynthesis(_) | Self::SettleMapBatch { .. }
+            Self::Settle(_)
+                | Self::SettleSynthesis(_)
+                | Self::SettleMapBatch { .. }
+                | Self::SettleReduce { .. }
         )
     }
 }
@@ -274,12 +296,46 @@ pub fn synthesis_input(task: &str, run: &Value) -> Option<Value> {
     .then(|| state.settlement.unwrap().response["map_summary"].clone())
 }
 
+/// Ordered summaries available for the first group of a real reduction. Only a
+/// complete prefix of acknowledged maps can contribute source material.
+pub fn reduction_summaries(task: &str, run: &Value) -> Option<Vec<Value>> {
+    let request = admission(task, run)?;
+    let first: State = serde_json::from_value(Phase::Map.retained(run).clone()).ok()?;
+    let batches = retained_batches(run)?;
+    if batches.is_empty() || !Phase::Synthesis.retained(run).is_null() {
+        return None;
+    }
+    let mut covered = 0;
+    let mut summaries = Vec::with_capacity(batches.len() + 1);
+    for state in std::iter::once(first).chain(batches) {
+        covered = covered_map_prefix(&request, &state, covered)?;
+        summaries.push(state.settlement?.response["map_summary"]["summary"].clone());
+    }
+    (covered == request.seed_arxiv_ids.len()).then_some(summaries)
+}
+
+struct ReductionWitness {
+    digest: String,
+    group_end_candidates: Vec<usize>,
+}
+
+impl ReductionWitness {
+    fn matches(&self, request: &BirthRequest, intent: &Intent) -> bool {
+        !intent.paper_ids.is_empty()
+            && self.digest == intent.evidence_sha256
+            && self.group_end_candidates.contains(&intent.paper_ids.len())
+            && request.seed_arxiv_ids.starts_with(&intent.paper_ids)
+    }
+}
+
 pub struct MapLedger {
     binding: String,
     request: BirthRequest,
     retained_map: Option<State>,
     retained_batches: Vec<State>,
     retained_synthesis: Option<State>,
+    retained_reduce: Option<State>,
+    reduction_witness: Option<ReductionWitness>,
     synthesis_input_hash: Option<String>,
     observed: usize,
     observed_charge: u64,
@@ -325,6 +381,22 @@ impl MapLedger {
             retained_batches: retained_batches(run)?,
             retained_synthesis: serde_json::from_value(run["checkpoint"][SYNTHESIS_STATE].clone())
                 .ok()?,
+            retained_reduce: serde_json::from_value(run["checkpoint"][REDUCE_STATE].clone())
+                .ok()?,
+            reduction_witness: reduction_summaries(task, run).map(|summaries| {
+                let mut end = 0;
+                let group_end_candidates = summaries
+                    .iter()
+                    .filter_map(|summary| {
+                        end += summary["paper_ids"].as_array()?.len();
+                        Some(end)
+                    })
+                    .collect();
+                ReductionWitness {
+                    digest: hash(&birth::sorted_bytes(json!(summaries))),
+                    group_end_candidates,
+                }
+            }),
             synthesis_input_hash: synthesis_input(task, run)
                 .map(|input| hash(&birth::sorted_bytes(input))),
             observed: 0,
@@ -380,6 +452,11 @@ impl MapLedger {
             (Phase::Map, self.retained_map.as_ref()?)
         } else if ordinal == 1 && self.retained_synthesis.is_some() {
             (Phase::Synthesis, self.retained_synthesis.as_ref()?)
+        } else if ordinal == self.retained_batches.len() + 1 {
+            (
+                Phase::Reduce(ordinal as u64 + 1),
+                self.retained_reduce.as_ref()?,
+            )
         } else {
             (
                 Phase::MapBatch(ordinal as u64 + 1),
@@ -389,6 +466,14 @@ impl MapLedger {
         if phase == Phase::Synthesis
             && (Some(&retained.intent.evidence_sha256) != self.synthesis_input_hash.as_ref()
                 || retained.intent.paper_ids != self.request.seed_arxiv_ids)
+        {
+            return None;
+        }
+        if matches!(phase, Phase::Reduce(_))
+            && !self
+                .reduction_witness
+                .as_ref()?
+                .matches(&self.request, &retained.intent)
         {
             return None;
         }
@@ -417,6 +502,7 @@ impl MapLedger {
         let rows = |state: &State| 1 + usize::from(state.settlement.is_some());
         let expected_rows = self.retained_map.as_ref().map_or(0, rows)
             + self.retained_synthesis.as_ref().map_or(0, rows)
+            + self.retained_reduce.as_ref().map_or(0, rows)
             + self.retained_batches.iter().map(rows).sum::<usize>();
         if self.observed != expected_rows {
             return None;
@@ -424,14 +510,26 @@ impl MapLedger {
         let phase = event.phase();
         let mut covered = None;
         let retained = match phase {
-            Phase::Map if self.retained_synthesis.is_none() && self.retained_batches.is_empty() => {
+            Phase::Map
+                if self.retained_synthesis.is_none()
+                    && self.retained_reduce.is_none()
+                    && self.retained_batches.is_empty() =>
+            {
                 self.retained_map.take()
             }
-            Phase::Synthesis if self.retained_batches.is_empty() => {
+            Phase::Synthesis
+                if self.retained_batches.is_empty() && self.retained_reduce.is_none() =>
+            {
                 self.synthesis_input_hash.as_ref()?;
                 self.retained_synthesis.take()
             }
-            Phase::MapBatch(ordinal) if self.retained_synthesis.is_none() => {
+            Phase::Reduce(ordinal) if ordinal == self.retained_batches.len() as u64 + 2 => {
+                self.reduction_witness.as_ref()?;
+                self.retained_reduce.take()
+            }
+            Phase::MapBatch(ordinal)
+                if self.retained_synthesis.is_none() && self.retained_reduce.is_none() =>
+            {
                 let index = usize::try_from(ordinal.checked_sub(2)?).ok()?;
                 let previous = self.retained_batches.get(..index)?;
                 let first = self.retained_map.as_ref()?;
@@ -456,11 +554,17 @@ impl MapLedger {
         match event {
             Transition::Reserve(intent)
             | Transition::ReserveSynthesis(intent)
-            | Transition::ReserveMapBatch { intent, .. } => {
+            | Transition::ReserveMapBatch { intent, .. }
+            | Transition::ReserveReduce { intent, .. } => {
                 if retained.is_some()
                     || (phase == Phase::Synthesis
                         && (Some(&intent.evidence_sha256) != self.synthesis_input_hash.as_ref()
                             || intent.paper_ids != self.request.seed_arxiv_ids))
+                    || (matches!(phase, Phase::Reduce(_))
+                        && !self
+                            .reduction_witness
+                            .as_ref()?
+                            .matches(&self.request, &intent))
                     || covered.is_some_and(|start| {
                         self.request
                             .seed_arxiv_ids
@@ -498,7 +602,8 @@ impl MapLedger {
             }
             Transition::Settle(settlement)
             | Transition::SettleSynthesis(settlement)
-            | Transition::SettleMapBatch { settlement, .. } => {
+            | Transition::SettleMapBatch { settlement, .. }
+            | Transition::SettleReduce { settlement, .. } => {
                 let mut state = retained?;
                 if let Some(retained) = &state.settlement {
                     return (retained == &settlement).then_some((state, None));
@@ -569,6 +674,8 @@ mod tests {
                 }),
                 retained_batches: Vec::new(),
                 retained_synthesis: None,
+                retained_reduce: None,
+                reduction_witness: None,
                 synthesis_input_hash: Some(evidence.clone()),
                 observed: 0,
                 observed_charge: 0,

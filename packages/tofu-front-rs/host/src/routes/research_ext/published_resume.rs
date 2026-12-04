@@ -385,17 +385,26 @@ async fn resume_survey(
     let next_map = survey_map::map_frontier(task, record);
     let map_batch_available = next_map.is_some_and(|phase| phase.retained(record).is_null())
         && routes.task_execution().is_some_and(|port| port.supports_durable_research_survey_map_batch(owner));
+    let reduction = survey_map::reduction_summaries(task, record).and_then(|summaries| {
+        (tofu_research::research::survey::reduce_groups(&summaries)["needed"] == true)
+            .then_some(SurveyPhase::Reduce(summaries.len() as u64 + 1))
+    });
+    let reduce_available = reduction.is_some_and(|phase| phase.retained(record).is_null())
+        && routes.task_execution().is_some_and(|port| port.supports_durable_research_survey_reduce(owner));
     let phase = if valid_synthesis_input
         && (synthesis_available || !synthesis_state.is_null())
     {
         SurveyPhase::Synthesis
-        } else if let Some(next) = next_map.filter(|phase| map_batch_available || !phase.retained(record).is_null()) {
-            next
-        } else {
+    } else if let Some(reduce) = reduction.filter(|phase| reduce_available || !phase.retained(record).is_null()) {
+        reduce
+    } else if let Some(next) = next_map.filter(|phase| map_batch_available || !phase.retained(record).is_null()) {
+        next
+    } else {
         SurveyPhase::Map
     };
     let field = match phase {
         SurveyPhase::Map | SurveyPhase::MapBatch(_) => "survey_map",
+        SurveyPhase::Reduce(_) => "survey_reduce",
         SurveyPhase::Synthesis => "survey_synthesis",
     };
     let state = phase.retained(record);
@@ -435,6 +444,7 @@ async fn resume_survey(
         let available = match phase {
         SurveyPhase::Map => routes.task_execution()
             .is_some_and(|port| port.supports_durable_research_survey_map(owner)),
+        SurveyPhase::Reduce(_) => reduce_available,
         SurveyPhase::Synthesis => synthesis_available,
         SurveyPhase::MapBatch(_) => map_batch_available,
     };
@@ -444,6 +454,9 @@ async fn resume_survey(
     let mut worker_payload = json!({"researchTaskId":task});
     if let SurveyPhase::MapBatch(ordinal) = phase {
         worker_payload["surveyBatchOrdinal"] = json!(ordinal);
+    }
+    if let SurveyPhase::Reduce(ordinal) = phase {
+        worker_payload["surveyReduceOrdinal"] = json!(ordinal);
     }
     let payload = json!({"task_id":job_id,"user_id":owner,"task_kind":phase.kind(),
         "idempotency_key":job_id,"now_ms":now_millis(),"payload":worker_payload});

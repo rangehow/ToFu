@@ -363,7 +363,7 @@ response.
 
 Enable the Colab API for a Google web OAuth client. Register the exact browser
 callback `https://<tofu-host>/api/v4/resources/colab/oauth/callback` with
-Google. Put `client_id`, `client_secret`, and `redirect_uri` in
+Google, including any public reverse-proxy path prefix. Put `client_id`, `client_secret`, and `redirect_uri` in
 `data/config/colab-oauth.json` on the server and restrict that file to the
 service account. Local HTTP redirects work on loopback for development.
 Google's consent grants the Colab scope to the Tofu owner who initiated the

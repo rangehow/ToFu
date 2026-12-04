@@ -21,14 +21,21 @@ pub struct OAuthClient {
     pub client_id: String,
     client_secret: String,
     redirect_uri: String,
+    #[serde(skip)]
+    app_prefix: String,
 }
 
 impl OAuthClient {
     pub fn from_json(bytes: &[u8]) -> Result<Self, &'static str> {
-        let client: Self = serde_json::from_slice(bytes)
+        let mut client: Self = serde_json::from_slice(bytes)
             .map_err(|_| "Invalid Colab OAuth client configuration.")?;
         let redirect = Url::parse(&client.redirect_uri)
             .map_err(|_| "Invalid Colab OAuth client configuration.")?;
+        let app_prefix = redirect
+            .path()
+            .strip_suffix(CALLBACK_PATH)
+            .filter(|prefix| !prefix.starts_with("//"))
+            .ok_or("Invalid Colab OAuth client configuration.")?;
         let loopback = matches!(
             redirect.host_str(),
             Some("localhost" | "127.0.0.1" | "[::1]")
@@ -41,11 +48,15 @@ impl OAuthClient {
             || redirect.password().is_some()
             || redirect.query().is_some()
             || redirect.fragment().is_some()
-            || redirect.path() != CALLBACK_PATH
         {
             return Err("Invalid Colab OAuth client configuration.");
         }
+        client.app_prefix = app_prefix.to_owned();
         Ok(client)
+    }
+
+    pub fn resources_path(&self) -> String {
+        format!("{}/#/devices/colab", self.app_prefix)
     }
 
     pub fn authorization_url(&self, state: &str, verifier: &str) -> Url {
@@ -243,6 +254,7 @@ mod tests {
         let url =
             client.authorization_url("csrf-state", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
         let query: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+        assert_eq!(client.resources_path(), "/#/devices/colab");
         assert_eq!(query["scope"], SCOPE);
         assert_eq!(
             query["code_challenge"],

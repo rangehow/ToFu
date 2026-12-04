@@ -1646,6 +1646,8 @@ async fn colab_authorization_is_owner_bound_and_refreshes_after_api_restart() {
                             "authorization_code" => {
                                 assert_eq!(fields["code"], "google-code");
                                 assert_eq!(fields["code_verifier"].len(), 64);
+                                assert_eq!(fields["redirect_uri"],
+                                    "https://tofu.example/proxy/15000/api/v4/resources/colab/oauth/callback");
                                 self.exchanges.fetch_add(1, Ordering::SeqCst);
                                 json!({"access_token":"short-token", "refresh_token":"persistent-refresh", "expires_in":1,
                                     "token_type":"Bearer", "scope":"https://www.googleapis.com/auth/colaboratory"})
@@ -1685,7 +1687,7 @@ async fn colab_authorization_is_owner_bound_and_refreshes_after_api_restart() {
         data_dir.join("config/colab-oauth.json"),
         json!({
             "client_id":"oauth-client", "client_secret":"oauth-secret",
-            "redirect_uri":"https://tofu.example/api/v4/resources/colab/oauth/callback",
+            "redirect_uri":"https://tofu.example/proxy/15000/api/v4/resources/colab/oauth/callback",
         })
         .to_string(),
     )
@@ -1738,14 +1740,14 @@ async fn colab_authorization_is_owner_bound_and_refreshes_after_api_restart() {
     assert_eq!(outside_response.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         outside_response.headers()[http::header::LOCATION],
-        "/#/devices/colab/authorization-failed"
+        "/proxy/15000/#/devices/colab/authorization-failed"
     );
     assert_eq!(provider.exchanges.load(Ordering::SeqCst), 0);
     let response = return_from_google(&admin).await.unwrap();
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         response.headers()[http::header::LOCATION],
-        "/#/devices/colab"
+        "/proxy/15000/#/devices/colab"
     );
     assert_eq!(
         response.headers()[http::header::REFERRER_POLICY],
@@ -1753,7 +1755,7 @@ async fn colab_authorization_is_owner_bound_and_refreshes_after_api_restart() {
     );
     assert_eq!(
         return_from_google(&admin).await.unwrap().headers()[http::header::LOCATION],
-        "/#/devices/colab/authorization-failed"
+        "/proxy/15000/#/devices/colab/authorization-failed"
     );
     assert_eq!(provider.exchanges.load(Ordering::SeqCst), 1);
     {

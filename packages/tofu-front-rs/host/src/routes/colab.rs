@@ -175,7 +175,7 @@ impl Grant {
     }
 }
 
-fn redirect(method: &Method, request_id: &str, target: &'static str) -> Response<BoxBody> {
+fn redirect(method: &Method, request_id: &str, target: &str) -> Response<BoxBody> {
     v4_json_response_with_headers(
         method,
         StatusCode::SEE_OTHER,
@@ -183,7 +183,10 @@ fn redirect(method: &Method, request_id: &str, target: &'static str) -> Response
         request_id,
         Some("no-store"),
         &[
-            (header::LOCATION, HeaderValue::from_static(target)),
+            (
+                header::LOCATION,
+                HeaderValue::from_str(target).expect("validated public callback path"),
+            ),
             (
                 header::REFERRER_POLICY,
                 HeaderValue::from_static("no-referrer"),
@@ -262,7 +265,6 @@ async fn serve(
         }
         return ok(json!({"connected": false}));
     }
-    let callback_failed = || redirect(method, request_id, "/#/devices/colab/authorization-failed");
     let client = match configured_client(routes).await {
         Ok(Some(client)) => client,
         Ok(None) if path == COLLECTION => {
@@ -275,7 +277,9 @@ async fn serve(
                 detail,
             )
         }
-        _ if path == CALLBACK_PATH => return callback_failed(),
+        _ if path == CALLBACK_PATH => {
+            return redirect(method, request_id, "/#/devices/colab/authorization-failed");
+        }
         _ => {
             return fail(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -326,6 +330,9 @@ async fn serve(
         );
     }
     if path == CALLBACK_PATH {
+        let resources_path = client.resources_path();
+        let failed_path = format!("{resources_path}/authorization-failed");
+        let callback_failed = || redirect(method, request_id, &failed_path);
         let parameters = parse_query_pairs(query);
         let parameter = |name: &str| {
             let mut values = parameters
@@ -399,7 +406,7 @@ async fn serve(
             current.pending = None;
             current.grant = Some(grant);
             match save(routes, owner, revision, &current).await {
-                Ok(()) => return redirect(method, request_id, "/#/devices/colab"),
+                Ok(()) => return redirect(method, request_id, &resources_path),
                 Err(error) if error.code == "database_conflict" => grant = current.grant.unwrap(),
                 Err(_) => return callback_failed(),
             }

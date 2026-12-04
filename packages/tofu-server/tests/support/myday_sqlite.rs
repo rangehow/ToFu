@@ -26,6 +26,32 @@ fn myday_goal_round_trips_through_the_sqlite_authority() {
     let created = success(&start);
     let id = created["goal"]["id"].as_str().unwrap();
     let path = format!("/api/v4/myday/goals/{id}");
+    let connection = server
+        .data_dir
+        .parent()
+        .unwrap()
+        .join("storage-connection.json");
+    let storage = tofu_front_host::storage_auth::open_storage_client(&connection, 1).unwrap();
+    let foreign = "2:g-0000000000000001";
+    let wrong_cursor =
+        json!({"namespace":"myday.goal.v1","user_id":1,"prefix":"1:","after_key":foreign});
+    let wrong_owner = json!({"namespace":"myday.goal.v1","user_id":1,"key":foreign});
+    let wrong_write = json!({"namespace":"myday.goal.v1","user_id":1,"key":format!("1:{id}"),"expected_version":1,"value":{"owner":2,"id":id}});
+    for (operation, payload) in [("record.list", wrong_cursor), ("record.get", wrong_owner)] {
+        let error = storage
+            .query(operation, payload.as_object(), None, None)
+            .unwrap_err();
+        assert_eq!(error.code, "database_forbidden");
+    }
+    let refused = storage
+        .command(
+            "record.put",
+            wrong_write.as_object(),
+            Some("myday-forged-write"),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, "database_forbidden");
     let listed = success(&get(server.address, "/api/v4/myday/goals"));
     assert_eq!(listed["goals"][0]["id"], id);
 

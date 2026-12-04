@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use super::subtitle_publication::{
     publish_subtitle_revision, recover_subtitle_publication, PublishedSubtitleRevision, SourceState,
 };
-use super::{audio_cues::sha256_file, concat, gates, srt, subtitle};
+use super::{audio_cues::sha256_file, concat, gates, srt, subtitle, subtitle_frames};
 
 const FILM_DURATION_TOLERANCE_S: f64 = 0.15;
 
@@ -170,12 +170,20 @@ pub fn prepare_subtitle_revision(
         }
         let media_digest = sha256_file(&owned_input(&stage, "final.mp4")?)?;
         let verified = probe(request.ffprobe, &media, run)?;
+        verify_media(&verified, width, height, duration, audio)?;
+        subtitle_frames::verify_subtitle_frames(
+            request.ffmpeg,
+            &master,
+            &media,
+            &entries,
+            &style,
+            run,
+        )?;
         if sha256_file(&media)? != media_digest {
             return Err(invalid(
-                "the subtitle candidate changed during media verification",
+                "the subtitle candidate changed during codec verification",
             ));
         }
-        verify_media(&verified, width, height, duration, audio)?;
         File::open(&media)?.sync_all()?;
         let style = stage.join("subtitle_style.json");
         fs::write(

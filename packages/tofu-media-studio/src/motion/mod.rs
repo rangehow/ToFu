@@ -20,6 +20,7 @@ pub mod shot_recipes;
 pub mod srt;
 pub mod storyboard;
 pub mod subtitle;
+mod subtitle_frames;
 pub mod subtitle_publication;
 pub mod subtitle_revision;
 pub mod template;

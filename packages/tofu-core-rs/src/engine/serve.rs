@@ -1878,6 +1878,7 @@ fn recover_crashed_running_attempt(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let project_dispatch = config_map.contains_key(PROJECT_DISPATCH_ADMISSION_KEY);
 
     // Fail closed if the original worker execution witness names a live PID.
     if let Some(recorded_pid) = config_map
@@ -1927,17 +1928,25 @@ fn recover_crashed_running_attempt(
 
     // Closing the source job serializes with Stop. The receipt reflects any
     // cancellation committed even after the source's retirement probe.
+    let retirement_code = if project_dispatch {
+        PROJECT_DISPATCH_RUNTIME_UNAVAILABLE
+    } else {
+        "server_restart_retired"
+    };
     let Some(closed) = finish_worker_job(
         &ctx.client,
         task_id,
         claim,
         "cancelled",
-        json!({"code": "server_restart_retired", "sourceAttemptId": attempt_id}),
+        json!({"code": retirement_code, "sourceAttemptId": attempt_id}),
     ) else {
         return;
     };
 
-    if worker_cancellation_requested(&closed) || ctx.shutdown.load(Ordering::SeqCst) {
+    // Project authorization names the original physical Attempt. Only the
+    // project continuation owner can admit a successor under that grant.
+    if project_dispatch || worker_cancellation_requested(&closed) || ctx.shutdown.load(Ordering::SeqCst)
+    {
         return;
     }
 

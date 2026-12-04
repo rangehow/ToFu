@@ -1560,18 +1560,21 @@ fn load_initial_messages(
         let parent = read_turn_record(client, owner_user_id, conversation_id, &parent_id)
             .map_err(|err| format!("failed reading parent turn {parent_id}: {}", err.message))?;
         let actor = parent.get("actor").and_then(Value::as_str).unwrap_or("");
-        let content = parent
-            .get("projection")
-            .and_then(|p| p.get("content"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+        let projection = parent["projection"].as_object();
+        let content = projection.and_then(|p| p.get("content")).and_then(Value::as_str).unwrap_or("");
         if !content.is_empty() {
             let role = match actor {
                 "assistant" => Role::Assistant,
                 _ => Role::User,
             };
-            chain.push(Message::text(role, content));
+            let text = if actor == "human" {
+                tofu_tasks_handlers::conv_message_builder::format_reply_quotes(
+                    projection.expect("nonempty content has a projection"), content,
+                )
+            } else {
+                content.to_owned()
+            };
+            chain.push(Message::text(role, text));
         }
         cursor = parent
             .get("parentTurnId")

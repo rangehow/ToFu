@@ -1256,6 +1256,10 @@ fn resume_ctx_rebound_projection(previous: &Obj, input_update: &Value) -> OpResu
     Ok(next)
 }
 
+fn valid_reply_quotes(value: &Value) -> bool {
+    value.as_array().is_some_and(|quotes| quotes.iter().all(Value::is_string))
+}
+
 fn apply_attended_input_edit(previous: &Obj, input_update: &Value) -> OpResult<Obj> {
     let update = input_update.as_object().expect("validated attended input update");
     let mut next = if let Some(context) = update.get("contextSnapshot") {
@@ -1268,6 +1272,9 @@ fn apply_attended_input_edit(previous: &Obj, input_update: &Value) -> OpResult<O
     } else {
         previous.clone()
     };
+    if let Some(quotes) = update.get("replyQuotes") {
+        next.insert("replyQuotes".into(), quotes.clone());
+    }
     if previous.get("content") == update.get("content") {
         return Ok(next);
     }
@@ -1541,7 +1548,8 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         if !update.is_null() {
             let valid = update.as_object().is_some_and(|fields| {
                 if regenerate {
-                    fields.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot"))
+                    fields.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes"))
+                        && fields.get("replyQuotes").is_none_or(valid_reply_quotes)
                         && update["content"].as_str().is_some_and(|text| !text.trim().is_empty())
                         && fields.get("contextSnapshot").is_none_or(|context| {
                             context.is_null() || context.get("snapshot").is_some_and(Value::is_object)

@@ -780,9 +780,10 @@ pub fn plan_text_role_chain(
 pub fn plan_text_role_chain_with_tools(
     definition: &Value,
     input: &str,
+    admit_branch: bool,
     authorize_tools: impl Fn(&Value) -> bool,
 ) -> Result<TextRoleChain, ControlFlowRunError> {
-    plan_text_roles(definition, input, false, authorize_tools)
+    plan_text_roles(definition, input, admit_branch, authorize_tools)
 }
 
 fn plan_text_roles(

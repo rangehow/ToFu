@@ -9,8 +9,21 @@ pub const TASK_PREFIX: &str = "orchestration-role-step:";
 pub const JOB_KIND: &str = "orchestration-text-role-chain";
 pub const FIRST_EDGE_JOB_KIND: &str = "orchestration-first-edge-role-chain";
 pub const CHECKLIST_JOB_KIND: &str = "orchestration-checklist-role-chain";
+pub const FIRST_EDGE_CHECKLIST_JOB_KIND: &str = "orchestration-first-edge-checklist-role-chain";
 pub const JOB_CONTRACT: &str = "tofu.orchestration-text-role-job/v2";
 pub const CHECKLIST_TOOL: &str = "todo_write";
+
+pub fn is_role_chain_job_kind(kind: &str) -> bool {
+    kind == JOB_KIND || is_first_edge_job_kind(kind) || is_checklist_job_kind(kind)
+}
+
+pub fn is_first_edge_job_kind(kind: &str) -> bool {
+    matches!(kind, FIRST_EDGE_JOB_KIND | FIRST_EDGE_CHECKLIST_JOB_KIND)
+}
+
+pub fn is_checklist_job_kind(kind: &str) -> bool {
+    matches!(kind, CHECKLIST_JOB_KIND | FIRST_EDGE_CHECKLIST_JOB_KIND)
+}
 
 pub fn permits_checklist_tools(tools: &Value) -> bool {
     tools
@@ -66,11 +79,12 @@ impl Cursor {
     }
 
     pub fn with_checklist(definition: &Map<String, Value>) -> Option<Self> {
-        let cursor = selected_roles(definition, false, true)?;
-        let has_tool = definition["nodes"].as_array()?.iter().any(|node| {
-            node["type"] == "role" && node["params"]["tools"] == json!([CHECKLIST_TOOL])
-        });
-        (!cursor.node_ids.is_empty() && has_tool).then_some(cursor)
+        selected_roles(definition, false, true)
+    }
+
+    pub fn first_edge_with_checklist(definition: &Map<String, Value>) -> Option<Self> {
+        let cursor = selected_roles(definition, true, true)?;
+        (!cursor.branch_picks.is_empty()).then_some(cursor)
     }
 
     pub fn uses_checklist(&self) -> bool {
@@ -78,12 +92,11 @@ impl Cursor {
     }
 
     pub fn job_kind(&self) -> &'static str {
-        if self.checklist {
-            CHECKLIST_JOB_KIND
-        } else if self.branch_picks.is_empty() {
-            JOB_KIND
-        } else {
-            FIRST_EDGE_JOB_KIND
+        match (self.checklist, self.branch_picks.is_empty()) {
+            (false, true) => JOB_KIND,
+            (false, false) => FIRST_EDGE_JOB_KIND,
+            (true, true) => CHECKLIST_JOB_KIND,
+            (true, false) => FIRST_EDGE_CHECKLIST_JOB_KIND,
         }
     }
 
@@ -193,6 +206,7 @@ fn selected_roles(
         entered: false,
     };
     let mut seen = HashSet::new();
+    let mut has_checklist_tool = false;
     for index in 0..nodes.len() {
         if !seen.insert(id) {
             return None;
@@ -207,6 +221,9 @@ fn selected_roles(
                 if authorized_role_model(node, checklist).is_some() && outgoing.len() == 1 =>
             {
                 result.node_ids.push(id.to_owned());
+                has_checklist_tool |= node["params"]["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty());
             }
             (Some("control"), Some("branch"))
                 if allow_branch
@@ -226,7 +243,7 @@ fn selected_roles(
             (Some("control"), Some("stop"))
                 if outgoing.is_empty() && (allow_branch || index + 1 == nodes.len()) =>
             {
-                return Some(result);
+                return (!checklist || has_checklist_tool).then_some(result);
             }
             _ => return None,
         }
@@ -269,5 +286,38 @@ pub fn step_completion_status(checkpoint_status: &Value) -> Option<&'static str>
         "aborted" => Some("cancelled"),
         "error" => Some("failed"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_edge_checklist_grant_only_uses_roles_on_the_selected_path() {
+        let mut definition = json!({
+            "nodes":[
+                {"id":"start","type":"control","kind":"start"},
+                {"id":"branch","type":"control","kind":"branch"},
+                {"id":"checklist","type":"role","params":{"tools":["todo_write"],"model_override":"gpt-4.1"}},
+                {"id":"plain","type":"role","params":{"tools":[],"model_override":"gpt-4.1"}},
+                {"id":"stop","type":"control","kind":"stop"}
+            ],
+            "edges":[{"from":"start","to":"branch"},{"from":"branch","to":"checklist"},
+                {"from":"branch","to":"plain"},{"from":"checklist","to":"stop"},{"from":"plain","to":"stop"}]
+        });
+        let cursor = Cursor::first_edge_with_checklist(definition.as_object().unwrap()).unwrap();
+        assert_eq!(cursor.job_kind(), FIRST_EDGE_CHECKLIST_JOB_KIND);
+        assert_eq!(cursor.node_id(), Some("checklist"));
+        assert_eq!(cursor.branch_events(0).count(), 1);
+        let restored: Cursor = serde_json::from_value(json!(cursor)).unwrap();
+        assert!(restored.matches_definition(definition.as_object().unwrap()));
+
+        definition["edges"].as_array_mut().unwrap().swap(1, 2);
+        assert!(Cursor::first_edge_with_checklist(definition.as_object().unwrap()).is_none());
+        assert!(!restored.matches_definition(definition.as_object().unwrap()));
+        let plain = Cursor::first_edge(definition.as_object().unwrap()).unwrap();
+        assert_eq!(plain.job_kind(), FIRST_EDGE_JOB_KIND);
+        assert_eq!(plain.node_id(), Some("plain"));
     }
 }

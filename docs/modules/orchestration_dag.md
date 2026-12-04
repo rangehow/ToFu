@@ -154,15 +154,16 @@ unselected path. A multi-exit classifier branch still needs the model-router
 execution path.
 
 The same durable task route accepts an explicitly allowed `todo_write` in a
-linear role graph on TofuDB and SQLite. A role keeps its checklist in the
+linear or first-edge role graph on TofuDB and SQLite. A role keeps its checklist in the
 existing production tool host for that Session. The Session publishes the tool
 intent before entry and records the returned tool result in the fenced task
 journal. Public graph replay includes the corresponding tool events. A
 successor model round reads that result through the ordinary tool transcript.
-If the worker exits after entry, its replacement settles the interrupted role
-from durable evidence without running the tool again. Other tools and
-branching graphs with tools still require their own admission and recovery
-support.
+For first-edge graphs, the branch choice and the selected successor's checkpoint
+commit under the same role handoff. The checklist grant comes from the selected
+path. If the worker exits after entry, its replacement settles the interrupted
+role from durable evidence without running the tool again. Other tools and
+classifier branches still require their own admission and recovery support.
 
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 

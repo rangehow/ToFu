@@ -44,6 +44,7 @@ pub(super) async fn start(
     }
     let execution = routes.task_execution()?.clone();
     let version = match &plan {
+        RolePlan::Checklist(chain) if chain.has_branches() => 5,
         RolePlan::Checklist(_) => 4,
         RolePlan::Single(_) => 1,
         RolePlan::Chain(chain) if chain.has_branches() => 3,
@@ -51,6 +52,7 @@ pub(super) async fn start(
     };
     if !tokio::task::spawn_blocking(move || {
         match version {
+            5 => execution.supports_durable_orchestration_first_edge_checklist(owner),
             4 => execution.supports_durable_orchestration_checklist_role(owner),
             3 => execution.supports_durable_orchestration_first_edge_branch(owner),
             2 => execution.supports_durable_orchestration_role_chain(owner),

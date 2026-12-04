@@ -597,3 +597,34 @@ fn dispatchable_index_and_recovery_settlement_commit_atomically_under_io_faults(
         );
     }
 }
+
+#[test]
+fn atomic_human_turn_birth_preserves_the_authenticated_worker_principal() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let auth = json!({"kind":"user","subject_id":"account:browser","owner_user_id":11,"tenant_id":"7","scopes":[]});
+    let request_body = json!({
+        "conversation_id":"authenticated-chat", "user_id":11, "command_id":"browser-send",
+        "input_projection":{"content":"A real user message"}, "conversation_defaults":{"allowCreate":true},
+        "config":{"model":"fixture","_conversationExecutionIdentity":{"version":1,"attended":true,"principal":auth}},
+        "dispatch_mode":"conversation_executor", "dispatch_worker":true, "dispatch_principal":auth,
+        "require_new_conversation": true,
+    });
+    let mut mismatched = request_body.clone();
+    mismatched["dispatch_principal"]["tenant_id"] = json!("22");
+    mismatched["config"]["_conversationExecutionIdentity"]["principal"]["tenant_id"] = json!("22");
+    assert!(execute(&mut database, &request("turn.create_pair",11,mismatched,Some("foreign-tenant")),1000).is_err());
+    let accepted = execute(&mut database,&request("turn.create_pair",11,request_body.clone(),Some("browser-ok")),1001).unwrap();
+    let replay = execute(&mut database,&request("turn.create_pair",11,request_body.clone(),Some("browser-retry")),1002).unwrap();
+    assert_eq!(replay["attempt"]["attemptId"], accepted["attempt"]["attemptId"]);
+    assert_eq!(replay["idempotentReplay"], true);
+    let task = &accepted["attempt"]["taskId"];
+    assert!(task.as_str().is_some_and(|task| task.starts_with("conversation-attempt:")));
+    let job = execute(&mut database,&request("worker_job.get",11,json!({"user_id":11,"task_id":task}),None),1003).unwrap();
+    assert_eq!(job["payload"]["principal"], auth);
+    let mut raced = request_body;
+    raced["command_id"] = json!("competing-browser-send");
+    let rejection = execute(&mut database, &request("turn.create_pair", 11, raced,
+        Some("competing-browser-send")), 1004).unwrap_err();
+    assert!(rejection.to_string().contains("turn_lane_advanced"), "{rejection}");
+}

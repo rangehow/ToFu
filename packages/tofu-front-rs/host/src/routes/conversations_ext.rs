@@ -30,6 +30,7 @@ use std::collections::{HashMap, HashSet};
 const PENDING_RESUME_MAX_ITEMS: usize = 50;
 
 mod stop;
+mod turn_submit;
 
 enum ConvExtRoute {
     PendingResumeGet,
@@ -173,6 +174,7 @@ pub(crate) async fn handle(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     let route = match_route(method, path)?;
+    let request_started_at_ms = now_millis();
     match route {
         ConvExtRoute::PendingResumeGet => {
             let owner =
@@ -491,29 +493,11 @@ pub(crate) async fn handle(
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
             };
-            let has_cmd = parsed
-                .get("commandId")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            let has_cfg = parsed.get("config").is_some_and(Value::is_object);
-            if !has_cmd || !has_cfg {
-                return Some(v4_bad_request(
-                    method,
-                    "CreateTurnRequest contract violation: $.commandId and $.config are required",
-                    path,
-                    request_id,
-                ));
-            }
-            match load_conversation_meta(routes, owner, &conv_id, false).await {
-                Ok(None) => Some(v4_not_found(
-                    method,
-                    "Conversation not found",
-                    path,
-                    request_id,
-                )),
-                Ok(Some(_)) => None,
-                Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
-            }
+            let Some(principal) = principal else {
+                return Some(v4_unauthorized(method, path, request_id));
+            };
+            Some(turn_submit::submit(routes, method, path, request_id, principal, owner,
+                &conv_id, parsed, request_started_at_ms).await)
         }
         ConvExtRoute::AttemptCreate { conv_id, turn_id } => {
             let owner = match require_scope_opt(method, path, principal, "chat", request_id) {

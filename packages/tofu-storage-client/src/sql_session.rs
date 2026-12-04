@@ -82,6 +82,7 @@ impl SessionConnector for SqlConnector {
             token: self.token.clone(),
             owner: self.owner,
             reusable: false,
+            worker_owner_scope: false,
         };
         session.set_timeout(timeout)?;
         let _binding = cancellation
@@ -109,6 +110,7 @@ impl SessionConnector for SqlConnector {
                 "SQL Sidecar backend does not match connection document".into(),
             ));
         }
+        session.worker_owner_scope = health["ownerScopedWorkerClaims"] == 1;
         Ok(Box::new(session))
     }
 }
@@ -118,6 +120,7 @@ struct SqlSession {
     token: Arc<str>,
     owner: u64,
     reusable: bool,
+    worker_owner_scope: bool,
 }
 
 fn refusal(code: &str, message: &'static str) -> WireResponse {
@@ -131,8 +134,24 @@ fn refusal(code: &str, message: &'static str) -> WireResponse {
     }
 }
 
-fn supported_kind(operation: &str) -> Option<&'static str> {
+fn supported_kind(operation: &str, worker_owner_scope: bool) -> Option<&'static str> {
     match operation {
+        "worker_job.active.list" | "worker_job.claim_horizon" | "worker_job.claim_state"
+            if worker_owner_scope =>
+        {
+            Some("query")
+        }
+        "worker_job.enqueue"
+        | "worker_job.claim_next"
+        | "worker_job.defer"
+        | "worker_job.heartbeat"
+        | "worker_job.request_cancel"
+        | "worker_job.complete"
+        | "turn.attempt.start"
+            if worker_owner_scope =>
+        {
+            Some("command")
+        }
         "system.health" => Some("health"),
         "system.metrics" => Some("metrics"),
         "system.schema_version"
@@ -220,7 +239,7 @@ impl SessionTransport for SqlSession {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
-        let Some(kind) = supported_kind(operation) else {
+        let Some(kind) = supported_kind(operation, self.worker_owner_scope) else {
             return Ok(refusal(
                 "database_unsupported",
                 "SQL Sidecar operation has no verified owner-scoped transport",
@@ -244,6 +263,10 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
+        if operation == "worker_job.claim_next" {
+            // A lost response must replay this claim, never consume another job.
+            body.insert("retain_claim".into(), Value::Bool(true));
+        }
         if matches!(operation, "credential.exists" | "credential.touch") {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
@@ -296,13 +319,20 @@ impl SessionTransport for SqlSession {
                 status: 0,
                 payload: Vec::new(),
                 payload_value: Some({
-                    let value = &response["result"];
+                    let mut value = response["result"].clone();
+                    // The SQL authority can stage these consultations. Public
+                    // admission also needs a verified resident worker path.
+                    if operation == "system.schema_version" {
+                        if let Some(schema) = value.as_object_mut() {
+                            schema.remove("projectConsultationDispatch");
+                        }
+                    }
                     if operation == "credential.validate"
                         && value["owner_user_id"].as_u64() != Some(self.owner)
                     {
                         Value::Null
                     } else {
-                        value.clone()
+                        value
                     }
                 }),
                 error_code: None,
@@ -356,5 +386,23 @@ impl SessionTransport for SqlSession {
 
     fn close(&mut self) {
         let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_sql_sidecars_do_not_receive_owner_dependent_claims() {
+        assert_eq!(supported_kind("worker_job.claim_next", false), None);
+        assert_eq!(supported_kind("worker_job.claim_horizon", false), None);
+        assert_eq!(supported_kind("worker_job.complete", false), None);
+        assert_eq!(supported_kind("turn.attempt.start", false), None);
+        assert_eq!(
+            supported_kind("worker_job.claim_next", true),
+            Some("command")
+        );
+        assert_eq!(supported_kind("worker_job.get", false), Some("query"));
     }
 }

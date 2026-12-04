@@ -326,6 +326,27 @@ fn project_unlinked_goal_view(goal: &Map<String, Value>) -> Value {
     })
 }
 
+async fn project_ordinary_goal_edit(
+    routes: &NativeRoutes,
+    owner: i64,
+    principal: Option<&AuthContext>,
+    goal: &Map<String, Value>,
+) -> Value {
+    if !goal_is_linked(goal) {
+        return project_unlinked_goal_view(goal);
+    }
+    let active = routes
+        .myday_decompositions
+        .active_goals(owner, &crate::routes::tenant_id_str(principal));
+    let decomposing = goal
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| active.contains(id));
+    let store = routes.route_store();
+    let running = evidence::busy(store, owner).await.ok();
+    evidence::project_goal(store, owner, goal, running.as_deref(), decomposing).await
+}
+
 #[derive(Clone)]
 enum GoalError {
     NotFound,
@@ -713,7 +734,7 @@ async fn handle_update_goal(
         }
     };
 
-    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, false, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
         let mut changed = false;
         if let Some(ref new_text) = text_opt {
             if goal.get("text").and_then(Value::as_str) != Some(new_text.as_str()) {
@@ -742,7 +763,7 @@ async fn handle_update_goal(
         Ok(g) => g,
         Err(err) => return err.into_opt_response(method, path, request_id),
     };
-    let view = project_unlinked_goal_view(&updated);
+    let view = project_ordinary_goal_edit(routes, owner_id, principal, &updated).await;
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -795,7 +816,7 @@ async fn handle_add_item(
     };
     let item_id = format!("i-{suffix}");
 
-    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, false, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
         let items = goal
             .entry("items".to_owned())
             .or_insert_with(|| Value::Array(Vec::new()))
@@ -815,7 +836,7 @@ async fn handle_add_item(
         Ok(g) => g,
         Err(err) => return err.into_opt_response(method, path, request_id),
     };
-    let view = project_unlinked_goal_view(&updated);
+    let view = project_ordinary_goal_edit(routes, owner_id, principal, &updated).await;
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -930,7 +951,7 @@ async fn handle_update_item(
         return Some(v4_json_response(method, StatusCode::OK, &json!({"goal":view}), request_id));
     }
 
-    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, false, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
         let items = goal
             .get_mut("items")
             .and_then(Value::as_array_mut)
@@ -1021,7 +1042,7 @@ async fn handle_update_item(
         Ok(g) => g,
         Err(err) => return err.into_opt_response(method, path, request_id),
     };
-    let view = project_unlinked_goal_view(&updated);
+    let view = project_ordinary_goal_edit(routes, owner_id, principal, &updated).await;
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -1083,7 +1104,7 @@ async fn handle_remove_item(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, false, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
         let items = goal
             .get_mut("items")
             .and_then(Value::as_array_mut)
@@ -1120,7 +1141,7 @@ async fn handle_remove_item(
         Ok(g) => g,
         Err(err) => return err.into_opt_response(method, path, request_id),
     };
-    let view = project_unlinked_goal_view(&updated);
+    let view = project_ordinary_goal_edit(routes, owner_id, principal, &updated).await;
     Some(v4_json_response(
         method,
         StatusCode::OK,

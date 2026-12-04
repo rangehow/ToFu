@@ -3470,11 +3470,14 @@ async fn handle_desktop_node_confirm(
     let predecessor = orig_rec.get("predecessor").and_then(Value::as_str)
         .filter(|id| !id.is_empty());
     if let Some(predecessor) = predecessor {
+        let unavailable = || Some(v4_not_found(
+            method, "This confirmation requires a current online predecessor.", path, request_id,
+        ));
         let Some(credential) = orig_rec.get("predecessorCredentialId").and_then(Value::as_str) else {
-            return None;
+            return unavailable();
         };
         if orig_rec.get("state").and_then(Value::as_str) != Some("pending") {
-            return None;
+            return unavailable();
         }
         let previous = match read_node_row(routes, owner, predecessor).await {
             Ok(previous) => previous,
@@ -3484,14 +3487,14 @@ async fn handle_desktop_node_confirm(
             record.get("state").and_then(Value::as_str) == Some("active")
                 && record.get("credentialId").and_then(Value::as_str) == Some(credential)
         }) {
-            return None;
+            return unavailable();
         }
         let binding = dispatch::CommandBinding::new(owner, &tenant_id_str(principal), predecessor, credential);
         // A live predecessor stays registered alongside the confirmed node.
         if routes.desktop_commands.engine.online_connection(
             &binding.agent_key, &binding.owner_scope, now_seconds(),
         ).is_null() {
-            return None;
+            return unavailable();
         }
     }
 

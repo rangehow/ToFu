@@ -93,41 +93,40 @@ canonical implementation; drift from it is caught by a guard test (§5).
 
 | # | Layer | Canonical implementation | Guard |
 |---|-------|--------------------------|-------|
-| 1 | Frontend endpoint seam | typed domain clients in `frontend/src/api/` and `window.Api` in retained `frontend/src/runtime/sections/api.js` | `tests/frontend/test_frontend_api_contract.py` |
-| 2 | Transport + correlation | `frontend/src/api/transport.ts`; it mints `X-Request-ID`, which `server.py::_assign_req_id_and_log` honours and echoes | `tests/frontend/test_frontend_api_transport_vite.py` + server request-log |
-| 3 | Request parsing | `lib/request_parser.py` (`parse_body` / `require_str` / `optional_int` / …; raises `BadRequest`, the one typed client fault owned by `lib/error_envelope` → auto-400) | `tests/diagnostics/test_request_parser.py` |
-| 4 | Response envelope | `lib/api_response.py` (`api_ok` / `api_error` / `api_not_found` / …, `sse_response`) | `tests/api/test_api_contract_drift.py` + `tests/api/test_api_response.py` |
-| 5 | Framework error boundary | `server.py` `@app.errorhandler(404/413/405/500/Exception)` — API paths always get the JSON envelope, never an HTML error page | `tests/api/test_api_response.py` |
+| 1 | Frontend endpoint seam | Typed domain clients in `frontend/src/api/` and the retained browser API facade | `npm run check:api-contract` |
+| 2 | Transport and correlation | `frontend/src/api/transport.ts` and the Rust front host request ID boundary | Browser transport and Rust HTTP integration tests |
+| 3 | Authorization and request parsing | `storage_auth.rs` and the native route parsers in `packages/tofu-front-rs/host` | Native authorization and route suites |
+| 4 | Response envelopes and streams | Native route response helpers and `conversation_sse.rs` | Rust HTTP, SSE and wire fixtures |
+| 5 | Composition | `packages/tofu-server` mounts authentication, routing, storage and resident execution | `make test-server` |
 
 The route/verb guard inventories retained and typed JS/TypeScript with
 `scripts/frontend_api_inventory.mjs`: aliases, bound HTTP forwarders, path
-helpers, concatenations and generated catalogues. It matches production
-registration through Werkzeug without storage or workers. Invalid syntax,
+helpers, concatenations and generated catalogues. It matches the declared
+methods and paths in the generated endpoint index. Invalid syntax,
 missing/retired paths and wrong methods fail. New and uncommitted clients are
 included; deleted and composed sources are excluded. Caller/server-owned whole
 URLs are `deferred`; pure transport `forwarders` are reported separately.
 Neither is static coverage: their owners need behavioral checks. Inspect the
 read-only JSON with `node scripts/frontend_api_inventory.mjs`.
 
-`GET /api/openapi.json` describes the actual mount: release-envelope projection,
-canonical bootstrap DTOs, native generated schemas and WebSocket upgrades.
-Construction failures return a typed error rather than an empty catalog.
+`GET /api/openapi.json` and `GET /api/openapi.yaml` serialize the same
+published OpenAPI document from the contract embedded in the Rust front
+host. The first request initializes both cached formats. The public
+document carries the schemas, security and operation metadata used by
+clients. A construction failure returns HTTP 500 with a JSON error.
 
 `contracts/api_v1.yaml` (OpenAPI 3.1) is the machine-readable authority for the
-whole first-party HTTP/WebSocket surface: every published operation exactly as
-`GET /api/openapi.json` serves it, plus an `x-tofu-route` record (framework
+whole first-party HTTP/WebSocket surface: each published operation plus its
+`x-tofu-route` record (framework
 rule, transport, owner module, handler, scope/public/required-scope metadata),
 and `x-tofu-unpublished-routes` for registered routes outside the published
 document (static assets, documentation UI, the spec itself). Its `/v1` is the
-contract-document version, not the API major. Change it first, then the route:
-`python3 scripts/gen_api_v1_contract.py` fails, printing the fragment
-the code implies, when a route, method, record or operation exists on one side
-only. `make contracts` (`tofu-xtask contracts`, `packages/tofu-xtask`) derives `contracts/api_endpoint_index_v1.json` (every registered
-operation, its source owner and declared metadata; unknown authorization
-metadata remains unknown) and the Rust types in
-`packages/tofu-contracts/src/generated_api_v1.rs`.
-`python3 scripts/gen_api_endpoint_index.py --check` checks that projection
-against route assembly.
+contract-document version. Change the contract and the owning Rust route
+together. `make contracts` derives `contracts/api_endpoint_index_v1.json`
+and the Rust wire and authorization types in
+`packages/tofu-contracts/src/generated_api_v1.rs`. `make contracts-check`
+checks those generated artifacts. The front-host endpoint audit exercises
+native registration against the index.
 
 **No layer may be bypassed.** A raw `fetch('/api/...')` outside the typed
 transport, a hand-rolled `request.get_json()` dig, or a bare `return jsonify({...})` in a

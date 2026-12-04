@@ -1568,6 +1568,22 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
         assert_eq!(st, 200, "public non-v4 {m} {p} failed");
     }
 
+    let (_, _, json_body) = send_http_raw(addr, "GET", "/api/openapi.json", &[], b"").await;
+    let (_, _, yaml_body) = send_http_raw(addr, "GET", "/api/openapi.yaml", &[], b"").await;
+    let json: Value = serde_json::from_slice(&json_body).unwrap();
+    let yaml: Value = serde_yaml::from_slice(&yaml_body).unwrap();
+    assert!(json["components"]["schemas"]["Problem"].is_object());
+    let published = &json["paths"]["/api/v4/conversations/{conversationId}/sync"]["get"];
+    assert!(published["parameters"].is_array());
+    assert!(published["x-tofu-route"].is_null());
+    assert!(json["x-tofu-unpublished-routes"].is_null());
+    assert!(json == yaml, "published JSON and YAML differ");
+    let (head_status, head_headers, head_body) =
+        send_http_raw(addr, "HEAD", "/api/openapi.json", &[], b"").await;
+    assert_eq!(head_status, 200);
+    assert_eq!(head_headers["content-length"], json_body.len().to_string());
+    assert!(head_body.is_empty());
+
     let (st_m, _, m_body) =
         send_http_raw(addr, "GET", "/metrics", &[("Authorization", &auth)], b"").await;
     assert_eq!(st_m, 200);

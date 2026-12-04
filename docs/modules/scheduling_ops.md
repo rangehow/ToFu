@@ -665,8 +665,13 @@ he checks items off himself.
   request is bound to the bearer admitted for that flight. An enabled local
   shared reference in a personal deployment can use the file-backed CLI
   login from the service's Codex home. The reference, its owner and tenant,
-  and the CLI account must agree before sending. Desktop references, file
-  token refresh and file mutation on 401 require separate lifecycle integration.
+  and the CLI account must agree before sending. Expired service-owned file
+  logins with a refresh token use the existing token-store refresh lock.
+  Concurrent callers reuse the persisted refresh result. Before writeback the
+  route checks that the original record still exists and has not changed.
+  Terminal exchange rejection clears only that generation's refresh token.
+  Desktop references, CLI-managed refresh and file mutation on inference
+  HTTP 401 require separate lifecycle integration.
   The route returns a rate-limit error if the
   provider declines the optional call. Failed calls and incomplete Responses
   preserve the goal record. A concurrent item edit is retained by

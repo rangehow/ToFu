@@ -160,8 +160,10 @@ pub(crate) fn harvest(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
     task: &str,
+    claim: &worker_job::PublicationClaim,
     now_ms: u64,
 ) -> io::Result<Vec<u8>> {
+    worker_job::require_research_harvest_claim(database, tx, task, claim)?;
     let owner = tx.owner_user_id();
     let key = format!("{owner}:{task}");
     let (mut run, version) = research_action_record(database, tx, RUNS, &key)?
@@ -178,12 +180,6 @@ pub(crate) fn harvest(
             return Err(conflict("The Research harvest frontier changed"));
         }
         return serde_json::to_vec(&json!({"harvested":completed})).map_err(io::Error::other);
-    }
-    let job = worker_job::get(database, tx, &birth::job_id(owner, task), owner)?
-        .ok_or_else(|| conflict("The Research harvest job disappeared"))?;
-    let job: Value = serde_json::from_slice(&job).map_err(io::Error::other)?;
-    if job["status"] != "running" || job["taskKind"] != HARVEST_JOB {
-        return Err(conflict("The Research harvest job is not running"));
     }
     let index_key = birth::index_key(owner, task, &run)
         .ok_or_else(|| invalid_data("The Research timestamp is invalid"))?;

@@ -2,7 +2,7 @@
 
 use super::{load_record_value, now_ms, record_put_owned};
 use crate::error::{fail, OpResult};
-use crate::ops::worker_jobs::{worker_job_enqueue_owned, worker_job_get};
+use crate::ops::worker_jobs::{claimed_job, worker_job_enqueue_owned, worker_job_get};
 use crate::params;
 use crate::payload::{integer, required_text_512, Payload};
 use crate::session::Session;
@@ -111,6 +111,14 @@ pub(super) fn transition(session: &Session<'_>, payload: &Payload) -> OpResult<V
         let queued = worker_job_enqueue_owned(session, enqueue.as_object().expect("Research enqueue"))?;
         return Ok(json!({"task_id":task,"job":queued["job"],"deduped":false}));
     }
+    let proof = payload.get("worker_claim").unwrap_or(&Value::Null);
+    let job = claimed_job(session, &id, owner as i64, proof)?;
+    if job["taskKind"] != HARVEST_JOB
+        || job["payload"]["researchTaskId"] != task
+        || job["cancelRequestedAtMs"] != 0
+    {
+        return rejected("Worker claim cannot publish this Research harvest");
+    }
     let Some((mut run, version)) = existing else { return rejected("The Research run disappeared") };
     let Some(request) = serde_json::from_value::<BirthRequest>(run["checkpoint"][PLAN]["admission"].clone())
         .ok()
@@ -124,10 +132,6 @@ pub(super) fn transition(session: &Session<'_>, payload: &Payload) -> OpResult<V
             return rejected("The Research harvest frontier changed");
         }
         return Ok(json!({"harvested":completed}));
-    }
-    let job = get_job()?;
-    if job["status"] != "running" || job["taskKind"] != HARVEST_JOB {
-        return rejected("The Research harvest job is not running");
     }
     let Some(index_key) = birth::index_key(owner, task, &run) else {
         return rejected("The Research timestamp is invalid");

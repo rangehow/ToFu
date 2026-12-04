@@ -1,4 +1,4 @@
-//! The resident's coalesced, owner-scoped GitHub outbox worker.
+//! The resident's owner-scoped, serial GitHub inbox and outbox worker.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use tofu_channels_router::channels::github_inbox::GitHubInbox;
 use tofu_channels_router::channels::github_sender::{
     GitHubOutbound, GitHubOutbox, GitHubRequest, GitHubRequestError, GitHubResponse, GitHubToken,
     GitHubVault,
@@ -35,6 +36,25 @@ fn deferred(retry_after_ms: Option<i64>) -> GitHubRequestError {
 
 impl GitHubOutbound for Outbound {
     fn request(&self, request: GitHubRequest<'_>) -> Result<GitHubResponse, GitHubRequestError> {
+        self.exchange(request, None, false)
+    }
+
+    fn get_conditional(
+        &self,
+        request: GitHubRequest<'_>,
+        condition: Option<(&str, &str)>,
+    ) -> Result<GitHubResponse, GitHubRequestError> {
+        self.exchange(request, condition, true)
+    }
+}
+
+impl Outbound {
+    fn exchange(
+        &self,
+        request: GitHubRequest<'_>,
+        condition: Option<(&str, &str)>,
+        polling: bool,
+    ) -> Result<GitHubResponse, GitHubRequestError> {
         if self.stop.is_cancelled() {
             return Err(deferred(None));
         }
@@ -47,6 +67,19 @@ impl GitHubOutbound for Outbound {
                     let request_builder = match request.body {
                         Some(body) => client.post(url).json(body),
                         None => client.get(url),
+                    };
+                    let request_builder = match condition {
+                        Some((name, value)) if !value.is_empty() => {
+                            request_builder.header(name, value)
+                        }
+                        _ => request_builder,
+                    };
+                    let request_builder = if polling {
+                        request_builder.timeout(Duration::from_millis(
+                            tofu_channels_router::channels::github::account_probe_request_timeout_ms(),
+                        ))
+                    } else {
+                        request_builder
                     };
                     request_builder
                         .bearer_auth(token.as_str())
@@ -230,9 +263,10 @@ impl GitHubWorker {
             runtime: Handle::current(),
             stop: stop.clone(),
         });
+        let inbox = Arc::new(GitHubInbox::new(client.clone(), outbound.clone()));
         let outbox = Arc::new(GitHubOutbox::new(client, outbound));
         let wake = Arc::new(Notify::new());
-        let task = tokio::spawn(worker(outbox, Arc::clone(&wake), stop.clone()));
+        let task = tokio::spawn(worker(outbox, inbox, Arc::clone(&wake), stop.clone()));
         wake.notify_one();
         Ok(Self {
             wake,
@@ -254,7 +288,12 @@ impl GitHubWorker {
     }
 }
 
-async fn worker(outbox: Arc<GitHubOutbox>, wake: Arc<Notify>, stop: CancellationToken) {
+async fn worker(
+    outbox: Arc<GitHubOutbox>,
+    inbox: Arc<GitHubInbox>,
+    wake: Arc<Notify>,
+    stop: CancellationToken,
+) {
     let mut retry_at = None;
     loop {
         tokio::select! {
@@ -265,19 +304,22 @@ async fn worker(outbox: Arc<GitHubOutbox>, wake: Arc<Notify>, stop: Cancellation
         }
         let (done, running) = oneshot::channel();
         let outbox = outbox.clone();
+        let inbox = inbox.clone();
         let active = stop.clone();
         let thread = std::thread::Builder::new()
             .name("tofu-github-outbox".into())
             .spawn(move || {
                 let result = outbox.run_pass_while(|| !active.is_cancelled());
-                let _ = done.send(result);
+                let poll = inbox.run_pass(|| !active.is_cancelled());
+                let _ = done.send((result, poll));
             });
         let Ok(thread) = thread else { continue };
         let result = running.await;
         let _ = thread.join();
-        retry_at = match result {
-            Ok(Ok(report)) => report.retry_at_ms,
-            Ok(Err(error)) => error
+        let Ok((result, poll)) = result else { break };
+        let outbox_retry = match result {
+            Ok(report) => report.retry_at_ms,
+            Err(error) => error
                 .retry_after_ms
                 .filter(|delay| *delay > 0)
                 .and_then(|delay| {
@@ -285,8 +327,8 @@ async fn worker(outbox: Arc<GitHubOutbox>, wake: Arc<Notify>, stop: Cancellation
                         .ok()
                         .map(|delay| unix_ms().saturating_add(delay))
                 }),
-            Err(_) => None,
         };
+        retry_at = outbox_retry.into_iter().chain(poll.ok().flatten()).min();
     }
 }
 

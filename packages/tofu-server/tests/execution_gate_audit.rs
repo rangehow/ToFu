@@ -74,6 +74,9 @@ fn audit_indexed_resident_execution_routes() {
         "POST /api/v4/chat/stdin-response",
         "POST /api/v4/chat/interrupt-command/<task_id>",
         "POST /api/v4/chat/background-command/<task_id>",
+        "POST /api/v4/agents/swarm/abort/<task_id>",
+        "POST /api/v4/swarm/abort/<task_id>",
+        "POST /api/v4/swarm/runs/<swarm_id>/agents/<agent_id>/stop",
     ] {
         assert!(admitted.iter().any(|item| item == endpoint), "{endpoint}");
     }

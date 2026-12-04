@@ -2314,6 +2314,21 @@ fn manual_compaction_over_http(
             assert_eq!(turns[0], turns[1], "retried Turn payload must match the original");
         }
     }
+    if sqlite {
+        use sha2::{Digest, Sha256};
+        let key = json!([owner, "", conversation, original["metadata"]["rev"]]);
+        let request_id = format!("manual-compact-{:x}", Sha256::digest(key.to_string()));
+        let altered = json!({
+            "user_id":wallet, "ref_id":request_id, "reserved_micro":19661, "actual_micro":1,
+            "release_id":"altered-compaction-release", "debit_id":"altered-compaction-debit",
+        });
+        let refused = client.command("billing.wallet.settle", altered.as_object(),
+            Some("wrong-compaction-settlement"), None).unwrap_err();
+        assert_eq!(refused.code, "database_conflict");
+        let balance = client.query("billing.wallet.get",
+            json!({"user_id":wallet}).as_object(), None, None).unwrap();
+        assert_eq!(balance["balance_micro"], 50000 - 6840);
+    }
     let current = client
         .query("conversation.get", before.as_object(), None, None)
         .unwrap();

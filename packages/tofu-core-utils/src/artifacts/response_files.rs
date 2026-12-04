@@ -338,7 +338,7 @@ fn verify_zip_and_office(data: &[u8], extension: &str, mime: &str) -> CoreUtilsR
     Ok(())
 }
 
-pub(crate) fn compute_file_info(
+pub fn compute_file_info(
     data: &[u8],
     filename: &str,
 ) -> CoreUtilsResult<(&'static str, Map<String, Value>)> {

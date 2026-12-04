@@ -21,6 +21,7 @@ use serde_json::Value;
 
 use crate::error::{CoreUtilsError, CoreUtilsResult};
 use crate::rpc::RpcState;
+pub use response_files::compute_file_info as response_file_info;
 
 pub const OP_NAMES: &[&str] = &[
     // core

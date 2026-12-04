@@ -1061,6 +1061,15 @@ impl StorageV2Client {
             }
             (None, _) => None,
         };
+        if operation == "artifact.create"
+            && payload.is_some_and(|payload| payload.get("source").and_then(Value::as_str) == Some("response_file"))
+            && payload != redacted.as_ref()
+        {
+            return Err(StorageError::new(
+                "database_forbidden",
+                "Response file contains values requiring credential redaction",
+            ).not_dispatched());
+        }
         self.command_pre_redacted(operation, redacted.as_ref(), command_id, deadline)
     }
 

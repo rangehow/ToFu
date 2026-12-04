@@ -707,31 +707,15 @@ pub async fn run_native(
     config_dir: std::path::PathBuf,
     channel_storage_config: Option<std::path::PathBuf>,
 ) -> std::io::Result<()> {
-    use crate::network::native::{NativeNetworkBinding, NativeNetworkOptions};
-    use tofu_core_lib::network_auth::route_specs::ProxyEnvironment;
+    use crate::network::native::NativeNetworkBinding;
 
-    if owner_id == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "missing native network owner",
-        ));
-    }
-    let mut report_key = [0; 32];
-    getrandom::fill(&mut report_key)
-        .map_err(|_| std::io::Error::other("cannot create native network report key"))?;
     run_with_binding(Some(owner_id), |pipe| {
-        let native = NativeNetworkBinding::new(
-            NativeNetworkOptions {
-                owner_id,
-                config_dir: config_dir.clone(),
-                environment: ProxyEnvironment::capture(),
-                direct_hosts: Vec::new(),
-                report_key,
-                backoff_jitter: native_backoff_jitter,
-            },
+        let native = NativeNetworkBinding::for_process(
+            owner_id,
+            config_dir.clone(),
             tokio::runtime::Handle::current(),
             Some(pipe),
-        );
+        )?;
         let github = channel_storage_config.map(|path| {
             Arc::new(crate::network::github_outbox::GitHubMount::new(
                 owner_id,
@@ -748,13 +732,6 @@ pub async fn run_native(
         })
     })
     .await
-}
-
-#[cfg(feature = "native-network")]
-fn native_backoff_jitter(delay: std::time::Duration) -> std::time::Duration {
-    // The shared network owner jitters circuit backoff by 0.8–1.2.
-    let factor = getrandom::u64().map_or(1.0, |value| 0.8 + 0.4 * (value as f64 / u64::MAX as f64));
-    delay.mul_f64(factor)
 }
 
 async fn run_with_binding(

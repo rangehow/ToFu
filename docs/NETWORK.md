@@ -56,6 +56,9 @@ these owners for authenticated host callbacks `network.route_candidates` and
 report to the admitted origin, route and one-use ticket.
 `tofu_mcp::network::native::NativeNetworkBinding` supplies the Rust reqwest
 probe transport and read-only proxy vault when built with `native-network`.
+A Rust host can initialize it with `NativeNetworkBinding::for_process` using its
+authenticated owner, Settings directory and runtime. The binding captures the
+process proxy environment and creates its own report authentication key.
 The exact request client requires an admitted route, validates the requested
 URL against the route query, and returns redirects to its caller. The
 resident execution host passes its authenticated storage owner and settings
@@ -65,6 +68,13 @@ control pipe, and continues to forward unrelated callbacks over that pipe.
 The resident replies to unbound network callbacks from older binaries with
 a handled error so they cannot silently fall back to direct egress.
 The same child uses the exact transport for the owner's GitHub outbox.
+The opt-in `provider-streaming` adapter exposes the same exact client through
+the Rust provider streaming port. A blocking provider worker receives headers
+and reads SSE incrementally from the owning async runtime. Cancellation drops
+the outstanding network operation, and the provider retry layer preserves the
+outcome of a delivered HTTP error without reopening the POST. Proxy credentials
+come from route admission. The adapter is ready for individual provider owners
+to compose, including operations with their own billing settlement.
 Machine-egress listener registration remains a separate lifecycle operation.
 The callback and transport tests use only loopback TCP.
 Run the Rust test suite with

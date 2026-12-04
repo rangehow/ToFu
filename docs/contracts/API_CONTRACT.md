@@ -1084,8 +1084,13 @@ the Stop fence, and atomically binds the new Attempt to a durable worker job.
 The worker rebuilds the prompt from the original input Turn. An ordinary
 text `inputUpdate` may edit that same submitted Turn when its supplied
 `expectedInputProjectionRevision` still matches. The edit and worker job
-commit together. Regeneration refuses later Turns and inputs shared by another
-lane. Repeated command IDs return the original Attempt.
+commit together. Inputs shared by another lane remain protected. For a settled
+suffix in the same lane, the browser shows the authority's 409 LaterTurnsRefusal
+before asking the owner to discard the listed Turns. The confirmed command sends
+the exact `discardLaterTurnIds` and echoes `laterTurnsReviewRevision` as
+`config.discardLaterTurnsReviewRevision`. A changed revision, a live later Turn,
+or any saved branch view prevents deletion. Repeated command IDs return the
+original Attempt.
 
 ### 2.16 Content-addressed Paper report start
 

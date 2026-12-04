@@ -149,6 +149,10 @@ pub(super) fn recover(job: &Path, owner: u64) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn is_pending(job: &Path) -> io::Result<bool> {
+    folder_exists(&job.join(PENDING))
+}
+
 fn folder_exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(true),

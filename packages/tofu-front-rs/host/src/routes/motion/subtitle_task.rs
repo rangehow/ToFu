@@ -1,14 +1,32 @@
 //! HTTP seam for the native owner of subtitle revision attempts.
 
 use super::*;
-use http::StatusCode;
 use crate::routes::{
     execution::TaskExecutionFailure,
     tasks::{project_bounded_replay_payload, safe_replay_cursor, TASK_REPLAY_FORMAT},
     v4_json_response, v4_problem_with_code,
 };
+use http::StatusCode;
+use std::sync::Arc;
 
 pub const SUBTITLE_TASK_PREFIX: &str = "motion-subtitles-";
+pub const SCENE_TASK_PREFIX: &str = "motion-scene-";
+
+pub enum SceneOperation {
+    Regenerate,
+    Rewrite(String),
+    Restore(u64),
+}
+
+pub struct StartSceneRevision {
+    pub owner: i64,
+    pub tenant: String,
+    pub parent: String,
+    pub scene: String,
+    pub fallback_model: String,
+    pub operation: SceneOperation,
+    pub request_id: String,
+}
 
 pub struct SubtitleTaskReplay {
     pub request_id: String,
@@ -29,6 +47,7 @@ pub trait SubtitleTaskPort: Send + Sync {
         style: &Value,
         request_id: &str,
     ) -> Result<Value, TaskExecutionFailure>;
+    fn start_scene(&self, request: StartSceneRevision) -> Result<Value, TaskExecutionFailure>;
     fn poll(
         &self,
         owner: i64,
@@ -54,7 +73,9 @@ pub(super) fn control(
         "/api/v4/motion/videos/abort/"
     })?;
     let task = percent_decode_segment(raw)?;
-    if !valid_id(&task) || !task.starts_with(SUBTITLE_TASK_PREFIX) {
+    if !valid_id(&task)
+        || !(task.starts_with(SUBTITLE_TASK_PREFIX) || task.starts_with(SCENE_TASK_PREFIX))
+    {
         return None;
     }
     let runtime = routes.motion_subtitle_tasks.as_ref()?;
@@ -67,6 +88,27 @@ pub(super) fn control(
         runtime.abort(owner, &tenant, &task)
     };
     Some(respond(method, path, request_id, result))
+}
+
+pub(super) async fn start_scene(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request: StartSceneRevision,
+) -> Option<Response<BoxBody>> {
+    let runtime = Arc::clone(routes.motion_subtitle_tasks.as_ref()?);
+    let request_id = request.request_id.clone();
+    let result = tokio::task::spawn_blocking(move || runtime.start_scene(request))
+        .await
+        .unwrap_or_else(|_| {
+            Err(TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "motion_worker_unavailable",
+                "Motion worker unavailable",
+                "The motion scene worker did not confirm admission.",
+            ))
+        });
+    Some(respond(method, path, &request_id, result))
 }
 
 fn project(task: &str, requested: i64, replay: SubtitleTaskReplay) -> Value {

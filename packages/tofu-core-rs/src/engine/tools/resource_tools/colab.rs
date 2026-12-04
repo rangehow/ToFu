@@ -471,7 +471,7 @@ pub(in crate::engine::tools) fn execute(
     let workspace = if inputs.is_empty() {
         None
     } else {
-        match transfer_workspace(workspace, config_dir) {
+        match workspace.resolve(config_dir, inputs.iter().map(|input| &input.path), false) {
             Ok(workspace) => Some(workspace),
             Err(error) => return before(error),
         }

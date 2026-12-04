@@ -455,7 +455,7 @@ chunk append was also rejected. A confirmed upload failure settles the run
 before user code, and a new Turn can start a fresh run after the input is fixed.
 
 [Colab runtime API](https://developers.google.com/colab/api/reference/rest),
-[Google web OAuth](https://developers.google.com/identity/protocols/oauth2/web-server)
+[Google web OAuth](https://developers.google.com/identity/protocols/oauth2/web-server),
 [Colab MCP execution](https://developers.google.com/colab/api/reference/mcp/tools_list/execute_code)
 and [Colab runtime file access](https://developers.google.com/colab/api/reference/mcp/tools_list/get_runtime)
 define the provider boundary.

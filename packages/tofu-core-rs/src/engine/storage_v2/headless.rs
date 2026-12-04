@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use tofu_orchestration::runner_policy::project_child_event;
 use tofu_storage_client::StorageV2Client;
 
 use super::WorkerClaim;
@@ -15,7 +16,14 @@ pub struct HeadlessTaskStore {
     client: Arc<StorageV2Client>,
     task_id: String,
     worker_claim: Option<WorkerClaim>,
+    role_progress: Option<RoleProgress>,
     state: Mutex<HeadlessState>,
+}
+
+struct RoleProgress {
+    run_id: String,
+    step: Value,
+    model_route: Value,
 }
 
 struct HeadlessState {
@@ -49,6 +57,7 @@ impl HeadlessTaskStore {
             client,
             task_id: task_id.to_owned(),
             worker_claim: None,
+            role_progress: None,
             state: Mutex::new(HeadlessState {
                 record,
                 version,
@@ -75,6 +84,22 @@ impl HeadlessTaskStore {
             .unwrap_or_else(|error| error.into_inner())
             .next_sequence = next_sequence;
         Ok(self)
+    }
+
+    /// The orchestration authority commits its canonical graph replay together
+    /// with these task events under the accepted resident claim.
+    pub(crate) fn with_role_progress(
+        mut self,
+        run_id: &str,
+        step: &Value,
+        model_route: &Value,
+    ) -> Self {
+        self.role_progress = Some(RoleProgress {
+            run_id: run_id.to_owned(),
+            step: step.clone(),
+            model_route: model_route.clone(),
+        });
+        self
     }
 
     fn event(&self, event: &Value, sequence: u64) -> Value {
@@ -170,7 +195,36 @@ impl DurableStore for HeadlessTaskStore {
             }
             row
         }).collect();
-        let reply = self.command("event.append_batch", &json!({"events": rows}), None)?;
+        let reply = if let Some(role) = &self.role_progress {
+            let claim = self.worker_claim.as_ref().ok_or_else(|| {
+                protocol("Orchestration progress requires the resident worker lease.")
+            })?;
+            let role_name = role.step["role"].as_str().unwrap_or("general");
+            let projected_rows: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let projected = project_child_event(
+                        &row["event"],
+                        &role.step["node_id"],
+                        role_name,
+                        &role.step["emits"],
+                        &role.model_route,
+                    )
+                    .into_iter()
+                    .filter(|item| item["type"] != "step_tool_event")
+                    .collect::<Vec<_>>();
+                    json!({"sequence":row["sequence"],"event":row["event"],"projected":projected})
+                })
+                .collect();
+            self.command("orchestration.event.project", &json!({
+                "user_id":self.client.owner_id(),"run_id":role.run_id,
+                "native_text_role_progress":{
+                    "task_id":self.task_id,"worker_claim":claim.to_json(),"events":projected_rows,
+                },
+            }), None)?
+        } else {
+            self.command("event.append_batch", &json!({"events": rows}), None)?
+        };
         let confirmed = reply["results"].as_array().is_some_and(|items| {
             items.len() == events.len()
                 && items.iter().enumerate().all(|(offset, item)| {

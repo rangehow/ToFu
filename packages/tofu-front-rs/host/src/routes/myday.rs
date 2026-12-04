@@ -7,7 +7,7 @@
 //! - `PATCH` `/api/v4/myday/goals/{goal_id}/items/{item_id}`
 //! - `DELETE` `/api/v4/myday/goals/{goal_id}/items/{item_id}`
 //! - `POST` `/api/v4/myday/goals/{goal_id}/suggestions`
-//! - `DELETE` `/api/v4/myday/goals/{goal_id}/link`
+//! - `POST` / `DELETE` `/api/v4/myday/goals/{goal_id}/link`
 //! - `GET` / `HEAD` `/api/v4/myday/requests`
 //!
 //! - `POST /api/v4/myday/goals/{id}/decompose`
@@ -24,6 +24,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
 pub(super) mod decomposition;
+mod evidence;
 
 const MYDAY_NAMESPACE: &str = "myday.goal.v1";
 const COORDINATION_NAMESPACE: &str = "project.coordination.binding.v1";
@@ -551,10 +552,6 @@ async fn handle_list_goals(
                 );
                 return Some(v4_storage_problem(method, &err, path, request_id, false));
             }
-            if goal_is_linked(val) {
-                // Linked goals need live Worker evidence from Python.
-                return None;
-            }
             goals.push(val.clone());
         }
         if count < LIST_PAGE || last_key.is_empty() || last_key == after_key {
@@ -571,13 +568,16 @@ async fn handle_list_goals(
         (ca, ia).cmp(&(cb, ib))
     });
     let active = routes.myday_decompositions.active_goals(owner_id, &crate::routes::tenant_id_str(principal));
-    let views: Vec<Value> = goals.iter().map(|goal| {
-        let mut view = project_unlinked_goal_view(goal);
-        if goal["id"].as_str().is_some_and(|id| active.contains(id)) {
-            view["decomposing"] = Value::Bool(true);
-        }
-        view
-    }).collect();
+    let busy = if goals.iter().any(goal_is_linked) {
+        evidence::busy(routes.route_store(), owner_id).await.ok()
+    } else {
+        None
+    };
+    let mut views = Vec::with_capacity(goals.len());
+    for goal in &goals {
+        let decomposing = goal["id"].as_str().is_some_and(|id| active.contains(id));
+        views.push(evidence::project_goal(routes.route_store(), owner_id, goal, busy.as_deref(), decomposing).await);
+    }
     Some(v4_conditional_read_response(
         method,
         headers,
@@ -1186,65 +1186,50 @@ async fn handle_link(
         ));
     };
 
-    // Resolve the owner's dispatch rows for this (projectPath, sourceAttemptId).
-    // Empty/non-matching projects fail cleanly with 400 matching `resolve_request`.
-    // Matching rows that require live worker evidence projection fall through to Python.
-    let rows = match load_newest_dispatch_rows(routes.route_store(), owner_id, project_path).await {
-        Ok(r) => r,
-        Err(_) => return None,
+    use tofu_business_domains::myday::{dispatch, MyDayState};
+
+    let cohort = match evidence::cohort(routes.route_store(), owner_id, project_path, source_attempt_id).await {
+        Ok(cohort) => cohort,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    let matched_count = rows
-        .iter()
-        .filter(|row| {
-            let Some(req) = row.get("request").and_then(Value::as_object) else {
-                return false;
-            };
-            let is_coord = req
-                .get("profile")
-                .and_then(Value::as_object)
-                .and_then(|p| p.get("mode"))
-                .and_then(Value::as_str)
-                == Some("coordinator");
-            !is_coord
-                && req
-                    .get("delegation")
-                    .and_then(Value::as_object)
-                    .and_then(|d| d.get("attemptId"))
-                    .and_then(Value::as_str)
-                    == Some(source_attempt_id)
-        })
-        .count();
-    if matched_count == 0 {
-        // If the project has a full page (64 rows), older rows might still match in v2
-        // storage — fall through to Python so we never falsely reject an older cohort.
-        if rows.len() >= DISPATCH_HISTORY_PAGE_ROWS as usize {
-            return None;
+    let resolved = match dispatch(&mut MyDayState, "myday_evidence_resolve_request", &json!({
+        "rows": cohort.rows, "project_path":project_path, "source_attempt_id":source_attempt_id,
+    })) {
+        Ok(value) => value,
+        Err(_) => return Some(v4_bad_request(method, "No Worker of this owner belongs to that request", path, request_id)),
+    };
+    let mut link = resolved["link"].clone();
+    let coordinator = &link["coordinatorId"];
+    if coordinator.as_str().is_none_or(str::is_empty)
+        || cohort.rows.iter().any(|row| &row["request"]["coordinatorId"] != coordinator)
+    {
+        return Some(v4_bad_request(method, "Request lacks one Coordinator", path, request_id));
+    }
+    if resolved["needs_request_text"] == true {
+        let request = json!({ "user_id":owner_id, "conversation_id":coordinator, "turn_id":link["requestTurnId"] });
+        if let Ok(Value::Object(turn)) = routes.query("turn.get", request.as_object().unwrap().clone()).await {
+            let text = authored_text_from_turn(&turn);
+            if !text.is_empty() {
+                link["label"] = json!(request_title(&text));
+            }
         }
-        return Some(v4_bad_request(
-            method,
-            "No Worker of this owner belongs to that request",
-            path,
-            request_id,
-        ));
     }
-    // Check that the goal exists before falling through (404 fast-path for missing goal).
-    let mut g_payload = Map::new();
-    g_payload.insert(
-        "namespace".to_owned(),
-        Value::String(MYDAY_NAMESPACE.to_owned()),
-    );
-    g_payload.insert(
-        "key".to_owned(),
-        Value::String(format!("u{owner_id}/goal/{goal_id}")),
-    );
-    match routes.query("record.get", g_payload).await {
-        Ok(Value::Null) => return Some(v4_not_found(method, "Unknown goal", path, request_id)),
-        Ok(_) => {}
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-    }
-    // A linked goal view includes live Coordinator/Worker evidence projection;
-    // delegate linked projection cleanly to Python.
-    None
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
+        let mutation = dispatch(&mut MyDayState, "myday_goal_mutate_link", &json!({
+            "goal":goal, "link":link, "now_ms":now_millis(),
+        })).map_err(|_| GoalError::BadRequest("Invalid Worker request link".to_owned()))?;
+        if let Value::Object(next) = mutation {
+            *goal = next;
+            return Ok(true);
+        }
+        Ok(false)
+    }).await {
+        Ok(goal) => goal,
+        Err(error) => return error.into_opt_response(method, path, request_id),
+    };
+    let busy = evidence::busy(routes.route_store(), owner_id).await.ok();
+    let view = evidence::project_goal(routes.route_store(), owner_id, &updated, busy.as_deref(), false).await;
+    Some(v4_json_response(method, StatusCode::OK, &json!({"goal":view}), request_id))
 }
 
 async fn handle_unlink(

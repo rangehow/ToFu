@@ -1,0 +1,123 @@
+//! Durable HTTP starts for the native linear orchestration executor.
+
+use super::*;
+use crate::routes::optional_str;
+use tofu_orchestration::contracts::{inspection_response_fields, project_runtime_start};
+use tofu_orchestration::engine_runtime::{execute_control_flow, ControlFlowRunError};
+use tofu_orchestration::graph::project_definition_layout;
+use tofu_orchestration::recovery_runtime::build_begin_events;
+use tofu_orchestration::specs::MAX_RUN_INPUT_LENGTH;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    owner_id: i64,
+    tenant: &str,
+    created_by: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let body = match parse_json_body(body, headers, false, false, None) {
+        Ok(body) => body,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let input = match optional_str(&body, "input", "", Some(MAX_RUN_INPUT_LENGTH)) {
+        Ok(input) => input,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let (definition, source, orch_id) = if let Some(inline) =
+        body.get("definition").filter(|value| value.is_object())
+    {
+        let origin = body
+            .get("originId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        (inline.clone(), "inline".to_owned(), origin)
+    } else if let Some(stored_id) = body
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        let mut boundary = boundary_payload(owner_id, tenant);
+        boundary.insert("orchestration_id".into(), json!(stored_id));
+        match routes.query("orchestration.definition.get", boundary).await {
+            Ok(row) if row["definition"].is_object() => (
+                row["definition"].clone(),
+                format!("stored:{stored_id}"),
+                stored_id.to_owned(),
+            ),
+            Ok(_) => {
+                return v4_bad_request(method, "definition or id is required", path, request_id)
+            }
+            Err(error) => {
+                return crate::routes::v4_storage_problem(method, &error, path, request_id, false)
+            }
+        }
+    } else {
+        return v4_bad_request(method, "definition or id is required", path, request_id);
+    };
+
+    let run = match execute_control_flow(&definition, &input) {
+        Ok(run) => run,
+        Err(ControlFlowRunError::InvalidDefinition(_)) => {
+            return v4_bad_request(method, "Invalid orchestration definition", path, request_id);
+        }
+        Err(ControlFlowRunError::RequiresResidentExecutor) => {
+            return crate::routes::v4_problem(
+                method,
+                StatusCode::NOT_IMPLEMENTED,
+                "execution_operation_unsupported",
+                "Execution operation unsupported",
+                "This orchestration requires the resident graph executor",
+                path,
+                request_id,
+            );
+        }
+    };
+    let run_id = match random_hex(16) {
+        Ok(id) => id,
+        Err(_) => return v4_internal_error(method, "RunServiceError", path, request_id),
+    };
+    let definition = project_definition_layout(&run.definition);
+    let journal = build_begin_events(&definition, &input, &Map::new(), "", false, None);
+    let events = [&journal[0], &journal[1], &run.events[0], &run.events[1]];
+    let mut payload = boundary_payload(owner_id, tenant);
+    payload.extend([
+        ("run_id".into(), json!(run_id)),
+        ("orch_id".into(), json!(orch_id)),
+        ("name".into(), definition["name"].clone()),
+        ("input".into(), json!(input)),
+        ("created_by".into(), json!(created_by)),
+        (
+            "completed_control_flow".into(),
+            json!({
+                "definition": definition,
+                "final": run.result["final"],
+                "events": events,
+            }),
+        ),
+    ]);
+    match routes
+        .command(
+            "orchestration.run.create",
+            payload,
+            Some(format!("orchestration-control:{run_id}")),
+        )
+        .await
+    {
+        Ok(receipt) if receipt["completed_control_flow"] == true => {}
+        Ok(_) => return v4_internal_error(method, "RunServiceError", path, request_id),
+        Err(error) => {
+            return crate::routes::v4_storage_problem(method, &error, path, request_id, false)
+        }
+    }
+    let mut response = inspection_response_fields(&run.inspection, false);
+    response["start"] = project_runtime_start(&run_id, "durable").expect("nonempty durable run ID");
+    response["definitionSource"] = json!(source);
+    v4_json_response(method, StatusCode::CREATED, &response, request_id)
+}

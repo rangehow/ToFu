@@ -476,6 +476,21 @@ impl ApiStoragePort for Wave6MockStore {
             .and_then(Value::as_i64)
             .unwrap_or(0);
         match operation {
+            "orchestration.run.create" => {
+                let run_id = payload["run_id"].as_str().unwrap().to_owned();
+                assert!(_command_id.is_some_and(|id| id.ends_with(&run_id)));
+                assert!(!payload.contains_key("definition"));
+                let completed = &payload["completed_control_flow"];
+                assert_eq!(completed["events"][0]["type"], "execution_journal_start");
+                assert_eq!(completed["events"][1]["type"], "execution_journal_ready");
+                assert_eq!(completed["events"][2]["type"], "flow_start");
+                assert_eq!(completed["events"][3]["type"], "flow_complete");
+                self.orch_runs.lock().unwrap().insert((owner, run_id.clone()), json!({
+                    "id": run_id, "status": "done", "final": completed["final"],
+                    "definition": completed["definition"],
+                }));
+                Ok(json!({"created":true,"completed_control_flow":true}))
+            }
             "timer.cancel" => {
                 assert!(_command_id.is_some_and(|id| id.starts_with("timer.cancel:")));
                 assert!(!payload["now"].as_str().unwrap().is_empty());
@@ -901,6 +916,51 @@ fn default_tokens() -> HashMap<String, AuthContext> {
     );
     m.insert("tofu_chat_only".to_owned(), auth_ctx(1, &["chat"]));
     m
+}
+
+#[tokio::test]
+async fn orchestration_task_runs_linear_control_flow_and_refuses_effects() {
+    let store = Wave6MockStore::new();
+    let dir = unique_scratch_dir("orchestration-control");
+    let host = spawn_host(Arc::clone(&store), AuthMode::Private, default_tokens(), dir).await;
+    let headers = [
+        ("Authorization", "Bearer tofu_user_1"),
+        ("Content-Type", "application/json"),
+    ];
+    let path = "/api/v4/orchestrations/tasks";
+    let input = json!({
+        "definition": {
+            "name":"Control flow",
+            "nodes":[
+                {"id":"start","type":"control","kind":"start"},
+                {"id":"stop","type":"control","kind":"stop"}
+            ],
+            "edges":[{"from":"start","to":"stop"}]
+        },
+        "input":"result"
+    });
+    let response = send_body(host.addr, "POST", path, &headers, input.to_string().as_bytes()).await;
+    assert_eq!(response.status, 201, "{:?}", response.json());
+    let response = response.json();
+    assert_eq!(response["start"]["kind"], "durable");
+    assert_eq!(response["definitionSource"], "inline");
+    let id = response["start"]["id"].as_str().unwrap();
+    let run_path = format!("{path}/{id}");
+    let detail = send(host.addr, "GET", &run_path, &headers).await;
+    assert_eq!(detail.status, 200);
+    assert_eq!(detail.json()["run"]["status"], "done");
+    assert_eq!(detail.json()["run"]["final"], "result");
+    let other = [("Authorization", "Bearer tofu_user_2")];
+    assert_eq!(send(host.addr, "GET", &run_path, &other).await.status, 404);
+
+    let effectful = json!({"definition": tofu_orchestration::specs::build_autopilot_definition(
+        "Autopilot", 2, "worker", "standard", "standard",
+    )});
+    let response = send_body(host.addr, "POST", path, &headers, effectful.to_string().as_bytes()).await;
+    assert_eq!(response.status, 501);
+    assert_eq!(response.json()["code"], "execution_operation_unsupported");
+    assert_eq!(store.orch_runs.lock().unwrap().len(), 1);
+    assert_eq!(host.upstream_hits.load(Ordering::Acquire), 0);
 }
 
 #[tokio::test]

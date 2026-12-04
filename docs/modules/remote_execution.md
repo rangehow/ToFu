@@ -23,19 +23,6 @@ the same thing; the tool field keeps the name `device`.
 | Node runtime (bridge loop, command execution) | `lib/desktop_agent/`; its Rust replacement `tofu node` in `packages/tofu-node/` (same contracts, config and journal; every command, the tray and browser-relay pairing are ported; see its README) |
 | Node links: one loop per joined server + local server | `lib/desktop_agent/links.py` |
 | Joining: redeem a pairing link, persist the attachment | `lib/desktop_agent/attachments.py`, `lib/desktop_agent/config.py` |
-
-The Home poll registers a negotiated v3 node in the command engine only after
-checking its active registry binding and bridge credential. The engine
-identifies the connection by owner, tenant, node and credential. A re-paired
-node cannot replay or settle work claimed under the previous credential.
-Each poll applies stream frames before final results and takes pending commands
-using the Home's current permission ceiling. Commands carry the original node
-ID on the wire. The legacy flat frame supports presence and manifest updates.
-The HTTP poll body allowance combines the contract's result and stream byte
-budgets with the front door's request allowance for registration and framing.
-The command stream inspector reassembles received frames from the Home
-buffer. A stream keeps its owner and tenant binding through replay expiry,
-including after the command caller has collected the result.
 | Agent permission policy | `lib/desktop_agent/_permissions.py` |
 | Remote project binding | `lib/desktop/remote.py`, `lib/conv_config/` |
 | Cross-node resource inventory, workspace resolution, placement, service topology, version and receipt decisions | `packages/tofu-resource-fabric/`; [resource fabric](resource_fabric.md) |
@@ -49,6 +36,20 @@ including after the command caller has collected the result.
 | Browser UI | None since 2026-11-17: computer control left the frontend until the multi-device design places it ([frontend record](../FRONTEND_ARCHITECTURE.md)); the Settings desktop download card (`frontend/src/features/settings/client-downloads.ts`) is a download, not a control |
 
 ## Trust and identity
+
+The Home poll registers a negotiated v3 node in the command engine after
+checking its active registry binding and bridge credential. The engine
+identifies the connection by owner, tenant, node and credential. A re-paired
+node cannot replay or settle work claimed under the previous credential.
+Each poll applies stream frames before final results and takes pending commands
+using the Home's current permission ceiling. Commands carry the original node
+ID on the wire. Resource manifest support is optional for v3 delivery. The
+legacy flat frame supports presence and manifest updates.
+The HTTP poll body allowance combines the contract's result and stream byte
+budgets with the front door's request allowance for registration and framing.
+The command stream inspector reassembles received frames from the Home
+buffer. A stream keeps its owner and tenant binding through replay expiry,
+including after the command caller has collected the result.
 
 Remote nodes authenticate with an owner-scoped credential carrying `agents:bridge`, obtained by pairing. The packaged desktop app may
 use the non-persisted process capability from `lib/bridge_auth.py`; it is accepted only by the desktop poll boundary. IP

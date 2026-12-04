@@ -1,5 +1,5 @@
 {
-  "$comment": "AUTO-GENERATED from contracts/api_v1.yaml (x-tofu-route records) by tofu-xtask contracts (packages/tofu-xtask); checked against production route assembly and handler metadata by scripts/gen_api_endpoint_index.py. DO NOT EDIT.",
+  "$comment": "AUTO-GENERATED from contracts/api_v1.yaml (x-tofu-route records) by tofu-xtask contracts (packages/tofu-xtask). DO NOT EDIT.",
   "contract": "tofu.api-endpoint-index/v1",
   "apiMajor": 4,
   "scope": "first-party; optional plugin routes are owned by their packages",
@@ -5241,6 +5241,256 @@
       "documented": true,
       "owner": "routes/api_v1/knowledge.py",
       "handler": "knowledge_settings_v1"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v4/licensing/activate",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Deactivate the current license",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": [],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_deactivate"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/licensing/activate",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Activate a license",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": [],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_activate"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/licensing/admin/init-key",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Initialize the license issuer key",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_admin_init_key"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/licensing/admin/mint",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Issue licenses",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_admin_mint"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/licensing/admin/overview",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the licensing administration overview",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_admin_overview"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/licensing/admin/revoke",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Revoke a license",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_admin_set_revoked"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/licensing/admin/unrevoke",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Remove a license revocation",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_admin_set_revoked"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/licensing/certificate",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the studio certificate",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": [],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_certificate"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/licensing/check",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Check access to a licensed feature",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": [],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_check"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v4/licensing/devices",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Revoke a device",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": [],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_revoke_device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/licensing/devices",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List registered devices",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": [],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_list_devices"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/licensing/devices",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Register a device",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": [],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_register_device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/licensing/export-gate",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Evaluate and record a licensed export",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": [],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_export_gate"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/licensing/ledger",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the deliverable ledger",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": [],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_ledger"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/licensing/status",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the current license",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": [],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_status"
     },
     {
       "method": "GET",

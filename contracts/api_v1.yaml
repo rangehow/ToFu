@@ -15353,6 +15353,423 @@ paths:
         documented: true
         owner: routes/api_v1/capabilities.py
         handler: system_prompt_blocks
+  /api/v4/licensing/status:
+    get:
+      operationId: licensing_status
+      tags: [licensing]
+      summary: Read the current license
+      responses:
+        '200':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/licensing/status
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read the current license
+        tags: [licensing]
+        scope: ''
+        public: false
+        requiredScopes: []
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/licensing.rs
+        handler: handle_status
+  /api/v4/licensing/check:
+    get:
+      operationId: licensing_check
+      tags: [licensing]
+      summary: Check access to a licensed feature
+      responses:
+        '200':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/licensing/check
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Check access to a licensed feature
+        tags: [licensing]
+        scope: ''
+        public: false
+        requiredScopes: []
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/licensing.rs
+        handler: handle_check
+  /api/v4/licensing/activate:
+    post:
+      operationId: licensing_activate
+      tags: [licensing]
+      summary: Activate a license
+      responses:
+        '200':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/licensing/activate
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Activate a license
+        tags: [licensing]
+        scope: ''
+        public: false
+        requiredScopes: []
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/licensing.rs
+        handler: handle_activate
+    delete:
+      operationId: licensing_deactivate
+      tags: [licensing]
+      summary: Deactivate the current license
+      responses:
+        '200':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/licensing/activate
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Deactivate the current license
+        tags: [licensing]
+        scope: ''
+        public: false
+        requiredScopes: []
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/licensing.rs
+        handler: handle_deactivate
+  /api/v4/licensing/devices:
+    get:
+      operationId: licensing_list_devices
+      tags: [licensing]
+      summary: List registered devices
+      responses:
+        '200':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/licensing/devices
+        transport: http
+        responseContract: tofu.api/v4
+        summary: List registered devices
+        tags: [licensing]
+        scope: ''
+        public: false
+        requiredScopes: []
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/licensing.rs
+        handler: handle_list_devices
+    post:
+      operationId: licensing_register_device
+      tags: [licensing]
+      summary: Register a device
+      responses:
+        '200':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/licensing/devices
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Register a device
+        tags: [licensing]
+        scope: ''
+        public: false
+        requiredScopes: []
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/licensing.rs
+        handler: handle_register_device
+    delete:
+      operationId: licensing_revoke_device
+      tags: [licensing]
+      summary: Revoke a device
+      responses:
+        '200':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/licensing/devices
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Revoke a device
+        tags: [licensing]
+        scope: ''
+        public: false
+        requiredScopes: []
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/licensing.rs
+        handler: handle_revoke_device
+  /api/v4/licensing/export-gate:
+    post:
+      operationId: licensing_export_gate
+      tags: [licensing]
+      summary: Evaluate and record a licensed export
+      responses:
+        '200':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/licensing/export-gate
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Evaluate and record a licensed export
+        tags: [licensing]
+        scope: ''
+        public: false
+        requiredScopes: []
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/licensing.rs
+        handler: handle_export_gate
+  /api/v4/licensing/ledger:
+    get:
+      operationId: licensing_ledger
+      tags: [licensing]
+      summary: Read the deliverable ledger
+      responses:
+        '200':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/licensing/ledger
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read the deliverable ledger
+        tags: [licensing]
+        scope: ''
+        public: false
+        requiredScopes: []
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/licensing.rs
+        handler: handle_ledger
+  /api/v4/licensing/certificate:
+    get:
+      operationId: licensing_certificate
+      tags: [licensing]
+      summary: Read the studio certificate
+      responses:
+        '200':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/licensing/certificate
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read the studio certificate
+        tags: [licensing]
+        scope: ''
+        public: false
+        requiredScopes: []
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/licensing.rs
+        handler: handle_certificate
+  /api/v4/licensing/admin/overview:
+    get:
+      operationId: licensing_admin_overview
+      tags: [licensing]
+      summary: Read the licensing administration overview
+      responses:
+        '200':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/licensing/admin/overview
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read the licensing administration overview
+        tags: [licensing]
+        scope: admin
+        public: false
+        requiredScopes: [admin]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/licensing.rs
+        handler: handle_admin_overview
+  /api/v4/licensing/admin/init-key:
+    post:
+      operationId: licensing_admin_init_key
+      tags: [licensing]
+      summary: Initialize the license issuer key
+      responses:
+        '200':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/licensing/admin/init-key
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Initialize the license issuer key
+        tags: [licensing]
+        scope: admin
+        public: false
+        requiredScopes: [admin]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/licensing.rs
+        handler: handle_admin_init_key
+  /api/v4/licensing/admin/mint:
+    post:
+      operationId: licensing_admin_mint
+      tags: [licensing]
+      summary: Issue licenses
+      responses:
+        '200':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/licensing/admin/mint
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Issue licenses
+        tags: [licensing]
+        scope: admin
+        public: false
+        requiredScopes: [admin]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/licensing.rs
+        handler: handle_admin_mint
+  /api/v4/licensing/admin/revoke:
+    post:
+      operationId: licensing_admin_revoke
+      tags: [licensing]
+      summary: Revoke a license
+      responses:
+        '200':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/licensing/admin/revoke
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Revoke a license
+        tags: [licensing]
+        scope: admin
+        public: false
+        requiredScopes: [admin]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/licensing.rs
+        handler: handle_admin_set_revoked
+  /api/v4/licensing/admin/unrevoke:
+    post:
+      operationId: licensing_admin_unrevoke
+      tags: [licensing]
+      summary: Remove a license revocation
+      responses:
+        '200':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/licensing/admin/unrevoke
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Remove a license revocation
+        tags: [licensing]
+        scope: admin
+        public: false
+        requiredScopes: [admin]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/licensing.rs
+        handler: handle_admin_set_revoked
   /api/v4/keys/whoami:
     get:
       operationId: api_v1_keys_v4_whoami_0_get

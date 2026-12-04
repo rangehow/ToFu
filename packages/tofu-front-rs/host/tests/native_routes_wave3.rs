@@ -3214,6 +3214,15 @@ async fn channel_approval_authenticates_owner_and_queues_once_without_proxying()
     store.seed_record(ns, old, json!({"itemId":"ob123"}), 1);
     let (server, _, _) = start_wave3_server_with_execution(store.clone(), None, Some(wake.clone())).await;
     let path = "/api/v4/channels/outbox/ob123/approve";
+    store.seed_record(ns, new, json!({"itemId":"ob123"}), 1);
+    let blocked = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        send_req(server.addr, "POST", path, &[("Authorization","Bearer tofu_live_owner1")], b""),
+    ).await.unwrap();
+    assert_eq!(blocked.status, 409);
+    assert_eq!(store.get_record(ns, item).unwrap().0["state"], "draft");
+    assert_eq!(store.get_record(ns, thread).unwrap().0["outboxSeq"], 8);
+    store.records.lock().unwrap().remove(&(ns.to_owned(), new.to_owned()));
     for (token, code) in [
         ("Bearer tofu_live_noscope", 403),
         ("Bearer tofu_live_owner2", 404),

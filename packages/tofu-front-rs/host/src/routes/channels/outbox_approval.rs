@@ -20,6 +20,7 @@ pub(super) async fn approve(
         return v4_forbidden(method, "conversations scope required", path, request_id);
     }
     let outbox_key = format!("u{owner}/outbox/{item_id}");
+    let mut conflict = None;
     let item = loop {
         let (mut item, item_version) = match store_get(routes, &outbox_key).await {
             Ok((Some(item), version)) => (item, version),
@@ -71,6 +72,14 @@ pub(super) async fn approve(
                 Ok(pair) => pair,
                 Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
             };
+        let versions = (item_version, thread_version);
+        if let Some((failed_versions, error)) = conflict.take() {
+            if versions == failed_versions {
+                // A third record (the new active index) can conflict without either
+                // owner record advancing. Retrying that exact write cannot succeed.
+                return v4_storage_problem(method, &error, path, request_id, true);
+            }
+        }
         let mut thread = thread.unwrap_or_else(|| {
             let defaults = json!({
                 "key":key.canonical,"kind":key.kind,"title":"","mode":null,"replyPolicy":null,
@@ -150,7 +159,7 @@ pub(super) async fn approve(
                     request_id,
                 )
             }
-            Err(error) if error.code == "database_conflict" => continue,
+            Err(error) if error.code == "database_conflict" => conflict = Some((versions, error)),
             Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
         }
     };

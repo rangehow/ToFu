@@ -1090,7 +1090,10 @@ acknowledgement. A sender must create a fresh command identity and nonce for
 each new admission attempt. The matching attempt can settle once with exact provider
 usage and the original response, including a malformed rubric or an actual
 charge above the reservation. Later reservations use the actual cumulative
-charge. Pending intents and unidentified old calls remain held.
+charge. Admission checks the original absolute deadline after confirming the
+journal in the writer transaction. Charges for previously admitted calls can
+still settle after that deadline. Pending intents and unidentified old calls
+remain held.
 
 The public record resume endpoint also publishes an issue-free evaluation
 whose required review responses have all been settled. It reconstructs the

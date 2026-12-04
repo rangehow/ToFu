@@ -154,3 +154,41 @@ it('shows the exact service readiness URL before approving the endpoint switch',
     close();
   }
 });
+
+it('prepares the exact model connection review before confirming the switch', async () => {
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 0, revision: null, can_confirm: true,
+    preview: { intent: {
+      operation: 'move_model_endpoint', deployment_id: 'deployment', target_connection_id: 'new',
+    } },
+  };
+  const prepared: ResourceChange = {
+    ...draft, state: 'model_endpoint_reviewed', base_revision: 4,
+    model_endpoint: {
+      deployment: 'deployment', offering: 'offering', wire_model: 'model-wire',
+      before: { id: 'old', target: { endpoint: 'https://old.example.test/v1', readiness: 'https://old.example.test/v1/models' } },
+      after: { id: 'new', target: { endpoint: 'https://new.example.test/v1', readiness: 'https://new.example.test/v1/models' } },
+    },
+  };
+  const prepare = vi.fn().mockResolvedValue(prepared);
+  const confirm = vi.fn().mockResolvedValue({ ...prepared, state: 'applied', revision: 5 });
+  const refresh = vi.fn().mockResolvedValue(undefined);
+  const client = {
+    resourceChange: vi.fn().mockResolvedValue(draft), prepareResourceChange: prepare, confirmResourceChange: confirm,
+  };
+  const close = openResourceChange({ client, refresh } as unknown as DevicesStore, draft.id, vi.fn());
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain('https://new.example.test/v1/models'));
+    expect(document.body.textContent).toContain('model-wire');
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(draft.id);
+    expect(confirm).not.toHaveBeenCalled();
+    Array.from(document.querySelectorAll('button'))
+      .find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.change.applied')));
+    expect(confirm).toHaveBeenCalledWith(draft.id);
+    expect(refresh).toHaveBeenCalledOnce();
+  } finally {
+    close();
+  }
+});

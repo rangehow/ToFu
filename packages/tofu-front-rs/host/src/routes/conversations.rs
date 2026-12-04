@@ -6420,6 +6420,12 @@ async fn handle_export_conversation(
                 v4_conditional_read_response(method, headers, &json!({"text": text}), request_id)
             }
             Ok(None) => v4_not_found(method, "Conversation not found", path, request_id),
+            Err(err) if err.code == "database_conflict" => v4_conflict(
+                method,
+                "conversation_changed_during_export",
+                path,
+                request_id,
+            ),
             Err(err) => v4_storage_problem(method, &err, path, request_id, false),
         };
     }

@@ -2452,7 +2452,7 @@ async fn wave5_conversations_search_resolve_export_sync_turns_images_autopilot_a
 
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // export?format=text is native in Wave 7; sync?segmentPayload=refs still falls through.
+    // Text references and refs-segment snapshots both reach the native front host.
     let ft1 = send(
         server.addr,
         "GET",
@@ -2470,8 +2470,8 @@ async fn wave5_conversations_search_resolve_export_sync_turns_images_autopilot_a
     )
     .await;
     assert_eq!(ft2.status, 200);
-    assert_eq!(ft2.json()["data"]["proxied"], 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(ft2.headers.get("x-proxied-by"), None);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

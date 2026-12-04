@@ -559,7 +559,8 @@ cannot be stitched from one conversation revision or do not cover
 reference used by `@`-mention injection. The native handler uses a common
 revision for the first three and last sixty messages, labels omitted messages,
 and uses the conversation reference renderer for text blocks and optional tool
-details. A change between the two reads returns `database_conflict` (409).
+details. A change between the two reads returns 409 with reason
+`conversation_changed_during_export`.
 
 Compaction archive inspection is owner-scoped; metadata stays cheap and the drawer opens the selected post-compaction result:
 

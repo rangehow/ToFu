@@ -9088,8 +9088,9 @@ async fn handle_compact_conversation(
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
     let conversation = conv_id.to_owned();
+    let tenant = crate::routes::tenant_id_str(principal);
     let result = tokio::task::spawn_blocking(move || {
-        execution.compact_idle_conversation(owner_id, &conversation, &document)
+        execution.compact_idle_conversation(owner_id, &tenant, &conversation, &document)
     }).await;
     Some(match result {
         Ok(Ok(value)) => v4_json_response(method, StatusCode::OK, &value, request_id),

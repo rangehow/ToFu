@@ -64,7 +64,7 @@ pub const MAX_HUMAN_GATE_RESPONSE_LENGTH: usize = 8000;
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
     fn compact_idle_conversation(
-        &self, _owner: i64, _conversation: &str, _document: &Value,
+        &self, _owner: i64, _tenant: &str, _conversation: &str, _document: &Value,
     ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::CONFLICT,

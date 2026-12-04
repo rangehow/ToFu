@@ -84,13 +84,11 @@ impl ZeroPriceRoute {
     fn load(
         client: &Arc<StorageV2Client>,
         owner: u64,
+        tenant: &str,
         model: &str,
     ) -> Result<Self, TaskExecutionFailure> {
         let mut lookup = RouteLookup::for_model(owner, model);
-        lookup.tenant_id = client
-            .tenant_id()
-            .ok_or_else(settlement_unavailable)?
-            .to_string();
+        lookup.tenant_id = tenant.to_owned();
         let authority = client
             .get_authority(owner, &lookup.tenant_id)
             .ok()
@@ -346,6 +344,7 @@ fn summarize_once(
 pub(crate) fn compact(
     client: Option<&Arc<StorageV2Client>>,
     owner: i64,
+    tenant: &str,
     conversation: &str,
     document: &Value,
 ) -> Result<Value, TaskExecutionFailure> {
@@ -398,7 +397,7 @@ pub(crate) fn compact(
     let ZeroPriceRoute {
         route,
         context_window,
-    } = ZeroPriceRoute::load(client, owner_scope, model)?;
+    } = ZeroPriceRoute::load(client, owner_scope, tenant, model)?;
     let output = route.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
     let TextPlan {
         retained_prefix,

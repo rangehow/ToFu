@@ -538,9 +538,9 @@ impl NativeExecution {
 
 impl TaskExecutionPort for NativeExecution {
     fn compact_idle_conversation(
-        &self, owner: i64, conversation: &str, document: &Value,
+        &self, owner: i64, tenant: &str, conversation: &str, document: &Value,
     ) -> Result<Value, TaskExecutionFailure> {
-        crate::manual_compaction::compact(self.compaction_storage.as_ref(), owner, conversation, document)
+        crate::manual_compaction::compact(self.compaction_storage.as_ref(), owner, tenant, conversation, document)
     }
 
     fn control_swarm(

@@ -1843,7 +1843,7 @@ fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_htt
     });
     let put_routing = |document: &Value, expected: u64| {
         let payload = json!({
-            "owner_user_id":1,"tenant_id":"1","expected_revision":expected,"document":document,"updated_at":11.0
+            "owner_user_id":1,"tenant_id":"","expected_revision":expected,"document":document,"updated_at":11.0
         });
         client
             .command(

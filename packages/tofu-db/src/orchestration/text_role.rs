@@ -30,7 +30,7 @@ pub(crate) fn matches_job(task_id: &str, job_kind: &str, payload: &Value) -> boo
         return false;
     }
     match chain::task_identity(task_id) {
-        Some((_, index)) => matches!(job_kind, chain::JOB_KIND | chain::FIRST_EDGE_JOB_KIND | chain::CHECKLIST_JOB_KIND)
+        Some((_, index)) => chain::is_role_chain_job_kind(job_kind)
             && payload["contract"] == chain::JOB_CONTRACT
             && payload["stepIndex"] == index,
         None => job_kind == TASK_KIND && payload["contract"] == CONTRACT,
@@ -83,7 +83,7 @@ struct Invocation<'a> {
 
 pub(super) fn plan<'a>(value: &'a Value, tenant: &str) -> io::Result<Plan<'a>> {
     let Some(fields) = value.as_object().filter(|fields| {
-        fields.len() == 6 && matches!(fields.get("version").and_then(Value::as_u64), Some(1 | 2 | 3 | 4))
+        fields.len() == 6 && matches!(fields.get("version").and_then(Value::as_u64), Some(1..=5))
     }) else {
         return Err(invalid_input("invalid orchestration text role plan"));
     };
@@ -114,6 +114,7 @@ pub(super) fn plan<'a>(value: &'a Value, tenant: &str) -> io::Result<Plan<'a>> {
         Some(2) => Some(Cursor::new(definition).ok_or_else(|| invalid_input("invalid linear role chain"))?),
         Some(3) => Some(Cursor::first_edge(definition).ok_or_else(|| invalid_input("invalid first-edge role chain"))?),
         Some(4) => Some(Cursor::with_checklist(definition).ok_or_else(|| invalid_input("invalid checklist role chain"))?),
+        Some(5) => Some(Cursor::first_edge_with_checklist(definition).ok_or_else(|| invalid_input("invalid first-edge checklist role chain"))?),
         _ => None,
     };
     let mut roles = nodes.iter().filter(|node| node["type"] == "role");

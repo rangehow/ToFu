@@ -21,7 +21,7 @@ use tofu_front_host::routes::{
     motion::{
         motion_codec_paths, motion_renderer_path, valid_motion_job_id, InitialMotionSource,
         SceneOperation, StartInitialVideo, StartMotionFilm, StartSceneRevision, SubtitleTaskPort,
-        SubtitleTaskReplay, INITIAL_TASK_PREFIX, SCENE_TASK_PREFIX, SUBTITLE_TASK_PREFIX,
+        SubtitleTaskReplay, FILM_TASK_PREFIX, INITIAL_TASK_PREFIX, SCENE_TASK_PREFIX, SUBTITLE_TASK_PREFIX,
     },
 };
 use tofu_front_push::hub::PushHub;
@@ -159,7 +159,7 @@ impl Task {
     fn settle(&self, result: io::Result<Value>, push: &PushHub) {
         {
             let mut phase = lock(&self.phase);
-            if self.id.starts_with(INITIAL_TASK_PREFIX)
+            if (self.id.starts_with(INITIAL_TASK_PREFIX) || self.id.starts_with(FILM_TASK_PREFIX))
                 && result
                     .as_ref()
                     .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
@@ -256,12 +256,16 @@ impl MotionSubtitles {
             .ok_or_else(|| TaskExecutionFailure::not_found(task))
     }
 
-    fn check_initial_parent(
+    fn check_parent_scope(
         &self,
+        owner: i64,
         parent: &str,
         tenant: &str,
         workdir: &std::path::Path,
     ) -> Result<(), TaskExecutionFailure> {
+        if parent.starts_with(FILM_TASK_PREFIX) {
+            return film_owner::check_parent(workdir, owner, tenant, parent);
+        }
         if !parent.starts_with(INITIAL_TASK_PREFIX) {
             return Ok(());
         }
@@ -443,7 +447,7 @@ impl SubtitleTaskPort for MotionSubtitles {
             return Err(TaskExecutionFailure::not_found(parent));
         }
         let workdir = self.data_dir.join("motion_video").join("jobs").join(parent);
-        self.check_initial_parent(parent, tenant, &workdir)?;
+        self.check_parent_scope(owner, parent, tenant, &workdir)?;
         admit_subtitle_revision(&workdir, owner as u64, style).map_err(|error| {
             match error.kind() {
                 io::ErrorKind::NotFound => TaskExecutionFailure::not_found(parent),
@@ -528,7 +532,7 @@ impl SubtitleTaskPort for MotionSubtitles {
             return Err(TaskExecutionFailure::not_found(&parent));
         }
         let workdir = self.data_dir.join("motion_video/jobs").join(&parent);
-        self.check_initial_parent(&parent, &tenant, &workdir)?;
+        self.check_parent_scope(owner, &parent, &tenant, &workdir)?;
         let saved_model =
             admit_scene_revision(&workdir, owner_id, &scene, scene_change(&operation)).map_err(
                 |error| match error.kind() {
@@ -633,7 +637,13 @@ impl SubtitleTaskPort for MotionSubtitles {
         tenant: &str,
         task: &str,
     ) -> Result<SubtitleTaskReplay, TaskExecutionFailure> {
-        self.owned(owner, tenant, task).map(|task| task.replay())
+        match self.owned(owner, tenant, task) {
+            Ok(task) => Ok(task.replay()),
+            Err(not_found) => {
+                film_owner::recover(self, owner, tenant, task)?;
+                Err(not_found)
+            }
+        }
     }
 
     fn abort(&self, owner: i64, tenant: &str, id: &str) -> Result<Value, TaskExecutionFailure> {

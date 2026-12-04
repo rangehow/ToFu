@@ -2,13 +2,15 @@
 
 use super::*;
 use fs2::FileExt;
-use sha2::{Digest, Sha256};
+use serde_json::Map;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 use tofu_front_host::routes::motion::FILM_TASK_PREFIX;
+use tofu_media_studio::motion::audio::scene_text_sha256;
 use tofu_media_studio::motion::film::{
-    render_film, settle_film_failure, storyboard_from_subtitles, write_manifest, FilmRequest,
+    recover_film_publication, render_film, settle_film_failure, storyboard_from_subtitles,
+    write_manifest, FilmRequest,
 };
 
 const SOURCE_BYTES: u64 = 2 * 1024 * 1024;
@@ -219,7 +221,7 @@ pub(super) fn start(
             match settle_film_failure(&worker_job, owner_id, &task.tenant, task.cancel.is_cancelled()) {
                 Ok(Some(published)) => return Ok(published),
                 Ok(None) => {}
-                Err(error) => return Err(error),
+                Err(error) => return Err(io::Error::new(io::ErrorKind::WouldBlock, error)),
             }
         }
         result
@@ -231,10 +233,60 @@ pub(super) fn start(
     Ok(json!({"task_id":id,"deduped":false}))
 }
 
-fn request_digest(owner: i64, tenant: &str, model: &str, payload: &Value) -> String {
+pub(super) fn recover(
+    runtime: &MotionSubtitles,
+    owner: i64,
+    tenant: &str,
+    task: &str,
+) -> Result<(), TaskExecutionFailure> {
+    if !task.starts_with(FILM_TASK_PREFIX) || !valid_motion_job_id(task) {
+        return Ok(());
+    }
+    let job = runtime.data_dir.join("motion_video/jobs").join(task);
+    if u64::try_from(owner)
+        .ok()
+        .map(|owner| recover_film_publication(&job, owner, tenant))
+        .is_some_and(|result| result.is_err_and(|error| error.kind() != io::ErrorKind::NotFound))
+    {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
+pub(super) fn check_parent(
+    directory: &Path,
+    owner: i64,
+    tenant: &str,
+    task: &str,
+) -> Result<(), TaskExecutionFailure> {
+    let not_found = || TaskExecutionFailure::not_found(task);
+    let path = directory.join("job.json");
+    if !fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir())
+        || !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
+    {
+        return Err(not_found());
+    }
+    let manifest: Value = serde_json::from_slice(&fs::read(path).map_err(|_| not_found())?)
+        .map_err(|_| not_found())?;
+    if manifest.get("tenant_id").is_none() && manifest.get("film_publication_version").is_none() {
+        return Ok(());
+    }
+    let owner = u64::try_from(owner).map_err(|_| not_found())?;
+    recover_film_publication(directory, owner, tenant)
+        .map(|_| ())
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                not_found()
+            } else {
+                unavailable()
+            }
+        })
+}
+
+fn request_digest(owner: i64, tenant: &str, model: &str, payload: &Map<String, Value>) -> String {
     let mut request = json!([tenant, owner, model, payload]);
     request.sort_all_objects();
-    format!("{:x}", Sha256::digest(request.to_string().as_bytes()))
+    scene_text_sha256(&request.to_string())
 }
 
 fn lock_admission(jobs: &Path) -> io::Result<fs::File> {

@@ -14,7 +14,8 @@ fn exact_inline_resubmissions_reuse_only_a_live_attempt_in_the_same_scope() {
     let jobs = root.join("motion_video/jobs");
     let id = format!("{FILM_TASK_PREFIX}{}", uuid::Uuid::new_v4().simple());
     fs::create_dir_all(jobs.join(&id)).unwrap();
-    let payload = json!({"srt":"1\n00:00:00,000 --> 00:00:03,000\nFixture\n", "scene_author":false, "narration":false});
+    let payload = json!({"srt":"1\n00:00:00,000 --> 00:00:03,000\nFixture\n", "scene_author":false, "narration":false})
+        .as_object().unwrap().clone();
     let digest = request_digest(23, "17", "fixture-model", &payload);
     let mut manifest = json!({"task_id":id,"initial_request_digest":digest,"state":"running","user_id":23,"tenant_id":"17"});
     write_manifest(&jobs.join(&id), &manifest).unwrap();

@@ -1906,6 +1906,7 @@ pub enum KnowledgeRequest {
     DocumentDelete {
         document_id: String,
         expected_scope: Option<String>,
+        now_unix_ms: u64,
     },
     SettingsGet,
     SettingsPatch {
@@ -1992,7 +1993,7 @@ impl KnowledgeRequest {
                 }
                 document_id.len()
             }
-            Self::DocumentDelete { document_id, expected_scope } => {
+            Self::DocumentDelete { document_id, expected_scope, .. } => {
                 if !valid_document_id(document_id)
                     || expected_scope.as_deref().is_some_and(|scope| !DOCUMENT_SCOPES.contains(&scope))
                 {
@@ -2623,6 +2624,7 @@ fn document_delete(
     transaction: &mut AuthorityTransaction,
     document_id: &str,
     expected_scope: Option<&str>,
+    now_unix_ms: u64,
 ) -> io::Result<Vec<u8>> {
     let Some(record) = read_document_record(database, transaction, document_id)? else {
         return encode_response(&json!({
@@ -2632,6 +2634,13 @@ fn document_delete(
     };
     if expected_scope.is_some_and(|scope| scope != record.scope) {
         return encode_response(&json!({"deleted": false, "scope_mismatch": true}));
+    }
+    if expected_scope == Some("library")
+        && crate::turn::has_owned_document_attachment(database, transaction, document_id, &record.sha256)?
+    {
+        document_patch(database, transaction, document_id, Some("attachment"), None, None, now_unix_ms)?
+            .ok_or_else(|| invalid_data("Referenced knowledge document disappeared"))?;
+        return encode_response(&json!({"deleted":false,"library_membership_removed":true}));
     }
     let counts = document_asset_counts(database, transaction, document_id)?;
     let assets = list_document_assets(database, transaction, document_id)?;
@@ -3441,8 +3450,8 @@ pub(crate) fn execute(
             expected_updated_at,
             now_unix_ms,
         } => document_replace(database, transaction, document, *expected_updated_at, *now_unix_ms),
-        KnowledgeRequest::DocumentDelete { document_id, expected_scope } => {
-            document_delete(database, transaction, document_id, expected_scope.as_deref()).map(Some)
+        KnowledgeRequest::DocumentDelete { document_id, expected_scope, now_unix_ms } => {
+            document_delete(database, transaction, document_id, expected_scope.as_deref(), *now_unix_ms).map(Some)
         }
         KnowledgeRequest::SettingsGet => settings_get(database, transaction).map(Some),
         KnowledgeRequest::SettingsPatch {

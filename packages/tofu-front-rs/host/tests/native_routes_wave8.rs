@@ -1,9 +1,6 @@
-//! Comprehensive integration & mechanical coverage tests for Phase 5 Strangler
-//! Highway Wave 8: proves **720/720 (100.0%) `/api/v4/`** AND **787/787 (100.0%)
-//! total** indexed endpoints natively in `tofu-front-host`, true streaming
-//! bounded-memory video uploads, live LLM/Agent/SSE streaming, 14 paper
-//! pipeline routes, external auth/pricing/update routes, all 7 closed
-//! conditionals, all 67 non-`/api/v4/` routes, and standalone zero-upstream mode.
+//! Indexed route registration and integration tests for the Rust front host.
+//! Domain tests exercise streaming uploads, LLM/SSE, paper pipelines, external
+//! services, conditional routes, and standalone zero-upstream behavior.
 
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
@@ -257,6 +254,7 @@ impl ApiStoragePort for Wave8MockStore {
             .and_then(Value::as_i64)
             .unwrap_or(1);
         match operation {
+            "timer.cancel" => Ok(json!({"changed": false})),
             "record.put" => {
                 let ns = payload
                     .get("namespace")
@@ -684,8 +682,8 @@ async fn spawn_mock_external_http_server() -> SocketAddr {
     addr
 }
 
-/// Mechanical 100.0% coverage audit over EVERY single entry in
-/// `contracts/api_endpoint_index_v1.json` (720 `/api/v4/` + 67 non-`/api/v4/` = 787 total).
+/// Route registration audit over the endpoint index. The fixture uses an
+/// empty JSON request and mock state, bypassing the production request gate.
 #[tokio::test]
 async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -715,6 +713,8 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
     let mut native_non_v4 = 0usize;
     let mut claimed_none = 0usize;
     let mut missing: Vec<String> = Vec::new();
+    let mut response_statuses = BTreeMap::new();
+    let mut server_errors = Vec::new();
 
     for ep in endpoints {
         let path = ep["path"].as_str().unwrap();
@@ -737,7 +737,7 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
             continue;
         }
 
-        let handled = if method == Method::GET {
+        let response = if method == Method::GET {
             routes
                 .handle_with_peer(
                     &method,
@@ -750,7 +750,6 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
                     "audit8-req",
                 )
                 .await
-                .is_some()
         } else {
             let claimed = routes.claims_mutation(&method, &concrete);
             if claimed {
@@ -769,13 +768,18 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
                 if resp.is_none() {
                     claimed_none += 1;
                 }
-                resp.is_some()
+                resp
             } else {
-                false
+                None
             }
         };
 
-        if handled {
+        if let Some(response) = response {
+            let status = response.status();
+            *response_statuses.entry(status.as_u16()).or_insert(0usize) += 1;
+            if status.is_server_error() {
+                server_errors.push(format!("{status} {method_str:6} {path}"));
+            }
             if is_v4 {
                 native_v4 += 1;
             } else {
@@ -789,11 +793,16 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
     let total_all = total_v4 + total_non_v4;
     let native_all = native_v4 + native_non_v4;
     eprintln!(
-        "\n=== WAVE 8 AUDIT: v4={native_v4}/{total_v4} ({:.2}%) | non_v4={native_non_v4}/{total_non_v4} ({:.2}%) | TOTAL={native_all}/{total_all} ({:.2}%) | claimed_none={claimed_none} ===",
+        "\n=== ROUTE REGISTRATION: v4={native_v4}/{total_v4} ({:.2}%) | non_v4={native_non_v4}/{total_non_v4} ({:.2}%) | TOTAL={native_all}/{total_all} ({:.2}%) | claimed_none={claimed_none} ===",
         (native_v4 as f64 / total_v4 as f64) * 100.0,
         (native_non_v4 as f64 / total_non_v4 as f64) * 100.0,
         (native_all as f64 / total_all as f64) * 100.0,
     );
+    eprintln!("Mock response statuses: {response_statuses:?}");
+    eprintln!("Mock 5xx responses ({}):", server_errors.len());
+    for endpoint in server_errors {
+        eprintln!("  {endpoint}");
+    }
     assert!(
         missing.is_empty(),
         "Expected 100.0% coverage (0 missing), still missing: {missing:#?}"
@@ -802,8 +811,8 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
         claimed_none, 0,
         "Zero claimed-none conditional fallthroughs allowed"
     );
-    assert_eq!(native_v4, 720, "Must cover all 720 /api/v4/ endpoints");
-    assert_eq!(native_all, 787, "Must cover all 787 indexed endpoints");
+    assert_eq!(native_v4, total_v4);
+    assert_eq!(native_all, total_all);
 }
 
 #[tokio::test]

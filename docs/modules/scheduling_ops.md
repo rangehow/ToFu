@@ -9,7 +9,7 @@ click, so authority, idempotency, and blast-radius controls are contractual.
 | Concern | Owner |
 |---|---|
 | Automation admission, occurrence/step records and worker composition | `lib/automations/`, `runtime.py`, [automation contract](../AUTOMATIONS.md) |
-| Timer contract and CRUD | `lib/scheduler/contract.py`, `timer/_crud.py` |
+| Timer persistence and HTTP cancellation | [TofuDB timer authority](../../packages/tofu-db/src/timer.rs), [SQL sidecar timer authority](../../packages/tofu-sql-authority/src/ops/timers.rs), [Rust HTTP routes](../../packages/tofu-front-rs/host/src/routes/scheduler.rs) |
 | Timer polling/notification | `lib/scheduler/timer/` |
 | Scheduled task execution | `lib/scheduler/executor/` |
 | Conversation dispatch | `lib/scheduler/conversation_dispatch.py` |
@@ -25,6 +25,16 @@ click, so authority, idempotency, and blast-radius controls are contractual.
 | Browser My Day owner-scoped read cache | `frontend/src/features/myday/report-cache.ts` |
 | Browser My Day digest/reminder lifecycle | `frontend/src/features/myday/background-controller.ts`, composed by `features/background.ts` |
 | Browser My Day shell, date navigation, calendar | `frontend/src/runtime/sections/myday.js` (migration boundary) |
+
+An authenticated admin cancels an owned timer through
+`POST /api/v4/timer/{timer_id}/cancel`. The selected storage authority
+checks the owner and active status in the cancellation transaction. A
+committed cancellation returns `200` with an empty v4 data object and
+publishes an owner-scoped `timer_changed` hint to the push hub when composed.
+A missing, foreign or already settled timer returns `404`. The single
+storage command resolves races with poll settlement without a separate
+status read. Live readiness checks and manual triggering still require
+their resident execution path.
 
 Already-cancelled subprocess jobs return typed cancellation without launch; success requires zero exit code without timeout, cancellation or error. Checking only after launch was rejected because termination cannot undo startup effects; cancellation during launch still joins process-tree cleanup. Scheduled subprocess output is drained in 8 KiB nonblocking reads, retaining at most 50,000 stdout and 10,000 stderr characters before accumulation. Continuous output still observes cancellation and the deadline, without extra reader threads. POSIX timeout/cancellation terminates the process group even after its leader exits, grants at most two seconds for graceful exit, then kills surviving descendants. `tests/scheduler/test_scheduler_process_runner.py` measures parent heap under a 16 MiB dual-stream flood (<2 MiB peak).
 

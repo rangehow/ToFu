@@ -20,14 +20,14 @@
 //! Dynamic fallthroughs to Python:
 //! - `GET /scheduler/tasks/{id}/history` when `execution_count > 0` (reads in-process ring buffer)
 //! - `POST /scheduler/tasks/{id}/trigger` when task is an eligible agent task (starts live turn)
-//! - `POST /timer/{id}/{cancel,check,trigger}` when timer is `active` (wakes live watcher/check)
+//! - `POST /timer/{id}/{check,trigger}` when timer is `active` (runs live watcher/check)
 //! - Scheduled task reads whose row carries a project creator grant.
 
 use crate::auth::AuthContext;
 use crate::routes::{
     civil_from_unix_secs, local_iso_now, local_now, percent_decode_segment, query_param,
     random_hex, require_owner_id, unix_secs_from_civil, v4_bad_request,
-    v4_conditional_read_response, v4_forbidden, v4_json_response, v4_not_found,
+    v4_conditional_read_response, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
     v4_problem_with_code, v4_storage_problem, v4_unauthorized, CivilDateTime, NativeRoutes,
     RouteStorageError,
 };
@@ -35,6 +35,7 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 const PROJECT_WAKE_TYPE: &str = "project_wake";
 const CREATOR_GRANT_KEY: &str = "creatorGrant";
@@ -216,9 +217,9 @@ pub(crate) async fn handle(
             )
             .await,
         ),
-        SchedulerRoute::TimerCancel(timer_id) => {
-            handle_timer_cancel(routes, method, path, &timer_id, principal, request_id).await
-        }
+        SchedulerRoute::TimerCancel(timer_id) => Some(
+            handle_timer_cancel(routes, method, path, &timer_id, principal, request_id).await,
+        ),
         SchedulerRoute::TimerCheck(timer_id) | SchedulerRoute::TimerTrigger(timer_id) => {
             handle_timer_inactive_or_fallthrough(
                 routes, method, path, &timer_id, principal, request_id,
@@ -1046,50 +1047,55 @@ async fn handle_timer_cancel(
     timer_id: &str,
     principal: Option<&AuthContext>,
     request_id: &str,
-) -> Option<Response<BoxBody>> {
+) -> Response<BoxBody> {
     let Some(ctx) = principal else {
-        return Some(v4_unauthorized(method, path, request_id));
+        return v4_unauthorized(method, path, request_id);
     };
     let Some(owner_id) = require_owner_id(principal) else {
-        return Some(v4_unauthorized(method, path, request_id));
+        return v4_unauthorized(method, path, request_id);
     };
     if !ctx.has_scope("admin") {
-        return Some(v4_forbidden(
-            method,
-            "Admin scope required",
-            path,
-            request_id,
-        ));
+        return v4_forbidden(method, "Admin scope required", path, request_id);
     }
-    let mut get_payload = Map::new();
-    get_payload.insert("timer_id".to_owned(), Value::String(timer_id.to_owned()));
-    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    match routes.query("timer.get", get_payload).await {
-        Ok(Value::Null) => Some(v4_not_found(
-            method,
-            "Active timer not found",
-            path,
-            request_id,
-        )),
-        Ok(Value::Object(obj)) => {
-            if obj.get("status").and_then(Value::as_str) != Some("active") {
-                return Some(v4_not_found(
-                    method,
-                    "Active timer not found",
-                    path,
-                    request_id,
-                ));
-            }
-            // Active timer — fall through to Python to wake TimerWatcherHandle & push event.
-            None
+    let suffix = match random_hex(16) {
+        Ok(hex) => hex,
+        Err(msg) => {
+            let error = RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
+            return v4_storage_problem(method, &error, path, request_id, false);
         }
-        Ok(_) => Some(v4_not_found(
+    };
+    let payload = Map::from_iter([
+        ("timer_id".to_owned(), Value::from(timer_id)),
+        ("user_id".to_owned(), Value::from(owner_id)),
+        ("now".to_owned(), Value::from(local_iso_now())),
+    ]);
+    let receipt = match routes
+        .command("timer.cancel", payload, Some(format!("timer.cancel:{suffix}")))
+        .await
+    {
+        Ok(receipt) => receipt,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    match receipt.get("changed").and_then(Value::as_bool) {
+        Some(true) => {
+            if let Some(hub) = routes.push_hub() {
+                hub.deliver(
+                    "timer",
+                    "*",
+                    &owner_id.to_string(),
+                    None,
+                    Arc::from(r#"{"type":"timer_changed","change":"cancelled","channel":"timer","taskId":"*"}"#),
+                );
+            }
+            v4_json_response(method, StatusCode::OK, &json!({}), request_id)
+        }
+        Some(false) => v4_not_found(method, "Active timer not found", path, request_id),
+        None => v4_internal_error(
             method,
-            "Active timer not found",
+            "Storage returned an invalid timer cancellation receipt",
             path,
             request_id,
-        )),
-        Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
+        ),
     }
 }
 

@@ -48,6 +48,7 @@ struct Wave6MockStore {
     task_results: Mutex<HashMap<(i64, String), Value>>,
     events: Mutex<HashMap<String, Vec<Value>>>,
     orch_runs: Mutex<HashMap<(i64, String), Value>>,
+    timers: Mutex<HashMap<(i64, String), String>>,
     tenant_users: Mutex<HashMap<i64, Value>>,
     next_user_id: AtomicUsize,
 }
@@ -115,6 +116,12 @@ impl ApiStoragePort for Wave6MockStore {
             .and_then(Value::as_i64)
             .unwrap_or(0);
         match operation {
+            "timer.get" => {
+                let key = (owner, payload["timer_id"].as_str().unwrap().to_owned());
+                Ok(self.timers.lock().unwrap().get(&key).map_or(Value::Null, |status| {
+                    json!({"status": status})
+                }))
+            }
             "record.get" => {
                 let ns = payload
                     .get("namespace")
@@ -469,6 +476,20 @@ impl ApiStoragePort for Wave6MockStore {
             .and_then(Value::as_i64)
             .unwrap_or(0);
         match operation {
+            "timer.cancel" => {
+                assert!(_command_id.is_some_and(|id| id.starts_with("timer.cancel:")));
+                assert!(!payload["now"].as_str().unwrap().is_empty());
+                let key = (owner, payload["timer_id"].as_str().unwrap().to_owned());
+                let mut timers = self.timers.lock().unwrap();
+                let changed = timers.get_mut(&key).is_some_and(|status| {
+                    if status != "active" {
+                        return false;
+                    }
+                    *status = "cancelled".to_owned();
+                    true
+                });
+                Ok(json!({"changed": changed}))
+            }
             "record.put" => {
                 let ns = payload
                     .get("namespace")
@@ -1158,6 +1179,48 @@ async fn wave6_fernet_credentials_users_skills_and_provider_secrets() {
     .await;
     assert_eq!(sec_put_miss.status, 404);
 
+    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn active_timer_cancellation_is_native_and_owner_scoped() {
+    let store = Wave6MockStore::new();
+    store.timers.lock().unwrap().extend([
+        ((1, "owned".to_owned()), "active".to_owned()),
+        ((2, "foreign".to_owned()), "active".to_owned()),
+    ]);
+    let srv = spawn_host(
+        Arc::clone(&store),
+        AuthMode::Private,
+        default_tokens(),
+        unique_scratch_dir("timer_cancel"),
+    )
+    .await;
+    let admin = [("Authorization", "Bearer tofu_admin_1")];
+    let user = [("Authorization", "Bearer tofu_user_1")];
+
+    for (id, headers, expected) in [
+        ("owned", &user, 403),
+        ("foreign", &admin, 404),
+        ("owned", &admin, 200),
+        ("owned", &admin, 404),
+    ] {
+        let response = send_body(
+            srv.addr,
+            "POST",
+            &format!("/api/v4/timer/{id}/cancel"),
+            headers,
+            b"",
+        )
+        .await;
+        assert_eq!(response.status, expected, "cancel {id}: {:?}", response.json());
+        if expected == 200 {
+            assert_eq!(response.json()["data"], json!({}));
+        }
+    }
+    let timers = store.timers.lock().unwrap();
+    assert_eq!(timers[&(1, "owned".to_owned())], "cancelled");
+    assert_eq!(timers[&(2, "foreign".to_owned())], "active");
     assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 }
 

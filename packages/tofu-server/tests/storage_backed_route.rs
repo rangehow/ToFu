@@ -171,7 +171,14 @@ fn start_server_with(
     authority_port: u16,
     configure: impl FnOnce(&std::path::Path, &mut Command),
 ) -> RunningServer {
-    let root = scratch(name);
+    start_server_in(scratch(name), authority_port, configure)
+}
+
+fn start_server_in(
+    root: PathBuf,
+    authority_port: u16,
+    configure: impl FnOnce(&std::path::Path, &mut Command),
+) -> RunningServer {
     let connection = root.join("storage-connection.json");
     std::fs::write(
         &connection,

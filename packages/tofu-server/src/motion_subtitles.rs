@@ -19,11 +19,15 @@ use tofu_execution_host::NativeEnginePortsFactory;
 use tofu_front_host::routes::{
     execution::TaskExecutionFailure,
     motion::{
-        motion_codec_paths, motion_renderer_path, SceneOperation, StartSceneRevision,
-        SubtitleTaskPort, SubtitleTaskReplay, SCENE_TASK_PREFIX, SUBTITLE_TASK_PREFIX,
+        motion_codec_paths, motion_renderer_path, valid_motion_job_id, SceneOperation,
+        StartInitialVideo, StartSceneRevision, SubtitleTaskPort, SubtitleTaskReplay,
+        INITIAL_TASK_PREFIX, SCENE_TASK_PREFIX, SUBTITLE_TASK_PREFIX,
     },
 };
 use tofu_front_push::hub::PushHub;
+use tofu_media_studio::motion::initial_production::{
+    accept_initial_video, render_initial_video, InitialVideoRender, InitialVideoSpec,
+};
 use tofu_media_studio::motion::scene_author::MAX_TOKENS_PER_ROUND;
 use tofu_media_studio::motion::scene_revision::{
     admit_scene_revision, revise_scene_controlled, SceneAuthorInput, SceneChange,
@@ -45,6 +49,7 @@ pub(crate) struct MotionSubtitles {
     push: Arc<PushHub>,
     tasks: Mutex<HashMap<String, Worker>>,
     model_factory: Arc<NativeEnginePortsFactory>,
+    selected_tenant: Option<u64>,
 }
 
 struct Worker {
@@ -195,12 +200,14 @@ impl MotionSubtitles {
         data_dir: PathBuf,
         push: Arc<PushHub>,
         model_factory: Arc<NativeEnginePortsFactory>,
+        selected_tenant: Option<u64>,
     ) -> Self {
         Self {
             data_dir,
             push,
             tasks: Mutex::new(HashMap::new()),
             model_factory,
+            selected_tenant,
         }
     }
 
@@ -212,11 +219,42 @@ impl MotionSubtitles {
     ) -> Result<Arc<Task>, TaskExecutionFailure> {
         let mut tasks = lock(&self.tasks);
         evict_expired(&mut tasks);
+        let scoped_tenant = if task.starts_with(INITIAL_TASK_PREFIX) {
+            self.initial_tenant(tenant).map(|id| id.to_string())
+        } else {
+            Some(tenant.to_owned())
+        };
         tasks
             .get(task)
-            .filter(|worker| worker.task.owner == owner && worker.task.tenant == tenant)
+            .filter(|worker| {
+                worker.task.owner == owner
+                    && scoped_tenant.as_deref() == Some(worker.task.tenant.as_str())
+            })
             .map(|worker| Arc::clone(&worker.task))
             .ok_or_else(|| TaskExecutionFailure::not_found(task))
+    }
+
+    fn check_initial_parent(
+        &self,
+        parent: &str,
+        tenant: &str,
+        workdir: &std::path::Path,
+    ) -> Result<(), TaskExecutionFailure> {
+        if !parent.starts_with(INITIAL_TASK_PREFIX) {
+            return Ok(());
+        }
+        let remembered = self.initial_tenant(tenant).and_then(|tenant_id| {
+            if !std::fs::symlink_metadata(workdir).ok()?.is_dir() {
+                return None;
+            }
+            let manifest = workdir.join("job.json");
+            if !std::fs::symlink_metadata(&manifest).ok()?.is_file() {
+                return None;
+            }
+            let saved: Value = serde_json::from_slice(&std::fs::read(manifest).ok()?).ok()?;
+            (saved["tenant_id"].as_u64() == Some(tenant_id)).then_some(())
+        });
+        remembered.ok_or_else(|| TaskExecutionFailure::not_found(parent))
     }
 
     fn spawn(
@@ -224,20 +262,117 @@ impl MotionSubtitles {
         task: Arc<Task>,
         work: impl FnOnce(&Task) -> io::Result<Value> + Send + 'static,
     ) -> Result<(), TaskExecutionFailure> {
+        let mut tasks = lock(&self.tasks);
+        evict_expired(&mut tasks);
+        if let Some(existing) = tasks.get(&task.id) {
+            if existing.task.owner == task.owner && existing.task.tenant == task.tenant {
+                return Ok(());
+            }
+            return Err(TaskExecutionFailure::not_found(&task.id));
+        }
         let push = Arc::clone(&self.push);
         let worker_task = Arc::clone(&task);
         let thread = thread::Builder::new()
             .name(task.id.clone())
             .spawn(move || worker_task.settle(work(&worker_task), &push))
             .map_err(|_| unavailable())?;
-        let mut tasks = lock(&self.tasks);
-        evict_expired(&mut tasks);
         tasks.insert(task.id.clone(), Worker { task, thread });
         Ok(())
     }
 }
 
 impl SubtitleTaskPort for MotionSubtitles {
+    fn initial_tenant(&self, tenant: &str) -> Option<u64> {
+        let configured = self.selected_tenant.filter(|id| *id > 0)?;
+        if tenant.is_empty() || tenant.parse::<u64>().ok() == Some(configured) {
+            Some(configured)
+        } else {
+            None
+        }
+    }
+
+    fn start_initial(&self, request: StartInitialVideo) -> Result<Value, TaskExecutionFailure> {
+        let StartInitialVideo {
+            owner,
+            tenant,
+            srt,
+            width,
+            height,
+            quality,
+            request_id,
+        } = request;
+        let owner_id = u64::try_from(owner)
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| TaskExecutionFailure::not_found("motion video"))?;
+        let tenant_id = self.initial_tenant(&tenant).ok_or_else(unavailable)?;
+        let renderer =
+            absolute_binary(motion_renderer_path(&self.data_dir)).ok_or_else(unavailable)?;
+        let (ffmpeg, ffprobe) = motion_codec_paths(&self.data_dir);
+        let ffmpeg = absolute_binary(ffmpeg).ok_or_else(unavailable)?;
+        let ffprobe = absolute_binary(ffprobe).ok_or_else(unavailable)?;
+        let accepted = accept_initial_video(
+            &self.data_dir,
+            tenant_id,
+            owner_id,
+            &InitialVideoSpec {
+                srt,
+                width,
+                height,
+                quality,
+            },
+        )
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => TaskExecutionFailure::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_motion_request",
+                "Invalid motion request",
+                error.to_string(),
+            ),
+            _ => unavailable(),
+        })?;
+        let id = accepted.task_id;
+        let answer = json!({"task_id":id, "deduped":accepted.deduped});
+        if accepted.terminal {
+            return Ok(answer);
+        }
+        let task = Arc::new(Task {
+            id,
+            owner,
+            tenant: tenant_id.to_string(),
+            request_id,
+            created_at: now_millis(),
+            cancel: CancelToken::new(),
+            phase: Mutex::new(Phase::Rendering),
+            initial_phase: "render",
+        });
+        self.spawn(task, move |worker_task| {
+            let published = render_initial_video(
+                &InitialVideoRender {
+                    workdir: &accepted.workdir,
+                    tenant_id,
+                    owner_user_id: owner_id,
+                    hyperframes: &renderer,
+                    ffmpeg: &ffmpeg,
+                    ffprobe: &ffprobe,
+                },
+                &mut |command| {
+                    let timeout = if command.get_program() == ffprobe.as_os_str() {
+                        FRAME_DEADLINE
+                    } else {
+                        BURN_DEADLINE
+                    };
+                    execute_native_program(command, timeout, &worker_task.cancel)
+                },
+                || worker_task.cancel.is_cancelled(),
+                || worker_task.begin_publication(),
+            )?;
+            Ok(json!({"task_id":worker_task.id, "final_path":"final.mp4",
+                "duration":published.duration, "scenes":published.scenes}))
+        })?;
+        Ok(answer)
+    }
+
     fn start(
         &self,
         owner: i64,
@@ -246,16 +381,11 @@ impl SubtitleTaskPort for MotionSubtitles {
         style: &Value,
         request_id: &str,
     ) -> Result<Value, TaskExecutionFailure> {
-        if owner <= 0
-            || parent.is_empty()
-            || parent.len() > 64
-            || !parent
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
-        {
+        if owner <= 0 || !valid_motion_job_id(parent) {
             return Err(TaskExecutionFailure::not_found(parent));
         }
         let workdir = self.data_dir.join("motion_video").join("jobs").join(parent);
+        self.check_initial_parent(parent, tenant, &workdir)?;
         admit_subtitle_revision(&workdir, owner as u64, style).map_err(|error| {
             match error.kind() {
                 io::ErrorKind::NotFound => TaskExecutionFailure::not_found(parent),
@@ -336,15 +466,11 @@ impl SubtitleTaskPort for MotionSubtitles {
             .ok()
             .filter(|value| *value != 0)
             .ok_or_else(|| TaskExecutionFailure::not_found(&parent))?;
-        if parent.is_empty()
-            || parent.len() > 64
-            || !parent
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
-        {
+        if !valid_motion_job_id(&parent) {
             return Err(TaskExecutionFailure::not_found(&parent));
         }
         let workdir = self.data_dir.join("motion_video/jobs").join(&parent);
+        self.check_initial_parent(&parent, &tenant, &workdir)?;
         let saved_model =
             admit_scene_revision(&workdir, owner_id, &scene, scene_change(&operation)).map_err(
                 |error| match error.kind() {

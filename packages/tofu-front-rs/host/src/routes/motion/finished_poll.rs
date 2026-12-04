@@ -8,6 +8,7 @@ use std::fs;
 pub(super) fn dispatch(
     routes: &NativeRoutes,
     owner: i64,
+    tenant: &str,
     method: &Method,
     path: &str,
     query: Option<&str>,
@@ -17,7 +18,7 @@ pub(super) fn dispatch(
     let raw_id = poll.or_else(|| path.strip_prefix("/api/v4/motion/videos/abort/"))?;
     let task = percent_decode_segment(raw_id)?;
     let not_found = || v4_not_found(method, "not_found", path, request_id);
-    if !valid_id(&task) {
+    if !valid_motion_job_id(&task) {
         return Some(not_found());
     }
     let job = routes
@@ -35,7 +36,9 @@ pub(super) fn dispatch(
         .then(|| fs::read(manifest_path).ok())
         .flatten()
         .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
-    let Some(manifest) = manifest.filter(|value| manifest_owner(value) == Some(owner)) else {
+    let Some(manifest) = manifest.filter(|value| {
+        manifest_owner(value) == Some(owner) && initial_tenant_matches(routes, &task, tenant, value)
+    }) else {
         return Some(not_found());
     };
     // An owned abort request can still enter the runtime's cancellation path.

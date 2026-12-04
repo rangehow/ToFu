@@ -51,6 +51,7 @@ pub mod folders;
 pub(crate) mod http_client;
 pub mod knowledge;
 pub mod licensing;
+mod lifecycle_restart;
 pub mod llm_live;
 pub mod local_serve;
 pub mod logs;
@@ -262,6 +263,7 @@ const PAPER_RECOMMEND_LIVENESS_WINDOW_MS: u64 = 600_000;
 /// Native Rust HTTP domain router attached to [`FrontHost`](crate::FrontHost).
 pub struct NativeRoutes {
     store: Arc<dyn ApiStoragePort>,
+    restart_supervisor_port: Option<u16>,
     auth_mode_provider: Arc<dyn Fn() -> AuthModeState + Send + Sync>,
     server_build: String,
     data_dir_override: Option<PathBuf>,
@@ -310,6 +312,7 @@ impl NativeRoutes {
         };
         Arc::new(Self {
             store,
+            restart_supervisor_port: None,
             auth_mode_provider: Arc::new(AuthMode::current_state),
             server_build,
             data_dir_override: None,
@@ -343,6 +346,14 @@ impl NativeRoutes {
             task_execution: None,
             license_store: OnceLock::new(),
         })
+    }
+
+    /// Connect browser restarts to the managed worker's loopback supervisor.
+    pub fn with_restart_supervisor(mut self: Arc<Self>, port: u16) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("supervisor attaches before NativeRoutes is shared")
+            .restart_supervisor_port = Some(port);
+        self
     }
 
     /// Attach the native `/api/push` hub so native write mutations broadcast
@@ -1919,6 +1930,28 @@ where
 {
     let lock = file_mutex_for(path);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    // The operator CLI may consume an approval concurrently with this server.
+    let _approval_lock = if path
+        .file_name()
+        .is_some_and(|name| name == "lifecycle_approvals.json")
+    {
+        let make_lock = || -> std::io::Result<std::fs::File> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path.with_extension("json.lock"))?;
+            fs2::FileExt::lock_exclusive(&file)?;
+            Ok(file)
+        };
+        Some(make_lock().map_err(|err| JsonFileError::Io(err.to_string()))?)
+    } else {
+        None
+    };
 
     let current = match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {

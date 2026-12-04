@@ -132,6 +132,9 @@ of the recovered result.
 Recovery verifies the visible root answer against the concatenated native text
 parts in their original order. Incomplete answers and non-text output still
 require the resident continuation owner.
+Disabled capabilities and bindings for other actions do not block recovery.
+The no-tool settlement path requires the recovered action to have no enabled
+applicable capability.
 The workspace update and normal action terminal result share one transaction.
 The original accounting is retained without a further model call. Actions
 with unfinished model calls, tool effects or later rounds require their

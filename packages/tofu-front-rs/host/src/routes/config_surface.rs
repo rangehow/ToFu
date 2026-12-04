@@ -1305,12 +1305,15 @@ pub(crate) async fn handle(
             .flatten();
 
             match found {
-                Some(rec) => Some(v4_conditional_read_response(
-                    method,
-                    headers,
-                    &json!({"record": rec}),
-                    request_id,
-                )),
+                Some(mut rec) => {
+                    super::lifecycle_restart::project_outcome(routes, &mut rec).await;
+                    Some(v4_conditional_read_response(
+                        method,
+                        headers,
+                        &json!({"record": rec}),
+                        request_id,
+                    ))
+                }
                 None => Some(v4_not_found(
                     method,
                     "Unknown approval id",

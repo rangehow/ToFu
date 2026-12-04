@@ -271,12 +271,11 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
         let journal = |phase: &str| {
             let key = format!("1:{key_tail}-{:020}-{phase}", 4);
             if let Some(sidecar) = &sidecar {
-                sidecar.seed(
+                sidecar.query_fixture(
                     "record.get",
                     json!({
                         "namespace":"research.physical_model_attempts.v1","key":key,"user_id":1
                     }),
-                    &format!("review-journal:{phase}"),
                 )
             } else {
                 get("research.physical_model_attempts.v1", &key)

@@ -89,6 +89,16 @@ impl Sidecar {
         }
     }
 
+    pub(super) fn query_fixture(&self, operation: &str, payload: Value) -> Value {
+        let handler = tofu_sql_authority::ops::registry()[operation].handler;
+        self.backend
+            .query(
+                |session| handler(session, payload.as_object().unwrap()),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+    }
+
     pub(super) fn execute_fixture_sql(&self, statement: &str) {
         self.backend
             .command(

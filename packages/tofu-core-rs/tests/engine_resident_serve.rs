@@ -2585,6 +2585,16 @@ fn atomic_turn_admission_survives_caller_loss_and_replay() {
     assert_eq!(replay["attempt"]["attemptId"], attempt);
     assert_eq!(replay["attempt"]["taskId"], task);
     assert_eq!(replay["_needsStart"], false);
+    let wake = CommandControlClient::call(
+        &endpoint,
+        "wake",
+        "",
+        OWNER_ID,
+        json!({"attemptId": attempt}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(wake["dispatchedAttemptId"], attempt);
     wait_until("worker completion", || {
         let job = read_worker_job(&client, &task);
         (job["status"] == "succeeded").then_some(())

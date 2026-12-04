@@ -981,7 +981,7 @@ async fn orchestration_run_retains_owned_ephemeral_cursor_replay() {
 }
 
 #[tokio::test]
-async fn orchestration_task_runs_linear_control_flow_and_refuses_effects() {
+async fn orchestration_task_runs_inline_control_flow_and_refuses_effects() {
     let store = Wave6MockStore::new();
     let dir = unique_scratch_dir("orchestration-control");
     let host = spawn_host(Arc::clone(&store), AuthMode::Private, default_tokens(), dir).await;
@@ -995,9 +995,20 @@ async fn orchestration_task_runs_linear_control_flow_and_refuses_effects() {
             "name":"Control flow",
             "nodes":[
                 {"id":"start","type":"control","kind":"start"},
+                {
+                    "id":"child","type":"subflow",
+                    "params":{"scope":"inline","definition":{
+                        "name":"Inline child",
+                        "nodes":[
+                            {"id":"start","type":"control","kind":"start"},
+                            {"id":"stop","type":"control","kind":"stop"}
+                        ],
+                        "edges":[{"from":"start","to":"stop"}]
+                    }}
+                },
                 {"id":"stop","type":"control","kind":"stop"}
             ],
-            "edges":[{"from":"start","to":"stop"}]
+            "edges":[{"from":"start","to":"child"},{"from":"child","to":"stop"}]
         },
         "input":"result"
     });

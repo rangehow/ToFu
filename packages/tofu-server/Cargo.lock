@@ -2645,6 +2645,7 @@ dependencies = [
  "tofu-mcp",
  "tofu-media-studio",
  "tofu-project",
+ "tofu-research",
  "tofu-sql-authority",
  "tofu-storage-client",
  "tofu-tasks-core",

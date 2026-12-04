@@ -98,7 +98,8 @@ impl ReviewedRun {
         let mut state = ReviewState::new(plan, producer_id.to_owned(), tokens).ok()?;
         let mut expected_native_rows = Vec::new();
         if !run["checkpoint"][STATE].is_null() {
-            let retained: ReviewState = serde_json::from_value(run["checkpoint"][STATE].clone()).ok()?;
+            let retained: ReviewState =
+                serde_json::from_value(run["checkpoint"][STATE].clone()).ok()?;
             if retained.producer_id != producer_id || retained.policy != state.policy {
                 return None;
             }
@@ -158,6 +159,14 @@ impl ReviewedRun {
             self.original_prefix_checked = true;
         }
         Some(())
+    }
+
+    pub fn fully_settled(mut self, total_tokens: u64) -> bool {
+        self.native_cursor == self.expected_native_rows.len()
+            && self.check_original_prefix().is_some()
+            && self.state.pending.is_none()
+            && self.state.settled.len() >= usize::from(self.state.policy.primary_judges)
+            && self.state.consumed_tokens == total_tokens
     }
 
     pub fn transition(

@@ -1075,8 +1075,7 @@ judge count, budget digest, and the prior attempt ordinal to the original
 rubric input. It selects an unentered review slot, waits on a pending receipt,
 and carries settled responses and usage into the original evaluate checkpoint
 when no unresolved issues remain. A split result adds the historical
-tiebreaker. The public resume route still requires a resident owner to issue
-and persist these facts before it can enter the review phase. Legacy journals
+tiebreaker. The model runner is still needed to enter missing review slots. Legacy journals
 do not identify the judge slot, retain the returned rubric, or freeze the
 judge count, so recovery preserves confirmed prior work without guessing which
 model call to repeat.
@@ -1090,8 +1089,15 @@ command cannot reserve an already-entered slot, even when the owner lost its
 acknowledgement. The matching attempt can settle once with exact provider
 usage and the original response, including a malformed rubric or an actual
 charge above the reservation. Later reservations use the actual cumulative
-charge. Pending intents and unidentified old calls remain held. This storage
-capability does not wire the public resume endpoint to a model runner.
+charge. Pending intents and unidentified old calls remain held.
+
+The public record resume endpoint also publishes an issue-free evaluation
+whose required review responses have all been settled. It reconstructs the
+exact rubric requests, checks each retained response and derives the evaluation
+checkpoint. The publication transaction rechecks the old producer, original
+checkpoints, review state and both producer segments of the physical journal,
+then writes the results, artifacts and list entry together. Paid responses
+remain retained when their rubric is malformed or the evaluation needs revision.
 
 The transition adds at most three retained review response and usage pairs to
 the run, plus the existing two physical journal records per entered slot. In

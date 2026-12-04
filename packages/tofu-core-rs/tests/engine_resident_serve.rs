@@ -3129,6 +3129,13 @@ fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
     assert!(settle("terminal-settlement", 4, &active).is_err());
     assert_eq!(read_checkpoint()["status"], "done");
     assert_eq!(read_checkpoint()["content"], "Settled role");
+    let stop = client.command("worker_job.request_cancel", json!({
+        "task_id":task_id,"user_id":OWNER_ID,"reason":"too_late","now_ms":now_unix_ms(),
+    }).as_object(), Some("stop-between-role-and-flow"), None).unwrap();
+    assert_eq!(stop["accepted"], false);
+    assert_eq!(stop["alreadyTerminal"], true);
+    assert_eq!(stop["taskStatus"], "done");
+    assert_eq!(stop["job"]["status"], "running");
     let retired = client
         .command(
             "orchestration.run.retire_interrupted",

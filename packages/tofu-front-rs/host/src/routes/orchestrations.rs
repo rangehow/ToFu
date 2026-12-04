@@ -1436,8 +1436,9 @@ async fn handle_abort_task(
             return Some(raw_json_response(method, StatusCode::OK, &mutation));
         }
         if receipt["alreadyTerminal"] == true {
+            let terminal_status = receipt["taskStatus"].as_str().unwrap_or(&status);
             let mutation = orch_mutation_envelope(
-                "abort_run", false, "terminal", run_id, &status, Some(true), Some(true), false, true,
+                "abort_run", false, "terminal", run_id, terminal_status, Some(true), Some(true), false, true,
             );
             return Some(raw_mutation_error(
                 method, StatusCode::CONFLICT, "Run is already terminal", mutation, request_id,

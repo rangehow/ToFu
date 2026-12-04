@@ -109,12 +109,14 @@ obsolete tests misleading coverage of the live request.
 
 Long pipelines checkpoint at semantic stages (see Invariants). Abort closes runtime state and prevents later background callbacks from overwriting a terminal result. Auto-research overlaps its two independent primary judges behind a two-call ceiling; only material disagreement adds a third call, and final repository publication retries after every model-backed checkpoint. The survey boundary treats `open_gaps[].id` as a mechanical cross-stage handle: missing or duplicate model-authored handles are repaired deterministically after evidence verification, while the stage gate rejects any artifact still lacking a usable handle before ideation begins.
 
-The Rust research domain can reconstruct a terminal discovery result from five
-validated stage checkpoints and confirmed artifact publication. Both storage
-authorities can compare-and-swap the recovered run and its list index in one
-transaction. The record and action resume endpoints still require their
-execution owners, with the first integration limited to the published,
-unbudgeted discovery checkpoint.
+`POST /api/v4/research/records/{task_id}/resume` can finish an owned,
+non-budgeted discovery record whose five workflow stages and durable
+publication acknowledgement are already checkpointed. It reconstructs the
+terminal result and usage from the frozen artifacts, then updates the run and
+its list index together through storage CAS. A retry returns the same task
+identity with a deduplication receipt. Incomplete workflows, budgeted
+discovery and action continuations still require their respective native
+execution owners.
 
 The Rust publication stage validates the harvest, survey, ideation and
 evaluation checkpoints before sending the survey and evaluated ideas to the

@@ -76,7 +76,7 @@ const DIAG_SEEK_THRESHOLD_BYTES: u64 = 2_000_000;
 const DIAG_TAIL_WINDOW_BYTES: u64 = 1_000_000;
 
 const CEILING_TIERS: [&str; 5] = ["write", "exec", "gui", "egress", "codex_login"];
-const DEFAULT_KINDS: [&str; 3] = ["computer", "server", "browser"];
+const DEFAULT_KINDS: [&str; 3] = tofu_contracts::desktop_pairing::DEVICE_KINDS;
 
 enum DevicesRoute {
     Defaults,
@@ -3202,17 +3202,7 @@ async fn unbind_node_credentials(routes: &NativeRoutes, owner: i64, credentials:
 }
 
 fn policy_forget_node_in_place(record: &mut Map<String, Value>, node_id: &str) {
-    if let Some(ceilings) = record.get_mut("ceilings").and_then(Value::as_object_mut) {
-        ceilings.remove(node_id);
-    }
-    if let Some(defaults) = record.get_mut("defaults").and_then(Value::as_object_mut) {
-        for v in defaults.values_mut() {
-            if v.as_str() == Some(node_id) {
-                *v = Value::Null;
-            }
-        }
-    }
-    record.remove("last_ceiling_write");
+    tofu_contracts::desktop_pairing::reset_node_policy(record, node_id);
 }
 
 #[allow(clippy::result_large_err)]
@@ -3459,8 +3449,6 @@ async fn handle_desktop_node_confirm(
         }
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
-    let tenant_id = tenant_id_str(principal);
-
     let Some((orig_rec, row_ver)) = (match read_node_row(routes, owner, node_id).await {
         Ok(opt) => opt,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
@@ -3485,7 +3473,6 @@ async fn handle_desktop_node_confirm(
     }
 
     let mut updated = orig_rec.clone();
-    let mut revoked: Vec<String> = Vec::new();
     let orig_state = orig_rec
         .get("state")
         .and_then(Value::as_str)
@@ -3501,31 +3488,46 @@ async fn handle_desktop_node_confirm(
     if orig_state == "pending" {
         updated.insert("state".to_owned(), Value::String("active".to_owned()));
         updated.insert("confirmedAt".to_owned(), Value::from(now));
-    } else if let Some(rep) = orig_rec.get("replacement").and_then(Value::as_object) {
-        if !orig_cred.is_empty() {
-            revoked.push(orig_cred.clone());
-        }
-        for (dst, src) in [
-            ("credentialId", "credentialId"),
-            ("fingerprint", "fingerprint"),
-            ("platform", "platform"),
-            ("kind", "kind"),
-            ("pairedAt", "pairedAt"),
-        ] {
-            if let Some(v) = rep.get(src) {
-                updated.insert(dst.to_owned(), v.clone());
+    } else if let ("active", Some(replacement)) = (
+        orig_state.as_str(),
+        orig_rec.get("replacement").and_then(Value::as_object),
+    ) {
+        use tofu_contracts::desktop_pairing::{Replacement, RECORDS, REPLACE};
+        let Some(credential) = replacement.get("credentialId").and_then(Value::as_str) else {
+            let error = integrity_err("Pending desktop replacement has no credential");
+            return Some(v4_storage_problem(method, &error, path, request_id, false));
+        };
+        let suffix = match random_hex(16) {
+            Ok(suffix) => suffix,
+            Err(message) => {
+                let error = RouteStorageError::new("database_unavailable", message, true, Some(100), None);
+                return Some(v4_storage_problem(method, &error, path, request_id, false));
             }
-        }
-        updated.insert("confirmedAt".to_owned(), Value::from(now));
-        updated.insert("origin".to_owned(), Value::String("pairing".to_owned()));
-        updated.insert("replacement".to_owned(), Value::Null);
-        if let Some(rep_name) = rep
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            updated.insert("name".to_owned(), Value::String(rep_name.to_owned()));
-        }
+        };
+        let request = Replacement {
+            node_id: node_id.to_owned(),
+            node_version: row_ver as u64,
+            old_credential: orig_cred,
+            pending_credential: credential.to_owned(),
+            tenant: tenant_id_str(principal),
+            name: name_opt,
+        };
+        let payload = json!({"namespace": RECORDS, (REPLACE): request});
+        let result = routes.command(
+            "record.put", payload.as_object().unwrap().clone(),
+            Some(format!("desktop-replacement:{suffix}")),
+        ).await;
+        return Some(match result {
+            Ok(receipt) => {
+                routes.notify_devices_changed(owner);
+                v4_json_response(method, StatusCode::OK, &receipt, request_id)
+            }
+            Err(error) if error.code == "database_conflict" => v4_problem_with_code(
+                method, StatusCode::CONFLICT, "conflict",
+                "Device changed during confirmation. Refresh before retrying.", path, request_id,
+            ),
+            Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+        });
     } else if orig_rec.get("conflict").is_none_or(Value::is_null) && name_opt.is_none() {
         return Some(v4_problem_with_code(
             method,
@@ -3572,17 +3574,13 @@ async fn handle_desktop_node_confirm(
     };
     match commit_device_policy(routes, owner, &policy, pol_ver, vec![witness], check_only).await {
         Ok(_) => {
-            if !revoked.is_empty() {
-                revoke_node_credentials(routes, owner, &tenant_id, &revoked).await;
-                unbind_node_credentials(routes, owner, &revoked).await;
-            }
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
                 &json!({
                     "node_id": node_id,
                     "state": new_state,
-                    "revoked_credentials": revoked,
+                    "revoked_credentials": [],
                     "disconnected": [],
                 }),
                 request_id,

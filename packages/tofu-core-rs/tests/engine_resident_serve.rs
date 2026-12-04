@@ -4486,8 +4486,8 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
     })), &[200]);
     assert_eq!(poll["node"], json!({"state":"pending_confirmation","fingerprint":paired["fingerprint"]}));
     assert_eq!(poll["commands"], json!([]));
+    let confirm = "/api/v4/desktop/nodes/pairing-fixture-node/confirm";
     if let Some(sidecar) = &sidecar {
-        let confirm = "/api/v4/desktop/nodes/pairing-fixture-node/confirm";
         app.request("POST", confirm, foreign_owner, Some(json!({})), 401);
         write_schema(sidecar, concat!(
             "CREATE TRIGGER force_desktop_confirmation_failure BEFORE INSERT ON storage_records ",
@@ -4510,11 +4510,101 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
         assert!(active_poll.get("node").is_none());
         app.request("POST", confirm, owner, Some(json!({})), 409);
         assert_eq!(active_poll["commands"], json!([]));
+    } else {
+        app.request("POST", confirm, owner, Some(json!({})), 200);
     }
     redeem(&app, code, &[409]);
     redeem(&app, link, &[409]);
+    let replacement_mint = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
+    let replacement = redeem(&app, replacement_mint["data"]["code"].as_str().unwrap(), &[201]);
+    let replacement = &replacement["data"];
+    let replacement_token = replacement["token"].as_str().unwrap();
+    let new_id = replacement["id"].as_str().unwrap();
+    let old_id = paired["id"].as_str().unwrap();
+    let poll_node = |app: &ComposedHttp, token: &str, expected: u16| {
+        app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {token}"), Some(json!({
+            "agent":{"agent_id":"pairing-fixture-node","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
+        })), &[expected])
+    };
+    assert!(poll_node(&app, token, 200).get("node").is_none());
+    assert_eq!(poll_node(&app, replacement_token, 200)["node"]["fingerprint"], replacement["fingerprint"]);
+    let binding = |id| json!({"namespace":"desktop.node.credential.v1","key":format!("{OWNER_ID}:{id}")});
+    let new_binding = binding(new_id);
+    let fixture = |operation, id: &str, payload: &Value| {
+        if let Some(sidecar) = &sidecar {
+            sqlite_fixture_command(&sidecar.backend, operation, id, payload.clone());
+        } else {
+            db.as_ref().unwrap().client().command(operation, payload.as_object(), Some(id), None).unwrap();
+        }
+    };
+    let policy_key = OWNER_ID.to_string();
+    let policy_identity = json!({"namespace":"desktop.device_policy.v1","key":policy_key});
+    let mut seeded_policy = policy_identity.clone();
+    seeded_policy["expected_version"] = json!(1);
+    let ceiling = json!({"write":true,"exec":false,"gui":false,"egress":false,"codex_login":false});
+    seeded_policy["value"] = json!({
+        "version":1,"owner":OWNER_ID,
+        "ceilings":{"pairing-fixture-node":ceiling,"other-node":ceiling},
+        "defaults":{"computer":"other-node","server":"pairing-fixture-node","browser":null},
+    });
+    fixture("record.put", "pair-replacement-policy", &seeded_policy);
+    fixture("record.delete", "pair-remove-replacement-binding", &new_binding);
+    app.request("POST", confirm, owner, Some(json!({})), 409);
+    assert!(poll_node(&app, token, 200).get("node").is_none());
+    assert_eq!(poll_node(&app, replacement_token, 200)["node"]["fingerprint"], replacement["fingerprint"]);
+    let mut value = new_binding.clone();
+    value["expected_version"] = json!(0);
+    value["value"] = json!({"version":1,"owner":OWNER_ID,"credentialId":new_id,"nodeId":"pairing-fixture-node"});
+    fixture("record.put", "pair-restore-replacement-binding", &value);
+    if let Some(sidecar) = &sidecar {
+        write_schema(sidecar, concat!(
+            "CREATE TRIGGER force_replacement_binding_failure BEFORE DELETE ON storage_records ",
+            "WHEN OLD.namespace = 'desktop.node.credential.v1' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure retiring the old desktop binding'); END",
+        ));
+        app.request("POST", confirm, owner, Some(json!({})), 500);
+        assert!(poll_node(&app, token, 200).get("node").is_none());
+        assert_eq!(poll_node(&app, replacement_token, 200)["node"]["fingerprint"], replacement["fingerprint"]);
+        write_schema(sidecar, "DROP TRIGGER force_replacement_binding_failure");
+    }
+    let activated = app.request("POST", confirm, owner, Some(json!({"name":"Replaced fixture"})), 200);
+    assert_eq!(activated["data"]["revoked_credentials"], json!([old_id]));
+    assert!(poll_node(&app, replacement_token, 200).get("node").is_none());
+    poll_node(&app, token, 401);
+    drop(app);
+    if let Some(authority) = db.take() {
+        authority.shutdown();
+        let reopened = IsolatedTofuDb::open_or_init(root.join("db"));
+        reopened.write_storage_config(&storage);
+        db = Some(reopened);
+    }
+    if let Some(authority) = sidecar.take() {
+        drop(authority);
+        sidecar = Some(SqlSidecar::start(&root, &storage));
+    }
+    let app = ComposedHttp::start(&root, &storage);
+    assert!(poll_node(&app, replacement_token, 200).get("node").is_none());
+    poll_node(&app, token, 401);
+    let read = |payload: Value| {
+        if let Some(sidecar) = &sidecar {
+            let spec = &tofu_sql_authority::ops::registry()["record.get"];
+            sidecar.backend.query(
+                |session| (spec.handler)(session, payload.as_object().unwrap()),
+                Instant::now() + WATCHDOG,
+            ).unwrap()
+        } else {
+            db.as_ref().unwrap().client().query("record.get", payload.as_object(), None, None).unwrap()
+        }
+    };
+    assert!(read(binding(old_id)).is_null());
+    assert_eq!(read(binding(new_id))["value"]["nodeId"], "pairing-fixture-node");
+    let policy = read(policy_identity);
+    assert!(policy["value"]["ceilings"].get("pairing-fixture-node").is_none());
+    assert_eq!(policy["value"]["ceilings"]["other-node"], ceiling);
+    assert_eq!(policy["value"]["defaults"]["computer"], "other-node");
+    assert!(policy["value"]["defaults"]["server"].is_null());
     let fresh = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
-    for _ in 0..8 {
+    for _ in 0..10 {
         redeem(&app, "invalid-link", &[409]);
     }
     redeem(&app, fresh["data"]["code"].as_str().unwrap(), &[429]);

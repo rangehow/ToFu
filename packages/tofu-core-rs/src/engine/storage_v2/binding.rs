@@ -299,7 +299,7 @@ pub fn read_checkpoint_archive(
         .map_err(storage_error)
 }
 
-/// Retire a proven-dead source Attempt to `interrupted` with resumable settlement options.
+/// Settle an interrupted Attempt while preserving its existing projection.
 #[allow(clippy::too_many_arguments)]
 pub fn retire_attempt_interrupted(
     client: &StorageV2Client,
@@ -325,6 +325,11 @@ pub fn retire_attempt_interrupted(
         "attemptId": identity.attempt_id,
     });
     admit(event.clone()).map_err(|_| refused("Invalid contracted retirement event"))?;
+    let (evidence, finish_reason) = if cause == "user_abort" {
+        ("user_abort", "aborted")
+    } else {
+        ("system_recovery", "interrupted")
+    };
     let mut payload = json!({
         "attempt_id": identity.attempt_id,
         "user_id": identity.owner_user_id,
@@ -334,9 +339,9 @@ pub fn retire_attempt_interrupted(
         "settlement": {
             "outcome": "interrupted",
             "cause": cause,
-            "evidence": "system_recovery",
+            "evidence": evidence,
             "streamState": Value::Null,
-            "providerFinishReason": "interrupted",
+            "providerFinishReason": finish_reason,
             "error": Value::Null,
             "resumeOptions": [
                 {"operation": "continue", "anchor": {}},

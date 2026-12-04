@@ -3914,7 +3914,7 @@ fn delete_receipt_command_id(kind: &str, identities: &[&str]) -> String {
     format!("{kind}:{}", sha256_hex_bytes(joined.as_bytes()))
 }
 
-fn raw_v3_ok(method: &Method, val: &Value) -> Response<BoxBody> {
+pub(super) fn raw_v3_ok(method: &Method, val: &Value) -> Response<BoxBody> {
     let mut owned = val.clone();
     if let Some(obj) = owned.as_object_mut() {
         obj.entry("ok".to_owned()).or_insert(Value::Bool(true));
@@ -3923,7 +3923,7 @@ fn raw_v3_ok(method: &Method, val: &Value) -> Response<BoxBody> {
     json_bytes_response(method, StatusCode::OK, bytes, None, &[])
 }
 
-fn native_turn_command_error(
+pub(super) fn native_turn_command_error(
     method: &Method,
     err: &crate::routes::RouteStorageError,
     operation: &str,

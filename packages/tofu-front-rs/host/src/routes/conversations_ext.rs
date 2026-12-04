@@ -14,12 +14,13 @@
 //! - `POST` `/api/v4/conversations/{conversation_id}/turns/{turn_id}/plan/execute`
 //! - `POST` `/api/v4/chat/abort-conv/{conv_id}`
 
+use super::conversations::{native_turn_command_error, raw_v3_ok};
 use crate::auth::AuthContext;
 use crate::routes::{
-    now_seconds, parse_json_body, percent_decode_segment, query_param, require_owner_id,
-    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_forbidden,
-    v4_internal_error, v4_json_response, v4_not_found, v4_storage_problem, v4_unauthorized,
-    JsonFileError, NativeRoutes,
+    now_millis, now_seconds, parse_json_body, percent_decode_segment, query_param,
+    require_owner_id, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_problem,
+    v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -612,40 +613,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let mut q = Map::new();
-            q.insert("attempt_id".to_owned(), Value::String(attempt_id));
-            q.insert("user_id".to_owned(), Value::from(owner));
-            q.insert("include_execution_config".to_owned(), Value::Bool(false));
-            match routes.query("turn.attempt.get", q).await {
-                Ok(Value::Null) => Some(crate::routes::json_bytes_response(
-                    method,
-                    StatusCode::NOT_FOUND,
-                    serde_json::to_vec(&json!({
-                        "ok": false,
-                        "error": "Attempt not found",
-                        "request_id": request_id,
-                    }))
-                    .unwrap_or_else(|_| b"{}".to_vec()),
-                    Some("no-store"),
-                    &[],
-                )),
-                Err(err) if err.code == "database_not_found" => {
-                    Some(crate::routes::json_bytes_response(
-                        method,
-                        StatusCode::NOT_FOUND,
-                        serde_json::to_vec(&json!({
-                            "ok": false,
-                            "error": "Attempt not found",
-                            "request_id": request_id,
-                        }))
-                        .unwrap_or_else(|_| b"{}".to_vec()),
-                        Some("no-store"),
-                        &[],
-                    ))
-                }
-                Ok(_) => None,
-                Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
-            }
+            Some(abort_attempt(routes, owner, &attempt_id, method, path, request_id).await)
         }
         ConvExtRoute::ChatAbortConv(conv_id) => {
             if require_owner_id(principal).is_none() {
@@ -665,5 +633,324 @@ pub(crate) async fn handle(
                 request_id,
             ))
         }
+    }
+}
+
+async fn abort_attempt(
+    routes: &NativeRoutes,
+    owner: i64,
+    attempt_id: &str,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let query =
+        json!({"attempt_id": attempt_id, "user_id": owner, "include_execution_config": false});
+    let query = query.as_object().unwrap();
+    let not_found = || {
+        crate::routes::json_bytes_response(
+            method,
+            StatusCode::NOT_FOUND,
+            serde_json::to_vec(&json!({
+                "ok": false, "error": "Attempt not found", "request_id": request_id,
+            }))
+            .expect("Attempt error is serializable"),
+            Some("no-store"),
+            &[],
+        )
+    };
+    let conflict = || {
+        v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "attempt_abort_unconfirmed",
+            "The execution owner could not confirm this Attempt was stopped.",
+            path,
+            request_id,
+        )
+    };
+    let terminal_response = |attempt: &Value| {
+        let status = attempt["status"].as_str()?;
+        matches!(
+            status,
+            "completed" | "interrupted" | "truncated" | "failed" | "superseded"
+        )
+        .then(|| {
+            raw_v3_ok(
+                method,
+                &json!({"attemptId": attempt_id, "status": status, "alreadyTerminal": true}),
+            )
+        })
+    };
+    let latest_terminal = || async {
+        match routes.query("turn.attempt.get", query.clone()).await {
+            Ok(latest) => terminal_response(&latest).unwrap_or_else(conflict),
+            Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+        }
+    };
+
+    let attempt = match routes.query("turn.attempt.get", query.clone()).await {
+        Ok(Value::Null) => return not_found(),
+        Ok(value) => value,
+        Err(error) if error.code == "database_not_found" => return not_found(),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    if let Some(response) = terminal_response(&attempt) {
+        return response;
+    }
+    let Some(conversation_id) = attempt["conversationId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    else {
+        return conflict();
+    };
+    if let Some(queue_id) = attempt["queueBinding"]["queueId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    {
+        let payload = Map::from_iter([
+            ("conversation_id".into(), json!(conversation_id)),
+            ("queue_id".into(), json!(queue_id)),
+            ("user_id".into(), json!(owner)),
+        ]);
+        let command_id = format!("turn-queue-cancel:{conversation_id}:{queue_id}");
+        let result = match routes
+            .command("turn.queue.cancel", payload, Some(command_id))
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                return native_turn_command_error(method, &error, "turn.queue.cancel", request_id)
+            }
+        };
+        routes.notify_conv_changed(owner, conversation_id, None, false);
+        return raw_v3_ok(
+            method,
+            &json!({
+                "attemptId": attempt_id, "status": "cancelled", "queueId": queue_id,
+                "cancelled": result["cancelled"] == true,
+                "deletedTurnIds": result["deletedTurnIds"].as_array().cloned().unwrap_or_default(),
+            }),
+        );
+    }
+
+    let Some(task_id) = attempt["taskId"].as_str().filter(|id| !id.is_empty()) else {
+        return conflict();
+    };
+    if task_id == format!("conversation-attempt:{attempt_id}") {
+        let now = now_millis();
+        let payload = Map::from_iter([
+            ("task_id".into(), json!(task_id)),
+            ("user_id".into(), json!(owner)),
+            ("now_ms".into(), json!(now)),
+            ("reason".into(), json!("attempt_stopped_by_user")),
+        ]);
+        let command_id = format!("turn-worker-cancel:{owner}:{attempt_id}:{now}");
+        match routes
+            .command("worker_job.request_cancel", payload, Some(command_id))
+            .await
+        {
+            Ok(result) if result["accepted"] == true => {}
+            Ok(result) if result["alreadyTerminal"] == true => {
+                return latest_terminal().await;
+            }
+            Ok(_) => return conflict(),
+            Err(error) => {
+                return native_turn_command_error(
+                    method,
+                    &error,
+                    "worker_job.request_cancel",
+                    request_id,
+                )
+            }
+        }
+    } else if let Some(execution) = routes.task_execution() {
+        if let Err(error) = execution.abort_task(owner, task_id) {
+            if error.status == StatusCode::NOT_FOUND {
+                return latest_terminal().await;
+            }
+            return v4_problem(
+                method,
+                error.status,
+                &error.code,
+                &error.title,
+                &error.detail,
+                path,
+                request_id,
+            );
+        }
+    } else {
+        return conflict();
+    }
+    routes.notify_conv_changed(owner, conversation_id, None, false);
+    raw_v3_ok(
+        method,
+        &json!({"attemptId": attempt_id, "status": "abort_signaled"}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+    use std::sync::{Arc, Mutex};
+
+    struct StopStore {
+        attempt: Value,
+        reply: Value,
+        writes: Mutex<Vec<(String, Map<String, Value>)>>,
+    }
+
+    impl ApiStoragePort for StopStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            assert_eq!(operation, "turn.attempt.get");
+            assert_eq!(payload["attempt_id"], "att");
+            Ok(if payload["user_id"] == 7 {
+                self.attempt.clone()
+            } else {
+                Value::Null
+            })
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            assert!(command_id.is_some());
+            assert_eq!(payload["user_id"], 7);
+            self.writes
+                .lock()
+                .unwrap()
+                .push((operation.to_owned(), payload.clone()));
+            Ok(self.reply.clone())
+        }
+    }
+
+    async fn request_stop(
+        routes: &NativeRoutes,
+        owner: i64,
+        scope: &str,
+        body: &'static [u8],
+    ) -> (StatusCode, Value) {
+        let principal = AuthContext {
+            key_id: "test".to_owned(),
+            name: "test".to_owned(),
+            scopes: [scope.to_owned()].into_iter().collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner),
+            account_user_id: owner.to_string(),
+            tenant_id: Some("default".to_owned()),
+        };
+        let headers = [(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        )]
+        .into_iter()
+        .collect();
+        let response = routes
+            .handle_with_peer(
+                &Method::POST,
+                "/api/v4/attempts/att/abort",
+                None,
+                &headers,
+                Bytes::from_static(body),
+                None,
+                Some(&principal),
+                "test",
+            )
+            .await
+            .expect("Attempt Stop is handled by the native router");
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn attempt_stop_writes_owned_durable_worker_cancellation() {
+        let store = Arc::new(StopStore {
+            attempt: json!({"status": "running", "conversationId": "conv", "taskId": "conversation-attempt:att"}),
+            reply: json!({"accepted": true}),
+            writes: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let (status, body) = request_stop(&routes, 8, "chat", b"").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["ok"], false);
+        assert_eq!(
+            request_stop(&routes, 7, "agents:run", b"").await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request_stop(&routes, 7, "chat", br#"{"taskId":"other"}"#)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(store.writes.lock().unwrap().is_empty());
+
+        for _ in 0..2 {
+            assert_eq!(
+                request_stop(&routes, 7, "chat", b"{}").await,
+                (
+                    StatusCode::OK,
+                    json!({"ok": true, "attemptId": "att", "status": "abort_signaled"})
+                )
+            );
+        }
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 2);
+        for (operation, payload) in writes.iter() {
+            assert_eq!(operation, "worker_job.request_cancel");
+            assert_eq!(payload["task_id"], "conversation-attempt:att");
+            assert_eq!(payload["reason"], "attempt_stopped_by_user");
+            assert!(payload["now_ms"].as_u64().unwrap() > 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn attempt_stop_reports_terminal_and_queue_outcomes() {
+        let terminal = Arc::new(StopStore {
+            attempt: json!({"status": "completed", "conversationId": "conv"}),
+            reply: Value::Null,
+            writes: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(terminal.clone());
+        assert_eq!(
+            request_stop(&routes, 7, "chat", b"").await,
+            (
+                StatusCode::OK,
+                json!({"ok": true, "attemptId": "att", "status": "completed", "alreadyTerminal": true})
+            )
+        );
+        assert!(terminal.writes.lock().unwrap().is_empty());
+
+        let queued = Arc::new(StopStore {
+            attempt: json!({"status": "pending", "conversationId": "conv", "queueBinding": {"queueId": "q"}}),
+            reply: json!({"cancelled": true, "deletedTurnIds": ["in", "out"]}),
+            writes: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(queued.clone());
+        assert_eq!(
+            request_stop(&routes, 7, "chat", b"").await,
+            (
+                StatusCode::OK,
+                json!({"ok": true, "attemptId": "att", "status": "cancelled",
+                "cancelled": true, "queueId": "q", "deletedTurnIds": ["in","out"]})
+            )
+        );
+        let writes = queued.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, "turn.queue.cancel");
+        assert_eq!(writes[0].1["queue_id"], "q");
     }
 }

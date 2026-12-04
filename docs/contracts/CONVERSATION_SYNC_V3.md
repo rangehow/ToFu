@@ -454,6 +454,17 @@ common owners.
 
 Every operation receives authenticated `user_id` explicitly. No v2
 conversation route or attempt-scoped conversation EventSource exists.
+An Attempt Stop resolves the Attempt under the authenticated owner and
+targets that Attempt's bound worker job. Its `abort_signaled` receipt confirms
+durable cancellation. The UI learns the terminal status through Turn replay.
+If the job has not started, the worker publishes the interrupted Turn under
+its claimed publication fence before closing the job, with no provider call.
+If the worker is already streaming, it keeps the committed partial response
+and settles the Turn through the usual execution path. Stopping an already
+terminal Attempt returns its status without issuing another cancellation.
+For a queue-bound Attempt, Stop uses the same queue-cancellation operation as
+the explicit queue API and returns its `cancelled` and `deletedTurnIds` fields.
+
 Turn and lane deletes are idempotent per delete intent: repeating the same
 turn set (in any order) or the same lane returns the recorded response; a
 different request naming an absent turn or lane answers `404`.

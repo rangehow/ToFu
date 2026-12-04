@@ -1013,6 +1013,19 @@ written, and editable, by many people.
   fences ticks, configuration changes and new sessions until the next hosting
   lifecycle starts, a session leaves the registry only once it joined, and
   shutdown asks it to stop when its drain begins.
+- **Native resident ingress.** The owner-bound Rust child polls verified,
+  enabled GitHub accounts with a stored start frontier. It runs serially
+  with the GitHub outbox. The same outbound authority resolves the current
+  vault credential for each request and checks the origin before a redirect
+  or pagination request. It persists the provider's cadence and retry date
+  before reading threads. Recognized notifications and watched threads use
+  the existing opening-post, issue-comment and review-comment projections.
+  Event claims use the existing owner-scoped ordered IDs and retain the
+  original record on replay. A thread cursor moves after its event claims.
+  The account frontier and conditional timestamp move after all thread
+  claims and cursor writes succeed. Closing the resident child cancels its
+  in-flight request and joins the worker. Events admitted by this stage
+  remain pending for the separate conversation-delivery owner.
 - **Watch reads the thread directly.** GitHub documents notifications as
   updates for subscribed activity and offers one's own updates only as an
   email option, so the owner's own comments are seen by reading watched

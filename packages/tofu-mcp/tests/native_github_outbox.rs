@@ -95,7 +95,13 @@ impl Drop for Storage {
     }
 }
 
-fn https_fixture(directory: &Path, probe: bool) -> (Process, u64) {
+enum Fixture {
+    Outbox,
+    Probe,
+    Inbox,
+}
+
+fn https_fixture(directory: &Path, fixture: Fixture) -> (Process, u64) {
     let key = directory.join("tls-key.pem");
     let cert = directory.join("tls-cert.pem");
     let ca = directory.join("tls-ca.pem");
@@ -153,8 +159,9 @@ fn https_fixture(directory: &Path, probe: bool) -> (Process, u64) {
         .arg(&cert)
         .arg("-extfile")
         .arg(&extensions));
-    let program = if probe {
-        r#"import https from 'node:https';
+    let program = match fixture {
+        Fixture::Probe => {
+            r#"import https from 'node:https';
 import {readFileSync} from 'node:fs';
 const requests = [];
 const server = https.createServer({
@@ -192,8 +199,9 @@ process.stdin.once('end', () => {
 });
 process.stdin.resume();
 "#
-    } else {
-        r#"
+        }
+        Fixture::Outbox => {
+            r#"
 
 import https from 'node:https';
 import {readFileSync} from 'node:fs';
@@ -227,12 +235,74 @@ server.listen(0,'127.0.0.1', () => process.stdout.write(JSON.stringify({port:ser
 process.stdin.once('end', () => { if (posted !== 1) process.exitCode = 4; server.close(); });
 process.stdin.resume();
 "#
+        }
+        Fixture::Inbox => {
+            r#"import https from 'node:https';
+import {readFileSync, writeFileSync} from 'node:fs';
+const inbox = process.argv[3] + '/inbox-held';
+const since = 'Wed, 01 Jan 2025 00:00:00 GMT';
+const lastModified = 'Thu, 02 Jan 2025 00:03:00 GMT';
+let polls = 0, pages = 0, comments = 0, issue = 0;
+const thread = {
+  subject:{type:'Issue',url:'https://unused.example/repos/foo/bar/issues/12',title:'Fixture issue'},
+  repository:{full_name:'foo/bar'}, updated_at:'2025-01-02T00:05:00Z',
+};
+const reply = {id:321,user:{id:91,login:'sender'},body:'@local-owner fixture',
+  created_at:'2025-01-02T00:00:02Z',updated_at:'2025-01-02T00:00:03Z'};
+const server = https.createServer({
+  key: readFileSync(process.argv[1]), cert: readFileSync(process.argv[2]),
+}, (req,res) => {
+  const fail = () => { process.exitCode = 6; return res.writeHead(422).end(); };
+  if (req.method !== 'GET' || req.headers.authorization !== 'Bearer native-mock-github-token-one') return fail();
+  const url = new URL(req.url, 'https://127.0.0.1');
+  if (url.pathname === '/notifications') {
+    if (url.searchParams.get('page') === '2') {
+      ++pages;
+      return res.writeHead(200).end(JSON.stringify([thread]));
+    }
+    if (url.searchParams.get('all') !== 'true' || url.searchParams.get('per_page') !== '50') return fail();
+    ++polls;
+    if (req.headers['if-modified-since'] !== (polls === 1 ? since : lastModified)) return fail();
+    if (polls === 6) { writeFileSync(inbox,'held'); return; }
+    if (polls === 5) return res.writeHead(429, {'retry-after':'1'}).end('{}');
+    if (polls === 3 || polls === 4) return res.writeHead(304, {'x-poll-interval':'1'}).end();
+    const headers = {'x-poll-interval':'1','last-modified':lastModified};
+    if (polls === 1) headers.link = '</notifications?page=2>; rel="next"';
+    const updated = polls === 2 ? {...thread, updated_at:'2025-01-02T00:10:00Z'} : thread;
+    return res.writeHead(200,headers).end(JSON.stringify([updated]));
+  }
+  if (url.pathname === '/repos/foo/bar/issues/12') {
+    ++issue;
+    return res.writeHead(200).end(JSON.stringify({
+      id:200,user:{id:91,login:'sender'},title:'Fixture issue', created_at:'2025-01-01T00:00:00Z',
+    }));
+  }
+  if (url.pathname === '/repos/foo/bar/issues/12/comments' && url.searchParams.get('per_page') === '100') {
+    ++comments;
+    if (polls === 2) return res.writeHead(500).end('{}');
+    if (polls === 4) {
+      if (req.headers['if-none-match'] !== '"comments"') return fail();
+      return res.writeHead(304).end();
+    }
+    return res.writeHead(200, {'etag':'"comments"'}).end(JSON.stringify([reply]));
+  }
+  return fail();
+});
+server.listen(0,'127.0.0.1', () => process.stdout.write(JSON.stringify({port:server.address().port}) + '\n'));
+process.stdin.once('end', () => {
+  if (polls !== 6 || pages !== 1 || comments !== 4 || issue !== 1) process.exitCode = 7;
+  server.close();
+});
+process.stdin.resume();
+"#
+        }
     };
     let mut process = Process(
         Command::new("node")
             .args(["--input-type=module", "--eval", program])
             .arg(&key)
             .arg(&cert)
+            .arg(directory)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -248,12 +318,7 @@ process.stdin.resume();
     (process, port)
 }
 
-#[test]
-fn approved_outbox_item_is_posted_once_by_the_resident_child_and_keeps_its_receipt() {
-    let directory = tempfile::tempdir().unwrap();
-    let config = directory.path();
-    let (mut github, port) = https_fixture(config, false);
-    let storage = Storage::start(config);
+fn write_local_github_vault(config: &Path) {
     std::fs::write(config.join("server_config.json"), "{}").unwrap();
     std::fs::write(
         config.join(".credentials_vault.key"),
@@ -265,6 +330,15 @@ fn approved_outbox_item_is_posted_once_by_the_resident_child_and_keeps_its_recei
             "ct": "gAAAAABlU_EAAAECAwQFBgcICQoLDA0OD5VMxsr9elVxDA1r_k9V1uVi9MmX_kyz2LHW8Y-3z-fROVNMSA0Yx-N6hDt_dB9SnPrt3tYEZRnCFIxTnnadml4="
         }}
     }).to_string()).unwrap();
+}
+
+#[test]
+fn approved_outbox_item_is_posted_once_by_the_resident_child_and_keeps_its_receipt() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path();
+    let (mut github, port) = https_fixture(config, Fixture::Outbox);
+    let storage = Storage::start(config);
+    write_local_github_vault(config);
     storage.put(
         "u7/account/github",
         json!({
@@ -364,7 +438,7 @@ fn approved_outbox_item_is_posted_once_by_the_resident_child_and_keeps_its_recei
 fn owner_bound_account_probe_checks_identity_scope_and_redirects_over_local_tls() {
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path();
-    let (mut github, port) = https_fixture(config, true);
+    let (mut github, port) = https_fixture(config, Fixture::Probe);
     std::fs::write(config.join("server_config.json"), "{}").unwrap();
     let mut host = Process(
         Command::new(env!("CARGO_BIN_EXE_tofu-mcp-host"))
@@ -430,6 +504,94 @@ fn owner_bound_account_probe_checks_identity_scope_and_redirects_over_local_tls(
     assert!(probe(4, OWNER + 1, "fixture-probe-token")["error"].is_object());
     drop(input);
     assert!(host.0.wait().unwrap().success());
+    github.0.stdin.take();
+    assert!(github.0.wait().unwrap().success());
+}
+
+#[test]
+fn native_github_inbox_replays_without_duplicate_and_cancels_an_inflight_poll() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path();
+    let (mut github, port) = https_fixture(config, Fixture::Inbox);
+    let storage = Storage::start(config);
+    write_local_github_vault(config);
+    let account = "u7/account/github";
+    let frontier = 1_735_776_000_000_i64;
+    let advanced = 1_735_776_300_000_i64;
+    storage.put(
+        account,
+        json!({
+            "enabled":true, "identity":{"uid":"19","mis":"local-owner"},
+            "credential":{"name":"channel.u7.github.token","managed":true},
+            "frontierAtMs":frontier,
+            "poll":{"lastModified":"Wed, 01 Jan 2025 00:00:00 GMT"},
+            "apiBaseUrl":format!("https://127.0.0.1:{port}"),
+        }),
+    );
+    storage.put(
+        "u7/thread/github:foo/bar#12",
+        json!({
+            "key":"github:foo/bar#12","kind":"issue","title":"Fixture issue","mode":"watch",
+        }),
+    );
+    let mut host = Process(
+        Command::new(env!("CARGO_BIN_EXE_tofu-mcp-host"))
+            .args(["--native-network-owner", "7", "--native-network-config"])
+            .arg(config)
+            .arg("--channel-storage-config")
+            .arg(config.join("storage.json"))
+            .env("SSL_CERT_FILE", config.join("tls-ca.pem"))
+            .env_remove("http_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTPS_PROXY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let held = config.join("inbox-held");
+    let timeout = Instant::now() + Duration::from_secs(15);
+    while !held.exists() {
+        assert!(
+            Instant::now() < timeout,
+            "notification poll did not reach the held request: {:?}",
+            storage.get(account)
+        );
+        assert!(host.0.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let row = storage.get(account)["value"].clone();
+    assert_eq!(row["frontierAtMs"], advanced);
+    assert_eq!(row["poll"]["lastModified"], "Thu, 02 Jan 2025 00:03:00 GMT");
+    let ext = "1735776002200000000000000000321";
+    let order = tofu_channels_router::channels::model::order_key(ext).unwrap();
+    let key = format!("u7/event/github:foo/bar#12/{order}");
+    let event = storage.get(&key);
+    assert_eq!(event["version"], 1);
+    assert_eq!(event["value"]["state"], "pending");
+    assert_eq!(event["value"]["disposition"], "candidate");
+    assert_eq!(event["value"]["text"], "@local-owner fixture");
+    assert_eq!(event["value"]["thread"], "github:foo/bar#12");
+    assert_eq!(
+        storage.get("u7/thread/github:foo/bar#12")["value"]["github"]["cursors"]["issueComments"],
+        1_735_776_003_000_i64
+    );
+
+    host.0.stdin.take();
+    let stop_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(exited) = host.0.try_wait().unwrap() {
+            assert!(exited.success());
+            break;
+        }
+        assert!(
+            Instant::now() < stop_deadline,
+            "in-flight GitHub call did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(storage.get(account)["value"]["frontierAtMs"], advanced);
     github.0.stdin.take();
     assert!(github.0.wait().unwrap().success());
 }

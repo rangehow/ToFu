@@ -178,7 +178,14 @@ fn start_server_with(
     authority_port: u16,
     configure: impl FnOnce(&std::path::Path, &mut Command),
 ) -> RunningServer {
-    let root = scratch(name);
+    start_server_in(scratch(name), authority_port, configure)
+}
+
+fn start_server_in(
+    root: PathBuf,
+    authority_port: u16,
+    configure: impl FnOnce(&std::path::Path, &mut Command),
+) -> RunningServer {
     let connection = root.join("storage-connection.json");
     std::fs::write(
         &connection,
@@ -783,7 +790,7 @@ printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"h264","r_frame_ra
             .env("TOFU_FFMPEG", "/bin/true");
     });
     let response = request_with_body(server.address, "POST", "/api/v4/motion/videos", None,
-        r#"{"srt":"1\n00:00:00,000 --> 00:00:01,500\nCaption\n","aspect":"1080x1080","narration":false}"#);
+        r#"{"srt":"1\n00:00:00,000 --> 00:00:01,500\nCaption\n","aspect":"1080x1080","narration":false,"creative_mode":"director"}"#);
     let parse = |response: &str| {
         assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
@@ -957,4 +964,186 @@ fn public_project_dispatch_preserves_typed_refusal_on_an_authority_without_consu
     assert!(response.contains("project_dispatch_scope_unavailable"), "{response}");
     assert!(authority.seen.lock().unwrap().iter().all(|(operation, _)|
         operation != "turn.create_pair" && operation != "turn.attempt.dispatch_worker"));
+}
+
+#[cfg(unix)]
+#[test]
+fn native_initial_motion_admits_once_and_recovers_scoped_playback_after_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use tofu_media_studio::motion::initial_production::is_initial_task_id;
+
+    let authority = fake_authority();
+    let root = scratch("motion-initial-http");
+    let executable = |name: &str, script| {
+        let path = root.join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    executable(
+        "render-fixture",
+        r#"#!/bin/sh
+while ! test -f "$0.go"; do kill -0 "$PPID" || exit 1; sleep 0.02; done
+for out do :; done
+test -f index.html && test -f assets/gsap-3.14.2.min.js || exit 1
+printf '%s\n' "$out" >> "$0.calls"
+printf '%s' "fixture scene" > "$out"
+"#,
+    );
+    executable(
+        "probe-fixture",
+        r#"#!/bin/sh
+for input do :; done
+test -s "$input" || exit 1
+case "$input" in
+    */final_silent.mp4|*/final.mp4) duration=12 ;;
+    *) duration=6 ;;
+esac
+printf '{"streams":[{"codec_type":"video","codec_name":"h264","width":1080,"height":1440,"r_frame_rate":"30/1","duration":"%s"}]}' "$duration"
+"#,
+    );
+    executable(
+        "codec-fixture",
+        r#"#!/bin/sh
+for out do :; done
+case "$out" in
+    */subtitle-master.gray) head -c 1555200 /dev/zero > "$out" ;;
+    */subtitle-candidate.gray)
+        head -c 1555200 /dev/zero > "$out"
+        printf '\377' | dd of="$out" bs=1 seek=540 conv=notrunc 2>/dev/null ;;
+    */final.mp4) printf '%s' "fixture film with subtitles" > "$out" ;;
+    *) printf '%s' "fixture film" > "$out" ;;
+esac
+"#,
+    );
+    let configure = |root: &Path, command: &mut Command| {
+        command
+            .env("TOFU_HYPERFRAMES_BIN", root.join("render-fixture"))
+            .env("TOFU_FFMPEG", root.join("codec-fixture"))
+            .env("TOFU_FFPROBE", root.join("probe-fixture"));
+    };
+    let original = start_server_in(root.clone(), authority.port, configure);
+    let submit = |address, body: &Value| {
+        request_with_body(
+            address,
+            "POST",
+            "/api/v4/motion/videos",
+            None,
+            &body.to_string(),
+        )
+    };
+    let parsed = |response: &str, status| -> Value {
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let mut body = json!({
+        "srt": "1\n00:00:01,000 --> 00:00:07,000\nFirst caption.\n\n2\n00:00:07,000 --> 00:00:13,000\nSecond caption.\n",
+        "narration": false, "scene_author": false,
+        "quality": "standard", "aspect": "1080x1440",
+    });
+    // A non-admin cannot distinguish whether caller-supplied paths exist.
+    let mut unsupported = body.clone();
+    unsupported["scenes_path"] = json!(root.join("caller-specified-path"));
+    let deny_path = |body: &Value| {
+        request_with_body(
+            original.address,
+            "POST",
+            "/api/v4/motion/videos",
+            Some("tofu_live_motion_reader"),
+            &body.to_string(),
+        )
+    };
+    let missing = parsed(&deny_path(&unsupported), 403);
+    std::fs::write(root.join("caller-specified-path"), "fixture").unwrap();
+    let existing = parsed(&deny_path(&unsupported), 403);
+    assert_eq!(missing["code"], existing["code"]);
+    let receipt = parsed(&submit(original.address, &body), 200);
+    let id = receipt["data"]["task_id"].as_str().unwrap();
+    assert!(is_initial_task_id(id));
+    assert_eq!(receipt["data"]["deduped"], false);
+    let repeat = parsed(&submit(original.address, &body), 200);
+    assert_eq!(repeat["data"]["task_id"], id);
+    assert_eq!(repeat["data"]["deduped"], true);
+    let poll = |id| format!("/api/v4/motion/videos/poll/{id}");
+    let file = |id| format!("/api/v4/motion/videos/{id}/file");
+    assert_eq!(
+        parsed(&get(original.address, &poll(id)), 200)["data"]["done"],
+        false
+    );
+    assert!(get(original.address, &file(id)).starts_with("HTTP/1.1 404 "));
+    std::fs::write(root.join("render-fixture.go"), "").unwrap();
+    let finish = |address, id| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let data = parsed(&get(address, &poll(id)), 200)["data"].clone();
+            if data["done"] == true {
+                assert_eq!(data["status"], "done", "{data}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "native film did not settle: {data}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    finish(original.address, id);
+    assert!(get(original.address, &file(id)).ends_with("fixture film"));
+    body["burn_in"] = json!(true);
+    let burned = parsed(&submit(original.address, &body), 200);
+    let burned_id = burned["data"]["task_id"].as_str().unwrap();
+    assert_ne!(id, burned_id);
+    finish(original.address, burned_id);
+    assert!(get(original.address, &file(burned_id)).ends_with("fixture film with subtitles"));
+    let calls = || {
+        std::fs::read_to_string(root.join("render-fixture.calls"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(calls(), 4);
+
+    drop(original);
+    let restarted = start_server_in(root.clone(), authority.port, configure);
+    let recovered = parsed(&get(restarted.address, &poll(burned_id)), 200);
+    assert_eq!(recovered["data"]["status"], "done");
+    assert_eq!(recovered["data"]["result"]["duration"], 12.0);
+    let same = parsed(&submit(restarted.address, &body), 200);
+    assert_eq!(same["data"]["task_id"], burned_id);
+    assert_eq!(same["data"]["deduped"], true);
+    assert_eq!(calls(), 4);
+
+    let mut from_storyboard = body.clone();
+    from_storyboard.as_object_mut().unwrap().remove("srt");
+    from_storyboard["burn_in"] = json!(false);
+    from_storyboard["scenes_path"] = json!(format!("motion_video/jobs/{burned_id}/scenes.json"));
+    let saved = parsed(
+        &request_with_body(
+            restarted.address,
+            "POST",
+            "/api/v4/motion/videos",
+            Some("tofu_live_motion_reader"),
+            &from_storyboard.to_string(),
+        ),
+        200,
+    );
+    let saved_id = saved["data"]["task_id"].as_str().unwrap();
+    assert!(is_initial_task_id(saved_id));
+    assert_ne!(saved_id, burned_id);
+    finish(restarted.address, saved_id);
+    assert!(get(restarted.address, &file(saved_id)).ends_with("fixture film"));
+
+    let path = restarted
+        .data_dir
+        .join("motion_video/jobs")
+        .join(burned_id)
+        .join("job.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["tenant_id"] = json!(99);
+    std::fs::write(path, manifest.to_string()).unwrap();
+    assert!(get(restarted.address, &poll(burned_id)).starts_with("HTTP/1.1 404 "));
+    assert!(get(restarted.address, &file(burned_id)).starts_with("HTTP/1.1 404 "));
 }

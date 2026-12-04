@@ -7617,8 +7617,10 @@ entry revalidates the receipt and live authorization and commits one conserved
 model intent before opening the wire. The worker sends the frozen brief through
 the OpenAI chat dialect with a capped output budget, no tools, no fallback and
 one physical request. It settles reported tokens against the same occurrence
-and keeps unknown usage durable. The start routes and SQL worker entry still
-require their production dispatch bindings.
+and keeps unknown usage durable. TofuDB and the SQL authority advertise the
+bounded consultation queue through `system.schema_version`. Both persist the
+existing Attempt association before worker admission and revalidate it before
+the worker reserves a model request.
 
 Batch admission alone is not a complete autonomous supervisory loop. Current-request
 delegation/review and result-driven continuation reuse ordinary Coordinator Turns

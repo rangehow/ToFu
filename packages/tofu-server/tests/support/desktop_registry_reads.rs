@@ -545,6 +545,45 @@ fn desktop_sqlite_ceiling_writes_replay_only_on_the_current_revision() {
     assert_eq!(withdrawn["value"]["ceilings"][node]["egress"], false);
 }
 
+#[test]
+fn desktop_sqlite_mints_an_owned_bridge_token_once() {
+    let root = scratch("desktop-mint-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let server = start_server_at_connection(
+        root.clone(),
+        json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1}),
+        |_, _| {},
+    );
+    let minted = json_response(
+        &request_with_body(
+            server.address, "POST", "/api/v4/desktop/token", None,
+            &json!({"name":" Minted bridge "}).to_string(),
+        ),
+        201,
+    );
+    let token = minted["data"]["token"].as_str().unwrap();
+    let key = minted["data"]["id"].as_str().unwrap();
+    assert!(token.starts_with("tofu_live_"));
+    assert_eq!(minted["data"]["name"], "Minted bridge");
+    assert_eq!(minted["data"]["scopes"], json!(["agents:bridge"]));
+    let client =
+        StorageV2Client::new(read_connection_file(&root.join("storage-connection.json")).unwrap())
+            .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let data = json_response(&get(server.address, "/api/v4/desktop/devices"), 200);
+    let credentials = data["data"]["tokens"].as_array().unwrap();
+    let credential = credentials.iter().find(|item| item["id"] == key).unwrap();
+    assert!(credential.get("token").is_none());
+    assert!(credential.get("secret_hash").is_none());
+    let denied = json!({"owner_user_id":2,"tenant_id":"","credential_id":key});
+    assert_eq!(client.query("credential.get", denied.as_object(), None, None).unwrap_err().code,
+        "database_forbidden");
+    json_response(&desktop_poll(server.address, token, "mint-fixture"), 200);
+    json_response(&request(server.address, "DELETE", &format!("/api/v4/desktop/token/{key}")), 200);
+    json_response(&desktop_poll(server.address, token, "mint-fixture"), 401);
+}
+
 fn verify_paired_revocation(
     server: &RunningServer,
     before_revoke: impl Fn(&str, &str, &str),

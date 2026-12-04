@@ -403,7 +403,7 @@ fn eval_provider_status(payload: &Value) -> OpsResult<Value> {
         .map(String::from)
         .collect();
 
-    let connection_ids: HashSet<String> = doc
+    let connections: Vec<&Value> = doc
         .get("connections")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
@@ -419,9 +419,11 @@ fn eval_provider_status(payload: &Value) -> OpsResult<Value> {
                     .and_then(Value::as_str)
                     == Some(agent_id.as_str())
         })
-        .filter_map(|r| r.get("connection_id").and_then(Value::as_str))
-        .map(String::from)
         .collect();
+    let connection_ids: HashSet<&str> = connections.iter()
+        .filter_map(|r| r["connection_id"].as_str()).collect();
+    let access_ids: HashSet<&str> = connections.iter()
+        .filter_map(|r| r["provider_access_id"].as_str()).collect();
 
     let credential_ready = doc
         .get("credentials")

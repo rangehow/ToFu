@@ -8,11 +8,8 @@
 //! - `POST` `/api/v4/adapter/oauth/callback`
 //! - `DELETE` `/api/v4/adapter/accounts`
 //!
-//! When no recent desktop bridge poll has been observed and the target agent
-//! has no persisted node record in `desktop.node.v1`, validation and
-//! `unknown agent_id` refusals (and empty `status`) execute natively with zero
-//! upstream hops; any live desktop presence or known node falls through cleanly
-//! to Python's CLIProxyAPI sidecar bridge.
+//! The status surface reads paired nodes through the native desktop command
+//! queue and projects their account inventory and the owner’s model catalog.
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -101,6 +98,181 @@ async fn agent_definitely_absent(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn live_status(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let tenant = super::tenant_id_str(principal);
+    let agents = match super::devices::online_adapter_agents(routes, owner, &tenant).await {
+        Ok(agents) => agents,
+        Err(error) => return super::v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let mut reads = tokio::task::JoinSet::new();
+    for agent in agents {
+        let Some((node, credential)) = adapter_identity(&agent) else {
+            continue;
+        };
+        let desktop = routes.desktop_commands.clone();
+        let tenant = tenant.clone();
+        reads.spawn(async move {
+            let status = desktop
+                .read_adapter_status(owner, &tenant, &node, &credential)
+                .await;
+            ((node, credential), status)
+        });
+    }
+    let mut replies = std::collections::HashMap::new();
+    while let Some(result) = reads.join_next().await {
+        if let Ok((binding, status)) = result {
+            replies.insert(binding, status);
+        }
+    }
+    let mut agents = Vec::new();
+    if !replies.is_empty() {
+        let routing = if replies
+            .values()
+            .flatten()
+            .any(|reply| reply["running"] == true)
+        {
+            let query = json!({"owner_user_id":owner,"tenant_id":tenant});
+            routes
+                .query(
+                    "model_routing.get",
+                    query.as_object().cloned().expect("catalog lookup"),
+                )
+                .await
+                .ok()
+                .and_then(|row| {
+                    if row.is_null() {
+                        Some(json!({}))
+                    } else {
+                        super::model_routing::validate_stored_document(&row)
+                            .map(|(_, document)| Value::Object(document.clone()))
+                    }
+                })
+        } else {
+            None
+        };
+        let current = match super::devices::online_adapter_agents(routes, owner, &tenant).await {
+            Ok(agents) => agents,
+            Err(error) => {
+                return super::v4_storage_problem(method, &error, path, request_id, false)
+            }
+        };
+        // A credential, owner scope or ceiling can change while a node replies.
+        // Only project a result for the binding still eligible at readback.
+        for agent in current {
+            let Some(binding) = adapter_identity(&agent) else {
+                continue;
+            };
+            if let Some(status) = replies.remove(&binding) {
+                let (adapter, policy) =
+                    project_adapter(&binding.0, status.as_ref(), routing.as_ref());
+                agents.push(
+                    json!({"agent_id":binding.0,"name":agent["name"],"platform":agent["platform"],
+                    "online":true,"adapter":adapter,"policy":policy}),
+                );
+            }
+        }
+    }
+    v4_conditional_read_response(
+        method,
+        headers,
+        &json!({"agents":agents,"ensure_tasks":{}}),
+        request_id,
+    )
+}
+
+fn adapter_identity(agent: &Value) -> Option<(String, String)> {
+    Some((
+        agent["agent_id"].as_str()?.to_owned(),
+        agent["key_id"].as_str()?.to_owned(),
+    ))
+}
+
+fn project_adapter(agent: &str, status: Option<&Value>, catalog: Option<&Value>) -> (Value, Value) {
+    use tofu_desktop::adapter_operation as adapter;
+    let Some(status) =
+        status.filter(|status| status["installed"].is_boolean() && status["running"].is_boolean())
+    else {
+        return (
+            json!({"ok":false,"error":"Desktop adapter status is unavailable"}),
+            json!({}),
+        );
+    };
+    let policy = adapter(
+        "desktop_adapter_policy_public",
+        &json!({"policy":status["policy"]}),
+    )
+    .unwrap_or_else(|_| json!({}));
+    let mut out = json!({"ok":true});
+    for field in [
+        "installed",
+        "running",
+        "version",
+        "port",
+        "pid",
+        "uptime_s",
+        "auto_update",
+        "active",
+        "last_update_check",
+        "update_available",
+    ] {
+        if let Some(value) = status
+            .get(field)
+            .filter(|value| value.is_boolean() || value.is_number() || value.is_string())
+        {
+            out[field] = value.clone();
+        }
+    }
+    if status["running"] == true {
+        let accounts = status["accounts"].as_array().and_then(|files| {
+            adapter(
+                "desktop_adapter_normalize_accounts",
+                &json!({"data":{"files":files}}),
+            )
+            .ok()
+        });
+        if let Some(accounts) = accounts {
+            if let Ok(summary) = adapter(
+                "desktop_adapter_status_summary",
+                &json!({"accounts":accounts}),
+            ) {
+                out["provider_counts"] = summary["provider_counts"].clone();
+            }
+            out["accounts"] = accounts;
+        } else {
+            out["accounts_error"] = json!("Adapter account inventory is unavailable");
+            if let Some(count) = status["accounts"].as_u64() {
+                out["account_file_count"] = json!(count);
+            }
+        }
+        if let Some(state) = catalog.and_then(|doc| {
+            adapter(
+                "desktop_adapter_provider_status",
+                &json!({"agent_id":agent,"document":doc}),
+            )
+            .ok()
+        }) {
+            for field in ["provider_id", "provider_ready", "model_count"] {
+                out[field] = state[field].clone();
+            }
+        } else {
+            out["catalog_error"] = json!("Adapter model catalog is unavailable");
+        }
+    } else if let Some(count) = status["accounts"].as_u64() {
+        out["accounts"] = json!(count);
+    }
+    (out, policy)
+}
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -116,55 +288,7 @@ pub(crate) async fn handle(
     }
 
     if path == "/api/v4/adapter/status" && matches!(method, &Method::GET | &Method::HEAD) {
-        let Some(owner_user_id) = require_owner_id(principal) else {
-            return Some(v4_unauthorized(method, path, request_id));
-        };
-        let mut payload = Map::new();
-        payload.insert(
-            "namespace".to_owned(),
-            Value::String(DESKTOP_NODE_NAMESPACE.to_owned()),
-        );
-        payload.insert(
-            "prefix".to_owned(),
-            Value::String(format!("{owner_user_id}:")),
-        );
-        payload.insert("user_id".to_owned(), Value::from(owner_user_id));
-        payload.insert("limit".to_owned(), Value::from(100));
-
-        let rows = match routes.query("record.list", payload).await {
-            Ok(Value::Array(items)) => items,
-            Ok(Value::Object(obj)) => obj
-                .get("records")
-                .or_else(|| obj.get("items"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-            Ok(Value::Null) => Vec::new(),
-            Ok(_) | Err(_) => Vec::new(),
-        };
-
-        let has_egress_node = rows.iter().any(|row| {
-            row.as_object()
-                .and_then(|o| o.get("value"))
-                .and_then(Value::as_object)
-                .and_then(|v| v.get("capabilities"))
-                .and_then(Value::as_object)
-                .and_then(|c| c.get("egress"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        });
-        if has_egress_node {
-            return None;
-        }
-        return Some(v4_conditional_read_response(
-            method,
-            headers,
-            &json!({
-                "agents": [],
-                "ensure_tasks": {},
-            }),
-            request_id,
-        ));
+        return Some(live_status(routes, method, path, headers, principal, request_id).await);
     }
 
     // Remaining routes all require admin scope.

@@ -413,6 +413,13 @@ state remains owned until settlement; only terminal status uses the TTL cache. C
 event-driven; fresh quota headers trigger a TTL-throttled (1 h) re-sync only when
 the upstream model set changed.
 
+The native subscription-adapter status route reads through the current v3
+connection after checking the caller's tenant, active node credential and Home
+egress ceiling. The running node reads its local CLIProxyAPI account inventory
+and returns the public account projection. Home reports registration readiness
+from its scoped model-routing catalog and the connection for that exact node.
+Automatic provider registration remains part of the account provisioning flow.
+
 ## Nodes and pairing
 
 Problem: the desktop product shipped two artifacts. The full app bundled a

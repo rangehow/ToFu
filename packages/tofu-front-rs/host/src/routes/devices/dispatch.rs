@@ -13,6 +13,8 @@ use tokio::time::{timeout_at, Instant};
 
 // Shared desktop login uses a five-second pickup and result deadline.
 const CODEX_LOGIN_DEADLINE: Duration = Duration::from_secs(5);
+// Preserve the subscription-adapter status command's reply deadline.
+const ADAPTER_STATUS_DEADLINE: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct CommandBinding {
@@ -52,6 +54,35 @@ impl Drop for PendingCommand<'_> {
 }
 
 impl DesktopCommands {
+    pub(in crate::routes) async fn read_adapter_status(
+        &self,
+        owner: i64,
+        tenant: &str,
+        node: &str,
+        credential: &str,
+    ) -> Option<Value> {
+        let binding = CommandBinding::new(owner, tenant, node, credential);
+        if self.engine.online_connection(&binding.agent_key, &binding.owner_scope, now_seconds()).is_null() {
+            return None;
+        }
+        let nonce = random_hex(16).ok()?;
+        self.run_command(
+            NewCommand {
+                cmd_type: "adapter_status".to_owned(),
+                params: json!({}),
+                target_agent_id: Some(binding.agent_key),
+                user_id: binding.owner_scope,
+                cmd_id: format!("adapter-status:{nonce}"),
+                ttl: Some(tofu_desktop::config::command_ttl_s()),
+                stream_limits: None,
+                fire_and_forget: false,
+                now: now_seconds(),
+            },
+            ADAPTER_STATUS_DEADLINE,
+        )
+        .await
+    }
+
     pub(super) fn command_stream(
         &self,
         owner: i64,

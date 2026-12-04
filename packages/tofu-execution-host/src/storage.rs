@@ -80,6 +80,15 @@ impl NativeEnginePortsFactory {
             tofu_core_rs::engine::tools::browser::BrowserTools::for_turn(bridge, &task.context))
     }
 
+    fn headless_engine_ports(
+        &self,
+        provider: Arc<dyn tofu_core_rs::engine::ports::ProviderPort>,
+        tools: Arc<dyn tofu_core_rs::engine::ports::ToolPort>,
+        store: Arc<dyn tofu_core_rs::engine::ports::DurableStore>,
+    ) -> EnginePorts {
+        EnginePorts { provider, tools, store, redactor: self.redactor() }
+    }
+
     pub fn human_gates(&self) -> &Arc<PendingHumanGateRegistry> {
         &self.human_gates
     }

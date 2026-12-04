@@ -261,6 +261,23 @@ fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn research_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
+    let Some(key) = payload.get("key").and_then(Value::as_str) else { return false };
+    let Some(suffix) = key.strip_prefix(&format!("{owner}:")) else { return false };
+    let task = |id: &str| !id.is_empty() && id.len() <= 160
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+    let publication = crate::contract::research_publication();
+    match payload.get("namespace") {
+        Some(namespace) if namespace == &publication["runs"] => task(suffix),
+        Some(namespace) if namespace == &publication["index"] => suffix.split_once(':').is_some_and(|(timestamp, id)| {
+            timestamp.len() == 13 && timestamp.bytes().all(|byte| byte.is_ascii_digit()) && task(id)
+        }),
+        Some(namespace) if namespace == &publication["budgets"] => suffix.len() == 64
+            && suffix.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        _ => false,
+    }
+}
+
 fn read_frame(stream: &mut TcpStream) -> TransportResult<Value> {
     let mut length = [0u8; 4];
     loop {
@@ -346,7 +363,14 @@ impl SessionTransport for SqlSession {
             "task_results.checkpoint" if role_key("key") => Some("command"),
             _ => None,
         }).flatten();
-        let kind = if role_admission {
+        let discovery_publication = operation == "record.put"
+            && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
+            && payload.get("expected_version") == Some(&crate::contract::research_publication()["protocol"])
+            && payload.get("publication_pair").is_some_and(Value::is_array)
+            && payload.get("research_resume_record_version").is_some_and(Value::is_u64)
+            && payload.get("research_resume_index_version").is_some_and(Value::is_u64)
+            && research_keyed_record(self.owner, payload);
+        let kind = if role_admission || discovery_publication {
             Some("command")
         } else if self.turn_event_owner_scope && operation == "turn.attempt.create"
             && payload.get("operation").and_then(Value::as_str) == Some("regenerate")
@@ -417,7 +441,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && !manual_record)
+            || (operation == "record.put" && !manual_record && !discovery_publication)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -442,7 +466,8 @@ impl SessionTransport for SqlSession {
             || (operation == "record.get"
                 && !manual_record
                 && !(role_record && role_operation.is_some())
-                && !owner_keyed_record(self.owner, payload))
+                && !owner_keyed_record(self.owner, payload)
+                && !research_keyed_record(self.owner, payload))
         {
             return Ok(refusal(
                 "database_forbidden",

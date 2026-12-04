@@ -2406,6 +2406,7 @@ dependencies = [
  "tofu-front-push",
  "tofu-knowledge-studio",
  "tofu-licensing",
+ "tofu-llm",
  "tofu-model-routing",
  "tofu-orchestration",
  "tofu-project",
@@ -2474,10 +2475,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-llm"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "tofu-mcp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "futures",
  "getrandom 0.4.3",
  "http",
@@ -2486,6 +2500,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rmcp",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2493,6 +2508,7 @@ dependencies = [
  "tofu-channels-router",
  "tofu-core-lib",
  "tofu-core-rs",
+ "tofu-resource-fabric",
  "tofu-search-native",
  "tofu-storage-client",
  "tofu-turn-lifecycle",

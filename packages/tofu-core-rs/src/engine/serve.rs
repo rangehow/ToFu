@@ -2739,7 +2739,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if resource_tools_allowed {
         tools = tools.with_resource_tools();
         if let Some(host) = colab_host {
-            tools = tools.with_resource_execution(colab_config, host);
+            tools = tools.with_resource_execution(colab_config, host, Some(&attempt_config));
         }
     }
     tools.client_tools = client_tools;

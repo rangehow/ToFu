@@ -377,7 +377,7 @@ pub(crate) async fn handle(
                     Ok(o) => o,
                     Err(r) => return Some(r),
                 };
-            let doc = match super::conversations::get_document(routes, &conv_id, owner, 0, None)
+            let mut doc = match super::conversations::get_document(routes, &conv_id, owner, 0, None)
                 .await
             {
                 Ok(Some(d)) => d,
@@ -391,7 +391,7 @@ pub(crate) async fn handle(
                 }
                 Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
             };
-            let Some(Value::Array(messages)) = doc.get("messages") else {
+            let Some(Value::Array(messages)) = doc.remove("messages") else {
                 return Some(v4_internal_error(
                     method,
                     "Conversation messages are malformed",
@@ -400,8 +400,14 @@ pub(crate) async fn handle(
                 ));
             };
             let system_prompt = query_param(query, "systemPrompt").unwrap_or_default();
-            let snapshot = debug_messages::reconstruct(messages, owner, &system_prompt);
-            Some(v4_conditional_read_response(method, headers, &snapshot, request_id))
+            let snapshot = tokio::task::spawn_blocking(move || {
+                debug_messages::reconstruct(&messages, owner, &system_prompt)
+            })
+            .await;
+            Some(match snapshot {
+                Ok(value) => v4_conditional_read_response(method, headers, &value, request_id),
+                Err(_) => v4_internal_error(method, "Diagnostic snapshot failed", path, request_id),
+            })
         }
         ConvExtRoute::ExportText(conv_id) => {
             let owner =

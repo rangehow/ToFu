@@ -16,13 +16,12 @@ use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, now_millis, parse_json_body, percent_decode_segment, random_hex,
     require_owner_id, sha256_hex, v4_bad_request, v4_conditional_read_response, v4_json_response,
-    v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError, RouteStore,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 pub(super) mod decomposition;
 
@@ -95,7 +94,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
-    routes: &Arc<NativeRoutes>,
+    routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -350,7 +349,7 @@ impl GoalError {
 }
 
 async fn get_goal_row(
-    routes: &NativeRoutes,
+    store: &RouteStore,
     owner_id: i64,
     goal_id: &str,
 ) -> Result<(Map<String, Value>, i64), GoalError> {
@@ -365,7 +364,7 @@ async fn get_goal_row(
     );
     payload.insert("key".to_owned(), Value::String(key));
     payload.insert("user_id".to_owned(), Value::from(owner_id));
-    let row = routes
+    let row = store
         .query("record.get", payload)
         .await
         .map_err(GoalError::Storage)?;
@@ -418,7 +417,7 @@ async fn get_goal_row(
 }
 
 async fn put_goal_row(
-    routes: &NativeRoutes,
+    store: &RouteStore,
     owner_id: i64,
     goal_id: &str,
     goal: Map<String, Value>,
@@ -439,7 +438,7 @@ async fn put_goal_row(
     payload.insert("user_id".to_owned(), Value::from(owner_id));
     payload.insert("value".to_owned(), Value::Object(goal));
     payload.insert("expected_version".to_owned(), Value::from(expected_version));
-    routes
+    store
         .command(
             "record.put",
             payload,
@@ -450,7 +449,7 @@ async fn put_goal_row(
 }
 
 async fn cas_update_goal<F>(
-    routes: &NativeRoutes,
+    store: &RouteStore,
     owner_id: i64,
     goal_id: &str,
     allow_linked: bool,
@@ -460,7 +459,7 @@ where
     F: FnMut(&mut Map<String, Value>) -> Result<bool, GoalError>,
 {
     for _ in 0..CAS_ATTEMPTS {
-        let (mut goal, version) = get_goal_row(routes, owner_id, goal_id).await?;
+        let (mut goal, version) = get_goal_row(store, owner_id, goal_id).await?;
         if !allow_linked && goal_is_linked(&goal) {
             return Err(GoalError::Fallthrough);
         }
@@ -473,7 +472,7 @@ where
             "updatedAt".to_owned(),
             Value::from(now_millis().max(prev_updated)),
         );
-        match put_goal_row(routes, owner_id, goal_id, goal.clone(), version).await {
+        match put_goal_row(store, owner_id, goal_id, goal.clone(), version).await {
             Ok(()) => return Ok(goal),
             Err(err) if err.code == "database_conflict" => continue,
             Err(err) => return Err(GoalError::Storage(err)),
@@ -644,7 +643,7 @@ async fn handle_create_goal(
     goal.insert("items".to_owned(), Value::Array(Vec::new()));
     goal.insert("link".to_owned(), Value::Null);
 
-    if let Err(err) = put_goal_row(routes, owner_id, &goal_id, goal.clone(), 0).await {
+    if let Err(err) = put_goal_row(routes.route_store(), owner_id, &goal_id, goal.clone(), 0).await {
         return v4_storage_problem(method, &err, path, request_id, false);
     }
     let view = project_unlinked_goal_view(&goal);
@@ -704,7 +703,7 @@ async fn handle_update_goal(
         }
     };
 
-    let updated = match cas_update_goal(routes, owner_id, goal_id, false, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, false, |goal| {
         let mut changed = false;
         if let Some(ref new_text) = text_opt {
             if goal.get("text").and_then(Value::as_str) != Some(new_text.as_str()) {
@@ -786,7 +785,7 @@ async fn handle_add_item(
     };
     let item_id = format!("i-{suffix}");
 
-    let updated = match cas_update_goal(routes, owner_id, goal_id, false, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, false, |goal| {
         let items = goal
             .entry("items".to_owned())
             .or_insert_with(|| Value::Array(Vec::new()))
@@ -908,7 +907,7 @@ async fn handle_update_item(
         return Some(v4_bad_request(method, "Unknown item", path, request_id));
     }
 
-    let updated = match cas_update_goal(routes, owner_id, goal_id, false, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, false, |goal| {
         let items = goal
             .get_mut("items")
             .and_then(Value::as_array_mut)
@@ -1021,7 +1020,7 @@ async fn handle_remove_item(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let updated = match cas_update_goal(routes, owner_id, goal_id, false, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, false, |goal| {
         let items = goal
             .get_mut("items")
             .and_then(Value::as_array_mut)
@@ -1103,7 +1102,7 @@ async fn handle_decide_suggestions(
         "dismissed"
     };
 
-    let updated = match cas_update_goal(routes, owner_id, goal_id, false, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, false, |goal| {
         let Some(items) = goal.get_mut("items").and_then(Value::as_array_mut) else {
             return Ok(false);
         };
@@ -1190,7 +1189,7 @@ async fn handle_link(
     // Resolve the owner's dispatch rows for this (projectPath, sourceAttemptId).
     // Empty/non-matching projects fail cleanly with 400 matching `resolve_request`.
     // Matching rows that require live worker evidence projection fall through to Python.
-    let rows = match load_newest_dispatch_rows(routes, owner_id, project_path).await {
+    let rows = match load_newest_dispatch_rows(routes.route_store(), owner_id, project_path).await {
         Ok(r) => r,
         Err(_) => return None,
     };
@@ -1259,7 +1258,7 @@ async fn handle_unlink(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let updated = match cas_update_goal(routes, owner_id, goal_id, true, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
         if !goal_is_linked(goal) {
             return Ok(false);
         }
@@ -1345,7 +1344,7 @@ fn authored_text_from_turn(turn: &Map<String, Value>) -> String {
 }
 
 async fn load_newest_dispatch_rows(
-    routes: &NativeRoutes,
+    store: &RouteStore,
     owner: i64,
     project: &str,
 ) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
@@ -1355,7 +1354,7 @@ async fn load_newest_dispatch_rows(
     head_payload.insert("collection".to_owned(), Value::String("head".to_owned()));
     head_payload.insert("id".to_owned(), Value::String("root".to_owned()));
 
-    let head_raw = routes.query("project.dispatch.get", head_payload).await?;
+    let head_raw = store.query("project.dispatch.get", head_payload).await?;
     let head_ready = head_raw.as_object().and_then(|row| {
         let val = row.get("value")?.as_object()?;
         if val.get("format").and_then(Value::as_str) != Some(DISPATCH_STORAGE_FORMAT)
@@ -1386,7 +1385,7 @@ async fn load_newest_dispatch_rows(
             "limit".to_owned(),
             Value::from(DISPATCH_HISTORY_PAGE_ROWS + 1),
         );
-        let page_raw = routes.query("project.dispatch.list", list_payload).await?;
+        let page_raw = store.query("project.dispatch.list", list_payload).await?;
         let entries = page_raw.as_array().cloned().unwrap_or_default();
         let take = entries.len().min(DISPATCH_HISTORY_PAGE_ROWS as usize);
         let mut rows = Vec::with_capacity(take);
@@ -1407,7 +1406,7 @@ async fn load_newest_dispatch_rows(
                 Value::String("assignments".to_owned()),
             );
             get_payload.insert("id".to_owned(), Value::String(sha256_hex(aid.as_bytes())));
-            let doc_raw = routes.query("project.dispatch.get", get_payload).await?;
+            let doc_raw = store.query("project.dispatch.get", get_payload).await?;
             if let Some(rec) = doc_raw
                 .as_object()
                 .and_then(|d| d.get("value"))
@@ -1430,7 +1429,7 @@ async fn load_newest_dispatch_rows(
         Value::String(DISPATCH_LEGACY_NAMESPACE.to_owned()),
     );
     legacy_payload.insert("key".to_owned(), Value::String(key));
-    let raw = routes.query("record.get", legacy_payload).await?;
+    let raw = store.query("record.get", legacy_payload).await?;
     let Some(val) = raw
         .as_object()
         .and_then(|r| r.get("value"))
@@ -1585,7 +1584,7 @@ async fn handle_linkable_requests(
 
     let mut requests: Vec<Value> = Vec::new();
     for (project, coordinator_id) in bound_projects {
-        let Ok(rows) = load_newest_dispatch_rows(routes, owner, &project).await else {
+        let Ok(rows) = load_newest_dispatch_rows(routes.route_store(), owner, &project).await else {
             continue;
         };
         let mut groups: HashMap<String, ReqGroup> = HashMap::new();

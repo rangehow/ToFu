@@ -6,7 +6,7 @@ use crate::routes::http_client::{resolve_secret_plaintext, ResolvedProviderTarge
 use crate::routes::llm_live::auxiliary_chat_text;
 use crate::routes::{
     now_millis, now_seconds, require_owner_id, tenant_id_str, v4_json_response,
-    v4_problem_with_code, v4_unauthorized, NativeRoutes,
+    v4_problem_with_code, v4_unauthorized, NativeRoutes, RouteStore,
 };
 use crate::BoxBody;
 use http::{Method, Response, StatusCode};
@@ -24,8 +24,8 @@ type Key = (i64, String, String);
 type Completion = Result<Value, Failure>;
 type Receiver = watch::Receiver<Option<Completion>>;
 
-#[derive(Default)]
-pub(in crate::routes) struct Flights(Mutex<HashMap<Key, Receiver>>);
+#[derive(Clone, Default)]
+pub(in crate::routes) struct Flights(Arc<Mutex<HashMap<Key, Receiver>>>);
 
 impl Flights {
     pub(super) fn active_goals(
@@ -57,7 +57,7 @@ impl From<GoalError> for Failure {
 }
 
 pub(super) async fn handle(
-    routes: &Arc<NativeRoutes>,
+    routes: &NativeRoutes,
     goal_id: String,
     method: &Method,
     path: &str,
@@ -74,16 +74,17 @@ pub(super) async fn handle(
             .entry(key.clone())
             .or_insert_with(|| {
                 let (send, receive) = watch::channel(None);
-                let routes = Arc::clone(routes);
+                let active = routes.myday_decompositions.clone();
+                let store = routes.route_store().clone();
+                let config = routes.config_dir();
                 tokio::spawn(async move {
                     // Join separately so a worker panic also releases this flight.
-                    let worker_routes = Arc::clone(&routes);
                     let worker_key = key.clone();
                     let outcome =
-                        tokio::spawn(async move { run(&worker_routes, &worker_key).await })
+                        tokio::spawn(async move { run(&store, &config, &worker_key).await })
                             .await
                             .unwrap_or(Err(Failure::Model(StatusCode::INTERNAL_SERVER_ERROR)));
-                    let mut flights = routes.myday_decompositions.0.lock().unwrap();
+                    let mut flights = active.0.lock().unwrap();
                     send.send_replace(Some(outcome));
                     flights.remove(&key);
                 });
@@ -121,14 +122,18 @@ pub(super) async fn handle(
     }
 }
 
-async fn run(routes: &NativeRoutes, (owner, tenant, goal_id): &Key) -> Completion {
-    let (goal, _) = get_goal_row(routes, *owner, goal_id).await?;
+async fn run(
+    store: &RouteStore,
+    config: &std::path::Path,
+    (owner, tenant, goal_id): &Key,
+) -> Completion {
+    let (goal, _) = get_goal_row(store, *owner, goal_id).await?;
     let mut workers = Value::Null;
     if let (Some(project), Some(source)) = (
         goal["link"]["projectPath"].as_str(),
         goal["link"]["sourceAttemptId"].as_str(),
     ) {
-        if let Ok(rows) = load_newest_dispatch_rows(routes, *owner, project).await {
+        if let Ok(rows) = load_newest_dispatch_rows(store, *owner, project).await {
             let rows: Vec<_> = rows
                 .into_iter()
                 .filter(|row| row["request"]["delegation"]["attemptId"] == source)
@@ -140,7 +145,7 @@ async fn run(routes: &NativeRoutes, (owner, tenant, goal_id): &Key) -> Completio
         "myday_decompose_build_messages",
         &json!({"goal": goal, "workers": workers}),
     )?;
-    let (target, endpoint, outputs) = authorized_text_target(routes, *owner, tenant).await?;
+    let (target, endpoint, outputs) = authorized_text_target(store, config, *owner, tenant).await?;
     let content = auxiliary_chat_text(
         &target,
         &endpoint,
@@ -156,7 +161,7 @@ async fn run(routes: &NativeRoutes, (owner, tenant, goal_id): &Key) -> Completio
     if !proposals.is_array() {
         return Err(Failure::Model(StatusCode::BAD_GATEWAY));
     }
-    let updated = cas_update_goal(routes, *owner, goal_id, true, |current| {
+    let updated = cas_update_goal(store, *owner, goal_id, true, |current| {
         if current.get("text") != goal.get("text") || current.get("link") != goal.get("link") {
             return Ok(false);
         }
@@ -185,7 +190,8 @@ fn call(operation: &str, payload: &Value) -> Result<Value, Failure> {
 }
 
 async fn authorized_text_target(
-    routes: &NativeRoutes,
+    store: &RouteStore,
+    config: &std::path::Path,
     owner: i64,
     tenant: &str,
 ) -> Result<(ResolvedProviderTarget, String, u64), Failure> {
@@ -198,7 +204,7 @@ async fn authorized_text_target(
 
     let unavailable = Failure::Model(StatusCode::SERVICE_UNAVAILABLE);
     let query = json!({"owner_user_id": owner, "tenant_id": tenant});
-    let mut row = routes
+    let mut row = store
         .query("model_routing.get", query.as_object().unwrap().clone())
         .await
         .map_err(|error| Failure::Goal(GoalError::Storage(error)))?;
@@ -223,7 +229,7 @@ async fn authorized_text_target(
     )
     .map_err(|_| unavailable.clone())?;
     let mut stopped = false;
-    let snapshot = read_key_health(routes).await?;
+    let snapshot = read_key_health(config).await?;
     for choice in supported {
         let Some(provider_id) = choice["provider_id"].as_str() else {
             continue;
@@ -271,7 +277,8 @@ async fn authorized_text_target(
             let secret = if reference.is_empty() {
                 None
             } else {
-                let Some(secret) = resolve_secret_plaintext(routes, owner, tenant, reference).await
+                let Some(secret) =
+                    resolve_secret_plaintext(store, config, owner, tenant, reference).await
                 else {
                     continue;
                 };
@@ -337,9 +344,9 @@ async fn authorized_text_target(
     })
 }
 
-async fn read_key_health(routes: &NativeRoutes) -> Result<Value, Failure> {
+async fn read_key_health(config: &std::path::Path) -> Result<Value, Failure> {
     let unavailable = Failure::Model(StatusCode::SERVICE_UNAVAILABLE);
-    match tokio::fs::read(routes.config_dir().join("key_stats.json")).await {
+    match tokio::fs::read(config.join("key_stats.json")).await {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| unavailable),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
         Err(_) => Err(unavailable),

@@ -274,7 +274,7 @@ const PAPER_RECOMMEND_LIVENESS_WINDOW_MS: u64 = 600_000;
 
 /// Native Rust HTTP domain router attached to [`FrontHost`](crate::FrontHost).
 pub struct NativeRoutes {
-    store: Arc<dyn ApiStoragePort>,
+    store: RouteStore,
     restart_supervisor_port: Option<u16>,
     auth_mode_provider: Arc<dyn Fn() -> AuthModeState + Send + Sync>,
     server_build: String,
@@ -311,6 +311,52 @@ pub struct NativeRoutes {
     license_store: OnceLock<Arc<tofu_licensing::LicenseStore>>,
 }
 
+#[derive(Clone)]
+struct RouteStore(Arc<dyn ApiStoragePort>);
+
+impl RouteStore {
+    async fn query(
+        &self,
+        operation: &'static str,
+        payload: Map<String, Value>,
+    ) -> Result<Value, RouteStorageError> {
+        let store = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || store.query(operation, &payload))
+            .await
+            .map_err(|error| {
+                RouteStorageError::new(
+                    "database_unavailable",
+                    format!("storage worker task failed: {error}"),
+                    true,
+                    Some(100),
+                    None,
+                )
+            })?
+    }
+
+    async fn command(
+        &self,
+        operation: &'static str,
+        payload: Map<String, Value>,
+        command_id: Option<String>,
+    ) -> Result<Value, RouteStorageError> {
+        let store = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            store.command(operation, &payload, command_id.as_deref())
+        })
+        .await
+        .map_err(|error| {
+            RouteStorageError::new(
+                "database_unavailable",
+                format!("storage worker task failed: {error}"),
+                true,
+                Some(100),
+                None,
+            )
+        })?
+    }
+}
+
 impl NativeRoutes {
     pub fn with_storage_client(client: Arc<StorageV2Client>) -> Arc<Self> {
         Self::with_store(Arc::new(StorageV2ApiPort { client }))
@@ -324,7 +370,7 @@ impl NativeRoutes {
             server_build.to_owned()
         };
         Arc::new(Self {
-            store,
+            store: RouteStore(store),
             restart_supervisor_port: None,
             auth_mode_provider: Arc::new(AuthMode::current_state),
             server_build,
@@ -858,52 +904,27 @@ impl NativeRoutes {
     }
 
     pub(crate) fn store_arc(&self) -> Arc<dyn ApiStoragePort> {
-        Arc::clone(&self.store)
+        Arc::clone(&self.store.0)
     }
 
     pub(crate) fn push_hub(&self) -> Option<&Arc<PushHub>> {
         self.push_hub.as_ref()
     }
 
+    fn owned_store(&self) -> RouteStore {
+        RouteStore(Arc::clone(&self.store))
+    }
+
     pub(crate) async fn query(
-        &self,
-        operation: &'static str,
-        payload: Map<String, Value>,
+        &self, operation: &'static str, payload: Map<String, Value>,
     ) -> Result<Value, RouteStorageError> {
-        let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || store.query(operation, &payload))
-            .await
-            .map_err(|error| {
-                RouteStorageError::new(
-                    "database_unavailable",
-                    format!("storage worker task failed: {error}"),
-                    true,
-                    Some(100),
-                    None,
-                )
-            })?
+        self.store.query(operation, payload).await
     }
 
     pub(crate) async fn command(
-        &self,
-        operation: &'static str,
-        payload: Map<String, Value>,
-        command_id: Option<String>,
+        &self, operation: &'static str, payload: Map<String, Value>, command_id: Option<String>,
     ) -> Result<Value, RouteStorageError> {
-        let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || {
-            store.command(operation, &payload, command_id.as_deref())
-        })
-        .await
-        .map_err(|error| {
-            RouteStorageError::new(
-                "database_unavailable",
-                format!("storage worker task failed: {error}"),
-                true,
-                Some(100),
-                None,
-            )
-        })?
+        self.store.command(operation, payload, command_id).await
     }
 
     /// Maximum request body bytes collected for a claimed mutation route.
@@ -1023,7 +1044,7 @@ impl NativeRoutes {
     /// it transparently.
     #[allow(clippy::too_many_arguments)]
     pub async fn handle(
-        self: &Arc<Self>,
+        &self,
         method: &Method,
         path: &str,
         query: Option<&str>,
@@ -1040,7 +1061,7 @@ impl NativeRoutes {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_with_peer(
-        self: &Arc<Self>,
+        &self,
         method: &Method,
         path: &str,
         query: Option<&str>,
@@ -1059,7 +1080,7 @@ impl NativeRoutes {
     /// Dispatch with the timestamp captured before HTTP authentication and body reads.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_with_peer_at(
-        self: &Arc<Self>,
+        &self,
         method: &Method,
         path: &str,
         query: Option<&str>,

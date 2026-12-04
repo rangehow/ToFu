@@ -3,6 +3,7 @@
 pub mod assets;
 pub mod chunking;
 pub mod enrichment;
+pub mod indexed_document;
 pub mod ingest;
 pub mod ocr;
 pub mod repository;

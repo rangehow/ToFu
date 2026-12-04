@@ -30519,6 +30519,10 @@ details[open]>.ui-disclosure::before,.ui-disclosure[aria-expanded="true"]::befor
   min-height: var(--control-h-sm);
   border-radius: var(--radius-xs);
 }
+.input-actions :is(#presetToggle, #searchModeToggle):focus-visible {
+  outline: var(--control-edge-inset) solid var(--accent);
+  outline-offset: calc(-1 * var(--control-edge-inset));
+}
 .send-btn {
   min-width: var(--control-h-md);
   height: var(--control-h-md);
@@ -30631,6 +30635,9 @@ details[open]>.ui-disclosure::before,.ui-disclosure[aria-expanded="true"]::befor
 
 /* ── 7. Mobile Composer Control Harmony ────────────────────────────────── */
 @media (max-width: 768px) {
+  #presetToggle {
+    max-inline-size: min(100%, 150px);
+  }
   .input-area .input-actions .attach-btn,
   .input-area .input-actions .mobile-more-btn,
   .input-area .input-actions .preset-toggle,

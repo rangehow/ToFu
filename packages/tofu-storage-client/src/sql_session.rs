@@ -91,6 +91,7 @@ impl SessionConnector for SqlConnector {
             manual_compaction: false,
             desktop_pairing: false,
             desktop_confirmation: false,
+            desktop_defaults: false,
             desktop_replacement: false,
             orchestration_role_admission: false,
             orchestration_role_execution: false,
@@ -138,6 +139,7 @@ impl SessionConnector for SqlConnector {
             self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
         session.desktop_pairing = self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
         session.desktop_confirmation = session.desktop_pairing && health["ownerScopedDesktopConfirmation"] == 1;
+        session.desktop_defaults = session.desktop_confirmation && health["ownerScopedDesktopDefaults"] == 1;
         session.desktop_replacement = session.desktop_confirmation && health["ownerScopedDesktopReplacement"] == 1;
         session.orchestration_role_admission = self.backend == "sqlite"
             && session.worker_owner_scope
@@ -174,6 +176,7 @@ struct SqlSession {
     manual_compaction: bool,
     desktop_pairing: bool,
     desktop_confirmation: bool,
+    desktop_defaults: bool,
     desktop_replacement: bool,
     orchestration_role_admission: bool,
     orchestration_role_execution: bool,
@@ -648,8 +651,8 @@ impl SessionTransport for SqlSession {
             && (desktop::sqlite_confirmation(self.owner, payload).is_some()
                 || desktop::sqlite_rename(self.owner, payload).is_some()
                 || desktop::sqlite_ceiling(self.owner, payload).is_some()
-                || desktop::sqlite_defaults(self.owner, operation, payload));
-        let desktop_defaults = operation == "record.put" && self.desktop_confirmation
+                || (self.desktop_defaults && desktop::sqlite_defaults(self.owner, operation, payload)));
+        let desktop_defaults = operation == "record.put" && self.desktop_defaults
             && desktop::sqlite_defaults(self.owner, operation, payload);
         let desktop_replacement = self.desktop_replacement && operation == "record.put"
             && desktop::sqlite_replacement(payload, self.owner);

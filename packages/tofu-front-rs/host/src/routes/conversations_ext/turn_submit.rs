@@ -71,7 +71,7 @@ pub(super) fn protected(conversation_id: &str, settings: &Map<String, Value>) ->
         })
 }
 
-fn plain_text(parsed: &Map<String, Value>) -> Option<&str> {
+fn text_input(parsed: &Map<String, Value>) -> Option<(&str, Option<&Value>)> {
     let input = parsed.get("inputTurn").filter(|input| !input.is_null());
     let message = parsed.get("message").filter(|message| !message.is_null());
     let (input, content_key) = match (input, message) {
@@ -79,24 +79,32 @@ fn plain_text(parsed: &Map<String, Value>) -> Option<&str> {
         (None, Some(message)) => (message, "text"),
         _ => return None,
     };
-    let text = if let Some(text) = input.as_str() {
-        text
+    let (text, quotes) = if let Some(text) = input.as_str() {
+        (text, None)
     } else {
         let input = input.as_object()?;
         if input.iter().any(|(key, value)| match key.as_str() {
-            "content" | "text" | "timestamp" | "createdAt" | "_msgId" | "ctx" | "_ctx" => false,
+            "content" | "text" | "timestamp" | "createdAt" | "_msgId" | "ctx" | "_ctx"
+            | "replyQuotes" => false,
             "role" => value != "user",
             "type" => value != "text" && value != "message",
-            "images" | "attachments" | "pdfTexts" | "videos" | "convRefs" | "replyQuotes" => {
+            "images" | "attachments" | "pdfTexts" | "videos" | "convRefs" => {
                 meaningful(value)
             }
             _ => true,
         }) {
             return None;
         }
-        input.get(content_key).and_then(Value::as_str)?
+        (
+            input.get(content_key).and_then(Value::as_str)?,
+            input.get("replyQuotes").filter(|quotes| !quotes.is_null()),
+        )
     };
-    (!text.trim().is_empty()).then_some(text)
+    (!text.trim().is_empty()).then_some((text, quotes))
+}
+
+pub(super) fn valid_reply_quotes(value: &Value) -> bool {
+    value.as_array().is_some_and(|quotes| quotes.iter().all(Value::is_string))
 }
 
 fn ensure_managed_directory(root: &Path, directory: &Path) -> std::io::Result<()> {
@@ -353,9 +361,12 @@ pub(super) async fn submit(
     }) {
         return bad_request("Invalid Turn lane or parent");
     }
-    let Some(text) = plain_text(&parsed) else {
+    let Some((text, quotes)) = text_input(&parsed) else {
         return unsupported("Only ordinary text Turns are available here");
     };
+    if quotes.is_some_and(|quotes| !valid_reply_quotes(quotes)) {
+        return bad_request("replyQuotes must be an array of strings");
+    }
     let tenant = match scoped_tenant(routes, principal) {
         Ok(tenant) => tenant,
         Err(error) => return error.response(method, path, request_id),
@@ -472,14 +483,17 @@ pub(super) async fn submit(
         ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY.into(),
         json!(request_started_at_ms),
     );
+    let mut input_projection = json!({
+        "role":"user","content":text,"timestamp":request_started_at_ms,"_msgId":command,
+    });
+    if let Some(quotes) = quotes.filter(|quotes| meaningful(quotes)) {
+        input_projection["replyQuotes"] = quotes.clone();
+    }
     let mut payload = plan["pairKwargs"].as_object().cloned().unwrap_or_default();
     payload.extend(Map::from_iter([
         ("conversation_id".into(), json!(conversation_id)),
         ("user_id".into(), json!(owner)),
-        (
-            "input_projection".into(),
-            json!({"role":"user","content":text,"timestamp":request_started_at_ms,"_msgId":command}),
-        ),
+        ("input_projection".into(), input_projection),
         ("dispatch_worker".into(), json!(true)),
         ("require_new_conversation".into(), json!(document.is_none())),
         ("require_lane_idle".into(), json!(true)),

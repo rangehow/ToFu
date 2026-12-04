@@ -1120,6 +1120,36 @@ mod tests {
         assert!(pick_port(65535 + 1).is_err());
     }
 
+    #[test]
+    fn stop_requires_persisting_the_inactive_policy() {
+        const ISOLATED: &str = "TOFU_NODE_TEST_ISOLATED_ADAPTER_STOP";
+        if std::env::var_os(ISOLATED).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "commands::adapter::tests::stop_requires_persisting_the_inactive_policy"])
+                .env(ISOLATED, "1")
+                .env("TOFU_DESKTOP_CONFIG", dir.path().join("node.json"))
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+
+        let policy = adapter_root().join("policy.json");
+        fs::write(&policy, br#"{"active":true}"#).unwrap();
+        let stopped = stop(&json!({}));
+        assert_eq!(stopped["running"], false);
+        assert_eq!(stopped["active"], false);
+        assert_eq!(read_policy().get("active"), Some(&Value::Bool(false)));
+
+        fs::remove_file(&policy).unwrap();
+        fs::create_dir(&policy).unwrap();
+        let refused = stop(&json!({}));
+        assert_eq!(refused["error"], "Adapter stop policy could not be persisted");
+        assert!(refused["active"].is_null());
+    }
+
     fn tar_gz(members: &[(&str, &[u8], tar::EntryType)]) -> Vec<u8> {
         let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),

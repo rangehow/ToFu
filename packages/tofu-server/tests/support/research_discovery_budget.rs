@@ -78,11 +78,23 @@ fn native_review_dispatch_preserves_one_shot_send_and_provider_charges() {
     verify_budgeted_publication(false, Scenario::ReviewDispatch);
 }
 
+#[test]
+fn sqlite_settled_review_publishes_without_another_model_call() {
+    verify_budgeted_publication(true, Scenario::ReviewPublish);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_settled_review_publishes_without_another_model_call() {
+    verify_budgeted_publication(false, Scenario::ReviewPublish);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
     Publish,
     OldPaidEvaluation,
     ReviewDispatch,
+    ReviewPublish,
 }
 
 fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
@@ -144,7 +156,7 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
     record["status"] = json!("running");
     record["updated_at"] = json!(11);
     record["checkpoint"] = json!({"version":1,"stages":{}});
-    if scenario == Scenario::ReviewDispatch {
+    if matches!(scenario, Scenario::ReviewDispatch | Scenario::ReviewPublish) {
         record["research_progress"] = json!({"schema_version":1,"run_id":task,
             "stage":"ideate","activity":"stage_done"});
         record["checkpoint"]["evaluation_plan_v1"] = json!({
@@ -179,6 +191,10 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
         ),
     ] {
         if scenario == Scenario::Publish || name != "evaluate" {
+            let mut artifact = artifact;
+            if scenario == Scenario::ReviewPublish && name == "ideate" {
+                artifact["accepted"] = json!([{"idea":"Compare both controlled methods"}]);
+            }
             record["checkpoint"]["stages"][name] = json!({"ok":true,"checkpoint_version":version,
                 "checkpoint_contract":contract,"artifact":artifact});
         }
@@ -215,7 +231,7 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
     let mut consumed = 0;
     let mut final_receipt = None;
     for (ordinal, tokens) in [(1, 7), (2, 8), (3, 5), (4, 3)] {
-        if ordinal == 4 && scenario == Scenario::ReviewDispatch {
+        if ordinal == 4 && matches!(scenario, Scenario::ReviewDispatch | Scenario::ReviewPublish) {
             break;
         }
         for phase in ["dispatch_intent", "settled"] {
@@ -241,6 +257,112 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
     let path = format!("/api/v4/research/records/{task}/resume");
     let resume = || request_with_body(server.address, "POST", &path, None, "{}");
     let before = get("research.runs.v1", &run_key);
+    if scenario == Scenario::ReviewPublish {
+        use tofu_research::research::evaluation_resume::{
+            FrozenReviewPolicy, InitialReview, JudgeEvidence, JudgeReceipt, ReviewProgress,
+        };
+        use tofu_research::research::quality_eval::EVALUATION_AXES;
+
+        let review = InitialReview::prepare(
+            &before["value"],
+            FrozenReviewPolicy {
+                model: "fixture".into(),
+                primary_judges: 2,
+                budget_binding_digest: binding_digest,
+                previous_attempt_ordinal: 3,
+            },
+        )
+        .unwrap();
+        let status = resume();
+        assert!(status.starts_with("HTTP/1.1 501"), "{status}");
+        old.kill().unwrap();
+        old.wait().unwrap();
+        let scores = Value::Object(
+            EVALUATION_AXES
+                .into_iter()
+                .map(|axis| (axis.to_owned(), json!(4.0)))
+                .collect(),
+        );
+        let mut receipts = Vec::new();
+        let send = |id: &str, version, transition| {
+            let payload = json!({"namespace":"research.runs.v1","key":run_key,
+            "expected_version":"research-review-dispatch/v1","research_review":{
+                "version":version,"producer_id":"33333333333333333333333333333333","transition":transition
+            }});
+            storage
+                .command("record.put", payload.as_object(), Some(id), None)
+                .unwrap()
+        };
+        for (slot, tokens) in [(1_u8, 7_u64), (2, 5)] {
+            let ReviewProgress::Invoke(request) = review.progress(&receipts).unwrap() else {
+                panic!("only the next missing slot should be invoked");
+            };
+            assert_eq!(request.slot, slot);
+            let nonce = format!("{slot:032x}");
+            let version = 2 * u64::from(slot) - 1;
+            let ack = send(
+                &format!("reserve-{slot}"),
+                version,
+                json!({"reserve":{
+                    "slot":slot,"request_digest":request.request_digest,"nonce":nonce,"reserved_tokens":30
+                }}),
+            );
+            assert_eq!(ack["attempt_ordinal"], 3 + u64::from(slot));
+            let pending = resume();
+            assert!(pending.starts_with("HTTP/1.1 501"), "{pending}");
+            let response = json!({"scores":scores,"worth_following_up":true,"confidence":0.8});
+            let usage = json!({"calls":1,"prompt_tokens":tokens-1,"completion_tokens":1,"total_tokens":tokens});
+            send(
+                &format!("settle-{slot}"),
+                version + 1,
+                json!({"settle":{
+                    "slot":slot,"request_digest":request.request_digest,"nonce":nonce,
+                    "attempt_ordinal":ack["attempt_ordinal"],"model":"fixture",
+                    "response":response.to_string(),"usage":usage,
+                }}),
+            );
+            receipts.push(JudgeEvidence::Settled(JudgeReceipt {
+                slot,
+                request_digest: request.request_digest,
+                attempt_ordinal: 3 + u64::from(slot),
+                model: "fixture".into(),
+                usage,
+                response,
+            }));
+        }
+        let done = resume();
+        assert!(
+            done.starts_with("HTTP/1.1 200") && done.contains("\"deduped\":false"),
+            "{done}"
+        );
+        let saved = get("research.runs.v1", &run_key);
+        assert_eq!(saved["value"]["status"], "done");
+        assert_eq!(
+            saved["value"]["result"]["usage"]["total"]["total_tokens"],
+            32
+        );
+        assert_eq!(
+            saved["value"]["checkpoint"]["stages"]["evaluate"]["artifact"]["review_usage"]
+                ["total_tokens"],
+            12
+        );
+        assert_eq!(
+            saved["value"]["checkpoint"]["stages"]["publish"]["artifact"]["confirmed"],
+            true
+        );
+        let detail = super::get(server.address, &format!("/api/v4/research/records/{task}"));
+        assert!(
+            detail.starts_with("HTTP/1.1 200") && !detail.contains("review_dispatch_v1"),
+            "{detail}"
+        );
+        let repeated = resume();
+        assert!(
+            repeated.starts_with("HTTP/1.1 200") && repeated.contains("\"deduped\":true"),
+            "{repeated}"
+        );
+        assert_eq!(get("research.runs.v1", &run_key), saved);
+        return;
+    }
     if scenario == Scenario::ReviewDispatch {
         let dispatch = |client: &StorageV2Client,
                         key: &str,

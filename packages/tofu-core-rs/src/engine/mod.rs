@@ -43,6 +43,7 @@ pub mod provider_wire;
 pub mod recovery;
 pub mod redaction;
 pub mod replay;
+mod client_tool_handoff;
 pub mod resident;
 pub mod serve;
 pub mod session;

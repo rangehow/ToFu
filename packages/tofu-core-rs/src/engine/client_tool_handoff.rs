@@ -1,0 +1,282 @@
+//! A client tool's live handoff. The active Turn owns each pending call and
+//! the Session commits its interaction event before the tool waits for a reply.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value};
+
+use super::cancel::CancelToken;
+
+pub(super) const MAX_TASK_ID_CHARS: usize = 256;
+pub(super) const MAX_CALL_ID_CHARS: usize = 128;
+pub(super) const MAX_RESULT_CHARS: usize = 200_000;
+pub(super) const DEFAULT_TIMEOUT_SECONDS: f64 = 120.0;
+const MAX_CUSTOM_SCHEMA_BYTES: i64 = 256 * 1024;
+
+pub(super) fn valid_callback(task: &str, params: &Map<String, Value>) -> bool {
+    !task.is_empty()
+        && task.chars().count() <= MAX_TASK_ID_CHARS
+        && params.len() == 3
+        && params
+            .get("call_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty() && id.chars().count() <= MAX_CALL_ID_CHARS)
+        && params
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.chars().count() <= MAX_RESULT_CHARS)
+        && params.get("is_error").is_some_and(Value::is_boolean)
+}
+
+pub(super) struct ClientToolReply {
+    pub content: String,
+    pub is_error: bool,
+}
+
+pub(super) enum ClientToolOutcome {
+    Answered(ClientToolReply),
+    Cancelled,
+    TimedOut,
+}
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    deadline: Option<Instant>,
+    reply: Option<ClientToolReply>,
+}
+
+#[derive(Default)]
+pub(super) struct PendingClientTool {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl PendingClientTool {
+    pub fn deliver(&self, cancel: &CancelToken, reply: ClientToolReply) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed
+            || state.reply.is_some()
+            || cancel.is_cancelled()
+            || state
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return false;
+        }
+        state.reply = Some(reply);
+        self.changed.notify_one();
+        true
+    }
+
+    pub fn wait(self: &Arc<Self>, timeout: Duration, cancel: &CancelToken) -> ClientToolOutcome {
+        let wake = Arc::downgrade(self);
+        let _cancel = cancel.on_cancel(move || {
+            if let Some(slot) = wake.upgrade() {
+                let _state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                slot.changed.notify_one();
+            }
+        });
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + timeout;
+        state.deadline = Some(deadline);
+        loop {
+            if let Some(reply) = state.reply.take() {
+                state.closed = true;
+                return ClientToolOutcome::Answered(reply);
+            }
+            if cancel.is_cancelled() {
+                state.closed = true;
+                return ClientToolOutcome::Cancelled;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                state.closed = true;
+                return ClientToolOutcome::TimedOut;
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+        }
+    }
+
+    pub fn close(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+    }
+}
+
+/// A client-mode tool's local execution policy. This data never enters the
+/// provider request or the process-wide built-in catalog.
+pub(super) struct ClientTool {
+    timeout: Duration,
+    pub write: bool,
+    schema: Value,
+}
+
+impl ClientTool {
+    pub fn prepare(
+        provider_tools: &mut [Value],
+        builtins: &std::collections::HashSet<String>,
+    ) -> Result<std::collections::HashMap<String, Self>, String> {
+        use tofu_tools::process_and_restart::{validate_custom_tool_specs, CUSTOM_TOOL_PREFIX};
+
+        let mut positions = Vec::new();
+        let mut definitions = Vec::new();
+        for (index, tool) in provider_tools.iter().enumerate() {
+            if tool
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.starts_with(CUSTOM_TOOL_PREFIX))
+            {
+                positions.push(index);
+                definitions.push(tool.clone());
+            }
+        }
+        if definitions.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let definitions = Value::Array(definitions);
+        let size = crate::pyjson::dumps_sorted_ascii(&definitions).len() as i64;
+        let validated = validate_custom_tool_specs(
+            definitions.as_array().expect("array of custom tools"),
+            0,
+            size,
+            MAX_CUSTOM_SCHEMA_BYTES,
+            builtins,
+            false,
+        )
+        .map_err(|error| error.message.clone())?;
+        let mut calls = std::collections::HashMap::new();
+        for (index, spec) in positions.into_iter().zip(
+            validated["tools"]
+                .as_array()
+                .expect("validated custom tools"),
+        ) {
+            if spec["mode"] != "client" {
+                return Err("The resident executor requires client mode for custom tools.".into());
+            }
+            let name = spec["name"].as_str().expect("validated client tool name");
+            let timeout = spec["execution"]["timeout_s"]
+                .as_f64()
+                .unwrap_or(DEFAULT_TIMEOUT_SECONDS);
+            calls.insert(
+                name.to_owned(),
+                Self {
+                    timeout: Duration::from_secs_f64(timeout),
+                    write: spec["write"] == true,
+                    schema: spec["schema"].clone(),
+                },
+            );
+            provider_tools[index] = spec["schema"].clone();
+        }
+        Ok(calls)
+    }
+
+    pub fn invoke(
+        &self,
+        registry: &Arc<super::resident::ActiveTurnRegistry>,
+        owner: u64,
+        task: &str,
+        call: &super::types::ToolCall,
+        publish: super::ports::ToolEventPublisher,
+    ) -> super::types::ToolRun {
+        use super::types::ToolRun;
+        use serde_json::json;
+        use std::fmt::Write as _;
+
+        let arguments = match super::tool_repair::parse_and_repair_tool_arguments(
+            &call.name,
+            &call.arguments,
+            Some(&self.schema),
+        ) {
+            Ok(input) => input.args,
+            Err(error) => {
+                return ToolRun::RefusedBeforeEntry {
+                    reason: error.message,
+                }
+            }
+        };
+        let mut random = [0; 16];
+        if rustls::crypto::ring::default_provider()
+            .secure_random
+            .fill(&mut random)
+            .is_err()
+        {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "Could not assign a client tool call ID.".into(),
+            };
+        }
+        let mut call_id = String::from("ctool_");
+        for byte in random {
+            let _ = write!(call_id, "{byte:02x}");
+        }
+        let Some(waiter) = registry.open_client_tool(owner, task, call_id.clone()) else {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "The owning task no longer accepts client tools.".into(),
+            };
+        };
+        let committed = publish(
+            "custom_tool_call",
+            json!({
+                "callId": call_id, "toolName": call.name, "arguments": arguments,
+            }),
+        )
+        .is_some_and(|ack| ack.recv() == Ok(true));
+        if !committed {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "Client tool request could not be published.".into(),
+            };
+        }
+        match waiter.wait(self.timeout) {
+            ClientToolOutcome::Answered(reply) => ToolRun::Finished {
+                output: reply.content, is_error: reply.is_error,
+            },
+            ClientToolOutcome::Cancelled => ToolRun::Cancelled { entered: true },
+            ClientToolOutcome::TimedOut => ToolRun::LostAfterEntry {
+                detail: "Client tool result timed out. Inspect the client outcome before repeating the call.".into(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_and_cancellation_close_the_receipt() {
+        let cancel = CancelToken::new();
+        let expired = Arc::new(PendingClientTool::default());
+        assert!(matches!(
+            expired.wait(Duration::ZERO, &cancel),
+            ClientToolOutcome::TimedOut
+        ));
+        assert!(!expired.deliver(
+            &cancel,
+            ClientToolReply {
+                content: String::new(),
+                is_error: false
+            }
+        ));
+
+        let pending = Arc::new(PendingClientTool::default());
+        std::thread::scope(|scope| {
+            let result = scope.spawn(|| pending.wait(Duration::from_secs(120), &cancel));
+            assert!(cancel.cancel("user_abort"));
+            assert!(matches!(
+                result.join().unwrap(),
+                ClientToolOutcome::Cancelled
+            ));
+        });
+        assert!(!pending.deliver(
+            &cancel,
+            ClientToolReply {
+                content: String::new(),
+                is_error: false
+            }
+        ));
+    }
+}

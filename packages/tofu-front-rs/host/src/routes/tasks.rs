@@ -595,47 +595,26 @@ pub(crate) async fn handle(
             let Some(owner_id) = require_owner_id(principal) else {
                 return Some(v4_unauthorized(method, path, request_id));
             };
-            let mut q = Map::new();
-            q.insert("task_id".to_owned(), Value::String(task_id.clone()));
-            if let Ok(resp) = routes.query("task_results.replay_get", q).await {
-                if let Some(row) = resp.get("row").and_then(Value::as_object) {
-                    let row_owner = row.get("owner_user_id").and_then(Value::as_i64);
-                    if row_owner.is_some() && row_owner != Some(owner_id) {
-                        return Some(v4_not_found(method, "Task not found", path, request_id));
-                    }
-                    let body_obj = match parse_json_body(body, headers, true, false, None) {
-                        Ok(m) => m,
-                        Err(_) => {
-                            return Some(v4_bad_request(
-                                method,
-                                "Invalid JSON body",
-                                path,
-                                request_id,
-                            ));
-                        }
-                    };
-                    let mut ev = Map::new();
-                    ev.insert("task_id".to_owned(), Value::String(task_id.clone()));
-                    ev.insert("owner_user_id".to_owned(), Value::from(owner_id));
-                    ev.insert(
-                        "event_type".to_owned(),
-                        Value::String("tool_result".to_owned()),
-                    );
-                    ev.insert("payload".to_owned(), Value::Object(body_obj));
-                    let _ = routes.command("event.append", ev, None).await;
-                    wake_task_stream(&task_id);
-                    let mut out = Map::new();
-                    out.insert("accepted".to_owned(), Value::Bool(true));
-                    out.insert("task_id".to_owned(), Value::String(task_id));
-                    return Some(v4_json_response(
-                        method,
-                        StatusCode::OK,
-                        &Value::Object(out),
-                        request_id,
-                    ));
-                }
-            }
-            Some(v4_not_found(method, "Task not found", path, request_id))
+            let Some(execution) = routes.task_execution() else {
+                return Some(v4_not_found(method, "Task not found", path, request_id));
+            };
+            let body = match parse_json_body(
+                body, headers, true, false, Some(&["call_id", "content", "is_error"]),
+            ) {
+                Ok(body) => Value::Object(body),
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            let execution = Arc::clone(execution);
+            let answered = tokio::task::spawn_blocking(move || {
+                execution.answer_client_tool(owner_id, &task_id, &body)
+            }).await;
+            Some(match answered {
+                Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
+                Ok(Err(error)) => v4_problem(
+                    method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+                ),
+                Err(_) => crate::routes::v4_internal_error(method, "Client tool result delivery failed", path, request_id),
+            })
         }
         TasksRoute::TaskTrace(task_id) => {
             if !matches!(method, &Method::GET | &Method::HEAD) {

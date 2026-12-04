@@ -37,6 +37,7 @@ use serde_json::{json, Value};
 use tofu_storage_client::StorageV2Client;
 
 use super::cancel::CancelToken;
+use super::client_tool_handoff::ClientTool;
 use super::ports::ToolPort;
 use super::resident::{ActiveTurnRegistry, PendingHumanGateRegistry};
 use super::tool_repair::parse_and_repair_tool_arguments;
@@ -73,6 +74,7 @@ pub struct ProductionToolPort {
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
     guidance_turn_id: Option<String>,
+    pub(super) client_tools: HashMap<String, ClientTool>,
     command_stdin: bool,
     pub file_mutex: Arc<FileEditMutex>,
     pub mcp_client: Option<Arc<McpHostClient>>,
@@ -102,6 +104,7 @@ impl ProductionToolPort {
             registry,
             human_gates: None,
             guidance_turn_id: None,
+            client_tools: HashMap::new(),
             command_stdin: false,
             file_mutex: Arc::clone(FileEditMutex::global()),
             mcp_client,
@@ -313,6 +316,12 @@ impl ToolPort for ProductionToolPort {
         &self, call: &ToolCall, round: u32, operation_id: &str,
         publish: super::ports::ToolEventPublisher, cancel: &CancelToken,
     ) -> ToolRun {
+        if let Some(tool) = self.client_tools.get(&call.name) {
+            let Some(registry) = &self.registry else {
+                return ToolRun::RefusedBeforeEntry { reason: "Client tool execution has no active Turn owner.".into() };
+            };
+            return tool.invoke(registry, self.owner_user_id, &self.task_id, call, publish);
+        }
         let _events = self.registry.as_ref().and_then(|registry| {
             (self.command_stdin && call.name == "run_command").then(|| {
                 registry.attach_command_events(&self.task_id, &call.id, operation_id, publish)
@@ -330,7 +339,14 @@ impl ToolPort for ProductionToolPort {
         self.run(call, cancel)
     }
 
+    fn requires_live_events(&self, name: &str) -> bool {
+        self.client_tools.contains_key(name)
+    }
+
     fn effect_class(&self, name: &str) -> EffectClass {
+        if let Some(tool) = self.client_tools.get(name) {
+            return if tool.write { EffectClass::Mutating } else { EffectClass::ReadOnly };
+        }
         if name.starts_with("mcp__") {
             return if self
                 .mcp_client

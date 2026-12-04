@@ -496,6 +496,7 @@ impl Loop<'_> {
                             }
                             if enable_spec
                                 && tools.effect_class(&call.name) == EffectClass::ReadOnly
+                                && !tools.requires_live_events(&call.name)
                                 && !cancel.is_cancelled()
                             {
                                 let maybe_repaired = if enable_repair {

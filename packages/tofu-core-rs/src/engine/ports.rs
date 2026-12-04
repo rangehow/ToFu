@@ -74,6 +74,12 @@ pub trait ToolPort: Send + Sync {
     }
 
     fn effect_class(&self, name: &str) -> EffectClass;
+
+    /// A read that needs a committed interaction event starts only after the
+    /// provider round ends and the live event publisher is available.
+    fn requires_live_events(&self, _name: &str) -> bool {
+        false
+    }
     /// Runs one call. Must observe `cancel` and report `Cancelled{entered}`
     /// itself; the engine never abandons a running call.
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun;

@@ -34,6 +34,7 @@ use serde_json::{json, Map, Value};
 use tofu_storage_client::{StorageObserver, StorageV2Client};
 
 use super::cancel::CancelToken;
+use super::client_tool_handoff::{self, ClientToolOutcome, ClientToolReply, PendingClientTool};
 use super::steer::{INJECTION_PREVIEW_CHARS, MAX_STEER_TEXT_CHARS, STEER_BLOCK_PREFIX};
 use super::storage_v2::{dispatch_attempt_worker, read_attempt};
 use crate::pyjson::py_prefix;
@@ -55,7 +56,7 @@ pub const MANUAL_DETECT_RESULT_MAX: usize = 5000;
 /// contracted request/response while refusing corrupt u32 allocations).
 const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-pub const METHODS: [&str; 17] = [
+pub const METHODS: [&str; 18] = [
     "interrupt",
     "background",
     "swarm_abort",
@@ -67,6 +68,7 @@ pub const METHODS: [&str; 17] = [
     "task_abort",
     "guidance_answer",
     "stdin_response",
+    "client_tool_result",
     "mcp_reconcile",
     "device_policy_reconcile",
     "retained_source_fingerprint",
@@ -423,6 +425,7 @@ struct ActiveTurnEntry {
     started_at_ms: u64,
     steers: VecDeque<Value>,
     guidance_answers: VecDeque<String>,
+    client_tool_calls: HashMap<String, Arc<PendingClientTool>>,
 }
 
 /// RAII guard that automatically unregisters an active Turn when dropped.
@@ -488,6 +491,34 @@ impl Drop for CommandEventsGuard {
     }
 }
 
+pub(super) struct ClientToolWaiter {
+    registry: Arc<ActiveTurnRegistry>,
+    task: String,
+    call: String,
+    slot: Arc<PendingClientTool>,
+    cancel: CancelToken,
+}
+
+impl ClientToolWaiter {
+    pub fn wait(&self, timeout: Duration) -> ClientToolOutcome {
+        self.slot.wait(timeout, &self.cancel)
+    }
+}
+
+impl Drop for ClientToolWaiter {
+    fn drop(&mut self) {
+        let mut active = self.registry.turns.lock().unwrap_or_else(|e| e.into_inner());
+        self.slot.close();
+        if let Some(turn) = active.get_mut(&self.task) {
+            if turn.client_tool_calls.get(&self.call)
+                .is_some_and(|slot| Arc::ptr_eq(slot, &self.slot))
+            {
+                turn.client_tool_calls.remove(&self.call);
+            }
+        }
+    }
+}
+
 impl ActiveTurnRegistry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
@@ -525,6 +556,7 @@ impl ActiveTurnRegistry {
                 started_at_ms: now_unix_ms(),
                 steers: VecDeque::new(),
                 guidance_answers: VecDeque::new(),
+                client_tool_calls: HashMap::new(),
             },
         );
         Ok(ActiveTurnGuard {
@@ -588,6 +620,49 @@ impl ActiveTurnRegistry {
             task_id: task_id.to_owned(),
             tool_call_id: tool_call_id.to_owned(),
             round,
+        })
+    }
+
+    pub(super) fn open_client_tool(
+        self: &Arc<Self>, owner: u64, task: &str, call: String,
+    ) -> Option<ClientToolWaiter> {
+        let mut active = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = active.get_mut(task).filter(|turn| turn.owner_user_id == owner)?;
+        if turn.cancel.is_cancelled() {
+            return None;
+        }
+        let Entry::Vacant(entry) = turn.client_tool_calls.entry(call.clone()) else {
+            return None;
+        };
+        let slot = Arc::new(PendingClientTool::default());
+        entry.insert(Arc::clone(&slot));
+        Some(ClientToolWaiter {
+            registry: Arc::clone(self), task: task.to_owned(), call, slot,
+            cancel: turn.cancel.clone(),
+        })
+    }
+
+    pub fn client_tool_callback_params(task: &str, body: &Value) -> Option<Map<String, Value>> {
+        let mut params = body.as_object()?.clone();
+        params.entry("is_error").or_insert(Value::Bool(false));
+        client_tool_handoff::valid_callback(task, &params).then_some(params)
+    }
+
+    /// Resolve only the first valid receipt for the exact live owner/task/call.
+    pub fn resolve_client_tool(&self, owner: u64, task: &str, params: &Map<String, Value>) -> bool {
+        if !client_tool_handoff::valid_callback(task, params) {
+            return false;
+        }
+        let active = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(turn) = active.get(task).filter(|turn| turn.owner_user_id == owner) else {
+            return false;
+        };
+        let Some(pending) = turn.client_tool_calls.get(params["call_id"].as_str().unwrap()) else {
+            return false;
+        };
+        pending.deliver(&turn.cancel, ClientToolReply {
+            content: params["content"].as_str().unwrap().to_owned(),
+            is_error: params["is_error"].as_bool().unwrap(),
         })
     }
 
@@ -1740,6 +1815,13 @@ impl ControlHandler for ResidentControlHandler {
                 .swarms
                 .status_owned(request.owner_id, &request.task_id)
                 .unwrap_or(Value::Null)),
+            "client_tool_result" => Ok(if self.registry.resolve_client_tool(
+                request.owner_id, &request.task_id, &request.params,
+            ) {
+                json!({"resolved": true})
+            } else {
+                Value::Null
+            }),
             "stdin_response" => {
                 let line = request.params.get("input").and_then(Value::as_str);
                 Ok(if self.registry.respond_to_command_stdin(request.owner_id, &request.task_id, line) {
@@ -1960,6 +2042,7 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.is_empty())
         }
+        "client_tool_result" => client_tool_handoff::valid_callback(task_id, params),
         "stdin_response" => {
             task_id.chars().count() <= 256 && params.len() == 1
                 && params.get("input").is_some_and(|input| {

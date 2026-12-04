@@ -62,6 +62,17 @@ pub const MAX_HUMAN_GATE_RESPONSE_LENGTH: usize = 8000;
 
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
+    fn answer_client_tool(&self, _owner: i64, _task: &str, _body: &Value)
+        -> Result<Value, TaskExecutionFailure>
+    {
+        Err(TaskExecutionFailure::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "execution_operation_unsupported",
+            "Execution operation unsupported",
+            "The execution owner cannot accept client tool results.",
+        ))
+    }
+
     fn answer_command_stdin(
         &self, _owner: i64, _stdin_id: &str, _line: Option<&str>,
     ) -> Result<Value, TaskExecutionFailure> {

@@ -21,11 +21,14 @@ pub(super) struct CommandBinding {
 }
 
 impl CommandBinding {
+    fn owner_scope(owner: i64, tenant: &str) -> String {
+        json!([owner, tenant]).to_string()
+    }
+
     pub(super) fn new(owner: i64, tenant: &str, node_id: &str, credential_id: &str) -> Self {
-        let owner_scope = json!([owner, tenant]).to_string();
         let key = json!([owner, tenant, node_id, credential_id]).to_string();
         Self {
-            owner_scope,
+            owner_scope: Self::owner_scope(owner, tenant),
             agent_key: sha256_hex(key.as_bytes()),
         }
     }
@@ -49,6 +52,19 @@ impl Drop for PendingCommand<'_> {
 }
 
 impl DesktopCommands {
+    pub(super) fn command_stream(
+        &self,
+        owner: i64,
+        tenant: &str,
+        command_id: &str,
+    ) -> Result<Value, tofu_desktop::DesktopError> {
+        self.engine.owned_command_stream(
+            command_id,
+            &CommandBinding::owner_scope(owner, tenant),
+            now_seconds(),
+        )
+    }
+
     pub(in crate::routes) async fn codex_binding(
         &self,
         store: &RouteStore,

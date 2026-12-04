@@ -184,8 +184,8 @@ mod tests {
         }
     }
 
-    async fn poll(routes: &NativeRoutes, key: &str, tenant: &str, batches: Value) -> Value {
-        let principal = AuthContext {
+    fn principal(key: &str, tenant: &str) -> AuthContext {
+        AuthContext {
             key_id: key.to_owned(),
             name: "test bridge".to_owned(),
             scopes: ["agents:bridge".to_owned()].into_iter().collect(),
@@ -195,7 +195,11 @@ mod tests {
             owner_user_id: Some(1),
             account_user_id: String::new(),
             tenant_id: Some(tenant.to_owned()),
-        };
+        }
+    }
+
+    async fn poll(routes: &NativeRoutes, key: &str, tenant: &str, batches: Value) -> Value {
+        let principal = principal(key, tenant);
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
         let envelope = json!({
@@ -314,6 +318,54 @@ mod tests {
         assert_eq!(
             engine.stream_frames("cmd-1", 0, now_seconds()).unwrap(),
             streams
+        );
+        engine.retire_command("cmd-1");
+        let mut owner = principal("user-key", "tenant-1");
+        owner.scopes = ["admin".to_owned()].into_iter().collect();
+        let headers = HeaderMap::new();
+        let inspect = |method, who| {
+            routes.handle(
+                method,
+                "/api/v4/desktop/streams/cmd-1",
+                None,
+                &headers,
+                Bytes::new(),
+                Some(who),
+                "stream-inspect-test",
+            )
+        };
+        let response = inspect(&Method::GET, &owner).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[http::header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["data"]["stdout"], "complete");
+        assert_eq!(reply["data"]["stderr"], "");
+        assert_eq!(reply["data"]["done"], true);
+        assert_eq!(reply["data"]["last_seq"], 2);
+        let response = inspect(&Method::HEAD, &owner).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+        let mut other = owner.clone();
+        other.tenant_id = Some("tenant-2".to_owned());
+        assert_eq!(
+            inspect(&Method::GET, &other).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let mut other = owner.clone();
+        other.owner_user_id = Some(2);
+        assert_eq!(
+            inspect(&Method::GET, &other).await.unwrap().status(),
+            StatusCode::NOT_FOUND
         );
     }
 }

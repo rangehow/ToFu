@@ -149,7 +149,7 @@
     },
     "tests/server/test_execution_plan.py": {
       "category": "rust-unit",
-      "note": "source_only_change is ported natively in packages/tofu-manager/src/execution_plan.rs; plan preparation runs in the Python execution host child.",
+      "note": "Source-only drift checks and native execution plan preparation are owned by packages/tofu-manager.",
       "rust": [
         "packages/tofu-manager/src/execution_plan.rs::tests::distinguishes_source_only_drift_from_launch_policy_changes",
         "packages/tofu-manager/src/execution_plan.rs::tests::rejects_incomplete_extra_wrong_format_or_non_object_plans"
@@ -161,32 +161,22 @@
       "rust": []
     },
     "tests/server/test_execution_preparation.py": {
-      "category": "parity-black-box",
+      "category": "rust-unit",
       "rust": [
-        "tests/server/rust_manager_parity/test_execution_parity.py::test_the_installed_interpreter_prepares_and_runs_the_execution_host",
-        "tests/server/rust_manager_parity/test_execution_parity.py::test_an_unusable_marker_keeps_the_manager_interpreter"
+        "packages/tofu-manager/src/resident.rs::tests::explicit_env_rejects_the_retired_interpreter_and_selects_the_native_binary",
+        "packages/tofu-manager/src/resident.rs::tests::auto_discovery_uses_native_execution_for_each_storage_backend",
+        "packages/tofu-manager/src/resident.rs::tests::external_storage_readiness_uses_its_selected_connection_document"
       ],
-      "note": "The installed-environment marker (.tofu_env.json) selects the interpreter that prepares and then runs the execution host; an unusable marker keeps the manager interpreter. Rust tofu-manager, black-box."
+      "note": "Native binary discovery replaced the installed-interpreter marker. Preparation retains the selected storage connection document."
     },
     "tests/server/test_execution_service.py": {
-      "category": "parity-and-rust-unit",
+      "category": "rust-unit",
       "rust": [
-        "tests/server/rust_manager_parity/test_execution_parity.py::test_start_composes_storage_then_execution_and_an_api_role_worker",
-        "tests/server/rust_manager_parity/test_execution_parity.py::test_an_api_restart_keeps_unchanged_hosts_and_a_new_plan_replaces_only_execution",
-        "tests/server/rust_manager_parity/test_execution_parity.py::test_a_departed_executor_is_recovered_without_retiring_the_api",
-        "tests/server/rust_manager_parity/test_execution_parity.py::test_stop_joins_execution_then_storage_and_the_hosts_exit",
-        "tests/server/rust_manager_parity/test_execution_parity.py::test_the_installed_interpreter_prepares_and_runs_the_execution_host",
-        "tests/server/rust_manager_parity/test_reload_parity.py::test_reload_reexecs_in_place_and_keeps_the_worker_and_storage_host",
-        "tests/server/rust_manager_parity/test_rust_engine_resident_topology.py::test_real_manager_supervises_real_tofu_engine_and_tofudb_end_to_end",
-        "tests/server/rust_manager_parity/test_rust_engine_resident_topology.py::test_real_tofu_engine_tears_down_on_owner_exit",
-        "tests/server/rust_manager_parity/test_rust_engine_resident_topology.py::test_real_tofu_engine_retires_via_manager_fd_eof_on_manager_sigkill",
-        "tests/server/rust_manager_parity/test_rust_engine_resident_topology.py::test_auto_discovery_launches_real_tofu_engine_when_env_unset",
         "packages/tofu-manager/src/process_owner.rs::tests::records_exit_only_after_kernel_proves_death_with_private_modes",
-        "packages/tofu-manager/src/resident.rs::tests::explicit_env_selects_python_rust_or_fails_closed",
-        "packages/tofu-manager/src/resident.rs::tests::auto_discovery_respects_fake_project_fixtures_and_discovers_real_checkouts",
+        "packages/tofu-manager/src/resident.rs::tests::ensure_refuses_legacy_and_incomplete_launch_plans",
         "packages/tofu-manager/src/resident.rs::tests::rust_engine_lifecycle_prepublishes_before_exec_and_stops_cleanly"
       ],
-      "note": "Manager side of the resident execution service (exact pipe control, retention across API restarts and manager exec, joined stop, failed-close handling, prepared interpreter, and Phase 4 resident Rust `tofu-engine serve` supervision) black-box against Rust tofu-manager. Exit-record kernel proof is ported natively in packages/tofu-manager/src/process_owner.rs and Rust engine discovery/prepublished lifecycle in packages/tofu-manager/src/resident.rs."
+      "note": "Manager coverage includes native launch plan admission, prepublished process identity and inherited leases, joined stop, and kernel proof of child exit."
     },
     "tests/server/test_execution_shutdown_failure.py": {
       "category": "parity-black-box",

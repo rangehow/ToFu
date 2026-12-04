@@ -31,6 +31,8 @@ node cannot replay or settle work claimed under the previous credential.
 Each poll applies stream frames before final results and takes pending commands
 using the Home's current permission ceiling. Commands carry the original node
 ID on the wire. The legacy flat frame supports presence and manifest updates.
+The HTTP poll body allowance combines the contract's result and stream byte
+budgets with the front door's request allowance for registration and framing.
 | Agent permission policy | `lib/desktop_agent/_permissions.py` |
 | Remote project binding | `lib/desktop/remote.py`, `lib/conv_config/` |
 | Cross-node resource inventory, workspace resolution, placement, service topology, version and receipt decisions | `packages/tofu-resource-fabric/`; [resource fabric](resource_fabric.md) |

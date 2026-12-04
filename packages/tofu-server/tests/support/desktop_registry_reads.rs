@@ -393,6 +393,121 @@ fn desktop_patch_persists_a_paired_sqlite_node_name() {
     json_response(&desktop_poll(server.address, token, node), 200);
 }
 
+#[test]
+fn desktop_sqlite_ceiling_writes_replay_only_on_the_current_revision() {
+    let root = scratch("desktop-ceiling-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let server = start_server_at_connection(
+        root.clone(),
+        json!({
+            "host":"127.0.0.1", "port":sidecar.authority.port, "token":TOKEN,
+            "backend":"sqlite", "protocol":"storage.v1", "ownerId":1,
+        }),
+        |_, _| {},
+    );
+    let node = "ceiling-fixture";
+    let code = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/desktop/pair-code",
+            None,
+            "{}",
+        ),
+        201,
+    );
+    let paired = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            "/api/desktop/pair",
+            None,
+            &json!({"code":code["data"]["code"], "node_id":node, "name":"Ceiling fixture"})
+                .to_string(),
+        ),
+        201,
+    );
+    json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            &format!("/api/v4/desktop/nodes/{node}/confirm"),
+            None,
+            "{}",
+        ),
+        200,
+    );
+    let read = || {
+        sidecar.query_fixture(
+            "record.get",
+            json!({
+                "namespace":"desktop.device_policy.v1", "key":"1",
+            }),
+        )
+    };
+    let original = read();
+    let revision = original["version"].as_u64().unwrap();
+    let client =
+        StorageV2Client::new(read_connection_file(&root.join("storage-connection.json")).unwrap())
+            .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let node_row = sidecar.query_fixture(
+        "record.get",
+        json!({
+            "namespace":"desktop.node.v1", "key":format!("1:{node}"),
+        }),
+    );
+    let mut forged = original["value"].clone();
+    forged["last_ceiling_write"] = json!(node);
+    forged["ceilings"][node] =
+        json!({"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false});
+    forged["defaults"]["computer"] = json!(node);
+    let payload = json!({
+        "namespace":"desktop.device_policy.v1", "key":"1", "owner":1,
+        "check_only":false, "expected_version":revision, "value":forged,
+        "nodes":[{"id":node, "active":true, "credential":paired["data"]["id"],
+            "version":node_row["version"]}],
+    });
+    assert_eq!(
+        client
+            .command(
+                "record.device_policy_commit",
+                payload.as_object(),
+                Some("forged-ceiling"),
+                None
+            )
+            .unwrap_err()
+            .code,
+        "database_conflict",
+    );
+    assert_eq!(read(), original);
+    let write = |revision, enabled| {
+        request_with_body(
+            server.address,
+            "PUT",
+            &format!("/api/v4/devices/{node}/ceiling"),
+            None,
+            &json!({"tiers":{"egress":enabled}, "expected_revision":revision}).to_string(),
+        )
+    };
+    json_response(&write(revision, true), 200);
+    let granted = read();
+    assert_eq!(granted["version"], revision + 1);
+    assert_eq!(granted["value"]["ceilings"][node]["egress"], true);
+    assert_eq!(granted["value"]["defaults"], original["value"]["defaults"]);
+    json_response(&write(revision, true), 200);
+    assert_eq!(read(), granted);
+    assert_eq!(
+        json_response(&write(revision, false), 409)["code"],
+        "stale_device_policy"
+    );
+    assert_eq!(read(), granted);
+    json_response(&write(revision + 1, false), 200);
+    let withdrawn = read();
+    assert_eq!(withdrawn["version"], revision + 2);
+    assert_eq!(withdrawn["value"]["ceilings"][node]["egress"], false);
+}
+
 fn verify_paired_revocation(
     server: &RunningServer,
     before_revoke: impl Fn(&str, &str, &str),

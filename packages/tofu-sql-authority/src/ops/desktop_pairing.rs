@@ -137,7 +137,7 @@ pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payloa
 /// Recheck the allowed registry edit in the same transaction as the policy commit.
 pub(crate) fn authorize_device_policy(session: &Session<'_>, payload: &Payload) -> OpResult<()> {
     use tofu_contracts::desktop_pairing::{
-        confirms_current_node, renames_current_node, sqlite_confirmation, sqlite_rename,
+        confirms_current_node, renames_current_node, sqlite_ceiling, sqlite_confirmation, sqlite_rename,
     };
     if session.sqlite_connection().is_none() {
         return fail("database_unsupported", "Desktop node edits require SQLite");
@@ -145,6 +145,9 @@ pub(crate) fn authorize_device_policy(session: &Session<'_>, payload: &Payload) 
     let Some(owner) = payload.get("owner_user_id").and_then(Value::as_u64).filter(|id| *id > 0) else {
         return fail("database_forbidden", "Desktop node edits require the configured owner");
     };
+    if let Some(id) = sqlite_ceiling(owner, payload) {
+        return authorize_ceiling(session, owner, id, payload);
+    }
     let (witness, allowed): (&Value, fn(&Value, &Value) -> bool) =
         if let Some(witness) = sqlite_rename(owner, payload) {
             (witness, renames_current_node)
@@ -158,6 +161,35 @@ pub(crate) fn authorize_device_policy(session: &Session<'_>, payload: &Payload) 
     let row = record_get_owned(session, json!({"namespace":NODES,"key":key}).as_object().unwrap())?;
     if !allowed(&row, witness) {
         return fail("database_conflict", "Desktop node incarnation changed");
+    }
+    Ok(())
+}
+
+/// Compare the whole policy so a scoped edit cannot alter a second node or a default.
+fn authorize_ceiling(session: &Session<'_>, owner: u64, node_id: &str, payload: &Payload) -> OpResult<()> {
+    use tofu_contracts::desktop_pairing::{DEVICE_KINDS, DEVICE_POLICY};
+
+    let lookup = json!({"namespace":DEVICE_POLICY, "key":owner.to_string()});
+    let row = record_get_owned(session, lookup.as_object().unwrap())?;
+    let proposed = &payload["value"];
+    let version = row["version"].as_u64().unwrap_or(0);
+    let mut expected = if row.is_null() {
+        let defaults: serde_json::Map<String, Value> = DEVICE_KINDS.into_iter()
+            .map(|kind| (kind.to_owned(), Value::Null))
+            .collect();
+        json!({"version":1, "owner":owner, "ceilings":{}, "defaults":defaults})
+    } else {
+        row["value"].clone()
+    };
+    if payload["check_only"] == false {
+        let Some(ceilings) = expected["ceilings"].as_object_mut() else {
+            return fail("database_integrity", "Invalid device ceiling policy");
+        };
+        ceilings.insert(node_id.to_owned(), proposed["ceilings"][node_id].clone());
+        expected["last_ceiling_write"] = json!(node_id);
+    }
+    if payload["expected_version"] != version || expected != *proposed {
+        return fail("database_conflict", "Device policy or ceiling scope changed");
     }
     Ok(())
 }

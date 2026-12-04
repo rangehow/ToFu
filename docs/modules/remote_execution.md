@@ -831,7 +831,9 @@ Decision:
   and policy cleanup together. Even empty cleanup
   advances the revision and ends the previous ceiling acknowledgement window.
   Same-ID replacement commits credential revocation and binding cleanup with
-  the node transition. Bridge disconnection is a runtime effect. A new ID with
+  the node transition. Explicit node removal checks the exact owner, node,
+  credential, and registry version before retiring its credentials and
+  bindings and clearing that node's policy in one transaction. Bridge disconnection is a runtime effect. A new ID with
   an observed live predecessor can be confirmed while both keep their own
   credentials and policy. Offline predecessor transfer additionally requires
   the exact source credential and a safe offline witness before retiring the
@@ -845,6 +847,9 @@ Decision:
 - Renaming a pending or active node uses its current registry version and
   preserves the policy revision. SQLite verifies that the proposed registry
   record changes only the name before applying the witnessed commit.
+- A SQLite Home ceiling write checks the active incarnation and the current
+  policy revision in one transaction. The write can update its node's ceiling
+  and replay marker. Replaying the same write does not advance the revision.
 - Permissions (`lib/desktop/device_policy.py`): one owner-scoped record in
   portable record CAS (`desktop.device_policy.v1`) holds per-node ceilings and
   per-kind defaults; its version is the `rev`. A node without a stored ceiling

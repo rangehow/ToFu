@@ -18,7 +18,6 @@ use crate::routes::{
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -83,7 +82,7 @@ impl ResourcePresence {
 }
 
 use tofu_resource_fabric::registered::{
-    self, config_list, SshObservation, CONFIG_NAMESPACE,
+    self, config_list, NativeObservation as ManifestObservation, SshObservation, CONFIG_NAMESPACE,
     NATIVE_MANIFEST_NAMESPACE as MANIFEST_NAMESPACE, OBSERVATION_PAGE_SIZE,
     SSH_OBSERVATION_NAMESPACE,
 };
@@ -170,13 +169,6 @@ async fn write_config_command(
         .ok_or_else(|| integrity_err("Invalid resource configuration receipt"))?;
     routes.notify_devices_changed(owner);
     Ok(rev)
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ManifestObservation {
-    credential_id: String,
-    received_at_ms: i64,
-    manifest: NodeManifest,
 }
 
 fn manifest_key(owner: i64, node: &str) -> String {

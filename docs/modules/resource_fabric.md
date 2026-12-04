@@ -354,8 +354,9 @@ requirements, model service, dependency service, and an observed network
 target using the owner’s inventory and existing placement authorities. The
 response is compact and contains the selected resource and transport IDs.
 Runtime requirements need fresh toolchain evidence before ranking. Network
-placement starts from the selected execution or storage node, with Home as
-the default. The query never starts probes or launches work.
+placement uses fresh, credential-bound observations from paired nodes and
+starts from the selected execution or storage node, with Home as the default.
+The query never starts probes or launches work.
 
 Sending every observed node, capability, and relationship to the model was
 rejected in favor of returning the requested plan from a single tool call.

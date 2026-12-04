@@ -15,6 +15,26 @@ pub const NATIVE_MANIFEST_NAMESPACE: &str = "desktop.resource_manifest.v1";
 pub const SSH_OBSERVATION_NAMESPACE: &str = "resource_fabric.ssh_observation.v1";
 pub const OBSERVATION_PAGE_SIZE: usize = 1000;
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NativeObservation {
+    pub credential_id: String,
+    pub received_at_ms: i64,
+    pub manifest: NodeManifest,
+}
+
+pub fn observation_page_query(namespace: &str, owner: i64, after_key: &str) -> Map<String, Value> {
+    json!({
+        "namespace": namespace,
+        "user_id": owner,
+        "prefix": format!("{owner}:"),
+        "after_key": after_key,
+        "limit": OBSERVATION_PAGE_SIZE,
+    })
+    .as_object()
+    .expect("resource observation query")
+    .clone()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SshObservation {
@@ -35,16 +55,7 @@ impl SshObservation {
     }
 
     pub fn page_query(owner: i64, after_key: &str) -> Map<String, Value> {
-        json!({
-            "namespace": SSH_OBSERVATION_NAMESPACE,
-            "user_id": owner,
-            "prefix": format!("{owner}:"),
-            "after_key": after_key,
-            "limit": OBSERVATION_PAGE_SIZE,
-        })
-        .as_object()
-        .expect("SSH observation query")
-        .clone()
+        observation_page_query(SSH_OBSERVATION_NAMESPACE, owner, after_key)
     }
 
     pub fn decode_row(owner: i64, row: &Value) -> Result<Self, String> {

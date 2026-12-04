@@ -151,6 +151,7 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     };
     let shares_on = args.get("shared_roots_on").and_then(Value::as_str);
     let mut native_nodes = Vec::new();
+    let mut native_credentials = std::collections::BTreeMap::new();
     let prefix = format!("{}:", ctx.owner_user_id);
     let mut after = String::new();
     loop {
@@ -189,6 +190,9 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             };
             if shares_on == Some(id) {
                 return shared_roots(ctx, id, node["credentialId"].as_str().unwrap_or_default());
+            }
+            if let Some(credential) = node["credentialId"].as_str() {
+                native_credentials.insert(id.to_owned(), credential.to_owned());
             }
             native_nodes.push(NativeNodeProjection {
                 node_id,
@@ -239,7 +243,15 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             }
         }
     }
-    let inventory = match registered::project_with_ssh_observations(config, native_nodes, vec![], ssh_observations, now) {
+    let native_manifests = if args.get("placement").is_some() {
+        match native_manifest_evidence(ctx, &native_credentials, now) {
+            Ok(manifests) => manifests,
+            Err(error) => return error,
+        }
+    } else {
+        Vec::new()
+    };
+    let inventory = match registered::project_with_ssh_observations(config, native_nodes, native_manifests, ssh_observations, now) {
         Ok(inventory) => inventory,
         Err(_) => return invalid_registration(),
     };
@@ -293,6 +305,43 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     }
 }
 
+fn native_manifest_evidence(
+    ctx: &StorageToolContext<'_>,
+    credentials: &std::collections::BTreeMap<String, String>,
+    now: f64,
+) -> Result<Vec<tofu_resource_fabric::NodeManifest>, ToolRun> {
+    if credentials.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owner = i64::try_from(ctx.owner_user_id).map_err(|_| invalid_registration())?;
+    let mut after = String::new();
+    let mut manifests = Vec::new();
+    loop {
+        let payload = registered::observation_page_query(registered::NATIVE_MANIFEST_NAMESPACE, owner, &after);
+        let page = ctx.client.query("record.list", Some(&payload), None, None)
+            .map_err(|error| storage_err_run("resource_query", error))?;
+        let rows = page.as_array().ok_or_else(invalid_registration)?;
+        for row in rows {
+            let observation: registered::NativeObservation = serde_json::from_value(row["value"].clone())
+                .map_err(|_| invalid_registration())?;
+            let node = &observation.manifest.node.id;
+            let key = format!("{owner}:{node}");
+            if row["key"] != key || key <= after {
+                return Err(invalid_registration());
+            }
+            after = key;
+            if credentials.get(node.as_str()) == Some(&observation.credential_id)
+                && !observation.manifest.is_expired(now)
+            {
+                manifests.push(observation.manifest);
+            }
+        }
+        if rows.len() < registered::OBSERVATION_PAGE_SIZE {
+            return Ok(manifests);
+        }
+    }
+}
+
 fn shared_roots(ctx: &StorageToolContext<'_>, node: &str, credential: &str) -> ToolRun {
     let query = json!({
         "namespace": registered::NATIVE_MANIFEST_NAMESPACE,
@@ -303,16 +352,13 @@ fn shared_roots(ctx: &StorageToolContext<'_>, node: &str, credential: &str) -> T
         Ok(row) => row,
         Err(error) => return storage_err_run("resource_query", error),
     };
-    let observation = &row["value"];
-    let roots = if !credential.is_empty() && observation["credential_id"] == credential {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
-        match serde_json::from_value::<tofu_resource_fabric::NodeManifest>(observation["manifest"].clone()) {
-            Ok(manifest) if manifest.node.id.as_str() == node => registered::declared_workspace_roots(&manifest, now).to_vec(),
-            _ => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
+    let roots = serde_json::from_value::<registered::NativeObservation>(row["value"].clone())
+        .ok()
+        .filter(|observation| !credential.is_empty()
+            && observation.credential_id == credential && observation.manifest.node.id.as_str() == node)
+        .map(|observation| registered::declared_workspace_roots(&observation.manifest, now).to_vec())
+        .unwrap_or_default();
     ToolRun::Finished {
         output: json!({
             "evidence": "paired_node_shared_roots",

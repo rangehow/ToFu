@@ -219,7 +219,10 @@ impl GitHubMount {
         Ok(())
     }
 
-    pub(crate) async fn pending_delivery_plan(&self) -> std::io::Result<Value> {
+    pub(crate) async fn pending_delivery_plan(
+        &self,
+        append_observations: bool,
+    ) -> std::io::Result<Value> {
         let client = {
             let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
             state
@@ -238,11 +241,22 @@ impl GitHubMount {
             .name("tofu-channel-delivery-plan".into())
             .spawn(move || {
                 let result = match router_home.canonicalize() {
+                    Ok(path) if append_observations => {
+                        super::channel_observation::append(&client, &path.to_string_lossy())
+                            .map_err(|_| {
+                                std::io::Error::other("Channel observation mailbox unavailable")
+                            })
+                    }
                     Ok(path) => tofu_channels_router::channels::pending_delivery::plan(
                         &client,
                         &path.to_string_lossy(),
                     )
                     .map_err(|_| std::io::Error::other("Pending channel delivery unavailable")),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound && append_observations =>
+                    {
+                        Ok(json!({"observationReceipts":0}))
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         Ok(json!({"state":"router_unavailable","plans":[]}))
                     }

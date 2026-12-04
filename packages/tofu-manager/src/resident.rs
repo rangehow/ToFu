@@ -1890,34 +1890,115 @@ impl ResidentService {
         record.get("plan").cloned()
     }
 
-    /// Start a new engine on a disposable authority before drain (`probe_generation`).
+    /// Start a candidate engine on a disposable authority before drain (`probe_generation`).
+    ///
+    /// Replaces the retired `scripts/check_tofudb_engine_drift.py`: the
+    /// candidate must initialize an empty authority and publish the current
+    /// `storage.ready` protocol. User data is never opened.
     pub fn probe_generation(&self, plan: Option<&Value>, environment: &Env) -> Result<(), String> {
         let serving = self.record().obj_of("plan");
         let Some(plan) = plan else { return Ok(()) };
-        let binary = plan.get("binary").and_then(Value::as_str).unwrap_or("");
-        if binary.is_empty() || plan.get("binarySha256") == serving.get("binarySha256") {
+        let binary = plan
+            .get("binary")
+            .and_then(Value::as_str)
+            .filter(|binary| !binary.is_empty())
+            .ok_or("storage plan has no candidate binary")?;
+        if plan.get("binarySha256") == serving.get("binarySha256") {
             return Ok(());
         }
-        child::run(Spec {
-            argv: vec![
-                self.python.clone(),
-                self.project
-                    .join("scripts/check_tofudb_engine_drift.py")
-                    .to_string_lossy()
-                    .into_owned(),
-                "--binary".into(),
-                binary.into(),
-                "--json".into(),
-            ],
-            cwd: &self.project,
-            environment,
-            timeout: NATIVE_GENERATION_PROBE_SECONDS,
-            progress: Some("Starting the new storage engine on a disposable authority"),
-            termination_grace: 5.0,
-            failure_subject: "Storage engine preparation",
-            stdin: None,
-        })
-        .map(|_| ())
+        let root = std::env::temp_dir().join(format!(
+            "tofu-engine-probe-{}-{}",
+            std::process::id(),
+            (crate::timing::now() * 1e6) as u64
+        ));
+        let authority = root.join("authority");
+        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        let result = (|| {
+            let init = std::process::Command::new(binary)
+                .args(["init", "--data-dir", authority.to_string_lossy().as_ref()])
+                .env_clear()
+                .envs(environment)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|error| format!("candidate engine init failed: {error}"))?;
+            if !init.status.success() {
+                return Err(format!(
+                    "candidate engine init failed: {}",
+                    String::from_utf8_lossy(&init.stderr).trim()
+                ));
+            }
+            let log_path = root.join("serve.log");
+            let log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&log_path)
+                .map_err(|error| error.to_string())?;
+            let token = format!("{}{}", new_service_id(), new_service_id());
+            let mut child = std::process::Command::new(binary)
+                .args([
+                    "serve",
+                    "--data-dir",
+                    authority.to_string_lossy().as_ref(),
+                    "--owner-id",
+                    "1",
+                ])
+                .env_clear()
+                .envs(environment)
+                .env("TOFU_STORAGE_TOKEN", token)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::from(
+                    log.try_clone().map_err(|error| error.to_string())?,
+                ))
+                .stderr(Stdio::from(log))
+                .spawn()
+                .map_err(|error| format!("candidate engine did not start: {error}"))?;
+            let deadline = Deadline::after(NATIVE_GENERATION_PROBE_SECONDS);
+            let mut readiness = None;
+            while !deadline.expired() {
+                if let Some(line) = std::fs::read_to_string(&log_path).ok().and_then(|text| {
+                    text.lines()
+                        .rev()
+                        .find(|line| line.contains("\"type\":\"storage.ready\""))
+                        .map(str::to_owned)
+                }) {
+                    readiness = Some(line);
+                    break;
+                }
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(format!(
+                        "candidate engine exited before readiness ({status}); {}",
+                        std::fs::read_to_string(&log_path)
+                            .unwrap_or_default()
+                            .lines()
+                            .last()
+                            .unwrap_or("")
+                    ));
+                }
+                sleep(0.05);
+            }
+            unsafe {
+                libc::kill(child.id() as i32, libc::SIGTERM);
+            }
+            let _ = child.wait();
+            let line = readiness.ok_or_else(|| {
+                format!(
+                    "candidate engine did not publish storage.ready within {NATIVE_GENERATION_PROBE_SECONDS:.0}s"
+                )
+            })?;
+            let ready: Value = serde_json::from_str(&line)
+                .map_err(|error| format!("candidate readiness is not JSON: {error}"))?;
+            if ready.get("protocol").and_then(Value::as_u64) != Some(2)
+                || ready.get("backend").and_then(Value::as_str) != Some("tofudb")
+            {
+                return Err("candidate engine answered with a different storage protocol".into());
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        result
     }
 
     /// Whether the storage lease is this manager's own host's daemon (`owns_lease`).
@@ -2317,4 +2398,29 @@ else:
 
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn probe_generation_accepts_a_candidate_that_serves_the_protocol() {
+        let root = temp_dir("engine-probe");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = root.join("tofu-db");
+        write_executable(
+            &engine,
+            concat!(
+                "#!/bin/sh\nif [ \"$1\" = init ]; then exit 0; fi\n",
+                "echo '{\"type\":\"storage.ready\",\"protocol\":2,\"backend\":\"tofudb\",\"port\":12345}'\n",
+                "sleep 30\n"
+            ),
+        );
+        let service = ResidentService::new(Kind::Storage, &project, "python3");
+        let plan = json!({
+            "binary": engine.to_string_lossy(),
+            "binarySha256": "a".repeat(64),
+        });
+        service
+            .probe_generation(Some(&plan), &Env::new())
+            .expect("candidate should pass the protocol probe");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

@@ -103,6 +103,9 @@ Verified live on 2026-12-04:
   replaced; the endpoint recovered at t+20s (watchdog backoff included).
 - The service record reports `"implementation":"rust"`, `managerPid` = the
   manager and `connectionFile` under `data/`; no Python child is spawned.
+- A changed engine binary is probed natively: `tofu-db init` + `serve` on a
+  disposable authority must publish `storage.ready` protocol 2 before drain,
+  replacing `scripts/check_tofudb_engine_drift.py`.
 
 ## Known follow-ups
 

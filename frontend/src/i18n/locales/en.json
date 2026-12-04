@@ -7133,6 +7133,7 @@
   "devicesPage.change.serviceReadiness": "Readiness URL",
   "devicesPage.change.serviceMoveId": "Service cutover receipt",
   "devicesPage.change.serviceMoveReview": "The service will use the requested endpoint after it passes the readiness check.",
+  "devicesPage.change.registerWorkspace": "Register workspace",
   "devicesPage.change.moveWorkspace": "Move workspace",
   "devicesPage.change.rollbackWorkspace": "Roll back workspace move",
   "devicesPage.change.workspaceBinding": "Workspace binding",

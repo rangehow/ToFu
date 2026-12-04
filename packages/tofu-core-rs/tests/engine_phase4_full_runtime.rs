@@ -1595,7 +1595,7 @@ impl ApprovalGatePort for TestApprovalGate {
         call: &ToolCall,
         cancel: &CancelToken,
     ) -> ApprovalDecision {
-        let waiter = self.gates.open_gate(OWNER_ID, guidance_id);
+        let waiter = self.gates.open_gate(OWNER_ID, guidance_id, cancel).unwrap();
         self.registry.set_status(&self.task_id, "waiting_human");
         let ans = loop {
             if cancel.is_cancelled() {

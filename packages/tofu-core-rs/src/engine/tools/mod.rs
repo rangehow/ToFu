@@ -247,7 +247,11 @@ impl ProductionToolPort {
                         ),
                     };
                 };
-                let waiter = gates.open_gate(self.owner_user_id, &guidance_id);
+                let Some(waiter) = gates.open_gate(self.owner_user_id, &guidance_id, cancel) else {
+                    return ToolRun::RefusedBeforeEntry {
+                        reason: "human guidance ID is already pending".into(),
+                    };
+                };
                 if let Some(ref reg) = self.registry {
                     reg.set_status(&self.task_id, "waiting_human");
                 }

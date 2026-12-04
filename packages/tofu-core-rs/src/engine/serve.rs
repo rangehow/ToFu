@@ -1113,7 +1113,12 @@ impl ApprovalGatePort for ResidentApprovalGate {
         call: &ToolCall,
         cancel: &CancelToken,
     ) -> ApprovalDecision {
-        let waiter = self.human_gates.open_gate(self.owner_user_id, guidance_id);
+        let Some(waiter) = self
+            .human_gates
+            .open_gate(self.owner_user_id, guidance_id, cancel)
+        else {
+            return ApprovalDecision::Denied("human guidance ID is already pending".into());
+        };
         self.registry.set_status(&self.task_id, "waiting_human");
         let answer = loop {
             if cancel.is_cancelled() {

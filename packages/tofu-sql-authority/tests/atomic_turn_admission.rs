@@ -98,15 +98,19 @@ fn stopped_sql_turn_birth_returns_the_abort_receipt_without_sync_or_worker_write
 
 #[test]
 fn attended_sql_regenerate_rolls_back_the_attempt_if_worker_queueing_fails() {
+    use sha2::{Digest, Sha256};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     let directory = tempfile::tempdir().unwrap();
     let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();
     let conversation = "browser-regenerate";
     invoke(&backend, "conversation.create", "new-conversation", json!({
         "conv_id":conversation,"user_id":11,"title":"Regenerate fixture",
     })).unwrap();
-    invoke(&backend, "turn.append_settled", "input", json!({
+    let original = invoke(&backend, "turn.append_settled", "input", json!({
         "conversation_id":conversation,"user_id":11,"command_id":"input","turn_id":"input",
-        "actor":"human","kind":"input","projection":{"content":"Original text"},
+        "actor":"human","kind":"input","projection":{"content":"Original text","timestamp":123,
+            "originalContent":"old translated source","translatedContent":"old translation"},
     })).unwrap();
     let source = invoke(&backend, "turn.append_settled", "reply", json!({
         "conversation_id":conversation,"user_id":11,"command_id":"reply","turn_id":"reply",
@@ -114,15 +118,27 @@ fn attended_sql_regenerate_rolls_back_the_attempt_if_worker_queueing_fails() {
     })).unwrap();
     let principal = json!({"kind":"user","subject_id":"account:browser",
         "owner_user_id":11,"tenant_id":"7","scopes":[]});
+    let cutoff = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let key = format!("11:{:x}", Sha256::digest(conversation));
+    invoke(&backend, "record.put", "regenerate-stop-fence", json!({
+        "user_id":11,"namespace":"conversation.pending_abort.v1","key":key,
+        "expected_version":0,
+        "value":{"owner":11,"conversationId":conversation,"occurredAt":cutoff as f64 / 1000.0},
+    })).unwrap();
     let payload = json!({
         "conversation_id":conversation,"user_id":11,"command_id":"retry","turn_id":"reply",
         "expected_conversation_revision":source["conversationRevision"],
         "expected_projection_revision":source["turn"]["projectionRevision"],
+        "expected_input_projection_revision":original["turn"]["projectionRevision"],
+        "input_update":{"content":"Edited text","contextSnapshot":{"snapshot":{"model":"fixture"}}},
         "operation":"regenerate","dispatch_mode":"conversation_executor",
         "target_actor":"assistant","target_kind":"reply","dispatch_principal":principal,
-        "config":{"model":"fixture","_dispatchRequestStartedAtMs":1000,
+        "config":{"model":"fixture","_dispatchRequestStartedAtMs":cutoff + 1,
             "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}},
     });
+    let mut stopped = payload.clone();
+    stopped["config"]["_dispatchRequestStartedAtMs"] = json!(cutoff - 1);
+    assert_eq!(invoke(&backend, "turn.attempt.create", "stopped-retry", stopped).unwrap(), json!({"aborted":true}));
     let fixture_sql = |statement: &str| {
         backend.command("test.setup", "", None, &|session| {
             session.execute(statement, &[])?;
@@ -136,13 +152,28 @@ fn attended_sql_regenerate_rolls_back_the_attempt_if_worker_queueing_fails() {
         assert!(session.fetch_one(
             "SELECT attempt_id FROM storage_generation_attempts WHERE command_id='retry'", &[],
         )?.is_none());
+        let parent = (registry()["turn.get"].handler)(session, json!({
+            "conversation_id":conversation,"turn_id":"input","user_id":11,
+        }).as_object().unwrap())?;
+        assert_eq!(parent, original["turn"]);
         (registry()["turn.get"].handler)(session, json!({
             "conversation_id":conversation,"turn_id":"reply","user_id":11,
         }).as_object().unwrap())
     }, deadline()).unwrap();
     assert_eq!(old, source["turn"]);
     fixture_sql("DROP TRIGGER reject_regenerate_enqueue");
+    let mut stale = payload.clone();
+    stale["expected_input_projection_revision"] = json!(0);
+    let error = invoke(&backend, "turn.attempt.create", "stale", stale).unwrap_err();
+    assert_eq!(error.code, "turn_projection_stale");
     let accepted = invoke(&backend, "turn.attempt.create", "retry", payload.clone()).unwrap();
+    let edited = &accepted["submittedTurn"];
+    assert_eq!(edited["turnId"], "input");
+    assert_eq!(edited["projection"]["content"], "Edited text");
+    assert_eq!(edited["projection"]["segments"][0]["text"], "Edited text");
+    assert_eq!(edited["projection"]["timestamp"], 123);
+    assert_eq!(edited["projection"]["contextSnapshot"]["snapshot"]["model"], "fixture");
+    assert!(edited["projection"].get("translatedContent").is_none());
     assert_eq!(accepted["turn"]["turnId"], "reply");
     assert_eq!(accepted["turn"]["status"], "pending");
     assert_eq!(accepted["_needsStart"], false);
@@ -150,6 +181,7 @@ fn attended_sql_regenerate_rolls_back_the_attempt_if_worker_queueing_fails() {
     let replay = invoke(&backend, "turn.attempt.create", "retry-replay", payload).unwrap();
     assert_eq!(replay["idempotentReplay"], true);
     assert_eq!(replay["attempt"], accepted["attempt"]);
+    assert_eq!(replay["submittedTurn"], accepted["submittedTurn"]);
     let job = backend.query(|session| {
         (registry()["worker_job.get"].handler)(session, json!({
             "user_id":11,"task_id":accepted["attempt"]["taskId"],

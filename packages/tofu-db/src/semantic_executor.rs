@@ -9752,6 +9752,24 @@ fn compile_task_result(
             if guarded && value.get("task_id").and_then(Value::as_str) != Some(task_id.as_str()) {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
+            let headless_event = match payload.get("headless_event") {
+                None => None,
+                Some(event) if guarded && !require_parent && !payload.contains_key("worker_claim") => {
+                    let event_type = match (value.get("status").and_then(Value::as_str), expected_version) {
+                        (Some("running"), 0) => "start",
+                        (Some(status @ ("done" | "error" | "aborted")), 1..) => status,
+                        _ => return Err(SemanticExecutionError::InvalidPayload),
+                    };
+                    if event["type"] != event_type || event["taskId"] != task_id
+                        || event["seq"].as_u64().is_none_or(|seq| seq == 0 || (seq == 1) != (event_type == "start"))
+                    {
+                        return Err(SemanticExecutionError::InvalidPayload);
+                    }
+                    let append = json!({"task_id":task_id, "sequence":event["seq"], "event":event});
+                    Some(compile_event_item(append.as_object().expect("appended event"), authority_now_ms)?)
+                }
+                Some(_) => return Err(SemanticExecutionError::InvalidPayload),
+            };
             let cache_prefix_hwm = value
                 .get("cache_prefix_hwm")
                 .map(|value| {
@@ -9820,6 +9838,7 @@ fn compile_task_result(
                     )
                     .map_err(|_| SemanticExecutionError::InvalidPayload)?,
                     task_id,
+                    headless_event,
                     value_json,
                     expected_version,
                     updated_at_ms: authority_now_ms.max(1),

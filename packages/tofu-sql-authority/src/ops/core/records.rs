@@ -1079,6 +1079,42 @@ fn commit_cache_settings(
 }
 
 pub fn task_results_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let Some(event) = payload.get("headless_event") else {
+        return checkpoint_task_result(session, payload);
+    };
+    let key = required_text_512(payload, "key")?;
+    let Some(version) = expected_version(payload)? else {
+        return protocol("Task checkpoint event requires expected_version");
+    };
+    let value = map_get(payload, "value");
+    let expected = match (value["status"].as_str(), version) {
+        (Some("running"), 0) => "start",
+        (Some(status @ ("done" | "error" | "aborted")), 1..) => status,
+        _ => return protocol("Task checkpoint event does not match its status"),
+    };
+    if map_get(payload, "guard_contract") != TASK_RESULT_CHECKPOINT_GUARD_CONTRACT
+        || map_get(payload, "require_parent") == true
+        || payload.contains_key("worker_claim")
+        || event["taskId"] != key
+        || event["type"] != expected
+        || event["seq"].as_u64().is_none_or(|seq| seq == 0 || (seq == 1) != (expected == "start"))
+    {
+        return protocol("Invalid task checkpoint event");
+    }
+    let checkpoint = checkpoint_task_result(session, payload)?;
+    if checkpoint["owned"] == true {
+        let append = json!({
+            "task_id":key, "user_id":value["user_id"], "sequence":event["seq"], "event":event
+        });
+        let result = super::events::event_append(session, append.as_object().expect("appended event"))?;
+        if result.get("rejected").is_some() {
+            return fail("database_conflict", "Task event was fenced");
+        }
+    }
+    Ok(checkpoint)
+}
+
+fn checkpoint_task_result(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let key = required_text_512(payload, "key")?;
     let Some(value @ Value::Object(_)) = payload.get("value") else {
         return protocol("Invalid task result checkpoint");

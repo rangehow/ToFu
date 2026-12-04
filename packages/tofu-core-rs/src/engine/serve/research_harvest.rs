@@ -28,8 +28,8 @@ fn run(ctx: &ServeContext, job: &Value, job_id: &str, claim: &WorkerClaim) -> Re
         return Err("research_harvest_lost_claim".into());
     }
     let payload = json!({"namespace":RUNS,"key":format!("{owner}:{task}"),"user_id":owner,
-        "expected_version":HARVEST_PROTOCOL});
-    let command = format!("research-harvest-commit:{job_id}");
+        "expected_version":HARVEST_PROTOCOL,"worker_claim":claim.to_json()});
+    let command = format!("research-harvest-commit:{job_id}:{}", claim.fencing_token);
     let receipt = ctx
         .client
         .command("record.put", payload.as_object(), Some(&command), None)

@@ -4209,20 +4209,23 @@ fn compile_record(
             {
                 return Err(SemanticExecutionError::AuthorityScopeMismatch);
             }
-            let request = if payload["expected_version"] == birth::BIRTH_PROTOCOL {
+            let step = if payload["expected_version"] == birth::BIRTH_PROTOCOL {
                 let request: BirthRequest = serde_json::from_value(payload["research_birth"].clone())
                     .map_err(|_| SemanticExecutionError::InvalidPayload)?;
                 if !birth::valid_request(&request) || birth::task_id(&request) != task {
                     return Err(SemanticExecutionError::InvalidPayload);
                 }
-                Some(request)
+                TransactionIrStep::ResearchDiscoveryBirth { request, updated_at_ms: now_unix_ms, slot: 0 }
             } else {
-                None
+                let claim = crate::worker_job::PublicationClaim::parse(payload.get("worker_claim"))
+                    .map_err(map_storage_error)?
+                    .ok_or(SemanticExecutionError::InvalidPayload)?;
+                TransactionIrStep::ResearchDiscoveryHarvest {
+                    task: task.to_owned(), claim, updated_at_ms: now_unix_ms, slot: 0,
+                }
             };
             (
-                vec![TransactionIrStep::ResearchDiscoveryBirth {
-                    task: task.to_owned(), request, updated_at_ms: now_unix_ms, slot: 0,
-                }],
+                vec![step],
                 TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
             )
         }

@@ -19,30 +19,33 @@ crate-type = ["cdylib", "rlib"]
 [[bin]]
 name = "tofu-search-cli"
 path = "src/bin/tofu_search_cli.rs"
+required-features = ["http-runtime"]
 
 # Dedicated standalone stdio MCP server binary (zero CPython link).
 [[bin]]
 name = "tofu-search-mcp"
 path = "src/bin/tofu_search_mcp.rs"
+required-features = ["http-runtime"]
 
 [features]
 # Pure-Rust library & CLI build by default (`--no-default-features` links zero
 # CPython symbols so `tofu-core-rs` / `tofu-front-host` can embed the rlib
 # directly). Enable `python` to build the `tofu_search._native` PyO3 cdylib.
-default = []
+default = ["http-runtime"]
+http-runtime = ["dep:tokio", "dep:reqwest", "dep:futures-util"]
 python = ["dep:pyo3"]
 
 [dependencies]
 pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
 unicode-normalization = "0.1"
 rustc-hash = "2"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync", "io-util", "io-std", "net"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "gzip", "deflate", "brotli", "json", "query", "stream"] }
+tokio = { version = "1", optional = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync", "io-util", "io-std", "net"] }
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls", "http2", "gzip", "deflate", "brotli", "json", "query", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 idna = "1"
 encoding_rs = "0.8"
-futures-util = "0.3"
+futures-util = { version = "0.3", optional = true }
 percent-encoding = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 

@@ -123,6 +123,13 @@ live progress and provider usage, drains a requested stop, and settles a
 request interrupted after entry without sending it again. PostgreSQL model
 role starts still return 501.
 
+The shared graph planner prepares an ordered chain of fresh, tool-free text
+roles with explicit models. It resolves typed text input references against
+the start seed and the already-settled prefix of the same graph. An out-of-order
+receipt or a reference to a future role cannot supply model input. Public role
+admission remains single-node until storage can publish a settled predecessor
+and its successor's queued checkpoint atomically.
+
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 
 Use-case routes live in `orchestration_{definition,authoring,runtime,task,

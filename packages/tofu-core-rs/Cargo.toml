@@ -34,6 +34,7 @@ tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-tasks-handlers = { path = "../tofu-tasks-handlers" }
 tofu-tools = { path = "../tofu-tools" }
 tofu-browser = { path = "../tofu-browser" }
+tofu-search-native = { path = "../tofu-search/rust", default-features = false }
 url = "2"
 
 [profile.release]

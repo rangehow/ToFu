@@ -355,6 +355,91 @@ fn request_with_body(
 }
 
 #[test]
+fn uploads_and_reads_a_native_composer_document_from_tofu_db() {
+    let root = scratch("native-document-upload-tofudb");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let server = start_server_in(root, authority.port, |_, _| {});
+    assert_document_attachment_lifecycle(&server);
+    let seen = authority.seen.lock().unwrap();
+    let writes: Vec<&Value> = seen.iter().filter(|(operation, _)| {
+        operation == "knowledge.document.create"
+    }).map(|(_, payload)| payload).collect();
+    assert!((1..=2).contains(&writes.len()));
+    assert_eq!(writes[0]["document"]["scope"], "draft");
+    assert_eq!(writes[0]["document"]["chunks"][0]["content"], "Durable attachment text.");
+}
+
+#[test]
+fn uploads_and_reads_a_native_composer_document_from_the_sqlite_sidecar() {
+    let root = scratch("native-document-upload-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let server = start_server_at_connection(root, json!({
+        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    }), |_, _| {});
+    assert_document_attachment_lifecycle(&server);
+    let seen = sidecar.authority.seen.lock().unwrap();
+    let indexed = seen.iter().find(|(operation, _)| operation == "knowledge.document.create").unwrap();
+    assert_eq!(indexed.1["user_id"], 1);
+    assert_eq!(indexed.1["document"]["chunks"][0]["content"], "Durable attachment text.");
+}
+
+fn assert_document_attachment_lifecycle(server: &RunningServer) {
+    let upload = |name: &str, contents: &str| {
+        let body = format!(
+            "--tofu-upload-fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\r\n{contents}\r\n--tofu-upload-fixture--\r\n"
+        );
+        let mut socket = TcpStream::connect(server.address).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            socket,
+            "POST /api/v4/media/attachments HTTP/1.1\r\nHost: test\r\nContent-Type: multipart/form-data; boundary=tofu-upload-fixture\r\nIdempotency-Key: composer-source-fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        response
+    };
+    let unsupported = upload("opaque.pdf", "%PDF-1.7");
+    assert!(unsupported.starts_with("HTTP/1.1 415 "), "{unsupported}");
+    let original = "Durable attachment text.\n";
+    let send = || {
+        let response = upload("source.txt", original);
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let (left, right) = thread::scope(|scope| {
+        let peer = scope.spawn(send);
+        (send(), peer.join().unwrap())
+    });
+    let (first, duplicate) = if left["data"]["duplicate"] == false {
+        (&left["data"], &right["data"])
+    } else {
+        (&right["data"], &left["data"])
+    };
+    let attachment = &first["attachment"];
+    assert_eq!(attachment["kind"], "document");
+    assert_eq!(attachment["status"], "ready");
+    assert_eq!(attachment["name"], "source.txt");
+    assert_eq!(first["duplicate"], false);
+    let id = attachment["attachmentId"].as_str().unwrap();
+    let source = attachment["sourceUrl"].as_str().unwrap();
+    assert_eq!(duplicate["attachment"]["attachmentId"], id);
+    assert_eq!(duplicate["duplicate"], true);
+    let sources = server.data_dir.join("knowledge-files/1/sources");
+    assert_eq!(std::fs::read_dir(sources).unwrap().count(), 1);
+    let downloaded = get(server.address, source);
+    assert!(downloaded.starts_with("HTTP/1.1 200 "), "{downloaded}");
+    assert_eq!(downloaded.split_once("\r\n\r\n").unwrap().1, original);
+    let removed = request(server.address, "DELETE", &format!("/api/v4/media/attachments/{id}?draft=1"));
+    assert!(removed.starts_with("HTTP/1.1 200 "), "{removed}");
+    assert!(get(server.address, source).starts_with("HTTP/1.1 404 "));
+}
+
+#[test]
 fn debug_messages_projects_owned_storage_without_an_execution_host() {
     use tofu_db::generated_storage_operations::STORAGE_SCHEMA_VERSION;
     use tofu_db::protocol::{NegotiatedProtocol, Request, PROTOCOL_VERSION};

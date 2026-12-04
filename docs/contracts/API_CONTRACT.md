@@ -1832,6 +1832,10 @@ form-answer write path; read-only resource data grants no write authority.
 
 ### Execution dependency and boot availability
 
+The native `/api/health` `codeFingerprint` uses the SHA-256 of the running
+executable and is cached for the process lifetime. On Linux it hashes the
+running inode, including after a deployment replaces the executable path.
+
 `GET /api/v4/boot` and `/api/health`'s `boot` projection share the
 application's boot verdict, including the verified resident execution dependency.
 While a verified live executor is still starting, the snapshot reports

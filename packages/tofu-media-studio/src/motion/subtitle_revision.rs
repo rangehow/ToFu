@@ -1,0 +1,238 @@
+//! Stage an owned film's subtitle re-burn for the job publisher.
+
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{json, Value};
+
+use super::{audio_cues::sha256_file, gates, srt, subtitle};
+
+const FILM_DURATION_TOLERANCE_S: f64 = 0.15;
+
+pub struct SubtitleRevision {
+    pub media: PathBuf,
+    pub style: PathBuf,
+    pub duration: f64,
+    pub media_digest: String,
+}
+
+pub struct SubtitleRevisionRequest<'a> {
+    pub workdir: &'a Path,
+    pub candidate_dir: &'a Path,
+    pub task_id: &'a str,
+    pub owner_user_id: u64,
+    pub overrides: &'a Value,
+    pub font_name: &'a str,
+    pub ffmpeg: &'a Path,
+    pub ffprobe: &'a Path,
+}
+
+/// The caller supplies the media job's subprocess and cancellation port.
+/// The candidate directory must be a new private child of the completed job.
+pub fn prepare_subtitle_revision(
+    request: &SubtitleRevisionRequest<'_>,
+    run: &mut dyn FnMut(&mut Command) -> io::Result<Output>,
+) -> io::Result<SubtitleRevision> {
+    let job = request.workdir.canonicalize()?;
+    let parent = request
+        .candidate_dir
+        .parent()
+        .ok_or_else(|| invalid("missing candidate parent"))?;
+    if parent.canonicalize()? != job {
+        return Err(invalid(
+            "subtitle candidates must stay in the owned job directory",
+        ));
+    }
+    let manifest: Value = serde_json::from_slice(&fs::read(owned_input(&job, "job.json")?)?)?;
+    let owner = manifest["user_id"].as_u64().or_else(|| {
+        manifest["user_id"]
+            .as_str()
+            .and_then(|value| value.trim().parse().ok())
+    });
+    if request.owner_user_id == 0 || owner != Some(request.owner_user_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "motion job not found",
+        ));
+    }
+    if !matches!(manifest["state"].as_str(), Some("done" | "degraded"))
+        || manifest["burn_in"] != true
+    {
+        return Err(invalid(
+            "subtitle revision requires a completed job with burned captions",
+        ));
+    }
+    let width = manifest["width"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| invalid("invalid frame width"))?;
+    let height = manifest["height"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| invalid("invalid frame height"))?;
+    let published = owned_input(&job, "final.mp4")?;
+    let master = owned_input(&job, "final_silent.mp4")?;
+    let (entries, skipped) = srt::parse_srt(&fs::read_to_string(owned_input(&job, "final.srt")?)?);
+    if entries.is_empty() || skipped != 0 {
+        return Err(invalid("the film has no valid timed subtitle sidecar"));
+    }
+    let style = subtitle::apply_style_overrides(
+        &subtitle::style_geometry(width, height, request.font_name, ""),
+        request.overrides,
+    )
+    .map_err(|error| invalid(error.message))?;
+    if style["font_name"]
+        .as_str()
+        .is_some_and(|font| font.contains([',', '\r', '\n', '\0']))
+    {
+        return Err(invalid("invalid ASS font name"));
+    }
+    let cues: Vec<_> = entries.iter().map(srt::SrtEntry::to_value).collect();
+    let subtitles = subtitle::build_ass_from_cues(&cues, &style);
+    let previous = probe(request.ffprobe, &published, run)?;
+    let duration = previous["duration"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| invalid("the published film has no valid duration"))?;
+    let audio = previous["has_audio"] == true;
+    if !audio && (manifest["narration"] == true || job.join("audio_plan.json").is_file()) {
+        return Err(invalid(
+            "the published film is missing its requested soundtrack",
+        ));
+    }
+    verify_media(&previous, width, height, duration, audio)?;
+
+    fs::create_dir(request.candidate_dir)?;
+    let result = (|| {
+        let stage = request.candidate_dir.canonicalize()?;
+        let ass = subtitles["ass"]
+            .as_str()
+            .ok_or_else(|| invalid("ASS compilation failed"))?;
+        fs::write(stage.join("subtitles.ass"), ass)?;
+        let media = stage.join("final.mp4");
+        let output = run(Command::new(request.ffmpeg)
+            .current_dir(&stage)
+            .args(["-nostdin", "-loglevel", "error", "-n", "-i"])
+            .arg(&master)
+            .arg("-i")
+            .arg(&published)
+            .args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a?",
+                "-vf",
+                "ass=subtitles.ass",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-crf",
+                "18",
+                "-preset",
+                "medium",
+                "-c:a",
+                "copy",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&media))?;
+        if !output.status.success() {
+            return Err(io::Error::other("subtitle codec failed"));
+        }
+        let media_digest = sha256_file(&owned_input(&stage, "final.mp4")?)?;
+        let verified = probe(request.ffprobe, &media, run)?;
+        if sha256_file(&media)? != media_digest {
+            return Err(invalid(
+                "the subtitle candidate changed during media verification",
+            ));
+        }
+        verify_media(&verified, width, height, duration, audio)?;
+        File::open(&media)?.sync_all()?;
+        let style = stage.join("subtitle_style.json");
+        fs::write(
+            &style,
+            serde_json::to_vec(
+                &json!({"overrides": request.overrides, "edit_of": request.task_id}),
+            )?,
+        )?;
+        File::open(&style)?.sync_all()?;
+        Ok(SubtitleRevision {
+            media,
+            style,
+            media_digest,
+            duration: verified["duration"].as_f64().unwrap_or(duration),
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(request.candidate_dir);
+    }
+    result
+}
+
+fn owned_input(job: &Path, name: &str) -> io::Result<PathBuf> {
+    let path = job.join(name);
+    if !fs::symlink_metadata(&path)?.file_type().is_file() {
+        return Err(invalid(format!("{name} is not a regular job artifact")));
+    }
+    Ok(path)
+}
+
+fn verify_media(
+    probe: &Value,
+    width: i64,
+    height: i64,
+    duration: f64,
+    audio: bool,
+) -> io::Result<()> {
+    let mut findings = gates::verify_spec(
+        probe,
+        width,
+        height,
+        30.0,
+        duration,
+        FILM_DURATION_TOLERANCE_S,
+        !audio,
+    );
+    if audio && probe["has_audio"] != true {
+        findings.push("the revised film is missing its soundtrack".into());
+    }
+    if findings.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid(findings.join("; ")))
+    }
+}
+
+fn probe(
+    ffprobe: &Path,
+    input: &Path,
+    run: &mut dyn FnMut(&mut Command) -> io::Result<Output>,
+) -> io::Result<Value> {
+    let output = run(Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_streams",
+            "-show_format",
+            "-of",
+            "json",
+        ])
+        .arg(input))?;
+    if !output.status.success() {
+        return Err(io::Error::other("film probe failed"));
+    }
+    let raw = std::str::from_utf8(&output.stdout)
+        .map_err(|_| invalid("film probe returned invalid UTF-8"))?;
+    gates::parse_ffprobe_json(raw, false).ok_or_else(|| invalid("film probe returned no video"))
+}
+
+fn invalid(detail: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, detail.into())
+}
+
+#[cfg(all(test, unix))]
+#[path = "subtitle_revision_tests.rs"]
+mod tests;

@@ -203,6 +203,7 @@ fn run(
             mut usage,
             finish_reason,
             tool_calls,
+            ..
         } = response
         else {
             return Err("research_review_usage_unconfirmed".into());

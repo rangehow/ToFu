@@ -178,6 +178,7 @@ checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
  "num-traits",
+ "serde",
  "windows-link",
 ]
 
@@ -806,6 +807,8 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.1",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -1487,6 +1490,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-core-lib"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "crc32fast",
+ "flate2",
+ "hex",
+ "hmac",
+ "indexmap",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "url",
+]
+
+[[package]]
 name = "tofu-core-rs"
 version = "0.1.0"
 dependencies = [
@@ -1571,6 +1594,7 @@ dependencies = [
  "tofu-channels-router",
  "tofu-contracts",
  "tofu-conversation-sync",
+ "tofu-core-lib",
  "tofu-front-push",
  "tofu-licensing",
  "tofu-orchestration",

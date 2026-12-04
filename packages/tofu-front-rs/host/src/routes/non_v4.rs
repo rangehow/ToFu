@@ -1043,18 +1043,42 @@ pub(crate) async fn handle(
             }
             (&obj, None)
         };
-        let manifest_resync_required = match super::devices::observe_manifest(routes, principal, frame).await {
-            Ok(value) => value,
-            Err(_) => return Some(plain_json_error(
-                method, StatusCode::SERVICE_UNAVAILABLE, "Resource manifest could not be recorded",
-            )),
+        let batches = if negotiated_version.is_some() {
+            let batch = |field| {
+                obj.get(field)
+                    .map_or(Some(&[][..]), |value| value.as_array().map(Vec::as_slice))
+            };
+            let results = batch("results");
+            let streams = batch("streams");
+            let (Some(results), Some(streams)) = (results, streams) else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "desktop_delivery_frame_invalid",
+                ));
+            };
+            Some((results, streams))
+        } else {
+            None
         };
+        let now = now_seconds();
+        let (manifest_resync_required, commands) =
+            match super::devices::poll_device(routes, principal, frame, batches, now).await {
+                Ok(value) => value,
+                Err(_) => {
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Desktop poll could not be processed",
+                    ));
+                }
+            };
         routes.note_desktop_poll();
         if let Some(version) = negotiated_version {
             return Some(raw_json_response(method, StatusCode::OK, &json!({
                 "protocol_version": version,
-                "server_time": now_seconds(),
-                "commands": [],
+                "server_time": now,
+                "commands": commands,
                 "manifest_resync_required": manifest_resync_required,
             })));
         }

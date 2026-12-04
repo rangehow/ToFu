@@ -306,17 +306,37 @@ fn myday_goal_record(owner: u64, operation: &str, payload: &Map<String, Value>) 
             }))
 }
 
+fn research_task_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 160
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+fn research_index_suffix(suffix: &str) -> bool {
+    suffix.split_once(':').is_some_and(|(timestamp, id)| {
+        timestamp.len() == 13 && timestamp.bytes().all(|byte| byte.is_ascii_digit())
+            && research_task_id(id)
+    })
+}
+
+fn research_index_list(owner: u64, payload: &Map<String, Value>) -> bool {
+    let prefix = format!("{owner}:");
+    payload.get("prefix").and_then(Value::as_str) == Some(prefix.as_str())
+        && payload.get("tenant_id").is_none_or(|tenant| tenant == "")
+        && ["after_key", "before_key"].into_iter().all(|cursor| {
+            payload.get(cursor).is_none_or(|value| {
+                value.as_str().is_some_and(|key| key.is_empty()
+                    || key.strip_prefix(&prefix).is_some_and(research_index_suffix))
+            })
+        })
+}
+
 fn research_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
     let Some(key) = payload.get("key").and_then(Value::as_str) else { return false };
     let Some(suffix) = key.strip_prefix(&format!("{owner}:")) else { return false };
-    let task = |id: &str| !id.is_empty() && id.len() <= 160
-        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
     let publication = crate::contract::research_publication();
     match payload.get("namespace") {
-        Some(namespace) if namespace == &publication["runs"] => task(suffix),
-        Some(namespace) if namespace == &publication["index"] => suffix.split_once(':').is_some_and(|(timestamp, id)| {
-            timestamp.len() == 13 && timestamp.bytes().all(|byte| byte.is_ascii_digit()) && task(id)
-        }),
+        Some(namespace) if namespace == &publication["runs"] => research_task_id(suffix),
+        Some(namespace) if namespace == &publication["index"] => research_index_suffix(suffix),
         Some(namespace) if namespace == &publication["budgets"] => suffix.len() == 64
             && suffix.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
         _ => false,
@@ -416,6 +436,11 @@ impl SessionTransport for SqlSession {
         if myday_record && !myday_goal_record(self.owner, operation, payload) {
             return Ok(refusal("database_forbidden", "My Day goal record escaped the configured owner"));
         }
+        let research_index = operation == "record.list"
+            && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);
+        if research_index && !research_index_list(self.owner, payload) {
+            return Ok(refusal("database_forbidden", "Research index request escaped the configured owner"));
+        }
         let discovery_publication = operation == "record.put"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
             && payload.get("expected_version") == Some(&crate::contract::research_publication()["protocol"])
@@ -431,6 +456,8 @@ impl SessionTransport for SqlSession {
             && research_keyed_record(self.owner, payload);
         let kind = if myday_record {
             Some(if operation == "record.put" { "command" } else { "query" })
+        } else if research_index {
+            Some("query")
         } else if role_admission || discovery_publication || discovery_review {
             Some("command")
         } else if self.turn_event_owner_scope && operation == "turn.attempt.create"

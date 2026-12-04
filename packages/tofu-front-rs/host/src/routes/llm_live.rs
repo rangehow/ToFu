@@ -27,7 +27,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 mod client_task;
-mod task_journal;
+pub(crate) mod task_journal;
 use task_journal::TaskJournal;
 
 const X_TOFU_TASK_ID: HeaderName = HeaderName::from_static("x-tofu-task-id");

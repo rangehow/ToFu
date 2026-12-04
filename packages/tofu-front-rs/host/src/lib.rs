@@ -364,6 +364,7 @@ impl FrontHost {
         request: Request<Incoming>,
         peer: SocketAddr,
     ) -> Result<Response<BoxBody>, Infallible> {
+        let request_started_at_ms = routes::now_millis();
         if let Some(push) = &self.push {
             if PushFrontDoor::accepts(&request) {
                 return Ok(self.handle_push(push, request, peer).await);
@@ -567,7 +568,7 @@ impl FrontHost {
                     }
                 };
                 if let Some(response) = routes
-                    .handle_with_peer(
+                    .handle_with_peer_at(
                         &parts.method,
                         &path,
                         query.as_deref(),
@@ -576,6 +577,7 @@ impl FrontHost {
                         Some(peer.ip()),
                         principal.as_ref(),
                         &request_id,
+                        request_started_at_ms,
                     )
                     .await
                 {

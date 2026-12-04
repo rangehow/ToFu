@@ -173,9 +173,9 @@ pub(crate) async fn handle(
     body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
+    request_started_at_ms: i64,
 ) -> Option<Response<BoxBody>> {
     let route = match_route(method, path)?;
-    let request_started_at_ms = now_millis();
     match route {
         ConvExtRoute::PendingResumeGet => {
             let owner =

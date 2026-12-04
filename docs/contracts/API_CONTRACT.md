@@ -1052,9 +1052,17 @@ admits an authenticated human text message on an idle lane with a stable
 Turn, Attempt, and resident worker job in one transaction. Replays return the
 original Attempt. Admission checks the observed conversation revision or
 absence, the lane, and the conversation Stop timestamp before committing new
-work. The worker job carries the admitted owner and tenant. Project and Worker
+work. The server records the send timestamp at HTTP ingress, before reading
+the request body or resolving authentication. The worker job carries the
+admitted owner and tenant. Project and Worker
 bindings, external runtimes, media inputs, and active-lane injection have
 separate admission rules.
+
+The generated browser's default `GET /api/v4/conversations/{id}/sync` reads
+the same authority while a resident job is queued or running. The reference
+view defers eligible settled tool results behind owner- and revision-bound
+URLs, preserves live projection data for replay, and omits the provider-only
+fields also omitted by the browser event stream.
 
 ### 2.16 Content-addressed Paper report start
 

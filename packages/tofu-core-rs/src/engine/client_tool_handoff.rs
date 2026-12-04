@@ -290,6 +290,16 @@ pub struct ClientOnlyToolPort {
 }
 
 impl ClientOnlyToolPort {
+    /// The trusted headless text launcher has no tool authority.
+    pub fn text_only(registry: Arc<super::resident::ActiveTurnRegistry>, owner: u64, task: &str) -> Self {
+        Self {
+            registry,
+            owner,
+            task: task.to_owned(),
+            tools: Default::default(),
+        }
+    }
+
     pub fn new(
         registry: Arc<super::resident::ActiveTurnRegistry>,
         owner: u64,

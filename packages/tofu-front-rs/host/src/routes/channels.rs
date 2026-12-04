@@ -7,7 +7,7 @@
 //! - `PUT` `/api/v4/channels/{dx,github,wecom,qq,wechat}/threads/{thread_key}`
 //!   (multi-segment `<path:thread_key>` for GitHub `owner/repo#number`)
 //! - `GET` / `HEAD` `/api/v4/channels/outbox`
-//! - `POST` `/api/v4/channels/outbox/{item_id}/discard`
+//! - `POST` `/api/v4/channels/outbox/{item_id}/{approve,discard}`
 //! - `GET` / `HEAD` `/api/v4/channels/audit`
 //!
 //! Intentionally kept proxied to Python:
@@ -15,8 +15,7 @@
 //!   (out-of-tree Meituan dx adapter).
 //! - `PUT /api/v4/channels/{github,wecom,qq,wechat}` (live GitHub/QQ/WeChat
 //!   network probes, encrypted vault writes, and supervisor session notifications).
-//! - `POST /api/v4/channels/outbox/{id}/approve` (wakes resident channel outbox
-//!   executors) and `GET /api/v4/channels/outbox/{id}/attachments/{idx}`.
+//! - `GET /api/v4/channels/outbox/{id}/attachments/{idx}`.
 
 use crate::auth::AuthContext;
 use crate::routes::router::global_router_conversation_id;
@@ -355,7 +354,7 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
-            handle_approve_outbox(routes, &item_id, method, path, principal, request_id).await
+            Some(handle_approve_outbox(routes, &item_id, method, path, principal, request_id).await)
         }
         ChannelRoute::OutboxDiscard(item_id) => {
             if *method != Method::POST {
@@ -463,7 +462,7 @@ const INVALID_THREAD_KEY_DETAIL: &str =
 fn parse_thread_key(raw: &str) -> Result<ThreadKey, &'static str> {
     let trimmed = raw.trim();
     // Fold `github:` prefix case-insensitively to lowercase (mirrors ThreadKey.parse).
-    let normalized = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("github:") {
+    let normalized = if trimmed.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("github:")) {
         trimmed.to_ascii_lowercase()
     } else {
         trimmed.to_owned()
@@ -2184,73 +2183,166 @@ async fn handle_approve_outbox(
     path: &str,
     principal: Option<&AuthContext>,
     request_id: &str,
-) -> Option<Response<BoxBody>> {
-    let Some(owner_id) = require_owner_id(principal) else {
-        return Some(v4_unauthorized(method, path, request_id));
+) -> Response<BoxBody> {
+    let Some(ctx) = principal else {
+        return v4_unauthorized(method, path, request_id);
     };
-    let outbox_key = format!("u{owner_id}/outbox/{item_id}");
-    let item = match store_get(routes, &outbox_key).await {
-        Ok((Some(val), _)) => val,
-        Ok((None, _)) => {
-            return Some(channel_error(
-                method,
-                "not_found",
-                "Outbox item not found",
-                path,
-                request_id,
-            ));
-        }
-        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
     };
-    let state = item.get("state").and_then(Value::as_str).unwrap_or("");
-    match state {
-        // A live draft approval enqueues and kicks Python's resident outbox executor.
-        "draft" => None,
-        "queued" | "sending" | "unknown" | "sent" => {
-            // If the owning channel account is enabled, let Python kick() if needed for non-sent states.
-            if state != "sent" {
-                if let Some(thread_str) = item.get("thread").and_then(Value::as_str) {
-                    if let Ok(parsed) = parse_thread_key(thread_str) {
-                        let acct_key = format!("u{owner_id}/account/{}", parsed.channel);
-                        if let Ok((Some(acct), _)) = store_get(routes, &acct_key).await {
-                            if acct
-                                .get("enabled")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false)
-                            {
-                                return None;
-                            }
-                        }
-                    }
-                }
-            }
-            let titles =
-                match hydrate_thread_titles(routes, owner_id, std::slice::from_ref(&item)).await {
-                    Ok(t) => t,
-                    Err(error) => {
-                        return Some(v4_storage_problem(method, &error, path, request_id, false));
-                    }
-                };
-            let thread_str = item.get("thread").and_then(Value::as_str).unwrap_or("");
-            let title = titles.get(thread_str).map(String::as_str).unwrap_or("");
-            match outbox_item_view(&item, title) {
-                Ok(view) => Some(v4_json_response(method, StatusCode::OK, &view, request_id)),
-                Err(msg) => Some(channel_error(
+    if !ctx.has_scope("conversations") {
+        return v4_forbidden(method, "conversations scope required", path, request_id);
+    }
+    let outbox_key = format!("u{owner}/outbox/{item_id}");
+    let item = loop {
+        let (mut item, item_version) = match store_get(routes, &outbox_key).await {
+            Ok((Some(item), version)) => (item, version),
+            Ok((None, _)) => {
+                return channel_error(
                     method,
-                    "invalid_outbox_item",
-                    msg,
+                    "not_found",
+                    "Outbox item not found",
                     path,
                     request_id,
-                )),
+                )
+            }
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        };
+        match item.get("state").and_then(Value::as_str).unwrap_or("") {
+            "queued" | "sending" | "unknown" | "sent" => break item,
+            "draft" => {}
+            state => {
+                return channel_error(
+                    method,
+                    "invalid_state",
+                    &format!("Only drafts can be approved (state {state})"),
+                    path,
+                    request_id,
+                )
             }
         }
-        other => Some(channel_error(
-            method,
-            "invalid_state",
-            &format!("Only drafts can be approved (state {other})"),
-            path,
-            request_id,
-        )),
+        let thread_id = item.get("thread").and_then(Value::as_str).unwrap_or("");
+        let Ok(key) = parse_thread_key(thread_id) else {
+            return channel_error(
+                method,
+                "invalid_thread",
+                INVALID_THREAD_KEY_DETAIL,
+                path,
+                request_id,
+            );
+        };
+        if key.canonical != thread_id || item.get("id").and_then(Value::as_str) != Some(item_id) {
+            return channel_error(
+                method,
+                "invalid_outbox_item",
+                "Stored outbox identity differs",
+                path,
+                request_id,
+            );
+        }
+        let (thread, thread_version) =
+            match store_get(routes, &format!("u{owner}/thread/{thread_id}")).await {
+                Ok(pair) => pair,
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            };
+        let mut thread = thread.unwrap_or_else(|| {
+            let defaults = json!({
+                "key":key.canonical,"kind":key.kind,"title":"","mode":null,"replyPolicy":null,
+                "subscribers":[],"watermark":null,"sinceMs":null,"lastEventAtMs":null
+            });
+            defaults
+                .as_object()
+                .expect("thread defaults are an object")
+                .clone()
+        });
+        let previous = item.get("queueSeq").and_then(Value::as_u64).unwrap_or(0);
+        let Some(sequence) = thread
+            .get("outboxSeq")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .checked_add(1)
+            .filter(|value| *value > previous && i64::try_from(*value).is_ok())
+        else {
+            return channel_error(
+                method,
+                "invalid_outbox_item",
+                "Outbox sequence does not advance",
+                path,
+                request_id,
+            );
+        };
+        thread.insert("outboxSeq".into(), json!(sequence));
+        let now = now_millis();
+        item.insert("state".into(), json!("queued"));
+        item.insert("queueSeq".into(), json!(sequence));
+        item.insert("queuedAtMs".into(), json!(now));
+        item.insert("updatedAtMs".into(), json!(now));
+        item.insert("error".into(), Value::Null);
+        item.insert(
+            "decision".into(),
+            json!({"kind":"approved","by":"owner_settings","atMs":now,"turnId":""}),
+        );
+        let payload = Map::from_iter([
+            ("namespace".into(), json!(CHANNELS_NAMESPACE)),
+            ("user_id".into(), json!(owner)),
+            (
+                "channels_approval".into(),
+                json!({
+                    "item_id":item_id,"item_version":item_version,"previous_queue_seq":previous,"item":item,
+                    "thread_version":thread_version,"thread":thread,
+                }),
+            ),
+        ]);
+        let command_id = match random_hex(16) {
+            Ok(suffix) => format!("channels-approve:{suffix}"),
+            Err(message) => {
+                return v4_storage_problem(
+                    method,
+                    &RouteStorageError::new("database_unavailable", message, true, Some(100), None),
+                    path,
+                    request_id,
+                    false,
+                )
+            }
+        };
+        match routes
+            .command("record.put", payload, Some(command_id))
+            .await
+        {
+            Ok(receipt)
+                if receipt["key"] == outbox_key
+                    && receipt["version"].as_i64() == item_version.checked_add(1) =>
+            {
+                break item
+            }
+            Ok(_) => {
+                return channel_error(
+                    method,
+                    "engine_error",
+                    "Storage did not confirm outbox approval",
+                    path,
+                    request_id,
+                )
+            }
+            Err(error) if error.code == "database_conflict" => continue,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        }
+    };
+
+    // A wake is advisory. The item and its active index are already committed.
+    if item.get("state").and_then(Value::as_str) != Some("sent") {
+        if let Some(execution) = routes.task_execution().cloned() {
+            let _ = tokio::task::spawn_blocking(move || execution.wake_channel_outbox(owner)).await;
+        }
+    }
+    let titles = match hydrate_thread_titles(routes, owner, std::slice::from_ref(&item)).await {
+        Ok(titles) => titles,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let thread = item.get("thread").and_then(Value::as_str).unwrap_or("");
+    match outbox_item_view(&item, titles.get(thread).map(String::as_str).unwrap_or("")) {
+        Ok(view) => v4_json_response(method, StatusCode::OK, &view, request_id),
+        Err(message) => channel_error(method, "invalid_outbox_item", message, path, request_id),
     }
 }
 

@@ -25013,3 +25013,97 @@ fn scheduled_agent_manual_delivery_commits_the_turn_and_receipt_together() {
     assert_eq!(settlement["ok"], true, "{settlement}");
     assert_eq!(call("scheduler.task.get", 11, read, None).unwrap()["last_execution_status"], "ok");
 }
+
+#[test]
+fn channel_approval_commits_queue_position_and_active_index_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();
+    let thread = "u11/thread/github:org/repo#1";
+    let item = "u11/outbox/ob123";
+    let old = "u11/outbox-active/github:org/repo#1/00000000000000000000-ob123";
+    let new = "u11/outbox-active/github:org/repo#1/00000000000000000004-ob123";
+    for (id, key, value) in [
+        (
+            "thread",
+            thread,
+            json!({"key":"github:org/repo#1","outboxSeq":3}),
+        ),
+        (
+            "item",
+            item,
+            json!({"id":"ob123","thread":"github:org/repo#1","state":"draft","queueSeq":0}),
+        ),
+        ("old", old, json!({"itemId":"ob123"})),
+        ("new", new, json!({"itemId":"ob123"})),
+    ] {
+        execute(
+            &mut db,
+            &request(
+                "record.put",
+                11,
+                json!({
+                    "namespace":"channels.v1","key":key,"expected_version":0,"value":value,
+                }),
+                Some(id),
+            ),
+            1_000,
+        )
+        .unwrap();
+    }
+    let decision = json!({
+        "namespace":"channels.v1","user_id":11,"channels_approval":{
+            "item_id":"ob123","item_version":1,"previous_queue_seq":0,"thread_version":1,
+            "item":{"id":"ob123","thread":"github:org/repo#1","state":"queued","queueSeq":4},
+            "thread":{"key":"github:org/repo#1","outboxSeq":4},
+        }
+    });
+    let get = |db: &mut AuthorityDatabase, key| {
+        execute(
+            db,
+            &request(
+                "record.get",
+                11,
+                json!({"namespace":"channels.v1","key":key}),
+                None,
+            ),
+            1_010,
+        )
+        .unwrap()
+    };
+    assert!(execute(
+        &mut db,
+        &request("record.put", 12, decision.clone(), Some("foreign")),
+        1_003
+    )
+    .is_err());
+    assert!(execute(
+        &mut db,
+        &request("record.put", 11, decision.clone(), Some("conflict")),
+        1_004
+    )
+    .is_err());
+    assert_eq!(get(&mut db, thread)["value"]["outboxSeq"], 3);
+    assert_eq!(get(&mut db, item)["value"]["state"], "draft");
+    assert_eq!(get(&mut db, old)["value"]["itemId"], "ob123");
+
+    execute(
+        &mut db,
+        &request(
+            "record.delete",
+            11,
+            json!({"namespace":"channels.v1","key":new}),
+            Some("remove-conflict"),
+        ),
+        1_005,
+    )
+    .unwrap();
+    let approve = request("record.put", 11, decision, Some("approve"));
+    let receipt = execute(&mut db, &approve, 1_006).unwrap();
+    assert_eq!(receipt["key"], item);
+    assert_eq!(receipt["version"], 2);
+    assert_eq!(execute(&mut db, &approve, 1_007).unwrap(), receipt);
+    assert_eq!(get(&mut db, thread)["value"]["outboxSeq"], 4);
+    assert_eq!(get(&mut db, item)["value"]["state"], "queued");
+    assert_eq!(get(&mut db, new)["value"]["itemId"], "ob123");
+    assert!(get(&mut db, old).is_null());
+}

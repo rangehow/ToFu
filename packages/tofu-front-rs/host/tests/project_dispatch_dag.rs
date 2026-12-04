@@ -300,6 +300,7 @@ impl ApiStoragePort for DispatchStore {
 /// call time, so a test can prove the commit was already durable.
 #[derive(Default)]
 struct RecordingEffects {
+    fail_next_spawn: std::sync::atomic::AtomicBool,
     store: Option<Arc<DispatchStore>>,
     calls: Mutex<Vec<(String, String)>>,
     head_at_call: Mutex<Vec<i64>>,
@@ -366,6 +367,9 @@ impl DispatchEffectPort for RecordingEffects {
         assert_eq!(project_path, PROJECT);
         self.record("spawn", &command.spawn_idempotency_key);
         assert!(!command.frozen_task_prompt.is_empty());
+        if self.fail_next_spawn.swap(false, Ordering::SeqCst) {
+            return Err("fixture transient spawn failure".into());
+        }
         Ok(())
     }
 }
@@ -1508,4 +1512,50 @@ async fn main_coordinator_archives_only_with_current_grant_and_verified_revision
     .await
     .unwrap();
     assert_eq!(archived["state"], "archived");
+}
+
+#[tokio::test]
+async fn recovery_replays_committed_spawn_under_its_original_attempt_identity() {
+    let store = DispatchStore::new();
+    store.seed_coordinator(7, PROJECT, "project-lead");
+    let (routes, port) = routes_with_effects(Arc::clone(&store));
+    port.fail_next_spawn.store(true, Ordering::SeqCst);
+    let response = call(
+        &routes,
+        Method::POST,
+        "/api/v4/projects/dags",
+        Some("project_path=%2Fworkspace%2Fproj-alpha"),
+        &json!({
+            "expectedDagRevision":0,
+            "nodes":[{"nodeId":"one","title":"Inspect","promptSpec":"Inspect","model":"fixture"}],
+        }),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(
+        response.data["effects"]["errors"].as_array().unwrap().len(),
+        1
+    );
+    let before = store.doc(7, PROJECT, "task_nodes", "one").0;
+    assert_eq!(before["state"]["status"], "running");
+    project_dispatch_service::sweep_active_projects(
+        &routes,
+        7,
+        Some(Arc::clone(&port) as Arc<dyn DispatchEffectPort>),
+        wall_clock_ms(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(port.calls().len(), 2);
+    assert_eq!(port.calls()[0], port.calls()[1]);
+    assert_eq!(store.doc(7, PROJECT, "task_nodes", "one").0, before);
+    project_dispatch_service::sweep_active_projects(
+        &routes,
+        7,
+        Some(Arc::clone(&port) as Arc<dyn DispatchEffectPort>),
+        wall_clock_ms(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(port.calls().len(), 2);
 }

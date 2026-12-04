@@ -212,6 +212,28 @@ fn pending_ids(head: &Map<String, Value>) -> Vec<String> {
         .collect()
 }
 
+/// Mark quiescent DAGs so the existing tick leaves their documents cold.
+pub(super) fn refresh_liveness_index(snapshot: &mut DispatchSnapshot) {
+    let revision = snapshot.dag_revision;
+    let needs_sweep = !pending_ids(&snapshot.head_state).is_empty()
+        || snapshot
+            .nodes
+            .values()
+            .any(|node| node.dag_revision == revision && !node.state.is_terminal())
+        || snapshot.decisions.values().any(|decision| {
+            decision.expected_dag_revision == revision
+                && matches!(decision.state, DecisionLifecycleState::PendingOwner { .. })
+        });
+    if let Some(index) = snapshot
+        .head_state
+        .get_mut(DAG_STATE_KEY)
+        .and_then(Value::as_object_mut)
+        .and_then(|head| head.get_mut("needsSweep"))
+    {
+        *index = json!(needs_sweep);
+    }
+}
+
 pub(super) async fn persist_effects(
     routes: &NativeRoutes,
     owner: i64,

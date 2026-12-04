@@ -192,6 +192,7 @@ impl DispatchSnapshot {
             "maxParallelSlots": max_parallel_slots,
             "nodeIds": node_ids,
             "updatedAtMs": now_ms,
+            "needsSweep": true,
         });
         self.head_state.insert(DAG_STATE_KEY.to_owned(), dag);
         self.dag_revision = dag_revision;
@@ -1087,6 +1088,7 @@ where
             Value::from(snapshot.head_revision),
         );
         runtime::persist_effects(routes, user_id, project_path, &mut next, &effects).await?;
+        runtime::refresh_liveness_index(&mut next);
         changes.extend(std::mem::take(&mut next.extra_changes));
         payload.insert("head".to_owned(), json!(next.head_state));
         payload.insert("changes".to_owned(), Value::Array(changes.clone()));
@@ -1798,7 +1800,7 @@ pub async fn sweep_active_projects(
                 .and_then(|head| head.get("state"))
                 .and_then(Value::as_object)
                 .and_then(|state| state.get(DAG_STATE_KEY))
-                .is_some();
+                .is_some_and(|dag| dag["needsSweep"] != false);
             if let (Some(path), true) = (path, has_dag) {
                 projects.push(path.to_owned());
             }

@@ -2193,6 +2193,7 @@ dependencies = [
  "tofu-server",
  "tofu-sql-authority",
  "tofu-storage-client",
+ "tofu-tasks-handlers",
  "tofu-tools",
  "tokio",
  "url",
@@ -2430,6 +2431,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "url",
 ]
 
 [[package]]

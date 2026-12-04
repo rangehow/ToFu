@@ -10778,6 +10778,54 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "get",
     },
     Operation {
+        method: "POST",
+        path: Some("/api/v4/resources/changes"),
+        rule: "/api/v4/resources/changes",
+        operation_id: Some("resources_create_change"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("capabilities"),
+        public: Some(false),
+        required_scopes: Some(&["capabilities"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
+        handler: "create",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/resources/changes/{change_id}"),
+        rule: "/api/v4/resources/changes/<change_id>",
+        operation_id: Some("resources_read_change"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("capabilities"),
+        public: Some(false),
+        required_scopes: Some(&["capabilities"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
+        handler: "view",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/resources/changes/{change_id}/confirm"),
+        rule: "/api/v4/resources/changes/<change_id>/confirm",
+        operation_id: Some("resources_confirm_change"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
+        handler: "confirm",
+    },
+    Operation {
         method: "GET",
         path: Some("/api/v4/router"),
         rule: "/api/v4/router",
@@ -41608,6 +41656,202 @@ pub struct ResourcesListResponseN200 {
 
 /// `503` JSON response of `GET /api/v4/resources`.
 pub type ResourcesListResponseN503 = Problem;
+
+/// JSON request body of `POST /api/v4/resources/changes`.
+pub type ResourcesCreateChangeRequest = serde_json::Value;
+
+/// `201` JSON response of `POST /api/v4/resources/changes`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesCreateChangeResponseN201 {
+    #[serde(rename = "data")]
+    pub data: ResourcesCreateChangeResponseN201Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesCreateChangeResponseN201Data {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "state")]
+    pub state: ResourcesCreateChangeResponseN201DataState,
+    #[serde(rename = "base_revision")]
+    pub base_revision: i64,
+    #[serde(
+        rename = "revision",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub revision: Option<Option<i64>>,
+    #[serde(rename = "preview")]
+    pub preview: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "can_confirm")]
+    pub can_confirm: bool,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourcesCreateChangeResponseN201DataState {
+    #[serde(rename = "awaiting_confirmation")]
+    AwaitingConfirmation,
+    #[serde(rename = "applying")]
+    Applying,
+    #[serde(rename = "applied")]
+    Applied,
+    #[serde(rename = "revision_changed")]
+    RevisionChanged,
+    #[serde(rename = "needs_reconciliation")]
+    NeedsReconciliation,
+}
+
+/// `400` JSON response of `POST /api/v4/resources/changes`.
+pub type ResourcesCreateChangeResponseN400 = Problem;
+
+/// `403` JSON response of `POST /api/v4/resources/changes`.
+pub type ResourcesCreateChangeResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/resources/changes`.
+pub type ResourcesCreateChangeResponseN404 = Problem;
+
+/// Path and query parameters of `GET /api/v4/resources/changes/{change_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourcesReadChangeParams {
+    #[serde(rename = "change_id")]
+    pub change_id: String,
+}
+
+/// `200` JSON response of `GET /api/v4/resources/changes/{change_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesReadChangeResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ResourcesReadChangeResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesReadChangeResponseN200Data {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "state")]
+    pub state: ResourcesReadChangeResponseN200DataState,
+    #[serde(rename = "base_revision")]
+    pub base_revision: i64,
+    #[serde(
+        rename = "revision",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub revision: Option<Option<i64>>,
+    #[serde(rename = "preview")]
+    pub preview: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "can_confirm")]
+    pub can_confirm: bool,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourcesReadChangeResponseN200DataState {
+    #[serde(rename = "awaiting_confirmation")]
+    AwaitingConfirmation,
+    #[serde(rename = "applying")]
+    Applying,
+    #[serde(rename = "applied")]
+    Applied,
+    #[serde(rename = "revision_changed")]
+    RevisionChanged,
+    #[serde(rename = "needs_reconciliation")]
+    NeedsReconciliation,
+}
+
+/// `400` JSON response of `GET /api/v4/resources/changes/{change_id}`.
+pub type ResourcesReadChangeResponseN400 = Problem;
+
+/// `403` JSON response of `GET /api/v4/resources/changes/{change_id}`.
+pub type ResourcesReadChangeResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/resources/changes/{change_id}`.
+pub type ResourcesReadChangeResponseN404 = Problem;
+
+/// Path and query parameters of `POST /api/v4/resources/changes/{change_id}/confirm`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourcesConfirmChangeParams {
+    #[serde(rename = "change_id")]
+    pub change_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/resources/changes/{change_id}/confirm`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesConfirmChangeResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ResourcesConfirmChangeResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesConfirmChangeResponseN200Data {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "state")]
+    pub state: ResourcesConfirmChangeResponseN200DataState,
+    #[serde(rename = "base_revision")]
+    pub base_revision: i64,
+    #[serde(
+        rename = "revision",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub revision: Option<Option<i64>>,
+    #[serde(rename = "preview")]
+    pub preview: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "can_confirm")]
+    pub can_confirm: bool,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourcesConfirmChangeResponseN200DataState {
+    #[serde(rename = "awaiting_confirmation")]
+    AwaitingConfirmation,
+    #[serde(rename = "applying")]
+    Applying,
+    #[serde(rename = "applied")]
+    Applied,
+    #[serde(rename = "revision_changed")]
+    RevisionChanged,
+    #[serde(rename = "needs_reconciliation")]
+    NeedsReconciliation,
+}
+
+/// `400` JSON response of `POST /api/v4/resources/changes/{change_id}/confirm`.
+pub type ResourcesConfirmChangeResponseN400 = Problem;
+
+/// `403` JSON response of `POST /api/v4/resources/changes/{change_id}/confirm`.
+pub type ResourcesConfirmChangeResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/resources/changes/{change_id}/confirm`.
+pub type ResourcesConfirmChangeResponseN404 = Problem;
 
 /// `200` JSON response of `GET /api/v4/devices/fabric`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

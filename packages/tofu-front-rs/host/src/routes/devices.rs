@@ -17,11 +17,10 @@
 //! - `POST` `/api/v4/desktop/client-diag`
 //! - `POST` `/api/v4/desktop/token`
 //! - `GET` / `HEAD` `/api/v4/desktop/build`
+//! - `GET` / `HEAD` `/api/v4/desktop/status` (local installer manifest)
 //! - `GET` / `HEAD` `/api/v4/desktop/download/{filename}` (RAW conditional/Range)
 //!
 //! Intentionally kept proxied to Python:
-//! - `GET /api/v4/desktop/status` (kicks `_dist_mirror` installer refresh,
-//!   reads in-process bridge command queue and `last_poll_time`)
 //! - `POST /api/v4/desktop/build` (starts background PyInstaller/Wine build)
 //! - `GET /api/v4/devices/fabric` and `PUT /api/v4/devices/fabric/config` /
 //!   `POST /api/v4/devices/fabric/ssh-hosts/{id}/discover` (invokes `tofu-fabric`
@@ -49,6 +48,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+mod distribution;
 mod fabric;
 pub(super) use fabric::{observe_manifest, ResourcePresence};
 
@@ -96,6 +96,9 @@ enum DevicesRoute {
     Fabric,
     FabricConfig,
     FabricSshDiscover(String),
+    FabricChangeCreate,
+    FabricChange(String),
+    FabricChangeConfirm(String),
 }
 
 fn match_route(path: &str) -> Option<DevicesRoute> {
@@ -104,6 +107,7 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
         "/api/v4/devices/permissions" => Some(DevicesRoute::Permissions),
         "/api/v4/devices/fabric" | "/api/v4/resources" => Some(DevicesRoute::Fabric),
         "/api/v4/devices/fabric/config" => Some(DevicesRoute::FabricConfig),
+        "/api/v4/resources/changes" => Some(DevicesRoute::FabricChangeCreate),
         "/api/v4/desktop/status" => Some(DevicesRoute::DesktopStatus),
         "/api/v4/desktop/device-waits" => Some(DevicesRoute::DeviceWaits),
         "/api/v4/desktop/nodes" => Some(DevicesRoute::DesktopNodes),
@@ -113,6 +117,17 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
         "/api/v4/desktop/build" => Some(DevicesRoute::DesktopBuild),
         "/api/v4/desktop/client-diag" => Some(DevicesRoute::ClientDiag),
         _ => {
+            if let Some(rest) = path.strip_prefix("/api/v4/resources/changes/") {
+                let (id, confirm) = rest.strip_suffix("/confirm").map_or((rest, false), |id| (id, true));
+                if !id.is_empty() && !id.contains('/') {
+                    return Some(if confirm {
+                        DevicesRoute::FabricChangeConfirm(id.into())
+                    } else {
+                        DevicesRoute::FabricChange(id.into())
+                    });
+                }
+                return None;
+            }
             if let Some(rest) = path.strip_prefix("/api/v4/devices/fabric/ssh-hosts/") {
                 if let Some(raw_id) = rest.strip_suffix("/discover") {
                     if !raw_id.is_empty() && !raw_id.contains('/') {
@@ -198,7 +213,9 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             | DevicesRoute::DesktopPairCode
             | DevicesRoute::DesktopToken
             | DevicesRoute::ClientDiag
-            | DevicesRoute::FabricSshDiscover(_),
+            | DevicesRoute::FabricSshDiscover(_)
+            | DevicesRoute::FabricChangeCreate
+            | DevicesRoute::FabricChangeConfirm(_),
         ) => *method == Method::POST,
         Some(DevicesRoute::Defaults | DevicesRoute::Ceiling(_) | DevicesRoute::FabricConfig) => {
             *method == Method::PUT
@@ -245,6 +262,16 @@ pub(crate) async fn handle(
             }
             Some(fabric::put(routes, method, path, headers, body, principal, request_id).await)
         }
+        DevicesRoute::FabricChangeCreate if method == Method::POST => Some(
+            fabric::changes_api::create(routes, method, path, headers, body, principal, request_id).await
+        ),
+        DevicesRoute::FabricChange(id) if matches!(method, &Method::GET | &Method::HEAD) => Some(
+            fabric::changes_api::view(routes, method, path, &id, principal, request_id).await
+        ),
+        DevicesRoute::FabricChangeConfirm(id) if method == Method::POST => Some(
+            fabric::changes_api::confirm(routes, method, path, &id, principal, request_id).await
+        ),
+        DevicesRoute::FabricChangeCreate | DevicesRoute::FabricChange(_) | DevicesRoute::FabricChangeConfirm(_) => None,
         DevicesRoute::FabricSshDiscover(node_id) => {
             if *method != Method::POST {
                 return None;
@@ -2494,6 +2521,15 @@ fn is_safe_dist_artifact_name(filename: &str) -> bool {
     Path::new(filename).file_name().and_then(|s| s.to_str()) == Some(filename)
 }
 
+fn resolve_dist_artifact(dist_dir: &Path, filename: &str) -> Option<(PathBuf, u64)> {
+    if !is_safe_dist_artifact_name(filename) {
+        return None;
+    }
+    let target = dist_dir.join(filename);
+    let metadata = fs::symlink_metadata(&target).ok()?;
+    metadata.is_file().then_some((target, metadata.len()))
+}
+
 async fn handle_desktop_download(
     routes: &NativeRoutes,
     method: &Method,
@@ -2521,12 +2557,7 @@ async fn handle_desktop_download(
         if !has_entry {
             return None;
         }
-        let target = dist_dir.join(&fname);
-        let meta = fs::symlink_metadata(&target).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return None;
-        }
-        Some(target)
+        resolve_dist_artifact(&dist_dir, &fname).map(|(target, _)| target)
     })
     .await
     .ok()
@@ -2682,7 +2713,7 @@ fn detect_visitor_os(ua: &str) -> &'static str {
     if lower.contains("mac os x") || lower.contains("macintosh") {
         return "macos";
     }
-    if lower.contains("linux") {
+    if lower.contains("linux") || lower.contains("x11") {
         return "linux";
     }
     ""
@@ -2841,7 +2872,7 @@ async fn handle_desktop_status(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
-    _query: Option<&str>,
+    query: Option<&str>,
     headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
@@ -2854,22 +2885,16 @@ async fn handle_desktop_status(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let visitor_os = detect_visitor_os(ua);
-    // When a desktop browser UA arrives, Python kicks `_dist_mirror.ensure_fresh(...)`
-    // (and possibly autobuild) unless mirroring is explicitly disabled or manifest is fresh.
-    if !visitor_os.is_empty() {
-        let mirror_off = std::env::var("TOFU_DESKTOP_DIST_MIRROR")
-            .ok()
-            .is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "off" | "no"
-                )
-            });
-        let autobuild_on = std::env::var("TOFU_DESKTOP_DIST_AUTOBUILD")
-            .ok()
-            .is_some_and(|v| v.trim() == "1");
-        let _ = (mirror_off, autobuild_on);
-    }
+    let arch_query = query_param(query, "arch").unwrap_or_default();
+    let arch_hint = if arch_query.trim().is_empty() {
+        headers
+            .get("sec-ch-ua-arch")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+    } else {
+        &arch_query
+    };
+    let visitor_arch = distribution::visitor_arch(ua, arch_hint);
 
     let tenant_id = tenant_id_str(principal);
     let (nodes, bridge_count) = match collect_offline_nodes(routes, owner, &tenant_id).await {
@@ -2891,6 +2916,20 @@ async fn handle_desktop_status(
     let server_url = format!("{scheme}://{host}");
     let reachability = host_reachability(host);
     let server_version = read_server_version(routes);
+    let dist_dir = desktop_dist_dir(routes);
+    let download_base = server_url.clone();
+    let download_version = server_version.clone();
+    let downloads = tokio::task::spawn_blocking(move || {
+        distribution::downloads(
+            &dist_dir,
+            visitor_os,
+            visitor_arch,
+            &download_base,
+            &download_version,
+        )
+    })
+    .await
+    .unwrap_or_default();
 
     Some(v4_conditional_read_response(
         method,
@@ -2905,7 +2944,7 @@ async fn handle_desktop_status(
             "nodes": nodes,
             "setup_state": "pair",
             "download_url": desktop_download_url(),
-            "downloads": [],
+            "downloads": downloads,
             "server_version": server_version,
             "installers_refreshing": false,
             "server_url": server_url,

@@ -326,6 +326,32 @@ configuration bodies, or claims about live placement. It is advertised in
 ordinary owner conversations with storage when the tool engine supports
 conversation interaction.
 
+### Reviewing and applying registrations
+
+Ordinary chat uses `resource_change` to prepare an SSH or external HTTP(S)
+service registration. The tool returns a local review link, and the SSH
+form reaches the same review surface. Draft creation writes a control
+record scoped to the authenticated owner and original configuration
+revision. The review shows the effective endpoint, trust details and
+permission scope. The normal resource inventory changes only after an
+administrator uses the confirmation endpoint.
+
+`POST /api/v4/resources/changes` prepares a draft. `GET
+/api/v4/resources/changes/{change_id}` reads its public state. `POST
+/api/v4/resources/changes/{change_id}/confirm` compares the reviewed
+revision, persists the approved payload and applies it with the same
+storage command ID on every replay. An interrupted confirmation resumes
+through the same endpoint and ID. If the original revision changed before
+approval, the draft reports that a new review is needed. If the apply
+receipt cannot establish whether an effect already committed, the record
+reports that reconciliation is needed.
+
+One change adds one owner-scoped control record. A pending apply stores
+one versioned configuration copy. Terminal states discard that copy and
+retain the intent, approval identity and final status. Status reads make
+no durable writes. External-service registration starts with unknown
+health and no invocation grant. A configured SSH workspace is read-only.
+
 ## Verification and limits
 
 ```sh

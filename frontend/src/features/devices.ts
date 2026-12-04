@@ -12,6 +12,7 @@ import {
   goToWorkspace, hasMountedWorkspace, mountWorkspacePage, showWorkspace, workspacePath,
 } from '../application-shell/page-host';
 import { mountDevicesPage } from './devices/page';
+import { openResourceChange } from './devices/resource_change';
 import { openDeviceDrawer } from './devices/drawer';
 import { openAddDeviceWizard } from './devices/wizard';
 import { closeDevicesOverlay, openDevicesOverlay, openBrowserAccessSettings } from './devices/navigation';
@@ -65,6 +66,8 @@ export function _mountDevicesPage(): void {
     if (sub === 'add') {
       const confirm = rest.length ? decodeURIComponent(rest.join('/')) : undefined;
       entry.close = openAddDeviceWizard(store, { pageBase, openBrowserExtension: openBrowserExtension() }, confirm, closed);
+    } else if (sub === 'changes' && rest.length === 1 && /^rch-[a-f0-9]{32}$/.test(rest[0] ?? '')) {
+      entry.close = openResourceChange(store, rest[0]!, closed);
     } else {
       entry.close = openDeviceDrawer(store, decodeURIComponent([sub, ...rest].join('/')),
         {
@@ -86,6 +89,7 @@ export function _mountDevicesPage(): void {
         : t('devicesPage.resources.chatAdd');
       prefillWorkUnitComposer(document, message, () => {});
     },
+    openResourceChange: id => openChild(`devices/changes/${id}`, 'add'),
     openDevice: key => openChild(`devices/${encodeURIComponent(key)}`, `open:${key}`),
     openWizard: (nodeId, focusKey) => openChild(nodeId ? `devices/add/${encodeURIComponent(nodeId)}` : 'devices/add', focusKey),
     ensureRelay: () => ensureRelay(),

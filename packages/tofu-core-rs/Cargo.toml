@@ -30,6 +30,7 @@ tofu-resource-fabric = { path = "../tofu-resource-fabric" }
 tofu-storage-client = { path = "../tofu-storage-client" }
 tofu-project = { path = "../tofu-project" }
 tofu-orchestration = { path = "../tofu-orchestration" }
+tofu-tasks-handlers = { path = "../tofu-tasks-handlers" }
 tofu-tools = { path = "../tofu-tools" }
 tofu-browser = { path = "../tofu-browser" }
 url = "2"

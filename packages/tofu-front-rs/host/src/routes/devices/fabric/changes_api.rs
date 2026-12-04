@@ -1,0 +1,280 @@
+//! Owner review and replayable settlement for resource change drafts.
+
+use super::{
+    build_inventory, integrity_err, load_config, owner, write_config_command, NativeRoutes,
+    RouteStorageError,
+};
+use crate::auth::AuthContext;
+use crate::routes::{
+    parse_json_body, random_hex, require_owner_id, v4_bad_request, v4_forbidden, v4_json_response,
+    v4_not_found, v4_storage_problem, v4_unauthorized,
+};
+use crate::BoxBody;
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde_json::{json, Value};
+use tofu_resource_fabric::changes::{
+    change_key, ChangeIntent, ChangeRecord, Settlement, NAMESPACE,
+};
+
+async fn read_change(
+    routes: &NativeRoutes,
+    owner: u64,
+    id: &str,
+) -> Result<Option<(ChangeRecord, i64)>, RouteStorageError> {
+    if !tofu_resource_fabric::changes::valid_change_id(id) {
+        return Ok(None);
+    }
+    let query = json!({"namespace": NAMESPACE, "key": change_key(owner, id), "user_id": owner});
+    let row = routes
+        .query("record.get", query.as_object().unwrap().clone())
+        .await?;
+    if row.is_null() {
+        return Ok(None);
+    }
+    let record: ChangeRecord = serde_json::from_value(row["value"].clone())
+        .map_err(|_| integrity_err("Invalid resource change record"))?;
+    if record.owner != owner || record.id != id || record.base_revision < 0 {
+        return Err(integrity_err(
+            "Resource change record does not match its owner or identity",
+        ));
+    }
+    let version = row["version"]
+        .as_i64()
+        .filter(|revision| *revision > 0)
+        .ok_or_else(|| integrity_err("Invalid resource change revision"))?;
+    Ok(Some((record, version)))
+}
+
+async fn write_change(
+    routes: &NativeRoutes,
+    record: &ChangeRecord,
+    version: i64,
+) -> Result<i64, RouteStorageError> {
+    let request = json!({
+        "namespace": NAMESPACE, "key": change_key(record.owner, &record.id), "user_id": record.owner,
+        "value": record, "expected_version": version,
+    });
+    let command = random_hex(16).map_err(integrity_err)?;
+    let receipt = routes
+        .command(
+            "record.put",
+            request.as_object().unwrap().clone(),
+            Some(format!("resource-change-transition:{command}")),
+        )
+        .await?;
+    receipt["version"]
+        .as_i64()
+        .ok_or_else(|| integrity_err("Resource change has no persistence receipt"))
+}
+
+fn response(
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    record: &ChangeRecord,
+    can_confirm: bool,
+    status: StatusCode,
+) -> Response<BoxBody> {
+    match record.view(can_confirm) {
+        Ok(value) => v4_json_response(method, status, &value, request_id),
+        Err(detail) => v4_storage_problem(method, &integrity_err(detail), path, request_id, false),
+    }
+}
+
+fn may_view(principal: Option<&AuthContext>) -> Option<i64> {
+    require_owner_id(principal.filter(|context| context.has_scope("capabilities")))
+}
+
+pub(in crate::routes::devices) async fn create(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(user) = may_view(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let value = match parse_json_body(body, headers, true, true, None) {
+        Ok(map) => Value::Object(map),
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let Ok(intent) = serde_json::from_value::<ChangeIntent>(value) else {
+        return v4_bad_request(method, "Invalid resource change request.", path, request_id);
+    };
+    if let Err(message) = intent.preview() {
+        return v4_bad_request(method, &message, path, request_id);
+    }
+    let (_, base_revision) = match load_config(routes, user).await {
+        Ok(config) => config,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let suffix = match random_hex(16) {
+        Ok(suffix) => suffix,
+        Err(message) => {
+            return v4_storage_problem(method, &integrity_err(message), path, request_id, false)
+        }
+    };
+    let record = ChangeRecord {
+        owner: user as u64,
+        id: format!("rch-{suffix}"),
+        base_revision,
+        conversation_id: None,
+        intent,
+        settlement: Settlement::AwaitingConfirmation,
+    };
+    match write_change(routes, &record, 0).await {
+        Ok(_) => response(
+            method,
+            path,
+            request_id,
+            &record,
+            owner(principal).is_some(),
+            StatusCode::CREATED,
+        ),
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+pub(in crate::routes::devices) async fn view(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    id: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(user) = may_view(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    match read_change(routes, user as u64, id).await {
+        Ok(Some((record, _))) => response(
+            method,
+            path,
+            request_id,
+            &record,
+            owner(principal).is_some(),
+            StatusCode::OK,
+        ),
+        Ok(None) => v4_not_found(method, "Resource change not found.", path, request_id),
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+pub(in crate::routes::devices) async fn confirm(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    id: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(principal) = principal else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let Some(owner) = owner(Some(principal)) else {
+        return v4_forbidden(
+            method,
+            "Resource changes require the administrator's confirmation.",
+            path,
+            request_id,
+        );
+    };
+    let missing = || v4_not_found(method, "Resource change not found.", path, request_id);
+    let storage =
+        |error: RouteStorageError| v4_storage_problem(method, &error, path, request_id, false);
+    let (mut record, mut version) = match read_change(routes, owner as u64, id).await {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return missing(),
+        Err(error) => return storage(error),
+    };
+    if record.settlement == Settlement::AwaitingConfirmation {
+        let (existing, revision) = match load_config(routes, owner).await {
+            Ok(pair) => pair,
+            Err(error) => return storage(error),
+        };
+        record.settlement = if revision != record.base_revision {
+            Settlement::RevisionChanged { revision }
+        } else {
+            let default_trust_file = if record.intent.needs_default_known_hosts() {
+                let default_path = std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .map(|path| path.join(".ssh/known_hosts"))
+                    .and_then(|path| path.into_os_string().into_string().ok());
+                let Some(default_path) = default_path else {
+                    return v4_bad_request(
+                        method,
+                        "Provide an absolute path to the Home's SSH trust file.",
+                        path,
+                        request_id,
+                    );
+                };
+                default_path
+            } else {
+                String::new()
+            };
+            let candidate = match record.intent.next_config(existing, &default_trust_file) {
+                Ok(candidate) => candidate,
+                Err(message) => return v4_bad_request(method, &message, path, request_id),
+            };
+            match build_inventory(routes, owner, &candidate).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(message)) => return v4_bad_request(method, &message, path, request_id),
+                Err(error) => return storage(error),
+            }
+            Settlement::Applying {
+                approver: principal.key_id.clone(),
+                config: candidate,
+            }
+        };
+        match write_change(routes, &record, version).await {
+            Ok(next) => version = next,
+            Err(error) if error.code == "database_conflict" => {
+                // The first successful CAS owns the immutable approval and
+                // exact payload. Concurrent confirmations read and reuse it.
+                match read_change(routes, owner as u64, id).await {
+                    Ok(Some(pair)) => (record, version) = pair,
+                    Ok(None) => return missing(),
+                    Err(error) => return storage(error),
+                }
+            }
+            Err(error) => return storage(error),
+        }
+    }
+    if let Settlement::Applying { approver, config } = &record.settlement {
+        let command_id = format!("resource-change-apply:{}:{}", record.owner, record.id);
+        record.settlement =
+            match write_config_command(routes, owner, config, record.base_revision, command_id)
+                .await
+            {
+                Ok(revision) => Settlement::Applied {
+                    approver: approver.clone(),
+                    revision,
+                },
+                // A prior effect whose receipt is unavailable may still have
+                // committed. Preserve uncertainty instead of widening or replaying
+                // against a newer resource configuration.
+                Err(error) if error.code == "database_conflict" => {
+                    Settlement::NeedsReconciliation {
+                        approver: approver.clone(),
+                    }
+                }
+                Err(error) => return storage(error),
+            };
+        match write_change(routes, &record, version).await {
+            Ok(_) => {}
+            Err(error) if error.code == "database_conflict" => {
+                match read_change(routes, owner as u64, id).await {
+                    Ok(Some((current, _))) => record = current,
+                    Ok(None) => return missing(),
+                    Err(error) => return storage(error),
+                }
+            }
+            Err(error) => return storage(error),
+        }
+    }
+    response(method, path, request_id, &record, true, StatusCode::OK)
+}

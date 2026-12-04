@@ -1,7 +1,8 @@
 //! Native My Day link and live Worker evidence over each real storage authority.
 
-use super::knowledge_batch_upload::json_response;
+use super::knowledge_batch_upload::{json_response, seed_other, OTHER_KEY};
 use super::*;
+use tofu_business_domains::myday::evidence_item_id;
 use tofu_project::dispatch_repo_ext::seg_build_changes;
 use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 
@@ -11,7 +12,12 @@ fn myday_linked_workers_run_through_sqlite() {
     let sqlite = manual_compaction_sql::Sidecar::start(&root);
     let connection = json!({"host":"127.0.0.1","port":sqlite.authority.port,"token":TOKEN,
         "backend":"sqlite","protocol":"storage.v1","ownerId":1});
-    verify(root, connection, |op, body, cmd| sqlite.seed(op, body, cmd));
+    seed_other(|op, body, cmd| sqlite.seed(op, body, cmd));
+    let mut foreign = connection.clone();
+    foreign["ownerId"] = json!(2);
+    verify(root, connection, foreign, None, |op, body, cmd| {
+        sqlite.seed(op, body, cmd)
+    });
 }
 
 #[test]
@@ -20,21 +26,45 @@ fn myday_linked_workers_run_through_tofu_db() {
     let database = Arc::new(Mutex::new(
         AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
     ));
-    let authority = authority_with_database(Some(database));
+    let authority = authority_with_database(Some(database.clone()));
+    let other = authority_with_owner(Some(database), 2);
     let connection =
         json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1});
     let config = root.join("seed-storage.json");
     std::fs::write(&config, connection.to_string()).unwrap();
     let client = StorageV2Client::new(read_connection_file(&config).unwrap()).unwrap();
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
-    verify(root, connection, |op, body, cmd| {
-        client
+    let foreign =
+        json!({"host":"127.0.0.1","port":other.port,"token":TOKEN,"ownerId":2,"tenantId":1});
+    let config = root.join("seed-foreign-storage.json");
+    std::fs::write(&config, foreign.to_string()).unwrap();
+    let other_client = StorageV2Client::new(read_connection_file(&config).unwrap()).unwrap();
+    other_client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    seed_other(|op, body, cmd| {
+        other_client
             .command(op, body.as_object(), Some(cmd), None)
             .unwrap()
     });
+    verify(
+        root,
+        connection,
+        foreign,
+        Some(&authority.pause),
+        |op, body, cmd| {
+            client
+                .command(op, body.as_object(), Some(cmd), None)
+                .unwrap()
+        },
+    );
 }
 
-fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> Value) {
+fn verify(
+    root: PathBuf,
+    connection: Value,
+    foreign: Value,
+    pause: Option<&Mutex<Option<PausedStorageCommand>>>,
+    seed: impl Fn(&str, Value, &str) -> Value,
+) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -112,7 +142,12 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
         "myday-project-cohort",
     );
 
-    let server = start_server_at_connection(root, connection, |_, _| {});
+    let server = start_server_at_connection(root.clone(), connection, |_, _| {});
+    let stranger =
+        start_server_at_connection(scratch("foreign-myday-link-owner"), foreign, |_, cmd| {
+            cmd.env("TOFUDB_OWNER_ID", "2")
+                .env("TOFU_AUTH_MODE", "multi-user");
+        });
     let create = |text| {
         json_response(
             &request_with_body(
@@ -152,6 +187,74 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
     assert!(goals.contains(&detached));
     assert!(!listed.to_string().contains("other-worker"));
     assert!(!listed.to_string().contains("private body"));
+    let goal_id = goal["id"].as_str().unwrap();
+    let item_id = evidence_item_id("busy-worker");
+    let item_route = |goal: &str, item: &str| format!("/api/v4/myday/goals/{goal}/items/{item}");
+    let item = item_route(goal_id, &item_id);
+    let other_item = item_route(goal_id, &evidence_item_id("other-worker-0"));
+    let detached_item = item_route(detached["id"].as_str().unwrap(), &item_id);
+    let storage = tofu_front_host::storage_auth::open_storage_client(
+        &root.join("storage-connection.json"),
+        1,
+    )
+    .unwrap();
+    let record = || {
+        storage
+            .query(
+                "record.get",
+                json!({"namespace":"myday.goal.v1", "user_id":1,
+        "key":format!("1:{goal_id}")})
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    let patch = |address, path: &str, token, body: &str, status| {
+        json_response(
+            &request_with_body(address, "PATCH", path, token, body),
+            status,
+        )
+    };
+    let original = record();
+    let override_status = r#"{"status":"completed"}"#;
+    patch(
+        stranger.address,
+        &item,
+        Some(OTHER_KEY),
+        override_status,
+        404,
+    );
+    patch(server.address, &other_item, None, override_status, 400);
+    patch(server.address, &detached_item, None, override_status, 400);
+    patch(
+        server.address,
+        &item,
+        None,
+        r#"{"followEvidence":true,"status":"completed"}"#,
+        400,
+    );
+    assert_eq!(record(), original);
+
+    let manual = patch(server.address, &item, None, override_status, 200)["data"]["goal"].clone();
+    let stored_override = record();
+    assert_eq!(manual["items"][0]["status"], "completed", "{manual}");
+    assert_eq!(manual["items"][0]["manual"], true);
+    assert_eq!(manual["items"][0]["evidence"]["reason"], "running");
+    assert_eq!(manual["progress"]["percent"], 100);
+    assert_eq!(
+        stored_override["version"].as_u64(),
+        original["version"].as_u64().map(|v| v + 1)
+    );
+    assert_eq!(
+        stored_override["value"]["items"][0]["assignmentId"],
+        "busy-worker"
+    );
+    assert_eq!(
+        patch(server.address, &item, None, override_status, 200)["data"]["goal"],
+        manual
+    );
+    assert_eq!(record(), stored_override);
     let ended = seed(
         "worker_job.complete",
         json!({"user_id":1,"task_id":"myday-worker-task",
@@ -168,7 +271,30 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
         .find(|candidate| candidate["id"] == linked["id"])
         .unwrap();
     assert_eq!(fresh["items"][0]["evidence"]["reason"], "awaiting_review");
+    assert_eq!(fresh["items"][0]["status"], "completed");
+    assert_eq!(fresh["items"][0]["manual"], true);
     assert_eq!(fresh["items"][1]["evidence"]["reason"], "accepted");
+
+    let follow = r#"{"followEvidence":true}"#;
+    let following = patch(server.address, &item, None, follow, 200)["data"]["goal"].clone();
+    assert_eq!(
+        following["items"][0]["evidence"]["reason"],
+        "awaiting_review"
+    );
+    assert_eq!(following["items"][0]["status"], "in_progress");
+    assert_eq!(following["items"][0]["manual"], false);
+    assert_eq!(following["progress"]["percent"], 50);
+    let stored_follow = record();
+    assert_eq!(
+        stored_follow["version"].as_u64(),
+        stored_override["version"].as_u64().map(|v| v + 1)
+    );
+    assert_eq!(stored_follow["value"]["items"], json!([]));
+    assert_eq!(
+        patch(server.address, &item, None, follow, 200)["data"]["goal"],
+        following
+    );
+    assert_eq!(record(), stored_follow);
     let refused = request_with_body(
         server.address,
         "POST",
@@ -177,4 +303,37 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
         &json!({"projectPath":format!("{project}-unowned"),"sourceAttemptId":source}).to_string(),
     );
     json_response(&refused, 400);
+    if let Some(pause) = pause {
+        let (arrived, reached) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *pause.lock().unwrap() = Some(PausedStorageCommand {
+            operation: "record.put",
+            kind: None,
+            disconnect: false,
+            arrived,
+            release: released,
+        });
+        let address = server.address;
+        let patching = thread::spawn(move || {
+            request_with_body(address, "PATCH", &item, None, override_status)
+        });
+        reached.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut unlinked = stored_follow["value"].clone();
+        unlinked["link"] = Value::Null;
+        seed(
+            "record.put",
+            json!({"namespace":"myday.goal.v1", "user_id":1, "key":format!("1:{goal_id}"),
+            "expected_version":stored_follow["version"], "value":unlinked}),
+            "myday-link-race",
+        );
+        release.send(()).unwrap();
+        let response = patching.join().unwrap();
+        assert_eq!(json_response(&response, 409)["code"], "goal_link_changed");
+        let final_record = record();
+        assert_eq!(final_record["value"], unlinked);
+        assert_eq!(
+            final_record["version"].as_u64(),
+            stored_follow["version"].as_u64().map(|v| v + 1)
+        );
+    }
 }

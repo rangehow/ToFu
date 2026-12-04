@@ -707,7 +707,11 @@ he checks items off himself.
   are in progress. Worker evidence uses no attempt, delivery or transcript.
   A settled request is reported as such and is not turned
   into done items. The owner's status on a Worker item is stored as an
-  override (`origin` evidence, `manual`); "follow Worker" removes it.
+  override (`origin` evidence, `manual`); "follow Worker" removes it. The
+  item PATCH verifies that the assignment belongs to the goal's exact linked
+  source and Coordinator, then uses the goal's versioned record write. If the
+  link changes before the write, the edit returns a conflict. Repeating the
+  same status or following already-unoverridden evidence keeps the record version.
 - Bounded load (DB measurement 2026-11-08: 249 concurrent calendar scans
   stalled the API host): one in-flight view load per owner and write
   generation on the server, and one in-flight goal load and one month load

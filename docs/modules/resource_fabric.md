@@ -10,8 +10,9 @@ source and target are registered directories mounted on Home can be moved
 through the same resource review. A registered external HTTP service can
 switch to a prepared endpoint and roll back under this review. The same
 review can move an existing model deployment between authorized
-OpenAI-compatible connections through its model-routing authority. Native-node
-transfer and OCI deployment still require their runtime adapters.
+OpenAI-compatible connections through its model-routing authority. Approved
+stateless OCI images can run on Home. Native-node workspace transfer still
+requires a remote staging adapter.
 
 The multi-device design ([one Home, equal nodes](../MULTI_DEVICE_NETWORK_DESIGN.md),
 [remote execution](remote_execution.md)) answers *which device executes a
@@ -571,6 +572,33 @@ finished resource record keeps the reviewed connection IDs and addresses and
 the committed revision. The route fixture measured 667 JSON bytes for its
 settled model cutover. Only the pending cutover keeps the candidate document.
 Provider credential bytes stay in the existing secret authority.
+
+### Deploying an approved stateless OCI service on Home
+
+Ask in chat to deploy an existing OCI image as a service. The
+`deploy_oci_service` draft contains its name, image pinned by SHA-256,
+container HTTP port, and optional readiness path. The resource review
+displays the image reference and port before granting permission to pull or
+start it. Home uses its local Docker daemon, with a read-only container root,
+an ephemeral `/tmp`, and a loopback listener. Image-declared persistent
+volumes and privileged host options are outside this stateless service
+contract. Docker Engine 28 or later is required for localhost publication
+isolation. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+
+The approved change ID identifies the container across lost replies. The
+runtime checks the exact image and owner labels before starting or reusing
+that container. Home verifies the registered readiness path through the
+shared outbound authority, then publishes the service in Resources with a
+config CAS. Use the pending review to check readiness until it is available.
+The running container's endpoint is retained in the receipt if a concurrent
+configuration edit prevents registration.
+
+Starting an image tag was rejected because tags can resolve to different
+content after approval. Publishing across all host interfaces was rejected
+because network sharing is its own resource operation. The settled record
+retains the container ID, loopback endpoint and registration revision.
+The settled mock-runtime route fixture measured 573 JSON bytes. Only the
+pending registration retains the candidate config.
 
 ## Verification and limits
 

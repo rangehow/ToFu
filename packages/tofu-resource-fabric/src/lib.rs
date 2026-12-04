@@ -37,6 +37,7 @@ pub mod joint_placement;
 pub mod migration;
 pub mod model_cutover;
 pub mod network;
+pub mod oci_service;
 pub mod path;
 pub mod placement;
 pub mod policy;

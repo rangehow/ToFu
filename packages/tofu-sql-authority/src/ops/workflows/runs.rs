@@ -3,7 +3,7 @@
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::orchestration_control_recovery::{self as recovery, ControlRecovery, ControlSourceHistory};
-use tofu_contracts::orchestration_human_gate::{self as human_gate, HumanGateDecision};
+use tofu_contracts::orchestration_human_gate::{self as human_gate, HumanGateDecision, HumanGateOpening};
 
 use super::goal::goal_event_append;
 use super::text_role;
@@ -89,12 +89,48 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
     let (user_id, tenant_id) = run_owner(payload)?;
     let completion = payload.get("completed_control_flow");
     let prepared = payload.get("native_text_role");
-    if prepared.is_some() && (completion.is_some() || payload.contains_key("definition")
-        || text_or_empty(payload, "created_by") == GOAL_RUN_CREATED_BY) {
+    let human = if let Some(gate) = payload.get(human_gate::OPEN_FIELD) {
+        if !tenant_id.is_empty()
+            || session.backend != "sqlite"
+            || completion.is_some()
+            || prepared.is_some()
+            || payload.contains_key("definition")
+            || matches!(
+                text_or_empty(payload, "created_by").as_str(),
+                "chat_goal_mode" | "goal_run"
+            )
+        {
+            return protocol("Invalid owner-scoped durable human gate opening");
+        }
+        let Ok(gate) = serde_json::from_value::<HumanGateOpening>(gate.clone()) else {
+            return protocol("Invalid durable human gate opening");
+        };
+        let input = text_or_empty(payload, "input");
+        let Some(request_id) = gate
+            .request_id(&run_id, &input, |bytes| {
+                format!("{:x}", Sha256::digest(bytes))
+            })
+            .map(ToOwned::to_owned)
+        else {
+            return protocol("Durable human request does not match its run");
+        };
+        Some((gate, request_id))
+    } else {
+        None
+    };
+    if prepared.is_some()
+        && (completion.is_some()
+            || payload.contains_key("definition")
+            || text_or_empty(payload, "created_by") == GOAL_RUN_CREATED_BY)
+    {
         return protocol("Invalid orchestration text role admission");
     }
-    let role = prepared.map(|value| text_role::prepare(value, &tenant_id, session.backend == "sqlite")).transpose()?;
-    let definition = if let Some(role) = &role {
+    let role = prepared
+        .map(|value| text_role::prepare(value, &tenant_id, session.backend == "sqlite"))
+        .transpose()?;
+    let definition = if let Some((gate, _)) = &human {
+        Some(&gate.definition)
+    } else if let Some(role) = &role {
         Some(role.definition)
     } else if let Some(completion) = completion {
         completion.get("definition").and_then(Value::as_object)
@@ -144,12 +180,29 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
             text_or_empty(payload, "name"),
             json_text(&Value::Object(definition.clone()))?,
             text_or_empty(payload, "input"),
-            "pending",
+            if human.is_some() { "paused" } else { "pending" },
             text_or_empty(payload, "created_by"),
             now,
             now,
         ],
     )?;
+    if let Some((human, request_id)) = human {
+        let mut boundary = Payload::from_iter([
+            ("run_id".into(), json!(run_id)),
+            ("user_id".into(), json!(user_id)),
+        ]);
+        for (index, event) in human.events.into_iter().enumerate() {
+            boundary.insert("sequence".into(), json!(index + 1));
+            boundary.insert("event".into(), event);
+            if !append_event(session, &boundary)? {
+                return fail(
+                    "database_conflict",
+                    "Durable human gate journal already exists",
+                );
+            }
+        }
+        return Ok(json!({"created":true,"paused_human_gate":true,"request_id":request_id}));
+    }
     if let Some(role) = role {
         let mut boundary = Payload::from_iter([
             ("run_id".into(), json!(run_id)),
@@ -159,7 +212,10 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
             boundary.insert("sequence".into(), json!(index + 1));
             boundary.insert("event".into(), event.clone());
             if !append_event(session, &boundary)? {
-                return fail("database_conflict", "The orchestration journal already contains the role opening");
+                return fail(
+                    "database_conflict",
+                    "The orchestration journal already contains the role opening",
+                );
             }
         }
         return text_role::stage(session, &run_id, user_id, now, &role);
@@ -178,7 +234,10 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
         boundary.insert("status".into(), json!("done"));
         boundary.insert("final".into(), json!(final_text));
         if run_update(session, &boundary)?["changed"] != true {
-            return fail("database_conflict", "completed control flow run did not settle");
+            return fail(
+                "database_conflict",
+                "completed control flow run did not settle",
+            );
         }
         return Ok(json!({"created": true, "completed_control_flow": true}));
     }

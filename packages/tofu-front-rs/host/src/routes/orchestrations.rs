@@ -13,8 +13,6 @@
 //! - `DELETE` `/api/v4/orchestrations/tasks/{run_id}`
 //!
 //! Dynamic fallthroughs to Python:
-//! - Any durable run in `status == "paused"` (runs `expire_wait` continuation
-//!   expiration CAS in Python).
 //! - Any run whose embedded `definition.nodes` lack `pos.{x,y}` (runs Sugiyama
 //!   layout repair in Python).
 //!
@@ -601,9 +599,6 @@ fn has_definition_layout(definition: &Map<String, Value>) -> bool {
 }
 
 fn run_needs_python_fallthrough(run: &Map<String, Value>) -> bool {
-    if run.get("status").and_then(Value::as_str) == Some("paused") {
-        return true;
-    }
     if let Some(def) = run.get("definition").and_then(Value::as_object) {
         if !has_definition_layout(def) {
             return true;
@@ -1786,7 +1781,7 @@ async fn resolve_durable_human_gate(
     use tofu_orchestration::engine_runtime::{
         execution_finish_plan, prepare_human_gate_continuation,
     };
-    use tofu_orchestration::journal::{fingerprint, format_identity, read_journal_segment};
+    use tofu_orchestration::journal::{fingerprint, read_journal_segment};
     use tofu_orchestration::lifecycle::classify_terminal_outcome;
     use tofu_orchestration::recovery_runtime::{
         build_human_request, parse_and_validate_resolve_args, plan_continuation_resolution,
@@ -1865,11 +1860,7 @@ async fn resolve_durable_human_gate(
     let Some(gate) = pause(opening) else {
         return unsupported();
     };
-    let Some(node_id) = flow.node["id"].as_str() else {
-        return unsupported();
-    };
-    let effect_key = format_identity("root", "human", node_id, 0, 1);
-    let digest = fingerprint(&json!([flow.node, flow.context]));
+    let (effect_key, digest) = flow.effect_identity();
     let now = crate::routes::now_millis() as f64 / 1000.0;
     let expected =
         build_human_request(run_id, &effect_key, &flow.node, &flow.context, &digest, now);

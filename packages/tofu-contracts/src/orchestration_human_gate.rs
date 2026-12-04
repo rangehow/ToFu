@@ -2,9 +2,71 @@
 
 use crate::orchestration_control_recovery::{original_control_history, ControlSourceHistory};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 pub const FIELD: &str = "native_human_gate_decision";
+pub const OPEN_FIELD: &str = "native_human_gate_open";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanGateOpening {
+    pub definition: Map<String, Value>,
+    pub events: [Value; 5],
+}
+
+impl HumanGateOpening {
+    pub fn request_id(
+        &self,
+        run_id: &str,
+        input: &str,
+        digest: impl Fn(&[u8]) -> String,
+    ) -> Option<&str> {
+        let request = pause(&self.events)?;
+        let id = request["request_id"].as_str()?;
+        let (source, effect) = id.strip_prefix("dg.")?.rsplit_once('.')?;
+        let node_id = request["node_id"].as_str()?;
+        let deadline = request["continuation"]["expires_at"].as_f64()?;
+        let gate = self
+            .definition
+            .get("nodes")?
+            .as_array()?
+            .iter()
+            .find(|node| {
+                node["id"] == node_id && node["type"] == "control" && node["kind"] == "human"
+            })?;
+        if source != run_id
+            || effect.len() != 32
+            || !effect.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || (request["mode"] == "approve" && deadline <= 0.0)
+            || (request["mode"] == "input" && deadline != 0.0)
+            || !request["continuation"]["context"].is_string()
+        {
+            return None;
+        }
+        // The write redactor may have changed values after the planner hashed
+        // them. A pause that could never match its own journal must not commit.
+        for (stored, mut value) in [
+            (
+                &self.events[0]["definition_hash"],
+                Value::Object(self.definition.clone()),
+            ),
+            (
+                &self.events[0]["input_hash"],
+                Value::String(input.to_owned()),
+            ),
+            (
+                &self.events[3]["input_hash"],
+                serde_json::json!([gate, request["continuation"]["context"]]),
+            ),
+        ] {
+            value.sort_all_objects();
+            if stored.as_str() != Some(digest(&serde_json::to_vec(&value).ok()?).as_str()) {
+                return None;
+            }
+        }
+        Some(id)
+    }
+}
 
 /// A run that has entered exactly one human effect and no other effects.
 pub fn pause(events: &[Value]) -> Option<&Value> {

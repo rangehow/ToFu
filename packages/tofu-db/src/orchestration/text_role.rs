@@ -9,12 +9,45 @@ use sha2::{Digest, Sha256};
 use std::io;
 
 pub(super) const FIELD: &str = "native_text_role";
-const CONTRACT: &str = "tofu.orchestration-text-role-job/v1";
-const TASK_KIND: &str = "orchestration-text-role";
+pub(crate) const CONTRACT: &str = "tofu.orchestration-text-role-job/v1";
+pub(crate) const TASK_KIND: &str = "orchestration-text-role";
 const TASK_PREFIX: &str = "orchestration-role:";
 
 pub(crate) fn is_task_id(task_id: &str) -> bool {
     task_id.starts_with(TASK_PREFIX)
+}
+
+pub(crate) fn run_id(task_id: &str) -> Option<&str> {
+    task_id
+        .strip_prefix(TASK_PREFIX)
+        .filter(|id| !id.is_empty())
+}
+
+pub(super) fn has_resident_work(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    run: &super::RunCore,
+) -> io::Result<bool> {
+    if !run.tenant_label.is_empty() {
+        return Ok(false);
+    }
+    let task_id = format!("{TASK_PREFIX}{}", run.id);
+    let Some(job) = worker_job::get(database, tx, &task_id, run.owner)? else {
+        return Ok(false);
+    };
+    let job: Value = serde_json::from_slice(&job)?;
+    if job["taskKind"] != TASK_KIND
+        || job["payload"]["contract"] != CONTRACT
+        || job["payload"]["runId"] != run.id
+        || !matches!(job["status"].as_str(), Some("queued" | "running"))
+    {
+        return Ok(false);
+    }
+    let binding = task_result::orchestration_role_metadata(database, tx, &task_id, run.owner)?;
+    Ok(binding.is_some_and(|metadata| {
+        metadata["orchestrationTextRole"]["runId"] == run.id
+            && metadata["orchestrationTextRole"]["nodeId"] == job["payload"]["nodeId"]
+    }))
 }
 
 pub(super) struct Plan<'a> {

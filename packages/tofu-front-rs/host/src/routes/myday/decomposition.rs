@@ -2,6 +2,7 @@
 
 use super::{cas_update_goal, get_goal_row, load_newest_dispatch_rows, GoalError};
 use crate::auth::AuthContext;
+use crate::routes::execution::SharedTaskExecutionPort;
 use crate::routes::http_client::{resolve_secret_plaintext, ResolvedProviderTarget};
 use crate::routes::llm_live::auxiliary_chat_text;
 use crate::routes::{
@@ -16,6 +17,8 @@ use std::sync::{Arc, Mutex};
 use tofu_business_domains::myday::{dispatch, goal_view, MyDayState};
 use tofu_knowledge_studio::daily_report::llm::extract_json;
 use tokio::sync::watch;
+
+mod codex;
 
 // The text dispatch contract's default maximum output allowance.
 const DISPATCH_CHAT_MAX_OUTPUT_TOKENS: u64 = 4096;
@@ -77,13 +80,15 @@ pub(super) async fn handle(
                 let active = routes.myday_decompositions.clone();
                 let store = routes.route_store().clone();
                 let config = routes.config_dir();
+                let execution = routes.task_execution().cloned();
                 tokio::spawn(async move {
                     // Join separately so a worker panic also releases this flight.
                     let worker_key = key.clone();
-                    let outcome =
-                        tokio::spawn(async move { run(&store, &config, &worker_key).await })
-                            .await
-                            .unwrap_or(Err(Failure::Model(StatusCode::INTERNAL_SERVER_ERROR)));
+                    let outcome = tokio::spawn(async move {
+                        run(&store, &config, &worker_key, execution).await
+                    })
+                    .await
+                    .unwrap_or(Err(Failure::Model(StatusCode::INTERNAL_SERVER_ERROR)));
                     let mut flights = active.0.lock().unwrap();
                     send.send_replace(Some(outcome));
                     flights.remove(&key);
@@ -126,6 +131,7 @@ async fn run(
     store: &RouteStore,
     config: &std::path::Path,
     (owner, tenant, goal_id): &Key,
+    execution: Option<SharedTaskExecutionPort>,
 ) -> Completion {
     let (goal, _) = get_goal_row(store, *owner, goal_id).await?;
     let mut workers = Value::Null;
@@ -145,16 +151,18 @@ async fn run(
         "myday_decompose_build_messages",
         &json!({"goal": goal, "workers": workers}),
     )?;
-    let (target, endpoint, outputs) = authorized_text_target(store, config, *owner, tenant).await?;
-    let content = auxiliary_chat_text(
-        &target,
-        &endpoint,
-        messages
-            .as_array()
-            .ok_or(Failure::Model(StatusCode::INTERNAL_SERVER_ERROR))?,
-        outputs,
-    )
-    .await
+    let messages = messages
+        .as_array()
+        .ok_or(Failure::Model(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let selection = authorized_text_target(store, config, *owner, tenant, execution.is_some()).await?;
+    let content = match selection {
+        TextTarget::Regular(target, endpoint, outputs) => {
+            auxiliary_chat_text(&target, &endpoint, messages, outputs).await
+        }
+        TextTarget::Codex(route) => {
+            route.complete(store, config, execution.as_ref(), messages).await
+        }
+    }
     .map_err(Failure::Model)?;
     let parsed = extract_json(&content, true).ok_or(Failure::Model(StatusCode::BAD_GATEWAY))?;
     let proposals = call("myday_decompose_parse_items", &json!({"data": parsed}))?;
@@ -189,12 +197,18 @@ fn call(operation: &str, payload: &Value) -> Result<Value, Failure> {
         .map_err(|_| Failure::Model(StatusCode::INTERNAL_SERVER_ERROR))
 }
 
+enum TextTarget {
+    Regular(ResolvedProviderTarget, String, u64),
+    Codex(codex::Route),
+}
+
 async fn authorized_text_target(
     store: &RouteStore,
     config: &std::path::Path,
     owner: i64,
     tenant: &str,
-) -> Result<(ResolvedProviderTarget, String, u64), Failure> {
+    resolver_present: bool,
+) -> Result<TextTarget, Failure> {
     use tofu_model_routing::domain::{NativeModelSelection, ProviderOfferingRef};
     use tofu_model_routing::native_route::{
         capability_routes_for_authority, native_route_finalize, native_route_prepare,
@@ -271,7 +285,7 @@ async fn authorized_text_target(
                 owner,
                 tenant,
                 revision,
-                false,
+                resolver_present,
                 None,
             ) else {
                 continue;
@@ -311,6 +325,17 @@ async fn authorized_text_target(
             let Some(endpoint) = private["endpoint"].as_str() else {
                 continue;
             };
+            if private["oauth"] == "codex" {
+                if candidate["subscription_account_id"]
+                    .as_str()
+                    .is_none_or(str::is_empty)
+                {
+                    continue;
+                }
+                return codex::Route::issue(&authority.document, &candidate, &binding, query, revision)
+                    .map(TextTarget::Codex)
+                    .ok_or(unavailable);
+            }
             if !endpoint.starts_with("https://") && info["local_inference"] != true {
                 continue;
             }
@@ -337,7 +362,7 @@ async fn authorized_text_target(
                 .map_or(DISPATCH_CHAT_MAX_OUTPUT_TOKENS, |limit| {
                     limit.min(DISPATCH_CHAT_MAX_OUTPUT_TOKENS)
                 });
-            return Ok((target, endpoint.to_owned(), outputs));
+            return Ok(TextTarget::Regular(target, endpoint.to_owned(), outputs));
         }
     }
     Err(if stopped {

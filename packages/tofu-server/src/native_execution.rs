@@ -78,6 +78,11 @@ impl NativeExecution {
     }
 
     fn compaction_transport(&self) -> Option<Arc<dyn StreamingTransportPort>> {
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(Arc::new(self.outbound_network()?.provider_transport(runtime, None)))
+    }
+
+    fn outbound_network(&self) -> Option<Arc<NativeNetworkBinding>> {
         let (storage, config_dir) = self.compaction_storage.as_ref()?;
         let runtime = tokio::runtime::Handle::try_current().ok()?;
         let mut binding = self.compaction_network.lock().ok()?;
@@ -89,7 +94,7 @@ impl NativeExecution {
                 None,
             ).ok();
         }
-        Some(Arc::new(binding.as_ref()?.provider_transport(runtime, None)))
+        binding.clone()
     }
 
     pub(crate) fn with_resident_control(mut self, path: PathBuf) -> Self {
@@ -626,6 +631,51 @@ impl NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn send_codex_text(
+        &self,
+        request: tofu_front_host::routes::execution::CodexTextRequest,
+    ) -> tofu_front_host::routes::execution::CodexTextFuture<'_> {
+        use tofu_front_host::routes::execution::{AUXILIARY_TIMEOUT_SECS, MAX_AUXILIARY_RESPONSE_BYTES};
+        use tofu_mcp::network::NetworkError;
+
+        Box::pin(async move {
+            let (storage, _) = self.compaction_storage.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            if u64::try_from(request.owner).ok() != Some(storage.owner_id()) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let client = self.outbound_network().ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+                .exact_client(Some("subscription".into()));
+            tokio::time::timeout(std::time::Duration::from_secs(AUXILIARY_TIMEOUT_SECS), async {
+                let mut response = client.send_authorized(
+                    &request.endpoint,
+                    || async {
+                        (request.authorize)().await.ok_or_else(|| {
+                            NetworkError::Authority("Codex account authorization changed".into())
+                        })
+                    },
+                    |client, headers| client.post(&request.endpoint).headers(headers).body(request.payload.clone()),
+                ).await.map_err(|error| match error {
+                    NetworkError::Authority(_) => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::BAD_GATEWAY,
+                })?;
+                match response.status().as_u16() {
+                    200..=299 => {}
+                    402 => return Err(StatusCode::PAYMENT_REQUIRED),
+                    429 => return Err(StatusCode::TOO_MANY_REQUESTS),
+                    _ => return Err(StatusCode::BAD_GATEWAY),
+                }
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_AUXILIARY_RESPONSE_BYTES {
+                        return Err(StatusCode::BAD_GATEWAY);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(bytes)
+            }).await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        })
+    }
+
     fn supports_durable_orchestration_role(&self, owner: i64) -> bool {
         self.supports_orchestration_jobs(owner, "orchestration-text-role", None)
     }

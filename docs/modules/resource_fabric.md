@@ -466,7 +466,7 @@ before user code, and a new Turn can start a fresh run after the input is fixed.
 and [Colab runtime file access](https://developers.google.com/colab/api/reference/mcp/tools_list/get_runtime)
 define the provider boundary.
 
-### Moving a Home-mounted workspace
+### Moving a registered workspace
 
 From chat, ask to move a registered workspace to a registered destination.
 `resource_change` drafts the move using `workspace_id`, the `alias` when the
@@ -510,7 +510,7 @@ Writing the destination tree in place was rejected because interruption could
 make a partially populated tree available under a switched binding. The
 persistent layout is one resource-change record per review, one zero-byte
 lease inode per migrated binding, and the files the operator chose to copy.
-The route fixture measured 845 JSON bytes for its settled move. The version
+The settled route fixtures measured 845 JSON bytes for Home and 982 for SSH. The version
 stores counts and one SHA-256 digest for the tree. Only an
 unsettled cutover keeps the exact candidate config. The process cleans up
 its staging directory on ordinary failures. A host terminated mid-copy may

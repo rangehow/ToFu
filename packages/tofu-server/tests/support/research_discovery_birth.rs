@@ -31,9 +31,21 @@ enum SurveyFixture {
     Reduce,
     ReduceMissingUsage,
     ReduceSettlementFault,
+    RemainingReduce,
+    RemainingReduceMissingUsage,
+    RemainingReduceSettlementFault,
 }
 
 impl SurveyFixture {
+    fn reduce(self) -> bool {
+        self.remaining_reduce()
+            || matches!(self, Self::Reduce | Self::ReduceMissingUsage | Self::ReduceSettlementFault)
+    }
+
+    fn remaining_reduce(self) -> bool {
+        matches!(self, Self::RemainingReduce | Self::RemainingReduceMissingUsage | Self::RemainingReduceSettlementFault)
+    }
+
     fn second_map(self) -> bool {
         matches!(self, Self::SecondMap | Self::SecondMapMissingUsage | Self::SecondMapSettlementFault)
     }
@@ -151,10 +163,38 @@ fn sqlite_survey_rolls_back_a_partial_reduce_settlement() {
     verify(true, Some(SurveyFixture::ReduceSettlementFault));
 }
 
+#[test]
+fn sqlite_survey_continues_to_the_next_reduction_group() {
+    verify(true, Some(SurveyFixture::RemainingReduce));
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_survey_continues_to_the_next_reduction_group() {
+    verify(false, Some(SurveyFixture::RemainingReduce));
+}
+
+#[test]
+fn sqlite_survey_holds_unconfirmed_usage_from_a_remaining_group() {
+    verify(true, Some(SurveyFixture::RemainingReduceMissingUsage));
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_survey_holds_unconfirmed_usage_from_a_remaining_group() {
+    verify(false, Some(SurveyFixture::RemainingReduceMissingUsage));
+}
+
+#[test]
+fn sqlite_survey_rolls_back_a_remaining_group_settlement() {
+    verify(true, Some(SurveyFixture::RemainingReduceSettlementFault));
+}
+
 fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
-    let reduce = matches!(survey, Some(SurveyFixture::Reduce | SurveyFixture::ReduceMissingUsage | SurveyFixture::ReduceSettlementFault));
+    let reduce = survey.is_some_and(SurveyFixture::reduce);
+    let remaining_reduce = survey.is_some_and(SurveyFixture::remaining_reduce);
     let second_map = survey.is_some_and(SurveyFixture::second_map);
-        let seeds: Vec<String> = if reduce {
+    let seeds: Vec<String> = if reduce {
         (1..=151).map(|index| format!("2210.{index:05}")).collect()
     } else if second_map {
         (1..=26).map(|index| format!("2210.{index:05}")).collect()
@@ -299,7 +339,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
     let synthesize = survey.is_some_and(SurveyFixture::synthesis);
     let map_calls = if reduce {7} else if second_map {2} else {usize::from(survey.is_some())};
     let mock = thread::spawn(move || {
-        for call_index in 0..(2 + map_calls + usize::from(synthesize || reduce)) {
+        for call_index in 0..(2 + map_calls + usize::from(synthesize || reduce) + usize::from(remaining_reduce)) {
             let (socket, _) = listener.accept().unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(10)))
@@ -347,7 +387,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 data
             } else {
                 wait_for_followup_intent.recv_timeout(Duration::from_secs(20)).unwrap();
-                                let result = if reduce {
+                let result = if reduce {
                     json!({"summary":"Combined methods","support":"Grouped support","counterevidence":"Grouped contrary evidence"})
                 } else if second_map {
                     json!({"summary":"Compared the final saved method","support":"Last source",
@@ -358,7 +398,9 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 };
                 let mut data = json!({"choices":[{"index":0,"delta":{"content":result.to_string()},
                     "finish_reason":"stop"}]});
-                if !matches!(survey, Some(SurveyFixture::SynthesisMissingUsage | SurveyFixture::SecondMapMissingUsage | SurveyFixture::ReduceMissingUsage)) {
+                let missing_final_group = call_index == 3 + map_calls
+                    && matches!(survey, Some(SurveyFixture::RemainingReduceMissingUsage));
+                if !missing_final_group && !matches!(survey, Some(SurveyFixture::SynthesisMissingUsage | SurveyFixture::SecondMapMissingUsage | SurveyFixture::ReduceMissingUsage)) {
                     data["usage"] = json!({"prompt_tokens":70,"completion_tokens":24,"total_tokens":94});
                 }
                 data
@@ -625,7 +667,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 );
         }
             release_followup.send(()).unwrap();
-            let settled = matches!(survey, SurveyFixture::Reduce);
+            let settled = matches!(survey, SurveyFixture::Reduce) || remaining_reduce;
             wait_survey_fixture_job(&query, &format!("research-survey-reduce:1:{task}"),
                 if settled {"succeeded"} else {"failed"}, &log);
             let current = query("record.get", json!({"namespace":"research.runs.v1","key":key}));
@@ -749,6 +791,72 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             (settled, actual)
         } else {
             (completed, rows)
+        };
+        let (settled, retained_rows) = if remaining_reduce {
+            assert!(settled);
+            let first_group = retained_rows;
+            let first_rows = first_group.as_array().unwrap();
+            assert_eq!(first_rows.len(), 16);
+            let resumed = request_with_body(server.address, "POST", &route, None, "{}");
+            assert!(resumed.starts_with("HTTP/1.1 202 ") && resumed.contains("survey_reduce"), "{resumed}");
+            let call = captured.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert_eq!(call["model"], "fixture");
+            assert_eq!(call["stream_options"]["include_usage"], true);
+            assert!(call["messages"][0]["content"].as_str().unwrap().contains("Phase: reduce"));
+            let payload: Value = serde_json::from_str(call["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let summaries = payload["summaries"].as_array().unwrap();
+            assert_eq!(summaries.len(), 3);
+            let ids = summaries.iter().flat_map(|summary| summary["paper_ids"].as_array().unwrap())
+                .map(|id| id.as_str().unwrap()).collect::<Vec<_>>();
+            assert_eq!(ids, seeds[100..]);
+            let reserved = journal_rows();
+            let entries = reserved.as_array().unwrap();
+            assert_eq!(entries.len(), 17);
+            assert_eq!(&entries[..16], first_rows);
+            assert_eq!(reserved[16]["value"]["attempt_ordinal"], 9);
+            assert_eq!(reserved[16]["value"]["phase"], "dispatch_intent");
+            assert_eq!(reserved[16]["value"]["producer_id"], first_group[0]["value"]["producer_id"]);
+            assert_eq!(reserved[16]["value"]["account_observed_tokens"], 1_340);
+            let duplicate = request_with_body(server.address, "POST", &route, None, "{}");
+            assert!(duplicate.starts_with("HTTP/1.1 202 ") && duplicate.contains("\"deduped\":true"), "{duplicate}");
+            if matches!(survey, SurveyFixture::RemainingReduceSettlementFault) {
+                sql.as_ref().unwrap().execute_fixture_sql(
+                    "CREATE TRIGGER fail_remaining_survey_reduce_settlement BEFORE UPDATE ON storage_records
+                    WHEN NEW.namespace='research.runs.v1'
+                    BEGIN SELECT RAISE(ABORT, 'forced remaining reduce settlement failure'); END",
+                );
+            }
+            release_followup.send(()).unwrap();
+            let settled = matches!(survey, SurveyFixture::RemainingReduce);
+            wait_survey_fixture_job(&query, &format!("research-survey-reduce-group:1:{task}:2"),
+                if settled {"succeeded"} else {"failed"}, &log);
+            let current = query("record.get", json!({"namespace":"research.runs.v1","key":key}));
+            assert_eq!(current["version"], if settled {20} else {19});
+            let checkpoint = &current["value"]["checkpoint"];
+            assert!(checkpoint["stages"]["survey"].is_null());
+            assert!(checkpoint["survey_synthesis_v1"].is_null());
+            assert_eq!(checkpoint["survey_reduce_v1"]["settlement"]["response"]["reduce_summary"]["paper_ids"], json!(seeds[..100]));
+            let reduction = &checkpoint["survey_reduce_groups_v1"][0];
+            assert_eq!(reduction["intent"]["paper_ids"], json!(seeds[100..]));
+            let actual = journal_rows();
+            if settled {
+                let reduced = &reduction["settlement"]["response"]["reduce_summary"];
+                assert_eq!(reduced["paper_ids"], json!(seeds[100..]));
+                assert_eq!(reduced["counterevidence"], "Grouped contrary evidence");
+                let result = actual.as_array().unwrap();
+                assert_eq!(result.len(), 18);
+                assert_eq!(&result[..17], entries);
+                assert_eq!(actual[17]["value"]["reported_tokens"], 94);
+                assert_eq!(actual[17]["value"]["account_observed_tokens"], 1_434);
+                let replay = request_with_body(server.address, "POST", &route, None, "{}");
+                assert!(replay.starts_with("HTTP/1.1 200 ") && replay.contains("\"survey_reduce\":\"recorded\""), "{replay}");
+            } else {
+                assert!(reduction["settlement"].is_null());
+                assert_eq!(actual, reserved);
+            }
+            (settled, actual)
+        } else {
+            (settled, retained_rows)
         };
         resident.child.kill().unwrap();
         resident.child.wait().unwrap();

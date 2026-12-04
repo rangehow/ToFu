@@ -43,7 +43,7 @@ pub(super) async fn submit(
         .expect("validated operation");
     let regenerate = operation == "regenerate";
     if !regenerate && !parsed.get("resumeAnchor").is_some_and(Value::is_object) {
-        return bad_request("Continue requires the advertised resumeAnchor");
+        return bad_request("Resume requires the advertised resumeAnchor");
     }
     let Some(command) = normalized["commandId"]
         .as_str()
@@ -68,7 +68,7 @@ pub(super) async fn submit(
             .and_then(Value::as_array)
             .is_some_and(|ids| !ids.is_empty())
     {
-        return bad_request("Continue preserves later Turns");
+        return bad_request("Resume preserves later Turns");
     }
     let review_revision = config
         .get("discardLaterTurnsReviewRevision")
@@ -88,7 +88,7 @@ pub(super) async fn submit(
                     context.is_null() || context.get("snapshot").is_some_and(Value::is_object)
                 })
             {
-                return bad_request("Continue accepts only a contextSnapshot refresh");
+                return bad_request("Resume accepts only a contextSnapshot refresh");
             }
             let Some(revision) = parsed
                 .get("expectedInputProjectionRevision")

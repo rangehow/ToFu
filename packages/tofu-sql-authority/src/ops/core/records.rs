@@ -1252,7 +1252,7 @@ fn commit_cache_settings(
 
 pub fn task_results_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if map_get(payload, "key").as_str().is_some_and(crate::ops::workflows::text_role::is_task_id) {
-        return protocol("Orchestration role checkpoints require the workflow authority");
+        return checkpoint_orchestration_role(session, payload);
     }
     checkpoint_with_event(session, payload, false)
 }
@@ -1266,7 +1266,7 @@ fn checkpoint_with_event(session: &Session<'_>, payload: &Payload, role_birth: b
         if role_birth {
             return protocol("Orchestration role admission requires a start event");
         }
-        return checkpoint_task_result(session, payload);
+        return checkpoint_task_result(session, payload, false);
     };
     let key = required_text_512(payload, "key")?;
     let Some(version) = expected_version(payload)? else {
@@ -1290,14 +1290,14 @@ fn checkpoint_with_event(session: &Session<'_>, payload: &Payload, role_birth: b
     if role_birth && (expected != "start" || !crate::ops::workflows::text_role::is_task_id(&key)) {
         return protocol("Orchestration role admission requires its initial checkpoint");
     }
-    let checkpoint = checkpoint_task_result(session, payload)?;
+    let checkpoint = checkpoint_task_result(session, payload, false)?;
     if checkpoint["owned"] == true {
         let append = json!({
             "task_id":key, "user_id":value["user_id"], "sequence":event["seq"], "event":event
         });
         let append = append.as_object().expect("appended event");
         let result = if role_birth {
-            super::events::stage_orchestration_role_start(session, append)?
+            super::events::append_orchestration_role_event(session, append)?
         } else {
             super::events::event_append(session, append)?
         };
@@ -1311,7 +1311,55 @@ fn checkpoint_with_event(session: &Session<'_>, payload: &Payload, role_birth: b
     Ok(checkpoint)
 }
 
-fn checkpoint_task_result(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+fn checkpoint_orchestration_role(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use crate::ops::workflows::text_role::checkpoint_for_claim;
+
+    let key = required_text_512(payload, "key")?;
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    let value = map_get(payload, "value");
+    let status = value["status"].as_str().unwrap_or_default();
+    let event = map_get(payload, "headless_event");
+    if !matches!(status, "done" | "error" | "aborted")
+        || map_get(payload, "_nativeRoleCheckpoint") != true
+        || map_get(payload, "guard_contract") != TASK_RESULT_CHECKPOINT_GUARD_CONTRACT
+        || payload.contains_key("tool_effect_intent")
+        || payload.contains_key("cache_settings_contract")
+        || map_get(payload, "require_parent") == true
+        || value["user_id"] != owner
+        || value["task_id"] != key
+        || value["conv_id"] != ""
+        || event["taskId"] != key
+        || event["type"] != status
+        || event["content"] != value["content"]
+        || event["seq"].as_u64().is_none_or(|seq| seq < 2)
+    {
+        return protocol("Invalid orchestration role terminal checkpoint");
+    }
+    let accepted = checkpoint_for_claim(
+        session, &key, owner, map_get(payload, "worker_claim"), status == "aborted",
+    )?;
+    if accepted["status"] != "running"
+        || expected_version(payload)? != accepted["version"].as_i64()
+        || accepted["metadata"]["model"] != value["metadata"]["model"]
+        || accepted["metadata"]["orchestrationTextRole"] != value["metadata"]["orchestrationTextRole"]
+    {
+        return fail("database_conflict", "Orchestration role checkpoint no longer matches its accepted state");
+    }
+    let result = checkpoint_task_result(session, payload, true)?;
+    if result["owned"] != true {
+        return fail("database_conflict", "The orchestration role terminal was not accepted");
+    }
+    let replay = json!({"task_id":key,"user_id":owner,"sequence":event["seq"],"event":event});
+    let appended = super::events::append_orchestration_role_event(
+        session, replay.as_object().expect("role replay event"),
+    )?;
+    if appended["inserted"] != true {
+        return fail("database_conflict", "The orchestration role terminal event already exists");
+    }
+    Ok(result)
+}
+
+fn checkpoint_task_result(session: &Session<'_>, payload: &Payload, role_fenced: bool) -> OpResult<Value> {
     let key = required_text_512(payload, "key")?;
     let Some(value @ Value::Object(_)) = payload.get("value") else {
         return protocol("Invalid task result checkpoint");
@@ -1425,7 +1473,7 @@ fn checkpoint_task_result(session: &Session<'_>, payload: &Payload) -> OpResult<
         return protocol("Tool admission requires a durable worker descendant");
     }
     let worker_claim = payload.get("worker_claim").unwrap_or(&Value::Null);
-    if worker_root.is_some() || !worker_claim.is_null() {
+    if !role_fenced && (worker_root.is_some() || !worker_claim.is_null()) {
         let new_effect = match &worker_root {
             Some(root) if *root != key => starts_new_tool_effect(session, &key, &checkpoint_value, tool_effect_intent)?,
             _ => false,

@@ -364,6 +364,7 @@ function renderSshForm(
   store: DevicesStore,
   state: FabricPanelState,
   rerender: () => void,
+  review?: (id: string) => void,
 ): HTMLElement {
   const form = document.createElement('form');
   form.className = 'ui-card ui-stack devices-fabric__ssh-form';
@@ -390,7 +391,7 @@ function renderSshForm(
 
   const actions = el('div', 'ui-row ui-row--wrap');
   const save = createButton({
-    label: t('devicesPage.fabric.sshSave'),
+    label: t(fabric.change_drafts && review ? 'devicesPage.change.review' : 'devicesPage.fabric.sshSave'),
     variant: 'primary',
     size: 'sm',
     type: 'submit',
@@ -407,7 +408,7 @@ function renderSshForm(
 
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    if (!store.client.saveFabricConfig) return;
+    if (!store.client.saveFabricConfig && !(fabric.change_drafts && store.client.createResourceChange && review)) return;
     const host = (hostField.control as HTMLInputElement).value.trim();
     const user = (userField.control as HTMLInputElement).value.trim();
     const port = Number((portField.control as HTMLInputElement).value.trim() || '22');
@@ -426,6 +427,18 @@ function renderSshForm(
     state.busyAction = 'save-ssh';
     save.disabled = true;
     try {
+      if (fabric.change_drafts && store.client.createResourceChange && review) {
+        const draft = await store.client.createResourceChange({
+          operation: 'register_ssh', host, user, port, host_key_sha256: hostKey,
+          known_hosts: knownHosts === '~/.ssh/known_hosts' ? undefined : knownHosts,
+          workspace_root: rootPath || undefined,
+        });
+        state.sshFormOpen = false;
+        rerender();
+        review(draft.id);
+        return;
+      }
+      if (!store.client.saveFabricConfig) return;
       const next = structuredClone(fabric.config);
       next.ssh_hosts.push({
         node_id: nodeId,
@@ -468,6 +481,7 @@ export function renderFabricPanel(
   store: DevicesStore,
   state: FabricPanelState,
   rerender: () => void,
+  review?: (id: string) => void,
 ): HTMLElement | null {
   if (!fabric.available || !fabric.resource_center) return null;
   const center = fabric.resource_center;
@@ -508,7 +522,7 @@ export function renderFabricPanel(
   section.append(metrics);
 
   if (state.sshFormOpen) {
-    section.append(renderSshForm(fabric, store, state, rerender));
+    section.append(renderSshForm(fabric, store, state, rerender, review));
   }
 
   const tabBar = el('div', 'devices-fabric__tabs ui-row ui-row--wrap');

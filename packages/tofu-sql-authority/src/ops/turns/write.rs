@@ -1364,24 +1364,26 @@ pub(super) fn attempt_resume_anchor(public: &Value, operation: &str, requested_a
     Ok(anchor)
 }
 
-fn attended_continue_checkpoint(
+fn attended_recovery_checkpoint(
     session: &Session<'_>,
     turn: &Row,
     public: &Value,
-    anchor: &Obj,
+    anchor: &mut Obj,
     source_id: &Value,
     source: Option<&Row>,
     principal: &Value,
+    rewind: bool,
 ) -> OpResult<String> {
-    let unavailable = || fail("database_conflict", "The interrupted Turn has no eligible checkpoint for Continue");
+    let unavailable = || fail("database_conflict", "The interrupted Turn has no eligible checkpoint for the requested resume");
+    let anchor_type = if rewind { "tool_checkpoint" } else { "replay_only" };
     let (Some(source_id), Some(source)) = (source_id.as_str(), source) else {
         return unavailable();
     };
     let task_id = format!("conversation-attempt:{source_id}");
     if turn.text("status") != "interrupted" || source.text("status") != "interrupted"
         || source.text("task_id") != task_id || source.text("operation") != "generate"
-        || !(anchor.is_empty() || get(anchor, "type") == "replay_only")
-        || truthy(&public["projection"]["content"])
+        || !(anchor.is_empty() || get(anchor, "type") == anchor_type)
+        || truthy(&public["projection"]["content"]) != rewind
         || public["projection"]["usageComplete"] == false
         || truthy(&public["settlement"]["error"]["unknownEffects"])
         || truthy(&public["projection"]["error"]["unknownEffects"])
@@ -1417,6 +1419,29 @@ fn attended_continue_checkpoint(
         || !archive["msgsAfter"].as_u64().is_some_and(|count| count > 0)
     {
         return unavailable();
+    }
+    if rewind {
+        let Some(rounds) = public["projection"]["toolRounds"].as_array() else { return unavailable() };
+        let count = rounds.len();
+        if count == 0 || receipt["resumeWitness"]["toolRoundCount"] != count
+            || rounds.iter().any(|round| {
+                !round["toolCallId"].as_str().is_some_and(|id| !id.is_empty())
+                    || !round["toolName"].as_str().is_some_and(|name| !name.is_empty())
+                    || !round["toolContent"].is_string()
+                    || !matches!(round["status"].as_str(), Some("done" | "completed" | "error"))
+            })
+        {
+            return unavailable();
+        }
+        let canonical = json!({
+            "type":"tool_checkpoint","keptToolRounds":count,"replayableToolRounds":count,
+            "retainedToolRoundPositions":(0..count).collect::<Vec<_>>(),
+            "content":"","thinking":"","segments":[],
+        });
+        if !anchor.is_empty() && Value::Object(anchor.clone()) != canonical {
+            return unavailable();
+        }
+        *anchor = as_obj(&canonical);
     }
     Ok(archive_id)
 }
@@ -1547,7 +1572,7 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     let attended_admission = if let Some(principal) = dispatch_principal {
         let identity = &raw_config["_conversationExecutionIdentity"];
         let regenerate = operation == "regenerate";
-        if !matches!(operation.as_str(), "regenerate" | "continue") || dispatch_mode != "conversation_executor"
+        if !matches!(operation.as_str(), "regenerate" | "continue" | "checkpoint_resume") || dispatch_mode != "conversation_executor"
             || (regenerate && (get(payload, "target_actor") != "assistant" || get(payload, "target_kind") != "reply"))
             || (!regenerate && (!get(payload, "resume_anchor").is_object()
                 || acknowledged.as_ref().is_some_and(|ids| !ids.is_empty())))
@@ -1647,7 +1672,7 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         {
             return fail("turn_lane_advanced", "The attempt command belongs to another Turn operation");
         }
-        let deleted: Vec<Value> = if dispatch_principal.is_some() && operation == "continue" {
+        let deleted: Vec<Value> = if dispatch_principal.is_some() && operation != "regenerate" {
             Vec::new()
         } else {
             session
@@ -1730,9 +1755,10 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     }
     let public_revision = public["projectionRevision"].as_i64().unwrap_or(0);
     let (current_id, current) = attempt_source(session, &turn, &public, expected_revision)?;
-    let anchor = attempt_resume_anchor(&public, &operation, get(payload, "resume_anchor"))?;
-    let checkpoint = if let Some(principal) = dispatch_principal.filter(|_| operation == "continue") {
-        Some(attended_continue_checkpoint(session, &turn, &public, &anchor, &current_id, current.as_ref(), principal)?)
+    let mut anchor = attempt_resume_anchor(&public, &operation, get(payload, "resume_anchor"))?;
+    let checkpoint = if let Some(principal) = dispatch_principal.filter(|_| operation != "regenerate") {
+        Some(attended_recovery_checkpoint(session, &turn, &public, &mut anchor, &current_id,
+            current.as_ref(), principal, operation == "checkpoint_resume")?)
     } else {
         None
     };
@@ -1965,8 +1991,14 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         );
     }
     accepted_config.shift_remove("_attendedCheckpointContinue");
+    accepted_config.shift_remove("_attendedCheckpointRewind");
     if let Some(archive_id) = checkpoint {
-        accepted_config.insert("_attendedCheckpointContinue".into(), Value::Bool(true));
+        let marker = if operation == "checkpoint_resume" {
+            "_attendedCheckpointRewind"
+        } else {
+            "_attendedCheckpointContinue"
+        };
+        accepted_config.insert(marker.into(), Value::Bool(true));
         accepted_config.shift_remove("checkpointArchiveId");
         accepted_config.insert("_checkpointArchiveId".into(), json!(archive_id));
     }

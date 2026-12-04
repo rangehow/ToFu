@@ -1,8 +1,17 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import editionMarkup from '../../settings-panels/edition.html?raw';
 import type { LicensingStatusResponse } from '../../api/endpoint-registry/licensing';
 import { createEditionPanelController } from './edition';
+import { setLanguage, t } from '../../i18n';
+import english from '../../i18n/generated/en.generated.json';
+
+function choose(id: string, value: string): HTMLSelectElement {
+  const select = document.getElementById(id) as HTMLSelectElement;
+  select.value = value;
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+  return select;
+}
 
 function sampleStatus(tier: 'community' | 'pro', hasStored = false): LicensingStatusResponse {
   return {
@@ -18,6 +27,14 @@ function sampleStatus(tier: 'community' | 'pro', hasStored = false): LicensingSt
     max_devices: tier === 'pro' ? 5 : 1,
     has_stored_license: hasStored,
     trusted_keys_configured: 1,
+    plans: [
+      { tier: 'community', priceUsdMonthly: 0, priceUsdYearly: 0, priceCnyMonthly: 0,
+        priceCnyYearly: 0, maxDevices: 1, seats: 1, recommended: false },
+      { tier: 'pro', priceUsdMonthly: 31, priceUsdYearly: 215, priceCnyMonthly: 139,
+        priceCnyYearly: 930, maxDevices: 5, seats: 1, recommended: true },
+      { tier: 'lab', priceUsdMonthly: null, priceUsdYearly: 3000, priceCnyMonthly: null,
+        priceCnyYearly: 20000, maxDevices: null, seats: 25, recommended: false },
+    ],
     features: {
       paper_studio_clean_export:
         tier === 'pro'
@@ -37,6 +54,11 @@ function sampleStatus(tier: 'community' | 'pro', hasStored = false): LicensingSt
 }
 
 describe('settings/edition controller', () => {
+  beforeAll(async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => english })));
+    try { await setLanguage('en'); } finally { vi.unstubAllGlobals(); }
+  });
+
   beforeEach(() => {
     document.body.innerHTML = editionMarkup;
   });
@@ -51,11 +73,13 @@ describe('settings/edition controller', () => {
     expect(status).toHaveBeenCalledTimes(1);
     expect(document.getElementById('edHeroCard')?.dataset.tier).toBe('community');
     expect(document.querySelectorAll('.ed-plan-card').length).toBe(3);
-    expect(document.querySelectorAll('.ed-feature-row').length).toBe(10);
+    expect(document.querySelectorAll('.ed-feature-row').length).toBe(2);
+    expect(document.querySelector('.ed-fold[open]')).toBeNull();
 
     // Switch currency to USD
-    document.querySelector<HTMLButtonElement>('[data-currency="usd"]')?.click();
-    expect(document.querySelector('.ed-plan-card[data-tier="pro"] .ed-plan-price')?.textContent).toBe('$29');
+    choose('edCurrencyToggle', 'usd');
+    expect(document.querySelector('.ed-plan-card[data-tier="pro"] .ed-plan-price')?.textContent).toBe('$31');
+    expect(document.querySelector('.ed-plan-card[data-tier="pro"] .ed-plan-price-block')?.textContent).toContain('$215');
 
     // Paste token and activate
     const input = document.getElementById('edTokenInput') as HTMLTextAreaElement;
@@ -74,6 +98,35 @@ describe('settings/edition controller', () => {
     expect(document.getElementById('edHeroCard')?.dataset.tier).toBe('community');
 
     ctrl.destroy();
+  });
+
+  it('leaves edition and prices unknown when the licensing status read fails', async () => {
+    const controller = createEditionPanelController({
+      status: vi.fn().mockRejectedValue(new Error('503')),
+      activate: vi.fn(),
+      deactivate: vi.fn(),
+    }, document);
+    await controller.refresh();
+    expect(document.getElementById('edHeroCard')?.dataset.tier).toBeUndefined();
+    expect(document.getElementById('edOverviewFeedback')?.textContent).toBe(t('settings.editionStatusUnavailable'));
+    expect(document.querySelectorAll('.ed-plan-card')).toHaveLength(0);
+    expect(document.querySelectorAll('.ed-device-row, .ed-receipt-row')).toHaveLength(0);
+    controller.destroy();
+  });
+
+  it('refreshes the reopened panel through its current controller', async () => {
+    const first = vi.fn(async () => sampleStatus('community'));
+    const second = vi.fn(async () => sampleStatus('pro', true));
+    const shared = { activate: vi.fn(), deactivate: vi.fn() };
+    const before = createEditionPanelController({ ...shared, status: first }, document);
+    await before.refresh();
+    before.destroy();
+    const after = createEditionPanelController({ ...shared, status: second }, document);
+    await after.refresh();
+    document.querySelector<HTMLButtonElement>('#edHeroActions button')?.click();
+    await vi.waitFor(() => expect(second).toHaveBeenCalledTimes(2));
+    expect(first).toHaveBeenCalledTimes(1);
+    after.destroy();
   });
 
   it('renders deliverable ledger, enrolls/revokes workstation seats, and updates Lab quote', async () => {
@@ -183,10 +236,10 @@ describe('settings/edition controller', () => {
     await vi.waitFor(() => expect(revokeDevice).toHaveBeenCalledWith('ws_mac_01'));
 
     // Lab quote updates dynamically when selecting 50 seats + 3 years (-15%)
-    document.querySelector<HTMLButtonElement>('[data-currency="usd"]')?.click();
-    document.querySelector<HTMLButtonElement>('[data-quote-seats="50"]')?.click();
-    document.querySelector<HTMLButtonElement>('[data-quote-years="3"]')?.click();
-    expect(document.querySelector('.ed-quote-total')?.textContent).toContain('$');
+    choose('edCurrencyToggle', 'usd');
+    choose('edQuoteSeats', '50');
+    choose('edQuoteYears', '3');
+    expect(document.querySelector('.ed-quote-total')?.textContent).toBe('$13,324');
 
     // Copy certificate calls Rust endpoint
     document.querySelector<HTMLButtonElement>('[data-edition-copy-cert]')?.click();

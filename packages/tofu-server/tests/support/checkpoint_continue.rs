@@ -69,7 +69,18 @@ fn post(server: &RunningServer, path: &str, body: &Value, status: u16) -> Value 
 
 #[test]
 fn ordinary_browser_continue_uses_the_owned_checkpoints_paid_receipts() {
-    let root = scratch("browser-checkpoint-continue");
+    verify_attended_resume("continue");
+}
+
+#[test]
+fn ordinary_browser_checkpoint_resume_rewinds_the_paid_draft_in_place() {
+    verify_attended_resume("checkpoint_resume");
+}
+
+fn verify_attended_resume(operation: &str) {
+    let rewind = operation == "checkpoint_resume";
+    let root = scratch(operation);
+    let draft = "Discard this paid but unpublished final draft";
     let authority = authority_with_database(Some(Arc::new(Mutex::new(
         AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
     ))));
@@ -165,17 +176,19 @@ fn ordinary_browser_continue_uses_the_owned_checkpoints_paid_receipts() {
             .record_events(&[
                 events.emit("round_start", json!({"roundNum":1})).unwrap(),
                 events.emit("round_usage", paid).unwrap(),
-                events
-                    .emit(
-                        "tool_complete",
-                        json!({"roundNum":1,"toolCallId":"retained",
-                "toolName":"read_file","toolContent":results}),
-                    )
-                    .unwrap(),
-                events
-                    .emit("round_end", json!({"roundNum":1,"reason":"tool_calls"}))
-                    .unwrap(),
             ])
+            .unwrap();
+        let mut effect = json!({"type":"tool_effect","roundNum":1,"toolCallId":"retained","toolName":"read_file",
+            "executionEffect":{"operationId":"fixture-read","state":"entered",
+                "recovery":"reconcile","scope":"attempt"}});
+        durable.commit_tool_intent(&effect).unwrap();
+        effect["executionEffect"]["state"] = json!("returned");
+        effect["toolContent"] = json!(results);
+        durable.commit_tool_settlement(&effect).unwrap();
+        durable
+            .record_events(&[events
+                .emit("round_end", json!({"roundNum":1,"reason":"tool_calls"}))
+                .unwrap()])
             .unwrap();
         let messages = [
             ModelMessage::text(Role::User, "Use the saved result"),
@@ -206,18 +219,45 @@ fn ordinary_browser_continue_uses_the_owned_checkpoints_paid_receipts() {
         )
         .unwrap();
         durable.save_checkpoint(&checkpoint).unwrap();
-        if unreceipted {
-            durable
-                .record_events(&[events.emit("round_start", json!({"roundNum":2})).unwrap()])
-                .unwrap();
+        if rewind || unreceipted {
+            let mut after_checkpoint =
+                vec![events.emit("round_start", json!({"roundNum":2})).unwrap()];
+            if rewind {
+                after_checkpoint.push(events.emit("delta", json!({"content":draft})).unwrap());
+            }
+            if !unreceipted {
+                let paid = TurnUsageTotals::default().record_round(
+                    2,
+                    "gpt-4.1",
+                    "R2",
+                    &json!({"prompt_tokens":20,"completion_tokens":4}),
+                );
+                after_checkpoint.push(events.emit("round_usage", paid).unwrap());
+                after_checkpoint.push(
+                    events
+                        .emit("round_end", json!({"roundNum":2,"reason":"complete"}))
+                        .unwrap(),
+                );
+            }
+            durable.record_events(&after_checkpoint).unwrap();
         }
+        let next_sequence = durable
+            .read_task_events(0, 20)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["sequence"]
+            .as_u64()
+            .unwrap()
+            + 1;
         let head = durable.read_turn().unwrap();
         retire_attempt_interrupted(
             &client,
             &identity,
             head["projectionRevision"].as_u64().unwrap(),
             head["projection"].as_object().unwrap().clone(),
-            if unreceipted { 6 } else { 5 },
+            next_sequence,
             "server_restart",
             now(),
             Some(&claim),
@@ -238,7 +278,7 @@ fn ordinary_browser_continue_uses_the_owned_checkpoints_paid_receipts() {
         let later = json!({"user_id":1,"conversation_id":conversation,"command_id":format!("note-{conversation}"),
             "turn_id":format!("note-{conversation}"),"actor":"assistant","kind":"reply",
             "projection":{"content":"Keep this later Turn"}});
-        client
+        let retained_note = client
             .command(
                 "turn.append_settled",
                 later.as_object(),
@@ -246,24 +286,44 @@ fn ordinary_browser_continue_uses_the_owned_checkpoints_paid_receipts() {
                 None,
             )
             .unwrap();
+        if rewind {
+            let branch = client.command("turn.branch.create", Some(json!({
+                "conversation_id":conversation,"user_id":1,"parent_turn_id":format!("note-{conversation}"),
+                "expected_projection_revision":retained_note["turn"]["projectionRevision"],
+                "title":"Retain this saved branch",
+            }).as_object().unwrap()), Some(&format!("branch-{conversation}")), None).unwrap();
+            assert_eq!(branch["lane"]["title"], "Retain this saved branch");
+        }
         (turn.to_owned(), attempt.to_owned())
     };
     let enqueue = |conversation: &str, turn: &str, old_attempt: &str| {
         let route = format!("/api/v4/conversations/{conversation}/turns/{turn}/attempts");
         let before = read_turn_record(&client, 1, conversation, turn).unwrap();
-        let mut body = json!({"commandId":format!("resume-{conversation}"),"operation":"continue",
+        let mut body = json!({"commandId":format!("resume-{conversation}"),"operation":operation,
             "expectedProjectionRevision":before["projectionRevision"],
             "resumeAnchor":{"bogus":true},"config":{"model":"gpt-4.1","checkpointArchiveId":"unowned"}});
         post(&server, &route, &body, 409);
         body["resumeAnchor"] = json!({});
+        if rewind {
+            let mut plain = body.clone();
+            plain["operation"] = json!("continue");
+            post(&server, &route, &plain, 409);
+        }
         let mut discard = body.clone();
         discard["discardLaterTurnIds"] = json!([format!("note-{conversation}")]);
         post(&server, &route, &discard, 400);
         let accepted = post(&server, &route, &body, 200);
         assert_eq!(accepted["data"]["deletedTurnIds"], json!([]));
         let attempt = &accepted["data"]["attempt"];
-        assert_eq!(attempt["operation"], "continue");
+        assert_eq!(attempt["operation"], operation);
         assert_eq!(attempt["turnId"], turn);
+        if rewind {
+            assert_eq!(attempt["resumeAnchor"]["keptToolRounds"], 1);
+            let projection = &accepted["data"]["turn"]["projection"];
+            assert_eq!(projection["content"], "");
+            assert_eq!(projection["toolRounds"][0]["toolCallId"], "retained");
+            assert_eq!(projection["rolledBack"][0]["content"], draft);
+        }
         assert_eq!(
             post(&server, &route, &body, 200)["data"]["attempt"],
             *attempt
@@ -345,6 +405,16 @@ fn ordinary_browser_continue_uses_the_owned_checkpoints_paid_receipts() {
     loop {
         let good_state = read_attempt(&client, 1, &good, false).unwrap();
         let held_state = read_attempt(&client, 1, &held, false).unwrap();
+        assert_ne!(
+            good_state["status"],
+            "failed",
+            "recoverable Turn refused: {}",
+            read_turn_record(&client, 1, "checked-continue", &good_turn).unwrap()["settlement"]
+        );
+        assert_ne!(
+            held_state["status"], "completed",
+            "unreceipted Turn called the provider"
+        );
         if good_state["status"] == "completed" && held_state["status"] == "failed" {
             break;
         }
@@ -362,6 +432,7 @@ fn ordinary_browser_continue_uses_the_owned_checkpoints_paid_receipts() {
     assert!(!prompt["messages"]
         .to_string()
         .contains("Keep this later Turn"));
+    assert!(!prompt["messages"].to_string().contains(draft));
     serving.join().unwrap();
     mock.set_nonblocking(true).unwrap();
     assert!(
@@ -370,16 +441,37 @@ fn ordinary_browser_continue_uses_the_owned_checkpoints_paid_receipts() {
     );
     let result = read_turn_record(&client, 1, "checked-continue", &good_turn).unwrap();
     assert_eq!(result["projection"]["content"], "Continued from receipts");
-    assert_eq!(result["projection"]["usage"]["inputTokens"], 120);
-    assert_eq!(result["projection"]["usage"]["outputTokens"], 15);
+    assert_eq!(
+        result["projection"]["usage"]["inputTokens"],
+        if rewind { 140 } else { 120 }
+    );
+    assert_eq!(
+        result["projection"]["usage"]["outputTokens"],
+        if rewind { 19 } else { 15 }
+    );
+    assert_eq!(
+        result["projection"]["toolRounds"][0]["toolCallId"],
+        "retained"
+    );
+    if rewind {
+        assert_eq!(result["projection"]["rolledBack"][0]["content"], draft);
+        assert_eq!(
+            result["projection"]["rolledBack"][0]["attemptId"],
+            good_source
+        );
+    }
     let refused = read_turn_record(&client, 1, "unreceipted-continue", &held_turn).unwrap();
     assert_eq!(
         refused["settlement"]["error"]["code"],
         "checkpoint_usage_unconfirmed"
     );
-    assert_eq!(
-        read_turn_record(&client, 1, "checked-continue", "note-checked-continue").unwrap()
-            ["projection"]["content"],
-        "Keep this later Turn"
-    );
+    let later = read_turn_record(&client, 1, "checked-continue", "note-checked-continue").unwrap();
+    assert_eq!(later["projection"]["content"], "Keep this later Turn");
+    if rewind {
+        assert_eq!(refused["projection"]["rolledBack"][0]["content"], draft);
+        assert_eq!(
+            later["projection"]["_branchLanes"][0]["title"],
+            "Retain this saved branch"
+        );
+    }
 }

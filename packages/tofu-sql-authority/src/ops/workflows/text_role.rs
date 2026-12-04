@@ -140,3 +140,167 @@ pub(super) fn has_resident_role(
     let identity = &checkpoint["metadata"]["orchestrationTextRole"];
     Ok(identity["runId"] == run_id && identity["nodeId"] == job["payload"]["nodeId"])
 }
+
+pub(crate) fn checkpoint_for_claim(
+    session: &Session<'_>,
+    task_id: &str,
+    user_id: i64,
+    proof: &Value,
+    allow_cancelled: bool,
+) -> OpResult<Value> {
+    let Some(run_id) = task_id.strip_prefix(TASK_PREFIX).filter(|id| !id.is_empty()) else {
+        return protocol("Invalid orchestration role task identity");
+    };
+    let job = crate::ops::worker_jobs::claimed_job(session, task_id, user_id, proof)?;
+    if job["taskKind"] != TASK_KIND
+        || job["tenantId"] != ""
+        || job["payload"]["contract"] != CONTRACT
+        || job["payload"]["runId"] != run_id
+        || (!allow_cancelled && job["cancelSequence"].as_i64().unwrap_or_default() > 0)
+    {
+        return fail("database_conflict", "Worker claim cannot publish this orchestration role");
+    }
+    let query = json!({
+        "key":task_id,"user_id":user_id,"include_metadata":true,"include_terminal_payload":true,
+    });
+    let checkpoint = records::task_results_replay_get(session, query.as_object().expect("role checkpoint query"))?;
+    let metadata = &checkpoint["metadata"]["orchestrationTextRole"];
+    if metadata["runId"] != run_id || metadata["nodeId"] != job["payload"]["nodeId"] {
+        return fail("database_conflict", "The role checkpoint does not match the claimed job");
+    }
+    Ok(checkpoint)
+}
+
+fn publication<'a>(
+    session: &Session<'_>,
+    run_id: &str,
+    owner: i64,
+    tenant: &str,
+    body: &'a Value,
+    allow_cancelled: bool,
+) -> OpResult<(&'a str, Value)> {
+    let Some(task_id) = body["task_id"].as_str() else {
+        return protocol("Missing orchestration role task identity");
+    };
+    if !tenant.is_empty() || task_id.strip_prefix(TASK_PREFIX) != Some(run_id) {
+        return protocol("Orchestration role task does not belong to the run");
+    }
+    Ok((task_id, checkpoint_for_claim(session, task_id, owner, &body["worker_claim"], allow_cancelled)?))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn enter(
+    session: &Session<'_>,
+    run_id: &str,
+    owner: i64,
+    tenant: &str,
+    current: &str,
+    requested: &str,
+    payload: &Payload,
+    body: &Value,
+    now: i64,
+) -> OpResult<Value> {
+    if requested != "running"
+        || payload.contains_key("final")
+        || payload.contains_key("error")
+        || payload.contains_key("native_text_role_finish")
+        || !body.as_object().is_some_and(|body| body.len() == 3)
+    {
+        return protocol("Invalid orchestration role entry transition");
+    }
+    let (task_id, checkpoint) = publication(session, run_id, owner, tenant, body, false)?;
+    let Some(events) = body["events"].as_array().filter(|events| {
+        events.iter().map(|event| event["type"].as_str()).eq([Some("flow_start"), Some("step_start")])
+    }) else {
+        return protocol("Orchestration role entry requires ordered graph events");
+    };
+    if checkpoint["status"] != "running"
+        || events[1]["node_id"] != checkpoint["metadata"]["orchestrationTextRole"]["nodeId"]
+    {
+        return protocol("Orchestration role entry differs from its checkpoint");
+    }
+    let entered = current == "pending";
+    if entered {
+        append_graph_events(session, run_id, owner, events)?;
+        let count = session.execute(
+            "UPDATE orchestration_runs SET status='running', updated_at=? WHERE id=? AND user_id=? AND tenant_id='' AND status='pending'",
+            &crate::params![now, run_id, owner],
+        )?;
+        if count != 1 {
+            return fail("database_conflict", "Orchestration role did not enter");
+        }
+    }
+    Ok(json!({"entered":entered,"runId":run_id,"taskId":task_id,"status":if entered { "running" } else { current }}))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish(
+    session: &Session<'_>,
+    run_id: &str,
+    owner: i64,
+    tenant: &str,
+    current: &str,
+    requested: &str,
+    payload: &Payload,
+    body: &Value,
+    now: i64,
+) -> OpResult<Value> {
+    use super::is_terminal_status;
+
+    let final_text = payload.get("final").and_then(Value::as_str);
+    if !is_terminal_status(requested) || final_text.is_none() || !body.as_object().is_some_and(|body| body.len() == 4) {
+        return protocol("Invalid orchestration role terminal transition");
+    }
+    let (_, checkpoint) = publication(session, run_id, owner, tenant, body, true)?;
+    let Some(events) = body["events"].as_array().filter(|events| {
+        events.iter().map(|event| event["type"].as_str()).eq([Some("step_complete"), Some("flow_complete")])
+    }) else {
+        return protocol("Orchestration role settlement requires ordered graph events");
+    };
+    if checkpoint["status"] != requested
+        || body["checkpoint_version"].as_u64().is_none()
+        || body["checkpoint_version"] != checkpoint["version"]
+        || events[0]["node_id"] != checkpoint["metadata"]["orchestrationTextRole"]["nodeId"]
+        || events[0]["output"] != checkpoint["content"]
+        || events[1]["lifecycle_status"] != requested
+        || events[1]["ok"] != (requested == "done")
+    {
+        return protocol("Orchestration role settlement differs from its checkpoint");
+    }
+    if is_terminal_status(current) {
+        if current != requested {
+            return fail("database_conflict", "Orchestration role already settled differently");
+        }
+        return Ok(json!({"settled":true,"changed":false,"runId":run_id,"status":requested}));
+    }
+    if requested == "done" && current != "running" {
+        return protocol("Successful orchestration role requires a committed entry");
+    }
+    append_graph_events(session, run_id, owner, events)?;
+    let count = session.execute(
+        "UPDATE orchestration_runs SET status=?, final=?, error=?, updated_at=?, finished_at=? WHERE id=? AND user_id=? AND tenant_id='' AND status=?",
+        &crate::params![requested, final_text.unwrap_or_default(), super::json_text(&checkpoint["error"])?, now, now, run_id, owner, current],
+    )?;
+    if count != 1 {
+        return fail("database_conflict", "Orchestration role did not settle");
+    }
+    Ok(json!({"settled":true,"changed":true,"runId":run_id,"status":requested}))
+}
+
+fn append_graph_events(session: &Session<'_>, run_id: &str, owner: i64, events: &[Value]) -> OpResult<()> {
+    let row = session.fetch_one(
+        "SELECT COALESCE(MAX(seq),0) AS last_sequence FROM orchestration_run_events WHERE run_id=? AND user_id=? AND tenant_id=''",
+        &crate::params![run_id, owner],
+    )?.ok_or_else(|| crate::error::StorageError::protocol("Missing orchestration role journal"))?;
+    let mut sequence = row.int("last_sequence")?;
+    for event in events {
+        sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| crate::error::StorageError::protocol("Orchestration replay cursor overflow"))?;
+        let body = json!({"run_id":run_id,"user_id":owner,"sequence":sequence,"event":event});
+        if !super::runs::append_event(session, body.as_object().expect("orchestration event"))? {
+            return fail("database_conflict", "Orchestration role event was not accepted");
+        }
+    }
+    Ok(())
+}

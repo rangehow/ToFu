@@ -27,6 +27,7 @@ import { relayStatusText, subscribeRelay, type RelayState } from './relay';
 export interface DevicesPagePorts {
   backToChat(): void;
   openDevice(key: string): void;
+  openResourceChange?(id: string): void;
   openWizard(confirmNodeId: string | undefined, focusKey: string): void;
   ensureRelay(): void;
   askResources?(resource?: { id: string; name: string }): void;
@@ -178,7 +179,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     const center = fabric?.resource_center;
     const ask = ports.askResources;
     if (fabric?.available && center && ask) {
-      const panel = renderFabricPanel(fabric, store, fabricState, () => render(store.snapshot()));
+      const panel = renderFabricPanel(fabric, store, fabricState, () => render(store.snapshot()), ports.openResourceChange);
       if (panel) advanced.append(panel);
       connections.append(pair, ...banners(snapshot), fleetSection(snapshot));
       const selection = active instanceof HTMLInputElement && focusKey === 'resource-search'
@@ -195,7 +196,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
       }
       return;
     }
-    const fabricSection = fabric ? renderFabricPanel(fabric, store, fabricState, () => render(store.snapshot())) : null;
+    const fabricSection = fabric ? renderFabricPanel(fabric, store, fabricState, () => render(store.snapshot()), ports.openResourceChange) : null;
     const unavailable = source?.state === 'failed'
       ? [createAlert({ variant: 'warning', title: t('devicesPage.resources.unavailable') }).el] : [];
     page.replaceChildren(

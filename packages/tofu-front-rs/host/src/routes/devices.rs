@@ -2995,6 +2995,35 @@ async fn handle_desktop_status(
     ))
 }
 
+pub(super) async fn online_adapter_agents(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+) -> Result<Vec<Value>, RouteStorageError> {
+    let owner_scope = dispatch::CommandBinding::owner_scope(owner, tenant);
+    if !routes
+        .desktop_commands
+        .engine
+        .list_agents(now_seconds(), Some(&owner_scope))
+        .iter()
+        .any(|agent| agent["online"] == true)
+    {
+        return Ok(Vec::new());
+    }
+    let (policy, _) = read_device_policy(routes, owner).await?;
+    let mut presence = read_desktop_presence(routes, owner, tenant).await?;
+    presence.agents.retain(|agent| {
+        let Some(id) = agent["agent_id"].as_str() else {
+            return false;
+        };
+        let egress = &agent["capabilities"]["egress"];
+        agent["online"] == true
+            && (egress == true || egress.as_u64().is_some_and(|value| value > 0))
+            && ceiling_tiers(&policy, id)["egress"] == true
+    });
+    Ok(presence.agents)
+}
+
 #[cfg(unix)]
 pub(crate) async fn resource_node_link(
     routes: &NativeRoutes,

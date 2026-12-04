@@ -53003,9 +53003,10 @@ paths:
       tags:
       - capabilities
       summary: Subscription-adapter state per online agent
-      description: Lists the online egress-capable desktop agents with their live CLIProxyAPI sidecar
-        state (via the bridge, 10s-cached), the server-side ensure tasks, and the redacted per-agent policy.
-        The settings card polls this to render install/running/version.
+      description: Reports live CLIProxyAPI state, redacted policy and available account inventory
+        from online desktop Nodes allowed egress by Home. Catalog readiness and model count reflect
+        the caller-owned routing catalog for the exact Node. The read does not provision providers.
+        The reserved ensure_tasks map is empty until a native provisioning task owner is available.
       parameters: []
       responses:
         '200':

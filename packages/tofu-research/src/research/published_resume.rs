@@ -7,6 +7,8 @@ use serde_json::{json, Map, Value};
 use crate::json_util::canonical_digest;
 
 use super::quality_eval::aggregate_research_usage;
+use super::records_action::{ideate_digest, research_direction_hash};
+use std::future::Future;
 
 // The persisted research.deliverable/v1 workflow nodes. Changing these values
 // invalidates existing prefix contracts and requires a new checkpoint reader.
@@ -81,17 +83,19 @@ fn usage(map: &Map<String, Value>, field: &str) -> Result<Value, PublishedResume
     Ok(object_field(map, field)?.map_or(Value::Null, |value| Value::Object(value.clone())))
 }
 
-/// Reconstruct the result formerly written immediately after the publish stage.
-/// A publish acknowledgement is required because the caller cannot repeat
-/// publication without overwriting newer workspace artifacts.
-pub fn published_discovery_result(record: &Value) -> Result<Value, PublishedResumeError> {
+fn verified_artifacts(
+    record: &Value,
+    count: usize,
+) -> Result<Vec<&Map<String, Value>>, PublishedResumeError> {
     use PublishedResumeError::{InvalidArtifact, UnsupportedCheckpoint};
     let checkpoint = &record["checkpoint"];
     if checkpoint["version"] != 1 {
         return Err(UnsupportedCheckpoint);
     }
     let mut artifacts = Vec::with_capacity(STAGES.len());
-    for ((name, version, _, _), digest) in STAGES.into_iter().zip(checkpoint_contracts()) {
+    for ((name, version, _, _), digest) in
+        STAGES.into_iter().zip(checkpoint_contracts()).take(count)
+    {
         let stage = &checkpoint["stages"][name];
         if stage["ok"] != true
             || stage["checkpoint_version"] != version
@@ -101,6 +105,13 @@ pub fn published_discovery_result(record: &Value) -> Result<Value, PublishedResu
         }
         artifacts.push(stage["artifact"].as_object().ok_or(InvalidArtifact)?);
     }
+    Ok(artifacts)
+}
+
+/// Reconstruct the result formerly written immediately after the publish stage.
+pub fn published_discovery_result(record: &Value) -> Result<Value, PublishedResumeError> {
+    use PublishedResumeError::{InvalidArtifact, UnsupportedCheckpoint};
+    let artifacts = verified_artifacts(record, STAGES.len())?;
     let [harvest, survey, ideate, evaluation, publish] = artifacts.as_slice() else {
         unreachable!("one artifact per research workflow stage");
     };
@@ -204,6 +215,140 @@ pub fn published_discovery_result(record: &Value) -> Result<Value, PublishedResu
     Ok(out)
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum PublicationStageError<E> {
+    Checkpoint(PublishedResumeError),
+    Storage(E),
+    UnconfirmedPublication,
+}
+
+/// Execute the deterministic final stage from the four frozen input stages.
+/// The repository command must atomically insert the two rows or verify that
+/// equal rows already exist under this owner and research direction.
+pub async fn run_publication_stage<E, F, Fut>(
+    record: &Value,
+    owner_id: u64,
+    published_at: u64,
+    publish_pair: F,
+) -> Result<Value, PublicationStageError<E>>
+where
+    F: FnOnce(String, Value) -> Fut,
+    Fut: Future<Output = Result<Value, E>>,
+{
+    let payload = publication_request(record, owner_id, published_at)
+        .map_err(PublicationStageError::Checkpoint)?;
+    let command_id = canonical_digest(&json!({
+        "operation": "research.artifact.upsert",
+        "task_id": record["task_id"],
+        "publication": payload,
+    }));
+    let receipt = publish_pair(format!("research-publication:{command_id}"), payload)
+        .await
+        .map_err(PublicationStageError::Storage)?;
+    if receipt != json!([{"saved":true}, {"saved":true}]) {
+        return Err(PublicationStageError::UnconfirmedPublication);
+    }
+    Ok(json!({
+        "ok": true,
+        "checkpoint_version": STAGES[4].1,
+        "checkpoint_contract": checkpoint_contracts()[4],
+        "artifact": {"confirmed": true, "rows": 2},
+    }))
+}
+
+fn publication_request(
+    record: &Value,
+    owner_id: u64,
+    published_at: u64,
+) -> Result<Value, PublishedResumeError> {
+    use PublishedResumeError::InvalidArtifact;
+    let artifacts = verified_artifacts(record, 4)?;
+    let [harvest, survey, ideas, evaluation] = artifacts.as_slice() else {
+        unreachable!("one artifact per pre-publication stage");
+    };
+    let direction = record["direction"].as_str().ok_or(InvalidArtifact)?;
+    let paper_hash = research_direction_hash(&record["direction"]);
+    let lang = record["lang"]
+        .as_str()
+        .filter(|lang| matches!(*lang, "en" | "zh"))
+        .ok_or(InvalidArtifact)?;
+    if paper_hash.is_empty()
+        || owner_id == 0
+        || record["task_id"].as_str().is_none_or(str::is_empty)
+    {
+        return Err(InvalidArtifact);
+    }
+
+    let harvest = stage_selection(evaluation, "final_harvest", harvest)?;
+    let survey = stage_selection(evaluation, "final_survey", survey)?;
+    let markdown = survey
+        .get("survey_md")
+        .and_then(Value::as_str)
+        .ok_or(InvalidArtifact)?;
+    let open_gaps = object_field(survey, "open_gaps")?.ok_or(InvalidArtifact)?;
+    let mut survey_meta = json!({"kind":"survey", "direction": direction, "open_gaps": open_gaps});
+    for (key, evidence) in [("usage", survey), ("harvest_usage", harvest)] {
+        if let Some(usage) = object_field(evidence, "usage")?.filter(|usage| !usage.is_empty()) {
+            survey_meta[key] = json!(usage);
+        }
+    }
+
+    let mut final_ideas = (*ideas).clone();
+    if let Some(revised) = object_field(evaluation, "final_ideas")? {
+        final_ideas.extend(revised.clone());
+    }
+    let final_ideas = Value::Object(final_ideas);
+    required_array(&final_ideas["accepted"])?;
+    required_array(&final_ideas["rejected"])?;
+    let mut ideas_meta = json!({
+        "kind": "ideate", "direction": direction,
+        "accepted": final_ideas["accepted"], "rejected": final_ideas["rejected"],
+        "threshold": final_ideas["threshold"], "gate_reached":final_ideas["gate_reached"],
+        "evaluation": object_field(evaluation, "raw_evaluation")?.unwrap_or(evaluation),
+        "research_cycle": object_field(evaluation, "research_cycle")?.cloned().unwrap_or_default(),
+        "usage": aggregate_research_usage(
+            &Value::Null, &usage(ideas, "usage")?,
+            Some(&usage(evaluation, "revision_usage")?), None,
+        )["total"],
+    });
+    let review_field = if evaluation.contains_key("review_usage") {
+        "review_usage"
+    } else {
+        "usage"
+    };
+    if let Some(review) = object_field(evaluation, review_field)? {
+        ideas_meta["evaluation_usage"] = json!(review);
+    } else {
+        ideas_meta["evaluation_usage"] = json!({});
+    }
+    for key in ["candidate_audit", "repair_records", "retired"] {
+        if final_ideas[key].is_array() {
+            ideas_meta[key] = final_ideas[key].clone();
+        }
+    }
+    if evaluation.get("degraded") == Some(&Value::Bool(true)) {
+        ideas_meta["degraded"] = json!(true);
+        ideas_meta["degraded_reason"] = json!(evaluation
+            .get("degraded_reason")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("research cycle degraded"));
+    } else if final_ideas["degraded"] == true {
+        ideas_meta["degraded"] = json!(true);
+        ideas_meta["degraded_reason"] =
+            json!(final_ideas["degraded_reason"].as_str().unwrap_or_default());
+    }
+    Ok(json!({
+        "user_id": owner_id,
+        "publication_pair": [
+            {"paper_hash":paper_hash, "lang_key":format!("survey:{lang}"), "report":markdown,
+             "meta":survey_meta, "created_at":published_at},
+            {"paper_hash":paper_hash, "lang_key":format!("ideate:{lang}"), "report":ideate_digest(&final_ideas),
+             "meta":ideas_meta, "created_at":published_at},
+        ],
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +415,51 @@ mod tests {
         assert_eq!(
             degraded["degraded_reason"],
             "review unavailable; review unavailable"
+        );
+    }
+
+    #[test]
+    fn publishes_only_confirmed_pairs_and_emits_a_reusable_stage_checkpoint() {
+        use std::task::{Context, Poll, Waker};
+        let mut source = record();
+        source["checkpoint"]["stages"]
+            .as_object_mut()
+            .unwrap()
+            .remove("publish");
+        let invoke = |response| {
+            let mut future =
+                std::pin::pin!(run_publication_stage(&source, 11, 50, |id, payload| {
+                    assert!(id.starts_with("research-publication:"));
+                    assert_eq!(payload["user_id"], 11);
+                    assert_eq!(payload["publication_pair"][0]["lang_key"], "survey:en");
+                    assert_eq!(payload["publication_pair"][0]["report"], "Revised survey");
+                    assert_eq!(
+                        payload["publication_pair"][1]["meta"]["accepted"][0]["idea"],
+                        "reviewed"
+                    );
+                    std::future::ready(response)
+                }));
+            let Poll::Ready(result) = future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("test repository completes synchronously");
+            };
+            result
+        };
+        assert_eq!(
+            invoke(Err("write refused")),
+            Err(PublicationStageError::Storage("write refused"))
+        );
+        assert_eq!(
+            invoke(Ok(json!([{"saved":true}]))),
+            Err(PublicationStageError::UnconfirmedPublication)
+        );
+        let stage = invoke(Ok(json!([{"saved":true},{"saved":true}]))).unwrap();
+        source["checkpoint"]["stages"]["publish"] = stage;
+        assert_eq!(
+            published_discovery_result(&source).unwrap()["survey_md"],
+            "Revised survey"
         );
     }
 

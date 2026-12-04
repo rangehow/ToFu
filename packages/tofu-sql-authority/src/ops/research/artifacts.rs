@@ -20,8 +20,58 @@ fn research_lang(payload: &Payload) -> OpResult<String> {
     Ok(lang)
 }
 
-pub(super) fn research_artifact_upsert(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(super) fn research_artifact_upsert(
+    session: &Session<'_>,
+    payload: &Payload,
+) -> OpResult<Value> {
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
+    let Some(pair) = payload.get("publication_pair") else {
+        return put_artifact(session, user_id, payload, false);
+    };
+    let Some([Value::Object(survey), Value::Object(ideas)]) = pair.as_array().map(Vec::as_slice)
+    else {
+        return fail(
+            "database_protocol_error",
+            "Invalid research publication pair",
+        );
+    };
+    let survey_key = required_text(survey, "lang_key", 64)?;
+    let ideas_key = required_text(ideas, "lang_key", 64)?;
+    let paper_hash = required_text(survey, "paper_hash", 128)?;
+    let direction = survey
+        .get("meta")
+        .and_then(|meta| meta["direction"].as_str());
+    let language = survey_key.strip_prefix("survey:");
+    if !matches!(language, Some("en" | "zh"))
+        || ideas_key.strip_prefix("ideate:") != language
+        || required_text(ideas, "paper_hash", 128)? != paper_hash
+        || survey.get("meta").and_then(|meta| meta["kind"].as_str()) != Some("survey")
+        || ideas.get("meta").and_then(|meta| meta["kind"].as_str()) != Some("ideate")
+        || direction.is_none_or(|value| value.trim().is_empty())
+        || ideas
+            .get("meta")
+            .and_then(|meta| meta["direction"].as_str())
+            != direction
+        || integer(survey, "created_at", None, Some(0), None)?
+            != integer(ideas, "created_at", None, Some(0), None)?
+    {
+        return fail(
+            "database_protocol_error",
+            "Invalid research publication identity",
+        );
+    }
+
+    let survey = put_artifact(session, user_id, survey, true)?;
+    let ideas = put_artifact(session, user_id, ideas, true)?;
+    Ok(json!([survey, ideas]))
+}
+
+fn put_artifact(
+    session: &Session<'_>,
+    user_id: i64,
+    payload: &Payload,
+    publication_only: bool,
+) -> OpResult<Value> {
     let paper_hash = required_text(payload, "paper_hash", 128)?;
     let lang_key = required_text(payload, "lang_key", 64)?;
     if !(lang_key.starts_with("survey:") || lang_key.starts_with("ideate:")) {
@@ -32,9 +82,33 @@ pub(super) fn research_artifact_upsert(session: &Session<'_>, payload: &Payload)
         return fail("database_protocol_error", "Invalid research metadata");
     }
     let created_at = integer(payload, "created_at", None, Some(0), None)?;
-    session.lock_key("research.artifact", &format!("{user_id}:{}:{paper_hash}{lang_key}", paper_hash.chars().count()));
+    session.lock_key(
+        "research.artifact",
+        &format!(
+            "{user_id}:{}:{paper_hash}{lang_key}",
+            paper_hash.chars().count()
+        ),
+    );
     let report = optional_text(payload, "report", "", 10_000_000, "research")?;
     let model = optional_text(payload, "model", "", 512, "research")?;
+    if publication_only {
+        let row = session.fetch_one(
+            "SELECT report, model, meta FROM paper_reports WHERE user_id = ? AND paper_hash = ? AND lang = ?",
+            &params![user_id, paper_hash.as_str(), lang_key.as_str()],
+        )?;
+        if let Some(row) = row {
+            if row.get("report").text_or_empty() == report
+                && row.get("model").text_or_empty() == model
+                && load_lenient_skip(row.get("meta"))?.as_ref() == Some(meta)
+            {
+                return Ok(json!({"saved":true}));
+            }
+            return fail(
+                "database_conflict",
+                "A different research artifact is already published",
+            );
+        }
+    }
     let meta = json_text(meta)?;
     session.execute(
         "INSERT INTO paper_reports(user_id, paper_hash, lang, report, model, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, paper_hash, lang) DO UPDATE SET report = excluded.report, model = excluded.model, meta = excluded.meta, created_at = excluded.created_at",

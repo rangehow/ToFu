@@ -5,7 +5,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 const PENDING: &str = "tofu-landing-pending.json";
 
@@ -359,7 +359,170 @@ fn verify_i18n_tree(root: &Path, tree: &str, env: &HashMap<String, String>) -> P
     Ok(())
 }
 
+const RESOLUTION_FORMAT: &str = "tofu.landing-resolution/v1";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ResolutionPath {
+    path: String,
+    base_sha256: String,
+    checkout_sha256: String,
+    landed_sha256: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ResolutionManifest {
+    format: String,
+    branch_ref: String,
+    head: String,
+    source: String,
+    tree: String,
+    paths: Vec<ResolutionPath>,
+}
+
+struct ConflictInputs {
+    path: ResolutionPath,
+    base: Vec<u8>,
+    checkout: Vec<u8>,
+    landed: Vec<u8>,
+    automatic: Option<Vec<u8>>,
+}
+
+enum PublicationMode<'a> {
+    Publish,
+    Prepare(&'a Path),
+    Resolve(&'a Path),
+}
+
 pub fn land(start: &Path, branch: &str, env: &HashMap<String, String>) -> ProjectResult<Value> {
+    publish(start, branch, PublicationMode::Publish, env)
+}
+
+pub fn prepare_resolution(
+    start: &Path,
+    branch: &str,
+    directory: &Path,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    publish(start, branch, PublicationMode::Prepare(directory), env)
+}
+
+pub fn land_resolved(
+    start: &Path,
+    branch: &str,
+    directory: &Path,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    publish(start, branch, PublicationMode::Resolve(directory), env)
+}
+
+fn conflict_inputs(
+    top: &str,
+    step: &Value,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Option<ConflictInputs>> {
+    let path = string(step, "path")?;
+    let Some(mode @ ("100644" | "100755")) = step["old"]["mode"].as_str() else {
+        return Ok(None);
+    };
+    if Some(mode) != step["new"]["mode"].as_str() || step["current"]["kind"] != "file" {
+        return Ok(None);
+    }
+    let base = cl_smudged_rust(
+        Path::new(top),
+        path,
+        mode,
+        string(&step["old"], "oid")?,
+        env,
+    )?;
+    let landed = cl_smudged_rust(
+        Path::new(top),
+        path,
+        mode,
+        string(&step["new"], "oid")?,
+        env,
+    )?;
+    let checkout = decode_b64(string(&step["current"], "data_b64")?)?;
+    if [&base, &checkout, &landed]
+        .iter()
+        .any(|bytes| bytes.contains(&0) || std::str::from_utf8(bytes).is_err())
+    {
+        return Ok(None);
+    }
+    Ok(Some(ConflictInputs {
+        path: ResolutionPath {
+            path: path.to_owned(),
+            base_sha256: hash(&base),
+            checkout_sha256: hash(&checkout),
+            landed_sha256: hash(&landed),
+        },
+        base,
+        checkout,
+        landed,
+        automatic: if step["carried"] == true {
+            Some(decode_b64(string(step, "data_b64")?)?)
+        } else {
+            None
+        },
+    }))
+}
+
+fn write_bundle(
+    directory: &Path,
+    manifest: &ResolutionManifest,
+    inputs: &[ConflictInputs],
+) -> ProjectResult<()> {
+    std::fs::DirBuilder::new().mode(0o700).create(directory)?;
+    for input in inputs {
+        for (side, bytes) in [
+            ("base", &input.base),
+            ("checkout", &input.checkout),
+            ("landed", &input.landed),
+        ] {
+            let path = directory.join(side).join(&input.path.path);
+            fs::create_dir_all(path.parent().expect("resolution input has a parent"))?;
+            write_atomic(&path, bytes, 0o600)?;
+        }
+        let path = directory.join("resolved").join(&input.path.path);
+        fs::create_dir_all(path.parent().expect("resolution output has a parent"))?;
+        if let Some(bytes) = &input.automatic {
+            write_atomic(&path, bytes, 0o600)?;
+        }
+    }
+    let data =
+        serde_json::to_vec_pretty(manifest).map_err(|error| landing_err(error.to_string()))?;
+    write_atomic(&directory.join("manifest.json"), &data, 0o600)
+}
+
+fn reviewed_text(directory: &Path, path: &str) -> ProjectResult<Option<Vec<u8>>> {
+    let output = directory.join("resolved").join(path);
+    match fs::symlink_metadata(&output) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let bytes = read(&output)?;
+    if bytes.contains(&0)
+        || std::str::from_utf8(&bytes).map_or(true, |text| {
+            text.lines().any(|line| {
+                ["<<<<<<<", "|||||||", ">>>>>>>"].iter().any(|marker| {
+                    line.strip_prefix(marker)
+                        .is_some_and(|tail| tail.is_empty() || tail.starts_with(' '))
+                })
+            })
+        })
+    {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
+fn publish(
+    start: &Path,
+    branch: &str,
+    mode: PublicationMode<'_>,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
     if branch.is_empty() || branch.starts_with('-') {
         return Err(ProjectError::value("expected a branch name or commit"));
     }
@@ -440,7 +603,7 @@ pub fn land(start: &Path, branch: &str, env: &HashMap<String, String>) -> Projec
             "Reconcile generated outputs using their owning build.",
         ));
     }
-    let plan = cl_plan_steps_rust(
+    let mut plan = cl_plan_steps_rust(
         &top,
         head,
         tree,
@@ -450,28 +613,106 @@ pub fn land(start: &Path, branch: &str, env: &HashMap<String, String>) -> Projec
         Some(&changes),
         env,
     )?;
-    let refused: Vec<String> = plan["refusals"]
+    let Value::Array(mut steps) = plan["steps"].take() else {
+        return Err(landing_err("Git did not return landing steps"));
+    };
+    let refusals = plan["refusals"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .map(|row| {
-            format!(
-                "{}: {}",
-                row[0].as_str().unwrap_or(""),
-                row[1].as_str().unwrap_or("")
-            )
-        })
-        .collect();
-    if !refused.is_empty() {
-        return Ok(refused_json(
-            "local edits overlap the landing",
-            refused,
-            "Resolve overlapping paths on the source branch or commit the local edits separately.",
-        ));
+        .ok_or_else(|| landing_err("Git did not return landing refusals"))?;
+    if let PublicationMode::Publish = mode {
+        if !refusals.is_empty() {
+            return Ok(refused_json(
+                "local edits overlap the landing",
+                refusals.iter().map(|row| format!("{}: {}", row[0].as_str().unwrap_or(""), row[1].as_str().unwrap_or(""))).collect(),
+                "Use prepare-landing --resolution-dir <new directory> to review overlapping text, or resolve structural changes separately.",
+            ));
+        }
+    } else {
+        let mut inputs = Vec::new();
+        let mut blocked = Vec::new();
+        for row in refusals {
+            let path = row[0].as_str().unwrap_or_default();
+            let step = steps.iter().find(|step| step["path"] == path);
+            if let (Some(step), Some(LOCAL_TEXT_OVERLAP)) = (step, row[1].as_str()) {
+                if let Some(input) = conflict_inputs(&top, step, env)? {
+                    inputs.push(input);
+                    continue;
+                }
+            }
+            blocked.push(format!(
+                "{path}: {}",
+                row[1].as_str().unwrap_or("unsupported conflict")
+            ));
+        }
+        if !blocked.is_empty() {
+            return Ok(refused_json(
+                "landing has conflicts outside regular text files",
+                blocked,
+                "",
+            ));
+        }
+        for step in steps
+            .iter()
+            .filter(|step| step["carried"] == true && step["action"] == "write")
+        {
+            if let Some(input) = conflict_inputs(&top, step, env)? {
+                inputs.push(input);
+            }
+        }
+        inputs.sort_by(|left, right| left.path.path.cmp(&right.path.path));
+        let manifest = ResolutionManifest {
+            format: RESOLUTION_FORMAT.to_owned(),
+            branch_ref: target.to_owned(),
+            head: head.to_owned(),
+            source: source.to_owned(),
+            tree: tree.to_owned(),
+            paths: inputs.iter().map(|input| input.path.clone()).collect(),
+        };
+        match mode {
+            PublicationMode::Prepare(directory) => {
+                if inputs.is_empty() {
+                    return Ok(
+                        json!({"status":"no_conflicts","previous_head":head,"source":source}),
+                    );
+                }
+                write_bundle(directory, &manifest, &inputs)?;
+                return Ok(
+                    json!({"status":"prepared","directory":directory,"paths":manifest.paths.iter().map(|entry| &entry.path).collect::<Vec<_>>() }),
+                );
+            }
+            PublicationMode::Resolve(directory) => {
+                let expected: ResolutionManifest = serde_json::from_slice(&read(
+                    &directory.join("manifest.json"),
+                )?)
+                .map_err(|error| landing_err(format!("invalid resolution manifest: {error}")))?;
+                if expected != manifest {
+                    return Ok(refused_json(
+                        "resolution inputs changed",
+                        Vec::new(),
+                        "Prepare a fresh resolution and review the changed inputs.",
+                    ));
+                }
+                for input in &manifest.paths {
+                    let Some(bytes) = reviewed_text(directory, &input.path)? else {
+                        return Ok(refused_json(
+                            "resolution is missing or contains conflict markers",
+                            vec![input.path.clone()],
+                            "Write the reviewed text under resolved/.",
+                        ));
+                    };
+                    let step = steps
+                        .iter_mut()
+                        .find(|step| step["path"] == input.path)
+                        .expect("resolution path comes from the landing plan");
+                    step["action"] = json!("write");
+                    step["data_b64"] = json!(encode_b64(&bytes));
+                    step["carried"] = json!(true);
+                    step["executable"] = json!(step["new"]["mode"] == "100755");
+                }
+            }
+            PublicationMode::Publish => unreachable!(),
+        }
     }
-    let steps = plan["steps"]
-        .as_array()
-        .ok_or_else(|| landing_err("Git did not return landing steps"))?;
     let unsupported: Vec<String> = steps
         .iter()
         .filter(|step| step["current"]["kind"] == "blocked")
@@ -505,7 +746,7 @@ pub fn land(start: &Path, branch: &str, env: &HashMap<String, String>) -> Projec
             "Run recover-landing.",
         ));
     }
-    let metadata = paths(steps);
+    let metadata = paths(&steps);
     let revalidation =
         cl_revalidate_rust(&top, target, head, &metadata, &Map::new(), &[], &[], env)?;
     if !ok(&revalidation) {
@@ -515,7 +756,7 @@ pub fn land(start: &Path, branch: &str, env: &HashMap<String, String>) -> Projec
     let prepared = prepare_landing_index(
         &index,
         &top,
-        &index_entries(steps),
+        &index_entries(&steps),
         head.len(),
         std::process::id(),
         env,
@@ -529,7 +770,7 @@ pub fn land(start: &Path, branch: &str, env: &HashMap<String, String>) -> Projec
         index_before: before,
         index_after: hash(&index_bytes),
         prepared_index: encode_b64(&index_bytes),
-        steps: steps.clone(),
+        steps,
     };
     write_atomic(
         &record_path,
@@ -708,6 +949,74 @@ mod tests {
         assert_eq!(fs::read(index).unwrap(), before);
         assert_eq!(fs::read_to_string(top.join("two.txt")).unwrap(), "old\n");
         assert!(!top.join(".git").join(PENDING).exists());
+    }
+
+    #[test]
+    fn reviewed_resolution_preserves_work_as_unstaged_and_rejects_stale_inputs() {
+        let checkout = fixture();
+        let bundle_parent = TempDirGuard::new("tofu-resolution-test-").unwrap();
+        let bundle = bundle_parent.path().join("review");
+        let top = checkout.path();
+        let env = std::env::vars().collect();
+        let previous = git(top, &["rev-parse", "HEAD"]);
+        fs::write(top.join("one.txt"), "mine\n2\n3\n4\n5\nlast\n").unwrap();
+        let prepared = prepare_resolution(top, "topic", &bundle, &env).unwrap();
+        assert_eq!(prepared["status"], "prepared", "{prepared}");
+        assert_eq!(git(top, &["rev-parse", "HEAD"]), previous);
+        assert_eq!(
+            fs::read_to_string(bundle.join("checkout/one.txt")).unwrap(),
+            "mine\n2\n3\n4\n5\nlast\n"
+        );
+        fs::write(
+            bundle.join("resolved/one.txt"),
+            "topic and mine\n2\n3\n4\n5\nlast\n",
+        )
+        .unwrap();
+        fs::write(top.join("one.txt"), "new edit\n2\n3\n4\n5\nlast\n").unwrap();
+        assert_eq!(
+            land_resolved(top, "topic", &bundle, &env).unwrap()["status"],
+            "refused"
+        );
+        assert_eq!(git(top, &["rev-parse", "HEAD"]), previous);
+        assert_eq!(fs::read_to_string(top.join("two.txt")).unwrap(), "old\n");
+        fs::write(top.join("one.txt"), "mine\n2\n3\n4\n5\nlast\n").unwrap();
+
+        let receipt = land_resolved(top, "topic", &bundle, &env).unwrap();
+        assert_eq!(receipt["status"], "landed", "{receipt}");
+        assert_eq!(receipt["carried_paths"], json!(["one.txt"]));
+        assert_eq!(
+            git(top, &["show", "HEAD:one.txt"]),
+            "topic\n2\n3\n4\n5\nlast"
+        );
+        assert_eq!(
+            fs::read_to_string(top.join("one.txt")).unwrap(),
+            "topic and mine\n2\n3\n4\n5\nlast\n"
+        );
+        assert_eq!(git(top, &["diff", "--cached", "--name-only"]), "");
+        assert_eq!(fs::read_to_string(top.join("two.txt")).unwrap(), "new\n");
+    }
+
+    #[test]
+    fn prepare_keeps_a_compatible_carry_forward_ready_for_review() {
+        let checkout = fixture();
+        let bundle_parent = TempDirGuard::new("tofu-resolution-test-").unwrap();
+        let bundle = bundle_parent.path().join("review");
+        let top = checkout.path();
+        let env = std::env::vars().collect();
+        fs::write(top.join("one.txt"), "first\n2\n3\n4\n5\nlocal\n").unwrap();
+        assert_eq!(
+            prepare_resolution(top, "topic", &bundle, &env).unwrap()["status"],
+            "prepared"
+        );
+        assert_eq!(
+            fs::read_to_string(bundle.join("resolved/one.txt")).unwrap(),
+            "topic\n2\n3\n4\n5\nlocal\n"
+        );
+        fs::write(bundle.join("resolved/one.txt"), "<<<<<<< checkout\n").unwrap();
+        assert_eq!(
+            land_resolved(top, "topic", &bundle, &env).unwrap()["status"],
+            "refused"
+        );
     }
 
     #[test]

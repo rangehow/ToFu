@@ -161,6 +161,21 @@ server never executes user logic** → no RCE, no SSRF, no contamination by
 construction. This is the OpenAI/Anthropic function-calling model and the
 correct default for a public API.
 
+### Rust resident callback
+
+Storage-admitted conversation workers validate client tool declarations in the
+attempt's `tools` configuration. Only the provider schema leaves the worker.
+The authenticated `POST /api/v4/tasks/{id}/tool_result` route relays the owner,
+task and call to the active execution process. The first matching response
+unblocks the call after the durable `custom_tool_call` publication. Foreign,
+duplicate, expired and cancelled callbacks return 404. Interactions start after
+the provider round ends so they can use the Session's committed event stream.
+
+Replacing the old single-provider-call implementation of
+`POST /api/v4/agent/run` with resident admission remains separate work.
+The embedded task launcher, declared idempotent reuse, webhook and sandbox
+modes still need their native execution bindings.
+
 ### 6.2 `webhook` (declarative remote functions)
 The tool declares `{url, auth, headers, timeout_s}`. On a call, the server
 POSTs `{tool, arguments}` to the URL and returns the response body as the tool

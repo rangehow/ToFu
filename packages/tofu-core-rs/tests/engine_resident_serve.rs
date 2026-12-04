@@ -2285,6 +2285,78 @@ fn resident_serve_builtin_tools_and_effect_intent_barriers() {
     let _ = fs::remove_dir_all(&root);
 }
 
+
+#[test]
+fn resident_client_tool_callback_resumes_only_the_owned_pending_call() {
+    let root = unique_test_dir("client-tool");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let control = root.join("control.json");
+    let (resumed_tx, resumed_rx) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        assert!(request["tools"][0]["execution"].is_null());
+        assert_eq!(request["tools"][0]["function"]["name"], "custom__lookup");
+        let result = request["messages"].as_array().unwrap().iter()
+            .find(|message| message["role"] == "tool");
+        let payload = match result {
+            Some(result) => {
+                resumed_tx.send(result["content"].clone()).unwrap();
+                sse_text("Client lookup complete.") + &sse_finish("stop")
+            }
+            None => sse_tool_call("provider-call", "custom__lookup", r#"{"query":"sample"}"#)
+                + &sse_finish("tool_calls"),
+        };
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let child = ResidentChild::spawn(
+        &storage, &data, &control, &provider.base_url(), "client-tool", root.join("engine.stderr"),
+    );
+    let endpoint = ControlEndpoint::from_file(&control).unwrap();
+    let conversation = "client-tool-conversation";
+    let (turn, _, task) = enqueue_turn(&client, conversation, "Look up the sample.", json!({
+        "model": "gpt-4.1", "protocol": "openai", "streamingToolExec": true,
+        "tools": [{
+            "type": "function",
+            "function": {"name": "custom__lookup", "description": "Look up a sample", "parameters": {
+                "type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}
+            }},
+            "execution": {"mode": "client"}
+        }]
+    }), "client-tool");
+    let event = wait_until("durable client tool request", || {
+        read_all_task_events(&client, &task).ok()?.into_iter()
+            .map(|row| row["event"].clone())
+            .find(|event| event["type"] == "custom_tool_call")
+    });
+    assert_eq!(event["roundNum"], 1);
+    assert_eq!(event["toolCallId"], "provider-call");
+    assert_eq!(event["arguments"], json!({"query": "sample"}));
+    let params = json!({"call_id": event["callId"], "content": "owned client reply", "is_error": false});
+    let reply = |task: &str, owner: u64| {
+        CommandControlClient::call(&endpoint, "client_tool_result", task, owner, params.clone(), None).unwrap()
+    };
+    assert_eq!(reply(&task, OWNER_ID + 1), Value::Null);
+    assert_eq!(reply("other-task", OWNER_ID), Value::Null);
+    assert_eq!(reply(&task, OWNER_ID), json!({"resolved": true}));
+    assert_eq!(reply(&task, OWNER_ID), Value::Null);
+    assert_eq!(resumed_rx.recv_timeout(WATCHDOG).unwrap(), "owned client reply");
+    wait_until("client tool Turn completion", || {
+        let value = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
+        (value["status"] == "completed").then_some(value)
+    });
+    child.terminate_and_expect_clean_exit();
+    drop(provider);
+    let _ = db.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn resident_human_guidance_persists_the_owned_answer_before_resuming() {
     let root = unique_test_dir("human-guidance");

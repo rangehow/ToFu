@@ -99,6 +99,31 @@ impl NativeExecution {
         if valid { Ok(Some(result)) } else { Err(unavailable()) }
     }
 
+    fn deliver_client_tool(
+        &self, owner: u64, task: &str, body: &Value,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let params = ActiveTurnRegistry::client_tool_callback_params(task, body).ok_or_else(|| {
+            TaskExecutionFailure::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Invalid client tool result",
+                "Expected call_id, content, and optional boolean is_error within the callback limits.",
+            )
+        })?;
+        let call_id = params["call_id"].as_str().expect("validated call ID").to_owned();
+        let local = self.commands.as_ref()
+            .is_some_and(|registry| registry.resolve_client_tool(owner, task, &params));
+        if !local && self.remote_control(
+            "client_tool_result", owner, task, Value::Object(params), "resolved",
+        )?.is_none() {
+            return Err(TaskExecutionFailure::new(
+                StatusCode::NOT_FOUND, "task_not_found", "Pending client tool not found",
+                "No live client tool call with this ID belongs to this task.",
+            ));
+        }
+        Ok(json!({"taskId": task, "callId": call_id, "resolved": true}))
+    }
+
     fn guidance_storage_failure(code: &str, detail: &str) -> TaskExecutionFailure {
         let status = match code {
             "database_not_found" => StatusCode::NOT_FOUND,
@@ -264,6 +289,7 @@ impl ExecutionPort for NativeExecution {
         }
         if request.path == "/api/v4/tasks/start"
             || (self.human_gates.is_some() && request.path == "/api/v4/chat/human-response")
+            || (self.commands.is_some() && task_segment(&request.path, "/tool_result").is_some())
             || task_segment(&request.path, "/abort").is_some()
             || chat_abort_task_id(&request.path).is_some()
             || (self.commands.is_some()
@@ -276,7 +302,7 @@ impl ExecutionPort for NativeExecution {
         Err(ExecutionError::UnsupportedOperation {
             endpoint,
             owner: ExecutionOwner::NativeCore,
-            reason: "start and abort are native; tool_result, \
+            reason: "start, abort and client-tool callbacks are native; \
                      orchestration, scheduler/timer, channel outbox, motion, project dispatch, \
                      research resume and swarm stop still belong to the retained execution host",
         })
@@ -366,6 +392,13 @@ impl ExecutionPort for NativeExecution {
                 })?;
             return Ok(ExecutionReceipt { task_id: params.0.trim().to_owned(), accepted: true });
         }
+        if let Some(task_id) = task_segment(&request.path, "/tool_result") {
+            self.deliver_client_tool(owner_user_id, &task_id, request.body.as_ref().unwrap_or(&Value::Null))
+                .map_err(|failure| ExecutionError::NativeRefusal {
+                    endpoint, status: failure.status, code: failure.code, detail: failure.detail,
+                })?;
+            return Ok(ExecutionReceipt { task_id, accepted: true });
+        }
         if let Some(task_id) = chat_background_task_id(&request.path) {
             let params = request.body.as_ref().and_then(Value::as_object)
                 .filter(|params| params.len() == 2)
@@ -445,6 +478,14 @@ impl ExecutionPort for NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn answer_client_tool(
+        &self, owner: i64, task: &str, body: &Value,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
+            .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
+        self.deliver_client_tool(owner, task, body)
+    }
+
     fn answer_command_stdin(
         &self, owner: i64, stdin_id: &str, line: Option<&str>,
     ) -> Result<Value, TaskExecutionFailure> {
@@ -1054,8 +1095,8 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn split_control_is_used_only_after_a_local_miss() {
+    #[tokio::test]
+    async fn split_control_is_used_only_after_a_local_miss() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         let root = std::env::temp_dir().join(format!("tofu-split-stdin-{}", std::process::id()));
@@ -1083,6 +1124,8 @@ mod tests {
                 ("interrupt", "resident-task", 7, json!({}), json!({"interrupted":true,"pid":42})),
                 ("background", "resident-task", 7, json!({"round_num":2,"tool_call_id":"cmd"}), json!({"backgrounded":true,"commandId":"bg-42"})),
                 ("stdin_response", "uncertain", 7, json!({"input":null}), json!({"resolved":false})),
+                ("client_tool_result", "resident-task", 9, json!({"call_id":"ctool","content":"foreign","is_error":false}), Value::Null),
+                ("client_tool_result", "resident-task", 7, json!({"call_id":"ctool","content":"client reply","is_error":false}), json!({"resolved":true})),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut header = [0; 4];
@@ -1113,6 +1156,29 @@ mod tests {
         assert_eq!(execution.interrupt_command(7,"resident-task").unwrap()["pid"], 42);
         assert_eq!(execution.background_command(7,"resident-task",2,"cmd").unwrap()["commandId"], "bg-42");
         assert_eq!(execution.send_stdin(7,"uncertain",None).unwrap_err().status, StatusCode::SERVICE_UNAVAILABLE);
+        let execution = Arc::new(execution);
+        let routes = tofu_front_host::routes::NativeRoutes::with_store(
+            Arc::new(crate::storage::UnconfiguredStorage),
+        ).with_task_execution(execution.clone());
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
+        for (owner, content, expected) in [
+            (9, "foreign", StatusCode::NOT_FOUND),
+            (7, "client reply", StatusCode::OK),
+        ] {
+            let principal = tofu_front_host::auth::AuthContext {
+                key_id: format!("k-{owner}"), name: "client tool".into(),
+                scopes: ["tasks"].into_iter().map(str::to_owned).collect(),
+                rate_limit_rpm: 0, rate_limit_tpd: 0, via_open_mode: false,
+                owner_user_id: Some(owner), account_user_id: String::new(), tenant_id: None,
+            }.validate().unwrap();
+            let body = json!({"call_id": "ctool", "content": content}).to_string();
+            let response = routes.handle(
+                &Method::POST, "/api/v4/tasks/resident-task/tool_result", None,
+                &headers, body.into_bytes().into(), Some(&principal), "tool-result-test",
+            ).await.expect("native client tool result route");
+            assert_eq!(response.status(), expected);
+        }
         peer.join().unwrap();
 
         let mut stale = record;

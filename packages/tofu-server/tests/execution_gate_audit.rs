@@ -67,6 +67,7 @@ fn audit_indexed_resident_execution_routes() {
     }
     for endpoint in [
         "POST /api/v4/tasks/start",
+        "POST /api/v4/tasks/<task_id>/tool_result",
         "POST /api/v4/tasks/<task_id>/abort",
         "POST /api/v4/chat/abort/<task_id>",
         "POST /api/v4/chat/human-response",

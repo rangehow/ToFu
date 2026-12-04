@@ -2180,7 +2180,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         return;
     }
 
-    let attempt_config = attempt
+    let mut attempt_config = attempt
         .get("config")
         .and_then(Value::as_object)
         .cloned()
@@ -2248,6 +2248,25 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         claim.clone(),
         cancel.clone(),
     );
+
+    let mut client_tools = HashMap::new();
+    let conversation_input_allowed = ProductionToolPort::permits_conversation_input(Some(&attempt_config));
+    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+        let builtins = super::tools::builtin_tool_schemas().into_keys().collect();
+        match super::client_tool_handoff::ClientTool::prepare(specs, &builtins) {
+            Ok(tools) if tools.is_empty() || conversation_input_allowed => client_tools = tools,
+            Ok(_) => {
+                finish_worker_job(&ctx.client, task_id, &claim, "failed",
+                    json!({"code": "client_tools_forbidden", "detail": "Delegated tasks cannot use client tools."}));
+                return;
+            }
+            Err(detail) => {
+                finish_worker_job(&ctx.client, task_id, &claim, "failed",
+                    json!({"code": "client_tools_invalid", "detail": detail}));
+                return;
+            }
+        }
+    }
 
     let provider = match build_provider_from_config(
         ctx,
@@ -2322,7 +2341,8 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     .with_web(turn_web_cfg, ctx.search_cli.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_pyhost(ctx.pyhost.clone());
-    if ProductionToolPort::permits_conversation_input(Some(&attempt_config)) && !conversation_id.is_empty() {
+    tools.client_tools = client_tools;
+    if conversation_input_allowed && !conversation_id.is_empty() {
         tools = tools.with_command_stdin()
             .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
     }

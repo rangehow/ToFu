@@ -1045,14 +1045,18 @@ written, and editable, by many people.
   Recovery claims a receipt from paginated history only when both the owner's
   GitHub user ID and the marker match. A negative read keeps an ambiguous item
   pending because a delayed or removed comment can be absent from history.
-  The pass accepts the established outbound policy and credential resolver
-  through `GitHubOutbound`. `GitHubVault` resolves the current enabled
-  owner's credential before each routed request using the same Rust vault
-  reader as Settings. It verifies the account identity and API origin,
-  including redirects and pagination. The resident still needs to bind the
-  shared outbound route authority and schedule startup/wake/retry passes.
-  The Rust integration test uses TofuDB and a loopback GitHub mock and runs
-  with `cargo test --locked --offline --manifest-path packages/tofu-channels-router/Cargo.toml --features native-outbox --test github_sender`.
+  The resident registers the GitHub wake for its authenticated storage owner.
+  Its owner-bound Rust child drains enabled accounts on startup, on wake, and
+  at the provider or shared network circuit's retry time. The worker reads the
+  account through storage.v2 and resolves the current credential after route
+  admission, immediately before each exact request. `GitHubVault` uses the
+  same Rust vault reader as Settings and verifies account identity and API
+  origin for redirects and pagination. A proven failure before submission
+  stays queued. An ambiguous POST is settled through exact-marker history.
+  The native Settings flow still requires the GitHub token verification
+  callback for newly enabled accounts.
+  The real-child regression uses TofuDB and a loopback HTTPS GitHub mock:
+  `cargo test --locked --offline --manifest-path packages/tofu-mcp/Cargo.toml --test native_github_outbox`.
 - **Rate limits.** `retry-after`, else `x-ratelimit-remaining: 0` until
   `x-ratelimit-reset` (measured against the response's `Date`, so local clock
   skew cannot shorten the wait), else (`429` or a secondary-limit message) at

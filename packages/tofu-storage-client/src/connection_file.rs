@@ -1,0 +1,71 @@
+//! Manager-published connection file used by the resident storage clients.
+
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::ClientConfig;
+
+fn decode_hex_token(hex: &str) -> Result<Vec<u8>, String> {
+    if hex.is_empty() || hex.len() & 1 != 0 {
+        return Err("token_hex must be non-empty even-length hex".into());
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let s = std::str::from_utf8(pair).map_err(|_| "invalid UTF-8 in token_hex")?;
+        let byte = u8::from_str_radix(s, 16).map_err(|_| "invalid hex digit in token_hex")?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+/// Read the authenticated owner and loopback connection parameters published by the manager.
+pub fn read_connection_file(path: &Path) -> Result<ClientConfig, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| format!("failed reading storage config {}: {err}", path.display()))?;
+    let cfg: Value =
+        serde_json::from_str(&raw).map_err(|err| format!("invalid storage config JSON: {err}"))?;
+    let host = cfg
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or("127.0.0.1");
+    if host != "127.0.0.1" && host != "::1" && host != "localhost" {
+        return Err(format!(
+            "storage config host must be loopback, got {host:?}"
+        ));
+    }
+    let port = cfg
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .ok_or_else(|| "storage config requires positive port".to_owned())?;
+    let owner_user_id = cfg
+        .get("owner_user_id")
+        .or_else(|| cfg.get("ownerId"))
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0)
+        .ok_or_else(|| "storage config requires positive owner_user_id/ownerId".to_owned())?;
+    let tenant_id = cfg
+        .get("tenant_id")
+        .or_else(|| cfg.get("tenantId"))
+        .and_then(Value::as_u64);
+    let token = if let Some(hex) = cfg.get("token_hex").and_then(Value::as_str) {
+        decode_hex_token(hex)?
+    } else if let Some(raw_token) = cfg
+        .get("token")
+        .or_else(|| cfg.get("authToken"))
+        .and_then(Value::as_str)
+    {
+        raw_token.as_bytes().to_vec()
+    } else {
+        return Err("storage config requires token, authToken, or token_hex".into());
+    };
+    Ok(ClientConfig::new(
+        host,
+        port,
+        &token,
+        owner_user_id,
+        tenant_id,
+    ))
+}

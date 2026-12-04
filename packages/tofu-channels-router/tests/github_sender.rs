@@ -284,7 +284,7 @@ fn unknown_submission_reconciles_after_restart_and_never_reposts_on_insufficient
     store.queue(SECOND, THREAD, 2, "queued");
     executor(&store.client, |request| {
         assert!(request.body.is_some());
-        Err(GitHubRequestError)
+        Err(GitHubRequestError::Ambiguous)
     })
     .run_pass()
     .unwrap();
@@ -473,4 +473,36 @@ fn vault_reads_the_current_credential_only_for_the_enabled_owner_and_origin() {
         }),
     );
     assert!(vault.resolve(&request).unwrap().is_none());
+}
+
+#[test]
+fn a_proven_unsent_request_stays_queued_until_the_shared_recovery_time() {
+    let store = Store::new();
+    store.queue(FIRST, THREAD, 1, "queued");
+    let result = executor(&store.client, |_| {
+        Err(GitHubRequestError::NotSubmitted {
+            retry_after_ms: Some(60_000),
+        })
+    })
+    .run_pass()
+    .unwrap();
+    let mut queued = item(&store.client, FIRST);
+    assert_eq!(queued["state"], "queued");
+    assert_eq!(queued["error"], "not_connected");
+    assert_eq!(queued["notBeforeMs"].as_i64(), result.retry_at_ms);
+    executor(&store.client, |_| {
+        panic!("retry ran ahead of the circuit reopening")
+    })
+    .run_pass()
+    .unwrap();
+
+    queued["notBeforeMs"] = json!(1);
+    put(&store.client, &format!("u7/outbox/{FIRST}"), queued);
+    executor(&store.client, |request| {
+        assert!(request.body.is_some());
+        Ok(response(201, comment(20, 19, FIRST), &[]))
+    })
+    .run_pass()
+    .unwrap();
+    assert_eq!(item(&store.client, FIRST)["state"], "sent");
 }

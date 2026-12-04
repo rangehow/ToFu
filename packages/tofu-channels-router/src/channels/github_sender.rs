@@ -39,7 +39,13 @@ pub struct GitHubRequest<'a> {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct GitHubRequestError;
+pub enum GitHubRequestError {
+    /// No request reached the provider. A shared route may supply its recovery hint.
+    NotSubmitted {
+        retry_after_ms: Option<i64>,
+    },
+    Ambiguous,
+}
 
 /// Exact-name, owner-scoped access to the vault used by channel Settings.
 /// The outbound host resolves a token immediately before preparing its routed
@@ -64,7 +70,9 @@ impl GitHubVault {
         if request.owner_id != self.client.owner_id() || request.owner_id == 0 {
             return Ok(None);
         }
-        let account = read_account(&self.client).map_err(|_| GitHubRequestError)?;
+        let account = read_account(&self.client).map_err(|_| GitHubRequestError::NotSubmitted {
+            retry_after_ms: None,
+        })?;
         let Some(account) = account.filter(|account| {
             account.credential == request.credential_name
                 && account.uid == request.github_user_id
@@ -86,7 +94,9 @@ impl GitHubVault {
         let value = self
             .files
             .read_vault_entry(&account.credential)
-            .map_err(|_| GitHubRequestError)?;
+            .map_err(|_| GitHubRequestError::NotSubmitted {
+                retry_after_ms: None,
+            })?;
         Ok(value
             .filter(|token| !token.is_empty() && !token.contains(char::is_whitespace))
             .map(GitHubToken))
@@ -199,11 +209,18 @@ impl GitHubOutbox {
     }
 
     pub fn run_pass(&self) -> StorageResult<GitHubPass> {
+        self.run_pass_while(|| true)
+    }
+
+    pub fn run_pass_while(&self, active: impl Fn() -> bool) -> StorageResult<GitHubPass> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut report = GitHubPass::default();
+        if !active() {
+            return Ok(report);
+        }
         if state.blocked_until_ms > now_ms() {
             report.retry_at_ms = Some(state.blocked_until_ms);
             return Ok(report);
@@ -212,9 +229,12 @@ impl GitHubOutbox {
             return Ok(report);
         };
         let owner = self.client.owner_id();
-        let rows = self.scan_index(owner)?;
+        let rows = self.scan_index(owner, &active)?;
         let mut items = Vec::new();
         for index in rows {
+            if !active() {
+                return Ok(report);
+            }
             let Some(id) = index["value"]["itemId"].as_str().filter(|id| valid_id(id)) else {
                 continue;
             };
@@ -262,6 +282,9 @@ impl GitHubOutbox {
         )?;
         for indices in plan["groups"].as_array().into_iter().flatten() {
             for idx in indices.as_array().into_iter().flatten() {
+                if !active() {
+                    return Ok(report);
+                }
                 let (key, index, row) = &items[idx.as_u64().expect("outbox plan index") as usize];
                 let item = &row["value"];
                 if let Some(at) = item["notBeforeMs"].as_i64().filter(|at| *at > now_ms()) {
@@ -288,6 +311,13 @@ impl GitHubOutbox {
                 match step {
                     Step::Sent => self.remove_index(index)?,
                     Step::Failed => (),
+                    Step::Deferred(at) => {
+                        if let Some(at) = at {
+                            report.retry_at_ms =
+                                Some(report.retry_at_ms.map_or(at, |other| other.min(at)));
+                        }
+                        break;
+                    }
                     Step::Blocked => {
                         if state.blocked_until_ms > now_ms() {
                             report.retry_at_ms = Some(state.blocked_until_ms);
@@ -301,11 +331,11 @@ impl GitHubOutbox {
         Ok(report)
     }
 
-    fn scan_index(&self, owner: u64) -> StorageResult<Vec<Value>> {
+    fn scan_index(&self, owner: u64, active: &impl Fn() -> bool) -> StorageResult<Vec<Value>> {
         let prefix = format!("u{owner}/outbox-active/github:");
         let mut after = String::new();
         let mut rows = Vec::new();
-        loop {
+        while active() {
             let mut payload = json!({"namespace": NAMESPACE, "prefix": prefix,
                 "limit": STORAGE_LIST_PAGE_SIZE, "include_value": true});
             if !after.is_empty() {
@@ -326,9 +356,10 @@ impl GitHubOutbox {
             let finished = page.len() < STORAGE_LIST_PAGE_SIZE;
             rows.extend(page);
             if finished {
-                return Ok(rows);
+                break;
             }
         }
+        Ok(rows)
     }
 
     fn get(&self, key: &str) -> StorageResult<Value> {
@@ -437,6 +468,20 @@ impl GitHubOutbox {
                     github::marker_suffix(item["id"].as_str().expect("validated outbox ID"));
                 let payload = json!({"body": format!("{text}{marker}")});
                 let response = self.request(account, url.clone(), Some(&payload));
+                if let Err(GitHubRequestError::NotSubmitted { retry_after_ms }) = response {
+                    let next = transition(
+                        "channels.outbox.transition_defer",
+                        json!({
+                            "record": claim["value"], "code": "not_connected",
+                            "now_ms": now_ms(), "retry_after_ms": retry_after_ms,
+                        }),
+                    )?["record"]
+                        .clone();
+                    let at = next["notBeforeMs"].as_i64();
+                    return Ok(self
+                        .compare_put(key, &claim, next)?
+                        .map_or(Step::Blocked, |_| Step::Deferred(at)));
+                }
                 state.last_mutation = Some(Instant::now());
                 classify_submission(response, state)
             }
@@ -555,9 +600,9 @@ impl GitHubOutbox {
                 return Ok(response);
             }
             url = request_target(&account.base, &url, response.header("location"))
-                .ok_or(GitHubRequestError)?;
+                .ok_or(GitHubRequestError::Ambiguous)?;
         }
-        Err(GitHubRequestError)
+        Err(GitHubRequestError::Ambiguous)
     }
 }
 
@@ -565,6 +610,7 @@ impl GitHubOutbox {
 enum Step {
     Sent,
     Failed,
+    Deferred(Option<i64>),
     Blocked,
 }
 

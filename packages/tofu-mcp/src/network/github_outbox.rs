@@ -1,0 +1,307 @@
+//! The resident's coalesced, owner-scoped GitHub outbox worker.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use tofu_channels_router::channels::github_sender::{
+    GitHubOutbound, GitHubOutbox, GitHubRequest, GitHubRequestError, GitHubResponse, GitHubToken,
+    GitHubVault,
+};
+use tofu_storage_client::{read_connection_file, StorageV2Client};
+use tokio::runtime::Handle;
+use tokio::sync::{oneshot, Notify};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::callback::BindingCalls;
+
+use super::native::NativeNetworkBinding;
+use super::{NetworkClient, NetworkError};
+
+struct Outbound {
+    binding: Arc<NativeNetworkBinding>,
+    network: NetworkClient,
+    vault: Arc<GitHubVault>,
+    runtime: Handle,
+    stop: CancellationToken,
+}
+
+fn deferred(retry_after_ms: Option<i64>) -> GitHubRequestError {
+    GitHubRequestError::NotSubmitted { retry_after_ms }
+}
+
+impl GitHubOutbound for Outbound {
+    fn request(&self, request: GitHubRequest<'_>) -> Result<GitHubResponse, GitHubRequestError> {
+        if self.stop.is_cancelled() {
+            return Err(deferred(None));
+        }
+        self.runtime.block_on(async {
+            let url = request.url.as_str();
+            let exchange = self.network.send_authorized(
+                url,
+                || self.authorize(&request),
+                |client, token| {
+                    let request_builder = match request.body {
+                        Some(body) => client.post(url).json(body),
+                        None => client.get(url),
+                    };
+                    request_builder
+                        .bearer_auth(token.as_str())
+                        .header("Accept", "application/vnd.github+json")
+                        .header("X-GitHub-Api-Version", request.api_version)
+                        .header("User-Agent", "ToFu")
+                },
+            );
+            let result = tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => return Err(GitHubRequestError::Ambiguous),
+                result = exchange => result,
+            };
+            let response = match result {
+                Ok(response) => response,
+                Err(error) if error.is_connect() || matches!(error, NetworkError::Authority(_)) => {
+                    let delay = self
+                        .binding
+                        .ask(
+                            "network.recovery_delay",
+                            json!({"url": url, "scope": "global"}),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|value| value["delay_ms"].as_i64());
+                    return Err(deferred(delay));
+                }
+                Err(_) => return Err(GitHubRequestError::Ambiguous),
+            };
+            let status = i64::from(response.status().as_u16());
+            let headers: HashMap<_, _> = response
+                .headers()
+                .iter()
+                .filter_map(|(key, value)| Some((key.as_str().into(), value.to_str().ok()?.into())))
+                .collect();
+            let bytes = tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => return Err(GitHubRequestError::Ambiguous),
+                result = response.bytes() => result,
+            }
+            .map_err(|_| GitHubRequestError::Ambiguous)?;
+            let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            Ok(GitHubResponse {
+                status,
+                body,
+                headers,
+            })
+        })
+    }
+}
+
+impl Outbound {
+    async fn authorize(&self, request: &GitHubRequest<'_>) -> Result<GitHubToken, NetworkError> {
+        let error = || NetworkError::Authority("GitHub account is unavailable".into());
+        let vault = self.vault.clone();
+        let stop = self.stop.clone();
+        let (configured, resolved) = oneshot::channel();
+        let owner_id = request.owner_id;
+        let credential_name = request.credential_name.to_owned();
+        let github_user_id = request.github_user_id.to_owned();
+        let api_base_url = request.api_base_url.clone();
+        let url = request.url.clone();
+        std::thread::Builder::new()
+            .name("tofu-github-credential".into())
+            .spawn(move || {
+                if stop.is_cancelled() {
+                    return;
+                }
+                let result = vault.resolve(&GitHubRequest {
+                    owner_id,
+                    credential_name: &credential_name,
+                    github_user_id: &github_user_id,
+                    api_base_url: &api_base_url,
+                    url: &url,
+                    api_version: "",
+                    body: None,
+                });
+                let _ = configured.send(result);
+            })
+            .map_err(|_| error())?;
+        resolved
+            .await
+            .map_err(|_| error())?
+            .map_err(|_| error())?
+            .ok_or_else(error)
+    }
+}
+
+/// Mount configuration remains available if the storage authority is
+/// temporarily unavailable while the child starts.
+pub(crate) struct GitHubMount {
+    owner: u64,
+    storage_path: PathBuf,
+    config_dir: PathBuf,
+    binding: Arc<NativeNetworkBinding>,
+    state: Mutex<MountState>,
+}
+
+#[derive(Default)]
+struct MountState {
+    closed: bool,
+    worker: Option<Arc<GitHubWorker>>,
+}
+
+impl GitHubMount {
+    pub(crate) fn new(
+        owner: u64,
+        storage_path: PathBuf,
+        config_dir: PathBuf,
+        binding: Arc<NativeNetworkBinding>,
+    ) -> Self {
+        let result = Self {
+            owner,
+            storage_path,
+            config_dir,
+            binding,
+            state: Mutex::new(MountState::default()),
+        };
+        let _ = result.wake();
+        result
+    }
+
+    pub(crate) fn wake(&self) -> std::io::Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.closed {
+            return Err(std::io::Error::other("GitHub outbox is stopping"));
+        }
+        if state.worker.is_none() {
+            state.worker = Some(Arc::new(GitHubWorker::start(
+                self.owner,
+                &self.storage_path,
+                &self.config_dir,
+                self.binding.clone(),
+            )?));
+        }
+        state.worker.as_ref().expect("mounted worker").wake();
+        Ok(())
+    }
+
+    pub(crate) async fn close(&self) {
+        let worker = {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.closed = true;
+            state.worker.take()
+        };
+        if let Some(worker) = worker {
+            worker.close().await;
+        }
+    }
+}
+
+struct GitHubWorker {
+    wake: Arc<Notify>,
+    stop: CancellationToken,
+    task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+}
+
+impl GitHubWorker {
+    fn start(
+        owner: u64,
+        storage_path: &Path,
+        config_dir: &Path,
+        binding: Arc<NativeNetworkBinding>,
+    ) -> std::io::Result<Self> {
+        let config = read_connection_file(storage_path).map_err(std::io::Error::other)?;
+        if config.owner_id != owner {
+            return Err(std::io::Error::other(
+                "GitHub outbox storage owner mismatch",
+            ));
+        }
+        let client = Arc::new(
+            StorageV2Client::new(config)
+                .map_err(|_| std::io::Error::other("GitHub outbox storage session unavailable"))?,
+        );
+        client.install_credential_redaction(config_dir);
+        let stop = CancellationToken::new();
+        let outbound = Arc::new(Outbound {
+            network: binding.exact_client(Some("global".into())),
+            binding,
+            vault: Arc::new(GitHubVault::new(client.clone(), config_dir)),
+            runtime: Handle::current(),
+            stop: stop.clone(),
+        });
+        let outbox = Arc::new(GitHubOutbox::new(client, outbound));
+        let wake = Arc::new(Notify::new());
+        let task = tokio::spawn(worker(outbox, Arc::clone(&wake), stop.clone()));
+        wake.notify_one();
+        Ok(Self {
+            wake,
+            stop,
+            task: tokio::sync::Mutex::new(Some(task)),
+        })
+    }
+
+    pub(crate) fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    pub(crate) async fn close(&self) {
+        self.stop.cancel();
+        let task = self.task.lock().await.take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    }
+}
+
+async fn worker(outbox: Arc<GitHubOutbox>, wake: Arc<Notify>, stop: CancellationToken) {
+    let mut retry_at = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            _ = wake.notified() => (),
+            _ = until(retry_at) => (),
+        }
+        let (done, running) = oneshot::channel();
+        let outbox = outbox.clone();
+        let active = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("tofu-github-outbox".into())
+            .spawn(move || {
+                let result = outbox.run_pass_while(|| !active.is_cancelled());
+                let _ = done.send(result);
+            });
+        let Ok(thread) = thread else { continue };
+        let result = running.await;
+        let _ = thread.join();
+        retry_at = match result {
+            Ok(Ok(report)) => report.retry_at_ms,
+            Ok(Err(error)) => error
+                .retry_after_ms
+                .filter(|delay| *delay > 0)
+                .and_then(|delay| {
+                    i64::try_from(delay)
+                        .ok()
+                        .map(|delay| unix_ms().saturating_add(delay))
+                }),
+            Err(_) => None,
+        };
+    }
+}
+
+async fn until(at: Option<i64>) {
+    if let Some(at) = at {
+        let wait = u64::try_from(at.saturating_sub(unix_ms()).max(0)).unwrap_or(u64::MAX);
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+fn unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}

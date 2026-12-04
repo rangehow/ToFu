@@ -4,7 +4,13 @@
 
 use std::path::PathBuf;
 
-fn native_launch() -> Result<Option<(u64, PathBuf)>, &'static str> {
+struct NativeLaunch {
+    owner: u64,
+    config_dir: PathBuf,
+    channel_storage: Option<PathBuf>,
+}
+
+fn native_launch() -> Result<Option<NativeLaunch>, &'static str> {
     let mut args = std::env::args_os().skip(1);
     let Some(option) = args.next() else {
         return Ok(None);
@@ -25,10 +31,24 @@ fn native_launch() -> Result<Option<(u64, PathBuf)>, &'static str> {
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .ok_or("missing native network configuration directory")?;
+    let channel_storage = match args.next() {
+        None => None,
+        Some(arg) if arg == "--channel-storage-config" => Some(
+            args.next()
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .ok_or("missing channel storage configuration file")?,
+        ),
+        Some(_) => return Err("unexpected host arguments"),
+    };
     if args.next().is_some() {
         return Err("unexpected host arguments");
     }
-    Ok(Some((owner, config_dir)))
+    Ok(Some(NativeLaunch {
+        owner,
+        config_dir,
+        channel_storage,
+    }))
 }
 
 fn main() -> std::process::ExitCode {
@@ -52,9 +72,11 @@ fn main() -> std::process::ExitCode {
     let result = match launch {
         None => runtime.block_on(tofu_mcp::host::run()),
         #[cfg(feature = "native-network")]
-        Some((owner, config_dir)) => {
-            runtime.block_on(tofu_mcp::host::run_native(owner, config_dir))
-        }
+        Some(launch) => runtime.block_on(tofu_mcp::host::run_native(
+            launch.owner,
+            launch.config_dir,
+            launch.channel_storage,
+        )),
         #[cfg(not(feature = "native-network"))]
         Some(_) => Err(std::io::Error::other("native network binding is not built")),
     };

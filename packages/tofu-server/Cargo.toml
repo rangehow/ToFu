@@ -28,7 +28,7 @@ fs2 = "0.4"
 http = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync", "time"] }
 tofu-core-rs = { path = "../tofu-core-rs" }
 tofu-core-lib = { path = "../tofu-core-lib" }
 tofu-mcp = { path = "../tofu-mcp", features = ["provider-streaming"] }
@@ -42,6 +42,7 @@ tofu-project = { path = "../tofu-project" }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+tempfile = "=3.27.0"
 tofu-research = { path = "../tofu-research" }
 tofu-sql-authority = { path = "../tofu-sql-authority" }
 # The black-box storage-backed route test speaks the same storage.v2 framing

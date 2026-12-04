@@ -209,7 +209,6 @@ const EXECUTION_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v4/tasks/start"),
     ("POST", "/api/v4/tasks/{task_id}/abort"),
     ("POST", "/api/v4/tasks/{task_id}/tool_result"),
-    ("POST", "/api/v4/orchestrations/run"),
     ("POST", "/api/v4/chat/abort/{task_id}"),
     ("POST", "/api/v4/chat/interrupt-command/{task_id}"),
     ("POST", "/api/v4/chat/background-command/{task_id}"),
@@ -321,7 +320,6 @@ mod tests {
             ("POST", "/api/v4/tasks/start"),
             ("POST", "/api/v4/tasks/task-1/abort"),
             ("POST", "/api/v4/tasks/task-1/tool_result"),
-            ("POST", "/api/v4/orchestrations/run"),
             ("POST", "/api/v4/chat/abort/task-1"),
             ("POST", "/api/v4/chat/stdin-response"),
             ("POST", "/api/v4/motion/videos"),
@@ -338,6 +336,7 @@ mod tests {
         for (method, path) in [
             ("POST", "/api/v4/channels/outbox/item/approve"),
             ("POST", "/api/v4/orchestrations/tasks"),
+            ("POST", "/api/v4/orchestrations/run"),
             ("GET", "/api/v4/tasks/start"),
             ("POST", "/api/v4/tasks/start/extra"),
             ("POST", "/api/v4/folders"),

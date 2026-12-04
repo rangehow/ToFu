@@ -22,6 +22,9 @@ use tofu_front_host::{serve, Config, FrontHost};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "native_routes/scheduled_agent.rs"]
+mod scheduled_agent;
+
 const EPOCH_A: &str = "0123456789abcdef";
 const DIGEST_5: &str = "0000000000000005";
 const DIGEST_6: &str = "0000000000000006";
@@ -2797,35 +2800,25 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     assert_eq!(tstat_other.status, 404);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    let history = send(
-        server.addr, "GET", "/api/v4/scheduler/tasks/task_agent/history",
-        &[("Authorization", "Bearer tofu_admin_owner1")],
-    ).await;
-    assert_eq!(history.status, 200);
-    for (outcome, status) in [
-        (json!({"outcome":"busy"}), 409),
-        (json!({"outcome":"started","execution_task_id":"scheduled-job"}), 200),
+    // 6. History (in-process log) and agent trigger still need a live owner;
+    // timer cancellation is native storage work.
+    for (method, path) in [
+        ("GET", "/api/v4/scheduler/tasks/task_agent/history"),
+        ("POST", "/api/v4/scheduler/tasks/task_agent/trigger"),
     ] {
-        store.push_override("scheduler.task.update", Ok(outcome));
-        let triggered = send(
-            server.addr, "POST", "/api/v4/scheduler/tasks/task_agent/trigger",
+        let resp = send(
+            server.addr,
+            method,
+            path,
             &[("Authorization", "Bearer tofu_admin_owner1")],
-        ).await;
-        assert_eq!(triggered.status, status, "{}", triggered.json());
-        assert_eq!(triggered.headers.get("x-proxied-by"), None);
-        if status == 200 {
-            assert_eq!(triggered.json()["data"]["execution_task_id"], "scheduled-job");
-        }
+        )
+        .await;
+        assert_eq!(resp.status, 200, "{method} {path}");
+        assert_eq!(
+            resp.headers.get("x-proxied-by").map(String::as_str),
+            Some("upstream")
+        );
     }
-    let commands = store.recorded_commands();
-    let manual = commands.iter().find(|command| {
-        command.operation == "scheduler.task.update" && command.payload.get("manual_delivery").is_some()
-    }).unwrap();
-    assert_eq!(manual.payload["user_id"], 1);
-    assert_eq!(manual.payload["manual_delivery"]["target"], "conv-1");
-    assert_eq!(manual.payload["manual_delivery"]["expected_revision"], 42);
-    assert_eq!(manual.payload["manual_delivery"]["config"]["model"], "gpt-4.1");
-    assert_eq!(manual.payload["manual_delivery"]["config"]["planMode"], true);
     for (status, task) in [(409, Value::Null), (200, json!("timer-job"))] {
         if status == 200 {
             store.seed_conversation(1, "conv-1", json!({"metadata": {"rev": 43, "settings": {}}}));
@@ -2860,7 +2853,7 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     .await;
     assert_eq!(cancelled.status, 200);
     assert_eq!(cancelled.headers.get("x-proxied-by"), None);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 2);
     std::fs::remove_dir_all(data_dir).unwrap();
 }
 

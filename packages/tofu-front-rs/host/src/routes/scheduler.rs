@@ -1028,6 +1028,9 @@ async fn handle_trigger_task(
     get_payload.insert("user_id".to_owned(), Value::from(owner_id));
     match routes.query("scheduler.task.get", get_payload).await {
         Ok(Value::Null) => Some(v4_not_found(method, "Task not found", path, request_id)),
+        Ok(Value::Object(obj)) if obj["task_type"] == "agent" && routes.task_execution().is_some() => {
+            Some(manual_trigger::deliver(routes, &obj, owner_id, task_id, method, path, request_id).await)
+        }
         Ok(Value::Object(obj)) => {
             if obj.get("task_type").and_then(Value::as_str) != Some("agent") {
                 return Some(v4_bad_request(
@@ -1037,7 +1040,8 @@ async fn handle_trigger_task(
                     request_id,
                 ));
             }
-            Some(manual_trigger::deliver(routes, &obj, owner_id, task_id, method, path, request_id).await)
+            // Eligible agent task — fall through to Python to execute live turn.
+            None
         }
         Ok(_) => Some(v4_not_found(method, "Task not found", path, request_id)),
         Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),

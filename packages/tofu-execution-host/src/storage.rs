@@ -25,6 +25,7 @@ use tofu_core_rs::engine::provider_wire::{
     HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
 };
 use tofu_core_rs::engine::redaction::{ExactValueRedactor, SettlementRedactor};
+use tofu_core_rs::engine::resident::ActiveTurnRegistry;
 use tofu_core_rs::engine::serve::LiveProjection;
 use tofu_core_rs::engine::storage_v2::{
     CheckpointArchive, SteerRequeue, StorageCredentialRedactor, StorageIdentity,
@@ -52,11 +53,15 @@ pub struct NativeEngineConfig {
 /// Production `EnginePortsFactory`.
 pub struct NativeEnginePortsFactory {
     config: NativeEngineConfig,
+    command_registry: Arc<ActiveTurnRegistry>,
 }
 
 impl NativeEnginePortsFactory {
     pub fn new(config: NativeEngineConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            command_registry: ActiveTurnRegistry::new(),
+        }
     }
 
     fn provider(
@@ -238,6 +243,10 @@ impl NativeEnginePortsFactory {
 }
 
 impl EnginePortsFactory for NativeEnginePortsFactory {
+    fn command_registry(&self) -> Option<&Arc<ActiveTurnRegistry>> {
+        Some(&self.command_registry)
+    }
+
     fn validate(&self, task: &StartRequest) -> Result<(), HostError> {
         self.provider(task)?;
         self.store(task).map(|_| ())
@@ -250,7 +259,7 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             workspace,
             task.identity.owner_user_id,
             task.identity.task_id.clone(),
-            None,
+            Some(Arc::clone(&self.command_registry)),
             None,
         );
         if let Some(client) = &self.config.storage_client {

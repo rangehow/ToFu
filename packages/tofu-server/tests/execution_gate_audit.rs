@@ -2,33 +2,8 @@
 
 use http::{Method, StatusCode};
 use serde_json::Value;
-use std::sync::Arc;
-use tofu_execution_host::{
-    CancelToken, EventSink, HostError, NativeExecutionHost, SessionLauncher, SessionReport,
-    StartRequest, TaskControl,
-};
-use tofu_server::native_execution::NativeExecution;
-
-struct RejectingLauncher;
-
-impl SessionLauncher for RejectingLauncher {
-    fn launch(
-        &self,
-        _task: &StartRequest,
-        _control: Arc<TaskControl>,
-        _cancel: CancelToken,
-        _sink: Arc<dyn EventSink>,
-    ) -> Result<SessionReport, HostError> {
-        Err(HostError::LaunchFailed {
-            detail: "test launcher".to_owned(),
-        })
-    }
-}
-
-fn execution() -> NativeExecution {
-    let host = Arc::new(NativeExecutionHost::new(Arc::new(RejectingLauncher)));
-    NativeExecution::new(host)
-}
+use std::path::PathBuf;
+use tofu_server::{compose, config::ServerConfig, logging::LogLevel};
 
 #[test]
 fn audit_indexed_resident_execution_routes() {
@@ -39,7 +14,17 @@ fn audit_indexed_resident_execution_routes() {
         "../../../contracts/api_endpoint_index_v1.json"
     ))
     .expect("valid endpoint index");
-    let gate = ExecutionGate::new(Arc::new(execution()));
+    let composition = compose(ServerConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        static_root: PathBuf::from("static"),
+        index_file: PathBuf::from("index.html"),
+        data_dir: PathBuf::from("data"),
+        storage: None,
+        proxy_secret: None,
+        log_level: LogLevel::Info,
+    })
+    .expect("standalone production composition");
+    let gate = ExecutionGate::new(composition.execution);
     let mut admitted = Vec::new();
     let mut refused = Vec::new();
     for endpoint in index["endpoints"].as_array().expect("indexed endpoints") {
@@ -84,6 +69,7 @@ fn audit_indexed_resident_execution_routes() {
         "POST /api/v4/tasks/start",
         "POST /api/v4/tasks/<task_id>/abort",
         "POST /api/v4/chat/abort/<task_id>",
+        "POST /api/v4/chat/interrupt-command/<task_id>",
     ] {
         assert!(admitted.iter().any(|item| item == endpoint), "{endpoint}");
     }

@@ -59,6 +59,16 @@ impl TaskExecutionFailure {
 
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
+    /// Stop the current command while keeping the Turn active.
+    fn interrupt_task_command(&self, _owner: i64, _task_id: &str) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "execution_operation_unsupported",
+            "Execution operation unsupported",
+            "the execution owner has no native foreground command control",
+        ))
+    }
+
     /// Start one task from the parsed `/api/v4/tasks/start` body. The port
     /// returns the v4 `data` payload.
     fn start_task(&self, owner_user_id: i64, body: &Value) -> Result<Value, TaskExecutionFailure>;

@@ -287,6 +287,7 @@ struct ForegroundCommandSlot {
     tool_call_id: String,
     pid: u32,
     handoff: BackgroundHandoffFn,
+    interrupt: CancelToken,
 }
 
 /// Live backgrounded command tracked by the resident execution host.
@@ -394,7 +395,7 @@ struct ActiveTurnEntry {
     cancel: CancelToken,
     pid: Option<u32>,
     work_unit: Option<Value>,
-    foreground_command: Option<ForegroundCommandSlot>,
+    foreground_commands: Vec<ForegroundCommandSlot>,
     started_at_ms: u64,
     steers: VecDeque<Value>,
     guidance_answers: VecDeque<String>,
@@ -459,7 +460,7 @@ impl ActiveTurnRegistry {
                 cancel: reg.cancel,
                 pid: reg.pid,
                 work_unit: None,
-                foreground_command: None,
+                foreground_commands: Vec::new(),
                 started_at_ms: now_unix_ms(),
                 steers: VecDeque::new(),
                 guidance_answers: VecDeque::new(),
@@ -517,6 +518,7 @@ impl ActiveTurnRegistry {
         task_id: &str,
         tool_call_id: &str,
         pid: u32,
+        interrupt: CancelToken,
         handoff: BackgroundHandoffFn,
     ) {
         if let Some(entry) = self
@@ -526,22 +528,24 @@ impl ActiveTurnRegistry {
             .get_mut(task_id)
         {
             entry.pid = Some(pid);
-            entry.foreground_command = Some(ForegroundCommandSlot {
+            entry.foreground_commands.push(ForegroundCommandSlot {
                 tool_call_id: tool_call_id.to_owned(),
                 pid,
                 handoff,
+                interrupt,
             });
         }
     }
 
-    pub fn clear_foreground_command(&self, task_id: &str) {
+    pub fn clear_foreground_command(&self, task_id: &str, pid: u32) {
         if let Some(entry) = self
             .turns
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(task_id)
         {
-            entry.foreground_command = None;
+            entry.foreground_commands.retain(|slot| slot.pid != pid);
+            entry.pid = entry.foreground_commands.last().map(|slot| slot.pid);
         }
     }
 
@@ -601,7 +605,7 @@ impl ActiveTurnRegistry {
             if entry.status != "running" || entry.cancel.is_cancelled() {
                 Err("task_not_running")
             } else {
-                match &entry.foreground_command {
+                match entry.foreground_commands.last() {
                     Some(slot) if slot.tool_call_id == tool_call_id && slot.pid > 0 => {
                         Ok(Arc::clone(&slot.handoff))
                     }
@@ -700,24 +704,19 @@ impl ActiveTurnRegistry {
         task_id: &str,
         reason: &str,
     ) -> Option<Value> {
-        let (cancel, pid) = {
-            let guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard
-                .get(task_id)
-                .filter(|e| e.owner_user_id == owner_user_id)?;
-            (entry.cancel.clone(), entry.pid)
-        };
-        cancel.cancel(reason);
-        match pid.filter(|&p| p > 0) {
-            Some(live_pid) => Some(json!({
-                "interrupted": true,
-                "pid": live_pid,
-            })),
-            None => Some(json!({
-                "interrupted": false,
-                "reason": "no_live_command_process",
-            })),
+        let active = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = active
+            .get(task_id)
+            .filter(|entry| entry.owner_user_id == owner_user_id)?;
+        if entry.cancel.is_cancelled() || entry.status != "running" {
+            return Some(json!({"interrupted": false, "reason": "task_not_running"}));
         }
+        let Some(slot) = entry.foreground_commands.last().filter(|slot| slot.pid > 0) else {
+            return Some(json!({"interrupted": false, "reason": "no_active_command"}));
+        };
+        // A command occurrence owns this token. The Turn token is untouched.
+        slot.interrupt.cancel(reason);
+        Some(json!({"interrupted": true, "pid": slot.pid}))
     }
 
     /// Owner-scoped steer enqueue into a live Turn's FIFO queue.
@@ -2369,7 +2368,19 @@ mod tests {
             vec!["proceed with option A".to_owned()]
         );
 
-        // Interrupt returns positive pid when live command PID exists, and cancels token.
+        // A bare task PID is insufficient to interrupt a command occurrence.
+        assert_eq!(
+            registry.interrupt_owned(7, "task-owner-7", "interrupt"),
+            Some(json!({"interrupted": false, "reason": "no_active_command"})),
+        );
+        let command = CancelToken::new();
+        registry.register_foreground_command(
+            "task-owner-7",
+            "call-1",
+            4242,
+            command.clone(),
+            Arc::new(|_| None),
+        );
         let interrupted = CommandControlClient::call(
             server.endpoint(),
             "interrupt",
@@ -2380,7 +2391,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(interrupted, json!({"interrupted": true, "pid": 4242}));
-        assert!(cancel_a.is_cancelled());
+        assert!(command.is_cancelled());
+        assert!(!cancel_a.is_cancelled());
+
+        let next = CancelToken::new();
+        registry.register_foreground_command(
+            "task-owner-7",
+            "call-2",
+            4243,
+            next.clone(),
+            Arc::new(|_| None),
+        );
+        registry.clear_foreground_command("task-owner-7", 4242);
+        assert_eq!(registry.interrupt_owned(9, "task-owner-7", "interrupt"), None);
+        assert!(!next.is_cancelled());
+        assert_eq!(
+            registry.interrupt_owned(7, "task-owner-7", "interrupt"),
+            Some(json!({"interrupted": true, "pid": 4243})),
+        );
+        assert!(next.is_cancelled());
+        assert!(!cancel_a.is_cancelled());
+        registry.clear_foreground_command("task-owner-7", 4243);
+        assert_eq!(
+            registry.interrupt_owned(7, "task-owner-7", "interrupt"),
+            Some(json!({"interrupted": false, "reason": "no_active_command"})),
+        );
 
         // Interrupt without a live PID omits `pid` per contract.
         let no_pid = CommandControlClient::call(
@@ -2394,7 +2429,7 @@ mod tests {
         .unwrap();
         assert_eq!(no_pid["interrupted"], false);
         assert!(no_pid.get("pid").is_none());
-        assert!(cancel_b.is_cancelled());
+        assert!(!cancel_b.is_cancelled());
 
         // Owner methods work with empty taskId.
         let activity = CommandControlClient::call(
@@ -2784,6 +2819,7 @@ mod tests {
                 "task-bg-7",
                 "call-cmd-1",
                 9876,
+                CancelToken::new(),
                 Arc::new(move |_budget| {
                     flag.store(true, Ordering::SeqCst);
                     Some("bg-9876-call-cmd-1".to_owned())

@@ -171,8 +171,15 @@ messages. A duplicate start of the same attempt is an idempotent receipt;
 another attempt of a running task is a typed `409`; a foreign owner reads as
 `404`. `POST /api/v4/tasks/{id}/abort` and its
 `POST /api/v4/chat/abort/{id}` alias accept a Stop through the engine's
-cancel token and settle the Turn through its normal terminal path. The
-`ExecutionPort` preflight admits start/abort and returns a typed
+cancel token and settle the Turn through its normal terminal path.
+`POST /api/v4/chat/interrupt-command/{task_id}` route targets the owner's
+current foreground command. Each running command registers its process and
+its own interrupt token. This route returns the signalled process ID when a
+command is present, and a reason when the task has no command to interrupt.
+The command runner reaps that process group, returns partial output, and
+allows the Turn to continue to the next model round.
+
+`ExecutionPort` preflight admits start, abort and command interrupt and returns a typed
 `501 execution_operation_unsupported` for the other execution routes; it never
 falls back to `503 execution_host_unavailable` once the native owner is
 composed, and no Python child is spawned. The independent server upgrades

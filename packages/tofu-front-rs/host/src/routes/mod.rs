@@ -285,6 +285,7 @@ pub struct NativeRoutes {
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
     last_mcp_activity_ms: AtomicU64,
     last_daily_report_generate_ms: AtomicU64,
+    myday_decompositions: myday::decomposition::Flights,
     last_probe_cells_start_ms: AtomicU64,
     last_vlm_parse_start_ms: AtomicU64,
     last_oauth_accounts_cmd_ms: AtomicU64,
@@ -334,6 +335,7 @@ impl NativeRoutes {
             colab_transport: None,
             last_mcp_activity_ms: AtomicU64::new(0),
             last_daily_report_generate_ms: AtomicU64::new(0),
+            myday_decompositions: myday::decomposition::Flights::default(),
             last_probe_cells_start_ms: AtomicU64::new(0),
             last_vlm_parse_start_ms: AtomicU64::new(0),
             last_oauth_accounts_cmd_ms: AtomicU64::new(0),
@@ -1019,7 +1021,7 @@ impl NativeRoutes {
     /// it transparently.
     #[allow(clippy::too_many_arguments)]
     pub async fn handle(
-        &self,
+        self: &Arc<Self>,
         method: &Method,
         path: &str,
         query: Option<&str>,
@@ -1036,7 +1038,7 @@ impl NativeRoutes {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_with_peer(
-        &self,
+        self: &Arc<Self>,
         method: &Method,
         path: &str,
         query: Option<&str>,
@@ -1055,7 +1057,7 @@ impl NativeRoutes {
     /// Dispatch with the timestamp captured before HTTP authentication and body reads.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_with_peer_at(
-        &self,
+        self: &Arc<Self>,
         method: &Method,
         path: &str,
         query: Option<&str>,

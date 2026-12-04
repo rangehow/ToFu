@@ -10,14 +10,7 @@
 //! - `DELETE` `/api/v4/myday/goals/{goal_id}/link`
 //! - `GET` / `HEAD` `/api/v4/myday/requests`
 //!
-//! Dynamic fallthrough to Python:
-//! - Any goal carrying a non-null `link` (Coordinator request evidence) or any
-//!   `w-*` evidence item falls through cleanly to Python so `request_evidence`
-//!   reads live Coordinator/Worker assignments.
-//!
-//! Intentionally kept proxied to Python:
-//! - `POST /api/v4/myday/goals/{id}/decompose` (LLM decomposition flight),
-//!   `POST /api/v4/myday/goals/{id}/link` (resolves Coordinator request).
+//! - `POST /api/v4/myday/goals/{id}/decompose`
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -29,6 +22,9 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::sync::Arc;
+
+pub(super) mod decomposition;
 
 const MYDAY_NAMESPACE: &str = "myday.goal.v1";
 const COORDINATION_NAMESPACE: &str = "project.coordination.binding.v1";
@@ -99,7 +95,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
-    routes: &NativeRoutes,
+    routes: &Arc<NativeRoutes>,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -164,26 +160,7 @@ pub(crate) async fn handle(
             if method != Method::POST {
                 return None;
             }
-            let Some(owner_id) = require_owner_id(principal) else {
-                return Some(v4_unauthorized(method, path, request_id));
-            };
-            if !is_valid_goal_id(&goal_id) {
-                return Some(v4_not_found(method, "Unknown goal", path, request_id));
-            }
-            let mut g_payload = Map::new();
-            g_payload.insert(
-                "namespace".to_owned(),
-                Value::String(MYDAY_NAMESPACE.to_owned()),
-            );
-            g_payload.insert(
-                "key".to_owned(),
-                Value::String(format!("u{owner_id}/goal/{goal_id}")),
-            );
-            match routes.query("record.get", g_payload).await {
-                Ok(Value::Null) => Some(v4_not_found(method, "Unknown goal", path, request_id)),
-                Ok(_) => None,
-                Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
-            }
+            Some(decomposition::handle(routes, goal_id, method, path, principal, request_id).await)
         }
         MyDayRoute::Unlink(goal_id) => match *method {
             Method::DELETE => {
@@ -348,6 +325,7 @@ fn project_unlinked_goal_view(goal: &Map<String, Value>) -> Value {
     })
 }
 
+#[derive(Clone)]
 enum GoalError {
     NotFound,
     BadRequest(String),
@@ -593,7 +571,14 @@ async fn handle_list_goals(
         let ib = b.get("id").and_then(Value::as_str).unwrap_or("");
         (ca, ia).cmp(&(cb, ib))
     });
-    let views: Vec<Value> = goals.iter().map(project_unlinked_goal_view).collect();
+    let active = routes.myday_decompositions.active_goals(owner_id, &crate::routes::tenant_id_str(principal));
+    let views: Vec<Value> = goals.iter().map(|goal| {
+        let mut view = project_unlinked_goal_view(goal);
+        if goal["id"].as_str().is_some_and(|id| active.contains(id)) {
+            view["decomposing"] = Value::Bool(true);
+        }
+        view
+    }).collect();
     Some(v4_conditional_read_response(
         method,
         headers,

@@ -626,8 +626,8 @@ into small items, and see roughly how far along each goal is: which items are
 done, in progress or not started. Unfinished items continue the next day, and
 he checks items off himself.
 
-**Decision:** the page is a goal tracker (`lib/myday/`,
-`contracts/myday_goals_v1.schema.json`, HTTP `routes/api_v1/myday.py`).
+**Decision:** the page is a goal tracker (`tofu-business-domains::myday`,
+`contracts/myday_goals_v1.schema.json`, HTTP `tofu-front-host::routes::myday`).
 
 - One portable record CAS per goal (`myday.goal.v1`, key `<owner>:<goalId>`)
   holds the goal's items. Goals are not dated: an unfinished item stays open
@@ -647,10 +647,13 @@ he checks items off himself.
   by normalized text and derived ID. It never adds an item that exists in any
   state, keeps every adopted, owner, evidence and dismissed item as stored, and
   replaces only untouched pending proposals. One run per goal per process: a
-  reload joins it, a client disconnect never cancels it. The model call uses
-  this page's optional-analysis policy (strict billing-stop admission, the
-  optional 429 allowance, `dispatch_chat` defaults). A failed call changes
-  nothing.
+  reload joins it, and its caller can disconnect while the independent flight
+  continues. The native route uses the owner's configured text completion,
+  checks the selected credential against strict billing-stop admission, and
+  returns a rate-limit error if the provider declines the single optional call.
+  Failed calls preserve the goal record. A concurrent item edit is retained by
+  reapplying the suggestion merge to the latest goal version. A changed goal
+  title or request link prevents publishing suggestions from the earlier input.
 - Progress is an estimate with one explainable formula:
   `percent = floor(100 * completed / counted)`, null when nothing counts.
   Counted items are owner items, adopted suggestions, and Worker evidence that

@@ -641,6 +641,7 @@ pub(crate) struct ResolvedProviderTarget {
     pub(crate) base_url: String,
     pub(crate) protocol: String,
     pub(crate) api_key: String,
+    pub(crate) credential_id: Option<String>,
     pub(crate) extra_headers: Vec<(String, String)>,
 }
 
@@ -901,6 +902,7 @@ pub(crate) async fn resolve_owner_provider_target(
         base_url,
         protocol,
         api_key,
+        credential_id: cred_obj.map(|credential| str_field(credential, "credential_id").to_owned()),
         extra_headers,
     })
 }

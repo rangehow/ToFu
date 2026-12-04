@@ -232,6 +232,15 @@ impl WorkerConversationPort for StorageWorkerConversations {
         let attempt_id = attempt["attemptId"]
             .as_str()
             .ok_or("missing dispatch attempt id")?;
+        let bound = self
+            .client
+            .command(
+                "turn.attempt.bind",
+                json!({"user_id":owner,"attempt_id":attempt_id,"task_id":task}).as_object(),
+                Some(&format!("{task}:bind")),
+                None,
+            )
+            .map_err(|error| format!("bind dispatch attempt: {}: {}", error.code, error.message))?;
         let current = self
             .client
             .query(
@@ -246,6 +255,9 @@ impl WorkerConversationPort for StorageWorkerConversations {
             current["status"].as_str(),
             Some("completed" | "failed" | "interrupted" | "truncated" | "superseded" | "cancelled")
         );
+        if !terminal && bound["taskId"] != task {
+            return Err("Dispatch attempt is not bound to the committed task".into());
+        }
         let base_revision = current["projectionRevision"]
             .as_u64()
             .ok_or("Missing dispatch Turn projection revision")?;

@@ -1171,10 +1171,10 @@ and verifies Unicode character ranges, quotes, source version, paper identity
 and the snapshot hash before supplying those cards. It retains each matching
 explicit gap and card reference with a gap digest and the original source span.
 The fixture retains one bound span from five supplied references.
-Historical synthesis without references remains pending. Verified spans do not
-settle claim entailment or novelty, and Survey stays open. This adds no provider
-call or journal entry. Additional reduction levels and semantic assessment
-remain open.
+Historical synthesis without references remains pending. Claim entailment and
+novelty require independent assessment, and Survey stays open. Evidence binding
+runs within the existing synthesis call and journal entry. Additional reduction
+levels and semantic assessment remain open.
 
 A Research record resume for a verified frozen plan can enqueue the missing
 initial reviews on the selected authority's resident worker. Admission

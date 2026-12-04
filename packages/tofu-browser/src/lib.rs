@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod access;
+pub mod bridge;
 pub mod adapters_workflows;
 pub mod advanced;
 pub mod authenticated_read;

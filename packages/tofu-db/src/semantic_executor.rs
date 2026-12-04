@@ -2300,11 +2300,15 @@ fn compile_turn(
         let attempt_id =
             deterministic_attempt_id(admitted, &conversation_id, &turn_id, &command_id)?;
         let attended_dispatch = payload.get("dispatch_principal").map(|principal| {
-            if operation != "regenerate" || dispatch_mode != "conversation_executor"
-                || target_actor.as_deref() != Some("assistant")
-                || target_kind.as_deref() != Some("reply")
+            let regenerate = operation == "regenerate";
+            if !matches!(operation.as_str(), "regenerate" | "continue") || dispatch_mode != "conversation_executor"
+                || (regenerate && (target_actor.as_deref() != Some("assistant") || target_kind.as_deref() != Some("reply")))
+                || (!regenerate && (resume_anchor.is_none()
+                    || discard_later_turn_ids.as_ref().is_some_and(|ids| !ids.is_empty())))
                 || input_update.as_ref().is_some_and(|update| {
-                    expected_input_projection_revision.is_none() || !crate::turn::valid_attended_input_edit(update)
+                    expected_input_projection_revision.is_none()
+                        || if regenerate { !crate::turn::valid_attended_input_edit(update) }
+                           else { !crate::turn::valid_resume_input_update(update) }
                 })
                 || !config["_dispatchRequestStartedAtMs"].as_u64().is_some_and(|clock| clock > 0)
             {
@@ -2319,7 +2323,7 @@ fn compile_turn(
                 .filter(|revision| !revision.is_null())
                 .map(|revision| revision.as_u64().ok_or(SemanticExecutionError::InvalidPayload))
                 .transpose()?;
-            Ok(crate::turn::AttendedRegenerateDispatch {
+            Ok(crate::turn::AttendedAttemptDispatch {
                 principal: principal.clone(), tenant_label, conversation_revision, reviewed_conversation_revision,
             })
         }).transpose()?;

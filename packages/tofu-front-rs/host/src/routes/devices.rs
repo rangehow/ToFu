@@ -1302,6 +1302,9 @@ async fn handle_desktop_nodes(
     let Some(owner) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    if let Err(error) = read_device_policy(routes, owner).await {
+        return v4_storage_problem(method, &error, path, request_id, false);
+    }
     let presence = match read_desktop_presence(routes, owner, &tenant_id_str(principal)).await {
         Ok(presence) => presence,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -2756,7 +2759,6 @@ async fn read_desktop_presence(
     owner: i64,
     tenant: &str,
 ) -> Result<DesktopPresence, RouteStorageError> {
-    read_device_policy(routes, owner).await?;
     let credentials = list_bridge_credentials(routes, owner, tenant).await?;
     let credential_rows = credentials
         .iter()
@@ -2913,6 +2915,9 @@ async fn handle_desktop_status(
     let visitor_arch = distribution::visitor_arch(ua, arch_hint);
 
     let tenant_id = tenant_id_str(principal);
+    if let Err(error) = read_device_policy(routes, owner).await {
+        return Some(v4_storage_problem(method, &error, path, request_id, false));
+    }
     let presence = match read_desktop_presence(routes, owner, &tenant_id).await {
         Ok(presence) => presence,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),

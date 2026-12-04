@@ -197,7 +197,7 @@ keeps a durable node registry in its selected storage authority
 The native v4 status, node directory and devices list share a read projection
 from the v3 bridge engine. It pairs each current node record with its active
 bridge credential in the caller's tenant, then looks up that exact connection.
-The status reports the most recent matching poll and counts queued commands
+The status reports the most recent matching poll and counts unsettled commands
 addressed to those current bindings. Replacing or removing a credential drops
 the previous connection from these reads immediately.
 

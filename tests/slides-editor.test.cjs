@@ -14,7 +14,17 @@ execFileSync(process.execPath, [path.join(root, 'scripts/vite_test_bundle.mjs'),
   cwd: root, input: `export { createSlidesEditor } from ${JSON.stringify(path.join(root, 'frontend/src/features/slides/controller.ts'))};`,
   stdio: ['pipe', 'pipe', 'pipe'],
 });
-const { createSlidesEditor } = require(bundle);
+const importWindow = new JSDOM('', { url: 'http://localhost' }).window;
+const previousWindow = global.window;
+let createSlidesEditor;
+try {
+  global.window = importWindow;
+  ({ createSlidesEditor } = require(bundle));
+} finally {
+  importWindow.close();
+  if (previousWindow === undefined) delete global.window;
+  else global.window = previousWindow;
+}
 test.after(() => fs.rmSync(temporary, { recursive: true, force: true }));
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 const settle = () => new Promise(resolve => setImmediate(resolve));

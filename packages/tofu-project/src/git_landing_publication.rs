@@ -312,6 +312,49 @@ fn finish(
         "previous_head": record.head, "source": record.source, "carried_paths": carried}))
 }
 
+fn verify_i18n_tree(root: &Path, tree: &str, env: &HashMap<String, String>) -> ProjectResult<()> {
+    let snapshot = TempDirGuard::new("tofu-landing-i18n-")?;
+    let archive = snapshot.path().join("candidate.tar");
+    let archive_arg = format!("--output={}", archive.display());
+    let generator = gi_command("i18n", true, "")?;
+    cl_git(
+        root,
+        &[
+            "archive",
+            &archive_arg,
+            tree,
+            "--",
+            "frontend/src/i18n",
+            &generator[1],
+        ],
+        env,
+        &[],
+        None,
+        true,
+    )?;
+    let extracted = Command::new("tar")
+        .args(["-xf"])
+        .arg(&archive)
+        .current_dir(snapshot.path())
+        .output()
+        .map_err(|error| landing_err(format!("extracting merged locale sources: {error}")))?;
+    if !extracted.status.success() {
+        return Err(landing_err("could not extract merged locale sources"));
+    }
+    let verified = Command::new(&generator[0])
+        .args(&generator[1..])
+        .current_dir(snapshot.path())
+        .output()
+        .map_err(|error| landing_err(format!("running the locale generator: {error}")))?;
+    if !verified.status.success() {
+        return Err(landing_err(format!(
+            "merged locale artifacts failed verification: {}",
+            truncate_chars(String::from_utf8_lossy(&verified.stderr).trim(), 800)
+        )));
+    }
+    Ok(())
+}
+
 pub fn land(start: &Path, branch: &str, env: &HashMap<String, String>) -> ProjectResult<Value> {
     if branch.is_empty() || branch.starts_with('-') {
         return Err(ProjectError::value("expected a branch name or commit"));
@@ -378,7 +421,15 @@ pub fn land(start: &Path, branch: &str, env: &HashMap<String, String>) -> Projec
         ));
     }
     let families = gi_affected_families(&changed_paths);
-    if !families.is_empty() {
+    if families == ["i18n"] {
+        if let Err(error) = verify_i18n_tree(Path::new(&top), tree, env) {
+            return Ok(refused_json(
+                &error.to_string(),
+                families,
+                "Run npm run generate:i18n against the merged sources and retry.",
+            ));
+        }
+    } else if !families.is_empty() {
         return Ok(refused_json(
             "landing requires generated-output reconciliation",
             families,
@@ -506,6 +557,47 @@ mod tests {
             .stdout_str()
             .trim()
             .to_owned()
+    }
+
+    #[test]
+    fn generated_i18n_must_match_the_merged_sources_before_publication() {
+        let repo = fixture();
+        let top = repo.path();
+        let source = "frontend/src/i18n/locales/en.json";
+        let generated = "frontend/src/i18n/contract.generated.ts";
+        let generator = "scripts/gen_i18n_contract.mjs";
+        for path in [source, generated, generator] {
+            fs::create_dir_all(top.join(path).parent().unwrap()).unwrap();
+        }
+        fs::write(top.join(source), "original").unwrap();
+        fs::write(top.join(generated), "original").unwrap();
+        fs::write(
+            top.join(generator),
+            format!(
+                "import {{readFileSync}} from 'node:fs';\nif (readFileSync('{source}', 'utf8') !== readFileSync('{generated}', 'utf8')) process.exit(1);\n"
+            ),
+        )
+        .unwrap();
+        git(top, &["add", "."]);
+        git(top, &["commit", "-qm", "i18n authority"]);
+        let root = git(top, &["rev-parse", "HEAD"]);
+        let source_branch = "i18n-update";
+        git(top, &["switch", "-qc", source_branch]);
+        fs::write(top.join(source), "updated").unwrap();
+        git(top, &["commit", "-qam", "update sources"]);
+        git(top, &["switch", "--detach", &root]);
+        git(top, &["switch", "-qc", "i18n-destination"]);
+        let env = std::env::vars().collect();
+        let refused = land(top, source_branch, &env).unwrap();
+        assert_eq!(refused["status"], "refused", "{refused}");
+        assert_eq!(git(top, &["rev-parse", "HEAD"]), root);
+        git(top, &["switch", "--quiet", source_branch]);
+        fs::write(top.join(generated), "updated").unwrap();
+        git(top, &["commit", "-qam", "generate catalogs"]);
+        git(top, &["switch", "--quiet", "i18n-destination"]);
+        let accepted = land(top, source_branch, &env).unwrap();
+        assert_eq!(accepted["status"], "landed", "{accepted}");
+        assert_eq!(fs::read_to_string(top.join(generated)).unwrap(), "updated");
     }
 
     fn fixture() -> TempDirGuard {

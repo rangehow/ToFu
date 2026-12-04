@@ -1,5 +1,17 @@
 # Rust builds run locally
 
+Run `make -k test-full` from a source checkout to run the root workspace and
+the standalone runtime suites, continuing after an individual target fails.
+Run `make contracts-check test-frontend` with the locked Node dependencies
+and Chromium available to verify generated HTTP metadata, browser tests and
+the production Vite graph. The Cargo commands use committed lockfiles and
+offline resolution. On a fresh runner, hydrate each owning manifest with
+`cargo fetch --locked --manifest-path <manifest>` first.
+
+The Python wrappers and parity oracles described below were retired on
+2026-12-04. The current process and storage recovery tests are exposed by
+`make test-chaos`; the HTTP and SSE suites are exposed by `make test-api`.
+
 Owner: the owning crate and its Cargo invocation. The local source-bound
 post-build parity runner is `scripts/local_rust_parity.py` (specification:
 `tests/meta/test_local_rust_parity.py`); the retired compatibility entry is

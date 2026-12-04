@@ -174,6 +174,14 @@ port factory binds:
 - redaction: the storage client's credential redactor, or exact-value
   redaction without storage.
 
+When the manager starts an independent execution host, it launches
+`tofu-engine serve` with the selected authority's connection document.
+`TOFU_CORE_RS_BIN` can point to a built engine. An invalid override or a
+missing binary fails preparation before an existing worker is drained. The
+manager still recognizes existing Python process records during drain so it
+can release their leases during an upgrade. An explicitly selected external
+storage endpoint supplies its own readiness evidence.
+
 Both storage authorities enforce the conversation startup Stop fence for
 submissions carrying the authenticated front door's request clock. They check
 the owner-scoped record before creating a new Turn pair and again in the

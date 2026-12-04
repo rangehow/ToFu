@@ -4383,8 +4383,8 @@
       "status": "documented"
     },
     "TOFU_CORE_RS_BIN": {
-      "description": "Test-only path to an explicitly built tofu-core-rs binary for CLI parity integration tests; tests skip when unset.",
-      "owner": "tests/llm/test_core_rs_parity_integration.py",
+      "description": "Path to the native tofu-engine binary for manager-owned independent execution. Relative paths resolve from the project. An unset value uses native binary discovery.",
+      "owner": "packages/tofu-manager/src/resident.rs",
       "status": "documented"
     },
     "TOFU_E2E_PYTHON": {

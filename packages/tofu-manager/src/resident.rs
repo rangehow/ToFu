@@ -1,4 +1,4 @@
-//! Manager ownership of resident hosts (`serverctl_pkg/resident_service.py`).
+//! Manager ownership of native storage and execution hosts.
 //!
 //! One process lease retained across API restarts and manager exec. This
 //! owner alone publishes PID evidence, signals and proves physical drain:
@@ -6,7 +6,6 @@
 //! writer only this manager keeps, so manager death is the host's EOF.
 //! Policies (storage, execution) supply identity, launch and preparation.
 
-use crate::child::{self, Spec};
 use crate::datapaths;
 use crate::envpolicy::Env;
 use crate::json::{read_object, write_private_atomic, Object, ObjectExt};
@@ -21,9 +20,8 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 
 /// `restart_budget.NATIVE_SERVICE_STOP_SECONDS`.
@@ -41,63 +39,33 @@ pub enum Kind {
     Execution,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExecutionRuntime {
-    Python,
-    Rust(PathBuf),
-}
-
-enum ManagedChild {
-    Std(Child),
-    Pid(libc::pid_t),
-}
+struct ManagedChild(libc::pid_t);
 
 impl ManagedChild {
-    fn try_wait_exited(&mut self) -> Option<String> {
-        match self {
-            ManagedChild::Std(child) => match child.try_wait() {
-                Ok(Some(status)) => Some(status.to_string()),
-                Ok(None) => None,
-                Err(error) => Some(error.to_string()),
-            },
-            ManagedChild::Pid(pid) => {
-                let mut status: libc::c_int = 0;
-                let rc = unsafe { libc::waitpid(*pid, &mut status, libc::WNOHANG) };
-                if rc > 0 {
-                    if libc::WIFEXITED(status) {
-                        Some(format!("exit status: {}", libc::WEXITSTATUS(status)))
-                    } else if libc::WIFSIGNALED(status) {
-                        Some(format!("signal: {}", libc::WTERMSIG(status)))
-                    } else {
-                        Some(format!("wait status: {status}"))
-                    }
-                } else if rc < 0
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
-                {
-                    Some("already reaped".to_owned())
-                } else {
-                    None
-                }
+    fn try_wait_exited(&self) -> Option<String> {
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(self.0, &mut status, libc::WNOHANG) };
+        if rc > 0 {
+            if libc::WIFEXITED(status) {
+                Some(format!("exit status: {}", libc::WEXITSTATUS(status)))
+            } else if libc::WIFSIGNALED(status) {
+                Some(format!("signal: {}", libc::WTERMSIG(status)))
+            } else {
+                Some(format!("wait status: {status}"))
             }
+        } else if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+            Some("already reaped".to_owned())
+        } else {
+            None
         }
     }
 
-    fn wait_blocking(&mut self) {
-        match self {
-            ManagedChild::Std(child) => {
-                let _ = child.wait();
-            }
-            ManagedChild::Pid(pid) => {
-                let mut status: libc::c_int = 0;
-                loop {
-                    let rc = unsafe { libc::waitpid(*pid, &mut status, 0) };
-                    if rc >= 0 {
-                        break;
-                    }
-                    if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                        break;
-                    }
-                }
+    fn wait_blocking(&self) {
+        let mut status: libc::c_int = 0;
+        loop {
+            let rc = unsafe { libc::waitpid(self.0, &mut status, 0) };
+            if rc >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
             }
         }
     }
@@ -145,7 +113,6 @@ pub struct ResidentService {
     pub kind: Kind,
     pub project: PathBuf,
     pub source_root: Option<PathBuf>,
-    pub python: String,
     pub state_path: PathBuf,
     pub lock_path: PathBuf,
     process: Mutex<Option<ManagedChild>>,
@@ -276,32 +243,23 @@ fn canonical_executable(path: &Path) -> Option<PathBuf> {
     Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
-/// Resolve the resident execution runtime (`tofu-engine serve` vs Python `execution_host`).
-///
-/// Precedence:
-/// 1. Explicit `TOFU_CORE_RS_BIN`:
-///    - `"python"` (case-insensitive) explicitly selects Python `serverctl_pkg.execution_host`.
-///    - Any other non-empty path MUST be an executable file (fail closed otherwise).
-/// 2. When `TOFU_CORE_RS_BIN` is unset:
-///    - Non-TofuDB SQLite/Postgres backends (`TOFU_PERSONAL_STORAGE_BACKEND != tofudb`)
-///      keep Python `execution_host` because `tofu-engine serve` speaks Storage v2.
-///    - Project-local compiled `tofu-engine` binaries are used if present.
-///    - Test fixtures that install a local fake `serverctl_pkg/execution_host.py` without
-///      `packages/tofu-core-rs/Cargo.toml` keep their Python test double deterministically.
-///    - Real Tofu projects auto-discover compiled `tofu-engine` beside `current_exe()`,
-///      under `source_root`, or on `PATH`, falling back to Python only if none is built.
+/// Find the native execution binary using the explicit override, checkout
+/// outputs, the manager's sibling binaries, the source root, then PATH.
+/// The execution binary uses the selected authority's connection document.
 pub fn resolve_execution_runtime(
     project: &Path,
     source_root: Option<&Path>,
     environment: &Env,
-) -> Result<ExecutionRuntime, String> {
+) -> Result<PathBuf, String> {
     if let Some(raw) = environment
         .get(EXECUTION_ENGINE_BIN_ENV)
         .map(|v| v.trim())
         .filter(|v| !v.is_empty())
     {
         if raw.eq_ignore_ascii_case("python") {
-            return Ok(ExecutionRuntime::Python);
+            return Err(format!(
+                "{EXECUTION_ENGINE_BIN_ENV}=python selects the retired Python execution host. Set it to the native tofu-engine binary or unset it."
+            ));
         }
         let candidate = Path::new(raw);
         let resolved = if candidate.is_absolute() {
@@ -310,16 +268,7 @@ pub fn resolve_execution_runtime(
             project.join(candidate)
         };
         return canonical_executable(&resolved)
-            .map(ExecutionRuntime::Rust)
             .ok_or_else(|| format!("{EXECUTION_ENGINE_BIN_ENV} is not an executable file: {raw}"));
-    }
-
-    let backend = environment
-        .get("TOFU_PERSONAL_STORAGE_BACKEND")
-        .map(|v| v.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !backend.is_empty() && backend != "tofudb" {
-        return Ok(ExecutionRuntime::Python);
     }
 
     for candidate in [
@@ -329,14 +278,8 @@ pub fn resolve_execution_runtime(
         project.join("target/debug/tofu-engine"),
     ] {
         if let Some(bin) = canonical_executable(&candidate) {
-            return Ok(ExecutionRuntime::Rust(bin));
+            return Ok(bin);
         }
-    }
-
-    let is_fake_python_fixture = project.join("serverctl_pkg/execution_host.py").is_file()
-        && !project.join("packages/tofu-core-rs/Cargo.toml").is_file();
-    if is_fake_python_fixture {
-        return Ok(ExecutionRuntime::Python);
     }
 
     let mut external_candidates = Vec::new();
@@ -355,7 +298,7 @@ pub fn resolve_execution_runtime(
     }
     for candidate in external_candidates {
         if let Some(bin) = canonical_executable(&candidate) {
-            return Ok(ExecutionRuntime::Rust(bin));
+            return Ok(bin);
         }
     }
 
@@ -366,11 +309,13 @@ pub fn resolve_execution_runtime(
         .unwrap_or_default();
     for entry in std::env::split_paths(&path_var) {
         if let Some(bin) = canonical_executable(&entry.join("tofu-engine")) {
-            return Ok(ExecutionRuntime::Rust(bin));
+            return Ok(bin);
         }
     }
 
-    Ok(ExecutionRuntime::Python)
+    Err(format!(
+        "Native execution binary 'tofu-engine' not found. Build it with cargo build --release --manifest-path packages/tofu-core-rs/Cargo.toml --bin tofu-engine or set {EXECUTION_ENGINE_BIN_ENV} to its path."
+    ))
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -431,7 +376,7 @@ fn prepare_rust_execution_plan(
         .get("TOFU_STORAGE_CONNECTION_FILE")
         .map(|v| v.trim())
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+        .map(|path| project.join(path))
         .unwrap_or_else(|| project.join("data/native-storage-connection.json"));
     Ok(json!({
         "format": crate::execution_plan::PLAN_FORMAT,
@@ -611,12 +556,15 @@ fn storage_connection_document(
 }
 
 fn wait_for_storage_config(project: &Path, storage_config: &Path) -> Result<(), ServiceError> {
-    let storage_state_path = project.join("data/native-storage-service.json");
+    let managed_state = (storage_config == project.join("data/native-storage-connection.json"))
+        .then(|| project.join("data/native-storage-service.json"));
     let project_str = project.to_string_lossy();
     let deadline = Deadline::after(NATIVE_SERVICE_PREPARATION_SECONDS);
     loop {
-        let storage_record =
-            read_record_file(&storage_state_path, "tofu.native-storage-service/v1");
+        let storage_record = managed_state
+            .as_ref()
+            .map(|path| read_record_file(path, "tofu.native-storage-service/v1"))
+            .unwrap_or_default();
         let managed_storage =
             !storage_record.is_empty() && storage_record.str_of("projectPath") == project_str;
         if managed_storage
@@ -969,7 +917,7 @@ fn clear_cloexec(fd: i32) {
 }
 
 impl ResidentService {
-    pub fn new(kind: Kind, project: &Path, python: &str) -> Self {
+    pub fn new(kind: Kind, project: &Path) -> Self {
         let state_name = match kind {
             Kind::Storage => "native-storage-service",
             Kind::Execution => "execution-service",
@@ -978,7 +926,6 @@ impl ResidentService {
             kind,
             project: project.to_path_buf(),
             source_root: None,
-            python: python.to_owned(),
             state_path: project.join("data").join(format!("{state_name}.json")),
             lock_path: project.join("data").join(format!(".{state_name}.lock")),
             process: Mutex::new(None),
@@ -1004,7 +951,8 @@ impl ResidentService {
         }
     }
 
-    pub fn host_module(&self) -> &'static str {
+    // Match retired process identities so existing records can be drained.
+    fn host_module(&self) -> &'static str {
         match self.kind {
             Kind::Storage => "serverctl_pkg.native_storage_host",
             Kind::Execution => "serverctl_pkg.execution_host",
@@ -1053,33 +1001,6 @@ impl ResidentService {
             }
         }
         env
-    }
-
-    fn launch_python(&self, plan: &Value) -> String {
-        match self.kind {
-            Kind::Execution => plan
-                .get("python")
-                .and_then(Value::as_str)
-                .filter(|python| !python.is_empty())
-                .unwrap_or(&self.python)
-                .to_owned(),
-            Kind::Storage => self.python.clone(),
-        }
-    }
-
-    /// `ExecutionService._preparation_python`: the installed marker's interpreter.
-    fn preparation_python(&self) -> String {
-        let marker = read_object(&self.project.join(".tofu_env.json"));
-        let candidate = marker.str_of("python");
-        let executable = !candidate.is_empty()
-            && std::ffi::CString::new(candidate)
-                .map(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0)
-                .unwrap_or(false);
-        if executable {
-            candidate.to_owned()
-        } else {
-            self.python.clone()
-        }
     }
 
     pub fn record(&self) -> Object {
@@ -1191,25 +1112,20 @@ impl ResidentService {
         }
     }
 
-    fn rust_engine_launch<'a>(&self, plan: &'a Value) -> Option<&'a str> {
+    pub fn ensure(&self, plan: &Value, environment: &Env) -> Result<String, ServiceError> {
         if plan.get("implementation").and_then(Value::as_str) != Some("rust") {
-            return None;
+            return Err(ServiceError::Failed(format!(
+                "{} plan must select a native Rust binary",
+                self.service_name()
+            )));
         }
-        if self.kind == Kind::Storage
-            && plan
-                .get("dataDirectory")
-                .and_then(Value::as_str)
-                .map(str::is_empty)
-                .unwrap_or(true)
-        {
-            return None;
-        }
-        plan.get("binary")
+        let raw = plan
+            .get("binary")
             .and_then(Value::as_str)
             .filter(|binary| !binary.is_empty())
-    }
-
-    pub fn ensure(&self, plan: &Value, environment: &Env) -> Result<String, ServiceError> {
+            .ok_or_else(|| {
+                ServiceError::Failed(format!("{} plan has no binary", self.service_name()))
+            })?;
         let record = self.record();
         let refusal = self.ensure_refusal(plan, &record);
         if !refusal.is_empty() {
@@ -1218,23 +1134,14 @@ impl ResidentService {
         if self.host_matches(&record) {
             return Ok(self.result_path());
         }
-        let rust_binary = match self.rust_engine_launch(plan) {
-            Some(raw) => {
-                let path = Path::new(raw);
-                let resolved = canonical_executable(path).ok_or_else(|| {
-                    ServiceError::Failed(format!(
-                        "{EXECUTION_ENGINE_BIN_ENV} is not an executable file: {raw}"
-                    ))
-                })?;
-                Some(resolved)
-            }
-            None => None,
-        };
+        let binary = canonical_executable(Path::new(raw)).ok_or_else(|| {
+            ServiceError::Failed(format!(
+                "{} plan binary is not executable: {raw}",
+                self.service_name()
+            ))
+        })?;
         let env = self.process_environment(environment);
-        let rust_paths = if let Some(binary) = rust_binary
-            .as_ref()
-            .filter(|_| self.kind == Kind::Execution)
-        {
+        let execution_paths = if self.kind == Kind::Execution {
             let data_root = plan
                 .get("dataRoot")
                 .and_then(Value::as_str)
@@ -1245,16 +1152,16 @@ impl ResidentService {
                 .get("storageConfig")
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
+                .map(|path| self.project.join(path))
                 .or_else(|| {
                     env.get("TOFU_STORAGE_CONNECTION_FILE")
                         .map(|v| v.trim())
                         .filter(|v| !v.is_empty())
-                        .map(PathBuf::from)
+                        .map(|path| self.project.join(path))
                 })
                 .unwrap_or_else(|| self.connection_path());
             wait_for_storage_config(&self.project, &storage_config)?;
-            Some((binary, data_root, storage_config))
+            Some((data_root, storage_config))
         } else {
             None
         };
@@ -1292,152 +1199,7 @@ impl ResidentService {
             let lease_fd = lease.as_raw_fd();
             let reader_fd = reader.as_raw_fd();
 
-            if let Some(binary) = rust_binary.as_ref().filter(|_| self.kind == Kind::Storage) {
-                let data_directory = plan
-                    .get("dataDirectory")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        ServiceError::Failed("storage plan has no dataDirectory".into())
-                    })?;
-                let owner_id = plan.get("ownerId").and_then(Value::as_u64).unwrap_or(1);
-                let log = self.project.join("logs/native-storage-host.log");
-                if let Some(parent) = log.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .open(&log);
-                let token = format!("{}{}", new_service_id(), new_service_id());
-                let mut storage_env = env.clone();
-                storage_env.insert("TOFU_STORAGE_TOKEN".into(), token.clone());
-                let mut args = vec![
-                    binary.to_string_lossy().into_owned(),
-                    "serve".to_owned(),
-                    "--data-dir".to_owned(),
-                    data_directory.to_owned(),
-                    "--owner-id".to_owned(),
-                    owner_id.to_string(),
-                ];
-                if let Some(tenant_id) = plan.get("tenantId").and_then(Value::as_u64) {
-                    args.push("--tenant-id".to_owned());
-                    args.push(tenant_id.to_string());
-                }
-                for (field, flag) in [
-                    ("searchProjectionDirectory", "--search-projection-dir"),
-                    ("backupDirectory", "--backup-dir"),
-                ] {
-                    if let Some(value) = plan
-                        .get(field)
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                    {
-                        args.push(flag.to_owned());
-                        args.push(value.to_owned());
-                    }
-                }
-                let raw_pid = match spawn_prepublished(
-                    binary,
-                    &args,
-                    &self.project,
-                    &storage_env,
-                    &log,
-                    lease_fd,
-                    reader_fd,
-                    Some(reader_fd),
-                    self.service_name(),
-                    |pid| {
-                        let mut record = Object::new();
-                        record.insert("format".into(), json!(self.record_format()));
-                        record.insert("host".into(), json!(procfs::hostname()));
-                        record.insert("projectPath".into(), json!(self.project.to_string_lossy()));
-                        for (key, value) in self.identity_fields() {
-                            record.insert(key, value);
-                        }
-                        record.insert("serviceId".into(), json!(service_id));
-                        record.insert("pid".into(), json!(pid));
-                        record.insert("processStartTime".into(), json!(procfs::start_ticks(pid)));
-                        record.insert("managerPid".into(), json!(me));
-                        record.insert("managerStartTime".into(), json!(ticks));
-                        record.insert(
-                            "managerControl".into(),
-                            json!({"fd": writer, "device": control_info.st_dev, "inode": control_info.st_ino}),
-                        );
-                        record.insert("implementation".into(), json!("rust"));
-                        record.insert("plan".into(), plan.clone());
-                        record.insert("state".into(), json!("starting"));
-                        write_private_atomic(&self.state_path, &Value::Object(record)).map_err(
-                            |error| {
-                                ServiceError::Failed(format!(
-                                    "{} record could not be published: {error}",
-                                    self.service_name()
-                                ))
-                            },
-                        )
-                    },
-                ) {
-                    Ok(pid) => pid,
-                    Err(error) => {
-                        if self.record().str_of("serviceId") == service_id {
-                            let _ = std::fs::remove_file(&self.state_path);
-                        }
-                        return Err(error);
-                    }
-                };
-                *self.process.lock().unwrap() = Some(ManagedChild::Pid(raw_pid));
-                let publish_ready = || {
-                    let ready =
-                        await_storage_ready(&log, NATIVE_SERVICE_PREPARATION_SECONDS, || {
-                            Ok(self.try_reap_status())
-                        })?;
-                    let document = storage_connection_document(
-                        &self.project,
-                        plan,
-                        &ready,
-                        &token,
-                        raw_pid as i64,
-                        &service_id,
-                    )?;
-                    write_private_atomic(&self.connection_path(), &document).map_err(|error| {
-                        ServiceError::Failed(format!(
-                            "{} connection document could not be published: {error}",
-                            self.service_name()
-                        ))
-                    })?;
-                    let mut record = self.record();
-                    record.insert("state".into(), json!("ready"));
-                    record.insert(
-                        "connectionFile".into(),
-                        json!(self.connection_path().to_string_lossy()),
-                    );
-                    record.insert("port".into(), json!(ready.port));
-                    write_private_atomic(&self.state_path, &Value::Object(record)).map_err(
-                        |error| {
-                            ServiceError::Failed(format!(
-                                "{} ready record could not be published: {error}",
-                                self.service_name()
-                            ))
-                        },
-                    )
-                };
-                if let Err(error) = publish_ready() {
-                    if let Some(mut child) = self.process.lock().unwrap().take() {
-                        unsafe {
-                            libc::kill(raw_pid, libc::SIGKILL);
-                        }
-                        child.wait_blocking();
-                    }
-                    let _ = std::fs::remove_file(self.connection_path());
-                    let _ = std::fs::remove_file(&self.state_path);
-                    return Err(error);
-                }
-                published = true;
-                return Ok(self.result_path());
-            }
-
-            if let Some((binary, data_root, storage_config)) = rust_paths {
+            if let Some((data_root, storage_config)) = execution_paths {
                 let args = vec![
                     binary.to_string_lossy().into_owned(),
                     "serve".to_owned(),
@@ -1506,92 +1268,154 @@ impl ResidentService {
                         return Err(error);
                     }
                 };
-                *self.process.lock().unwrap() = Some(ManagedChild::Pid(raw_pid));
+                *self.process.lock().unwrap() = Some(ManagedChild(raw_pid));
                 self.wait_for_rust_ready(raw_pid, &service_id)?;
                 published = true;
-                return Ok(self.result_path());
-            }
-
-            let output = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(&log)
-                .map_err(|e| ServiceError::Failed(format!("cannot open {}: {e}", log.display())))?;
-            let mut command = Command::new(self.launch_python(plan));
-            command
-                .args(["-m", self.host_module(), "--service-id", &service_id])
-                .args([
-                    "--manager-pid",
-                    &me.to_string(),
-                    "--manager-start",
-                    &ticks.to_string(),
-                ])
-                .args([
-                    "--manager-fd",
-                    &reader_fd.to_string(),
-                    "--lease-fd",
-                    &lease_fd.to_string(),
-                ])
-                .args(["--state-file", &self.state_path.to_string_lossy()])
-                .current_dir(&self.project)
-                .env_clear()
-                .envs(&env)
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(
-                    output
-                        .try_clone()
-                        .map_err(|e| ServiceError::Failed(e.to_string()))?,
-                ))
-                .stderr(Stdio::from(output));
-            unsafe {
-                command.pre_exec(move || {
-                    libc::setsid();
-                    clear_cloexec(lease_fd);
-                    clear_cloexec(reader_fd);
-                    Ok(())
-                });
-            }
-            let child = command.spawn().map_err(|e| {
-                ServiceError::Failed(format!("{} host spawn failed: {e}", self.service_name()))
-            })?;
-            let pid = child.id() as i64;
-            let mut record = Object::new();
-            record.insert("format".into(), json!(self.record_format()));
-            record.insert("host".into(), json!(procfs::hostname()));
-            record.insert("projectPath".into(), json!(self.project.to_string_lossy()));
-            for (key, value) in self.identity_fields() {
-                record.insert(key, value);
-            }
-            record.insert("serviceId".into(), json!(service_id));
-            record.insert("pid".into(), json!(pid));
-            record.insert("processStartTime".into(), json!(procfs::start_ticks(pid)));
-            record.insert("managerPid".into(), json!(me));
-            record.insert("managerStartTime".into(), json!(ticks));
-            record.insert(
-                "managerControl".into(),
-                json!({"fd": writer, "device": control_info.st_dev, "inode": control_info.st_ino}),
-            );
-            record.insert("plan".into(), plan.clone());
-            record.insert("state".into(), json!("starting"));
-            *self.process.lock().unwrap() = Some(ManagedChild::Std(child));
-            if let Err(error) = write_private_atomic(&self.state_path, &Value::Object(record)) {
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGTERM);
+                Ok(self.result_path())
+            } else {
+                let data_directory = plan
+                    .get("dataDirectory")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        ServiceError::Failed("storage plan has no dataDirectory".into())
+                    })?;
+                let owner_id = plan.get("ownerId").and_then(Value::as_u64).unwrap_or(1);
+                let log = self.project.join("logs/native-storage-host.log");
+                if let Some(parent) = log.parent() {
+                    let _ = std::fs::create_dir_all(parent);
                 }
-                if let Some(mut child) = self.process.lock().unwrap().take() {
-                    let deadline = Deadline::after(10.0);
-                    while !deadline.expired() && child.try_wait_exited().is_none() {
-                        sleep(0.05);
+                let _ = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&log);
+                let token = format!("{}{}", new_service_id(), new_service_id());
+                let mut storage_env = env.clone();
+                storage_env.insert("TOFU_STORAGE_TOKEN".into(), token.clone());
+                let mut args = vec![
+                    binary.to_string_lossy().into_owned(),
+                    "serve".to_owned(),
+                    "--data-dir".to_owned(),
+                    data_directory.to_owned(),
+                    "--owner-id".to_owned(),
+                    owner_id.to_string(),
+                ];
+                if let Some(tenant_id) = plan.get("tenantId").and_then(Value::as_u64) {
+                    args.push("--tenant-id".to_owned());
+                    args.push(tenant_id.to_string());
+                }
+                for (field, flag) in [
+                    ("searchProjectionDirectory", "--search-projection-dir"),
+                    ("backupDirectory", "--backup-dir"),
+                ] {
+                    if let Some(value) = plan
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    {
+                        args.push(flag.to_owned());
+                        args.push(value.to_owned());
                     }
                 }
-                return Err(ServiceError::Failed(format!(
-                    "{} record could not be published: {error}",
-                    self.service_name()
-                )));
+                let raw_pid = match spawn_prepublished(
+                    &binary,
+                    &args,
+                    &self.project,
+                    &storage_env,
+                    &log,
+                    lease_fd,
+                    reader_fd,
+                    Some(reader_fd),
+                    self.service_name(),
+                    |pid| {
+                        let mut record = Object::new();
+                        record.insert("format".into(), json!(self.record_format()));
+                        record.insert("host".into(), json!(procfs::hostname()));
+                        record.insert("projectPath".into(), json!(self.project.to_string_lossy()));
+                        for (key, value) in self.identity_fields() {
+                            record.insert(key, value);
+                        }
+                        record.insert("serviceId".into(), json!(service_id));
+                        record.insert("pid".into(), json!(pid));
+                        record.insert("processStartTime".into(), json!(procfs::start_ticks(pid)));
+                        record.insert("managerPid".into(), json!(me));
+                        record.insert("managerStartTime".into(), json!(ticks));
+                        record.insert(
+                            "managerControl".into(),
+                            json!({"fd": writer, "device": control_info.st_dev, "inode": control_info.st_ino}),
+                        );
+                        record.insert("implementation".into(), json!("rust"));
+                        record.insert("plan".into(), plan.clone());
+                        record.insert("state".into(), json!("starting"));
+                        write_private_atomic(&self.state_path, &Value::Object(record)).map_err(
+                            |error| {
+                                ServiceError::Failed(format!(
+                                    "{} record could not be published: {error}",
+                                    self.service_name()
+                                ))
+                            },
+                        )
+                    },
+                ) {
+                    Ok(pid) => pid,
+                    Err(error) => {
+                        if self.record().str_of("serviceId") == service_id {
+                            let _ = std::fs::remove_file(&self.state_path);
+                        }
+                        return Err(error);
+                    }
+                };
+                *self.process.lock().unwrap() = Some(ManagedChild(raw_pid));
+                let publish_ready = || {
+                    let ready =
+                        await_storage_ready(&log, NATIVE_SERVICE_PREPARATION_SECONDS, || {
+                            Ok(self.try_reap_status())
+                        })?;
+                    let document = storage_connection_document(
+                        &self.project,
+                        plan,
+                        &ready,
+                        &token,
+                        raw_pid as i64,
+                        &service_id,
+                    )?;
+                    write_private_atomic(&self.connection_path(), &document).map_err(|error| {
+                        ServiceError::Failed(format!(
+                            "{} connection document could not be published: {error}",
+                            self.service_name()
+                        ))
+                    })?;
+                    let mut record = self.record();
+                    record.insert("state".into(), json!("ready"));
+                    record.insert(
+                        "connectionFile".into(),
+                        json!(self.connection_path().to_string_lossy()),
+                    );
+                    record.insert("port".into(), json!(ready.port));
+                    write_private_atomic(&self.state_path, &Value::Object(record)).map_err(
+                        |error| {
+                            ServiceError::Failed(format!(
+                                "{} ready record could not be published: {error}",
+                                self.service_name()
+                            ))
+                        },
+                    )
+                };
+                if let Err(error) = publish_ready() {
+                    if let Some(child) = self.process.lock().unwrap().take() {
+                        unsafe {
+                            libc::kill(raw_pid, libc::SIGKILL);
+                        }
+                        child.wait_blocking();
+                    }
+                    let _ = std::fs::remove_file(self.connection_path());
+                    let _ = std::fs::remove_file(&self.state_path);
+                    return Err(error);
+                }
+                published = true;
+                Ok(self.result_path())
             }
-            published = true;
-            Ok(self.result_path())
         })();
         drop(lease);
         drop(reader);
@@ -1651,7 +1475,7 @@ impl ResidentService {
                 while !stop_deadline.expired() && self.try_reap_status().is_none() {
                     sleep(0.05);
                 }
-                if let Some(mut child) = self.process.lock().unwrap().take() {
+                if let Some(child) = self.process.lock().unwrap().take() {
                     unsafe {
                         libc::kill(pid, libc::SIGKILL);
                     }
@@ -1672,7 +1496,7 @@ impl ResidentService {
 
     fn try_reap_status(&self) -> Option<String> {
         let mut guard = self.process.lock().unwrap();
-        let status = guard.as_mut()?.try_wait_exited()?;
+        let status = guard.as_ref()?.try_wait_exited()?;
         *guard = None;
         Some(status)
     }
@@ -1836,66 +1660,10 @@ impl ResidentService {
         if self.kind == Kind::Storage {
             return prepare_rust_storage_plan(&self.project, environment);
         }
-        if self.kind == Kind::Execution {
-            let execution_env = self.process_environment(environment);
-            if let ExecutionRuntime::Rust(binary) = resolve_execution_runtime(
-                &self.project,
-                self.source_root.as_deref(),
-                &execution_env,
-            )? {
-                return prepare_rust_execution_plan(&self.project, &binary, &execution_env)
-                    .map(Some);
-            }
-        }
-        let scratch = std::env::temp_dir().join(format!(
-            "tofu-manager-plan-{}-{}",
-            std::process::id(),
-            (crate::timing::now() * 1e6) as u64
-        ));
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .create(&scratch)
-            .map_err(|error| error.to_string())?;
-        let output_path = scratch.join("plan.json");
-        let (python, environment, subject) = match self.kind {
-            Kind::Storage => (
-                self.python.clone(),
-                environment.clone(),
-                "Storage engine preparation",
-            ),
-            Kind::Execution => (
-                self.preparation_python(),
-                self.process_environment(environment),
-                "Execution service preparation",
-            ),
-        };
-        let result = child::run(Spec {
-            argv: vec![
-                python,
-                "-m".into(),
-                self.host_module().into(),
-                "--plan".into(),
-                "--plan-output".into(),
-                output_path.to_string_lossy().into_owned(),
-            ],
-            cwd: &self.project,
-            environment: &environment,
-            timeout: NATIVE_SERVICE_PREPARATION_SECONDS,
-            progress: None,
-            termination_grace: 5.0,
-            failure_subject: subject,
-            stdin: None,
-        })
-        .and_then(|_| {
-            let text = std::fs::read_to_string(&output_path).map_err(|e| e.to_string())?;
-            serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())
-        });
-        let _ = std::fs::remove_dir_all(&scratch);
-        let plan = result?;
-        Ok(match self.kind {
-            Kind::Storage if !crate::json::truthy(Some(&plan)) => None,
-            _ => Some(plan),
-        })
+        let execution_env = self.process_environment(environment);
+        let binary =
+            resolve_execution_runtime(&self.project, self.source_root.as_deref(), &execution_env)?;
+        prepare_rust_execution_plan(&self.project, &binary, &execution_env).map(Some)
     }
 
     /// This manager's ready storage host's own plan, or `None` when it cannot be kept.
@@ -2106,7 +1874,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_env_selects_python_rust_or_fails_closed() {
+    fn explicit_env_rejects_the_retired_interpreter_and_selects_the_native_binary() {
         let root = temp_dir("explicit-env");
         let project = root.join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -2115,9 +1883,10 @@ mod tests {
 
         let mut env = Env::new();
         env.insert(EXECUTION_ENGINE_BIN_ENV.into(), "python".into());
-        assert_eq!(
-            resolve_execution_runtime(&project, None, &env).unwrap(),
-            ExecutionRuntime::Python
+        let err = resolve_execution_runtime(&project, None, &env).unwrap_err();
+        assert!(
+            err.contains("retired") && err.contains("tofu-engine"),
+            "{err}"
         );
 
         env.insert(
@@ -2126,7 +1895,7 @@ mod tests {
         );
         assert_eq!(
             resolve_execution_runtime(&project, None, &env).unwrap(),
-            ExecutionRuntime::Rust(std::fs::canonicalize(&bin).unwrap())
+            std::fs::canonicalize(&bin).unwrap()
         );
 
         let non_exec = root.join("not-executable");
@@ -2149,64 +1918,87 @@ mod tests {
     }
 
     #[test]
-    fn auto_discovery_respects_fake_project_fixtures_and_discovers_real_checkouts() {
+    fn auto_discovery_uses_native_execution_for_each_storage_backend() {
         let root = temp_dir("auto-discover");
         let source = root.join("source");
         let source_bin = source.join("packages/tofu-core-rs/target/release/tofu-engine");
         write_executable(&source_bin, "#!/bin/sh\nexit 0\n");
 
-        // Fake project double (has serverctl_pkg/execution_host.py, no packages/tofu-core-rs/Cargo.toml)
-        // must keep its Python double even when source_root has a compiled tofu-engine!
-        let fake_project = root.join("fake-project");
-        std::fs::create_dir_all(fake_project.join("serverctl_pkg")).unwrap();
-        std::fs::write(
-            fake_project.join("serverctl_pkg/execution_host.py"),
-            "# double\n",
-        )
-        .unwrap();
         let mut env = Env::new();
         env.insert("PATH".into(), String::new());
-        assert_eq!(
-            resolve_execution_runtime(&fake_project, Some(&source), &env).unwrap(),
-            ExecutionRuntime::Python
-        );
 
-        // Real Tofu checkout (has packages/tofu-core-rs/Cargo.toml) auto-discovers tofu-engine.
-        let real_project = root.join("real-project");
-        std::fs::create_dir_all(real_project.join("serverctl_pkg")).unwrap();
-        std::fs::create_dir_all(real_project.join("packages/tofu-core-rs")).unwrap();
-        std::fs::write(
-            real_project.join("serverctl_pkg/execution_host.py"),
-            "# real\n",
-        )
-        .unwrap();
-        std::fs::write(
-            real_project.join("packages/tofu-core-rs/Cargo.toml"),
-            "[package]\n",
-        )
-        .unwrap();
-        assert_eq!(
-            resolve_execution_runtime(&real_project, Some(&source), &env).unwrap(),
-            ExecutionRuntime::Rust(std::fs::canonicalize(&source_bin).unwrap())
-        );
+        let project = root.join("project");
+        for backend in ["tofudb", "sqlite", "postgres"] {
+            env.insert("TOFU_PERSONAL_STORAGE_BACKEND".into(), backend.into());
+            assert_eq!(
+                resolve_execution_runtime(&project, Some(&source), &env).unwrap(),
+                std::fs::canonicalize(&source_bin).unwrap(),
+                "{backend}"
+            );
+        }
 
         // Project-local release binary takes precedence over source_root.
-        let local_bin = real_project.join("packages/tofu-core-rs/target/release/tofu-engine");
+        let local_bin = project.join("packages/tofu-core-rs/target/release/tofu-engine");
         write_executable(&local_bin, "#!/bin/sh\nexit 0\n");
         assert_eq!(
-            resolve_execution_runtime(&real_project, Some(&source), &env).unwrap(),
-            ExecutionRuntime::Rust(std::fs::canonicalize(&local_bin).unwrap())
-        );
-
-        // Explicit sqlite backend keeps Python execution host when TOFU_CORE_RS_BIN is unset.
-        let mut sqlite_env = env.clone();
-        sqlite_env.insert("TOFU_PERSONAL_STORAGE_BACKEND".into(), "sqlite".into());
-        assert_eq!(
-            resolve_execution_runtime(&real_project, Some(&source), &sqlite_env).unwrap(),
-            ExecutionRuntime::Python
+            resolve_execution_runtime(&project, Some(&source), &env).unwrap(),
+            std::fs::canonicalize(&local_bin).unwrap()
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_refuses_legacy_and_incomplete_launch_plans() {
+        let project = temp_dir("invalid-launch-plan");
+        let service = ResidentService::new(Kind::Execution, &project);
+        let legacy = json!({"implementation": "python", "python": "python3"});
+        let error = service.ensure(&legacy, &Env::new()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("must select a native Rust binary"));
+        let incomplete = json!({"implementation": "rust"});
+        let error = service.ensure(&incomplete, &Env::new()).unwrap_err();
+        assert!(error.to_string().contains("plan has no binary"));
+        assert!(!service.state_path.exists());
+        assert!(!service.lock_path.exists());
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn external_storage_readiness_uses_its_selected_connection_document() {
+        let project = temp_dir("external-storage");
+        std::fs::create_dir_all(project.join("data")).unwrap();
+        let managed = ResidentService::new(Kind::Storage, &project);
+        write_private_atomic(
+            &managed.state_path,
+            &json!({
+                "format": managed.record_format(),
+                "projectPath": project,
+                "state": "failed",
+                "error": "fixture"
+            }),
+        )
+        .unwrap();
+        let external = project.join("data/sql-storage-connection.json");
+        write_private_atomic(&external, &json!({"port": 14567})).unwrap();
+        write_private_atomic(&managed.connection_path(), &json!({"port": 14568})).unwrap();
+        write_executable(&project.join("tofu-engine"), "#!/bin/sh\nexit 0\n");
+        let env = Env::from([
+            (EXECUTION_ENGINE_BIN_ENV.into(), "tofu-engine".into()),
+            (
+                "TOFU_STORAGE_CONNECTION_FILE".into(),
+                "data/sql-storage-connection.json".into(),
+            ),
+        ]);
+        let execution = ResidentService::new(Kind::Execution, &project);
+        let plan = execution.prepare(&env).unwrap().unwrap();
+        assert_eq!(plan["storageConfig"], json!(external));
+        let selected = Path::new(plan["storageConfig"].as_str().unwrap());
+        assert!(wait_for_storage_config(&project, selected).is_ok());
+        let error = wait_for_storage_config(&project, &managed.connection_path()).unwrap_err();
+        assert!(error.to_string().contains("fixture"));
+        let _ = std::fs::remove_dir_all(project);
     }
 
     #[test]
@@ -2302,7 +2094,7 @@ else:
             env.insert("PATH".into(), path);
         }
 
-        let service = ResidentService::new(Kind::Execution, &project, "python3");
+        let service = ResidentService::new(Kind::Execution, &project);
         let plan = service.prepare(&env).unwrap().unwrap();
         assert_eq!(plan["implementation"], "rust");
         assert_eq!(plan["binarySha256"].as_str().unwrap().len(), 64);
@@ -2420,7 +2212,7 @@ else:
                 "exec /bin/cat >/dev/null\n"
             ),
         );
-        let service = ResidentService::new(Kind::Storage, &project, "python3");
+        let service = ResidentService::new(Kind::Storage, &project);
         let plan = json!({
             "binary": engine.to_string_lossy(),
             "binarySha256": "a".repeat(64),
@@ -2445,7 +2237,7 @@ else:
                 "exec /bin/cat >/dev/null\n"
             ),
         );
-        let service = ResidentService::new(Kind::Storage, &project, "python3");
+        let service = ResidentService::new(Kind::Storage, &project);
         let plan = json!({
             "implementation": "rust",
             "binary": engine.to_string_lossy(),

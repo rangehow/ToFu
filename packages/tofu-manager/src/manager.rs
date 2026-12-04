@@ -266,8 +266,8 @@ impl LifecycleManager {
             state_path: project.join("data").join(MANAGER_STATE_FILE),
             worker_log: project.join("logs/server-console.log"),
             front_door_log: project.join("logs/front-door.log"),
-            storage: ResidentService::new(Kind::Storage, &project, python),
-            execution: ResidentService::new(Kind::Execution, &project, python)
+            storage: ResidentService::new(Kind::Storage, &project),
+            execution: ResidentService::new(Kind::Execution, &project)
                 .with_source_root(source_root.clone()),
             python: python.to_owned(),
             source_root,

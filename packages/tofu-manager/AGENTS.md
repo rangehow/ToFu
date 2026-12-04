@@ -1,15 +1,8 @@
 # tofu-manager guidance
 
-Sole lifecycle manager for Tofu, completing Phase 2 of
-`docs/RUST_REWRITE_EVIDENCE.md` ("Phase 2 progress"). The Python lifecycle
-daemon (`supervisor.py` HTTP server + `server_manager.LifecycleManager`) has
-been retired and deleted. `supervisor.py` is now a thin `os.execv` shim that
-delegates directly to `tofu-manager manager --source-root <root>` while
-serving as the checkout ownership sentinel, `supervisor.sh` runs `tofu-manager`
-exclusively (failing closed if no binary is built; `TOFU_MANAGER_BINARY=<path>`
-overrides binary lookup), and `server_manager.py` retains only small pure
-inspection/probe/environment helpers imported by `serverctl.py`,
-`supervisor_protocol.py`, `lib/`, and `serverctl_pkg/resident_service.py`.
+Sole lifecycle manager for Tofu. `supervisor.sh` launches `tofu-manager`
+and uses `TOFU_MANAGER_BINARY` as the explicit binary override. The current
+process boundaries are in `docs/ARCHITECTURE.md`.
 
 - `packages/tofu-manager` is the single authority for lifecycle state, the
   supervisor HTTP protocol, `data/server-manager-state.json`, and
@@ -34,6 +27,9 @@ inspection/probe/environment helpers imported by `serverctl.py`,
   optional front-door child (`front_door.rs`, activated only when
   `TOFU_FRONT_LISTEN` is explicitly set; zero new env knobs) remain subprocess
   boundaries.
+- `resident.rs` starts native storage and independent execution children.
+  It preserves the selected storage connection and recognizes old process
+  records for draining. `TOFU_CORE_RS_BIN` overrides native execution discovery.
 - Threads: never size anything from the host; requests get a thread each.
   `resource_policy.rs` never reads CPU count; only evict-only `retention`
   defaults in `personal` mode consult memory and disk observations.
@@ -43,7 +39,5 @@ inspection/probe/environment helpers imported by `serverctl.py`,
   verified with `parity_shim.c` (`LD_PRELOAD`).
 - Verify with `cargo fmt -p tofu-manager --check`,
   `cargo clippy --locked --offline -p tofu-manager --all-targets -- -D warnings`,
-  `cargo test --locked --offline -p tofu-manager` (unit + Python oracle
-  contract tests), and the Rust-only black-box suite
-  `tests/server/rust_manager_parity/`; update
-  `tests/server/rust_manager_parity/mapping.json` when coverage changes.
+  `cargo test --locked --offline -p tofu-manager`. The inventory in
+  `tests/server/rust_manager_parity/mapping.json` records lifecycle contract coverage.

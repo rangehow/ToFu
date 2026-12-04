@@ -136,7 +136,6 @@ impl ProviderPort for SingleCall<'_> {
             || request.round != 1
             || request.model != admission.model
             || request.messages != [Message::text(Role::User, admission.brief)]
-            || admission.output_cap() == 0
         {
             return ProviderOutcome::Internal {
                 detail: "Project consultation model allowance refused".into(),
@@ -149,6 +148,14 @@ impl ProviderPort for SingleCall<'_> {
         {
             return ProviderOutcome::Internal {
                 detail: "Project consultation lost its worker publication fence".into(),
+            };
+        }
+        if admission.output_cap() == 0 {
+            return ProviderOutcome::Internal {
+                detail: match admission.settle(Some(0)) {
+                    Ok(()) => "Project consultation budget cannot fit its input".into(),
+                    Err(error) => format!("Project model settlement failed: {error}"),
+                },
             };
         }
         let remaining = admission.deadline - now_unix_ms() as f64 / 1000.0;

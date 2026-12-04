@@ -498,7 +498,9 @@ pub(super) async fn dispatch(
             .filter(|text| !text.trim().is_empty() && !text.contains('\0'))
             .ok_or(Error::InvalidInput)?;
         let capability = routes.query("system.schema_version", Map::new()).await?;
-        if capability["projectConsultationDispatch"] != 1 {
+        if capability["projectConsultationDispatch"] != 1
+            || (capability["projectConsultationOwnerOnly"] == true && auth.tenant_id.is_some())
+        {
             return Err(Error::Unsupported);
         }
         let context = Dispatch {

@@ -8231,7 +8231,7 @@ delegation with commitments and wakes, not a separate programme store).
 
 The Rust server accepts `POST /api/v4/project/coordination/assignments/dispatch`
 and `POST /api/v4/project/coordination/batches/dispatch` for existing grants on
-a TofuDB authority that advertises consultation dispatch. A supported grant
+a TofuDB or SQLite authority that advertises consultation dispatch. A supported grant
 freezes one model request, a finite token allowance, a deadline, a human source
 Turn, and the exact recipient. Explicit execution profiles, delegated work,
 attachments, acceptance checks, and dependencies require their own admission
@@ -8255,20 +8255,21 @@ The SQL Sidecar applies the same staged association check and one-request
 reservation in its record and Attempt transaction. An injected failure at
 worker entry rolls back the reservation together with the Attempt state.
 Settlement reuses the versioned dispatch record and command receipt.
-The typed storage client can connect to an explicitly selected SQL Sidecar.
-Public SQL consultation dispatch requires owner-scoped worker claims and a
-verified path from queue admission through model settlement.
+The assignment and batch dispatch endpoints accept SQLite consultations
+when the authenticated SQL Sidecar advertises owner-scoped claims, Turn
+events and consultation dispatch. The selected owner must have a grant with
+no tenant label. PostgreSQL, older SQL Sidecars and tenant-bound SQLite
+requests return `project_dispatch_scope_unavailable` before staging a Turn.
 
-The resident worker integration also runs the fenced grant against a local
-SQLite Sidecar and a loopback model fixture. It exercises one successful
-request with known usage, one rate-limited request with unknown usage, and a
-revoked grant that never reaches the model. The typed SQL client also supports
-the existing owner-scoped compaction archive create, list, read, and summary
-update operations. The success path records terminal settlement. A separate fixture verifies
-archive persistence and readback.
-The SQLite fixture uses the production model resolver to read the owner's
-stored routing document and encrypted credential, then reaches the loopback
-endpoint. The SQL client restricts model and secret reads to the configured
-owner's unlabeled tenant scope. The fixture queues supported grants after the resident reports readiness.
-The public SQL gate remains in place pending verification through the HTTP
-admission route.
+The HTTP integration uses the production server composition, SQLite Sidecar
+and resident worker with a loopback model endpoint. It checks duplicate
+requests use the same Attempt, an occupied child stays deferred, and foreign
+owners cannot queue work. The worker reads the owner's stored routing
+document and encrypted credential. The successful request settles 16
+tokens, a rate-limited request retains unknown usage after one call, and a
+revoked grant never reaches the model. If the grant cannot fit the input,
+the worker fails the task and settles zero tokens before any model request.
+
+The typed SQL client also supports the owner-scoped compaction archive
+create, list, read and summary update operations. The fixture verifies
+archive persistence, readback and owner isolation.

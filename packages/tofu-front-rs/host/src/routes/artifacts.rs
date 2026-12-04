@@ -370,6 +370,7 @@ async fn handle_list(
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         }
         let mut payload = Map::new();
+        payload.insert("user_id".to_owned(), Value::from(owner_id));
         payload.insert("conv_id".to_owned(), Value::String(conv.clone()));
         payload.insert("include_deleted".to_owned(), Value::Bool(false));
         let rows = match routes.query("artifact.list", payload).await {
@@ -402,6 +403,7 @@ async fn handle_list(
         .unwrap_or(50)
         .clamp(1, 200);
     let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
     payload.insert("limit".to_owned(), Value::from(limit));
     let rows = match routes.query("artifact.library", payload).await {
         Ok(Value::Array(items)) => items,
@@ -448,6 +450,7 @@ async fn handle_get(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
     payload.insert(
         "artifact_id".to_owned(),
         Value::String(artifact_id.to_owned()),
@@ -1762,6 +1765,7 @@ async fn handle_scan(
         for cand in cands {
             let artifact_id = new_uuid_v4();
             let mut cmd_payload = Map::new();
+            cmd_payload.insert("user_id".to_owned(), Value::from(owner_id));
             cmd_payload.insert("artifact_id".to_owned(), Value::String(artifact_id.clone()));
             cmd_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
             cmd_payload.insert("task_id".to_owned(), Value::String(String::new()));

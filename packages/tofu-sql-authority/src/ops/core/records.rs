@@ -521,34 +521,67 @@ fn record_approve_channel_item(session: &Session<'_>, payload: &Payload) -> OpRe
 
 fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let owner = crate::payload::integer(payload, "user_id", None, Some(1), None)?;
+    let publication = payload.get("publication_pair");
+    let expected_protocol = if publication.is_some() {
+        "research-published-resume/v2"
+    } else {
+        "research-published-resume/v1"
+    };
     let key = required_text_512(payload, "key")?;
     let index_version = crate::payload::integer(
-        payload, "research_resume_index_version", None, Some(0), None,
+        payload,
+        "research_resume_index_version",
+        None,
+        Some(0),
+        None,
     )?;
     let Some(record) = payload.get("value").and_then(Value::as_object) else {
         return protocol("Research resume requires a terminal record");
     };
     let task = required_text(record, "task_id", 160)?;
-    let Some(created_at) = record.get("created_at").and_then(Value::as_u64)
-        .and_then(|value| 9_999_999_999_999u64.checked_sub(value)) else {
+    let Some(created_at) = record
+        .get("created_at")
+        .and_then(Value::as_u64)
+        .and_then(|value| 9_999_999_999_999u64.checked_sub(value))
+    else {
         return protocol("Invalid Research resume timestamp");
     };
     if payload["namespace"] != "research.runs.v1"
         || key != format!("{owner}:{task}")
-        || !task.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        || !matches!(record.get("status").and_then(Value::as_str), Some("done" | "degraded"))
+        || !task
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        || !matches!(
+            record.get("status").and_then(Value::as_str),
+            Some("done" | "degraded")
+        )
         || record.get("published_resume_v1") != Some(&Value::Bool(true))
-        || payload["expected_version"] != "research-published-resume/v1"
+        || payload.get("expected_version").and_then(Value::as_str) != Some(expected_protocol)
     {
         return protocol("Invalid Research resume identity or version");
     }
     let mut summary = Map::new();
-    for field in ["schema_version", "task_id", "direction", "lang", "status",
-        "created_at", "updated_at", "research_progress"] {
-        summary.insert(field.to_owned(), record.get(field).cloned().unwrap_or(Value::Null));
+    for field in [
+        "schema_version",
+        "task_id",
+        "direction",
+        "lang",
+        "status",
+        "created_at",
+        "updated_at",
+        "research_progress",
+    ] {
+        summary.insert(
+            field.to_owned(),
+            record.get(field).cloned().unwrap_or(Value::Null),
+        );
     }
     let record_version = crate::payload::integer(
-        payload, "research_resume_record_version", None, Some(1), None,
+        payload,
+        "research_resume_record_version",
+        None,
+        Some(1),
+        None,
     )?;
     let mut record = payload.clone();
     record.insert("expected_version".to_owned(), json!(record_version));
@@ -558,6 +591,27 @@ fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Val
         "expected_version":index_version,"value":summary,
     });
     let index = record_put_owned(session, index.as_object().expect("research index payload"))?;
+    if let Some(pair) = publication {
+        let terminal = &payload["value"];
+        let Some(rows) = pair.as_array() else {
+            return protocol("Invalid research publication rows");
+        };
+        let Some(lang) = terminal["lang"].as_str() else {
+            return protocol("Invalid terminal research language");
+        };
+        if rows.iter().any(|row| {
+            row["meta"]["direction"] != terminal["direction"]
+                || row["lang_key"]
+                    .as_str()
+                    .and_then(|key| key.split_once(':'))
+                    .map(|(_, language)| language)
+                    != Some(lang)
+        }) {
+            return protocol("Research publication does not belong to the terminal record");
+        }
+        let artifacts = crate::ops::research::publish_artifact_pair(session, owner, pair)?;
+        return Ok(json!([result, index, artifacts[0], artifacts[1]]));
+    }
     Ok(json!([result, index]))
 }
 

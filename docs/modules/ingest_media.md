@@ -114,17 +114,15 @@ non-budgeted discovery record whose five workflow stages and durable
 publication acknowledgement are already checkpointed. It reconstructs the
 terminal result and usage from the frozen artifacts, then updates the run and
 its list index together through storage CAS. A retry returns the same task
-identity with a deduplication receipt. Incomplete workflows, budgeted
-discovery and action continuations still require their respective native
+identity with a deduplication receipt. Workflows with unfinished model-backed
+stages, budgeted discovery and action continuations still require their respective native
 execution owners.
 
-The Rust publication stage validates the harvest, survey, ideation and
-evaluation checkpoints before sending the survey and evaluated ideas to the
-existing artifact repository. Both storage authorities commit the two rows in
-one transaction. Rows with identical content can be acknowledged again, and a
-conflict with an existing row rolls back the pair. The stage emits its
-checkpoint after storage confirms both writes. The HTTP continuation still
-needs to mount the stage.
+When harvest, survey, ideation and evaluation are checkpointed, record resume
+can run the deterministic publication stage. Both storage authorities commit the
+survey, evaluated ideas, terminal record and list index together. Existing
+artifacts with identical content can be acknowledged again. An artifact
+conflict or stale record version rolls back the entire transaction.
 
 A completed auto-research direction opens an owner-scoped Research Foundry program. `contracts/research_program_v1.schema.json` is the authority for its falsification protocol, capability bindings, run/claim caps, LaTeX source tree, and compile/publication receipts. `PUT` uses compare-and-swap (409 on stale); submission readiness is derived, never a stored percentage. `research-action` jobs (`experiment`/`analyze`/`manuscript`/`compile`/`publish`) reuse the guarded Paper Agent loop with a narrower least-authority epoch: an MCP tool runs only when its exact namespaced name + schema hash are saved under a capability, and deterministic settlement requires a successful call receipt (model prose cannot assert a passing run/compile/publish). Report/Q&A/Deepen loops freeze one `PaperToolEpochV2` (provider wire projection + server-owned executable catalog); `tools.schemaBudgetTokens` applies the optional-tool cost target, and the fixed `search_tools`/`execute_tools` pair routes through the shared permission/validation/approval/settlement pipeline. These stages share one finite-progress policy: three identical call+world rounds halt before a fourth duplicate execution, and an aborted Q&A loop stays `aborted`.
 

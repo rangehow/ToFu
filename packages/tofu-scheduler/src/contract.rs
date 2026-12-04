@@ -45,44 +45,9 @@ pub const CREATOR_ROLES: [&str; 3] = ["worker", "coordinator", "router"];
 pub const DEFAULT_PROMOTION_STREAK: i64 = 3;
 pub const DEFAULT_FALLBACK_STREAK: i64 = 3;
 
-pub const CONTINUATION_TOOL_CHOICES: [&str; 10] = [
-    "projectPath",
-    "searchMode",
-    "fetchEnabled",
-    "codeExecEnabled",
-    "browserEnabled",
-    "browserClientId",
-    "imageGenEnabled",
-    "memoryEnabled",
-    "autoTranslate",
-    "uiLang",
-];
-
-pub const CONTINUATION_POLICY_KEYS: [&str; 21] = [
-    "model",
-    "preset",
-    "modelRef",
-    "preferredProviderId",
-    "routing",
-    "thinkingDepth",
-    "thinkingEnabled",
-    "maxTokens",
-    "temperature",
-    "systemPrompt",
-    "systemPromptMode",
-    "systemPromptBlocks",
-    "chatMode",
-    "delegateMode",
-    "schedulerEnabled",
-    "projectPaths",
-    "readOnlyPaths",
-    "tools",
-    "cache",
-    "responses",
-    "compaction",
-];
-
-pub const PREFERENCE_BLOCKS: [&str; 4] = ["tools", "cache", "responses", "compaction"];
+pub use tofu_contracts::continuation_policy::{
+    CONTINUATION_POLICY_KEYS, CONTINUATION_TOOL_CHOICES, PREFERENCE_BLOCKS,
+};
 
 /// Structured error returned by pure-Rust RPC operations so callers can map
 /// errors to exact domain exception types (`ValueError`, `TypeError`,

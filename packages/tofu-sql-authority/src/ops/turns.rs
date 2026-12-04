@@ -30,6 +30,7 @@ mod taskevents;
 mod trace;
 mod visible;
 mod worker;
+pub(crate) use worker::require_owner_publication_claim;
 mod write;
 
 use self::core::turn_change_capture as capture;

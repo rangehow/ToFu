@@ -12,6 +12,7 @@ pub(super) const FIELD: &str = "native_text_role";
 pub(crate) const CONTRACT: &str = "tofu.orchestration-text-role-job/v1";
 pub(crate) const TASK_KIND: &str = "orchestration-text-role";
 const TASK_PREFIX: &str = "orchestration-role:";
+const TERMINAL_EVENTS: [&str; 2] = ["step_complete", "flow_complete"];
 
 pub(crate) fn is_task_id(task_id: &str) -> bool {
     task_id.starts_with(TASK_PREFIX)
@@ -285,6 +286,167 @@ pub(super) fn enter(
     }))
 }
 
+/// An accepted live task frame and its graph projection commit together.
+/// A replayed task sequence acknowledges the original projection.
+pub(super) fn progress(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    run: &super::RunCore,
+    mut state: super::RunState,
+    progress: &Value,
+    now_ms: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    use super::{append_event, bounded_response, integer, write_run_state};
+
+    let progress = progress
+        .as_object()
+        .filter(|fields| fields.len() == 3)
+        .ok_or_else(|| invalid_input("invalid orchestration role progress"))?;
+    let task_id = text(progress, "task_id", 256)?;
+    if run_id(task_id) != Some(run.id.as_str())
+        || !run.tenant_label.is_empty()
+        || state.status != "running"
+    {
+        return Err(invalid_input(
+            "orchestration role progress belongs to another running role",
+        ));
+    }
+    let claim = worker_job::PublicationClaim::parse(progress.get("worker_claim"))?;
+    let metadata = worker_job::require_orchestration_role_claim(
+        database,
+        tx,
+        task_id,
+        claim.as_ref(),
+        worker_job::RolePublication::Replay,
+    )?;
+    let node_id = &metadata["orchestrationTextRole"]["nodeId"];
+    let rows = progress
+        .get("events")
+        .and_then(Value::as_array)
+        .filter(|events| !events.is_empty())
+        .ok_or_else(|| invalid_input("orchestration role progress requires task events"))?;
+    let now =
+        i64::try_from(now_ms).map_err(|_| invalid_input("invalid orchestration run clock"))?;
+    let bounds: Value =
+        serde_json::from_slice(&indexed_stream::bounds(database, tx, task_id, false, None)?)?;
+    let mut frontier = bounds["next_cursor"]
+        .as_u64()
+        .filter(|next| *next >= 2)
+        .ok_or_else(|| invalid_input("orchestration role progress requires a start event"))?;
+    let mut results = Vec::with_capacity(rows.len());
+    let previous_sequence = state.next_event_sequence;
+    for frame in rows {
+        let frame = frame
+            .as_object()
+            .filter(|frame| frame.len() == 3)
+            .ok_or_else(|| invalid_input("invalid orchestration role progress frame"))?;
+        let sequence = integer(frame, "sequence", None)?;
+        let event = frame
+            .get("event")
+            .filter(|event| event.is_object())
+            .ok_or_else(|| invalid_input("invalid orchestration role replay event"))?;
+        let kind = event["type"]
+            .as_str()
+            .filter(|kind| {
+                !kind.is_empty()
+                    && kind.len() <= 128
+                    && !matches!(*kind, "start" | "done" | "error" | "aborted")
+            })
+            .ok_or_else(|| invalid_input("invalid orchestration role progress event type"))?;
+        let projections = frame
+            .get("projected")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid_input("missing orchestration role progress projection"))?;
+        if event["taskId"] != task_id
+            || event["seq"] != sequence
+            || sequence < 2
+            || !valid_projection(event, kind, node_id, projections)
+        {
+            return Err(invalid_input(
+                "orchestration role progress differs from its task event",
+            ));
+        }
+        let bytes = indexed_stream::append(
+            database,
+            tx,
+            &indexed_stream::AppendRequest {
+                task_id: task_id.to_owned(),
+                application_sequence: sequence,
+                event_type: kind.to_owned(),
+                payload_json: serde_json::to_vec(event)?,
+                created_at_ms: now,
+            },
+        )?;
+        let result: Value = serde_json::from_slice(&bytes)?;
+        if result["inserted"] == true {
+            if sequence != frontier {
+                return Err(invalid_input(
+                    "orchestration role progress skipped its task cursor",
+                ));
+            }
+            frontier = frontier
+                .checked_add(1)
+                .ok_or_else(|| invalid_input("orchestration role progress cursor overflow"))?;
+
+            let final_sequence = state
+                .next_event_sequence
+                .checked_add(projections.len() as u64 + TERMINAL_EVENTS.len() as u64);
+            if final_sequence.is_none_or(|end| end > super::MAX_ORCHESTRATION_EVENTS_PER_RUN as u64)
+            {
+                return Err(crate::resource_exhaustion::domain_bound(
+                    "orchestration role progress would displace its terminal events",
+                ));
+            }
+            for projection in projections {
+                let graph_sequence = state.next_event_sequence;
+                append_event(
+                    database,
+                    tx,
+                    run,
+                    &mut state,
+                    graph_sequence,
+                    projection.clone(),
+                    now_ms,
+                )?;
+            }
+        }
+        results.push(result);
+    }
+    if state.next_event_sequence != previous_sequence {
+        state.updated_at = now_ms;
+        write_run_state(database, tx, run, "running", &state, now_ms)?;
+    }
+    bounded_response(&json!({"results":results}))
+}
+
+fn valid_projection(event: &Value, kind: &str, node_id: &Value, projected: &[Value]) -> bool {
+    if projected
+        .iter()
+        .any(|projection| projection["node_id"] != *node_id)
+    {
+        return false;
+    }
+    match kind {
+        "round_start" | "round_end" | "delta_reset" | "retry_reset" => {
+            matches!(projected, [row] if row["type"] == "step_event" && row["event"] == *event)
+        }
+        "phase" => matches!(projected, [row] if row["type"] == "step_phase"
+            && row["phase"].as_str() == Some(event["phase"].as_str().filter(|phase| !phase.is_empty()).unwrap_or("working"))
+            && row["detail"] == event["detail"].as_str().unwrap_or_default()),
+        "delta" => {
+            let fields = ["thinking", "content"]
+                .into_iter()
+                .filter(|field| event[*field].as_str().is_some_and(|text| !text.is_empty()));
+            let projected_fields = projected.iter().map(|row| {
+                let field = row["kind"].as_str()?;
+                (row["type"] == "step_delta" && row["chunk"] == event[field]).then_some(field)
+            });
+            fields.map(Some).eq(projected_fields)
+        }
+        _ => projected.is_empty(),
+    }
+}
+
 /// Publish the Flow outcome only from this role's committed terminal checkpoint.
 pub(super) fn finish(
     database: &AuthorityDatabase,
@@ -336,7 +498,7 @@ pub(super) fn finish(
             events
                 .iter()
                 .map(|event| event["type"].as_str())
-                .eq([Some("step_complete"), Some("flow_complete")])
+                .eq(TERMINAL_EVENTS.map(Some))
         })
         .ok_or_else(|| invalid_input("orchestration role settlement requires its graph events"))?;
     if events[0]["node_id"] != metadata["orchestrationTextRole"]["nodeId"]

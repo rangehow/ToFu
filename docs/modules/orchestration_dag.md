@@ -70,9 +70,10 @@ and control APIs.
 The durable `POST /api/v4/orchestrations/tasks` route also admits the same
 single, tool-free role for the unlabeled owner when the selected TofuDB
 resident reports the role job capability for that storage endpoint and
-owner. The existing run and event APIs expose the durable identity and
-completed step usage after the API process reopens. The orchestration abort
-route asks the worker to stop through the durable queue. Other graph effects,
+owner. The existing run and event APIs expose the durable identity,
+streaming step progress and settled step usage after the API process reopens.
+The orchestration abort route asks the worker to stop through the durable
+queue. Other graph effects,
 labeled scopes and storage authorities without this integration return 501
 for model role starts.
 
@@ -86,6 +87,11 @@ A separate run-then-enqueue sequence would leave a pending run if the caller
 exited between the commands. The storage integration reopens the authority
 without a wake or launch from the admitting client. Startup recovery preserves the queued role and its accepted checkpoint.
 Headless replay and checkpoint publication require the current worker lease.
+Each live task event and its step projection share one transaction. Cursor
+replays acknowledge the committed task sequence without repeating its graph
+events. A stale lease or invalid frame cannot publish either projection.
+The storage fixture retains one graph event for a single text delta. A
+frame containing both text and thinking can retain one event for each.
 The task terminal checkpoint and its final replay event commit together.
 The TofuDB worker records model entry with the graph's start events before
 dispatch. A replacement lease can observe that entry and cannot obtain

@@ -2696,7 +2696,7 @@ async fn wave6_batch_d_swarm_agents_tasks_conversations_orch_motion_and_fallthro
     // Every single native path above must have zero upstream hits!
     assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 6. Ordinary compaction still uses the configured upstream in this fixture.
+    // Ordinary compaction requires the native execution owner.
     let cmp_ord = send_body(
         srv.addr,
         "POST",
@@ -2705,11 +2705,9 @@ async fn wave6_batch_d_swarm_agents_tasks_conversations_orch_motion_and_fallthro
         b"{}",
     )
     .await;
-    assert_eq!(cmp_ord.status, 200);
-    assert_eq!(
-        cmp_ord.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    assert_eq!(cmp_ord.status, 409);
+    assert_eq!(cmp_ord.json()["code"], "compaction_requires_execution_host");
+    assert_eq!(cmp_ord.headers.get("x-proxied-by"), None);
 
     // Scene regeneration stays on the native route when the worker is unavailable.
     let mv_regen_done = send_body(
@@ -2723,7 +2721,7 @@ async fn wave6_batch_d_swarm_agents_tasks_conversations_orch_motion_and_fallthro
     assert_eq!(mv_regen_done.status, 503);
     assert_eq!(mv_regen_done.json()["code"], "motion_worker_unavailable");
     assert_eq!(mv_regen_done.headers.get("x-proxied-by"), None);
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[test]

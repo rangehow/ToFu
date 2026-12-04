@@ -149,30 +149,24 @@ impl ApiStoragePort for Wave8MockStore {
             }
             "model_routing.secret.get" | "tenant_user.get" => Ok(Value::Null),
             "task_results.replay_get" => {
-                let tid = payload.get("task_id").and_then(Value::as_str).unwrap_or("");
+                let tid = payload["key"].as_str().unwrap_or("");
                 let guard = self.task_results.lock().unwrap();
-                match guard.get(tid) {
-                    Some(row) => Ok(json!({ "row": row })),
-                    None => Ok(json!({ "row": null })),
-                }
+                Ok(guard.get(tid).filter(|row| row["user_id"] == owner).cloned().unwrap_or(Value::Null))
+            }
+            "event.bounds" => {
+                let tid = payload["task_id"].as_str().unwrap_or("");
+                let guard = self.task_events.lock().unwrap();
+                let count = guard.get(tid).map_or(0, Vec::len);
+                Ok(json!({"retained_count":count, "base_cursor":1, "next_cursor":count + 1}))
             }
             "event.list" => {
-                let tid = payload.get("task_id").and_then(Value::as_str).unwrap_or("");
-                let after = payload
-                    .get("after_seq")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
+                let tid = payload["task_id"].as_str().unwrap_or("");
+                let after = payload["after_sequence"].as_i64().unwrap_or(-1);
                 let guard = self.task_events.lock().unwrap();
-                let items: Vec<Value> = guard
-                    .get(tid)
-                    .map(|v| {
-                        v.iter()
-                            .filter(|ev| ev.get("seq").and_then(Value::as_i64).unwrap_or(0) > after)
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Ok(json!({ "events": items }))
+                let items: Vec<Value> = guard.get(tid).into_iter().flatten()
+                    .filter(|row| row["sequence"].as_i64().unwrap_or(-1) > after)
+                    .cloned().collect();
+                Ok(Value::Array(items))
             }
             "knowledge.document.find_digest" => {
                 let sha = payload.get("sha256").and_then(Value::as_str).unwrap_or("");
@@ -269,23 +263,25 @@ impl ApiStoragePort for Wave8MockStore {
                 guard.insert((ns.to_owned(), key.to_owned()), (val, next_ver));
                 Ok(json!({ "version": next_ver }))
             }
-            "task_results.upsert" => {
-                let tid = payload
-                    .get("task_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let mut guard = self.task_results.lock().unwrap();
-                let mut merged = guard
-                    .get(&tid)
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                for (k, v) in payload {
-                    merged.insert(k.clone(), v.clone());
-                }
-                guard.insert(tid, Value::Object(merged));
-                Ok(json!({ "ok": true }))
+            "task_results.checkpoint" => {
+                let tid = payload["key"].as_str().expect("task key").to_owned();
+                let version = payload["expected_version"].as_u64().expect("checkpoint version");
+                assert_eq!(payload["value"]["task_id"], tid);
+                assert_eq!(payload["value"]["user_id"], owner);
+                assert_eq!(payload["guard_contract"], "tofu.task-results.checkpoint.guard/v1");
+                let event = &payload["headless_event"];
+                assert_eq!(event["taskId"], tid);
+                let mut records = self.task_results.lock().unwrap();
+                let actual = records.get(&tid).and_then(|record| record["version"].as_u64()).unwrap_or(0);
+                assert_eq!(actual, version);
+                let mut events = self.task_events.lock().unwrap();
+                let list = events.entry(tid.clone()).or_default();
+                assert_eq!(event["seq"], list.len() + 1);
+                list.push(json!({"sequence":event["seq"], "event":event}));
+                let mut record = payload["value"].clone();
+                record["version"] = json!(version + 1);
+                records.insert(tid.clone(), record);
+                Ok(json!({"owned":true, "key":tid, "version":version + 1}))
             }
             "task_results.delete" => {
                 let tid = payload.get("task_id").and_then(Value::as_str).unwrap_or("");
@@ -293,18 +289,14 @@ impl ApiStoragePort for Wave8MockStore {
                 Ok(json!({ "deleted": true }))
             }
             "event.append" => {
-                let tid = payload
-                    .get("task_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
+                let tid = payload["task_id"].as_str().expect("task id").to_owned();
+                let seq = payload["sequence"].as_u64().expect("event sequence");
                 let mut guard = self.task_events.lock().unwrap();
-                let list = guard.entry(tid).or_default();
-                let seq = (list.len() as i64) + 1;
-                let mut ev = payload.clone();
-                ev.insert("seq".to_owned(), Value::from(seq));
-                list.push(Value::Object(ev));
-                Ok(json!({ "seq": seq }))
+                let list = guard.entry(tid.clone()).or_default();
+                assert_eq!(seq, list.len() as u64 + 1);
+                assert_eq!(payload["event"]["seq"], seq);
+                list.push(json!({"sequence":seq, "event":payload["event"]}));
+                Ok(json!({"inserted":true, "task_id":tid, "sequence":seq}))
             }
             "knowledge.document.create" => {
                 let doc_id = payload
@@ -1028,6 +1020,14 @@ async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.starts_with("text/event-stream")));
 
+    let payload = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        http_body_util::BodyExt::collect(stream_resp.into_body()),
+    ).await.expect("terminal replay closes").unwrap().to_bytes();
+    let payload = String::from_utf8_lossy(&payload);
+    assert!(payload.contains("Hello from mock provider!"));
+    assert!(payload.contains("\"type\":\"done\""));
+
     let proof_resp = routes
         .handle(
             &Method::GET,
@@ -1109,6 +1109,27 @@ async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
         .await
         .expect("agent sync");
     assert_eq!(sync_resp.status(), StatusCode::OK);
+
+    for endpoint in ["/api/v4/chat/completions", "/api/v4/agent/run"] {
+        let response = routes.handle(
+            &Method::POST, endpoint, None, &json_hdr,
+            Bytes::from_static(br#"{"model":"mock-gpt","messages":[{"role":"user","content":"stream"}],"stream":true}"#),
+            Some(&admin), "task-stream",
+        ).await.expect("native headless stream");
+        assert_eq!(response.status(), StatusCode::OK);
+        let stream_task = response.headers()["x-tofu-task-id"].to_str().unwrap().to_owned();
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            http_body_util::BodyExt::collect(response.into_body()),
+        ).await.expect("provider stream closes").unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("[DONE]"));
+        assert_eq!(store.task_results.lock().unwrap()[&stream_task]["content"], "Hello Wave8!");
+        let events = store.task_events.lock().unwrap();
+        let sequence: Vec<_> = events[&stream_task].iter().map(|row| {
+            (row["sequence"].as_u64().unwrap(), row["event"]["type"].as_str().unwrap())
+        }).collect();
+        assert_eq!(sequence, [(1, "start"), (2, "delta"), (3, "delta"), (4, "done")]);
+    }
 
     // 5. POST /api/v4/images/generate (valid + SSRF refusal)
     let img_resp = routes

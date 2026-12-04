@@ -12,11 +12,11 @@ use crate::routes::http_client::{
     request_bytes, resolve_owner_provider_target, sse_channel_response, stream_post_lines,
     validate_public_fetch_url, ResolvedProviderTarget,
 };
-use crate::routes::tasks::{clear_task_abort_requested, is_task_abort_requested, wake_task_stream};
+use crate::routes::tasks::{clear_task_abort_requested, is_task_abort_requested};
 use crate::routes::{
     now_millis, now_seconds, parse_json_body, random_hex, require_owner_id, tenant_id_str,
     v4_bad_request, v4_forbidden, v4_internal_error, v4_json_response, v4_problem_with_code,
-    v4_service_unavailable, v4_status_problem, v4_unauthorized, NativeRoutes,
+    v4_service_unavailable, v4_storage_problem, v4_status_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use bytes::Bytes;
@@ -25,6 +25,9 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+mod task_journal;
+use task_journal::TaskJournal;
 
 const X_TOFU_TASK_ID: HeaderName = HeaderName::from_static("x-tofu-task-id");
 const MAX_UPSTREAM_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -351,71 +354,100 @@ fn canonical_openai_completion(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn persist_task_upsert(
     store: &Arc<dyn crate::routes::ApiStoragePort>,
     owner_id: i64,
     task_id: &str,
     conv_id: Option<&str>,
-    status: &str,
     model: &str,
     messages: &[Value],
-    result_text: Option<&str>,
-    error_text: Option<&str>,
-    usage: Option<&Value>,
-) {
-    let mut payload = Map::new();
-    payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-    payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
-    payload.insert("status".to_owned(), Value::String(status.to_owned()));
-    payload.insert("model".to_owned(), Value::String(model.to_owned()));
-    if let Some(cid) = conv_id.filter(|s| !s.is_empty()) {
-        payload.insert("conversation_id".to_owned(), Value::String(cid.to_owned()));
-        payload.insert("conv_id".to_owned(), Value::String(cid.to_owned()));
+    provider_id: Option<&str>,
+) -> Result<TaskJournal, RouteStorageError> {
+    let mut journal = TaskJournal::new(Arc::clone(store), owner_id, task_id, conv_id, model, messages);
+    let mut details = json!({"model": model});
+    if let Some(provider_id) = provider_id {
+        details["provider_id"] = json!(provider_id);
     }
-    payload.insert(
-        "messages_snapshot".to_owned(),
-        Value::Array(messages.to_vec()),
-    );
-    if let Some(txt) = result_text {
-        payload.insert("content".to_owned(), Value::String(txt.to_owned()));
-        payload.insert("result".to_owned(), json!({"content": txt}));
-    }
-    if let Some(err) = error_text {
-        payload.insert("error".to_owned(), Value::String(err.to_owned()));
-    }
-    if let Some(u) = usage {
-        payload.insert("usage".to_owned(), u.clone());
-    }
-    payload.insert("updated_at".to_owned(), Value::from(now_seconds()));
-    let store_clone = Arc::clone(store);
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = store_clone.command("task_results.upsert", &payload, None);
-    })
-    .await;
+    journal.checkpoint("running", details).await?;
+    Ok(journal)
 }
 
-async fn append_task_event(
-    store: &Arc<dyn crate::routes::ApiStoragePort>,
-    owner_id: i64,
-    task_id: &str,
-    event_type: &str,
-    data: Value,
-) {
-    let mut payload = Map::new();
-    payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-    payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
-    payload.insert(
-        "event_type".to_owned(),
-        Value::String(event_type.to_owned()),
-    );
-    payload.insert("payload".to_owned(), data);
-    payload.insert("ts".to_owned(), Value::from(now_millis()));
-    let store_clone = Arc::clone(store);
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = store_clone.command("event.append", &payload, None);
-    })
-    .await;
-    wake_task_stream(task_id);
+/// Relay one headless provider stream and persist the same output for replay.
+#[allow(clippy::too_many_arguments)]
+fn stream_headless_task(
+    mut journal: TaskJournal,
+    owner: i64,
+    task_id: String,
+    completion_id: String,
+    target: ResolvedProviderTarget,
+    request: (String, Vec<(String, String)>, Vec<u8>),
+    chunk_kind: &'static str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let (sender, receiver) = mpsc::channel::<Bytes>(64);
+    let headers = HeaderValue::from_str(&task_id)
+        .map(|header| vec![(X_TOFU_TASK_ID, header)]).unwrap_or_default();
+    tokio::spawn(async move {
+        let (url, headers, body) = request;
+        let (line_tx, mut lines) = mpsc::channel(64);
+        let provider = tokio::spawn(async move {
+            stream_post_lines(&url, &headers, body, DEFAULT_LLM_TIMEOUT_SECS, line_tx).await
+        });
+        let mut content = String::new();
+        let mut aborted = false;
+        while let Some(line) = lines.recv().await {
+            if is_task_abort_requested(owner, &task_id) {
+                aborted = true;
+                break;
+            }
+            let Some((delta, frame)) = translate_sse_line_to_openai_chunk(
+                &target.protocol, &line, &completion_id, &target.model_id, chunk_kind,
+            ) else { continue };
+            if let Some(delta) = delta {
+                if let Err(error) = journal.append_delta(&delta).await {
+                    drop(lines);
+                    clear_task_abort_requested(owner, &task_id);
+                    let _ = sender.send(sse_task_error(&error.message)).await;
+                    let _ = provider.await;
+                    return;
+                }
+                content.push_str(&delta);
+            }
+            if !sender.is_closed() {
+                let _ = sender.send(Bytes::from(frame)).await;
+            }
+        }
+        drop(lines);
+        let result = provider.await;
+        aborted |= is_task_abort_requested(owner, &task_id);
+        clear_task_abort_requested(owner, &task_id);
+        let (status, error) = if aborted {
+            ("aborted", Some("Aborted by user".to_owned()))
+        } else {
+            match result {
+                Ok(Ok(code)) if (200..300).contains(&code) => ("done", None),
+                Ok(Ok(code)) => ("error", Some(format!("Upstream provider returned HTTP {code}"))),
+                Ok(Err(error)) => ("error", Some(error.detail)),
+                Err(_) => ("error", Some("Provider stream closed before completion.".to_owned())),
+            }
+        };
+        let details = json!({"content": content, "error": error});
+        match journal.checkpoint(status, details).await {
+            Ok(()) => {
+                if let Some(error) = error.filter(|_| !aborted) {
+                    let _ = sender.send(sse_task_error(&error)).await;
+                }
+                let _ = sender.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+            }
+            Err(error) => { let _ = sender.send(sse_task_error(&error.message)).await; }
+        }
+    });
+    sse_channel_response(receiver, request_id, &headers)
+}
+
+fn sse_task_error(message: &str) -> Bytes {
+    Bytes::from(format!("data: {}\n\n", json!({"error": {"message": message}})))
 }
 
 fn translate_sse_line_to_openai_chunk(
@@ -529,208 +561,23 @@ async fn handle_chat_completions(
         random_hex(12).unwrap_or_else(|_| format!("{}", now_millis()))
     );
     let completion_id = format!("chatcmpl-{task_id}");
-    let store = routes.store_arc();
-    persist_task_upsert(
-        &store,
-        owner_id,
-        &task_id,
-        conv_id.as_deref(),
-        "running",
-        &target.model_id,
-        &messages,
-        None,
-        None,
-        None,
-    )
-    .await;
-    append_task_event(
-        &store,
-        owner_id,
-        &task_id,
-        "start",
-        json!({"task_id": task_id, "model": target.model_id, "provider_id": target.provider_id}),
-    )
-    .await;
+    let mut journal = match persist_task_upsert(
+        &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), &target.model_id, &messages,
+        Some(&target.provider_id),
+    ).await {
+        Ok(journal) => journal,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
 
-    let (upstream_url, upstream_headers, upstream_body) = build_upstream_chat_request(
-        &target,
-        &messages,
-        system_prompt,
-        stream,
-        temperature,
-        max_tokens,
-        tools,
+    let request = build_upstream_chat_request(
+        &target, &messages, system_prompt, stream, temperature, max_tokens, tools,
     );
-
     if stream {
-        let (tx, rx) = mpsc::channel::<Bytes>(64);
-        let task_id_bg = task_id.clone();
-        let completion_id_bg = completion_id.clone();
-        let model_id_bg = target.model_id.clone();
-        let protocol_bg = target.protocol.clone();
-        let conv_id_bg = conv_id.clone();
-        let messages_bg = messages.clone();
-        tokio::spawn(async move {
-            let (line_tx, mut line_rx) = mpsc::channel::<String>(64);
-            let stream_fut = tokio::spawn(async move {
-                stream_post_lines(
-                    &upstream_url,
-                    &upstream_headers,
-                    upstream_body,
-                    DEFAULT_LLM_TIMEOUT_SECS,
-                    line_tx,
-                )
-                .await
-            });
-            let mut full_text = String::new();
-            let mut aborted = false;
-            while let Some(line) = line_rx.recv().await {
-                if is_task_abort_requested(owner_id, &task_id_bg) {
-                    aborted = true;
-                    break;
-                }
-                if let Some((delta_opt, sse_frame)) = translate_sse_line_to_openai_chunk(
-                    &protocol_bg,
-                    &line,
-                    &completion_id_bg,
-                    &model_id_bg,
-                    "chat.completion.chunk",
-                ) {
-                    if let Some(d) = delta_opt {
-                        full_text.push_str(&d);
-                        append_task_event(
-                            &store,
-                            owner_id,
-                            &task_id_bg,
-                            "delta",
-                            json!({"content": d}),
-                        )
-                        .await;
-                    }
-                    if tx.send(Bytes::from(sse_frame)).await.is_err() {
-                        break;
-                    }
-                }
-            }
-            let stream_res = stream_fut.await;
-            clear_task_abort_requested(owner_id, &task_id_bg);
-            if aborted {
-                persist_task_upsert(
-                    &store,
-                    owner_id,
-                    &task_id_bg,
-                    conv_id_bg.as_deref(),
-                    "aborted",
-                    &model_id_bg,
-                    &messages_bg,
-                    Some(&full_text),
-                    Some("Aborted by user"),
-                    None,
-                )
-                .await;
-                append_task_event(&store, owner_id, &task_id_bg, "aborted", json!({})).await;
-            } else {
-                match stream_res {
-                    Ok(Ok(code)) if (200..300).contains(&code) => {
-                        persist_task_upsert(
-                            &store,
-                            owner_id,
-                            &task_id_bg,
-                            conv_id_bg.as_deref(),
-                            "done",
-                            &model_id_bg,
-                            &messages_bg,
-                            Some(&full_text),
-                            None,
-                            None,
-                        )
-                        .await;
-                        append_task_event(
-                            &store,
-                            owner_id,
-                            &task_id_bg,
-                            "done",
-                            json!({"content": full_text}),
-                        )
-                        .await;
-                    }
-                    Ok(Ok(code)) => {
-                        let msg = format!("Upstream provider returned HTTP {code}");
-                        let err_chunk = json!({"error": {"message": msg, "status": code}});
-                        let _ = tx.send(Bytes::from(format!("data: {err_chunk}\n\n"))).await;
-                        persist_task_upsert(
-                            &store,
-                            owner_id,
-                            &task_id_bg,
-                            conv_id_bg.as_deref(),
-                            "error",
-                            &model_id_bg,
-                            &messages_bg,
-                            Some(&full_text),
-                            Some(&msg),
-                            None,
-                        )
-                        .await;
-                        append_task_event(
-                            &store,
-                            owner_id,
-                            &task_id_bg,
-                            "error",
-                            json!({"error": msg}),
-                        )
-                        .await;
-                    }
-                    Ok(Err(e)) => {
-                        let err_chunk = json!({"error": {"message": e.detail}});
-                        let _ = tx.send(Bytes::from(format!("data: {err_chunk}\n\n"))).await;
-                        persist_task_upsert(
-                            &store,
-                            owner_id,
-                            &task_id_bg,
-                            conv_id_bg.as_deref(),
-                            "error",
-                            &model_id_bg,
-                            &messages_bg,
-                            Some(&full_text),
-                            Some(&e.detail),
-                            None,
-                        )
-                        .await;
-                        append_task_event(
-                            &store,
-                            owner_id,
-                            &task_id_bg,
-                            "error",
-                            json!({"error": e.detail}),
-                        )
-                        .await;
-                    }
-                    Err(e) => {
-                        let msg = format!("Stream task failed: {e}");
-                        persist_task_upsert(
-                            &store,
-                            owner_id,
-                            &task_id_bg,
-                            conv_id_bg.as_deref(),
-                            "error",
-                            &model_id_bg,
-                            &messages_bg,
-                            Some(&full_text),
-                            Some(&msg),
-                            None,
-                        )
-                        .await;
-                    }
-                }
-            }
-            let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
-        });
-
-        let extra = HeaderValue::from_str(&task_id)
-            .map(|hv| vec![(X_TOFU_TASK_ID, hv)])
-            .unwrap_or_default();
-        return sse_channel_response(rx, request_id, &extra);
+        return stream_headless_task(
+            journal, owner_id, task_id, completion_id, target, request, "chat.completion.chunk", request_id,
+        );
     }
+    let (upstream_url, upstream_headers, upstream_body) = request;
 
     // Blocking JSON completion
     let resp = match request_bytes(
@@ -746,27 +593,9 @@ async fn handle_chat_completions(
     {
         Ok(r) => r,
         Err(e) => {
-            persist_task_upsert(
-                &store,
-                owner_id,
-                &task_id,
-                conv_id.as_deref(),
-                "error",
-                &target.model_id,
-                &messages,
-                None,
-                Some(&e.detail),
-                None,
-            )
-            .await;
-            append_task_event(
-                &store,
-                owner_id,
-                &task_id,
-                "error",
-                json!({"error": e.detail}),
-            )
-            .await;
+            if let Err(error) = journal.checkpoint("error", json!({"error": e.detail})).await {
+                return v4_storage_problem(method, &error, path, request_id, false);
+            }
             let status = if e.timed_out {
                 StatusCode::GATEWAY_TIMEOUT
             } else {
@@ -781,54 +610,27 @@ async fn handle_chat_completions(
             .take(300)
             .collect();
         let detail = format!("Upstream provider HTTP {}: {}", resp.status, preview.trim());
-        persist_task_upsert(
-            &store,
-            owner_id,
-            &task_id,
-            conv_id.as_deref(),
-            "error",
-            &target.model_id,
-            &messages,
-            None,
-            Some(&detail),
-            None,
-        )
-        .await;
-        append_task_event(
-            &store,
-            owner_id,
-            &task_id,
-            "error",
-            json!({"error": detail}),
-        )
-        .await;
+        if let Err(error) = journal.checkpoint("error", json!({"error": detail})).await {
+            return v4_storage_problem(method, &error, path, request_id, false);
+        }
         return v4_status_problem(method, StatusCode::BAD_GATEWAY, &detail, path, request_id);
     }
 
-    let raw_json: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({}));
+    let raw_json: Value = match serde_json::from_slice::<Value>(&resp.body) {
+        Ok(value) if value.is_object() => value,
+        _ => {
+            let detail = "Provider returned invalid JSON.";
+            if let Err(error) = journal.checkpoint("error", json!({"error": detail})).await {
+                return v4_storage_problem(method, &error, path, request_id, false);
+            }
+            return v4_status_problem(method, StatusCode::BAD_GATEWAY, detail, path, request_id);
+        }
+    };
     let (content, usage, finish_reason) =
         extract_completion_parts(&target.protocol, &raw_json, &target.model_id);
-    persist_task_upsert(
-        &store,
-        owner_id,
-        &task_id,
-        conv_id.as_deref(),
-        "done",
-        &target.model_id,
-        &messages,
-        Some(&content),
-        None,
-        Some(&usage),
-    )
-    .await;
-    append_task_event(
-        &store,
-        owner_id,
-        &task_id,
-        "done",
-        json!({"content": content, "usage": usage}),
-    )
-    .await;
+    if let Err(error) = journal.checkpoint("done", json!({"content": content, "usage": usage, "finishReason": finish_reason})).await {
+        return v4_storage_problem(method, &error, path, request_id, false);
+    }
 
     let mut out = canonical_openai_completion(
         &completion_id,
@@ -1030,161 +832,53 @@ async fn handle_agent_run(
         "agent_{}",
         random_hex(12).unwrap_or_else(|_| format!("{}", now_millis()))
     );
-    let store = routes.store_arc();
+    let model_label = target_res
+        .as_ref()
+        .map(|target| target.model_id.as_str())
+        .unwrap_or(requested_model.unwrap_or(""));
+    if !is_async {
+        if let Err(ref message) = target_res {
+            return v4_service_unavailable(method, message, path, request_id);
+        }
+    }
+    let mut journal = match persist_task_upsert(
+        &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), model_label, &messages, None,
+    ).await {
+        Ok(journal) => journal,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
 
     if is_async {
-        let model_label = target_res
-            .as_ref()
-            .map(|t| t.model_id.clone())
-            .unwrap_or_else(|_| requested_model.unwrap_or("").to_owned());
-        persist_task_upsert(
-            &store,
-            owner_id,
-            &task_id,
-            conv_id.as_deref(),
-            "running",
-            &model_label,
-            &messages,
-            None,
-            None,
-            None,
-        )
-        .await;
-        append_task_event(
-            &store,
-            owner_id,
-            &task_id,
-            "start",
-            json!({"task_id": task_id, "mode": "agent_async", "model": model_label}),
-        )
-        .await;
-
-        let task_id_bg = task_id.clone();
-        let conv_id_bg = conv_id.clone();
-        let messages_bg = messages.clone();
-        let sys_owned = system_prompt.map(str::to_owned);
+        let system = system_prompt.map(str::to_owned);
         tokio::spawn(async move {
-            match target_res {
-                Err(msg) => {
-                    persist_task_upsert(
-                        &store,
-                        owner_id,
-                        &task_id_bg,
-                        conv_id_bg.as_deref(),
-                        "error",
-                        &model_label,
-                        &messages_bg,
-                        None,
-                        Some(&msg),
-                        None,
-                    )
-                    .await;
-                    append_task_event(
-                        &store,
-                        owner_id,
-                        &task_id_bg,
-                        "error",
-                        json!({"error": msg}),
-                    )
-                    .await;
-                }
+            let (status, details) = match target_res {
+                Err(message) => ("error", json!({"error": message})),
                 Ok(target) => {
-                    let (url, hdrs, req_body) = build_upstream_chat_request(
-                        &target,
-                        &messages_bg,
-                        sys_owned.as_deref(),
-                        false,
-                        temperature,
-                        max_tokens,
-                        None,
+                    let (url, headers, body) = build_upstream_chat_request(
+                        &target, &messages, system.as_deref(), false, temperature, max_tokens, None,
                     );
-                    match request_bytes(
-                        "POST",
-                        &url,
-                        &hdrs,
-                        Some(req_body),
-                        DEFAULT_LLM_TIMEOUT_SECS,
-                        false,
+                    let result = request_bytes(
+                        "POST", &url, &headers, Some(body), DEFAULT_LLM_TIMEOUT_SECS, false,
                         MAX_UPSTREAM_JSON_BYTES,
-                    )
-                    .await
-                    {
-                        Ok(resp) if (200..300).contains(&resp.status) => {
-                            let raw: Value =
-                                serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({}));
-                            let (content, usage, _) =
-                                extract_completion_parts(&target.protocol, &raw, &target.model_id);
-                            persist_task_upsert(
-                                &store,
-                                owner_id,
-                                &task_id_bg,
-                                conv_id_bg.as_deref(),
-                                "done",
-                                &target.model_id,
-                                &messages_bg,
-                                Some(&content),
-                                None,
-                                Some(&usage),
-                            )
-                            .await;
-                            append_task_event(
-                                &store,
-                                owner_id,
-                                &task_id_bg,
-                                "done",
-                                json!({"content": content, "usage": usage}),
-                            )
-                            .await;
+                    ).await;
+                    match result {
+                        Ok(response) if (200..300).contains(&response.status) => {
+                            match serde_json::from_slice::<Value>(&response.body) {
+                                Ok(raw) if raw.is_object() => {
+                                    let (content, usage, finish_reason) =
+                                        extract_completion_parts(&target.protocol, &raw, &target.model_id);
+                                    ("done", json!({"content": content, "usage": usage, "finishReason": finish_reason}))
+                                }
+                                _ => ("error", json!({"error": "Provider returned invalid JSON."})),
+                            }
                         }
-                        Ok(resp) => {
-                            let msg = format!("Upstream HTTP {}", resp.status);
-                            persist_task_upsert(
-                                &store,
-                                owner_id,
-                                &task_id_bg,
-                                conv_id_bg.as_deref(),
-                                "error",
-                                &target.model_id,
-                                &messages_bg,
-                                None,
-                                Some(&msg),
-                                None,
-                            )
-                            .await;
-                            append_task_event(
-                                &store,
-                                owner_id,
-                                &task_id_bg,
-                                "error",
-                                json!({"error": msg}),
-                            )
-                            .await;
-                        }
-                        Err(e) => {
-                            persist_task_upsert(
-                                &store,
-                                owner_id,
-                                &task_id_bg,
-                                conv_id_bg.as_deref(),
-                                "error",
-                                &target.model_id,
-                                &messages_bg,
-                                None,
-                                Some(&e.detail),
-                                None,
-                            )
-                            .await;
-                            append_task_event(
-                                &store,
-                                owner_id,
-                                &task_id_bg,
-                                "error",
-                                json!({"error": e.detail}),
-                            )
-                            .await;
-                        }
+                        Ok(response) => ("error", json!({"error": format!("Upstream HTTP {}", response.status)})),
+                        Err(error) => ("error", json!({"error": error.detail})),
                     }
                 }
+            };
+            if let Err(error) = journal.checkpoint(status, details).await {
+                eprintln!("Headless task settlement failed: {}", error.code);
             }
         });
 
@@ -1213,114 +907,15 @@ async fn handle_agent_run(
         Err(msg) => return v4_service_unavailable(method, &msg, path, request_id),
     };
 
-    persist_task_upsert(
-        &store,
-        owner_id,
-        &task_id,
-        conv_id.as_deref(),
-        "running",
-        &target.model_id,
-        &messages,
-        None,
-        None,
-        None,
-    )
-    .await;
-    append_task_event(
-        &store,
-        owner_id,
-        &task_id,
-        "start",
-        json!({"task_id": task_id, "mode": "agent", "model": target.model_id}),
-    )
-    .await;
-
-    let (upstream_url, upstream_headers, upstream_body) = build_upstream_chat_request(
-        &target,
-        &messages,
-        system_prompt,
-        stream,
-        temperature,
-        max_tokens,
-        obj.get("tools"),
+    let request = build_upstream_chat_request(
+        &target, &messages, system_prompt, stream, temperature, max_tokens, obj.get("tools"),
     );
-
     if stream {
-        let (tx, rx) = mpsc::channel::<Bytes>(64);
-        let task_id_bg = task_id.clone();
-        let model_id_bg = target.model_id.clone();
-        let protocol_bg = target.protocol.clone();
-        let conv_id_bg = conv_id.clone();
-        let messages_bg = messages.clone();
-        tokio::spawn(async move {
-            let (line_tx, mut line_rx) = mpsc::channel::<String>(64);
-            let fut = tokio::spawn(async move {
-                stream_post_lines(
-                    &upstream_url,
-                    &upstream_headers,
-                    upstream_body,
-                    DEFAULT_LLM_TIMEOUT_SECS,
-                    line_tx,
-                )
-                .await
-            });
-            let mut full_text = String::new();
-            while let Some(line) = line_rx.recv().await {
-                if let Some((delta_opt, frame)) = translate_sse_line_to_openai_chunk(
-                    &protocol_bg,
-                    &line,
-                    &task_id_bg,
-                    &model_id_bg,
-                    "agent.run.chunk",
-                ) {
-                    if let Some(d) = delta_opt {
-                        full_text.push_str(&d);
-                        append_task_event(
-                            &store,
-                            owner_id,
-                            &task_id_bg,
-                            "delta",
-                            json!({"content": d}),
-                        )
-                        .await;
-                    }
-                    if tx.send(Bytes::from(frame)).await.is_err() {
-                        break;
-                    }
-                }
-            }
-            let status_str = match fut.await {
-                Ok(Ok(code)) if (200..300).contains(&code) => "done",
-                _ => "error",
-            };
-            persist_task_upsert(
-                &store,
-                owner_id,
-                &task_id_bg,
-                conv_id_bg.as_deref(),
-                status_str,
-                &model_id_bg,
-                &messages_bg,
-                Some(&full_text),
-                None,
-                None,
-            )
-            .await;
-            append_task_event(
-                &store,
-                owner_id,
-                &task_id_bg,
-                status_str,
-                json!({"content": full_text}),
-            )
-            .await;
-            let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
-        });
-        let extra = HeaderValue::from_str(&task_id)
-            .map(|hv| vec![(X_TOFU_TASK_ID, hv)])
-            .unwrap_or_default();
-        return sse_channel_response(rx, request_id, &extra);
+        return stream_headless_task(
+            journal, owner_id, task_id.clone(), task_id, target, request, "agent.run.chunk", request_id,
+        );
     }
+    let (upstream_url, upstream_headers, upstream_body) = request;
 
     let resp = match request_bytes(
         "POST",
@@ -1335,19 +930,9 @@ async fn handle_agent_run(
     {
         Ok(r) => r,
         Err(e) => {
-            persist_task_upsert(
-                &store,
-                owner_id,
-                &task_id,
-                conv_id.as_deref(),
-                "error",
-                &target.model_id,
-                &messages,
-                None,
-                Some(&e.detail),
-                None,
-            )
-            .await;
+            if let Err(error) = journal.checkpoint("error", json!({"error": e.detail})).await {
+                return v4_storage_problem(method, &error, path, request_id, false);
+            }
             let status = if e.timed_out {
                 StatusCode::GATEWAY_TIMEOUT
             } else {
@@ -1358,45 +943,26 @@ async fn handle_agent_run(
     };
     if !(200..300).contains(&resp.status) {
         let detail = format!("Upstream provider HTTP {}", resp.status);
-        persist_task_upsert(
-            &store,
-            owner_id,
-            &task_id,
-            conv_id.as_deref(),
-            "error",
-            &target.model_id,
-            &messages,
-            None,
-            Some(&detail),
-            None,
-        )
-        .await;
+        if let Err(error) = journal.checkpoint("error", json!({"error": detail})).await {
+            return v4_storage_problem(method, &error, path, request_id, false);
+        }
         return v4_status_problem(method, StatusCode::BAD_GATEWAY, &detail, path, request_id);
     }
-    let raw: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({}));
+    let raw: Value = match serde_json::from_slice::<Value>(&resp.body) {
+        Ok(value) if value.is_object() => value,
+        _ => {
+            let detail = "Provider returned invalid JSON.";
+            if let Err(error) = journal.checkpoint("error", json!({"error": detail})).await {
+                return v4_storage_problem(method, &error, path, request_id, false);
+            }
+            return v4_status_problem(method, StatusCode::BAD_GATEWAY, detail, path, request_id);
+        }
+    };
     let (content, usage, finish_reason) =
         extract_completion_parts(&target.protocol, &raw, &target.model_id);
-    persist_task_upsert(
-        &store,
-        owner_id,
-        &task_id,
-        conv_id.as_deref(),
-        "done",
-        &target.model_id,
-        &messages,
-        Some(&content),
-        None,
-        Some(&usage),
-    )
-    .await;
-    append_task_event(
-        &store,
-        owner_id,
-        &task_id,
-        "done",
-        json!({"content": content, "usage": usage}),
-    )
-    .await;
+    if let Err(error) = journal.checkpoint("done", json!({"content": content, "usage": usage, "finishReason": finish_reason})).await {
+        return v4_storage_problem(method, &error, path, request_id, false);
+    }
 
     let mut out = Map::new();
     out.insert("task_id".to_owned(), Value::String(task_id.clone()));

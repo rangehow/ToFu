@@ -532,6 +532,7 @@ pub enum TransactionIrStep {
         worker_claim: Option<crate::worker_job::PublicationClaim>,
         tool_effect_intent: Option<String>,
         task_id: String,
+        headless_event: Option<IndexedStreamAppendItem>,
         value_json: Vec<u8>,
         expected_version: u64,
         updated_at_ms: u64,
@@ -1976,6 +1977,7 @@ impl TransactionIr {
                 TransactionIrStep::TaskResultCheckpoint {
                     worker_claim,
                     tool_effect_intent,
+                    headless_event,
                     task_id,
                     value_json,
                     updated_at_ms,
@@ -1987,6 +1989,17 @@ impl TransactionIr {
                     slot,
                     ..
                 } => {
+                    if let Some(event) = headless_event {
+                        if !*guarded || *require_parent || worker_claim.is_some()
+                            || event.task_id != *task_id || !event.require_attempts_live.is_empty()
+                            || event.worker_claim.is_some()
+                            || !matches!(event.event_type.as_str(), "start" | "done" | "error" | "aborted")
+                        {
+                            return Err(invalid_input("invalid task checkpoint event"));
+                        }
+                        literal_bytes = literal_bytes.checked_add(event.payload_json.len())
+                            .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
+                    }
                     if let Some(intent) = tool_effect_intent {
                         if intent.is_empty() || !*guarded || !*require_parent {
                             return Err(invalid_input("invalid child tool effect admission"));
@@ -6469,6 +6482,7 @@ fn prepare_transaction_ir_mode(
         // it is fenced. Omitting a caller claim cannot select a weaker scope.
         TransactionIrStep::IndexedStreamAppend { .. }
         | TransactionIrStep::IndexedStreamAppendBatch { .. } => true,
+        TransactionIrStep::TaskResultCheckpoint { headless_event, .. } => headless_event.is_some(),
         _ => false,
     });
     // Only document IR admits its shared capacity namespace. Unrelated semantic
@@ -8554,6 +8568,7 @@ fn prepare_transaction_ir_mode(
                 worker_claim,
                 tool_effect_intent,
                 task_id,
+                headless_event,
                 value_json,
                 expected_version,
                 updated_at_ms,
@@ -8571,7 +8586,7 @@ fn prepare_transaction_ir_mode(
                     last_turn_cache_read: *last_turn_cache_read,
                     cache_baseline: cache_baseline.clone(),
                 });
-                slots[*slot] = Some(Some(crate::task_result::checkpoint(
+                let checkpoint = crate::task_result::checkpoint(
                     database,
                     &mut transaction,
                     task_id,
@@ -8580,7 +8595,32 @@ fn prepare_transaction_ir_mode(
                     *updated_at_ms,
                     guard.as_ref(),
                     worker_claim.as_ref(),
-                )?));
+                )?;
+                if let Some(event) = headless_event {
+                    let result: Value = serde_json::from_slice(&checkpoint)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid task checkpoint receipt"))?;
+                    if result["owned"] == true {
+                        let appended = execute_fenced_indexed_append(
+                            database,
+                            &mut transaction,
+                            &crate::indexed_stream::AppendRequest {
+                                task_id: event.task_id.clone(),
+                                application_sequence: event.application_sequence,
+                                event_type: event.event_type.clone(),
+                                payload_json: event.payload_json.clone(),
+                                created_at_ms: event.created_at_ms,
+                            },
+                            &[],
+                            None,
+                        )?;
+                        let appended: Value = serde_json::from_slice(&appended)
+                            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid task event receipt"))?;
+                        if appended.get("rejected").is_some() {
+                            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "task event was fenced"));
+                        }
+                    }
+                }
+                slots[*slot] = Some(Some(checkpoint));
             }
             TransactionIrStep::TaskResultRecordGet {
                 task_id,

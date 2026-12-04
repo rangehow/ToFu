@@ -2635,6 +2635,45 @@ fn timer_delivery_commits_one_worker_and_keeps_busy_timers_active() {
     fs::remove_dir_all(root).unwrap();
 }
 
+
+#[test]
+fn headless_task_checkpoint_and_replay_commit_or_roll_back_together() {
+    let root = unique_test_dir("headless-journal");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let task = "headless-journal";
+    let checkpoint = |status: &str, kind: &str, sequence: u64, version: u64, id: &str| {
+        client.command("task_results.checkpoint", json!({
+            "key": task, "user_id": OWNER_ID, "expected_version": version,
+            "guard_contract":"tofu.task-results.checkpoint.guard/v1",
+            "value": {"task_id": task, "user_id": OWNER_ID, "status": status, "content":"body"},
+            "headless_event": {"taskId": task, "seq": sequence, "type": kind}
+        }).as_object(), Some(id), None)
+    };
+    let replay = || client.query("task_results.replay_get", json!({
+        "key":task, "user_id":OWNER_ID, "include_terminal_payload":true
+    }).as_object(), None, None).unwrap();
+
+    assert_eq!(checkpoint("running", "start", 1, 0, "headless-start").unwrap()["version"], 1);
+    assert_eq!(replay()["status"], "running");
+    let events = read_all_task_events(&client, task).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"]["type"], "start");
+    client.command("event.append", json!({
+        "task_id": task, "user_id": OWNER_ID, "sequence": 2,
+        "event": {"taskId": task, "seq": 2, "type":"delta", "content":"body"}
+    }).as_object(), None, None).unwrap();
+    assert!(checkpoint("done", "done", 2, 1, "headless-conflict").is_err());
+    assert_eq!(replay()["status"], "running");
+    let done = checkpoint("done", "done", 3, 1, "headless-done").unwrap();
+    assert_eq!(done["version"], 2);
+    assert_eq!(checkpoint("done", "done", 3, 1, "headless-done").unwrap(), done);
+    assert_eq!(replay()["status"], "done");
+    assert_eq!(read_all_task_events(&client, task).unwrap().len(), 3);
+    let _ = db.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn atomic_turn_admission_survives_caller_loss_and_replay() {
     let root = unique_test_dir("atomic-turn-admission");

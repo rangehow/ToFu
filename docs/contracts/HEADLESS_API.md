@@ -692,6 +692,13 @@ mutating a shared client's defaults leaks configuration across SDK instances;
 closing a borrowed pool breaks its other consumers. Wire schemas and public
 resource methods remain unchanged. Owner map: `clients/AGENTS.md`.
 
+The Rust task-backed completion and agent routes admit a task by committing its
+owner-scoped checkpoint with the first `start` event. During streaming, each
+replayable delta commits before the corresponding live frame is sent. The
+terminal task state and its `done`, `error`, or `aborted` event commit in one
+storage transaction. A conflicting event sequence rolls back the checkpoint.
+Task lookup and replay use the same owner and task ID returned by the route.
+
 **Interaction events** pause the task until the client replies. Each carries a
 correlation id you echo back to the matching endpoint:
 

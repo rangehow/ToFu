@@ -831,7 +831,9 @@ Decision:
   and policy cleanup together. Even empty cleanup
   advances the revision and ends the previous ceiling acknowledgement window.
   Same-ID replacement commits credential revocation and binding cleanup with
-  the node transition. Bridge disconnection is a runtime effect. A new ID with
+  the node transition. Explicit node removal checks the exact owner, node,
+  credential, and registry version before retiring its credentials and
+  bindings and clearing that node's policy in one transaction. Bridge disconnection is a runtime effect. A new ID with
   an observed live predecessor can be confirmed while both keep their own
   credentials and policy. Offline predecessor transfer additionally requires
   the exact source credential and a safe offline witness before retiring the

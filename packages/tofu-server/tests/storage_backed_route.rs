@@ -790,7 +790,7 @@ printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"h264","r_frame_ra
             .env("TOFU_FFMPEG", "/bin/true");
     });
     let response = request_with_body(server.address, "POST", "/api/v4/motion/videos", None,
-        r#"{"srt":"1\n00:00:00,000 --> 00:00:01,500\nCaption\n","aspect":"1080x1080","narration":false}"#);
+        r#"{"srt":"1\n00:00:00,000 --> 00:00:01,500\nCaption\n","aspect":"1080x1080","narration":false,"creative_mode":"director"}"#);
     let parse = |response: &str| {
         assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
@@ -1044,12 +1044,22 @@ esac
         "narration": false, "scene_author": false,
         "quality": "standard", "aspect": "1080x1440",
     });
+    // A non-admin cannot distinguish whether caller-supplied paths exist.
     let mut unsupported = body.clone();
-    unsupported["srt_path"] = json!(root.join("caller-specified-path"));
-    assert_eq!(
-        parsed(&submit(original.address, &unsupported), 501)["code"],
-        "motion_source_unsupported"
-    );
+    unsupported["scenes_path"] = json!(root.join("caller-specified-path"));
+    let deny_path = |body: &Value| {
+        request_with_body(
+            original.address,
+            "POST",
+            "/api/v4/motion/videos",
+            Some("tofu_live_motion_reader"),
+            &body.to_string(),
+        )
+    };
+    let missing = parsed(&deny_path(&unsupported), 403);
+    std::fs::write(root.join("caller-specified-path"), "fixture").unwrap();
+    let existing = parsed(&deny_path(&unsupported), 403);
+    assert_eq!(missing["code"], existing["code"]);
     let receipt = parsed(&submit(original.address, &body), 200);
     let id = receipt["data"]["task_id"].as_str().unwrap();
     assert!(is_initial_task_id(id));
@@ -1105,6 +1115,26 @@ esac
     assert_eq!(same["data"]["task_id"], burned_id);
     assert_eq!(same["data"]["deduped"], true);
     assert_eq!(calls(), 4);
+
+    let mut from_storyboard = body.clone();
+    from_storyboard.as_object_mut().unwrap().remove("srt");
+    from_storyboard["burn_in"] = json!(false);
+    from_storyboard["scenes_path"] = json!(format!("motion_video/jobs/{burned_id}/scenes.json"));
+    let saved = parsed(
+        &request_with_body(
+            restarted.address,
+            "POST",
+            "/api/v4/motion/videos",
+            Some("tofu_live_motion_reader"),
+            &from_storyboard.to_string(),
+        ),
+        200,
+    );
+    let saved_id = saved["data"]["task_id"].as_str().unwrap();
+    assert!(is_initial_task_id(saved_id));
+    assert_ne!(saved_id, burned_id);
+    finish(restarted.address, saved_id);
+    assert!(get(restarted.address, &file(saved_id)).ends_with("fixture film"));
 
     let path = restarted
         .data_dir

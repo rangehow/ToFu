@@ -20,9 +20,8 @@ use tofu_front_host::routes::{
     execution::TaskExecutionFailure,
     motion::{
         motion_codec_paths, motion_renderer_path, valid_motion_job_id, InitialMotionSource,
-        SceneOperation, StartInitialVideo, StartMotionFilm, StartSceneRevision,
-        SubtitleTaskPort, SubtitleTaskReplay, INITIAL_TASK_PREFIX, SCENE_TASK_PREFIX,
-        SUBTITLE_TASK_PREFIX,
+        SceneOperation, StartInitialVideo, StartMotionFilm, StartSceneRevision, SubtitleTaskPort,
+        SubtitleTaskReplay, INITIAL_TASK_PREFIX, SCENE_TASK_PREFIX, SUBTITLE_TASK_PREFIX,
     },
 };
 use tofu_front_push::hub::PushHub;
@@ -339,22 +338,47 @@ impl SubtitleTaskPort for MotionSubtitles {
         let (ffmpeg, ffprobe) = motion_codec_paths(&self.data_dir);
         let ffmpeg = absolute_binary(ffmpeg).ok_or_else(unavailable)?;
         let ffprobe = absolute_binary(ffprobe).ok_or_else(unavailable)?;
-        let mut spec = InitialVideoSpec { srt: String::new(), width, height, quality };
+        let mut spec = InitialVideoSpec {
+            srt: String::new(),
+            width,
+            height,
+            quality,
+        };
         let accepted = match source {
             InitialMotionSource::InlineSrt(srt) => {
                 spec.srt = srt;
-                accept_initial_video_with_subtitles(&self.data_dir, tenant_id, owner_id, &spec, burn_in)
+                accept_initial_video_with_subtitles(
+                    &self.data_dir,
+                    tenant_id,
+                    owner_id,
+                    &spec,
+                    burn_in,
+                )
             }
             InitialMotionSource::OwnedSubtitles(path) => accept_initial_video_from_artifact(
-                &self.data_dir, tenant_id, owner_id, &spec, burn_in, InitialVideoArtifact::Subtitles(&path),
+                &self.data_dir,
+                tenant_id,
+                owner_id,
+                &spec,
+                burn_in,
+                InitialVideoArtifact::Subtitles(&path),
             ),
             InitialMotionSource::OwnedStoryboard(path) => accept_initial_video_from_artifact(
-                &self.data_dir, tenant_id, owner_id, &spec, burn_in, InitialVideoArtifact::Storyboard(&path),
+                &self.data_dir,
+                tenant_id,
+                owner_id,
+                &spec,
+                burn_in,
+                InitialVideoArtifact::Storyboard(&path),
             ),
-        }.map_err(|error| match error.kind() {
+        }
+        .map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => TaskExecutionFailure::not_found("motion source"),
             io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => TaskExecutionFailure::new(
-                StatusCode::BAD_REQUEST, "invalid_motion_request", "Invalid motion request", error.to_string(),
+                StatusCode::BAD_REQUEST,
+                "invalid_motion_request",
+                "Invalid motion request",
+                error.to_string(),
             ),
             _ => unavailable(),
         })?;

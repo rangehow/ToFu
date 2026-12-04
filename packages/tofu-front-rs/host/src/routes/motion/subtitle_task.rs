@@ -106,7 +106,10 @@ pub(super) fn control(
     let initial = task.starts_with(INITIAL_TASK_PREFIX);
     let film = task.starts_with(FILM_TASK_PREFIX);
     if !valid_motion_job_id(&task)
-        || !(initial || film || task.starts_with(SUBTITLE_TASK_PREFIX) || task.starts_with(SCENE_TASK_PREFIX))
+        || !(initial
+            || film
+            || task.starts_with(SUBTITLE_TASK_PREFIX)
+            || task.starts_with(SCENE_TASK_PREFIX))
     {
         return None;
     }
@@ -140,6 +143,18 @@ pub(super) async fn start_initial(
     let runtime = Arc::clone(routes.motion_subtitle_tasks.as_ref()?);
     let request_id = request.request_id.clone();
     let result = tokio::task::spawn_blocking(move || runtime.start_initial(request))
+        .await
+        .unwrap_or_else(|_| {
+            Err(TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "motion_worker_unavailable",
+                "Motion worker unavailable",
+                "The motion worker did not confirm initial video admission.",
+            ))
+        });
+    Some(respond(method, path, &request_id, result))
+}
+
 pub(super) async fn start_film(
     routes: &NativeRoutes,
     method: &Method,

@@ -445,10 +445,10 @@ abandoned attempt can resume on resubmission while an active attempt keeps
 exclusive control. HyperFrames renders the scenes, FFmpeg assembles
 the film and FFprobe checks the scene and final video before the existing
 media publication receipt installs the artifacts and marks the job finished.
-`POST /api/v4/motion/videos` runs this path for inline SRT with narration and
+`POST /api/v4/motion/videos` runs this path for inline SRT or an owned saved source with narration and
 scene authorship disabled. Burned subtitles are optional. Playback and terminal
-replay verify the same tenant and owner after server restart. Unsupported native
-inputs are refused before reading request-supplied paths.
+replay verify the same tenant and owner after server restart. Administrative file
+options require admin scope before inspecting request-supplied paths.
 
 The owner also accepts the saved `final.srt` or `scenes.json` from a
 completed native Motion job belonging to the same tenant and user. It reads

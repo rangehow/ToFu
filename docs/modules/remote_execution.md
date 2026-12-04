@@ -168,7 +168,9 @@ keeps a durable node registry in its selected storage authority
   credential binding together. Concurrent code and link requests share the
   same record, so only one receives a credential. A failed write leaves the
   pairing open. `pending` in the mint response counts open pairings without
-  exposing their secrets. `command` is the headless join command
+  exposing their secrets. A new pairing for an already pending slot retires
+  its previous credential and reverse binding in the redemption transaction.
+  `command` is the headless join command
   (`tofu node --join '<link>'`).
 - **Confirm on join.** Redemption (which requires the node's ID and `kind`:
   `server` from `--join`, `computer` from the app) mints a credential tagged

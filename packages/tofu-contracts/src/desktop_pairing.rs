@@ -145,6 +145,9 @@ impl Redemption {
             let superseded = value["replacement"]["credentialId"]
                 .as_str()
                 .map(str::to_owned);
+            if superseded.is_some() && superseded == current_credential {
+                return None;
+            }
             value["replacement"] = pending;
             superseded
         } else {
@@ -818,7 +821,7 @@ fn bridge_credential(row: &Value) -> bool {
         .is_some_and(|scopes| scopes.iter().any(|scope| scope == "agents:bridge"))
 }
 
-fn binding_version(row: &Value, owner: u64, id: &str, node: &str) -> Option<u64> {
+pub fn binding_version(row: &Value, owner: u64, id: &str, node: &str) -> Option<u64> {
     let binding = &row["value"];
     (binding["version"] == 1
         && binding["owner"] == owner

@@ -47,6 +47,7 @@ enum Action {
     RevokeActive,
     RemoveNode,
     RejectReplacement,
+    SupersedeReplacement,
 }
 
 #[test]
@@ -59,24 +60,42 @@ fn public_sqlite_reject_desktop_replacement_preserves_active_binding() {
     exercise_desktop_detachment(true, Action::RejectReplacement);
 }
 
-fn pair(app: &ComposedHttp, name: &str) -> Value {
-    let minted = app.request(
+#[test]
+fn public_tofudb_pairing_retires_a_superseded_pending_binding() {
+    exercise_desktop_detachment(false, Action::SupersedeReplacement);
+}
+
+#[test]
+fn public_sqlite_pairing_retires_a_superseded_pending_binding() {
+    exercise_desktop_detachment(true, Action::SupersedeReplacement);
+}
+
+fn mint_pairing_code(app: &ComposedHttp) -> String {
+    app.request(
         "POST",
         "/api/v4/desktop/pair-code",
         OWNER_TOKEN,
         Some(json!({})),
         201,
-    );
+    )["data"]["code"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn redeem_pairing_code(app: &ComposedHttp, code: &str, name: &str, status: u16) -> Value {
     app.request_with_auth(
         "POST",
         "/api/desktop/pair",
         "",
-        Some(json!({
-            "code": minted["data"]["code"], "node_id": NODE, "name": name, "kind": "server",
-        })),
-        &[201],
+        Some(json!({"code":code, "node_id":NODE, "name":name, "kind":"server"})),
+        &[status],
     )["data"]
         .clone()
+}
+
+fn pair(app: &ComposedHttp, name: &str) -> Value {
+    redeem_pairing_code(app, &mint_pairing_code(app), name, 201)
 }
 
 fn poll(app: &ComposedHttp, token: &str, status: u16) -> Value {
@@ -181,6 +200,47 @@ fn exercise_desktop_detachment(sqlite: bool, action: Action) {
         json!({"state":"pending_confirmation","fingerprint":pending["fingerprint"]}),
     );
 
+    let superseding = if action == Action::SupersedeReplacement {
+        let code = mint_pairing_code(&app);
+        let name = "Later staged replacement";
+        let key = format!("{OWNER_ID}:{pending_id}");
+        let set_binding = |target: &str, version, command| {
+            issue(
+                "record.put",
+                command,
+                json!({
+                    "namespace":"desktop.node.credential.v1", "key":key, "expected_version":version,
+                    "value":{"version":1,"owner":OWNER_ID,"credentialId":pending_id,"nodeId":target},
+                }),
+            )
+        };
+        set_binding(OTHER_NODE, 1, "supersession-wrong-pending-binding");
+        redeem_pairing_code(&app, &code, name, 409);
+        assert!(poll(&app, active_token, 200).get("node").is_none());
+        assert_eq!(
+            poll(&app, pending_token, 200)["node"]["fingerprint"],
+            pending["fingerprint"]
+        );
+        set_binding(NODE, 2, "supersession-restored-pending-binding");
+        if let Some(sidecar) = &sql {
+            write_schema(sidecar, concat!(
+                "CREATE TRIGGER force_superseded_binding_failure BEFORE DELETE ON storage_records ",
+                "WHEN OLD.namespace = 'desktop.node.credential.v1' BEGIN ",
+                "SELECT RAISE(ABORT, 'test-only failure retiring the previous staged binding'); END",
+            ));
+            redeem_pairing_code(&app, &code, name, 500);
+            assert!(poll(&app, active_token, 200).get("node").is_none());
+            assert_eq!(
+                poll(&app, pending_token, 200)["node"]["fingerprint"],
+                pending["fingerprint"]
+            );
+            write_schema(sidecar, "DROP TRIGGER force_superseded_binding_failure");
+        }
+        Some(redeem_pairing_code(&app, &code, name, 201))
+    } else {
+        None
+    };
+
     if action == Action::RejectReplacement {
         let reject = format!("/api/v4/desktop/nodes/{NODE}/reject");
         let binding_key = format!("{OWNER_ID}:{pending_id}");
@@ -280,7 +340,7 @@ fn exercise_desktop_detachment(sqlite: bool, action: Action) {
         assert_eq!(response["data"]["credential"], active_id);
         assert_eq!(response["data"]["disconnected"], json!([NODE]));
         app.request("DELETE", &remove, OWNER_TOKEN, None, 404);
-    } else {
+    } else if superseding.is_none() {
         let revoked_id = if revoke_active { active_id } else { pending_id };
         let revoke = format!("/api/v4/desktop/token/{revoked_id}");
         let response = app.request("DELETE", &revoke, OWNER_TOKEN, None, 200);
@@ -332,7 +392,7 @@ fn exercise_desktop_detachment(sqlite: bool, action: Action) {
     poll(&app, pending_token, 401);
     assert!(
         binding(pending_id).is_null(),
-        "the revoked pending binding must be removed"
+        "the retired pending binding must be removed"
     );
 
     if revoke_active {
@@ -373,13 +433,15 @@ fn exercise_desktop_detachment(sqlite: bool, action: Action) {
         assert_eq!(node()["state"], "active");
         assert_eq!(node()["credentialId"], active_id);
         assert_eq!(node()["fingerprint"], active["fingerprint"]);
-        assert!(node()["replacement"].is_null());
+        if superseding.is_none() {
+            assert!(node()["replacement"].is_null());
+        }
         assert_eq!(binding(active_id)["value"]["nodeId"], NODE);
         assert_eq!(stored_policy["version"], 2);
         assert_eq!(stored_policy["value"], policy);
         assert!(poll(&app, active_token, 200).get("node").is_none());
 
-        let another = pair(&app, "A later replacement");
+        let another = superseding.unwrap_or_else(|| pair(&app, "A later replacement"));
         assert_ne!(another["id"], pending_id);
         assert_eq!(node()["replacement"]["credentialId"], another["id"]);
         let another_token = another["token"].as_str().unwrap();

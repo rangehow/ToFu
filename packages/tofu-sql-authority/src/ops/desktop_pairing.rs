@@ -95,6 +95,22 @@ pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value
             .as_object()
             .unwrap(),
         )?;
+        let key = format!("{owner}:{credential}");
+        let binding = get(NODE_CREDENTIALS, &key)?;
+        if !binding.is_null() {
+            let Some(version) =
+                tofu_contracts::desktop_pairing::binding_version(&binding, owner, &credential, &input.node_id)
+            else {
+                return fail("database_conflict", "Pairing code or link is unavailable");
+            };
+            let deleted = crate::ops::core::records::record_delete_owned(
+                session,
+                json!({"namespace":NODE_CREDENTIALS,"key":key,"expected_version":version}).as_object().unwrap(),
+            )?;
+            if deleted["deleted"] != true {
+                return fail("database_conflict", "Pairing code or link is unavailable");
+            }
+        }
     }
     Ok(json!({"owner_id": owner, "fingerprint": fingerprint}))
 }

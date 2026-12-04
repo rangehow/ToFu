@@ -1821,7 +1821,7 @@ fn human_gate_decision_payload(
     gate: &Value,
     answer: &Value,
     now: f64,
-    expiry_event: Option<&Value>,
+    expiry_event: Option<(&Value, bool)>,
 ) -> Option<(Value, String)> {
     use tofu_orchestration::engine_runtime::execution_finish_plan;
     use tofu_orchestration::journal::fingerprint;
@@ -1851,11 +1851,14 @@ fn human_gate_decision_payload(
     let outcome = classify_terminal_outcome(engine_status, "", "", "", None, &[], &[]);
     let context = decision["record"]["result"]["context"].as_str()?;
     let finish = execution_finish_plan(&outcome.as_dict(), 0, 0.0, context, &Value::Null);
-    let proof = json!({
+    let mut proof = json!({
         "source_created_at":run["created_at"],"source_cursor":page["next_cursor"],
         "request_id":gate_id,"mode":mode,"answer":answer,
-        "events":[decision["claim"],expiry_event.unwrap_or(&decision["resolved_request"]),finish["flow_complete_event"]],
+        "events":[decision["claim"],expiry_event.map_or(&decision["resolved_request"], |(event, _)| event),finish["flow_complete_event"]],
     });
+    if expiry_event.is_some_and(|(_, legacy)| legacy) {
+        proof["legacy_expiry"] = json!(true);
+    }
     let receipt_id = format!("orchestration-human-decision:{}", fingerprint(&proof));
     Some((proof, receipt_id))
 }
@@ -1866,7 +1869,7 @@ async fn observe_human_gate_expiry(
     tenant: &str,
     run: &mut Map<String, Value>,
 ) -> Result<(), crate::routes::RouteStorageError> {
-    use tofu_contracts::orchestration_human_gate::{pause, FIELD};
+    use tofu_contracts::orchestration_human_gate::{legacy_expiry_pause, pause, FIELD};
     use tofu_orchestration::engine_runtime::prepare_human_gate_continuation;
     use tofu_orchestration::recovery_runtime::plan_expire_wait;
 
@@ -1893,10 +1896,24 @@ async fn observe_human_gate_expiry(
     let now = crate::routes::now_millis() as f64 / 1000.0;
     let expiry = plan_expire_wait(last, now);
     let mut latest;
-    if expiry["action"] == "claim_and_update" {
-        let Some(gate) = pause(events) else {
+    let legacy = expiry["action"] == "update_only";
+    if legacy || expiry["action"] == "claim_and_update" {
+        let opening = if legacy {
+            &events[..events.len() - 1]
+        } else {
+            events
+        };
+        let gate = if legacy {
+            legacy_expiry_pause(events)
+        } else {
+            pause(events)
+        };
+        let Some(gate) = gate else {
             return Ok(());
         };
+        if legacy && plan_expire_wait(gate, now)["action"] != "claim_and_update" {
+            return Ok(());
+        }
         latest = if run.contains_key("definition") {
             Value::Object(run.clone())
         } else {
@@ -1915,16 +1932,17 @@ async fn observe_human_gate_expiry(
             let Ok(flow) = prepare_human_gate_continuation(&latest["definition"], input) else {
                 return Ok(());
             };
-            if durable_human_effect(run_id, &latest, &flow, events, gate).is_none() {
+            if durable_human_effect(run_id, &latest, &flow, opening, gate).is_none() {
                 return Ok(());
             }
+            let expiry_event = if legacy { last } else { &expiry["event"] };
             let Some((proof, receipt)) = human_gate_decision_payload(
                 &latest,
                 &page,
                 gate,
                 &Value::Null,
                 now,
-                Some(&expiry["event"]),
+                Some((expiry_event, legacy)),
             ) else {
                 return Ok(());
             };

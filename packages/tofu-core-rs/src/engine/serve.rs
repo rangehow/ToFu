@@ -65,9 +65,10 @@ use super::session::{
 use super::storage_v2::{
     claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,
     dispatch_attempt_worker, heartbeat_worker_job, list_compaction_archives, read_attempt,
-    read_checkpoint_archive, read_turn_record, start_attempt, CheckpointArchive, PreparedTurnEvent,
-    SteerRequeue, StorageCredentialRedactor, StorageIdentity, StorageProjection,
-    StorageV2DurableStore, WorkerClaim,
+    read_checkpoint_archive, read_turn_record, retire_attempt_interrupted, start_attempt,
+    verify_worker_claim_state, CheckpointArchive, PreparedTurnEvent, SteerRequeue,
+    StorageCredentialRedactor, StorageIdentity, StorageProjection, StorageV2DurableStore,
+    WorkerClaim,
 };
 use super::tools::{
     DomainCliPool, McpHostClient, ProductionToolPort, PyHostClient, PyHostClientConfig,
@@ -913,10 +914,17 @@ impl StorageProjection for LiveProjection {
                 .unwrap_or(Value::Null);
             let mut settlement_map = Map::new();
             settlement_map.insert("outcome".into(), Value::from(status));
+            let user_stopped = summary["status"] == "aborted" && finish_reason == "aborted";
             settlement_map.insert("finishReason".into(), finish_reason);
             settlement_map.insert("usage".into(), guard.usage.to_projection_json());
             if status == "interrupted" {
-                settlement_map.insert("cause".into(), json!("server_restart"));
+                let (cause, evidence) = if user_stopped {
+                    ("user_abort", "user_abort")
+                } else {
+                    ("server_restart", "system_recovery")
+                };
+                settlement_map.insert("cause".into(), json!(cause));
+                settlement_map.insert("evidence".into(), json!(evidence));
                 settlement_map.insert(
                     "resumeOptions".into(),
                     json!([
@@ -1720,6 +1728,66 @@ fn finish_worker_job(
     }
 }
 
+/// A cancelled job which never entered the engine still owes the browser a
+/// terminal Turn. Publish it under the worker fence before closing the job.
+fn settle_cancelled_pending_attempt(
+    ctx: &ServeContext,
+    claim: &WorkerClaim,
+    identity: &StorageIdentity,
+) {
+    let result = (|| {
+        let turn = read_turn_record(
+            &ctx.client,
+            identity.owner_user_id,
+            &identity.conversation_id,
+            &identity.turn_id,
+        )?;
+        let (Some(base_revision), Some(projection)) = (
+            turn["projectionRevision"].as_u64(),
+            turn["projection"].as_object(),
+        ) else {
+            return Ok(false);
+        };
+        if turn["currentAttemptId"] != identity.attempt_id || turn["status"] != "pending" {
+            return Ok(false);
+        }
+        let response = retire_attempt_interrupted(
+            &ctx.client,
+            identity,
+            base_revision,
+            projection.clone(),
+            1,
+            "user_abort",
+            now_unix_ms(),
+            Some(claim),
+            &format!(
+                "stop-pending:{}:{}",
+                identity.attempt_id, claim.fencing_token
+            ),
+        )?;
+        Ok::<_, StoreError>(response["applied"] == true)
+    })();
+    match result {
+        Ok(true) => finish_worker_job(
+            &ctx.client,
+            &identity.task_id,
+            claim,
+            "cancelled",
+            json!({}),
+        ),
+        other => eprintln!(
+            "tofu-engine serve: pending cancellation of {} did not settle: {other:?}",
+            identity.attempt_id
+        ),
+    }
+}
+
+fn has_worker_cancellation(state: &Value) -> bool {
+    state["cancelRequestedAtMs"]
+        .as_u64()
+        .is_some_and(|at| at > 0)
+}
+
 /// Handle takeover of an already-entered `running` attempt whose owning process
 /// died (e.g., `SIGKILL` followed by lease takeover / storage epoch rotation).
 /// Fails closed if the recorded source PID is still alive.
@@ -1989,14 +2057,18 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
-    // Check cancellation before starting the attempt.
-    if job
-        .get("cancelRequestedAtMs")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        > 0
-    {
-        finish_worker_job(&ctx.client, task_id, &claim, "cancelled", json!({}));
+    let settle_pending_stop = || {
+        let identity = StorageIdentity {
+            owner_user_id: ctx.owner_user_id,
+            conversation_id: conversation_id.to_owned(),
+            task_id: task_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            attempt_id: attempt_id.to_owned(),
+        };
+        settle_cancelled_pending_attempt(ctx, &claim, &identity);
+    };
+    if has_worker_cancellation(&job) {
+        settle_pending_stop();
         return;
     }
 
@@ -2013,6 +2085,13 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     ) {
         Ok(res) => res,
         Err(err) => {
+            // Cancel can win the storage race after claim and before start.
+            if verify_worker_claim_state(&ctx.client, task_id, &claim, now_unix_ms())
+                .is_ok_and(|state| state["ok"] == true && has_worker_cancellation(&state))
+            {
+                settle_pending_stop();
+                return;
+            }
             eprintln!(
                 "tofu-engine serve: start_attempt({attempt_id}) failed: {}",
                 err.message

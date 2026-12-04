@@ -429,6 +429,118 @@ fn read_worker_job(client: &StorageV2Client, task_id: &str) -> Value {
 }
 
 #[test]
+fn resident_serve_settles_durable_cancellation_before_entry_and_mid_stream() {
+    let root = unique_test_dir("cancel-before-entry");
+    let storage_cfg = root.join("storage.json");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    db.write_storage_config(&storage_cfg);
+    let client = db.client();
+    let conversation_id = "conv-cancel-before-entry";
+    let (turn_id, attempt_id, task_id) = enqueue_turn(
+        &client,
+        conversation_id,
+        "This prompt must never reach the provider.",
+        json!({"model": "gpt-4.1"}),
+        "cancel-before-entry",
+    );
+    let request_stop = |task_id: &str, command_id: &str| {
+        client
+            .command(
+                "worker_job.request_cancel",
+                json!({
+                    "task_id": task_id, "user_id": OWNER_ID, "now_ms": now_unix_ms(),
+                    "reason": "attempt_stopped_by_user",
+                })
+                .as_object(),
+                Some(command_id),
+                None,
+            )
+            .unwrap()
+    };
+    let cancelled = request_stop(&task_id, "cancel-before-entry");
+    assert_eq!(cancelled["accepted"], true);
+    assert_eq!(cancelled["job"]["status"], "queued");
+
+    let provider_calls = Arc::new(AtomicUsize::new(0));
+    let observed_calls = Arc::clone(&provider_calls);
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let partial = "Keep this partial response.";
+    let provider = MockHttpServer::start(move |mut socket| {
+        observed_calls.fetch_add(1, Ordering::Relaxed);
+        let request = read_http_post_json(&mut socket);
+        assert_eq!(
+            request["messages"][0]["content"],
+            "Stop after the first delta."
+        );
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &sse_text(partial)).unwrap();
+        let _ = release_rx.lock().unwrap().recv_timeout(WATCHDOG);
+    });
+    let child = ResidentChild::spawn(
+        &storage_cfg,
+        &root.join("data"),
+        &root.join("control.json"),
+        &provider.base_url(),
+        "worker-cancel-before-entry",
+        root.join("engine.stderr"),
+    );
+
+    wait_until("cancelled worker job", || {
+        let job = read_worker_job(&client, &task_id);
+        (job["status"] == "cancelled").then_some(job)
+    });
+    let turn = read_turn_record(&client, OWNER_ID, conversation_id, &turn_id).unwrap();
+    let attempt = read_attempt(&client, OWNER_ID, &attempt_id, false).unwrap();
+    assert_eq!(turn["status"], "interrupted");
+    assert_eq!(turn["settlement"]["cause"], "user_abort");
+    assert_eq!(attempt["status"], "interrupted");
+    let events = read_all_task_events(&client, &task_id).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"]["type"], "aborted");
+    assert_eq!(provider_calls.load(Ordering::Relaxed), 0);
+
+    let live_conversation = "conv-cancel-mid-stream";
+    let (live_turn_id, live_attempt_id, live_task_id) = enqueue_turn(
+        &client,
+        live_conversation,
+        "Stop after the first delta.",
+        json!({"model": "gpt-4.1"}),
+        "cancel-mid-stream",
+    );
+    let load_live_turn = || read_turn_record(&client, OWNER_ID, live_conversation, &live_turn_id);
+    wait_until("durable partial response", || {
+        let turn = load_live_turn().ok()?;
+        (turn["projection"]["content"] == partial).then_some(turn)
+    });
+    let stopped = request_stop(&live_task_id, "cancel-mid-stream");
+    assert_eq!(stopped["accepted"], true);
+    assert_eq!(stopped["job"]["status"], "running");
+    let job = wait_until("cancelled live worker job", || {
+        let job = read_worker_job(&client, &live_task_id);
+        (job["status"] == "cancelled").then_some(job)
+    });
+    assert_eq!(job["cancelSequence"], 1);
+    assert_eq!(
+        request_stop(&live_task_id, "repeat-mid-stream-stop")["alreadyTerminal"],
+        true
+    );
+    let turn = load_live_turn().unwrap();
+    assert_eq!(turn["status"], "interrupted");
+    assert_eq!(turn["settlement"]["cause"], "user_abort");
+    assert_eq!(turn["projection"]["content"], partial);
+    let attempt = read_attempt(&client, OWNER_ID, &live_attempt_id, false).unwrap();
+    assert_eq!(attempt["status"], "interrupted");
+    assert_eq!(provider_calls.load(Ordering::Relaxed), 1);
+
+    let _ = release_tx.send(());
+    child.terminate_and_expect_clean_exit();
+    drop(provider);
+    db.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn resident_serve_end_to_end_turn_live_controls_steer_abort_and_sigterm_drain() {
     let root = unique_test_dir("e2e");
     let db_dir = root.join("db");

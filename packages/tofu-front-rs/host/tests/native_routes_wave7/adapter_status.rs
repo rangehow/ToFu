@@ -224,7 +224,7 @@ async fn adapter_status_uses_only_the_current_authorized_egress_binding() {
     assert_eq!(command["type"], "adapter_stop");
     assert_eq!(command["params"], json!({}));
     poll("adapter-poll", json!([{"id":command["id"],"error":null,"result":{
-        "installed":true,"running":false,"policy":{"active":false,"mgmt_secret":"private-marker"}
+        "installed":true,"running":false,"active":false,"policy":{"port":8317,"mgmt_secret":"private-marker"}
     }}])).await;
     let (code, _, reply) = stopped.await.unwrap();
     assert_eq!(code, 200, "{reply}");

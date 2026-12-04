@@ -803,6 +803,13 @@ name and ID never resolve; ambiguity; offline refusal; old frame without
 Windows/POSIX hosts; schema; environment lines). Real Windows hosts are not
 exercised.
 
+The admin adapter stop route sends `adapter_stop` through the authorized
+node's existing egress connection. After the node confirms an inactive
+policy and a stopped process, Home removes that node's managed catalog
+accesses with a revision check. Catalog entries for other nodes survive even
+when their provider ID shares the same prefix. The response uses the same
+public status projection as the adapter status route.
+
 ## Device routing and permissions
 
 Owner decisions 6 and 7 of [the multi-device design](../MULTI_DEVICE_NETWORK_DESIGN.md);

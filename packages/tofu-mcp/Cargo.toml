@@ -13,7 +13,16 @@ publish = false
 name = "tofu-mcp-host"
 path = "src/main.rs"
 
+[features]
+native-network = ["dep:tofu-core-lib", "dep:tofu-storage-client", "reqwest/socks"]
+
+[[test]]
+name = "native_network"
+required-features = ["native-network"]
+
 [dependencies]
+tofu-core-lib = { path = "../tofu-core-lib", optional = true }
+tofu-storage-client = { path = "../tofu-storage-client", optional = true }
 rmcp = { version = "=3.11.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
 process-wrap = { version = "10", features = ["tokio1"] }
 tokio = { version = "1", features = ["rt", "macros", "time", "sync", "process", "io-util", "io-std", "net"] }

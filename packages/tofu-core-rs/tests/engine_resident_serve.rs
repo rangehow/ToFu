@@ -165,6 +165,20 @@ impl ResidentChild {
         worker_id: &str,
         stderr_path: PathBuf,
     ) -> Self {
+        Self::spawn_with_state(
+            storage_config, data_root, control_file, provider_base_url, worker_id, stderr_path, None,
+        )
+    }
+
+    fn spawn_with_state(
+        storage_config: &Path,
+        data_root: &Path,
+        control_file: &Path,
+        provider_base_url: &str,
+        worker_id: &str,
+        stderr_path: PathBuf,
+        state: Option<&Path>,
+    ) -> Self {
         let stderr_file = File::create(&stderr_path).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_tofu-engine"));
         command.args([
@@ -178,6 +192,9 @@ impl ResidentChild {
             "--worker-id",
             worker_id,
         ]);
+        if let Some(state) = state {
+            command.arg("--state-file").arg(state);
+        }
         if !provider_base_url.is_empty() {
             command.args(["--provider-base-url", provider_base_url]);
         }
@@ -3771,9 +3788,13 @@ struct ComposedHttp {
 
 impl ComposedHttp {
     fn start(root: &Path, storage: &Path) -> Self {
+        Self::start_with_resident(root, storage, None)
+    }
+
+    fn start_with_resident(root: &Path, storage: &Path, state: Option<&Path>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        let app = tofu_server::compose(tofu_server::ServerConfig {
+        let app = tofu_server::composition::compose_with_resident(tofu_server::ServerConfig {
             listen: address,
             static_root: root.join("static"),
             index_file: root.join("index.html"),
@@ -3784,7 +3805,7 @@ impl ComposedHttp {
             }),
             proxy_secret: None,
             log_level: tofu_server::LogLevel::Error,
-        })
+        }, state.map(Path::to_path_buf))
         .unwrap();
         // Select the production private policy explicitly so this fixture does
         // not inherit the test runner's runtime auth configuration.
@@ -3856,6 +3877,177 @@ impl Drop for ComposedHttp {
         let _ = self.shutdown.take().unwrap().send(());
         self.server.take().unwrap().join().unwrap();
     }
+}
+
+#[test]
+fn public_durable_orchestration_negotiates_resident_and_replays_after_api_reopen() {
+    let root = unique_test_dir("http-durable-orchestration-role");
+    let storage = root.join("storage.json");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    db.write_storage_config(&storage);
+    let client = db.client();
+    let token = "tofu_live_durable_orchestration_test_owner";
+    let tenant_token = "tofu_live_durable_orchestration_test_tenant";
+    for (id, label, key) in [
+        ("dur-owner", "", token),
+        ("dur-tenant", "elsewhere", tenant_token),
+    ] {
+        client.command("credential.create", json!({
+            "owner_user_id":OWNER_ID,"tenant_id":label,"credential_id":id,"name":id,
+            "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(key)),
+        }).as_object(), Some(id), None).unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let (entered, wait) = mpsc::channel();
+    let (release, finish) = mpsc::channel();
+    let finish = Mutex::new(finish);
+    let provider = MockHttpServer::start(move |mut socket| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        let request = read_http_post_json(&mut socket);
+        assert_eq!(request["model"], "gpt-4.1-wire-routed");
+        assert!(request["tools"].is_null() || request["tools"] == json!([]));
+        let prompt = request["messages"][1]["content"].as_str().unwrap();
+        entered.send(prompt.to_owned()).unwrap();
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        if prompt.ends_with("Stopped draft") {
+            let _ = finish.lock().unwrap().recv_timeout(WATCHDOG);
+        } else {
+            sse_chunk(&mut socket, &sse_text("From the resident model")).unwrap();
+            sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
+        }
+        let _ = sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n"));
+        let _ = socket.write_all(b"0\r\n\r\n");
+    });
+    let release = release;
+    seed_orchestration_role_model_route(&client, &data, &provider.base_url());
+    let state = root.join("resident.json");
+    let child = ResidentChild::spawn_with_state(
+        &storage,
+        &data,
+        &root.join("control.json"),
+        "",
+        "http-durable-role",
+        root.join("engine.stderr"),
+        Some(&state),
+    );
+    let endpoint = ControlEndpoint::from_current_service_state(&state).unwrap();
+    let foreign_health =
+        CommandControlClient::call(&endpoint, "health", "", OWNER_ID + 1, json!({}), None).unwrap();
+    assert!(foreign_health["durableJobs"].is_null());
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    let start_path = "/api/v4/orchestrations/tasks";
+    let definition = json!({
+        "name":"Summarize a draft",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"summarize","type":"role","role":"general",
+             "params":{"objective":"Summarize the draft","model_override":"gpt-4.1","tools":[]}},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[{"from":"start","to":"summarize"},{"from":"summarize","to":"stop"}]
+    });
+    let start = |app: &ComposedHttp, input: &str| {
+        let response = app.request(
+            "POST",
+            start_path,
+            token,
+            Some(json!({"definition":definition,"input":input})),
+            201,
+        );
+        response["data"]["start"]["id"].as_str().unwrap().to_owned()
+    };
+    let mut unsupported = definition.clone();
+    unsupported["nodes"][1]["params"]["tools"] = json!(["write_file"]);
+    app.request(
+        "POST",
+        start_path,
+        token,
+        Some(json!({"definition":unsupported,"input":"No effect"})),
+        501,
+    );
+    app.request(
+        "POST",
+        start_path,
+        tenant_token,
+        Some(json!({"definition":definition,"input":"Foreign tenant"})),
+        501,
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let id = start(&app, "Durable draft");
+    assert!(wait
+        .recv_timeout(WATCHDOG)
+        .unwrap()
+        .ends_with("Durable draft"));
+    drop(app);
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    let events_url = format!("{start_path}/{id}/events");
+    let data = wait_until("public durability and usage", || {
+        let event_response = app.request("GET", &events_url, token, None, 200);
+        let events = &event_response["data"];
+        (events["done"] == true).then(|| events.clone())
+    });
+    assert_eq!(data["status"], "done");
+    let events = data["events"].as_array().unwrap();
+    assert_eq!(events.len(), 6);
+    let step = &events[4];
+    assert_eq!(step["output"], "From the resident model");
+    assert_eq!(step["outputProjection"]["usage"]["total_tokens"], 16);
+    let cursor = data["next_cursor"].as_u64().unwrap();
+    let next = app.request(
+        "GET",
+        &format!("{events_url}?cursor={cursor}"),
+        token,
+        None,
+        200,
+    );
+    assert_eq!(next["data"]["events"], json!([]));
+    app.request("GET", &events_url, tenant_token, None, 404);
+    app.request(
+        "GET",
+        &format!("/api/v4/tasks/orchestration-role%3A{id}/events"),
+        token,
+        None,
+        404,
+    );
+    app.request(
+        "POST",
+        &format!("{start_path}/{id}/abort"),
+        token,
+        None,
+        409,
+    );
+
+    let stopped = start(&app, "Stopped draft");
+    assert!(wait
+        .recv_timeout(WATCHDOG)
+        .unwrap()
+        .ends_with("Stopped draft"));
+    let stop = format!("{start_path}/{stopped}/abort");
+    app.request("POST", &stop, tenant_token, None, 404);
+    let abort = app.request("POST", &stop, token, None, 200);
+    assert_eq!(abort["ok"], true);
+    release.send(()).unwrap();
+    wait_until("public abort settlement", || {
+        let document = app.request(
+            "GET",
+            &format!("{start_path}/{stopped}/events"),
+            token,
+            None,
+            200,
+        );
+        (document["data"]["status"] == "aborted").then_some(())
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    drop(app);
+    child.terminate_and_expect_clean_exit();
+    drop(provider);
+    db.shutdown();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

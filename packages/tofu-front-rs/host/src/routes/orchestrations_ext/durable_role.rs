@@ -2,6 +2,7 @@
 
 use super::*;
 use tofu_orchestration::engine_runtime::TextRoleFlow;
+use tofu_orchestration::graph::project_definition_layout;
 use tofu_orchestration::recovery_runtime::build_begin_events;
 
 const RUN_PREFIX: &str = "orch_role_";
@@ -47,19 +48,20 @@ pub(super) async fn start(
     };
     let run_id = format!("{RUN_PREFIX}{random}");
     let messages = plan.messages();
-    let journal = build_begin_events(&plan.definition, input, &Map::new(), "", false, None);
+    let definition = project_definition_layout(&plan.definition);
+    let journal = build_begin_events(&definition, input, &Map::new(), "", false, None);
     let payload = Map::from_iter([
         ("user_id".into(), json!(owner)),
         ("tenant_id".into(), json!(tenant)),
         ("run_id".into(), json!(run_id)),
         ("orch_id".into(), json!(orch_id)),
-        ("name".into(), plan.definition["name"].clone()),
+        ("name".into(), definition["name"].clone()),
         ("input".into(), json!(input)),
         ("created_by".into(), json!(created_by)),
         (
             "native_text_role".into(),
             json!({
-                "version":1, "definition":plan.definition, "node_id":plan.node["id"],
+                "version":1, "definition":definition, "node_id":plan.node["id"],
                 "model":plan.model_route["resolved_model"], "messages":messages, "events":journal,
             }),
         ),
@@ -95,8 +97,8 @@ pub(crate) async fn request_cancel(
     routes: &NativeRoutes,
     owner: i64,
     run_id: &str,
-    request_id: &str,
 ) -> Result<Value, crate::routes::RouteStorageError> {
+    let now = now_millis();
     routes
         .command(
             "worker_job.request_cancel",
@@ -104,9 +106,9 @@ pub(crate) async fn request_cancel(
                 ("user_id".into(), json!(owner)),
                 ("task_id".into(), json!(format!("{WORKER_PREFIX}{run_id}"))),
                 ("reason".into(), json!("orchestration_stopped")),
-                ("now_ms".into(), json!(now_millis())),
+                ("now_ms".into(), json!(now)),
             ]),
-            Some(format!("orchestration-role-stop:{run_id}:{request_id}")),
+            Some(format!("orchestration-role-stop:{run_id}:{now}")),
         )
         .await
 }

@@ -1200,6 +1200,7 @@ pub(crate) fn require_conversation_publication_claim(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RolePublication {
     Progress,
+    Replay,
     TerminalCheckpoint { aborted: bool },
     SavedTerminal,
 }
@@ -1241,7 +1242,9 @@ pub(crate) fn require_orchestration_role_claim(
         crate::task_result::orchestration_role_metadata(database, tx, task_id, job.user_id)?
             .ok_or_else(refused)?;
     let compatible_status = match publication {
-        RolePublication::Progress | RolePublication::TerminalCheckpoint { .. } => status == "running",
+        RolePublication::Progress | RolePublication::Replay | RolePublication::TerminalCheckpoint { .. } => {
+            status == "running"
+        }
         RolePublication::SavedTerminal => matches!(status.as_str(), "done" | "error" | "aborted"),
     };
     if !compatible_status

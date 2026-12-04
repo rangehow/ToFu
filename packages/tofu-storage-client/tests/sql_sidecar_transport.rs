@@ -91,9 +91,9 @@ fn authenticates_a_real_sidecar_and_reuses_typed_owner_commands() {
         serde_json::from_str(include_str!("../../../contracts/storage_v1_rpc.json")).unwrap();
     assert_eq!(rpc["protocol"], PROTOCOL_VERSION);
     assert_eq!(rpc["maximumFrameBytes"], MAX_FRAME_BYTES);
-    assert!(
-        query(&owner, "system.schema_version", json!({}))["projectConsultationDispatch"].is_null()
-    );
+    let schema = query(&owner, "system.schema_version", json!({}));
+    assert_eq!(schema["projectConsultationDispatch"], 1);
+    assert_eq!(schema["projectConsultationOwnerOnly"], true);
 
     let project = "/owned/project";
     let conversation = json!({"conv_id":"one","settings":{"projectPath":project}});

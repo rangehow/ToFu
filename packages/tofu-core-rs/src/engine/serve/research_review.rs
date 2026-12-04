@@ -20,7 +20,7 @@ pub(super) fn execute(ctx: &ServeContext, job: &Value, job_id: &str, claim: &Wor
     );
     let result = run(ctx, job, job_id, claim, &cancel);
     let (status, error) = match result {
-        Ok(()) => ("done", json!({})),
+        Ok(()) => ("succeeded", json!({})),
         Err(code) => ("failed", json!({"code":code})),
     };
     finish_worker_job(&ctx.client, job_id, claim, status, error);

@@ -200,51 +200,49 @@ pub(super) fn verify(
     response_thread.join().unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(20);
-    if missing_usage {
-        // The completed worker records a failure and preserves the paid-unknown
-        // intent. An explicit new resume may observe it but cannot resend it.
-        let health = json!({"user_id":1,"task_kinds":["research-discovery-review"]});
-        loop {
-            let active = storage
-                .query("worker_job.active.list", health.as_object(), None, None)
-                .unwrap();
-            if active.as_array().is_some_and(Vec::is_empty) {
-                break;
+    let source_version = if judges == 1 { 1 } else { 3 };
+    let job = json!({"user_id":1,"task_id":format!("research-review:1:{task}:{source_version}")});
+    let terminal = if missing_usage { "failed" } else { "succeeded" };
+    loop {
+        let stored = storage
+            .query("worker_job.get", job.as_object(), None, None)
+            .unwrap();
+        if stored["status"] == terminal {
+            if missing_usage {
+                assert_eq!(stored["error"]["code"], "research_review_usage_unconfirmed");
             }
-            assert!(Instant::now() < deadline, "{active}");
-            thread::sleep(Duration::from_millis(20));
+            break;
         }
+        assert!(
+            Instant::now() < deadline,
+            "{stored}: {}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    if missing_usage {
         assert_eq!(lookup(), pending);
         let repeated = resume();
         assert!(repeated.starts_with("HTTP/1.1 409"), "{repeated}");
     } else {
-        loop {
-            let saved = lookup();
-            if saved["value"]["status"] == "done" {
-                assert_eq!(
-                    saved["value"]["result"]["usage"]["total"]["total_tokens"],
-                    25 + retained_tokens
-                );
-                assert_eq!(
-                    saved["value"]["checkpoint"]["stages"]["publish"]["artifact"]["confirmed"],
-                    true
-                );
-                assert_eq!(
-                    saved["value"]["checkpoint"]["review_dispatch_v1"]["settled"]
-                        .as_array()
-                        .unwrap()
-                        .len() as u64,
-                    judges
-                );
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{}",
-                std::fs::read_to_string(&log).unwrap()
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        let saved = lookup();
+        let status = if judges == 1 { "degraded" } else { "done" };
+        assert_eq!(saved["value"]["status"], status);
+        assert_eq!(
+            saved["value"]["result"]["usage"]["total"]["total_tokens"],
+            25 + retained_tokens
+        );
+        assert_eq!(
+            saved["value"]["checkpoint"]["stages"]["publish"]["artifact"]["confirmed"],
+            true
+        );
+        assert_eq!(
+            saved["value"]["checkpoint"]["review_dispatch_v1"]["settled"]
+                .as_array()
+                .unwrap()
+                .len() as u64,
+            judges
+        );
         let acknowledged = resume();
         assert!(
             acknowledged.starts_with("HTTP/1.1 200") && acknowledged.contains("\"deduped\":true"),

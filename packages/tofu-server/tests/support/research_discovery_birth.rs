@@ -404,7 +404,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             let mut bytes = vec![0; size];
             reader.read_exact(&mut bytes).unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
-            seen.send(body).unwrap();
+            seen.send(body.clone()).unwrap();
             let data = if call_index == 0 {
                 let args = json!({"direction":"Compare toy methods","seed_arxiv_ids":mock_seeds});
                 json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"research-tool",
@@ -434,7 +434,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             } else {
                 wait_for_followup_intent.recv_timeout(Duration::from_secs(20)).unwrap();
                 let final_synthesis = multi_synthesis && call_index + 1 == calls;
-                let result = if final_synthesis {
+                let mut result = if final_synthesis {
                     json!({"survey_md":"The complete frozen corpus was surveyed.",
                         "gap_map":{"open_gaps":[{"gap":"Fixture gap awaits independent evidence."}]}})
                 } else if reduce {
@@ -446,6 +446,19 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                     json!({"survey_md":"The reviewed snapshots compared toy methods.",
                         "gap_map":{"open_gaps":[{"gap":"Unmeasured synthetic fixture result"}]}})
                 };
+                if result.get("survey_md").is_some() {
+                    let prompt: Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                    let card = &prompt["evidence_cards"][0]["card_id"];
+                    assert!(card.is_string(), "missing the first map's card in synthesis: {prompt}");
+                    result["evidence_refs"] = json!([
+                        {"gap_index":0,"card_id":card},
+                        {"gap_index":0,"card_id":card},
+                        {"gap_index":0,"card_id":"000000000000000000000000"},
+                        {"gap_index":1,"card_id":card},
+                        {"gap_index":0,"card_id":card,"quote":"fabricated excerpt"}
+                    ]);
+                    result["bound_evidence_refs"] = json!([{"source_span":{"quote":"fabricated proof"}}]);
+                }
                 let mut data = json!({"choices":[{"index":0,"delta":{"content":result.to_string()},
                     "finish_reason":"stop"}]});
                 let missing_final_group = call_index == 3 + map_calls
@@ -766,6 +779,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 assert_eq!(cards[0]["entailment"], "unverified");
             } else {
                 assert_eq!(prompt["summaries"][0]["paper_ids"], json!(SEEDS));
+                assert_eq!(prompt["evidence_cards"][0]["arxiv_id"], SEEDS[0], "missing frozen synthesis evidence: {prompt}");
                 assert_eq!(prompt["summaries"][0]["support"], "Three sources");
                 assert_eq!(prompt["summaries"][0]["counterevidence"], "Limited coverage");
                 assert_eq!(prompt["method_matrix"][0]["paper"], SEEDS[0]);
@@ -825,6 +839,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                     let result = &followup["settlement"]["response"]["synthesis"];
                     assert_eq!(result["survey_md"], "The reviewed snapshots compared toy methods.");
                     assert_eq!(result["gap_evidence_verified"], false);
+                    assert_bound_evidence(result, &text.replacen("Toy", "Two", 1));
                     assert_eq!(result["gap_map"]["hierarchy_summaries"][0]["paper_ids"], json!(SEEDS));
                     assert_eq!(result["gap_map"]["method_matrix"][0]["paper"], SEEDS[0]);
                 }
@@ -964,6 +979,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 let result = &synthesis["settlement"]["response"]["synthesis"];
                 assert_eq!(result["survey_md"], "The complete frozen corpus was surveyed.");
                 assert_eq!(result["gap_evidence_verified"], false);
+                assert_bound_evidence(result, &text.replacen("Toy", "Two", 1));
                 assert_eq!(result["gap_map"]["hierarchy_summaries"], json!(summaries));
                 assert_eq!(result["gap_map"]["method_matrix"], json!(methods));
                 let result = actual.as_array().unwrap();
@@ -1013,4 +1029,22 @@ fn wait_survey_fixture_job(
         assert!(Instant::now() < deadline, "{job}: {}", std::fs::read_to_string(log).unwrap());
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn assert_bound_evidence(result: &Value, quote: &str) {
+    let references = result["bound_evidence_refs"].as_array().unwrap();
+    assert_eq!(references.len(), 1);
+    let binding = &references[0];
+    assert_eq!(binding["gap_index"], 0);
+    let gap = &result["gap_map"]["open_gaps"][0]["gap"];
+    let canonical_gap = format!("{{\"gap\": {gap}}}");
+    assert_eq!(binding["claim_sha256"], format!("{:x}", Sha256::digest(canonical_gap)));
+    let span = &binding["source_span"];
+    assert_eq!(span["arxiv_id"], SEEDS[0]);
+    assert_eq!(span["start"], 0);
+    assert_eq!(span["end"], quote.chars().count());
+    assert_eq!(span["quote"], quote);
+    assert_eq!(span["snapshot_sha256"], format!("{:x}", Sha256::digest(quote)));
+    assert_eq!(span["verification"], "snapshot_span_verified");
+    assert_eq!(span["entailment"], "unverified");
 }

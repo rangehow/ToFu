@@ -10,7 +10,9 @@ use tofu_contracts::research_discovery_birth::{sorted_bytes, PLAN};
 use tofu_contracts::research_survey_map::{
     self as map, Command, Intent, Phase, Settlement, State, Transition,
 };
-use tofu_paper::research_pipeline::{survey_working_set, PAPER_SURVEY_CONTEXT_CHARS};
+use tofu_paper::research_pipeline::{
+    survey_working_set, PAPER_FANIN_MAX_TEXT_CHARS, PAPER_SURVEY_CONTEXT_CHARS,
+};
 use tofu_research::json_util::{decode_strict_json, StrictJsonOptions};
 use tofu_research::research::survey;
 
@@ -114,8 +116,8 @@ fn run(
         };
     }
     let plan = &run["checkpoint"][PLAN];
-    let input = match phase {
-        Phase::Map | Phase::MapBatch(_) => prepare_map(ctx, run, &request, phase, current_claim)?,
+    let mut input = match phase {
+        Phase::Map | Phase::MapBatch(_) => prepare_map(ctx, run, &request, phase, &current_claim)?,
         Phase::Reduce(_) => prepare_reduce(task, run, &request, phase, 1)?,
         Phase::ReduceGroup { group, .. } => prepare_reduce(task, run, &request, phase, group)?,
         Phase::Synthesis => prepare_synthesis(task, run, &request)?,
@@ -129,13 +131,15 @@ fn run(
         &request.lang,
         plan["inputs_sha256"]
     ]);
-    let prompt = survey::request(
+    let prompt = prepare_prompt(
+        ctx,
+        run,
+        &request,
+        phase,
         &identity,
-        phase.name(),
-        &input.payload,
-        PAPER_SURVEY_CONTEXT_CHARS,
-    )
-    .map_err(|_| "research_survey_prompt_too_large")?;
+        &mut input,
+        &current_claim,
+    )?;
     let messages = vec![
         Message::text(
             Role::System,
@@ -322,6 +326,7 @@ enum SurveyReply {
     Synthesis {
         summaries: Vec<Value>,
         matrix: Vec<Value>,
+        evidence: Option<survey::VerifiedEvidenceCards>,
     },
 }
 
@@ -349,13 +354,24 @@ impl SurveyReply {
                         .is_some_and(|value| !value.trim().is_empty())
                 })
                 .then(|| survey::reduce_summary(group, parsed)),
-            Self::Synthesis { summaries, matrix } => {
+            Self::Synthesis {
+                summaries,
+                matrix,
+                evidence,
+            } => {
                 let text = parsed["survey_md"].as_str()?;
                 if text.trim().is_empty() || !parsed["gap_map"]["open_gaps"].is_array() {
                     return None;
                 }
                 let (survey_md, gap_map) = survey::finalize(parsed, matrix, summaries);
-                Some(json!({"survey_md":survey_md,"gap_map":gap_map,"gap_evidence_verified":false}))
+                let bound_refs = evidence
+                    .as_ref()
+                    .map(|cards| cards.bind_gap_refs(parsed))
+                    .unwrap_or_default();
+                Some(
+                    json!({"survey_md":survey_md,"gap_map":gap_map,"gap_evidence_verified":false,
+                    "bound_evidence_refs":bound_refs}),
+                )
             }
         }
     }
@@ -368,36 +384,14 @@ fn prepare_map(
     phase: Phase,
     current_claim: impl Fn() -> Result<(), String>,
 ) -> Result<SurveyInput, String> {
-    let owner = ctx.owner_user_id;
-    let plan = &run["checkpoint"][PLAN];
-    let pins = plan["inputs"]
+    let pins = run["checkpoint"][PLAN]["inputs"]
         .as_array()
         .ok_or("research_survey_unverified_harvest")?;
     let mut prepared = Vec::with_capacity(pins.len());
     for pin in pins {
         current_claim()?;
-        let lookup = json!({"user_id":owner,"id":pin["paperId"]});
-        let row = ctx
-            .client
-            .query("paper.library.reader", lookup.as_object(), None, None)
-            .map_err(|error| error.code)?;
-        let text = row["parsedText"]
-            .as_str()
-            .ok_or("research_survey_source_changed")?;
-        if row["id"] != pin["paperId"]
-            || row["arxivId"] != pin["arxivId"]
-            || row["paperHash"] != pin["paperHash"]
-            || row["parserVersion"] != pin["parserVersion"]
-            || row["updatedAt"] != pin["updatedAt"]
-            || pin["parsedTextSha256"] != format!("{:x}", Sha256::digest(text.as_bytes()))
-        {
-            return Err("research_survey_source_changed".into());
-        }
-        let shaped = json!({"arxiv_id":pin["arxivId"],"paper_hash":pin["paperHash"],
-            "source_version":pin["arxivId"],"parser_version":pin["parserVersion"],
-            "source_total_chars":pin["parsedTextLength"],"title":row["title"],
-            "source":"parsed_text","content":text});
-        prepared.extend(survey_working_set(&[shaped], &request.direction));
+        let source = frozen_survey_source(ctx, pin)?;
+        prepared.extend(survey_working_set(&[source], &request.direction));
     }
     if prepared.len() != request.seed_arxiv_ids.len() {
         return Err("research_survey_missing_evidence".into());
@@ -447,7 +441,11 @@ fn prepare_synthesis(
         paper_ids: request.seed_arxiv_ids.clone(),
         evidence_sha256,
         payload,
-        reply: SurveyReply::Synthesis { summaries, matrix },
+        reply: SurveyReply::Synthesis {
+            summaries,
+            matrix,
+            evidence: None,
+        },
     })
 }
 
@@ -511,6 +509,7 @@ fn prepare_multi_synthesis(
         reply: SurveyReply::Synthesis {
             summaries: input.summaries,
             matrix: input.matrix,
+            evidence: None,
         },
     })
 }
@@ -524,4 +523,103 @@ fn synthesis_payload(
         "direction":request.direction,"lang":request.lang,"summaries":summaries,"method_matrix":matrix,
         "instruction":"Return survey_md and gap_map (including an open_gaps array) for the inspected papers. Keep original paper IDs and contrary evidence. Gaps are provisional pending evidence verification."
     })
+}
+
+fn prepare_prompt(
+    ctx: &ServeContext,
+    run: &Value,
+    request: &tofu_contracts::research_discovery_birth::BirthRequest,
+    phase: Phase,
+    identity: &Value,
+    input: &mut SurveyInput,
+    current_claim: impl Fn() -> Result<(), String>,
+) -> Result<Value, String> {
+    if let SurveyReply::Synthesis { evidence, .. } = &mut input.reply {
+        if let Some(cards) = first_map_evidence(ctx, run, &request.direction, current_claim)? {
+            let mut payload = input.payload.clone();
+            payload["evidence_cards"] = json!(cards.cards());
+            payload["evidence_reference_instruction"] = json!("Each gap may include a textual gap field. To cite a provided evidence card, return a top-level evidence_refs array of objects with zero-based gap_index and its exact card_id. A reference identifies a source span. It does not certify support, contradiction, or novelty.");
+            if let Ok(prompt) =
+                survey::request(identity, phase.name(), &payload, PAPER_SURVEY_CONTEXT_CHARS)
+            {
+                *evidence = Some(cards);
+                return Ok(prompt);
+            }
+        }
+    }
+    survey::request(
+        identity,
+        phase.name(),
+        &input.payload,
+        PAPER_SURVEY_CONTEXT_CHARS,
+    )
+    .map_err(|_| "research_survey_prompt_too_large".into())
+}
+
+fn first_map_evidence(
+    ctx: &ServeContext,
+    run: &Value,
+    direction: &str,
+    current_claim: impl Fn() -> Result<(), String>,
+) -> Result<Option<survey::VerifiedEvidenceCards>, String> {
+    let first: State = serde_json::from_value(Phase::Map.retained(run).clone())
+        .map_err(|_| "research_survey_unverified_map")?;
+    let pins = run["checkpoint"][PLAN]["inputs"]
+        .as_array()
+        .ok_or("research_survey_unverified_harvest")?;
+    let mut sources = serde_json::Map::new();
+    let mut prepared = Vec::with_capacity(first.intent.paper_ids.len());
+    for id in &first.intent.paper_ids {
+        current_claim()?;
+        let pin = pins
+            .iter()
+            .find(|pin| pin["arxivId"] == id.as_str())
+            .ok_or("research_survey_unverified_harvest")?;
+        let source = frozen_survey_source(ctx, pin)?;
+        prepared.extend(survey_working_set(std::slice::from_ref(&source), direction));
+        let mut snapshot = source;
+        snapshot["content"] = json!(snapshot["content"]
+            .as_str()
+            .ok_or("research_survey_source_changed")?
+            .chars()
+            .take(PAPER_FANIN_MAX_TEXT_CHARS)
+            .collect::<String>());
+        sources.insert(id.clone(), snapshot);
+    }
+    let cards = survey::stamp_evidence_cards(&prepared);
+    let digest = format!("{:x}", Sha256::digest(sorted_bytes(json!(cards))));
+    if digest != first.intent.evidence_sha256 {
+        return Ok(None);
+    }
+    Ok(survey::VerifiedEvidenceCards::verify(
+        cards,
+        &Value::Object(sources),
+    ))
+}
+
+fn frozen_survey_source(ctx: &ServeContext, pin: &Value) -> Result<Value, String> {
+    let owner = ctx.owner_user_id;
+    let lookup = json!({"user_id":owner,"id":pin["paperId"]});
+    let row = ctx
+        .client
+        .query("paper.library.reader", lookup.as_object(), None, None)
+        .map_err(|error| error.code)?;
+    let text = row["parsedText"]
+        .as_str()
+        .ok_or("research_survey_source_changed")?;
+    if row["id"] != pin["paperId"]
+        || row["arxivId"] != pin["arxivId"]
+        || row["paperHash"] != pin["paperHash"]
+        || row["parserVersion"] != pin["parserVersion"]
+        || row["updatedAt"] != pin["updatedAt"]
+        || pin["parsedTextSha256"] != format!("{:x}", Sha256::digest(text.as_bytes()))
+    {
+        return Err("research_survey_source_changed".into());
+    }
+    Ok(
+        json!({"arxiv_id":pin["arxivId"],"paper_hash":pin["paperHash"],
+        "source_version":pin["arxivId"],"parser_version":pin["parserVersion"],
+        "source_total_chars":pin["parsedTextLength"],"title":row["title"],
+        "source":"parsed_text","content":text}),
+    )
 }

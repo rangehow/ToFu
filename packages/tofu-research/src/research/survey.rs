@@ -5,7 +5,9 @@
 //! grouping, model-reply normalization, prompt/cache identity and budget-ledger
 //! validation. No model call, file I/O, or process state lives here.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 
 use crate::error::{ResearchError, ResearchResult};
 use crate::json_util::{
@@ -62,6 +64,66 @@ pub fn stamp_evidence_cards(papers: &[Value]) -> Vec<Value> {
         }
     }
     cards
+}
+
+/// A verified excerpt proves the source bytes and character anchors. It does
+/// not assess whether those bytes support a generated claim.
+pub struct VerifiedEvidenceCards(Vec<Value>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GapEvidenceReference {
+    gap_index: usize,
+    card_id: String,
+}
+
+#[derive(Serialize)]
+pub struct BoundEvidenceReference<'a> {
+    gap_index: usize,
+    claim_sha256: String,
+    source_span: &'a Value,
+}
+
+impl VerifiedEvidenceCards {
+    pub fn verify(cards: Vec<Value>, sources: &Value) -> Option<Self> {
+        let mut identities = HashSet::new();
+        if cards.is_empty() {
+            return None;
+        }
+        for card in &cards {
+            let mut fields = card.as_object()?.clone();
+            let id = fields.remove("card_id")?.as_str()?.to_owned();
+            if id != evidence_card_id(&Value::Object(fields))
+                || !identities.insert(id)
+                || !super::quality_eval::verify_quote(card, sources)
+            {
+                return None;
+            }
+        }
+        Some(Self(cards))
+    }
+
+    pub fn cards(&self) -> &[Value] {
+        &self.0
+    }
+
+    pub fn bind_gap_refs(&self, synthesis: &Value) -> Vec<BoundEvidenceReference<'_>> {
+        let mut seen = HashSet::new();
+        synthesis["evidence_refs"].as_array().into_iter().flatten().filter_map(|reference| {
+            let reference: GapEvidenceReference = serde_json::from_value(reference.clone()).ok()?;
+            let gap = synthesis["gap_map"]["open_gaps"].get(reference.gap_index)?;
+            gap["gap"].as_str().filter(|claim| !claim.trim().is_empty())?;
+            let source_span = self.0.iter().find(|card| card["card_id"] == reference.card_id)?;
+            if !seen.insert((reference.gap_index, reference.card_id)) {
+                return None;
+            }
+            Some(BoundEvidenceReference {
+                gap_index: reference.gap_index,
+                claim_sha256: sha256_hex(python_json_dumps_ascii_sorted(gap).as_bytes()),
+                source_span,
+            })
+        }).collect()
+    }
 }
 
 /// `json.dumps(batch, ensure_ascii=False)` length in characters.
@@ -376,6 +438,36 @@ mod tests {
         let step = reduce_groups(&summaries);
         assert_eq!(step["needed"], false);
         assert!(step["groups"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn references_bind_only_exact_unicode_source_anchors_and_explicit_gap_ids() {
+        let text = "前証拠後";
+        let sources = json!({"test":{"source":"parsed_text","source_version":"v1","paper_hash":"fixture","content":text}});
+        let card = json!({"arxiv_id":"test","source":"parsed_text","source_version":"v1","paper_hash":"fixture",
+            "start":1,"end":3,"quote":"証拠","snapshot_sha256":sha256_hex(text.as_bytes())});
+        let stamp = |card: Value| stamp_evidence_cards(&[json!({"evidence_cards":[card]})]);
+        let cards = stamp(card.clone());
+        let id = &cards[0]["card_id"];
+        let verified = VerifiedEvidenceCards::verify(cards.clone(), &sources).unwrap();
+        let gap = json!({"gap":"A claim in a chosen gap."});
+        let candidate = json!({"gap_map":{"open_gaps":[gap]},"evidence_refs":[
+            {"gap_index":0,"card_id":id},{"gap_index":0,"card_id":id},
+            {"gap_index":0,"card_id":"different"},
+            {"gap_index":1,"card_id":id},{"gap_index":"0","card_id":id},
+            {"gap_index":0,"card_id":id,"quote":"fabricated"}
+        ]});
+        assert_eq!(json!(verified.bind_gap_refs(&candidate)),json!([{
+            "gap_index":0,"claim_sha256":sha256_hex(python_json_dumps_ascii_sorted(&gap).as_bytes()),
+            "source_span":cards[0]
+        }]));
+        assert!(verified.bind_gap_refs(&json!({"gap_map":{"open_gaps":[gap]}})).is_empty());
+        let mut stale = sources.clone();
+        stale["test"]["content"] = json!("別証拠後");
+        assert!(VerifiedEvidenceCards::verify(cards, &stale).is_none());
+        let mut forged = card;
+        forged["start"] = json!(0);
+        assert!(VerifiedEvidenceCards::verify(stamp(forged), &sources).is_none());
     }
 
     #[test]

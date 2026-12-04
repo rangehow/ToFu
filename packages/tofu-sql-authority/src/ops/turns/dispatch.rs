@@ -123,16 +123,24 @@ impl Principal {
 
 /// `_dispatch_principal`.
 fn dispatch_principal(payload: &Payload, owner: i64) -> OpResult<Principal> {
-    let Some(Value::Object(raw)) = payload.get("principal") else {
+    let Some(raw) = payload.get("principal") else {
         return fail("database_protocol_error", "Conversation worker dispatch requires an explicit principal");
     };
-    let Some(principal) = Principal::from_payload(raw) else {
+    parse_dispatch_principal(raw, owner)
+}
+
+pub(super) fn validate_dispatch_principal(raw: &Value, owner: i64) -> OpResult<()> {
+    parse_dispatch_principal(raw, owner).map(|_| ())
+}
+
+fn parse_dispatch_principal(raw: &Value, owner: i64) -> OpResult<Principal> {
+    let Some(principal) = raw.as_object().and_then(Principal::from_payload) else {
         return fail("database_protocol_error", "Conversation worker dispatch principal is invalid");
     };
     let Some(principal_owner) = principal.owner_user_id else {
         return fail("database_protocol_error", "Conversation worker dispatch principal is invalid");
     };
-    if !py_eq(&Value::Object(raw.clone()), &principal.to_payload()) {
+    if !py_eq(raw, &principal.to_payload()) {
         return fail("database_protocol_error", "Conversation worker dispatch principal is not canonical");
     }
     if principal_owner != owner {

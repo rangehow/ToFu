@@ -5117,7 +5117,7 @@ fn normalize_external_runtime(raw: Option<&Value>) -> Option<Value> {
     }
 }
 
-fn normalize_model_ref(raw: Option<&Value>) -> Option<Map<String, Value>> {
+pub(super) fn normalize_model_ref(raw: Option<&Value>) -> Option<Map<String, Value>> {
     let obj = raw?.as_object()?;
     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
     keys.sort_unstable();

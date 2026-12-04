@@ -19,14 +19,16 @@ use tofu_execution_host::NativeEnginePortsFactory;
 use tofu_front_host::routes::{
     execution::TaskExecutionFailure,
     motion::{
-        motion_codec_paths, motion_renderer_path, valid_motion_job_id, SceneOperation,
-        StartInitialVideo, StartSceneRevision, SubtitleTaskPort, SubtitleTaskReplay,
-        INITIAL_TASK_PREFIX, SCENE_TASK_PREFIX, SUBTITLE_TASK_PREFIX,
+        motion_codec_paths, motion_renderer_path, valid_motion_job_id, InitialMotionSource,
+        SceneOperation, StartInitialVideo, StartMotionFilm, StartSceneRevision,
+        SubtitleTaskPort, SubtitleTaskReplay, INITIAL_TASK_PREFIX, SCENE_TASK_PREFIX,
+        SUBTITLE_TASK_PREFIX,
     },
 };
 use tofu_front_push::hub::PushHub;
 use tofu_media_studio::motion::initial_production::{
-    accept_initial_video_with_subtitles, render_initial_video, InitialVideoRender, InitialVideoSpec,
+    accept_initial_video_from_artifact, accept_initial_video_with_subtitles, render_initial_video,
+    InitialVideoArtifact, InitialVideoRender, InitialVideoSpec,
 };
 use tofu_media_studio::motion::scene_author::MAX_TOKENS_PER_ROUND;
 use tofu_media_studio::motion::scene_revision::{
@@ -44,12 +46,16 @@ const BURN_DEADLINE: Duration = Duration::from_secs(1800);
 const OPERATION: &str = "set_subtitle_style";
 const CHANNEL: &str = "motion";
 
+#[path = "motion_film_owner.rs"]
+mod film_owner;
+
 pub(crate) struct MotionSubtitles {
     data_dir: PathBuf,
     push: Arc<PushHub>,
     tasks: Mutex<HashMap<String, Worker>>,
     model_factory: Arc<NativeEnginePortsFactory>,
     selected_tenant: Option<u64>,
+    speech_routes: Option<Arc<tofu_front_host::routes::NativeRoutes>>,
 }
 
 struct Worker {
@@ -173,6 +179,7 @@ impl Task {
                             "A required scene codec operation timed out."),
                         ("regen", _) => ("motion_scene_revision_failed",
                             "The motion scene revision could not be completed."),
+                        ("render", _) => ("motion_film_render_failed", "The motion film could not be completed."),
                         (_, io::ErrorKind::AlreadyExists) => ("motion_subtitle_source_changed",
                             "The film or its subtitle inputs changed while the revision was running."),
                         (_, io::ErrorKind::TimedOut) => ("motion_subtitle_codec_timeout",
@@ -209,14 +216,20 @@ impl MotionSubtitles {
         data_dir: PathBuf,
         push: Arc<PushHub>,
         model_factory: Arc<NativeEnginePortsFactory>,
-        selected_tenant: Option<u64>,
+        storage: Option<Arc<tofu_storage_client::StorageV2Client>>,
     ) -> Self {
+        let selected_tenant = storage.as_ref().and_then(|client| client.tenant_id());
+        let speech_routes = storage.map(|storage| {
+            tofu_front_host::routes::NativeRoutes::with_storage_client(storage)
+                .with_data_dir(data_dir.clone())
+        });
         Self {
             data_dir,
             push,
             tasks: Mutex::new(HashMap::new()),
             model_factory,
             selected_tenant,
+            speech_routes,
         }
     }
 
@@ -309,7 +322,7 @@ impl SubtitleTaskPort for MotionSubtitles {
         let StartInitialVideo {
             owner,
             tenant,
-            srt,
+            source,
             width,
             height,
             quality,
@@ -326,24 +339,22 @@ impl SubtitleTaskPort for MotionSubtitles {
         let (ffmpeg, ffprobe) = motion_codec_paths(&self.data_dir);
         let ffmpeg = absolute_binary(ffmpeg).ok_or_else(unavailable)?;
         let ffprobe = absolute_binary(ffprobe).ok_or_else(unavailable)?;
-        let accepted = accept_initial_video_with_subtitles(
-            &self.data_dir,
-            tenant_id,
-            owner_id,
-            &InitialVideoSpec {
-                srt,
-                width,
-                height,
-                quality,
-            },
-            burn_in,
-        )
-        .map_err(|error| match error.kind() {
+        let mut spec = InitialVideoSpec { srt: String::new(), width, height, quality };
+        let accepted = match source {
+            InitialMotionSource::InlineSrt(srt) => {
+                spec.srt = srt;
+                accept_initial_video_with_subtitles(&self.data_dir, tenant_id, owner_id, &spec, burn_in)
+            }
+            InitialMotionSource::OwnedSubtitles(path) => accept_initial_video_from_artifact(
+                &self.data_dir, tenant_id, owner_id, &spec, burn_in, InitialVideoArtifact::Subtitles(&path),
+            ),
+            InitialMotionSource::OwnedStoryboard(path) => accept_initial_video_from_artifact(
+                &self.data_dir, tenant_id, owner_id, &spec, burn_in, InitialVideoArtifact::Storyboard(&path),
+            ),
+        }.map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => TaskExecutionFailure::not_found("motion source"),
             io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => TaskExecutionFailure::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_motion_request",
-                "Invalid motion request",
-                error.to_string(),
+                StatusCode::BAD_REQUEST, "invalid_motion_request", "Invalid motion request", error.to_string(),
             ),
             _ => unavailable(),
         })?;
@@ -586,6 +597,10 @@ impl SubtitleTaskPort for MotionSubtitles {
             Ok(result)
         })?;
         Ok(start)
+    }
+
+    fn start_film(&self, request: StartMotionFilm) -> Result<Value, TaskExecutionFailure> {
+        film_owner::start(self, request)
     }
 
     fn poll(

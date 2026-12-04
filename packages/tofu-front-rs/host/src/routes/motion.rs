@@ -17,11 +17,15 @@
 //! `_motion_runtime` answers authoritatively.
 
 mod finished_poll;
+mod speech;
 mod subtitle_task;
 
+pub use speech::synthesize_motion_speech;
+
 pub use subtitle_task::{
-    SceneOperation, StartInitialVideo, StartSceneRevision, SubtitleTaskPort, SubtitleTaskReplay,
-    INITIAL_TASK_PREFIX, SCENE_TASK_PREFIX, SUBTITLE_TASK_PREFIX,
+    InitialMotionSource, SceneOperation, StartInitialVideo, StartMotionFilm, StartSceneRevision,
+    SubtitleTaskPort, SubtitleTaskReplay, FILM_TASK_PREFIX, INITIAL_TASK_PREFIX, SCENE_TASK_PREFIX,
+    SUBTITLE_TASK_PREFIX,
 };
 
 use crate::auth::AuthContext;
@@ -186,6 +190,14 @@ pub fn valid_motion_job_id(id: &str) -> bool {
             && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
     }
     valid_id(id)
+}
+
+// Lexical classification only; the media owner resolves and opens the file.
+fn names_owned_motion_artifact(path: &str, file: &str) -> bool {
+    let path = Path::new(path);
+    path.file_name().is_some_and(|name| name == file)
+        && path.parent().and_then(Path::file_name).and_then(|name| name.to_str())
+            .is_some_and(|id| id.starts_with(INITIAL_TASK_PREFIX) && valid_motion_job_id(id))
 }
 
 enum WorkdirCheck {
@@ -743,28 +755,39 @@ pub(crate) async fn handle(
                     }
                 }
             }
-            // Refuse unsupported production forms before accessing any
-            // request-supplied local file or directory.
-            if routes.motion_subtitle_tasks.is_some()
-                && (parsed.get("srt").and_then(Value::as_str).is_none_or(|value| value.trim().is_empty())
-                    || !srt_path_in.is_empty()
-                    || !scenes_path.is_empty()
-                    || !topic.is_empty()
-                    || !audio_plan_path.is_empty()
-                    || !audio_base_dir.is_empty()
-                    || has_ap
-                    || !model.is_empty()
-                    || !value_as_py_str(parsed.get("burn_in_fontsdir")).trim().is_empty()
-                    || parsed.get("narration") != Some(&Value::Bool(false))
-                    || parsed.get("scene_author") != Some(&Value::Bool(false))
-                    || parsed.get("burn_in").is_some_and(|value| !value.is_null() && !value.is_boolean())
-                    || creative_raw == "director")
+            let font_dir = value_as_py_str(parsed.get("burn_in_fontsdir"));
+            let initial_source = if routes.motion_subtitle_tasks.is_some()
+                && topic.is_empty()
+                && audio_plan_path.is_empty()
+                && audio_base_dir.is_empty()
+                && !has_ap
+                && model.is_empty()
+                && font_dir.trim().is_empty()
+                && parsed.get("narration") == Some(&Value::Bool(false))
+                && parsed.get("scene_author").is_none_or(|value| value.is_null() || *value == false)
+                && parsed.get("burn_in").is_none_or(|value| value.is_null() || value.is_boolean())
+                && creative_raw != "director"
             {
-                return Some(crate::routes::v4_problem_with_code(
-                    method, http::StatusCode::NOT_IMPLEMENTED, "motion_source_unsupported",
-                    "Native initial video accepts inline SRT with narration and scene authorship disabled.",
-                    path, request_id,
-                ));
+                match (srt_text.is_empty(), srt_path_in.is_empty(), scenes_path.is_empty()) {
+                    (false, true, true) if parsed.get("srt").is_some_and(Value::is_string) =>
+                        Some(InitialMotionSource::InlineSrt(srt_text)),
+                    (true, false, true) if names_owned_motion_artifact(&srt_path_in, "final.srt") =>
+                        Some(InitialMotionSource::OwnedSubtitles(PathBuf::from(&srt_path_in))),
+                    (true, true, false) if names_owned_motion_artifact(&scenes_path, "scenes.json") =>
+                        Some(InitialMotionSource::OwnedStoryboard(PathBuf::from(&scenes_path))),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            // The generic owner's administrative file options require scope
+            // before any request-supplied path can be inspected.
+            if initial_source.is_none()
+                && (!srt_path_in.is_empty() || !scenes_path.is_empty() || !audio_plan_path.is_empty()
+                    || !audio_base_dir.is_empty() || !font_dir.trim().is_empty() || has_ap)
+                && !principal.is_some_and(|principal| principal.has_scope("admin"))
+            {
+                return Some(crate::routes::v4_forbidden(method, "admin", path, request_id));
             }
             if !audio_plan_path.is_empty() {
                 let p = Path::new(&audio_plan_path);
@@ -863,7 +886,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            if !scenes_path.is_empty() && !Path::new(&scenes_path).is_file() {
+            if initial_source.is_none() && !scenes_path.is_empty() && !Path::new(&scenes_path).is_file() {
                 return Some(v4_bad_request(
                     method,
                     "scenes_path is not a file",
@@ -887,20 +910,29 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let (width, height) = match aspect {
-                "1080x1920" => (1080, 1920),
-                "1920x1080" => (1920, 1080),
-                "1080x1080" => (1080, 1080),
-                _ => (1080, 1440),
-            };
-            subtitle_task::start_initial(routes, method, path, StartInitialVideo {
+            if let Some(source) = initial_source {
+                let (width, height) = match aspect {
+                    "1080x1920" => (1080, 1920),
+                    "1920x1080" => (1920, 1080),
+                    "1080x1080" => (1080, 1080),
+                    _ => (1080, 1440),
+                };
+                return subtitle_task::start_initial(routes, method, path, StartInitialVideo {
+                    owner: owner_id,
+                    tenant: motion_tenant,
+                    source,
+                    width,
+                    height,
+                    quality: quality.to_owned(),
+                    burn_in: parsed.get("burn_in").and_then(Value::as_bool).unwrap_or(false),
+                    request_id: request_id.to_owned(),
+                }).await;
+            }
+            subtitle_task::start_film(routes, method, path, StartMotionFilm {
                 owner: owner_id,
-                tenant: motion_tenant,
-                srt: srt_text,
-                width,
-                height,
-                quality: quality.to_owned(),
-                burn_in: parsed.get("burn_in").and_then(Value::as_bool).unwrap_or(false),
+                tenant: tenant_id_str(principal),
+                payload: parsed,
+                fallback_model: super::server_config::default_conversation_model(routes),
                 request_id: request_id.to_owned(),
             }).await
         }

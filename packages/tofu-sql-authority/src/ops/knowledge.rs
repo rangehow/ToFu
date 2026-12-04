@@ -1018,9 +1018,14 @@ pub(super) fn retain_turn_documents(
         let metadata = Value::Object(document_metadata_by_id(session, user_id, id)?
             .ok_or_else(unavailable)?);
         let projection = document_projection(id, &metadata).ok_or_else(unavailable)?;
-        if metadata["scope"] == "draft" {
+                let retained_scope = match metadata["scope"].as_str() {
+            Some("draft") => Some("attachment"),
+            Some("library") => Some("shared"),
+            _ => None,
+        };
+        if let Some(retained_scope) = retained_scope {
             knowledge_document_patch(session, &into_map(json!({
-                "user_id":user_id, "document_id":id, "updates":{"scope":"attachment"},
+                "user_id":user_id, "document_id":id, "updates":{"scope":retained_scope},
             })))?;
         }
         Ok(projection)

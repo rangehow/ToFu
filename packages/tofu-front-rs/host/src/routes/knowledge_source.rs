@@ -7,7 +7,12 @@ use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{fsync, mkdirat, open, openat, unlinkat, AtFlags, Mode, OFlags};
 use rustix::io::Errno;
 
-fn source_directory(data_dir: &Path, owner: i64, create: bool) -> io::Result<OwnedFd> {
+fn knowledge_directory(
+    data_dir: &Path,
+    owner: i64,
+    child: &str,
+    create: bool,
+) -> io::Result<OwnedFd> {
     if owner <= 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -35,7 +40,7 @@ fn source_directory(data_dir: &Path, owner: i64, create: bool) -> io::Result<Own
     };
     let owned = subdirectory(&data, "knowledge-files")?;
     let owner_dir = subdirectory(&owned, &owner.to_string())?;
-    subdirectory(&owner_dir, "sources")
+    subdirectory(&owner_dir, child)
 }
 
 fn validate_stored_name(stored_name: &str) -> io::Result<()> {
@@ -54,7 +59,7 @@ pub(super) fn open_document_source(
     stored_name: &str,
 ) -> io::Result<File> {
     validate_stored_name(stored_name)?;
-    let sources = source_directory(data_dir, owner, false)?;
+    let sources = knowledge_directory(data_dir, owner, "sources", false)?;
     let source = File::from(openat(
         &sources,
         stored_name,
@@ -94,7 +99,7 @@ pub(super) fn write_candidate(
     bytes: &[u8],
 ) -> io::Result<SourceCandidate> {
     validate_stored_name(&stored_name)?;
-    let directory = source_directory(data_dir, owner, true)?;
+    let directory = knowledge_directory(data_dir, owner, "sources", true)?;
     let mut file = File::from(openat(
         &directory,
         &stored_name,
@@ -115,4 +120,25 @@ pub(super) fn write_candidate(
         return Err(error);
     }
     Ok(candidate)
+}
+
+fn unlink_knowledge_file(
+    data_dir: &Path,
+    owner: i64,
+    child: &str,
+    stored_name: &str,
+) -> io::Result<()> {
+    validate_stored_name(stored_name)?;
+    let directory = knowledge_directory(data_dir, owner, child, false)?;
+    unlinkat(&directory, stored_name, AtFlags::empty())?;
+    fsync(&directory)?;
+    Ok(())
+}
+
+pub(super) fn unlink_original(data_dir: &Path, owner: i64, stored_name: &str) -> io::Result<()> {
+    unlink_knowledge_file(data_dir, owner, "sources", stored_name)
+}
+
+pub(super) fn unlink_asset(data_dir: &Path, owner: i64, stored_name: &str) -> io::Result<()> {
+    unlink_knowledge_file(data_dir, owner, "assets", stored_name)
 }

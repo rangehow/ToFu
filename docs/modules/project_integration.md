@@ -1021,11 +1021,12 @@ writing and checks projected bytes again before advancing HEAD. Generated
 outputs that require regeneration and directory/type conflicts retain their
 owning reconciliation workflows.
 
-For landings that change locale or stylesheet sources, the publisher exports
-the merged inputs, generators and artifacts to a temporary directory and
-runs each affected generator in check mode before taking the index lock.
-Stylesheet validation uses the checkout's installed Node dependencies.
-The publisher refuses stale generated content in the merge tree.
+For landings that change locale, retained frontend runtime or stylesheet
+sources, the publisher exports the merged inputs, generators and artifacts
+to a temporary directory and runs each affected generator in check mode
+before taking the index lock. Runtime and stylesheet validation use the
+checkout's installed Node dependencies. The publisher refuses stale
+generated content in the merge tree.
 
 ### Resolve overlapping local edits
 

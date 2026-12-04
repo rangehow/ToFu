@@ -170,7 +170,8 @@ function toggleSidebarSearch() {
     closeSidebarSearch();
   } else {
     wrapper.style.display = "";
-    if (toggle) toggle.classList.add("active");
+    toggle?.classList.add("active");
+    toggle?.setAttribute("aria-expanded", "true");
     const input = document.getElementById("sidebarSearchInput");
     if (input) { input.focus(); input.select(); }
   }
@@ -181,10 +182,13 @@ function closeSidebarSearch() {
   const wrapper = document.getElementById("sidebarSearchWrapper");
   const toggle = document.getElementById("sidebarSearchToggle");
   const input = document.getElementById("sidebarSearchInput");
+  const restoreFocus = wrapper?.contains(document.activeElement);
   if (input) input.value = "";
   sidebarSearchQuery = "";
   document.getElementById("sidebarSearchStats")?.classList.remove("visible");
   if (wrapper) wrapper.style.display = "none";
-  if (toggle) toggle.classList.remove("active");
+  toggle?.classList.remove("active");
+  toggle?.setAttribute("aria-expanded", "false");
+  if (restoreFocus) toggle?.focus();
   renderConversationList();
 }

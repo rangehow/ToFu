@@ -56,7 +56,6 @@ export function createHud(ports: { classic(): void; openEdition?(): void }) {
   const classic = createButton({ label: t('world.hud.classic'), size: 'sm', onClick: () => ports.classic() });
   classic.classList.add('w-classic');
   classic.dataset.worldClassic = '';
-  classic.title = t('world.hud.classicTitle');
   bar.append(classic);
 
   return {
@@ -83,7 +82,7 @@ export function createHud(ports: { classic(): void; openEdition?(): void }) {
       set(chips.decisions, view.decisions, t('world.hud.decisions', { count: view.decisions }));
       set(chips.exceptions, view.exceptions, t('world.hud.exceptions', { count: view.exceptions }));
       set(chips.deliverables, view.deliverables, t('world.hud.deliverables', { count: view.deliverables }));
-      set(chips.working, 1, t('world.hud.working', { count: view.working }));
+      set(chips.working, view.working, t('world.hud.working', { count: view.working }));
       set(chips.reports, view.reports, t('world.hud.reports', { count: view.reports }));
       set(chips.routine, view.routine, t('world.hud.routine', { count: view.routine }));
       const text = clock(view.now);

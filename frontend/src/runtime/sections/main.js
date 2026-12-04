@@ -535,6 +535,7 @@ function _applySearchModeUI(mode) {
   const toggle = document.getElementById("searchModeToggle");
   if (toggle) {
     toggle.setAttribute("data-mode", searchMode);
+    toggle.setAttribute("aria-pressed", String(searchMode !== "off"));
     toggle.querySelector(".sm-label").textContent = titles[searchMode];
     toggle.querySelector(".sm-mode-pill").textContent = labels[searchMode];
   }

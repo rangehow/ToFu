@@ -139,11 +139,10 @@ live exclusively in Rust with schema authority at
   HUD displays a live Studio Edition pill jumping directly to `Settings → Edition`.
 - **Classic Welcome Studio Launchpad (`#welcome`)** (`index.html`,
   `frontend/src/application-shell/studio-launchpad.ts`,
-  `frontend/src/styles/application/40-welcome-studio-launchpad.css`): surfaces the
-  four flagship commercial entry points (AI Virtual Office, Paper & Research Studio,
-  Deliverable Starter, Multi-Subscription & Devices) with numbered editorial tags,
-  glide affordances, and a direct Edition & License jump strip (`jumpToSetting('edition')`),
-  lazy-loaded so it adds zero eager startup weight.
+  `frontend/src/styles/application/40-welcome-studio-launchpad.css`) sits below
+  the new-chat composer. The lazy surface opens Office, Paper or Subscription
+  Login, or prepares a deliverable prompt in an empty composer. It preserves
+  an existing draft. Edition & License is available in Settings and the Office HUD.
 - **Lazy Artisanal Deliverable Export & Inline Unlock Gate**
   (`frontend/src/features/licensing/upgrade-gate.ts`, deferred
   `frontend/src/styles/application/41-commercial-gate.css`): wired on demand into

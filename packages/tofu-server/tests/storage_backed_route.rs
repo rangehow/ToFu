@@ -23,9 +23,17 @@ use tofu_db::semantic_executor::execute_admitted_request;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
+struct PausedStorageCommand {
+    operation: &'static str,
+    kind: Option<&'static str>,
+    arrived: mpsc::Sender<Option<String>>,
+    release: mpsc::Receiver<()>,
+}
+
 struct FakeAuthority {
     port: u16,
     seen: Arc<Mutex<Vec<(String, Value)>>>,
+    pause: Arc<Mutex<Option<PausedStorageCommand>>>,
 }
 
 fn fake_authority() -> FakeAuthority {
@@ -46,18 +54,21 @@ fn authority_with_owner(database: Option<Arc<Mutex<AuthorityDatabase>>>, owner: 
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::clone(&seen);
+    let pause = Arc::new(Mutex::new(None));
+    let paused_commands = pause.clone();
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
             let shared = Arc::clone(&shared);
             let database = database.clone();
-            thread::spawn(move || serve(stream, shared, database.as_deref(), owner));
+            let pause = paused_commands.clone();
+            thread::spawn(move || serve(stream, shared, database.as_deref(), owner, &pause));
         }
     });
-    FakeAuthority { port, seen }
+    FakeAuthority { port, seen, pause }
 }
 
-fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Option<&Mutex<AuthorityDatabase>>, owner: u64) {
+fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Option<&Mutex<AuthorityDatabase>>, owner: u64, pause: &Mutex<Option<PausedStorageCommand>>) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
     let Ok(Message::Hello(hello)) = read_frame(&mut reader) else {
@@ -84,6 +95,17 @@ fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Op
         seen.lock()
             .unwrap()
             .push((request.operation.clone(), payload.clone()));
+        let mut pending = pause.lock().unwrap();
+        let current = pending.as_ref().is_some_and(|fault| {
+            request.operation == fault.operation
+                && fault.kind.is_none_or(|kind| payload["kind"] == kind)
+        }).then(|| pending.take()).flatten();
+        drop(pending);
+        if let Some(fault) = current {
+            let _ = fault.arrived.send(request.command_id.clone());
+            let _ = fault.release.recv_timeout(Duration::from_secs(20));
+            return;
+        }
         if let Some(database) = database {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .unwrap().as_millis() as u64;
@@ -1845,26 +1867,44 @@ fn compact_honors_current_and_historical_project_bindings_from_real_storage() {
 
 #[test]
 fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_http() {
-    manual_compaction_over_http(false, true);
+    manual_compaction_over_http(false, true, None);
 }
 
 #[test]
 fn paid_manual_compaction_reserves_settles_and_commits_over_http() {
-    manual_compaction_over_http(true, true);
+    manual_compaction_over_http(true, true, None);
 }
 
 #[test]
 fn paid_manual_compaction_holds_unknown_usage_and_refuses_duplicate_over_http() {
-    manual_compaction_over_http(true, false);
+    manual_compaction_over_http(true, false, None);
 }
 
-fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
+#[derive(Clone, Copy)]
+enum CompactionCrash {
+    BeforeInvoice,
+    BeforePublish,
+}
+
+#[test]
+fn paid_manual_compaction_recovers_a_frozen_response_before_invoice() {
+    manual_compaction_over_http(true, true, Some(CompactionCrash::BeforeInvoice));
+}
+
+#[test]
+fn paid_manual_compaction_recovers_an_already_settled_response_before_publish() {
+    manual_compaction_over_http(true, true, Some(CompactionCrash::BeforePublish));
+}
+
+fn manual_compaction_over_http(paid: bool, complete_usage: bool, crash: Option<CompactionCrash>) {
     use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
-    let directory = scratch(match (paid, complete_usage) {
-        (false, _) => "manual-compaction-free-http",
-        (true, true) => "manual-compaction-paid-http",
-        (true, false) => "manual-compaction-pending-http",
+    let directory = scratch(match (paid, complete_usage, crash) {
+        (_, _, Some(CompactionCrash::BeforeInvoice)) => "manual-compaction-crash-invoice",
+        (_, _, Some(CompactionCrash::BeforePublish)) => "manual-compaction-crash-publish",
+        (false, _, None) => "manual-compaction-free-http",
+        (true, true, None) => "manual-compaction-paid-http",
+        (true, false, None) => "manual-compaction-pending-http",
     });
     let database = Arc::new(Mutex::new(
         AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
@@ -1949,7 +1989,7 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
     let original = client
         .query("conversation.get", before.as_object(), None, None)
         .unwrap();
-    let server = start_server_in(directory, authority.port, |root, command| {
+    let configure = |root: &Path, command: &mut Command| {
         command.env("TOFU_PROCESS_ROLE", "api");
         let config = root.join("data/config");
         std::fs::create_dir_all(&config).unwrap();
@@ -1959,10 +1999,11 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
                 .env("TOFU_RELAY_BILLING", "true");
             std::fs::write(config.join("pricing.json"), r#"{"default_margin":0.2}"#).unwrap();
         }
-    });
-    let compact = || {
+    };
+    let mut server = start_server_in(directory.clone(), authority.port, configure);
+    let compact = |address| {
         let response = request_with_body(
-            server.address,
+            address,
             "POST",
             &format!("/api/v4/conversations/{conversation}/compact"),
             paid.then_some(key),
@@ -1972,7 +2013,7 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
         (response, body)
     };
     provider.set_nonblocking(true).unwrap();
-    let (response, rejection) = compact();
+    let (response, rejection) = compact(server.address);
     if paid {
         assert!(response.starts_with("HTTP/1.1 402 "), "{response}");
         assert_eq!(rejection["code"], "insufficient_funds");
@@ -2052,7 +2093,7 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
     });
 
     if !paid {
-        let (response, rejection) = compact();
+        let (response, rejection) = compact(server.address);
         assert!(response.starts_with("HTTP/1.1 502 "), "{response}");
         assert_eq!(rejection["code"], "compaction_summary_failed");
         assert_eq!(
@@ -2070,13 +2111,18 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
     }
 
     if !complete_usage {
-        let (response, pending) = compact();
+        let (response, pending) = compact(server.address);
         assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
         assert_eq!(pending["code"], "billing_pending_usage");
         let (line, _) = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(line.starts_with("POST /v1/chat/completions "));
         serving.join().unwrap();
-        let (response, duplicate) = compact();
+        // A newly free route cannot replay an admitted paid revision that
+        // has no recoverable response.
+        routing["revision"] = json!(2);
+        routing["offerings"][0]["actual_pricing"]["input"] = json!(0);
+        put_routing(&routing, 1);
+        let (response, duplicate) = compact(server.address);
         assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
         assert_eq!(duplicate["code"], "compaction_already_admitted");
         assert_eq!(client.query("conversation.get", before.as_object(), None, None).unwrap(), original);
@@ -2090,7 +2136,50 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
         return;
     }
 
-    let (response, success) = compact();
+    if let Some(crash) = crash {
+        let (operation, kind) = match crash {
+            CompactionCrash::BeforeInvoice => ("billing.wallet.apply", Some("request_invoice")),
+            CompactionCrash::BeforePublish => ("turn.compact", None),
+        };
+        let (arrived, reached) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
+            operation, kind, arrived, release: released,
+        });
+        let mut interrupted = TcpStream::connect(server.address).unwrap();
+        write!(interrupted,
+            "POST /api/v4/conversations/{conversation}/compact HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {key}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ).unwrap();
+        let command_id = reached.recv_timeout(Duration::from_secs(10))
+            .expect("API reached the selected pre-commit window").unwrap();
+        assert!(!command_id.is_empty());
+        if matches!(crash, CompactionCrash::BeforePublish) {
+            use sha2::{Digest, Sha256};
+            let key = json!([owner, "", conversation, original["metadata"]["rev"]]);
+            assert_eq!(command_id, format!("manual-compaction:manual-compact-{:x}",
+                Sha256::digest(key.to_string())));
+        }
+        assert_eq!(client.query("conversation.get", before.as_object(), None, None).unwrap(), original);
+
+        let balance_query = json!({"user_id":wallet});
+        let before_restart = client.query("billing.wallet.get", balance_query.as_object(), None, None).unwrap();
+        assert_eq!(before_restart["balance_micro"], match crash {
+            CompactionCrash::BeforeInvoice => 50000 - 19661,
+            CompactionCrash::BeforePublish => 50000 - 6840,
+        });
+        drop(server);
+        drop(interrupted);
+        release.send(()).unwrap();
+
+        // An already frozen attempt stays recoverable after the provider's
+        // offering is removed. The retry must never resolve or call it anew.
+        routing["revision"] = json!(2);
+        routing["offerings"][0]["enabled"] = json!(false);
+        put_routing(&routing, 1);
+        server = start_server_in(directory, authority.port, configure);
+    }
+
+    let (response, success) = compact(server.address);
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     let success = &success["data"];
     assert_eq!(success["ok"], true);
@@ -2131,14 +2220,29 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
             matches!(op.as_str(),"billing.wallet.apply" | "billing.wallet.settle" | "turn.compact")
               && (op != "billing.wallet.apply" || payload["kind"] != "topup")
         }).map(|(op,body)| (op.as_str(),body["kind"].as_str())).collect();
-        assert_eq!(steps, [
-            ("billing.wallet.apply",Some("reserve")), // Denied before the top-up.
-            ("billing.wallet.apply",Some("reserve")),
-            ("billing.wallet.apply",Some("request_admission")),
-            ("billing.wallet.apply",Some("request_invoice")),
-            ("billing.wallet.settle",None),
-            ("turn.compact",None),
-        ]);
+        let mut expected = vec![
+            ("billing.wallet.apply", Some("reserve")), // Earlier insufficient funds.
+            ("billing.wallet.apply", Some("reserve")),
+            ("billing.wallet.apply", Some("request_admission")),
+            ("billing.wallet.apply", Some("request_invoice")),
+            ("billing.wallet.settle", None),
+            ("turn.compact", None),
+        ];
+        match crash {
+            Some(CompactionCrash::BeforeInvoice) => {
+                expected.insert(4, ("billing.wallet.apply", Some("request_invoice")));
+            }
+            Some(CompactionCrash::BeforePublish) => {
+                expected.extend([("billing.wallet.settle", None), ("turn.compact", None)]);
+            }
+            None => {}
+        }
+        assert_eq!(steps, expected);
+        if matches!(crash, Some(CompactionCrash::BeforePublish)) {
+            let turns: Vec<_> = captured.iter().filter(|(operation, _)| operation == "turn.compact")
+                .map(|(_, payload)| payload).collect();
+            assert_eq!(turns[0], turns[1], "retried Turn payload must match the original");
+        }
     }
     let current = client
         .query("conversation.get", before.as_object(), None, None)

@@ -32,7 +32,7 @@ the same thing; the tool field keeps the name `device`.
 | Subscription egress routing | `lib/desktop/egress.py`, `egress_preferences.py`, Sidecar `desktop` domain, agent `_egress.py` |
 | Local subscription adapter / borrowed Codex login | `lib/desktop/adapter.py`, agent `_adapter.py`; [Codex login owner](../IDENTITY.md#borrowing-an-existing-codex-login) |
 | Desktop app launcher, join dialog, role window | `desktop/launcher.py`, `desktop/connect_ui.py`, `desktop/role_window.py` |
-| Build and artifact store | `lib/desktop_dist/`, `tofu.spec`, release scripts |
+| Installer manifest, download links and file serving | `packages/tofu-front-rs/host/src/routes/devices.rs`, `devices/distribution.rs` |
 | Browser UI | None since 2026-11-17: computer control left the frontend until the multi-device design places it ([frontend record](../FRONTEND_ARCHITECTURE.md)); the Settings desktop download card (`frontend/src/features/settings/client-downloads.ts`) is a download, not a control |
 
 ## Trust and identity
@@ -453,15 +453,20 @@ without that backend and other platforms use Tk. Localized feedback beside
 the button distinguishes report-generation failures from clipboard failures;
 the same button always remains available to retry.
 
-Distribution: the Settings desktop card offers only the full desktop app, for the
-visitor's OS and architecture; an empty `downloads` list keeps the release
-link. Remote node builds no longer exist. Stable registry/install-directory,
-bundle IDs and protocol/config keys preserve upgrades.
-`lib/desktop_dist/store.py` serves only exact manifest keys; mirrors/builders
-publish atomically and keep a last-known-good on refresh failure. A
-server-built artifact is recorded with `source='built'` and the commit it came
-from (`git_sha`), so it outranks the same platform's older mirrored release;
-the mirror never replaces a built file. VERSION alone cannot distinguish a
+The Settings desktop card reads `/api/v4/desktop/status`. The Rust host uses
+the distribution manifest in `data/desktop_dist` (or `TOFU_DESKTOP_DIST_DIR`)
+to offer full installers for the visitor's platform. It selects the latest
+available version in each format and prefers a server build at the same
+version. Each row links to the authenticated `/api/v4/desktop/download/…`
+route, which serves exact manifest entries with byte-range support. The card
+warns when an installer version is older than the server and keeps the GitHub
+Releases link available as a fallback. The Rust status route
+reads only the local store. Automatic mirror refresh and on-demand installer
+builds from the status request are pending Rust integration.
+
+Stable registry/install-directory, bundle IDs and protocol/config keys preserve
+upgrades. An installer manifest can record `source='built'` and the commit it
+came from (`git_sha`). VERSION alone cannot distinguish a
 rebuilt installer from an earlier one with the same number, so `tofu.spec`
 freezes `BUILD_REVISION` into the bundle
 (`lib/runtime/build_identity.py`) and the
@@ -478,9 +483,9 @@ and checks source freshness before building. Login startup uses per-user HKCU
 Run, XDG autostart or macOS LaunchAgents via `desktop/autostart.py` and starts
 the desktop app; failed publication preserves the prior entry.
 
-Release discovery reads github.com, never the REST API: the
+The installer mirror protocol uses github.com for release discovery. The
 `/releases/latest` redirect names the tag, and that release's `SHA256SUMS`
-lists every asset with its digest (`lib/desktop_dist/platforms.py`). Problem:
+lists every asset with its digest (`packages/tofu-runtime-ops/src/desktop_dist/platforms.rs`). Problem:
 the unauthenticated API allows 60 requests/hour per egress IP; a shared egress
 exhausted it (HTTP 403) and the mirror kept serving a superseded installer.
 Decision: two unmetered github.com reads per probe. Alternatives: an
@@ -496,16 +501,6 @@ publisher authentication); this cache is not an installed-client automatic
 updater. It records `integrity_source` (`release-sha256sums`/`computed-only`),
 keeps `release_sha256` separate, and acquires sequentially (2 GiB/file, 30 min),
 the platform of the visitor whose poll started the refresh first.
-
-Freshness is judged against this server's own version: a store whose release
-is older (`store.behind_server`) re-checks on the short `_ERROR_RETRY_S`
-cadence instead of waiting out the max age. A check that finds the release the
-store already holds stops at the probe (`checked_at`); the verifying sync,
-which re-hashes every installer, keeps the max-age cadence. Each `downloads`
-row carries `version` and `older_than_server`, the status payload adds
-`server_version` and `installers_refreshing`, and the download surface
-(the Settings desktop card) labels an older installer as such instead of
-presenting it as current.
 
 ## Bridge owner across the API/execution split
 
@@ -599,7 +594,7 @@ selection.
 | Pairing/node protocol | `lib/desktop_wire/node_protocol.py`, pairing service, attachments | expiry, one-use, owner binding, link parsing, migration (`tests/desktop/test_desktop_node_protocol.py`, `test_desktop_pairing.py`) |
 | Device placement / Home ceiling / defaults | `lib/desktop/routing.py`, `lib/desktop/device_policy.py`, `contracts/device_routing_v1.schema.json`, `routes/api_v1/devices.py` | `tests/desktop/test_device_routing.py`, `tests/desktop/test_device_routing_faults_slow.py` (real processes, `-m slow`) |
 | Device-online wake | `lib/desktop/device_waits.py`, `register_agent` epochs | exactly-once wake, owner isolation, restart |
-| Installer/artifact | `lib/desktop_dist/`, workflow/spec | kind, checksum, smoke, traversal |
+| Installer download | `packages/tofu-front-rs/host/src/routes/devices/` | `desktop_status_offers_the_latest_downloadable_windows_installer` in `native_routes_wave6.rs` |
 
 ## Test map
 Run focused tests under `tests/desktop/`, desktop distribution and installer

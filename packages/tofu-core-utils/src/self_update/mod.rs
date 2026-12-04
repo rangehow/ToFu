@@ -6,6 +6,8 @@ mod requirements;
 mod status;
 mod version;
 
+pub use version::parse_semver;
+
 use std::fmt::Write as _;
 
 use serde_json::Value;

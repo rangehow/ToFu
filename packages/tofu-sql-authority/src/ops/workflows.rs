@@ -7,6 +7,7 @@ mod goal;
 pub(crate) mod runs;
 mod swarm;
 mod swarm_admission;
+pub(crate) mod text_role;
 pub(crate) mod swarm_teardown;
 
 use std::time::{SystemTime, UNIX_EPOCH};

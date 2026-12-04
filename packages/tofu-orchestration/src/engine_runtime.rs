@@ -750,7 +750,7 @@ pub fn plan_text_role_flow(
         node,
         model_route,
         objective,
-    } = prepare_text_role(node.clone())?;
+    } = prepare_text_role(node.clone(), |tools| tools == &json!([]))?;
     let input_context = crate::io_plane::compose_inputs(&node, &Map::new(), &plan.context)
         .unwrap_or(plan.context);
     Ok(TextRoleFlow {
@@ -774,10 +774,27 @@ pub fn plan_text_role_chain(
     definition: &Value,
     input: &str,
 ) -> Result<TextRoleChain, ControlFlowRunError> {
+    plan_text_roles(definition, input, true, |tools| tools == &json!([]))
+}
+
+pub fn plan_text_role_chain_with_tools(
+    definition: &Value,
+    input: &str,
+    authorize_tools: impl Fn(&Value) -> bool,
+) -> Result<TextRoleChain, ControlFlowRunError> {
+    plan_text_roles(definition, input, false, authorize_tools)
+}
+
+fn plan_text_roles(
+    definition: &Value,
+    input: &str,
+    admit_branch: bool,
+    authorize_tools: impl Fn(&Value) -> bool,
+) -> Result<TextRoleChain, ControlFlowRunError> {
     use crate::io_plane::{node_output_names, parse_io_ref, IO_START_REF};
     use ControlFlowRunError::RequiresResidentExecutor;
 
-    let plan = prepare_linear_flow(definition, input, true, true)?;
+    let plan = prepare_linear_flow(definition, input, true, admit_branch)?;
     if plan.role_nodes.is_empty() || contains_subflow(&plan.definition) {
         return Err(RequiresResidentExecutor);
     }
@@ -805,7 +822,7 @@ pub fn plan_text_role_chain(
         }
         let node_id = node["id"].as_str().ok_or(RequiresResidentExecutor)?;
         prior_ports.insert(node_id.to_owned(), node_output_names(&node));
-        roles.push(prepare_text_role(node)?);
+        roles.push(prepare_text_role(node, &authorize_tools)?);
     }
     Ok(TextRoleChain {
         definition: plan.definition,
@@ -817,7 +834,10 @@ pub fn plan_text_role_chain(
     })
 }
 
-fn prepare_text_role(node: Value) -> Result<PreparedTextRole, ControlFlowRunError> {
+fn prepare_text_role(
+    node: Value,
+    authorize_tools: impl Fn(&Value) -> bool,
+) -> Result<PreparedTextRole, ControlFlowRunError> {
     use crate::runner_policy::{plan_model_route, validate_allowed_tools};
     use crate::specs::KNOWN_ROLES;
     use crate::validation::render_role_brief;
@@ -829,7 +849,7 @@ fn prepare_text_role(node: Value) -> Result<PreparedTextRole, ControlFlowRunErro
         || role_start["verifier"] == true
         || role_start["shared"] == true
         || role_start["emits"] == "user"
-        || !validate_allowed_tools(&node).is_ok_and(|tools| tools == json!([]))
+        || !validate_allowed_tools(&node).is_ok_and(|tools| authorize_tools(&tools))
     {
         return Err(RequiresResidentExecutor);
     }

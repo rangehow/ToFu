@@ -2227,6 +2227,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if job["taskKind"] == orchestration_text_role::KIND
         || job["taskKind"] == orchestration_text_role::CHAIN_KIND
         || job["taskKind"] == orchestration_text_role::FIRST_EDGE_KIND
+        || job["taskKind"] == orchestration_text_role::CHECKLIST_KIND
     {
         orchestration_text_role::execute(ctx, &job, task_id, &claim);
         return;
@@ -3311,18 +3312,18 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let can_execute_roles = authority.backend == StorageBackend::TofuDb
         || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
     let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
-    let kinds: &[_] = if can_execute_chains && storage_health["ownerScopedOrchestrationFirstEdgeBranch"] == 1 {
-        &[
-            CONVERSATION_ATTEMPT_KIND, orchestration_text_role::KIND,
-            orchestration_text_role::CHAIN_KIND, orchestration_text_role::FIRST_EDGE_KIND,
-        ]
-    } else if can_execute_chains {
-        &[CONVERSATION_ATTEMPT_KIND, orchestration_text_role::KIND, orchestration_text_role::CHAIN_KIND]
-    } else if can_execute_roles {
-        &[CONVERSATION_ATTEMPT_KIND, orchestration_text_role::KIND]
-    } else {
-        &[CONVERSATION_ATTEMPT_KIND]
-    };
+    let mut kinds = vec![CONVERSATION_ATTEMPT_KIND];
+    if can_execute_roles { kinds.push(orchestration_text_role::KIND); }
+    if can_execute_chains {
+        kinds.push(orchestration_text_role::CHAIN_KIND);
+        if storage_health["ownerScopedOrchestrationFirstEdgeBranch"] == 1 {
+            kinds.push(orchestration_text_role::FIRST_EDGE_KIND);
+        }
+        if storage_health["ownerScopedOrchestrationChecklistRole"] == 1 {
+            kinds.push(orchestration_text_role::CHECKLIST_KIND);
+        }
+    }
+    let kinds = kinds.as_slice();
     handler.bind_durable_job_kinds(kinds);
     let browser = tofu_browser::bridge::BrowserBridge::new(config.data_root.join("config"));
     handler.bind_browser(Arc::clone(&browser));

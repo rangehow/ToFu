@@ -22,6 +22,7 @@ fn valid_run_id(value: &str, prefix: &str) -> bool {
 pub(super) enum RolePlan {
     Single(TextRoleFlow),
     Chain(TextRoleChain),
+    Checklist(TextRoleChain),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -43,12 +44,14 @@ pub(super) async fn start(
     }
     let execution = routes.task_execution()?.clone();
     let version = match &plan {
+        RolePlan::Checklist(_) => 4,
         RolePlan::Single(_) => 1,
         RolePlan::Chain(chain) if chain.has_branches() => 3,
         RolePlan::Chain(_) => 2,
     };
     if !tokio::task::spawn_blocking(move || {
         match version {
+            4 => execution.supports_durable_orchestration_checklist_role(owner),
             3 => execution.supports_durable_orchestration_first_edge_branch(owner),
             2 => execution.supports_durable_orchestration_role_chain(owner),
             _ => execution.supports_durable_orchestration_role(owner),
@@ -73,7 +76,7 @@ pub(super) async fn start(
             &role.definition, &role.inspection, &role.node["id"], &role.model_route["resolved_model"],
             role.messages(),
         ),
-        RolePlan::Chain(chain) => {
+        RolePlan::Chain(chain) | RolePlan::Checklist(chain) => {
             let first = chain.next_step(&[])?;
             (
                 &chain.definition, &chain.inspection, &first.node["id"], &first.model_route["resolved_model"],

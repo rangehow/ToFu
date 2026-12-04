@@ -220,6 +220,7 @@ fn health_payload(observers: &ControlObservers) -> Value {
         "ready": ready,
         "ownerScopedOrchestrationRoleChain": 1,
         "ownerScopedOrchestrationFirstEdgeBranch": 1,
+        "ownerScopedOrchestrationChecklistRole": 1,
         "components": {
             "listener": component(observers.listener.is_some(), listener_healthy),
             "maintenance": component(observers.maintenance.is_some(), maintenance_healthy),

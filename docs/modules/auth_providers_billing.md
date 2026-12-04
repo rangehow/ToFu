@@ -260,6 +260,13 @@ Specifications: `tests/providers/test_subscription_catalog_baseline.py`,
 `tests/frontend/test_settings_load_lifecycle.py`.
 
 Subscription OAuth follows a separate token lifecycle but converges on the same LLM transport. `provider_ready` requires an eligible OAuth route from the owner-scoped candidate compiler; catalog counts, token validity and live health remain separate facts. `lib/oauth/outbound.py` is the sole owner of upstream identity headers; control-plane and request routes must not copy those rules. Codex refresh tokens rejected with a terminal OAuth code are cleared atomically and not retried; the access token is kept only until its recorded expiry, and later requests require a fresh project sign-in. The browser accepts a relayed `oauth_callback` only from the loopback relay origin of a pending flow echoing its state nonce; `exchange_code` requires an exact state match, the manual-paste path (`manual: true`, implied by `callback_url`) being the sole state-fallback exception.
+Native execution serializes automatic OAuth refreshes within each process by
+owner, tenant and secret reference. A request that waited reads the sealed token
+again before sending a refresh exchange. Successful rotation is therefore
+visible to concurrent requests even when they started with the same expired
+snapshot. Cross-process refresh and credential replacement still require a
+storage-authority fence.
+
 Problem: the two OAuth status cards separately read, normalize and index the
 same owner routing aggregate. Decision: `managed_oauth_provider_statuses` shares
 one request-owned document and compiler per provider group, for both status

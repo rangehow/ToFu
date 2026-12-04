@@ -91,3 +91,33 @@ it('hands a settled Colab allocation to the ordinary chat composer', async () =>
     close();
   }
 });
+
+it('reviews the workspace destination and displays the verified move receipt', async () => {
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 4, revision: null, can_confirm: true,
+    preview: { intent: { operation: 'move_workspace', workspace_id: 'project', target_resource_id: 'backup-root' } },
+  };
+  const confirm = vi.fn().mockResolvedValue({
+    ...draft, state: 'applied', revision: 5,
+    workspace_migration: {
+      workspace_id: 'project', alias: 'files', source_resource: 'home-root', target_resource: 'backup-root',
+      version: { sha256: 'a'.repeat(64), bytes: 5, files: 1 },
+    },
+  });
+  const refresh = vi.fn().mockResolvedValue(undefined);
+  const client = { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm };
+  const close = openResourceChange({ client, refresh } as unknown as DevicesStore, draft.id, vi.fn());
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain('backup-root'));
+    expect(confirm).not.toHaveBeenCalled();
+    Array.from(document.querySelectorAll('button'))
+      .find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain('home-root'));
+    expect(document.body.textContent).toContain(t('devicesPage.change.workspaceBytes'));
+    expect(confirm).toHaveBeenCalledWith(draft.id);
+    expect(refresh).toHaveBeenCalledOnce();
+  } finally {
+    close();
+  }
+});

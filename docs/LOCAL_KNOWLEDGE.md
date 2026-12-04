@@ -195,8 +195,12 @@ model request is bounded and honest about partial coverage:
 - `POST /api/v4/knowledge/settings` — independently control model retrieval and
   consent-gated visual enrichment
 - `POST /api/v4/knowledge/documents` — upload and index one batch
-- `POST /api/v4/knowledge/search` — authenticated retrieval preview
-- `GET /api/v4/knowledge/assets/:id` — authenticated original or thumbnail image
+- `POST /api/v4/knowledge/search` — authenticated lexical retrieval preview
+  from the selected TofuDB or SQLite index. Results include the owner's library
+  and shared documents.
+- `GET /api/v4/knowledge/assets/:id` — authenticated original or thumbnail image.
+  Original reads use the selected TofuDB or SQLite owner's asset record and
+  open the stored file without following symbolic links in the asset tree.
 - `GET /api/v4/knowledge/documents/:id/content` — bounded parsed chunks; accepts
   `offset` and `limit`
 - `POST /api/v4/knowledge/documents/:id/reindex` — rerun the current parser

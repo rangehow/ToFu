@@ -1,6 +1,6 @@
 //! Resolve Colab requirements and settle approved creation through Google's REST authority.
 
-use super::{read_change, response, write_change, NativeRoutes};
+use super::{read_change, response, write_change, NativeRoutes, ReviewRequest};
 use crate::auth::AuthContext;
 use crate::routes::{
     colab::{access, Access, AccessError},
@@ -12,12 +12,6 @@ use tofu_resource_fabric::{
     changes::{ChangeIntent, ChangeRecord, ColabAllocation, ColabOutcome, Settlement},
     colab::{self, Operation, Runtime},
 };
-
-pub(super) struct ReviewRequest<'a> {
-    pub method: &'a Method,
-    pub path: &'a str,
-    pub request_id: &'a str,
-}
 
 impl ReviewRequest<'_> {
     fn result(&self, record: &ChangeRecord) -> Response<BoxBody> {

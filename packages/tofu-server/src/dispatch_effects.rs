@@ -656,8 +656,14 @@ mod tests {
         let key = "0123456789abcdef0123456789abcdef";
         let (task, conversation, turn, attempt) =
             NativeDispatchEffects::identity_parts(7, &command(key, Some("m"))).unwrap();
-        assert_eq!(task, format!("dag-{key}"));
-        assert_eq!(conversation, format!("dag-{key}"));
+        assert_eq!(task, format!("dag-7-{key}"));
+        assert_eq!(conversation, task);
+        assert_ne!(
+            task,
+            NativeDispatchEffects::identity_parts(8, &command(key, Some("m")))
+                .unwrap()
+                .0
+        );
         assert_eq!(turn, "dag-r7-w1-api");
         assert_eq!(attempt, key);
         assert_eq!(

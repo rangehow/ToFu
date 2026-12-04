@@ -409,8 +409,8 @@ pub(crate) async fn handle(
     }
     if let Some(rest) = path.strip_prefix("/api/v4/chat/interrupt-command/") {
         if !rest.is_empty() && !rest.contains('/') && method == Method::POST {
-            let _ = percent_decode_segment(rest)?;
-            return handle_chat_interrupt_command(routes, method, path, principal, request_id);
+            let task_id = percent_decode_segment(rest)?;
+            return handle_chat_interrupt_command(routes, &task_id, method, path, principal, request_id);
         }
         return None;
     }
@@ -8648,13 +8648,20 @@ async fn handle_chat_abort(
 
 fn handle_chat_interrupt_command(
     routes: &NativeRoutes,
+    task_id: &str,
     method: &Method,
     path: &str,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
+    };
+    if let Some(execution) = routes.task_execution() {
+        return Some(match execution.interrupt_task_command(owner_id, task_id) {
+            Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
+            Err(error) => v4_problem(method, error.status, &error.code, &error.title, &error.detail, path, request_id),
+        });
     }
     if is_split_execution() || routes.has_execution_activity() {
         return None;

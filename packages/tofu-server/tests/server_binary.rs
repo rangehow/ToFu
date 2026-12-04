@@ -393,6 +393,123 @@ fn named_python_upstream_is_refused() {
 }
 
 #[test]
+#[cfg(unix)]
+fn interrupt_stops_the_current_command_and_the_turn_requests_another_round() {
+    use std::net::TcpListener;
+
+    fn provider_round(listener: &TcpListener, delta: serde_json::Value, finish: &str) -> String {
+        let (mut stream, _) = listener.accept().expect("provider connection");
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut request = BufReader::new(&mut stream);
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            assert!(request.read_line(&mut line).unwrap() > 0, "provider request headers");
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+        }
+        let mut request_body = vec![0; length.expect("provider content length")];
+        request.read_exact(&mut request_body).unwrap();
+        let body = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            serde_json::json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}),
+        );
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body,
+        )
+        .unwrap();
+        String::from_utf8(request_body).unwrap()
+    }
+
+    let workspace = scratch("interrupt-workspace");
+    let readiness = workspace.join("command-is-ready");
+    let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+    let provider_addr = provider.local_addr().unwrap();
+    let (sender, next_request) = mpsc::channel();
+    std::thread::spawn(move || {
+        let arguments = serde_json::json!({
+            "command": "printf 'partial-before-interrupt\n'; touch command-is-ready; sleep 15"
+        });
+        provider_round(
+            &provider,
+            serde_json::json!({"tool_calls": [{
+                "index": 0, "id": "command-1", "type": "function",
+                "function": {"name": "run_command", "arguments": arguments.to_string()},
+            }]}),
+            "tool_calls",
+        );
+        let followup = provider_round(
+            &provider,
+            serde_json::json!({"content": "Turn continued after the interruption"}),
+            "stop",
+        );
+        sender.send(followup).unwrap();
+    });
+
+    let server = start_server("interrupt-server");
+    let missing = request(
+        server.address,
+        "POST /api/v4/chat/interrupt-command/missing HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    let start = serde_json::json!({
+        "kind": "native-turn",
+        "taskId": "interrupt-task",
+        "conversationId": "interrupt-conversation",
+        "turnId": "interrupt-turn",
+        "attemptId": "interrupt-attempt",
+        "model": "native-model",
+        "prompt": "Run the command",
+        "workspace": workspace,
+        "provider": {"baseUrl": format!("http://{provider_addr}/v1"), "protocol": "openai"}
+    })
+    .to_string();
+    let started = request(
+        server.address,
+        &format!(
+            "POST /api/v4/tasks/start HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            start.len(), start,
+        ),
+    );
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !readiness.is_file() {
+        assert!(Instant::now() < deadline, "foreground command did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let interrupted = request(
+        server.address,
+        "POST /api/v4/chat/interrupt-command/interrupt-task HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert!(interrupted.starts_with("HTTP/1.1 200"), "{interrupted}");
+    assert!(interrupted.contains("\"interrupted\":true"), "{interrupted}");
+    let followup = next_request
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the Turn requests another round after the command stops");
+    let document: serde_json::Value = serde_json::from_str(&followup).unwrap();
+    let response = document["messages"].as_array().unwrap().iter()
+        .find(|message| message["role"] == "tool").unwrap();
+    let output = response["content"].as_str().unwrap();
+    assert!(output.contains("partial-before-interrupt"), "{output}");
+    assert!(output.contains("[Command interrupted by user]"), "{output}");
+    let idle = request(
+        server.address,
+        "POST /api/v4/chat/interrupt-command/interrupt-task HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert!(idle.starts_with("HTTP/1.1 200"), "{idle}");
+    assert!(idle.contains("\"interrupted\":false"), "{idle}");
+}
+
+#[test]
 fn push_socket_does_not_require_an_upstream_bridge() {
     let output = base_command()
         .arg("check")

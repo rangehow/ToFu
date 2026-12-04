@@ -19,6 +19,8 @@ use tofu_core_rs::engine::redaction::SettlementRedactor;
 use tofu_core_rs::engine::session::{
     run_with_runtime, Ports, RuntimeOptions, SessionConfig, SessionOutcome,
 };
+use tofu_core_rs::engine::resident::ActiveTurnRegistration;
+pub use tofu_core_rs::engine::resident::ActiveTurnRegistry;
 use tofu_core_rs::engine::settlement::TerminalKind;
 
 use crate::error::HostError;
@@ -46,6 +48,11 @@ pub trait EnginePortsFactory: Send + Sync {
     }
 
     fn ports(&self, task: &StartRequest) -> Result<EnginePorts, HostError>;
+
+    /// Registry shared by command tools and the host's owner-scoped control port.
+    fn command_registry(&self) -> Option<&Arc<ActiveTurnRegistry>> {
+        None
+    }
 }
 
 /// Execute one accepted task and return its settled report.
@@ -88,6 +95,26 @@ impl SessionLauncher for CoreSessionLauncher {
         sink: Arc<dyn EventSink>,
     ) -> Result<SessionReport, HostError> {
         let ports = self.factory.ports(task)?;
+        let _active_turn = self
+            .factory
+            .command_registry()
+            .map(|registry| {
+                registry
+                    .register(ActiveTurnRegistration {
+                        owner_user_id: task.identity.owner_user_id,
+                        task_id: task.identity.task_id.clone(),
+                        conversation_id: task.identity.conversation_id.clone(),
+                        turn_id: task.identity.turn_id.clone(),
+                        attempt_id: task.identity.attempt_id.clone(),
+                        status: "running".to_owned(),
+                        cancel: cancel.clone(),
+                        pid: None,
+                    })
+                    .map_err(|detail| HostError::LaunchFailed {
+                        detail: detail.to_owned(),
+                    })
+            })
+            .transpose()?;
         let store = Arc::new(LiveSteerStore::new(
             Arc::clone(&ports.store),
             Arc::clone(&control),

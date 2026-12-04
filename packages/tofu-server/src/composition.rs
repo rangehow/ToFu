@@ -34,7 +34,7 @@ use crate::native_execution::NativeExecution;
 use crate::storage::{self, OpenedStorage, StorageMode, UnconfiguredStorage};
 use crate::ServerError;
 use tofu_execution_host::{
-    CoreSessionLauncher, NativeEngineConfig, NativeEnginePortsFactory, NativeExecutionHost,
+    CoreSessionLauncher, EnginePortsFactory, NativeEngineConfig, NativeEnginePortsFactory, NativeExecutionHost,
     NullEventSink, SessionLauncher,
 };
 use tofu_front_host::routes::execution::TaskExecutionPort;
@@ -88,12 +88,13 @@ fn native_execution(
             .filter(|value| !value.is_empty()),
     };
     let factory = Arc::new(NativeEnginePortsFactory::new(engine_config));
+    let commands = factory.command_registry().cloned().expect("native factory owns live commands");
     let launcher: Arc<dyn SessionLauncher> = Arc::new(CoreSessionLauncher::new(factory));
     let host = Arc::new(NativeExecutionHost::with_event_sink(
         launcher,
         Arc::new(NullEventSink),
     ));
-    Arc::new(NativeExecution::new(host))
+    Arc::new(NativeExecution::new(host).with_command_registry(commands))
 }
 
 /// Build the composition. Configuration/storage errors are typed and abort

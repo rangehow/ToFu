@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use http::{Method, StatusCode};
 use serde_json::{json, Value};
+use tofu_execution_host::engine::ActiveTurnRegistry;
 use tofu_execution_host::{
     AbortRequest, ExecutionHostPort, HostError, Message, NativeExecutionHost, ReasoningBlock, Role,
     StartRequest, TaskIdentity, ToolCall,
@@ -28,15 +29,44 @@ use crate::execution::{
 /// Native owner shared by the composition gate and the task routes.
 pub struct NativeExecution {
     host: Arc<NativeExecutionHost>,
+    commands: Option<Arc<ActiveTurnRegistry>>,
 }
 
 impl NativeExecution {
     pub fn new(host: Arc<NativeExecutionHost>) -> Self {
-        Self { host }
+        Self { host, commands: None }
+    }
+
+    pub(crate) fn with_command_registry(mut self, commands: Arc<ActiveTurnRegistry>) -> Self {
+        self.commands = Some(commands);
+        self
     }
 
     pub fn host(&self) -> &Arc<NativeExecutionHost> {
         &self.host
+    }
+
+    fn interrupt_command(
+        &self,
+        owner_user_id: u64,
+        task_id: &str,
+    ) -> Result<Value, TaskExecutionFailure> {
+        self.commands
+            .as_ref()
+            .ok_or_else(|| Self::unsupported("interrupt-command", "no command registry is composed"))?
+            .interrupt_owned(owner_user_id, task_id, "user_command_interrupt")
+            .or_else(|| {
+                // A known task can be admitted or settled with no live command.
+                self.host.status(owner_user_id, task_id).ok().map(|task| {
+                    let reason = if task.status == "running" {
+                        "no_active_command"
+                    } else {
+                        "task_not_running"
+                    };
+                    json!({"interrupted": false, "reason": reason})
+                })
+            })
+            .ok_or_else(|| TaskExecutionFailure::not_found(task_id))
     }
 
     fn failure(error: HostError) -> TaskExecutionFailure {
@@ -80,13 +110,14 @@ impl ExecutionPort for NativeExecution {
         if request.path == "/api/v4/tasks/start"
             || task_segment(&request.path, "/abort").is_some()
             || chat_abort_task_id(&request.path).is_some()
+            || (self.commands.is_some() && chat_interrupt_task_id(&request.path).is_some())
         {
             return Ok(());
         }
         Err(ExecutionError::UnsupportedOperation {
             endpoint,
             owner: ExecutionOwner::NativeCore,
-            reason: "start and abort are native; tool_result, chat background/interrupt, \
+            reason: "start and abort are native; tool_result, chat background, \
                      orchestration, scheduler/timer, channel outbox, motion, project dispatch, \
                      research resume and swarm stop still belong to the retained execution host",
         })
@@ -137,6 +168,20 @@ impl ExecutionPort for NativeExecution {
                 accepted: receipt.accepted,
             });
         }
+        if let Some(task_id) = chat_interrupt_task_id(&request.path) {
+            let data = self.interrupt_command(owner_user_id, task_id).map_err(|failure| {
+                ExecutionError::NativeRefusal {
+                    endpoint: endpoint.clone(),
+                    status: failure.status,
+                    code: failure.code,
+                    detail: failure.detail,
+                }
+            })?;
+            return Ok(ExecutionReceipt {
+                task_id: task_id.to_owned(),
+                accepted: data["interrupted"] == true,
+            });
+        }
         if let Some(task_id) =
             task_segment(&request.path, "/abort").or_else(|| chat_abort_task_id(&request.path))
         {
@@ -172,6 +217,18 @@ impl ExecutionPort for NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn interrupt_task_command(
+        &self,
+        owner_user_id: i64,
+        task_id: &str,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let owner = u64::try_from(owner_user_id)
+            .ok()
+            .filter(|owner| *owner > 0)
+            .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
+        self.interrupt_command(owner, task_id)
+    }
+
     fn start_task(&self, owner_user_id: i64, body: &Value) -> Result<Value, TaskExecutionFailure> {
         let owner_user_id = u64::try_from(owner_user_id)
             .ok()
@@ -231,6 +288,11 @@ fn task_segment(path: &str, suffix: &str) -> Option<String> {
         return None;
     }
     Some(task_id.to_owned())
+}
+
+fn chat_interrupt_task_id(path: &str) -> Option<&str> {
+    let raw = path.strip_prefix("/api/v4/chat/interrupt-command/")?;
+    (!raw.is_empty() && !raw.contains('/')).then_some(raw)
 }
 
 fn chat_abort_task_id(path: &str) -> Option<String> {

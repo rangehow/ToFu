@@ -355,18 +355,19 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
     let stdout_handle = child.stdout.take().map(spawn_pipe_drainer);
     let stderr_handle = child.stderr.take().map(spawn_pipe_drainer);
 
+    let interrupt = CancelToken::new();
     let bg_requested = Arc::new(AtomicBool::new(false));
     let bg_confirmed: Arc<(Mutex<Option<String>>, Condvar)> =
         Arc::new((Mutex::new(None), Condvar::new()));
 
     if let Some(ref reg) = spec.registry {
-        reg.set_pid(&spec.task_id, Some(pid));
         let flag = Arc::clone(&bg_requested);
         let confirm = Arc::clone(&bg_confirmed);
         reg.register_foreground_command(
             &spec.task_id,
             &spec.tool_call_id,
             pid,
+            interrupt.clone(),
             Arc::new(move |budget: Duration| {
                 flag.store(true, Ordering::SeqCst);
                 let (lock, cv) = &*confirm;
@@ -400,11 +401,10 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
     let final_status: Option<std::process::ExitStatus>;
 
     loop {
-        if bg_requested.load(Ordering::SeqCst) {
+        if bg_requested.load(Ordering::SeqCst) && !interrupt.is_cancelled() && !cancel.is_cancelled() {
             if let Some(ref reg) = spec.registry {
                 let bg_id = format!("bg-{pid}-{}", spec.tool_call_id);
-                reg.clear_foreground_command(&spec.task_id);
-                reg.set_pid(&spec.task_id, None);
+                reg.clear_foreground_command(&spec.task_id, pid);
                 reg.register_background_command(BackgroundCommandHandle::spawn_tracker(
                     spec.owner_user_id,
                     bg_id.clone(),
@@ -437,7 +437,7 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
 
         match child.try_wait() {
             Ok(Some(status)) => {
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled() || interrupt.is_cancelled() {
                     cancelled = true;
                     #[cfg(unix)]
                     if pgid > 0 {
@@ -452,8 +452,7 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
             Ok(None) => {}
             Err(err) => {
                 if let Some(ref reg) = spec.registry {
-                    reg.clear_foreground_command(&spec.task_id);
-                    reg.set_pid(&spec.task_id, None);
+                    reg.clear_foreground_command(&spec.task_id, pid);
                 }
                 let stdout = stdout_handle
                     .and_then(|h| h.join().ok())
@@ -476,7 +475,7 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
             }
         }
 
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || interrupt.is_cancelled() {
             cancelled = true;
             #[cfg(unix)]
             {
@@ -510,8 +509,7 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
     }
 
     if let Some(ref reg) = spec.registry {
-        reg.clear_foreground_command(&spec.task_id);
-        reg.set_pid(&spec.task_id, None);
+        reg.clear_foreground_command(&spec.task_id, pid);
     }
 
     let stdout = stdout_handle
@@ -639,11 +637,15 @@ pub fn tool_run_command(
     };
 
     let outcome = execute_command(&spec, cancel);
-    if outcome.cancelled {
+    if outcome.cancelled && cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: true };
     }
+    let mut output = outcome.format_tool_output(command);
+    if outcome.cancelled {
+        output.push_str("\n[Command interrupted by user]");
+    }
     ToolRun::Finished {
-        output: outcome.format_tool_output(command),
+        output,
         is_error: outcome.is_error(),
     }
 }

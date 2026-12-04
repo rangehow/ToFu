@@ -127,9 +127,12 @@ impl AdmissionDraft {
     pub fn consultation_birth_payload(&self) -> Option<Value> {
         let request = &self.assignment["request"];
         if ["profile", "delegation", "coordinatorWake"].iter().any(|field| !request[*field].is_null())
-            || ["dependencies", "attachments", "acceptance"].iter().any(|field| {
+            || ["attachments", "acceptance"].iter().any(|field| {
                 request.get(*field).is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
             })
+            || tofu_contracts::project_dispatch::text_references(
+                request, self.assignment["id"].as_str()?,
+            ).is_none()
         {
             return None;
         }
@@ -343,6 +346,7 @@ pub fn plan_assignment_retry(
             .ok_or(RetryRefusal::InvalidRecord)?
             .as_slice(),
     };
+    let born = row.get("execution").is_some_and(|execution| !execution.is_null());
     let mut prerequisites = HashSet::new();
     let mut ready = true;
     for reference in dependencies {
@@ -364,6 +368,16 @@ pub fn plan_assignment_retry(
             .dependencies
             .iter()
             .filter(|state| state.get("reference") == Some(reference));
+        if born {
+            for state in states {
+                match state["reason"].as_str() {
+                    Some("revoked") => return Err(RetryRefusal::Revoked),
+                    Some("stopped") => return Err(RetryRefusal::Stopped),
+                    _ => {}
+                }
+            }
+            continue;
+        }
         let matching = states.next().filter(|state| state["status"] == "ready");
         ready &= matching.is_some() && states.next().is_none();
     }
@@ -613,10 +627,8 @@ mod tests {
     }
 
     #[test]
-    fn stale_dependency_evidence_defers_and_recorded_execution_does_not_rebirth() {
+    fn dependency_readiness_only_defers_unborn_assignments_but_withdrawal_applies_to_both() {
         let mut fixture = Fixture::new();
-        fixture.assignment["execution"] =
-            json!({"turnId":"settled-turn","attemptId":"old-attempt"});
         let exact = json!({"assignmentId":"prerequisite","grantRevision":1,"resultRevision":3});
         fixture.assignment["request"]["dependencies"] = json!([exact]);
         let stale = [
@@ -628,11 +640,18 @@ mod tests {
             plan_assignment_retry(owner(), PROJECT, &target),
             Ok(RetryPlan::Deferred)
         );
-        let ready = [json!({"reference":exact,"status":"ready"})];
-        target.evidence.dependencies = &ready;
+        fixture.assignment["execution"] = json!({"turnId":"settled-turn","attemptId":"old-attempt"});
+        let mut target = fixture.candidate();
+        target.evidence.dependencies = &stale;
         assert_eq!(
             plan_assignment_retry(owner(), PROJECT, &target),
             Ok(RetryPlan::Existing(fixture.assignment["execution"].clone()))
+        );
+        let withdrawn = [json!({"reference":exact,"status":"invalid","reason":"stopped"})];
+        target.evidence.dependencies = &withdrawn;
+        assert_eq!(
+            plan_assignment_retry(owner(), PROJECT, &target),
+            Err(RetryRefusal::Stopped)
         );
         fixture.assignment["grant"]["revoked"] = json!(true);
         assert_eq!(

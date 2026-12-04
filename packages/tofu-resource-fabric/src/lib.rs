@@ -23,6 +23,8 @@
 pub mod access;
 pub mod adapters;
 pub mod capability;
+pub mod changes;
+pub mod colab;
 pub mod discovery;
 pub mod domain;
 pub mod error;

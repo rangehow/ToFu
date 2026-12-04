@@ -3444,6 +3444,192 @@ fn orchestration_role_resident_uses_owner_model_and_recovers_without_reissuing()
 }
 
 #[test]
+fn public_browser_references_reach_the_model_from_owner_storage() {
+    let root = unique_test_dir("browser-conversation-references");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let token = "tofu_live_reference_reader";
+    let chat_only = "tofu_live_reference_chat_only";
+    for (id, key, scopes) in [
+        ("reference-owner", token, json!(["chat","conversations"])),
+        ("reference-chat-only", chat_only, json!(["chat"])),
+    ] {
+        client.command(
+            "credential.create",
+            json!({
+                "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":id,"name":id,
+                "prefix":"tofu_live_","scopes":scopes,"rate_limit_rpm":0,"rate_limit_tpd":0,
+                "created_at":now_unix_ms() as f64 / 1000.0,
+                "secret_hash":format!("{:x}", sha2::Sha256::digest(key)),
+            }).as_object(), Some(id), None,
+        ).unwrap();
+    }
+    let command = |operation, id, body: Value| {
+        client.command(operation, body.as_object(), Some(id), None).unwrap()
+    };
+    command("conversation.create", "reference-source", json!({
+        "conv_id":"reference-source","user_id":OWNER_ID,"title":"Owned source",
+    }));
+    command("turn.append_settled", "reference-content", json!({
+        "conversation_id":"reference-source","user_id":OWNER_ID,"command_id":"reference-content",
+        "turn_id":"reference-content","actor":"human","kind":"input","projection":{"content":"Stored source bytes"},
+    }));
+    let (sent, requests) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        sent.send(read_http_post_json(&mut socket)).unwrap();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        let events = sse_text("Read the reference.") + &sse_finish("stop") + "data: [DONE]\n\n";
+        sse_chunk(&mut socket, &events).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    seed_orchestration_role_model_route(&client, &data, &provider.base_url());
+    let api = ComposedHttp::start(&root, &storage);
+    let path = "/api/v4/conversations/browser-reference-target/turns";
+    let body = json!({
+        "commandId":"reference-send","message":{"text":"","convRefs":[{
+            "id":"reference-source","title":"Forged title","text":"Forged transcript",
+        }]},
+        "config":{"model":"gpt-4.1"},"conversation":{"allowCreate":true},
+    });
+    api.request("POST", path, chat_only, Some(body.clone()), 403);
+    let mut missing = body.clone();
+    missing["message"]["convRefs"][0]["id"] = json!("not-owned-or-absent");
+    api.request("POST", path, token, Some(missing), 404);
+    let accepted = api.request("POST", path, token, Some(body), 200)["data"].clone();
+    let original = &accepted["submittedTurn"];
+    assert_eq!(original["projection"]["content"], "");
+    assert_eq!(original["projection"]["convRefs"], json!([{"id":"reference-source","title":"Owned source"}]));
+    assert!(original["projection"].get("convRefTexts").is_none());
+    let child = ResidentChild::spawn(
+        &storage, &data, &root.join("control.json"), "", "browser-references", root.join("engine.stderr"),
+    );
+    let request = requests.recv_timeout(WATCHDOG).unwrap().to_string();
+    for expected in ["[REFERENCED_CONVERSATION", "Owned source", "Stored source bytes"] {
+        assert!(request.contains(expected), "{request}");
+    }
+    assert!(!request.contains("Forged"), "{request}");
+    let turn_id = accepted["turn"]["turnId"].as_str().unwrap();
+    let completed = wait_until("referenced Turn completion", || {
+        let turn = read_turn_record(&client, OWNER_ID, "browser-reference-target", turn_id).ok()?;
+        (turn["status"] == "completed").then_some(turn)
+    });
+    let input_id = original["turnId"].as_str().unwrap();
+    let latest_input = read_turn_record(&client, OWNER_ID, "browser-reference-target", input_id).unwrap();
+    let updated = api.request(
+        "POST", &format!("{path}/{turn_id}/attempts"), token, Some(json!({
+            "commandId":"reference-remove","operation":"regenerate",
+            "expectedProjectionRevision":completed["projectionRevision"],
+            "expectedInputProjectionRevision":latest_input["projectionRevision"],
+            "config":{"model":"gpt-4.1"},
+            "inputUpdate":{"content":"Use only the new prompt", "convRefs":[]},
+        })), 200,
+    );
+    assert_eq!(updated["data"]["submittedTurn"]["projection"]["convRefs"], json!([]));
+    let corrected = requests.recv_timeout(WATCHDOG).unwrap().to_string();
+    assert!(corrected.contains("Use only the new prompt"));
+    assert!(!corrected.contains("Stored source bytes"), "{corrected}");
+    let task = updated["data"]["attempt"]["taskId"].as_str().unwrap();
+    wait_until("regenerated reference Turn completion", || {
+        (read_worker_job(&client, task)["status"] == "succeeded").then_some(())
+    });
+    assert!(requests.try_recv().is_err());
+    child.terminate_and_expect_clean_exit();
+    drop(api);
+    db.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_browser_reply_quotes_reach_the_resident_model_and_regenerate() {
+    let root = unique_test_dir("browser-reply-quotes");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let token = "tofu_live_browser_quote_owner";
+    client
+        .command(
+            "credential.create",
+            json!({
+                "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"quote-owner",
+                "name":"Quote owner","prefix":"tofu_live_","scopes":["chat","conversations"],
+                "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
+                "secret_hash":format!("{:x}",sha2::Sha256::digest(token)),
+            }).as_object(),
+            Some("quote-owner"),
+            None,
+        )
+        .unwrap();
+    let (sent, requests) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        sent.send(read_http_post_json(&mut socket)).unwrap();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        let events = sse_text("Quote received.") + &sse_finish("stop") + "data: [DONE]\n\n";
+        sse_chunk(&mut socket, &events).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    seed_orchestration_role_model_route(&client, &data, &provider.base_url());
+    let api = ComposedHttp::start(&root, &storage);
+    let path = "/api/v4/conversations/browser-quotes/turns";
+    let mut body = json!({
+        "commandId":"quote-send","message":{"text":"Discuss these excerpts","replyQuotes":["First","Second"]},
+        "config":{"model":"gpt-4.1"},"conversation":{"allowCreate":true}
+    });
+    let mut malformed = body.clone();
+    malformed["message"]["replyQuotes"] = json!(["valid", {"text":"invalid"}]);
+    assert_eq!(api.request("POST", path, token, Some(malformed), 400)["status"], 400);
+    let accepted = api.request("POST", path, token, Some(body.clone()), 200)["data"].clone();
+    let original = &accepted["submittedTurn"];
+    assert_eq!(original["projection"]["content"], "Discuss these excerpts");
+    assert_eq!(original["projection"]["replyQuotes"], json!(["First", "Second"]));
+    let duplicate = api.request("POST", path, token, Some(body.clone()), 200);
+    assert_eq!(duplicate["data"]["attempt"]["taskId"], accepted["attempt"]["taskId"]);
+    let child = ResidentChild::spawn(
+        &storage, &data, &root.join("control.json"), "", "reply-quotes", root.join("engine.stderr")
+    );
+    let turn_id = accepted["turn"]["turnId"].as_str().unwrap();
+    let input_id = original["turnId"].as_str().unwrap();
+    let check_prompt = |text: &str| {
+        let request = requests.recv_timeout(WATCHDOG).unwrap();
+        assert!(request["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "user" && message["content"] == text
+        }), "{request}");
+    };
+    check_prompt("[引用1]\nFirst\n[/引用1]\n\n[引用2]\nSecond\n[/引用2]\n\nDiscuss these excerpts");
+    let completed = wait_until("quoted send completion", || {
+        let turn = read_turn_record(&client, OWNER_ID, "browser-quotes", turn_id).ok()?;
+        (turn["status"] == "completed").then_some(turn)
+    });
+    let latest_input = read_turn_record(&client, OWNER_ID, "browser-quotes", input_id).unwrap();
+    body = json!({
+        "commandId":"quote-regenerate","operation":"regenerate",
+        "expectedProjectionRevision":completed["projectionRevision"],
+        "expectedInputProjectionRevision":latest_input["projectionRevision"],
+        "config":{"model":"gpt-4.1"},
+        "inputUpdate":{"content":"Discuss the corrected excerpt","replyQuotes":["Corrected"]},
+    });
+    let response = api.request("POST", &format!("{path}/{turn_id}/attempts"), token, Some(body), 200);
+    let corrected = &response["data"];
+    assert_eq!(corrected["submittedTurn"]["projection"]["replyQuotes"], json!(["Corrected"]));
+    check_prompt("[引用]\nCorrected\n[/引用]\n\nDiscuss the corrected excerpt");
+    let task = corrected["attempt"]["taskId"].as_str().unwrap();
+    wait_until("quoted regenerate completion", || {
+        (read_worker_job(&client, task)["status"] == "succeeded").then_some(())
+    });
+    assert!(requests.try_recv().is_err());
+    child.terminate_and_expect_clean_exit();
+    drop(api);
+    db.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn resident_regenerates_an_owned_reply_from_its_original_input_without_a_checkpoint() {
     let root = unique_test_dir("owned-regenerate");
     let data = root.join("data");
@@ -3725,96 +3911,222 @@ impl Drop for SqlSidecar {
 }
 
 #[test]
-fn sql_orchestration_role_is_durable_but_resident_does_not_advertise_execution() {
+fn sql_orchestration_role_executes_once_and_recovers_publicly_after_worker_death() {
     let root = unique_test_dir("sql-orchestration-role-wire");
     let storage = root.join("storage.json");
+    let data = root.join("data");
+    let state = root.join("execution-state.json");
+    let control = root.join("control.json");
     let sidecar = SqlSidecar::start(&root, &storage);
     let client = sidecar.client(&storage);
-    let run_id = "sql-role-wire";
-    let task_id = "orchestration-role:sql-role-wire";
-    let input = json!({
-        "user_id":OWNER_ID,"run_id":run_id,"tenant_id":"",
-        "native_text_role":{
-            "version":1,"node_id":"role","model":"gpt-4.1",
-            "definition":{"name":"Summary","nodes":[
-                {"id":"start","type":"control","kind":"start"},
-                {"id":"role","type":"role","role":"general",
-                 "params":{"objective":"Summarize the draft","tools":[],"model_override":"gpt-4.1"}},
-                {"id":"stop","type":"control","kind":"stop"}
-            ],"edges":[{"from":"start","to":"role"},{"from":"role","to":"stop"}]},
-            "messages":[{"role":"system","content":"Role policy"},{"role":"user","content":"Draft"}],
-            "events":[{"type":"execution_journal_start"},{"type":"execution_journal_ready"}],
-        }
-    });
-    assert_eq!(client.health(None)["ownerScopedOrchestrationRoleAdmission"], 1);
-    let mut foreign = input.clone();
-    foreign["user_id"] = json!(OWNER_ID + 1);
-    let error = client.command(
-        "orchestration.run.create", foreign.as_object(), Some("foreign-role"), None,
-    ).unwrap_err();
-    assert_eq!(error.code, "database_forbidden");
-    let mut labeled = input.clone();
-    labeled["tenant_id"] = json!("other-tenant");
-    let error = client.command(
-        "orchestration.run.create", labeled.as_object(), Some("labeled-role"), None,
-    ).unwrap_err();
-    assert_eq!(error.code, "database_forbidden");
-    let accept = || {
-        client.command(
-            "orchestration.run.create",
-            input.as_object(),
-            Some(run_id),
-            None,
-        )
-    };
-    assert_eq!(accept().unwrap()["native_text_role"], true);
-    assert_eq!(accept().unwrap()["taskId"], task_id);
-    let job = read_worker_job(&client, task_id);
-    assert_eq!(job["status"], "queued");
-
-    let state = root.join("execution-state.json");
-    fs::create_dir_all(root.join("data")).unwrap();
-    let child = ResidentChild::spawn_with_state(
-        &storage,
-        &root.join("data"),
-        &root.join("control.json"),
-        "",
-        "sqlite-orchestration-lane",
-        root.join("engine.stderr"),
-        Some(&state),
-    );
-    let endpoint = ControlEndpoint::from_current_service_state(&state).unwrap();
-    let health =
-        CommandControlClient::call(&endpoint, "health", "", OWNER_ID, json!({}), None).unwrap();
-    assert_eq!(health["state"], "ready");
-    assert_eq!(
-        health["durableJobs"]["kinds"],
-        json!(["conversation-attempt"])
-    );
-    assert_eq!(read_worker_job(&client, task_id)["status"], "queued");
-
+    let sql = client.health(None);
+    assert_eq!(sql["ownerScopedOrchestrationRoleAdmission"], 1);
+    assert_eq!(sql["ownerScopedOrchestrationRoleExecution"], 1);
     let token = "tofu_live_sql_orchestration_role_scope";
-    sqlite_fixture_command(&sidecar.backend, "credential.create", "orch-role-wire-key", json!({
-        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"orch-role-wire-key","name":"scope",
-        "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
-        "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
-    }));
-    let definition = &input["native_text_role"]["definition"];
-    assert!(tofu_orchestration::engine_runtime::plan_text_role_flow(definition, "Draft").is_ok());
+    sqlite_fixture_command(
+        &sidecar.backend,
+        "credential.create",
+        "orch-role-wire-key",
+        json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"orch-role-wire-key","name":"scope",
+            "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+        }),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let (started, wait) = mpsc::channel();
+    let (release, finish) = mpsc::channel();
+    let finish = Mutex::new(finish);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let (headers, request) = read_http_post_with_headers(&mut socket);
+        observed.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(request["model"], "gpt-4.1-wire-routed");
+        assert!(request["tools"].is_null() || request["tools"] == json!([]));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("authorization")
+                && value == &format!("Bearer {SQL_MOCK_API_KEY}")));
+        let prompt = request["messages"][1]["content"].as_str().unwrap();
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        started.send(prompt.to_owned()).unwrap();
+        if prompt.ends_with("Interrupted SQL draft") {
+            let _ = finish.lock().unwrap().recv_timeout(WATCHDOG);
+            return;
+        } else if prompt.ends_with("Stopped SQL draft") {
+            let _ = finish.lock().unwrap().recv_timeout(WATCHDOG);
+        } else {
+            sse_chunk(&mut socket, &sse_text("Durable SQL model output")).unwrap();
+            sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
+        }
+        let _ = sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n"));
+        let _ = socket.write_all(b"0\r\n\r\n");
+    });
+    let release = release;
+    seed_sql_fixture_model_route(&sidecar.backend, &data, &provider.base_url());
+    let definition = json!({
+        "name":"Summary","nodes":[
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"role","type":"role","role":"general",
+             "params":{"objective":"Summarize the draft","tools":[],"model_override":"gpt-4.1"}},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],"edges":[{"from":"start","to":"role"},{"from":"role","to":"stop"}],
+    });
+    let wrong = json!({
+        "user_id":OWNER_ID + 1,"run_id":"foreign-sql-role",
+        "native_text_role":{"definition":definition},
+    });
+    assert_eq!(
+        client
+            .command(
+                "orchestration.run.create",
+                wrong.as_object(),
+                Some("wrong-owner-role"),
+                None
+            )
+            .unwrap_err()
+            .code,
+        "database_forbidden",
+    );
+    let start_path = "/api/v4/orchestrations/tasks";
+    let model_request = |input: &str| json!({"definition":definition,"input":input});
     let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
     let refusal = app.request(
         "POST",
-        "/api/v4/orchestrations/tasks",
+        start_path,
         token,
-        Some(json!({
-            "definition":definition,"input":"Draft",
-        })),
+        Some(model_request("No resident")),
         501,
     );
     assert_eq!(refusal["code"], "execution_operation_unsupported");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let launch = |worker, stderr| {
+        ResidentChild::spawn_with_state(
+            &storage,
+            &data,
+            &control,
+            "",
+            worker,
+            root.join(stderr),
+            Some(&state),
+        )
+    };
+    let child = launch("sqlite-orchestration-first", "engine.stderr");
+    let endpoint = ControlEndpoint::from_current_service_state(&state).unwrap();
+    let health =
+        CommandControlClient::call(&endpoint, "health", "", OWNER_ID, json!({}), None).unwrap();
+    assert!(health["durableJobs"]["kinds"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("orchestration-text-role")));
+    let start = |app: &ComposedHttp, input| {
+        let response = app.request("POST", start_path, token, Some(model_request(input)), 201);
+        response["data"]["start"]["id"].as_str().unwrap().to_owned()
+    };
+    let events = |app: &ComposedHttp, id: &str| {
+        app.request(
+            "GET",
+            &format!("{start_path}/{id}/events"),
+            token,
+            None,
+            200,
+        )["data"]
+            .clone()
+    };
+    let done = start(&app, "Settled SQL draft");
+    assert!(wait
+        .recv_timeout(WATCHDOG)
+        .unwrap()
+        .ends_with("Settled SQL draft"));
+    let replay = wait_until("SQLite public role success", || {
+        let view = events(&app, &done);
+        (view["status"] == "done").then_some(view)
+    });
+    let steps = replay["events"].as_array().unwrap();
+    assert!(
+        steps
+            .iter()
+            .any(|event| event["type"] == "step_delta"
+                && event["chunk"] == "Durable SQL model output")
+    );
+    let completion = steps
+        .iter()
+        .find(|event| event["type"] == "step_complete")
+        .unwrap();
+    assert_eq!(completion["output"], "Durable SQL model output");
+    assert_eq!(completion["outputProjection"]["usage"]["total_tokens"], 16);
+    let done_task = format!("orchestration-role:{done}");
+    let rounds = &completion["outputProjection"]["apiRounds"];
+    assert_eq!(rounds.as_array().unwrap().len(), 1);
+    assert_eq!(rounds[0]["cost"]["pricingSource"], "estimated");
+    let rows = read_all_task_events(&client, &done_task).unwrap();
+    let mut usage = rows.iter().filter(|row| row["event"]["type"] == "round_usage");
+    let estimate = &usage.next().unwrap()["event"]["usage"]["estimated_cost_usd"];
+    assert!(estimate.as_f64().is_some_and(|cost| cost > 0.0));
+    assert_eq!(&rounds[0]["cost"]["costUsd"], estimate);
+    assert!(usage.next().is_none());
+    let cursor = replay["next_cursor"].as_u64().unwrap();
+    let tail = app.request(
+        "GET",
+        &format!("{start_path}/{done}/events?cursor={cursor}"),
+        token,
+        None,
+        200,
+    );
+    assert_eq!(tail["data"]["events"], json!([]));
+
+    let stopped = start(&app, "Stopped SQL draft");
+    assert!(wait
+        .recv_timeout(WATCHDOG)
+        .unwrap()
+        .ends_with("Stopped SQL draft"));
+    assert_eq!(
+        app.request(
+            "POST",
+            &format!("{start_path}/{stopped}/abort"),
+            token,
+            None,
+            200
+        )["ok"],
+        true
+    );
+    release.send(()).unwrap();
+    wait_until("SQLite public role stop", || {
+        let view = events(&app, &stopped);
+        (view["status"] == "aborted").then_some(())
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let interrupted = start(&app, "Interrupted SQL draft");
+    assert!(wait
+        .recv_timeout(WATCHDOG)
+        .unwrap()
+        .ends_with("Interrupted SQL draft"));
+    assert_eq!(events(&app, &interrupted)["status"], "running");
+    child.sigkill_and_reap();
+    release.send(()).unwrap();
+    drop(app);
+    client.close();
+    drop(sidecar);
+    let sidecar = SqlSidecar::start(&root, &storage);
+    let child = launch("sqlite-orchestration-replacement", "replacement.stderr");
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    let recovered = wait_until(
+        "SQLite public interrupted role settles after restart",
+        || {
+            let view = events(&app, &interrupted);
+            (view["status"] == "error").then_some(view)
+        },
+    );
+    assert_eq!(
+        recovered["run"]["error"],
+        "The worker stopped after entering the model invocation."
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     drop(app);
     child.terminate_and_expect_clean_exit();
     drop(sidecar);
+    drop(provider);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -4426,7 +4738,10 @@ fn exercise_fenced_project_consultation(
     put_binding: impl FnOnce(Value),
 ) -> Value {
     let project = "/project";
-    let mut conversations = vec!["lead", "consult", "rejected", "revoked"];
+    let mut conversations = vec![
+        "lead", "consult", "rejected", "revoked", "dependent", "after-review-changed",
+        "after-withdrawal", "queued-before-withdrawal",
+    ];
     if sql_backend.is_some() {
         conversations.extend(["busy", "unsupported", "undersized"]);
     }
@@ -4659,6 +4974,152 @@ fn exercise_fenced_project_consultation(
         "conversation_id":"consult","turn_id":settled["value"]["execution"]["turnId"],"user_id":OWNER_ID,
     }).as_object(), None, None).unwrap();
     assert_eq!(stored_turn["projection"]["content"], "Bounded answer");
+    let revision = tofu_contracts::project_dispatch::result_revision(&stored_turn).unwrap();
+    let dependency = json!({"assignmentId":"consult","grantRevision":2,"resultRevision":revision});
+    let dependency_grant = |id| {
+        let mut request = request(id);
+        request["dependencies"] = json!([dependency]);
+        assignment(id, request)
+    };
+    client.command("project.dispatch.commit", json!({
+        "user_id":OWNER_ID,"project_path":project,"expected_revision":1,"head":{},
+        "changes":[dependency_grant("dependent"),dependency_grant("after-review-changed")]
+    }).as_object(), Some("dependent-grants"), None).unwrap();
+    let birth = |id: &str, nonce: &str| {
+        client.command("turn.create_pair", json!({
+            "user_id":OWNER_ID,"conversation_id":id,"dispatch_mode":"project_dispatch_birth_v1",
+            "command_id":format!("project-dispatch:{id}"),"expected_conversation_revision":0,
+            "project_birth":{"project_path":project,"assignment_id":id,"assignment_version":1,"tenant":null}
+        }).as_object(), Some(nonce), None)
+    };
+    let enqueue = |id: &str, attempt: &Value, nonce: &str| {
+        client.command("turn.attempt.dispatch_worker", json!({
+            "user_id":OWNER_ID,"attempt_id":attempt,"project_assignment":id,
+            "principal":{"kind":"user","subject_id":OWNER_ID.to_string(),"owner_user_id":OWNER_ID,
+                "tenant_id":null,"scopes":[]}
+        }).as_object(), Some(nonce), None)
+    };
+    if let Some(http) = &http {
+        let pending = http.dispatch(SQL_PROJECT_TOKEN, project, "assignments", "dependent", 200);
+        assert_eq!(pending["data"]["dispatch"], "deferred", "{pending}");
+        assert_eq!(pending["data"]["dependencyStates"][0]["status"], "waiting_review");
+    }
+    assert!(birth("dependent", "dependent-before-review").is_err());
+    assert!(read_assignment(&client, "dependent")["value"]["execution"].is_null());
+
+    let review = |id, decision, revision, nonce| {
+        let current = read_assignment(&client, id);
+        let mut row = current["value"].clone();
+        row["review"] = json!({"decision":decision,"note":"","resultRevision":revision});
+        client.command("project.dispatch.commit", json!({
+            "user_id":OWNER_ID,"project_path":project,"changes":[{
+                "collection":"assignments","id":id,"expected_version":current["version"],"value":row
+            }]
+        }).as_object(), Some(nonce), None).unwrap();
+    };
+    if let Some(http) = &http {
+        let review_request = json!({
+            "projectPath":project,"assignmentId":"consult","expectedRevision":2,
+            "decision":"accept","note":"","resultRevision":revision,
+        });
+        let endpoint = "/api/v4/project/coordination/assignments/review";
+        let mut stale = review_request.clone();
+        stale["resultRevision"] = json!(revision + 1);
+        http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(stale), 409);
+        let accepted = http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(review_request.clone()), 200);
+        assert_eq!(accepted["data"]["review"]["decision"], "accept");
+        let version = read_assignment(&client, "consult")["version"].clone();
+        http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(review_request), 200);
+        assert_eq!(read_assignment(&client, "consult")["version"], version);
+    } else {
+        review("consult", "accept", revision, "review-prerequisite");
+    }
+    let dependent_attempt = if let Some(http) = &http {
+        let accepted = http.dispatch(SQL_PROJECT_TOKEN, project, "assignments", "dependent", 200);
+        assert_eq!(accepted["data"]["dispatch"], "accepted", "{accepted}");
+        assert_eq!(accepted["data"]["dependencyStates"][0]["status"], "ready");
+        accepted["data"]["execution"]["attemptId"].clone()
+    } else {
+        let accepted = birth("dependent", "birth-reviewed-dependent").unwrap();
+        let attempt = accepted["projectExecution"]["attemptId"].clone();
+        enqueue("dependent", &attempt, "enqueue-reviewed-dependent").unwrap();
+        attempt
+    };
+    let dependent_task = format!("conversation-attempt:{}", dependent_attempt.as_str().unwrap());
+    let completed = wait_until("reviewed dependency enters the resident", || {
+        let job = read_worker_job(&client, &dependent_task);
+        matches!(job["status"].as_str(), Some("cancelled" | "failed" | "succeeded")).then_some(job)
+    });
+    assert_eq!(completed["status"], "succeeded", "{completed}");
+    assert_eq!(calls.lock().unwrap().iter().filter(|prompt| *prompt == "dependent").count(), 1);
+
+    let staged = birth("after-review-changed", "birth-before-review-changes").unwrap();
+    let attempt = &staged["projectExecution"]["attemptId"];
+    review("consult", "rework", revision, "request-prerequisite-rework");
+    enqueue("after-review-changed", attempt, "enqueue-after-rework").unwrap();
+    let task = format!("conversation-attempt:{}", attempt.as_str().unwrap());
+    let completed = wait_until("born worker retains its prerequisite", || {
+        let job = read_worker_job(&client, &task);
+        matches!(job["status"].as_str(), Some("failed" | "cancelled" | "succeeded")).then_some(job)
+    });
+    assert_eq!(completed["status"], "succeeded", "{completed}");
+    child.terminate_and_expect_clean_exit();
+
+    let dependent = read_assignment(&client, "dependent");
+    let dependent_turn = client.query("turn.get", json!({
+        "user_id":OWNER_ID,"conversation_id":"dependent","turn_id":dependent["value"]["execution"]["turnId"],
+    }).as_object(), None, None).unwrap();
+    let dependent_revision = tofu_contracts::project_dispatch::result_revision(&dependent_turn).unwrap();
+    review("dependent", "accept", dependent_revision, "review-dependent");
+    let child_grant = |id| {
+        let mut request = request(id);
+        request["dependencies"] = json!([{
+            "assignmentId":"dependent","grantRevision":2,"resultRevision":dependent_revision,
+        }]);
+        assignment(id, request)
+    };
+    client.command("project.dispatch.commit", json!({
+        "user_id":OWNER_ID,"project_path":project,"expected_revision":2,"head":{},
+        "changes":[child_grant("after-withdrawal"),child_grant("queued-before-withdrawal")]
+    }).as_object(), Some("transitive-dependency-grants"), None).unwrap();
+    assert!(birth("after-withdrawal", "transitive-review-still-pending").is_err());
+    review("consult", "accept", revision, "restore-prerequisite-review");
+    let to_queue = birth("after-withdrawal", "birth-before-withdrawal").unwrap();
+    let queued = birth("queued-before-withdrawal", "birth-queued-before-withdrawal").unwrap();
+    let queued_attempt = &queued["projectExecution"]["attemptId"];
+    enqueue("queued-before-withdrawal", queued_attempt, "enqueue-before-withdrawal").unwrap();
+    if let Some(http) = &http {
+        let endpoint = "/api/v4/project/coordination/assignments/revoke";
+        let request = json!({"projectPath":project,"assignmentId":"consult","expectedRevision":2});
+        http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(request.clone()), 200);
+        let revoked = read_assignment(&client, "consult");
+        assert_eq!(revoked["value"]["grant"]["revoked"], true);
+        assert_eq!(revoked["value"]["grant"]["revision"], 3);
+        http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(request), 200);
+        assert_eq!(revoked["version"], read_assignment(&client, "consult")["version"]);
+    } else {
+        let current = read_assignment(&client, "consult");
+        let mut withdrawn = current["value"].clone();
+        withdrawn["grant"]["revoked"] = json!(true);
+        client.command("project.dispatch.commit", json!({
+            "user_id":OWNER_ID,"project_path":project,"changes":[{
+                "collection":"assignments","id":"consult","expected_version":current["version"],"value":withdrawn
+            }]
+        }).as_object(), Some("withdraw-review-prerequisite"), None).unwrap();
+    }
+    assert!(enqueue("after-withdrawal", &to_queue["projectExecution"]["attemptId"], "enqueue-after-withdrawal").is_err());
+    let child = ResidentChild::spawn(
+        storage_cfg, &root.join("data"), &root.join("control.json"), provider_override,
+        "worker-review-withdrawn", root.join("withdrawn-engine.stderr"),
+    );
+    let task = format!("conversation-attempt:{}", queued_attempt.as_str().unwrap());
+    let terminal = wait_until("withdrawn transitive prerequisite fences paid entry", || {
+        let job = read_worker_job(&client, &task);
+        matches!(job["status"].as_str(), Some("failed" | "cancelled" | "succeeded")).then_some(job)
+    });
+    assert_ne!(terminal["status"], "succeeded", "{terminal}");
+    assert!(read_assignment(&client, "queued-before-withdrawal")["value"]["modelAttempts"].as_array().unwrap().is_empty());
+    assert!(!calls.lock().unwrap().iter().any(|prompt| prompt == "queued-before-withdrawal"));
     child.terminate_and_expect_clean_exit();
     drop(provider);
     settled["value"]["execution"].clone()

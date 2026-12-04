@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -36,7 +36,7 @@ fn role_admission_rolls_back_with_final_enqueue_and_replays_after_reopen() {
             Some(command_id),
             &|session| (spec.handler)(session, body.as_object().unwrap()),
             deadline(),
-            spec.receipt_required,
+            spec.requires_receipt(body.as_object().unwrap()),
             spec.transaction_timeout_s,
         )
     };
@@ -84,7 +84,7 @@ fn role_admission_rolls_back_with_final_enqueue_and_replays_after_reopen() {
     execute("CREATE TRIGGER fail_role_enqueue BEFORE INSERT ON storage_worker_jobs WHEN NEW.task_kind='orchestration-text-role' BEGIN SELECT RAISE(ABORT, 'injected role enqueue failure'); END");
     assert!(create(&backend).is_err());
     assert_eq!(counts(&backend), json!([0, 0, 0, 0]));
-    assert_eq!(query(&backend, "event.list", json!({"task_id":task,"after_sequence":0,"limit":5})), json!([]));
+    assert_eq!(query(&backend, "event.list", json!({"task_id":task,"user_id":11,"after_sequence":0,"limit":5})), json!([]));
     execute("DROP TRIGGER fail_role_enqueue");
     let mut invalid = payload.clone();
     invalid["native_text_role"]["definition"]["nodes"][1]["params"]["tools"] = json!(["write_file"]);
@@ -118,7 +118,7 @@ fn role_admission_rolls_back_with_final_enqueue_and_replays_after_reopen() {
     );
     let doc = query(&backend, "orchestration.run.get", json!({"run_id":run_id,"user_id":11}));
     assert_eq!(doc["status"], "pending");
-    let replay = query(&backend, "event.list", json!({"task_id":task,"after_sequence":0,"limit":5}));
+    let replay = query(&backend, "event.list", json!({"task_id":task,"user_id":11,"after_sequence":0,"limit":5}));
     assert_eq!(replay.as_array().unwrap().len(), 1);
     assert_eq!(replay[0]["event"]["type"], "start");
     let checkpoint =
@@ -158,5 +158,113 @@ fn role_admission_rolls_back_with_final_enqueue_and_replays_after_reopen() {
     )
     .is_err());
     assert_eq!(counts(&backend), json!([1, 2, 1, 1]));
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let claim = |backend: &Backend, worker| {
+        command(backend, "worker_job.claim_next", worker, &json!({
+        "user_id":11,"worker_id":worker,"task_kinds":["orchestration-text-role"],"now_ms":now(),"lease_ms":60_000,
+    })).unwrap()
+    };
+    let claimed = claim(&backend, "old-role-worker");
+    assert_eq!(claimed["taskId"], task);
+    let stale = json!({"worker_id":"old-role-worker","fencing_token":claimed["fencingToken"]});
+    let entry = |backend: &Backend, receipt, proof: &Value| {
+        command(
+            backend,
+            "orchestration.run.update_status",
+            receipt,
+            &json!({
+                "run_id":run_id,"user_id":11,"status":"running",
+                "native_text_role_entry":{"task_id":task,"worker_claim":proof,"events":[
+                    {"type":"flow_start","name":"Summary"},
+                    {"type":"step_start","node_id":"summarize"},
+                ]},
+            }),
+        )
+    };
+    assert_eq!(entry(&backend, "enter-accepted-role", &stale).unwrap()["entered"], true);
+    assert_eq!(entry(&backend, "enter-accepted-role", &stale).unwrap()["entered"], true);
+    backend.close();
+
+    let backend = Backend::start(config()).unwrap();
+    let replacement = claim(&backend, "replacement-role-worker");
+    assert_eq!(replacement["taskId"], task);
+    let active = json!({"worker_id":"replacement-role-worker","fencing_token":replacement["fencingToken"]});
+    assert!(entry(&backend, "old-lease-after-reopen", &stale).is_err());
+    assert_eq!(entry(&backend, "replacement-role-entry", &active).unwrap()["entered"], false);
+    let record = query(&backend, "record.get", json!({"namespace":"task_results","key":task,"user_id":11}));
+    let mut terminal = record["value"].clone();
+    terminal["status"] = json!("error");
+    terminal["content"] = json!("");
+    terminal["error"] = json!("Worker stopped after entry");
+    terminal["completed_at"] = json!(now());
+    let checkpoint = |backend: &Backend, receipt, proof: &Value| {
+        command(
+            backend,
+            "task_results.checkpoint",
+            receipt,
+            &json!({
+                "key":task,"user_id":11,"guard_contract":"tofu.task-results.checkpoint.guard/v1",
+                "expected_version":1,"worker_claim":proof,"_nativeRoleCheckpoint":true,"value":terminal,
+                "headless_event":{"taskId":task,"seq":2,"type":"error","content":""},
+            }),
+        )
+    };
+    assert!(checkpoint(&backend, "retired-role-checkpoint", &stale).is_err());
+    let saved = checkpoint(&backend, "saved-role-terminal", &active).unwrap();
+    assert_eq!(saved["version"], 2);
+    assert_eq!(checkpoint(&backend, "saved-role-terminal", &active).unwrap(), saved);
+    let finish = |backend: &Backend, receipt, proof: &Value, version| {
+        command(
+            backend,
+            "orchestration.run.update_status",
+            receipt,
+            &json!({
+                "run_id":run_id,"user_id":11,"status":"error","final":"",
+                "native_text_role_finish":{
+                    "task_id":task,"worker_claim":proof,"checkpoint_version":version,"events":[
+                        {"type":"step_complete","node_id":"summarize","output":""},
+                        {"type":"flow_complete","lifecycle_status":"error","ok":false},
+                    ],
+                },
+            }),
+        )
+    };
+    assert!(finish(&backend, "old-role-finish", &stale, 2).is_err());
+    assert!(finish(&backend, "unsaved-role-checkpoint", &active, 1).is_err());
+    backend.command(
+        "test.fail_role_finish", "", None,
+        &|session| {
+            session.execute(
+                "CREATE TRIGGER fail_role_flow_complete BEFORE INSERT ON orchestration_run_events WHEN NEW.type='flow_complete' BEGIN SELECT RAISE(ABORT, 'injected role flow completion failure'); END",
+                &[],
+            )?;
+            Ok(Value::Null)
+        }, deadline(), false, None,
+    ).unwrap();
+    assert!(finish(&backend, "finish-accepted-role", &active, 2).is_err());
+    assert_eq!(counts(&backend), json!([1, 4, 1, 1]));
+    let run = query(&backend, "orchestration.run.get", json!({"run_id":run_id,"user_id":11}));
+    assert_eq!(run["status"], "running");
+    backend
+        .command(
+            "test.allow_role_finish",
+            "",
+            None,
+            &|session| {
+                session.execute("DROP TRIGGER fail_role_flow_complete", &[])?;
+                Ok(Value::Null)
+            },
+            deadline(),
+            false,
+            None,
+        )
+        .unwrap();
+    let finished = finish(&backend, "finish-accepted-role", &active, 2).unwrap();
+    assert_eq!(finished["settled"], true);
+    assert_eq!(finish(&backend, "finish-accepted-role", &active, 2).unwrap(), finished);
+    assert_eq!(counts(&backend), json!([1, 6, 1, 1]));
+    let run = query(&backend, "orchestration.run.get", json!({"run_id":run_id,"user_id":11}));
+    assert_eq!(run["status"], "error");
+    assert_eq!(run["error"], "Worker stopped after entry");
     backend.close();
 }

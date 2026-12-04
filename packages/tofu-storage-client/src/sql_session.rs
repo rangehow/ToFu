@@ -16,6 +16,9 @@ use crate::session::{
 };
 use crate::{Cancellation, StorageError, StorageResult};
 
+const COMPACTION_RESPONSE_NAMESPACE: &str = "conversation.manual_compaction.response.v1";
+const COMPACTION_REQUEST_PREFIX: &str = "manual-compact-";
+
 fn wire_contract() -> &'static (String, usize) {
     static CONTRACT: OnceLock<(String, usize)> = OnceLock::new();
     CONTRACT.get_or_init(|| {
@@ -85,7 +88,9 @@ impl SessionConnector for SqlConnector {
             worker_owner_scope: false,
             turn_event_owner_scope: false,
             consultation_dispatch: false,
+            manual_compaction: false,
             orchestration_role_admission: false,
+            orchestration_role_execution: false,
         };
         session.set_timeout(timeout)?;
         let _binding = cancellation
@@ -119,9 +124,13 @@ impl SessionConnector for SqlConnector {
         session.consultation_dispatch = self.backend == "sqlite"
             && session.turn_event_owner_scope
             && health["ownerScopedProjectConsultationDispatch"] == 1;
+        session.manual_compaction =
+            self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
         session.orchestration_role_admission = self.backend == "sqlite"
             && session.worker_owner_scope
             && health["ownerScopedOrchestrationRoleAdmission"] == 1;
+        session.orchestration_role_execution = session.orchestration_role_admission
+            && health["ownerScopedOrchestrationRoleExecution"] == 1;
         Ok(Box::new(session))
     }
 }
@@ -134,7 +143,9 @@ struct SqlSession {
     worker_owner_scope: bool,
     turn_event_owner_scope: bool,
     consultation_dispatch: bool,
+    manual_compaction: bool,
     orchestration_role_admission: bool,
+    orchestration_role_execution: bool,
 }
 
 fn refusal(code: &str, message: &'static str) -> WireResponse {
@@ -152,8 +163,17 @@ fn supported_kind(
     operation: &str,
     worker_owner_scope: bool,
     turn_event_owner_scope: bool,
+    manual_compaction: bool,
 ) -> Option<&'static str> {
     match operation {
+        "tenant.user.get" | "billing.wallet.get" | "billing.ledger.find" if manual_compaction => {
+            Some("query")
+        }
+        "billing.wallet.apply" | "billing.wallet.settle" | "record.put" | "turn.compact"
+            if manual_compaction =>
+        {
+            Some("command")
+        }
         "turn.event.record" | "turn.event.record_batch" if turn_event_owner_scope => {
             Some("command")
         }
@@ -178,6 +198,8 @@ fn supported_kind(
         "system.schema_version"
         | "credential.exists"
         | "credential.validate"
+        | "knowledge.document.find_digest"
+        | "knowledge.document.metadata"
         | "conversation.count"
         | "conversation.get"
         | "conversation.list"
@@ -193,6 +215,8 @@ fn supported_kind(
         | "project.dispatch.projects"
         | "record.get" => Some("query"),
         "conversation.create"
+        | "knowledge.document.create"
+        | "knowledge.document.delete"
         | "credential.touch"
         | "compaction_archive.create"
         | "compaction_archive.update_summary"
@@ -269,10 +293,35 @@ impl SessionTransport for SqlSession {
         let role_admission = self.orchestration_role_admission
             && operation == "orchestration.run.create"
             && payload.contains_key("native_text_role");
+        let role_key = |field: &str| {
+            payload.get(field).and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("orchestration-role:"))
+        };
+        let role_record = operation == "record.get"
+            && payload.get("namespace").and_then(Value::as_str) == Some("task_results")
+            && role_key("key");
+        let role_operation = self.orchestration_role_execution.then(|| match operation {
+            "orchestration.run.get" | "orchestration.run.list" | "orchestration.event.page" => Some("query"),
+            "record.get" if role_record => Some("query"),
+            "task_results.replay_get" if role_key("key") => Some("query"),
+            "event.bounds" | "event.list" if role_key("task_id") => Some("query"),
+            "orchestration.run.update_status" if payload.contains_key("native_text_role_entry")
+                || payload.contains_key("native_text_role_finish") => Some("command"),
+            "orchestration.event.project" if payload.contains_key("native_text_role_progress") => Some("command"),
+            "task_results.checkpoint" if role_key("key") => Some("command"),
+            _ => None,
+        }).flatten();
         let kind = if role_admission {
             Some("command")
+        } else if role_operation.is_some() {
+            role_operation
         } else {
-            supported_kind(operation, self.worker_owner_scope, self.turn_event_owner_scope)
+            supported_kind(
+                operation,
+                self.worker_owner_scope,
+                self.turn_event_owner_scope,
+                self.manual_compaction,
+            )
         };
         let Some(kind) = kind else {
             return Ok(refusal(
@@ -280,17 +329,65 @@ impl SessionTransport for SqlSession {
                 "SQL Sidecar operation has no verified owner-scoped transport",
             ));
         };
-        if matches!(kind, "query" | "command") && (kind == "command") != command_id.is_some() {
+        let role_progress = role_operation.is_some() && operation == "orchestration.event.project";
+        if !role_progress && matches!(kind, "query" | "command") && (kind == "command") != command_id.is_some() {
             return Ok(refusal(
                 "database_protocol_error",
                 "SQL Sidecar operation kind mismatch",
             ));
         }
-        if ["user_id", "owner_user_id"].iter().any(|field| {
+        let wallet = matches!(
+            operation,
+            "tenant.user.get"
+                | "billing.wallet.get"
+                | "billing.ledger.find"
+                | "billing.wallet.apply"
+                | "billing.wallet.settle"
+        );
+        let manual_record = matches!(operation, "record.get" | "record.put")
+            && payload.get("namespace").and_then(Value::as_str)
+                == Some(COMPACTION_RESPONSE_NAMESPACE);
+        let record_digest = if manual_record {
             payload
-                .get(*field)
-                .is_some_and(|id| id.as_u64() != Some(self.owner))
-        }) || (operation == "record.get" && !owner_keyed_record(self.owner, payload))
+                .get("key")
+                .and_then(Value::as_str)
+                .and_then(|key| key.strip_prefix(COMPACTION_REQUEST_PREFIX))
+                .filter(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+        } else {
+            None
+        };
+        if (manual_record && !self.manual_compaction)
+            || (operation == "record.put" && !manual_record)
+            || (operation == "turn.compact"
+                && !payload.get("manual_archive").is_some_and(Value::is_object))
+        {
+            return Ok(refusal(
+                "database_unsupported",
+                "SQL Sidecar operation has no verified owner-scoped transport",
+            ));
+        }
+        if payload
+            .get("owner_user_id")
+            .is_some_and(|id| id.as_u64() != Some(self.owner))
+            || (!wallet
+                && payload
+                    .get("user_id")
+                    .is_some_and(|id| id.as_u64() != Some(self.owner)))
+            || (wallet
+                && !payload
+                    .get("user_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty()))
+            || (manual_record && record_digest.is_none())
+            || (operation == "record.get"
+                && !manual_record
+                && !(role_record && role_operation.is_some())
+                && !owner_keyed_record(self.owner, payload))
         {
             return Ok(refusal(
                 "database_forbidden",
@@ -298,7 +395,7 @@ impl SessionTransport for SqlSession {
             ));
         }
         let model_routing = matches!(operation, "model_routing.get" | "model_routing.secret.get");
-        if (model_routing || role_admission)
+        if (model_routing || role_admission || role_operation.is_some())
             && payload.get("tenant_id").is_some_and(|tenant| tenant != "")
         {
             return Ok(refusal(
@@ -306,11 +403,21 @@ impl SessionTransport for SqlSession {
                 if model_routing {
                     "SQL Sidecar model routing escaped the owner-only session"
                 } else {
-                    "SQL Sidecar orchestration admission escaped the owner-only session"
+                    "SQL Sidecar orchestration request escaped the owner-only session"
                 },
             ));
         }
         let mut body = payload.clone();
+        if role_operation.is_some() && operation == "task_results.checkpoint" {
+            body.insert("_nativeRoleCheckpoint".into(), Value::Bool(true));
+        }
+        if wallet || manual_record || operation == "turn.compact" {
+            body.insert("_nativeManualCompaction".into(), Value::Bool(true));
+            body.insert("owner_user_id".into(), json!(self.owner));
+        }
+        if let Some(digest) = record_digest {
+            body.insert("key".into(), json!(format!("{}:{digest}", self.owner)));
+        }
         if matches!(operation, "turn.event.record" | "turn.event.record_batch") {
             body.insert("_nativeOwnerScope".into(), Value::Bool(true));
         }
@@ -321,10 +428,12 @@ impl SessionTransport for SqlSession {
         if model_routing || matches!(operation, "credential.exists" | "credential.touch") {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
-        if !matches!(
-            operation,
-            "system.health" | "system.metrics" | "system.schema_version"
-        ) {
+        if !wallet
+            && !matches!(
+                operation,
+                "system.health" | "system.metrics" | "system.schema_version"
+            )
+        {
             body.insert("user_id".into(), json!(self.owner));
         }
         // The legacy receipt table is shared across owners. Scope new receipt
@@ -380,9 +489,13 @@ impl SessionTransport for SqlSession {
                             if self.consultation_dispatch
                                 && schema.get("projectConsultationDispatch") == Some(&json!(1))
                             {
-                                schema.insert("projectConsultationOwnerOnly".into(), Value::Bool(true));
+                                schema.insert(
+                                    "projectConsultationOwnerOnly".into(),
+                                    Value::Bool(true),
+                                );
                             } else {
                                 schema.remove("projectConsultationDispatch");
+                                schema.remove("projectConsultationTextDependencies");
                             }
                         }
                     }
@@ -518,24 +631,44 @@ mod tests {
 
     #[test]
     fn older_sql_sidecars_do_not_receive_owner_dependent_claims() {
-        assert_eq!(supported_kind("worker_job.claim_next", false, false), None);
         assert_eq!(
-            supported_kind("worker_job.claim_horizon", false, false),
+            supported_kind("billing.wallet.settle", true, true, false),
             None
         );
-        assert_eq!(supported_kind("worker_job.complete", false, false), None);
-        assert_eq!(supported_kind("turn.attempt.start", false, false), None);
-        assert_eq!(supported_kind("turn.event.record", true, false), None);
         assert_eq!(
-            supported_kind("turn.event.record_batch", true, true),
+            supported_kind("billing.wallet.settle", true, true, true),
             Some("command")
         );
         assert_eq!(
-            supported_kind("worker_job.claim_next", true, false),
+            supported_kind("worker_job.claim_next", false, false, false),
+            None
+        );
+        assert_eq!(
+            supported_kind("worker_job.claim_horizon", false, false, false),
+            None
+        );
+        assert_eq!(
+            supported_kind("worker_job.complete", false, false, false),
+            None
+        );
+        assert_eq!(
+            supported_kind("turn.attempt.start", false, false, false),
+            None
+        );
+        assert_eq!(
+            supported_kind("turn.event.record", true, false, false),
+            None
+        );
+        assert_eq!(
+            supported_kind("turn.event.record_batch", true, true, false),
             Some("command")
         );
         assert_eq!(
-            supported_kind("worker_job.get", false, false),
+            supported_kind("worker_job.claim_next", true, false, false),
+            Some("command")
+        );
+        assert_eq!(
+            supported_kind("worker_job.get", false, false, false),
             Some("query")
         );
     }

@@ -109,7 +109,7 @@ fn attended_sql_regenerate_rolls_back_the_attempt_if_worker_queueing_fails() {
     })).unwrap();
     let original = invoke(&backend, "turn.append_settled", "input", json!({
         "conversation_id":conversation,"user_id":11,"command_id":"input","turn_id":"input",
-        "actor":"human","kind":"input","projection":{"content":"Original text","timestamp":123,
+        "actor":"human","kind":"input","projection":{"content":"Original text","replyQuotes":["Original quote"],"convRefs":[{"id":"example-source","title":"Example"}],"timestamp":123,
             "originalContent":"old translated source","translatedContent":"old translation"},
     })).unwrap();
     let source = invoke(&backend, "turn.append_settled", "reply", json!({
@@ -130,7 +130,7 @@ fn attended_sql_regenerate_rolls_back_the_attempt_if_worker_queueing_fails() {
         "expected_conversation_revision":source["conversationRevision"],
         "expected_projection_revision":source["turn"]["projectionRevision"],
         "expected_input_projection_revision":original["turn"]["projectionRevision"],
-        "input_update":{"content":"Edited text","contextSnapshot":{"snapshot":{"model":"fixture"}}},
+        "input_update":{"content":"Edited text","replyQuotes":["Corrected quote"],"convRefs":[],"contextSnapshot":{"snapshot":{"model":"fixture"}}},
         "operation":"regenerate","dispatch_mode":"conversation_executor",
         "target_actor":"assistant","target_kind":"reply","dispatch_principal":principal,
         "config":{"model":"fixture","_dispatchRequestStartedAtMs":cutoff + 1,
@@ -170,6 +170,8 @@ fn attended_sql_regenerate_rolls_back_the_attempt_if_worker_queueing_fails() {
     let edited = &accepted["submittedTurn"];
     assert_eq!(edited["turnId"], "input");
     assert_eq!(edited["projection"]["content"], "Edited text");
+    assert_eq!(edited["projection"]["replyQuotes"], json!(["Corrected quote"]));
+    assert_eq!(edited["projection"]["convRefs"], json!([]));
     assert_eq!(edited["projection"]["segments"][0]["text"], "Edited text");
     assert_eq!(edited["projection"]["timestamp"], 123);
     assert_eq!(edited["projection"]["contextSnapshot"]["snapshot"]["model"], "fixture");
@@ -518,6 +520,17 @@ fn timer_delivery_is_atomic_and_preserves_the_live_turn() {
 
 #[test]
 fn attended_sql_continue_pins_the_source_checkpoint_and_rolls_back_dispatch_failure() {
+    verify_attended_sql_resume("continue");
+}
+
+#[test]
+fn attended_sql_checkpoint_resume_rewinds_atomically_with_worker_dispatch() {
+    verify_attended_sql_resume("checkpoint_resume");
+}
+
+fn verify_attended_sql_resume(operation: &str) {
+    let rewind = operation == "checkpoint_resume";
+    let draft = "Abandoned draft";
     let directory = tempfile::tempdir().unwrap();
     let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
@@ -547,9 +560,11 @@ fn attended_sql_continue_pins_the_source_checkpoint_and_rolls_back_dispatch_fail
     invoke(&backend, "turn.event.record", "retire-source", json!({
         "user_id":11,"attempt_id":attempt,"task_id":task,"worker_claim":claim,
         "event_type":"terminal_settlement","terminal":true,"status":"interrupted",
-        "projection":{"content":"","usage":{"rounds":1,"inputTokens":90}},
+        "projection":{"content":if rewind { draft } else { "" },
+            "toolRounds":[{"toolCallId":"retained","toolName":"read_file",
+                "toolContent":"saved","status":"completed"}],"usage":{"rounds":1,"inputTokens":90}},
         "settlement":{"outcome":"interrupted","cause":"server_restart",
-            "resumeOptions":[{"operation":"continue","anchor":{}}]},
+            "resumeOptions":[{"operation":operation,"anchor":{}}]},
     })).unwrap();
     let tail = invoke(&backend, "turn.append_settled", "preserved-tail", json!({
         "user_id":11,"conversation_id":conversation,"command_id":"tail","turn_id":"tail",
@@ -564,7 +579,7 @@ fn attended_sql_continue_pins_the_source_checkpoint_and_rolls_back_dispatch_fail
     let payload = json!({
         "user_id":11,"conversation_id":conversation,"turn_id":turn,"command_id":"browser-continue",
         "expected_conversation_revision":tail["conversationRevision"],
-        "expected_projection_revision":before["projectionRevision"],"operation":"continue",
+        "expected_projection_revision":before["projectionRevision"],"operation":operation,
         "dispatch_mode":"conversation_executor","dispatch_principal":principal,"config":config,
         "resume_anchor":{},
     });
@@ -579,7 +594,7 @@ fn attended_sql_continue_pins_the_source_checkpoint_and_rolls_back_dispatch_fail
     invoke(&backend, "compaction_archive.update_summary", "archive-complete", json!({
         "user_id":11,"archive_id":archive,"archive_scope":"","summary":"","tokens_after":0,"msgs_after":1,
         "receipt":{"status":"completed","implementation":"suspended_working_context","trigger":"checkpoint",
-            "attemptId":attempt,"turnId":turn,"resumeWitness":{"version":1,"turnId":turn}},
+            "attemptId":attempt,"turnId":turn,"resumeWitness":{"version":1,"turnId":turn,"toolRoundCount":1}},
         "post_messages":[{"role":"user","content":"Keep the original question"}],
     })).unwrap();
     let mut foreign = payload.clone();
@@ -597,8 +612,15 @@ fn attended_sql_continue_pins_the_source_checkpoint_and_rolls_back_dispatch_fail
     assert_eq!(read("tail"), tail["turn"]);
     fixture("DROP TRIGGER reject_continue_enqueue");
     let accepted = resume("accepted").unwrap();
-    assert_eq!(accepted["attempt"]["operation"], "continue");
+    assert_eq!(accepted["attempt"]["operation"], operation);
     assert_eq!(accepted["deletedTurnIds"], json!([]));
+    if rewind {
+        assert_eq!(accepted["attempt"]["resumeAnchor"]["keptToolRounds"], 1);
+        assert_eq!(accepted["turn"]["projection"]["content"], "");
+        assert_eq!(accepted["turn"]["projection"]["rolledBack"][0]["content"], draft);
+        assert_eq!(accepted["turn"]["projection"]["usage"]["inputTokens"], 90);
+        assert_eq!(accepted["turn"]["projection"]["toolRounds"][0]["toolCallId"], "retained");
+    }
     assert_eq!(resume("replay").unwrap()["attempt"], accepted["attempt"]);
     let execution = backend.query(|session| {
         (registry()["turn.attempt.get"].handler)(session, json!({
@@ -608,5 +630,58 @@ fn attended_sql_continue_pins_the_source_checkpoint_and_rolls_back_dispatch_fail
     assert_eq!(execution["config"]["_resumeSource"]["attemptId"], *attempt);
     assert_eq!(execution["config"]["_checkpointArchiveId"], archive);
     assert_eq!(read("tail"), tail["turn"]);
+    backend.close();
+}
+
+#[test]
+fn scoped_sql_live_guidance_checks_the_attempt_and_projection_before_accepting() {
+    let directory = tempfile::tempdir().unwrap();
+    let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();
+    let conversation = "scoped-live-guidance";
+    let created = invoke(&backend, "turn.create_pair", "guidance-birth", json!({
+        "conversation_id":conversation,"user_id":11,"command_id":"guidance-birth",
+        "input_projection":{"content":"Ask one question"},"conversation_defaults":{"allowCreate":true},
+    })).unwrap();
+    let turn = &created["turn"]["turnId"];
+    let attempt = &created["attempt"]["attemptId"];
+    let task = "guidance-sql-task";
+    invoke(&backend, "turn.attempt.bind", "guidance-bind", json!({
+        "user_id":11,"attempt_id":attempt,"task_id":task,
+    })).unwrap();
+    let projection = json!({"content":"","toolRounds":[{
+        "toolCallId":"question-1","toolName":"ask_human","status":"awaiting_human",
+        "guidanceId":"fixture-guidance","guidanceQuestion":"Which target?","guidanceType":"free_text",
+    }]});
+    let publish = |id| invoke(&backend, "turn.event.record", id, json!({
+        "user_id":11,"attempt_id":attempt,"task_id":task,"status":"running",
+        "event_type":"tool_result","projection":projection,
+    }));
+    publish("guidance-question").unwrap();
+    let read = || backend.query(|session| {
+        (registry()["turn.get"].handler)(session, json!({
+            "user_id":11,"conversation_id":conversation,"turn_id":turn,
+        }).as_object().unwrap())
+    }, Instant::now() + Duration::from_secs(10)).unwrap();
+    let before = read();
+    let revision = before["projectionRevision"].as_u64().unwrap();
+    let request = |attempt: Value, revision: u64, text: &str| json!({
+        "user_id":11,"conversation_id":conversation,"turn_id":turn,"expected_projection_revision":revision,
+        "human_guidance_answer":{"guidanceId":"fixture-guidance","response":text,
+            "commandId":"answer-live","expectedAttemptId":attempt,"expectedProjectionRevision":revision},
+    });
+    let submit = |id, payload| invoke(&backend, "turn.projection.update", id, payload);
+    assert_eq!(submit("foreign-attempt", request(json!("different"), revision, "first"))
+        .unwrap_err().code, "turn_projection_stale");
+    assert_eq!(submit("stale-revision", request(attempt.clone(), revision - 1, "first"))
+        .unwrap_err().code, "turn_projection_stale");
+    assert_eq!(read(), before);
+    let accepted = submit("accepted", request(attempt.clone(), revision, " Keep the exact answer ")).unwrap();
+    assert_eq!(accepted["turn"]["currentAttemptId"], *attempt);
+    assert_eq!(accepted["turn"]["projection"]["toolRounds"][0]["guidanceAnswerAttemptId"], *attempt);
+    assert_eq!(submit("retry", request(attempt.clone(), revision, " Keep the exact answer ")).unwrap()["idempotentReplay"], true);
+    assert_eq!(submit("changed-answer", request(attempt.clone(), revision, "different")).unwrap_err().code, "database_conflict");
+    publish("delayed-worker-projection").unwrap();
+    assert_eq!(read()["projection"]["toolRounds"][0]["guidanceAnswerAttemptId"], *attempt);
+    assert_eq!(read()["projection"]["toolRounds"][0]["guidanceResponse"], " Keep the exact answer ");
     backend.close();
 }

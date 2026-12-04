@@ -11136,6 +11136,132 @@
       "handler": "get"
     },
     {
+      "method": "POST",
+      "path": "/api/v4/resources/changes",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Prepare an owner-scoped resource registration",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
+      "handler": "create"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/resources/changes/<change_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Review a resource change and its settlement status",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
+      "handler": "view"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/changes/<change_id>/confirm",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Confirm or reconcile a resource registration",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "requiredScopes": [
+        "admin"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
+      "handler": "confirm"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v4/resources/colab",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Remove the owner’s Colab authorization from Tofu",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "requiredScopes": [
+        "admin"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/colab.rs",
+      "handler": "serve"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/resources/colab",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List the owner’s Colab runtimes and available specifications",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "requiredScopes": [
+        "admin"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/colab.rs",
+      "handler": "serve"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/colab/oauth/authorize",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Begin Google authorization for Colab",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "requiredScopes": [
+        "admin"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/colab.rs",
+      "handler": "serve"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/resources/colab/oauth/callback",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Return from Google authorization for Colab",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "requiredScopes": [
+        "admin"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/colab.rs",
+      "handler": "serve"
+    },
+    {
       "method": "GET",
       "path": "/api/v4/router",
       "transport": "http",

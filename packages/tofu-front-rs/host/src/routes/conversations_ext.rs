@@ -30,8 +30,10 @@ const PENDING_RESUME_MAX_ITEMS: usize = 50;
 
 mod debug_messages;
 mod stop;
+mod live_guidance;
 mod turn_attempt;
 mod turn_submit;
+mod turn_references;
 
 enum ConvExtRoute {
     PendingResumeGet,
@@ -448,7 +450,17 @@ pub(crate) async fn handle(
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
             };
-            if matches!(parsed.get("operation").and_then(Value::as_str), Some("regenerate" | "continue")) {
+            if parsed.get("operation").and_then(Value::as_str) == Some("answer_guidance")
+                && parsed.get("guidanceId").is_some_and(|id| !id.is_null())
+            {
+                let Some(principal) = principal else {
+                    return Some(v4_unauthorized(method, path, request_id));
+                };
+                return Some(live_guidance::answer(
+                    routes, method, path, request_id, principal, owner, &conv_id, &turn_id, parsed,
+                ).await);
+            }
+            if matches!(parsed.get("operation").and_then(Value::as_str), Some("regenerate" | "continue" | "checkpoint_resume")) {
                 let Some(principal) = principal else {
                     return Some(v4_unauthorized(method, path, request_id));
                 };

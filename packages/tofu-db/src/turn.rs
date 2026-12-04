@@ -464,11 +464,30 @@ pub(crate) fn valid_resume_input_update(update: &Map<String, Value>) -> bool {
 }
 
 pub(crate) fn valid_attended_input_edit(update: &Map<String, Value>) -> bool {
-    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot"))
-        && update.get("content").and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty())
+    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs"))
+        && update.get("replyQuotes").is_none_or(valid_reply_quotes)
+        && update.get("convRefs").is_none_or(valid_conversation_references)
+        && update.get("content").and_then(Value::as_str).is_some_and(|text| {
+            !text.trim().is_empty() || update.get("convRefs").is_some_and(has_conversation_references)
+        })
         && update.get("contextSnapshot").is_none_or(|context| {
             valid_resume_input_update(&Map::from_iter([("contextSnapshot".into(), context.clone())]))
         })
+}
+
+fn valid_reply_quotes(value: &Value) -> bool {
+    value.as_array().is_some_and(|quotes| quotes.iter().all(Value::is_string))
+}
+
+fn valid_conversation_references(value: &Value) -> bool {
+    value.as_array().is_some_and(|refs| refs.iter().all(|reference| {
+        reference["id"].as_str().is_some_and(|id| !id.is_empty())
+            && reference["title"].is_string()
+    }))
+}
+
+fn has_conversation_references(value: &Value) -> bool {
+    value.as_array().is_some_and(|refs| !refs.is_empty())
 }
 
 fn apply_attended_input_edit(
@@ -487,6 +506,12 @@ fn apply_attended_input_edit(
                 "blockId": "turn-context", "snapshot": context["snapshot"],
             }));
         }
+    }
+    if let Some(quotes) = update.get("replyQuotes") {
+        projection.insert("replyQuotes".into(), quotes.clone());
+    }
+    if let Some(references) = update.get("convRefs") {
+        projection.insert("convRefs".into(), references.clone());
     }
     if !changed_text {
         return Ok(projection);
@@ -6408,10 +6433,21 @@ pub(crate) fn answer_guidance(
         "commandId",
         crate::generated_tofudb_ir::MAX_HUMAN_GUIDANCE_IDENTITY_CHARACTERS,
     )?;
+    let scope = match (answer.get("expectedAttemptId"), answer.get("expectedProjectionRevision")) {
+        (None, None) => None,
+        (Some(_), Some(revision)) => Some((
+            text("expectedAttemptId", 128)?,
+            revision.as_u64().ok_or_else(|| invalid_input("Invalid guidance projection revision"))?,
+        )),
+        _ => return Err(invalid_input("Guidance scope requires the Attempt and projection revision")),
+    };
     let encoded_turn = get(database, transaction, conversation_id, turn_id)?
         .ok_or_else(|| not_found("Human guidance not ready"))?;
     let turn: Value = serde_json::from_slice(&encoded_turn)
         .map_err(|_| invalid_data("Malformed guidance Turn"))?;
+    if scope.is_some_and(|(attempt, _)| turn["currentAttemptId"] != attempt) {
+        return Err(typed_conflict(TurnConflictKind::ProjectionStale));
+    }
     let mut projection = turn
         .get("projection")
         .and_then(Value::as_object)
@@ -6446,7 +6482,12 @@ pub(crate) fn answer_guidance(
         return Err(not_found("Human guidance not ready"));
     }
     if question.get("guidanceAnswerCommandId").is_some() {
-        if question.get("guidanceResponse").and_then(Value::as_str) != Some(response) {
+        if question.get("guidanceResponse").and_then(Value::as_str) != Some(response)
+            || scope.is_some_and(|(attempt, _)| {
+                question.get("guidanceAnswerAttemptId").and_then(Value::as_str) != Some(attempt)
+                    || question.get("guidanceAnswerCommandId").and_then(Value::as_str) != Some(command_id)
+            })
+        {
             return Err(conflict("Human guidance already answered differently"));
         }
         let revision =
@@ -6454,7 +6495,10 @@ pub(crate) fn answer_guidance(
         return encode_response(&json!({"turn": turn, "conversationRevision": revision,
                                       "idempotentReplay": true}));
     }
-    if !matches!(
+    if scope.is_some_and(|(_, revision)| turn["projectionRevision"] != revision) {
+        return Err(typed_conflict(TurnConflictKind::ProjectionStale));
+    }
+    if (scope.is_some() && turn["status"] != "running") || !matches!(
         turn.get("status").and_then(Value::as_str),
         Some("pending" | "running")
     ) || !matches!(
@@ -6483,6 +6527,9 @@ pub(crate) fn answer_guidance(
         }
     }
     complete_guidance_round(question, response, command_id);
+    if let Some((attempt, _)) = scope {
+        question.insert("guidanceAnswerAttemptId".into(), json!(attempt));
+    }
     let request = ProjectionUpdateRequest {
         preserve_activity: false,
         conversation_id: conversation_id.to_owned(),
@@ -6578,6 +6625,9 @@ fn preserve_guidance_answers(
                     .and_then(Value::as_str),
             ) {
                 complete_guidance_round(question, response, command_id);
+                if let Some(attempt) = receipt.get("guidanceAnswerAttemptId") {
+                    question.insert("guidanceAnswerAttemptId".into(), attempt.clone());
+                }
             }
             changed |= before != *question;
         } else {
@@ -13681,22 +13731,24 @@ fn attempt_resume_anchor(
     Ok(anchor)
 }
 
-fn attended_continue_checkpoint(
+fn attended_recovery_checkpoint(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     request: &AttemptCreateRequest,
     turn: &Value,
-    anchor: &Map<String, Value>,
+    anchor: &mut Map<String, Value>,
     source: Option<&Value>,
 ) -> io::Result<String> {
-    let unavailable = || conflict("The interrupted Turn has no eligible checkpoint for Continue");
+    let unavailable = || conflict("The interrupted Turn has no eligible checkpoint for the requested resume");
+    let rewind = request.operation == "checkpoint_resume";
+    let anchor_type = if rewind { "tool_checkpoint" } else { "replay_only" };
     let source = source.ok_or_else(unavailable)?;
     let source_id = source["attemptId"].as_str().ok_or_else(unavailable)?;
     let task_id = format!("conversation-attempt:{source_id}");
     if turn["status"] != "interrupted" || source["status"] != "interrupted"
         || source["taskId"] != task_id || source["operation"] != "generate"
-        || !(anchor.is_empty() || anchor.get("type") == Some(&json!("replay_only")))
-        || json_truthy(&turn["projection"]["content"])
+        || !(anchor.is_empty() || anchor.get("type").and_then(Value::as_str) == Some(anchor_type))
+        || json_truthy(&turn["projection"]["content"]) != rewind
         || turn["projection"]["usageComplete"] == false
         || json_truthy(&turn["settlement"]["error"]["unknownEffects"])
         || json_truthy(&turn["projection"]["error"]["unknownEffects"])
@@ -13734,6 +13786,31 @@ fn attended_continue_checkpoint(
         || !archive["msgsAfter"].as_u64().is_some_and(|count| count > 0)
     {
         return Err(unavailable());
+    }
+    if rewind {
+        let rounds = turn["projection"]["toolRounds"].as_array().ok_or_else(unavailable)?;
+        let count = rounds.len();
+        if count == 0 || receipt["resumeWitness"]["toolRoundCount"] != count
+            || rounds.iter().any(|round| {
+                !round["toolCallId"].as_str().is_some_and(|id| !id.is_empty())
+                    || !round["toolName"].as_str().is_some_and(|name| !name.is_empty())
+                    || !round["toolContent"].is_string()
+                    || !matches!(round["status"].as_str(), Some("done" | "completed" | "error"))
+            })
+        {
+            return Err(unavailable());
+        }
+        // An empty advertised legacy anchor did not carry the retained
+        // prefix. Fill it only from the owned archive and exact current rows.
+        let canonical = json!({
+            "type":"tool_checkpoint","keptToolRounds":count,"replayableToolRounds":count,
+            "retainedToolRoundPositions":(0..count).collect::<Vec<_>>(),
+            "content":"","thinking":"","segments":[],
+        });
+        if !anchor.is_empty() && Value::Object(anchor.clone()) != canonical {
+            return Err(unavailable());
+        }
+        *anchor = canonical.as_object().expect("checkpoint anchor object").clone();
     }
     Ok(archive_id)
 }
@@ -13879,7 +13956,7 @@ pub(crate) fn attempt_create(
         }
         response.insert(
             "deletedTurnIds".to_owned(),
-            if request.attended_dispatch.is_some() && request.operation == "continue" {
+            if request.attended_dispatch.is_some() && request.operation != "regenerate" {
                 Value::Array(Vec::new())
             } else {
                 Value::Array(
@@ -13923,9 +14000,17 @@ pub(crate) fn attempt_create(
             .map_err(|_| invalid_data("Submitted regenerate Turn cannot be decoded"))?;
         if public["actor"] != "assistant" || public["kind"] != "reply" || parent["actor"] != "human"
             || json_truthy(&public["runId"]) || json_truthy(&parent["runId"])
-            || !parent["projection"]["content"].as_str().is_some_and(|text| !text.trim().is_empty())
-            || ["images", "attachments", "videos", "pdfTexts", "convRefs", "replyQuotes"].iter()
+            || !parent["projection"]["content"].as_str().is_some_and(|text| {
+                !text.trim().is_empty() || has_conversation_references(&parent["projection"]["convRefs"])
+            })
+            || ["images", "attachments", "videos", "pdfTexts"].iter()
                 .any(|key| json_truthy(&parent["projection"][*key]))
+            || parent["projection"].get("convRefs").is_some_and(|refs| {
+                json_truthy(refs) && (request.operation != "regenerate" || !valid_conversation_references(refs))
+            })
+            || parent["projection"].get("replyQuotes").is_some_and(|quotes| {
+                json_truthy(quotes) && (request.operation != "regenerate" || !valid_reply_quotes(quotes))
+            })
         {
             return Err(typed_conflict(TurnConflictKind::ParentInvalid));
         }
@@ -13941,11 +14026,11 @@ pub(crate) fn attempt_create(
     let current_revision = request.expected_projection_revision;
     let (current_attempt_id, current_attempt) =
         attempt_source(database, transaction, &public, current_revision)?;
-    let anchor =
+    let mut anchor =
         attempt_resume_anchor(&public, &request.operation, request.resume_anchor.as_ref())?;
-    let checkpoint = if request.attended_dispatch.is_some() && request.operation == "continue" {
-        Some(attended_continue_checkpoint(
-            database, transaction, request, &public, &anchor, current_attempt.as_ref(),
+    let checkpoint = if request.attended_dispatch.is_some() && request.operation != "regenerate" {
+        Some(attended_recovery_checkpoint(
+            database, transaction, request, &public, &mut anchor, current_attempt.as_ref(),
         )?)
     } else {
         None
@@ -14284,8 +14369,14 @@ pub(crate) fn attempt_create(
         }));
     }
     accepted_config.remove("_attendedCheckpointContinue");
+    accepted_config.remove("_attendedCheckpointRewind");
     if let Some(archive_id) = checkpoint {
-        accepted_config.insert("_attendedCheckpointContinue".to_owned(), Value::Bool(true));
+        let marker = if request.operation == "checkpoint_resume" {
+            "_attendedCheckpointRewind"
+        } else {
+            "_attendedCheckpointContinue"
+        };
+        accepted_config.insert(marker.to_owned(), Value::Bool(true));
         accepted_config.remove("checkpointArchiveId");
         accepted_config.insert("_checkpointArchiveId".to_owned(), Value::String(archive_id));
     }

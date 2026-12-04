@@ -46,6 +46,7 @@ allocator-diagnostics = ["embedded-mimalloc"]
 recovery-profile = []
 
 [dependencies]
+tofu-contracts = { path = "../tofu-contracts" }
 tofu-runtime = { path = "../tofu-runtime", optional = true, default-features = false }
 memmap2 = "=0.9.9"
 tempfile = "3"

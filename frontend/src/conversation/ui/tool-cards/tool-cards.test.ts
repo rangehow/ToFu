@@ -849,3 +849,14 @@ describe('i18n of tool cards', () => {
     }
   });
 });
+
+it('links a resource draft to the owner review using its validated ID', () => {
+  const id = 'rch-89de0c582e98346842ce7cc0e69f9d66';
+  const round: Round = { toolName: 'resource_change', toolArgs: '{}', status: 'completed', roundNum: 2,
+    toolContent: JSON.stringify({ id, state: 'awaiting_confirmation', review_url: 'https://unexpected.example.test/' }) };
+  const card = render(round, 'en');
+  expect(card.querySelector('a')?.getAttribute('href')).toBe('#/devices/changes/' + id);
+  expect(card.querySelector('a')?.textContent).toBe(en['devicesPage.change.review']);
+  const invalid = { ...round, toolContent: JSON.stringify({ id: 'external", onclick="' }) };
+  expect(presentation('en').renderCardHtml(invalid, chrome)).toBe('');
+});

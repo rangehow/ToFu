@@ -6,4 +6,6 @@
 
 pub mod generated_api_v1;
 pub mod generated_events_v1;
+pub mod live_guidance;
+pub mod project_dispatch;
 pub mod wire;

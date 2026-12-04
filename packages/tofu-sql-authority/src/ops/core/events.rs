@@ -81,9 +81,9 @@ fn event_string_field(event: &Value, field: &str) -> String {
 }
 
 /// `_append_event_row`.
-fn append_event_row(session: &Session<'_>, payload: &Payload, advance_read_guard: bool, role_birth: bool) -> OpResult<Value> {
+fn append_event_row(session: &Session<'_>, payload: &Payload, advance_read_guard: bool, role_fenced: bool) -> OpResult<Value> {
     let task_id = required_text_512(payload, "task_id")?;
-    if crate::ops::workflows::text_role::is_task_id(&task_id) && !role_birth {
+    if crate::ops::workflows::text_role::is_task_id(&task_id) && !role_fenced {
         return protocol("Orchestration role events require their durable authority");
     }
     let sequence = match payload.get("sequence").and_then(json::as_strict_int) {
@@ -197,7 +197,7 @@ pub fn event_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     append_event_row(session, payload, true, false)
 }
 
-pub(super) fn stage_orchestration_role_start(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn append_orchestration_role_event(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     append_event_row(session, payload, true, true)
 }
 
@@ -289,12 +289,24 @@ fn stored_event(raw: &SqlValue) -> OpResult<Value> {
     load(&SqlValue::Blob(decoded))
 }
 
+fn may_read_task_stream(session: &Session<'_>, payload: &Payload, task_id: &str) -> OpResult<bool> {
+    use crate::ops::workflows::text_role;
+    if !text_role::is_task_id(task_id) {
+        return Ok(true);
+    }
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    Ok(!text_role::owned_checkpoint(session, task_id, owner)?.is_null())
+}
+
 pub fn event_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let projection = payload.get("payload_projection").cloned().unwrap_or(Value::from("full"));
     if !eq_str(&projection, "full") && !eq_str(&projection, REQUEST_INSPECTOR_PROJECTION) {
         return protocol("Invalid event payload_projection");
     }
     let task_id = required_text_512(payload, "task_id")?;
+    if !may_read_task_stream(session, payload, &task_id)? {
+        return Ok(json!([]));
+    }
     let after = integer(payload, "after_sequence", Some(-1), Some(-1), None)?;
     let limit = integer(payload, "limit", Some(500), Some(1), Some(1000))?;
     let (type_clause, type_params) = event_type_filter(payload)?;
@@ -377,6 +389,9 @@ pub fn event_latest(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
 
 pub fn event_bounds(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text_512(payload, "task_id")?;
+    if !may_read_task_stream(session, payload, &task_id)? {
+        return Ok(json!({"retained_count":0,"base_cursor":0,"next_cursor":0}));
+    }
     let include_guard = match payload.get("include_read_guard") {
         None => false,
         Some(Value::Bool(flag)) => *flag,

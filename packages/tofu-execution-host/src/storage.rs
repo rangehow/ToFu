@@ -13,8 +13,9 @@
 //! - redaction: the storage client's credential redactor when storage is
 //!   present, exact-value redaction otherwise.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use tofu_core_rs::engine::memory_store::MemoryStore;
@@ -31,7 +32,7 @@ use tofu_core_rs::engine::storage_v2::{
     CheckpointArchive, SteerRequeue, StorageCredentialRedactor, StorageIdentity,
     StorageV2DurableStore,
 };
-use tofu_core_rs::engine::tools::ProductionToolPort;
+use tofu_core_rs::engine::tools::{web, McpHostClient, ProductionToolPort};
 use tofu_core_rs::wire::Protocol;
 use tofu_storage_client::StorageV2Client;
 
@@ -61,6 +62,13 @@ pub struct NativeEnginePortsFactory {
     human_gates: Arc<PendingHumanGateRegistry>,
     browser: Option<Arc<tofu_browser::bridge::BrowserBridge>>,
     router_project: std::sync::OnceLock<Arc<RouterProjectFactory>>,
+    search: Option<SearchHosts>,
+}
+
+struct SearchHosts {
+    binary: PathBuf,
+    config_dir: PathBuf,
+    clients: Mutex<HashMap<u64, Arc<McpHostClient>>>,
 }
 
 impl NativeEnginePortsFactory {
@@ -71,6 +79,7 @@ impl NativeEnginePortsFactory {
             human_gates: PendingHumanGateRegistry::new(),
             browser: None,
             router_project: std::sync::OnceLock::new(),
+            search: None,
         }
     }
 
@@ -83,9 +92,45 @@ impl NativeEnginePortsFactory {
         self
     }
 
-    fn browser_tools(&self, task: &StartRequest) -> Option<tofu_core_rs::engine::tools::browser::BrowserTools> {
-        self.browser.as_ref().and_then(|bridge|
-            tofu_core_rs::engine::tools::browser::BrowserTools::for_turn(bridge, &task.context))
+    pub fn with_web_search_host(mut self, binary: PathBuf, config_dir: PathBuf) -> Self {
+        self.search = Some(SearchHosts {
+            binary,
+            config_dir,
+            clients: Mutex::new(HashMap::new()),
+        });
+        self
+    }
+
+    fn web_search_host(&self, owner: u64) -> Option<Arc<McpHostClient>> {
+        let search = self.search.as_ref()?;
+        if owner == 0 {
+            return None;
+        }
+        let mut clients = search
+            .clients
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Some(
+            clients
+                .entry(owner)
+                .or_insert_with(|| {
+                    McpHostClient::with_native_network(
+                        search.binary.clone(),
+                        owner,
+                        search.config_dir.clone(),
+                    )
+                })
+                .clone(),
+        )
+    }
+
+    fn browser_tools(
+        &self,
+        task: &StartRequest,
+    ) -> Option<tofu_core_rs::engine::tools::browser::BrowserTools> {
+        self.browser.as_ref().and_then(|bridge| {
+            tofu_core_rs::engine::tools::browser::BrowserTools::for_turn(bridge, &task.context)
+        })
     }
 
     fn headless_engine_ports(
@@ -157,7 +202,7 @@ impl NativeEnginePortsFactory {
         &self,
         task: &StartRequest,
         owner_route: Option<&serde_json::Map<String, Value>>,
-        advertise_resource_query: bool,
+        advertise_resource_tools: bool,
     ) -> Result<Arc<dyn tofu_core_rs::engine::ports::ProviderPort>, HostError> {
         let provider = task
             .context
@@ -266,13 +311,26 @@ impl NativeEnginePortsFactory {
             }
         })?);
         let mut tools = provider.get("tools").and_then(Value::as_array).cloned();
-        if advertise_resource_query && self.permits_resource_query(task) {
+        if advertise_resource_tools && self.permits_resource_tools(task) {
             let specs = tools.get_or_insert_with(Vec::new);
-            if !specs.iter().any(|spec| spec["function"]["name"] == "resource_query" || spec["name"] == "resource_query") {
-                specs.push(ProductionToolPort::resource_query_spec());
+            for spec in ProductionToolPort::resource_specs() {
+                let name = &spec["function"]["name"];
+                if !specs.iter().any(|existing| existing["function"]["name"] == *name || existing["name"] == *name) {
+                    specs.push(spec);
+                }
             }
         }
         if task.context.get("headlessCheckpoint").is_none() {
+            if advertise_resource_tools
+                && task.context.as_object().is_none_or(web::search_enabled)
+                && self.web_search_host(task.identity.owner_user_id).is_some()
+            {
+                web::advertise_search(tools.get_or_insert_with(Vec::new));
+            } else if !task.context.as_object().is_none_or(web::search_enabled) {
+                if let Some(specs) = tools.as_mut() {
+                    specs.retain(|spec| !web::is_search_spec(spec));
+                }
+            }
             if let Some(browser) = self.browser_tools(task) {
                 let mut specs = tools.take().unwrap_or_default();
                 browser.advertise(task.identity.owner_user_id, &mut specs);
@@ -319,7 +377,7 @@ impl NativeEnginePortsFactory {
         }))
     }
 
-    fn permits_resource_query(&self, task: &StartRequest) -> bool {
+    fn permits_resource_tools(&self, task: &StartRequest) -> bool {
         self.config.storage_client.is_some()
             && task.context.get("headlessCheckpoint").is_none()
             && !task.identity.conversation_id.is_empty()
@@ -429,6 +487,11 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             Some(Arc::clone(&self.command_registry)),
             None,
         );
+        let search_enabled = task.context.as_object().is_none_or(web::search_enabled);
+        let search_host = search_enabled
+            .then(|| self.web_search_host(task.identity.owner_user_id))
+            .flatten();
+        tools = tools.with_managed_web_search(search_enabled, search_host);
         tools.browser = self.browser_tools(task);
         if ProductionToolPort::permits_conversation_input(task.context.as_object())
             && !task.identity.conversation_id.is_empty()
@@ -441,8 +504,8 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 );
             }
         }
-        if self.permits_resource_query(task) {
-            tools = tools.with_resource_query();
+        if self.permits_resource_tools(task) {
+            tools = tools.with_resource_tools();
         }
         if let Some(client) = &self.config.storage_client {
             tools = tools.with_storage(

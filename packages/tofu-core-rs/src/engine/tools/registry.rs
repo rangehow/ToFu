@@ -154,7 +154,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "delete_memory" | "merge_memories" | "schedule_create" | "schedule_list"
         | "schedule_manage" | "spawn_agents" | "spawn_subagent" | "get_agent_result"
         | "list_agents" | "subagent_status" | "manage_agents" | "terminate_subagent"
-        | "store_artifact" | "read_artifact" | "list_artifacts" | "resource_query" => Some(ToolRoute::Storage),
+        | "store_artifact" | "read_artifact" | "list_artifacts" | "resource_query" | "resource_change" => Some(ToolRoute::Storage),
 
         // ── Interactive checklist & human gates ───────────────────────────────
         "todo_write" | "todo_list" | "ask_human" | "ask_user_question" | "request_approval" => {
@@ -528,28 +528,9 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
             "required": ["pattern"]
         }),
     );
-    map.insert(
-        "web_search".into(),
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "max_results": {"type": "integer"}
-            },
-            "required": ["query"]
-        }),
-    );
-    map.insert(
-        "web_fetch".into(),
-        json!({
-            "type": "object",
-            "properties": {
-                "url": {"type": "string"},
-                "max_chars": {"type": "integer"}
-            },
-            "required": ["url"]
-        }),
-    );
+    map.insert("web_search".into(), super::web::search_parameters());
+    map.insert("web_fetch".into(), super::web::fetch_parameters());
+    map.insert("fetch_url".into(), super::web::fetch_parameters());
     map.insert(
         "pdf_extract".into(),
         json!({

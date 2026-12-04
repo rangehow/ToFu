@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
+use tofu_contracts::live_guidance::LiveGuidanceTarget;
 
 use super::super::cancel::CancelToken;
 use super::super::ports::PreparedHumanGuidance;
@@ -115,12 +116,18 @@ impl ProductionToolPort {
         let conversation = self.conversation_id.clone();
         let turn = turn_id.clone();
         let client = Arc::clone(client);
+        let target = client.tenant_id().zip(self.task_id.strip_prefix("conversation-attempt:"))
+            .map(|(tenant_id, attempt)| LiveGuidanceTarget {
+                tenant_id, conversation_id: conversation.clone(), turn_id: turn.clone(),
+                attempt_id: attempt.to_owned(),
+            });
         let waiter = gates
             .open_scoped_gate(
                 owner,
                 guidance_id.clone(),
                 cancel,
-                Box::new(move |response| {
+                target,
+                Box::new(move |response, command| {
                     commit_human_guidance_answer(
                         &client,
                         owner,
@@ -128,6 +135,7 @@ impl ProductionToolPort {
                         &turn,
                         &answer_guidance_id,
                         response,
+                        command,
                     )
                 }),
             )

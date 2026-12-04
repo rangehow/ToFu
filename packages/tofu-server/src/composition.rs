@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
+use tofu_core_rs::engine::tools::McpHostClient;
 use tofu_front_host::conversation_sse::ConversationSse;
 use tofu_front_host::routes::NativeRoutes;
 use tofu_front_host::storage_auth::{default_owner_id, AuthGate};
@@ -91,8 +92,17 @@ fn native_execution(
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty()),
     };
+    let search_host = resident_control
+        .is_none()
+        .then(|| McpHostClient::discover_binary(None, Some(&engine_config.data_root)))
+        .flatten();
     let mut factory = NativeEnginePortsFactory::new(engine_config);
-    if let Some(browser) = browser { factory = factory.with_browser(browser); }
+    if let Some(binary) = search_host {
+        factory = factory.with_web_search_host(binary, config.data_dir.join("config"));
+    }
+    if let Some(browser) = browser {
+        factory = factory.with_browser(browser);
+    }
     let factory = Arc::new(factory);
     let commands = factory.command_registry().cloned().expect("native factory owns live commands");
     let human_gates = Arc::clone(factory.human_gates());
@@ -172,11 +182,13 @@ pub fn compose_with_resident(
             .with_task_execution(Arc::clone(&task_execution))
             .with_dispatch_effects(Arc::clone(&dispatch_effects)),
     };
-
     let motion = Arc::new(crate::motion_subtitles::MotionSubtitles::new(
         config.data_dir.clone(), Arc::clone(&push_hub), Arc::clone(&model_factory), storage.client.clone(),
     ));
     let routes = routes.with_data_dir(config.data_dir.clone()).with_browser_bridge(browser).with_motion_subtitle_tasks(motion);
+    let routes = routes.with_colab_transport(Arc::new(crate::colab_network::ColabNetwork::new(
+        config.data_dir.join("config"),
+    )));
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         let router_roots = config.data_dir.join("router");
         let router_routes = Arc::downgrade(&routes);
@@ -245,6 +257,14 @@ pub fn compose_with_resident(
         push_secret: None,
         push_bridge: None,
         proxy_secret: config.proxy_secret.clone(),
+    };
+    let routes = match std::env::var("TOFU_SUPERVISOR_PORT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .filter(|port| *port > 0)
+    {
+        Some(port) => routes.with_restart_supervisor(port),
+        None => routes,
     };
     let mut host = FrontHost::new(front_config).map_err(ServerError::Host)?;
     host = host

@@ -89,6 +89,7 @@ pub struct ProductionToolPort {
     pub mcp_client: Option<Arc<McpHostClient>>,
     pub storage_client: Option<Arc<StorageV2Client>>,
     pub web_config: WebToolConfig,
+    managed_search_host: Option<Arc<McpHostClient>>,
     pub search_cli: Option<Arc<SearchCliClient>>,
     pub domain_cli: Option<Arc<DomainCliPool>>,
     pub browser: Option<browser::BrowserTools>,
@@ -128,6 +129,7 @@ impl ProductionToolPort {
             mcp_client,
             storage_client: None,
             web_config: WebToolConfig::default(),
+            managed_search_host: None,
             search_cli: None,
             domain_cli: None,
             browser: None,
@@ -184,6 +186,16 @@ impl ProductionToolPort {
     ) -> Self {
         self.web_config = web_config;
         self.search_cli = search_cli;
+        self
+    }
+
+    pub fn with_managed_web_search(
+        mut self,
+        enabled: bool,
+        host: Option<Arc<McpHostClient>>,
+    ) -> Self {
+        self.web_config.search_enabled = enabled;
+        self.managed_search_host = host;
         self
     }
 
@@ -606,11 +618,21 @@ impl ProductionToolPort {
                 },
             },
             ToolRoute::Web => match call.name.as_str() {
-                "web_fetch" | "fetch_url" => {
-                    web::tool_web_fetch(&self.web_config, self.search_cli.as_ref(), &args, cancel)
-                }
+                "web_fetch" | "fetch_url" => web::tool_web_fetch(&self.web_config, &args, cancel),
                 "web_search" => {
-                    web::tool_web_search(&self.web_config, self.search_cli.as_ref(), &args, cancel)
+                    let managed_search = self
+                        .managed_search_host
+                        .as_deref()
+                        .or(self.mcp_client.as_deref())
+                        .filter(|host| host.has_native_network(self.owner_user_id))
+                        .map(|host| (host, self.owner_user_id));
+                    web::tool_web_search(
+                        &self.web_config,
+                        self.search_cli.as_ref(),
+                        managed_search,
+                        &args,
+                        cancel,
+                    )
                 }
                 other => ToolRun::RefusedBeforeEntry {
                     reason: format!("unhandled web tool {other:?}"),
@@ -619,6 +641,9 @@ impl ProductionToolPort {
             ToolRoute::Storage => match call.name.as_str() {
                 "resource_query" if self.tool_schemas.contains_key("resource_query") => {
                     self.run_storage_tool(call, |ctx| resource_tools::query(ctx, &args))
+                }
+                "resource_change" if self.tool_schemas.contains_key("resource_change") => {
+                    self.run_storage_tool(call, |ctx| resource_tools::draft(ctx, &args))
                 }
                 "search_memories" | "recall_memory" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_search_memories(ctx, &args, cancel)
@@ -1223,6 +1248,73 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_search_batches_keep_owner_and_follow_the_turn_policy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = temp_workspace("managed-search");
+        let binary = workspace.join("tofu-mcp-host");
+        fs::write(&binary, r#"#!/bin/sh
+test "$1" = --native-network-owner && test "$2" = 7 || exit 1
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9][0-9]*\).*/\1/')
+  case "$line" in
+    *'"method":"native_web_search"'*'"owner_user_id":7'*'"query":"grid capacity"'*'"freshness":"week"'*'"max_results":3'*)
+      printf '{"id":%s,"result":{"output":"grid capacity source","is_error":false}}\n' "$id";;
+    *'"method":"native_web_search"'*'"owner_user_id":7'*'"query":"shipping standard"'*)
+      printf '{"id":%s,"result":{"output":"shipping standard source","is_error":false}}\n' "$id";;
+    *) printf '{"id":%s,"error":{"kind":"invalid","message":"wrong request"}}\n' "$id";;
+  esac
+done
+"#).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let client = McpHostClient::with_native_network(binary, 7, workspace.clone());
+        let port =
+            ProductionToolPort::new(workspace.clone(), 7, "search", None, Some(client.clone()));
+        let call = ToolCall { id: "search-1".into(), name: "web_search".into(), arguments: json!({
+            "queries":[{"query":"grid capacity","freshness":"week","max_results":3}, "shipping standard"]
+        }).to_string() };
+        let run = port.run(&call, &CancelToken::new());
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = run
+        else {
+            panic!("{run:?}")
+        };
+        assert!(output.contains("grid capacity source"), "{output}");
+        assert!(output.contains("shipping standard source"), "{output}");
+        assert!(output.find("grid capacity source") < output.find("shipping standard source"));
+
+        let disabled = ProductionToolPort::new(
+            workspace.clone(),
+            7,
+            "no-search",
+            None,
+            Some(client.clone()),
+        )
+        .with_web(
+            WebToolConfig {
+                search_enabled: false,
+                ..WebToolConfig::default()
+            },
+            None,
+        );
+        assert!(matches!(
+            disabled.run(&call, &CancelToken::new()),
+            ToolRun::RefusedBeforeEntry { .. }
+        ));
+        let foreign =
+            ProductionToolPort::new(workspace.clone(), 8, "foreign", None, Some(client.clone()));
+        assert!(matches!(
+            foreign.run(&call, &CancelToken::new()),
+            ToolRun::Finished { is_error: true, .. }
+        ));
+        client.close();
+        fs::remove_dir_all(workspace).unwrap();
     }
 
     #[cfg(unix)]

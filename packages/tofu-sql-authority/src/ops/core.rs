@@ -6,7 +6,7 @@
 //! `core/events.rs`, recent projects and relink in `core/project.rs`.
 
 pub(crate) mod codecs;
-mod events;
+pub(crate) mod events;
 mod invocations;
 mod project;
 mod py;
@@ -50,7 +50,10 @@ pub fn register(registry: &mut Registry) {
         "task_results.cost_experiment_scan",
         OperationSpec::query(records::task_results_cost_experiment_scan),
     );
-    add(registry, "task_results.checkpoint", OperationSpec::command(false, records::task_results_checkpoint));
+    add(
+        registry, "task_results.checkpoint",
+        OperationSpec::command(false, records::task_results_checkpoint).with_receipt_when_true("_nativeRoleCheckpoint"),
+    );
     add(registry, "task_results.abort", OperationSpec::command(false, records::task_results_abort));
     add(registry, "task_results.abort_requested", OperationSpec::query(records::task_results_abort_requested));
     add(registry, "task_results.recovery_pending", OperationSpec::query(records::task_results_recovery_pending));
@@ -98,7 +101,12 @@ fn schema_version(session: &Session<'_>, _payload: &Payload) -> OpResult<Value> 
         },
         None => 0,
     };
-    Ok(json!({"version": version, "projectConsultationDispatch": u8::from(version > 0)}))
+    let consultations = u8::from(version > 0);
+    Ok(json!({
+        "version": version,
+        "projectConsultationDispatch": consultations,
+        "projectConsultationTextDependencies": consultations
+    }))
 }
 
 /// `_tofusql_query`: served only by the Tofu-DB engine.

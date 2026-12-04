@@ -1076,6 +1076,22 @@ fields also omitted by the browser event stream.
 The corresponding `/turns/history` cursor page applies the same selectors
 before returning the older Turns.
 
+Ordinary text submissions accept `replyQuotes` as an array of strings.
+The submitted Turn keeps the message text and quoted excerpts separately.
+The resident worker renders the excerpts as quote blocks in the model prompt,
+including when replaying earlier Turns. Regeneration reads the saved excerpts,
+and its revision-bound `inputUpdate.replyQuotes` can replace or clear them.
+
+The composer can attach an owned conversation by ID in `convRefs`, including
+submissions that contain only references. This requires conversation scope.
+Admission records the stored title and ID on the input Turn. The resident worker
+reads each referenced transcript through the same owner-scoped head and tail
+projection as text export. A changed projection during the read aborts the model
+invocation. A missing reference on the submitted Turn requires a new submission
+or an edit. Older inaccessible references appear as unavailable text in later
+model context. Regeneration can replace or clear references through the same
+revision-bound input edit.
+
 The browser can regenerate an ordinary text reply at the end of its lane
 through `POST /api/v4/conversations/{id}/turns/{turnId}/attempts`. The
 existing Turn keeps its identity. The storage authority checks both the
@@ -1105,6 +1121,26 @@ confirmed source usage. This route covers ordinary interrupted generation
 without an unfinished prose tail. If its successor also dies, storage retains
 the interruption for review. Specialized workflow operations retain their
 separate execution boundary.
+
+The same route accepts the advertised `checkpoint_resume` anchor for an
+ordinary interrupted Turn with a paid prose draft after a verified completed
+tool checkpoint. The authority moves the draft into the Turn's
+`rolledBack` history in the transaction that admits the successor. The
+checkpoint must cover the retained completed tool receipts. Before making a
+model call, the resident verifies the saved draft against the source log,
+proves the archived tool boundary, and restores all confirmed source use.
+Later Turns and their saved branches stay available. The resumed request
+starts from the verified checkpoint messages. The rollback history remains
+visible after the successor settles.
+
+With `operation: "answer_guidance"` and `guidanceId`, the Turn Attempt route
+answers the currently waiting `ask_human` question in its original Attempt.
+The resident matches the authenticated tenant and owner with the exact
+conversation, Turn, Attempt and question it registered. Storage checks the
+submitted projection revision and commits the answer before the tool wakes.
+An identical command replays the durable acceptance. A stale revision, a
+changed answer or a mismatched question cannot wake the tool. The scoped
+form requires a running question.
 
 ### 2.16 Content-addressed Paper report start
 

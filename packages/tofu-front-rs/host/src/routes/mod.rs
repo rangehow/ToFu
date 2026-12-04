@@ -34,6 +34,7 @@ pub mod browser;
 pub mod capabilities;
 pub mod channels;
 pub mod client_support;
+pub mod colab;
 pub mod compat_llm;
 pub mod config_surface;
 pub mod conversations;
@@ -50,12 +51,14 @@ pub mod folders;
 pub(crate) mod http_client;
 pub mod knowledge;
 pub mod licensing;
+mod lifecycle_restart;
 pub mod llm_live;
 pub mod local_serve;
 pub mod logs;
 pub mod mcp;
 pub mod mcp_media_ext;
 pub mod media;
+mod media_document_upload;
 pub mod memory;
 pub mod meta;
 pub mod mobile;
@@ -261,6 +264,7 @@ const PAPER_RECOMMEND_LIVENESS_WINDOW_MS: u64 = 600_000;
 /// Native Rust HTTP domain router attached to [`FrontHost`](crate::FrontHost).
 pub struct NativeRoutes {
     store: Arc<dyn ApiStoragePort>,
+    restart_supervisor_port: Option<u16>,
     auth_mode_provider: Arc<dyn Fn() -> AuthModeState + Send + Sync>,
     server_build: String,
     data_dir_override: Option<PathBuf>,
@@ -269,6 +273,7 @@ pub struct NativeRoutes {
     project_root_override: Option<PathBuf>,
     last_desktop_poll_ms: AtomicU64,
     resource_presence: devices::ResourcePresence,
+    colab_transport: Option<Arc<dyn colab::ColabTransport>>,
     last_mcp_activity_ms: AtomicU64,
     last_daily_report_generate_ms: AtomicU64,
     last_probe_cells_start_ms: AtomicU64,
@@ -309,6 +314,7 @@ impl NativeRoutes {
         };
         Arc::new(Self {
             store,
+            restart_supervisor_port: None,
             auth_mode_provider: Arc::new(AuthMode::current_state),
             server_build,
             data_dir_override: None,
@@ -317,6 +323,7 @@ impl NativeRoutes {
             project_root_override: None,
             last_desktop_poll_ms: AtomicU64::new(0),
             resource_presence: devices::ResourcePresence::default(),
+            colab_transport: None,
             last_mcp_activity_ms: AtomicU64::new(0),
             last_daily_report_generate_ms: AtomicU64::new(0),
             last_probe_cells_start_ms: AtomicU64::new(0),
@@ -342,6 +349,14 @@ impl NativeRoutes {
             dispatch_effects: None,
             license_store: OnceLock::new(),
         })
+    }
+
+    /// Connect browser restarts to the managed worker's loopback supervisor.
+    pub fn with_restart_supervisor(mut self: Arc<Self>, port: u16) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("supervisor attaches before NativeRoutes is shared")
+            .restart_supervisor_port = Some(port);
+        self
     }
 
     /// Attach the native `/api/push` hub so native write mutations broadcast
@@ -375,6 +390,12 @@ impl NativeRoutes {
 
     pub fn with_browser_bridge(mut self: Arc<Self>, bridge: Arc<dyn tofu_browser::bridge::BridgePort>) -> Arc<Self> {
         Arc::get_mut(&mut self).expect("browser bridge attaches before routes are shared").browser_bridge = Some(bridge);
+        self
+    }
+
+    pub fn with_colab_transport(mut self: Arc<Self>, transport: Arc<dyn colab::ColabTransport>) -> Arc<Self> {
+        Arc::get_mut(&mut self).expect("Colab transport attaches before routes are shared")
+            .colab_transport = Some(transport);
         self
     }
 
@@ -951,6 +972,7 @@ impl NativeRoutes {
             || billing::claims_mutation(method, path)
             || pricing::claims_mutation(method, path)
             || licensing::claims_mutation(method, path)
+            || colab::claims_mutation(method, path)
             || devices::claims_mutation(method, path)
             || channels::claims_mutation(method, path)
             || automations::claims_mutation(method, path)
@@ -1172,6 +1194,9 @@ impl NativeRoutes {
         )
         .await
         {
+            return Some(response);
+        }
+        if let Some(response) = colab::handle(self, method, path, query, principal, request_id).await {
             return Some(response);
         }
         if let Some(response) = devices::handle(
@@ -1928,6 +1953,28 @@ where
 {
     let lock = file_mutex_for(path);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    // The operator CLI may consume an approval concurrently with this server.
+    let _approval_lock = if path
+        .file_name()
+        .is_some_and(|name| name == "lifecycle_approvals.json")
+    {
+        let make_lock = || -> std::io::Result<std::fs::File> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path.with_extension("json.lock"))?;
+            fs2::FileExt::lock_exclusive(&file)?;
+            Ok(file)
+        };
+        Some(make_lock().map_err(|err| JsonFileError::Io(err.to_string()))?)
+    } else {
+        None
+    };
 
     let current = match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {

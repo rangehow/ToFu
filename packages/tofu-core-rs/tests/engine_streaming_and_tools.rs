@@ -1221,8 +1221,8 @@ fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
     let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let http_addr = http_listener.local_addr().unwrap();
     let http_srv = thread::spawn(move || {
-        // Expect 4 connections: /redirect -> /article, batch /article, /slow
-        for _ in 0..4 {
+        // /redirect -> /article, /focused, batch /article, /slow
+        for _ in 0..5 {
             let (mut sock, _) = http_listener.accept().unwrap();
             let req = read_http_request(&mut sock);
             if req.request_line.starts_with("GET /redirect ") {
@@ -1242,6 +1242,10 @@ fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
                 );
                 sock.write_all(head.as_bytes()).unwrap();
                 sock.write_all(&gz).unwrap();
+            } else if req.request_line.starts_with("GET /focused ") {
+                let body = format!("<html><body><main><p>{}</p><h2>Reactor commissioning date</h2><p>Commissioning starts on 7 October.</p></main></body></html>",
+                    "The introduction describes how this manual is arranged. ".repeat(90));
+                write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             } else if req.request_line.starts_with("GET /slow ") {
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n";
                 let _ = sock.write_all(head.as_bytes());
@@ -1307,6 +1311,28 @@ fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
         }
         other => panic!("unexpected {other:?}"),
     }
+
+    let focused = port.run(
+        &ToolCall {
+            id: "focused".into(),
+            name: "web_fetch".into(),
+            arguments: json!({"url": format!("http://{http_addr}/focused"),
+                "query":"reactor commissioning date", "max_chars":512})
+            .to_string(),
+        },
+        &CancelToken::new(),
+    );
+    let ToolRun::Finished {
+        output,
+        is_error: false,
+    } = focused
+    else {
+        panic!("{focused:?}")
+    };
+    assert!(
+        output.contains("Commissioning starts on 7 October."),
+        "{output}"
+    );
 
     // Concurrent batch `fetch_url` across HTTP + HTTPS/TLS simultaneously!
     let batch = port.run(
@@ -2072,6 +2098,19 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
     let stderr_path = dir.join("engine.stderr");
     db.write_storage_config(&storage_cfg);
     let client = db.client();
+    let search_host = dir.join("tofu-mcp-host");
+    fs::write(&search_host, r#"#!/bin/sh
+test "$1" = --native-network-owner && test "$2" = 7 || exit 1
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9][0-9]*\).*/\1/')
+  case "$line" in
+    *'"method":"native_web_search"'*'"owner_user_id":7'*'"query":"rust reference"'*)
+      printf '{"id":%s,"result":{"output":"Reference: https://doc.rust-lang.org/reference/","is_error":false}}\n' "$id";;
+    *) printf '{"id":%s,"result":null}\n' "$id";;
+  esac
+done
+"#).unwrap();
+    fs::set_permissions(&search_host, fs::Permissions::from_mode(0o755)).unwrap();
 
     // Local document server that `tofu-engine serve` fetches natively via `web_fetch`.
     let doc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2096,11 +2135,18 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
     let doc_url = format!("http://{doc_addr}/spec");
 
     let llm_srv = thread::spawn(move || {
-        // Round 1: stream thinking + 3 tool_use calls (`create_memory`, `schedule_create`, `web_fetch`).
+        // Round 1: stream thinking and four built-in tool calls.
         {
             let (mut sock, _) = llm_listener.accept().unwrap();
             let req = read_http_request(&mut sock);
             assert!(req.request_line.starts_with("POST /v1/messages "));
+            let request: Value = serde_json::from_slice(&req.body).unwrap();
+            assert!(request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|spec| spec["name"] == "web_search"
+                    && spec["input_schema"]["properties"]["queries"].is_object()));
             let mem_args =
                 json!({"content": "Rust engine handles tools natively", "category": "fact"})
                     .to_string();
@@ -2162,6 +2208,18 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
                     json!({"type":"content_block_stop","index":3})
                 ),
                 format!(
+                    "event: content_block_start\ndata: {}\n\n",
+                    json!({"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"toolu_search","name":"web_search","input":{}}})
+                ),
+                format!(
+                    "event: content_block_delta\ndata: {}\n\n",
+                    json!({"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":json!({"query":"rust reference"}).to_string()}})
+                ),
+                format!(
+                    "event: content_block_stop\ndata: {}\n\n",
+                    json!({"type":"content_block_stop","index":4})
+                ),
+                format!(
                     "event: message_delta\ndata: {}\n\n",
                     json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":30}})
                 ),
@@ -2174,7 +2232,7 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
             write_chunked_sse(&mut sock, &refs);
         }
 
-        // Round 2: receive tool results from all 3 native tools, stream terminal thinking + final answer.
+        // Round 2: receive tool results, then stream terminal thinking and the answer.
         {
             let (mut sock, _) = llm_listener.accept().unwrap();
             let req = read_http_request(&mut sock);
@@ -2191,7 +2249,7 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
                 ),
                 format!(
                     "event: content_block_delta\ndata: {}\n\n",
-                    json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Verified all 3 tool outputs cleanly."}})
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Verified all four tool outputs cleanly."}})
                 ),
                 format!(
                     "event: content_block_stop\ndata: {}\n\n",
@@ -2203,7 +2261,7 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
                 ),
                 format!(
                     "event: content_block_delta\ndata: {}\n\n",
-                    json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"All 3 native Rust tools completed cleanly."}})
+                    json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"All four native Rust tools completed cleanly."}})
                 ),
                 format!(
                     "event: content_block_stop\ndata: {}\n\n",
@@ -2238,6 +2296,8 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
             &format!("http://{llm_addr}/v1"),
             "--worker-id",
             "w6b-e2e-worker",
+            "--mcp-host-bin",
+            search_host.to_str().unwrap(),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2316,13 +2376,13 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
     assert!(settled_turn["projection"]["thinking"]
         .as_str()
         .unwrap_or("")
-        .contains("Verified all 3 tool outputs cleanly."));
+        .contains("Verified all four tool outputs cleanly."));
     assert_eq!(
         settled_turn["projection"]["content"].as_str(),
-        Some("All 3 native Rust tools completed cleanly.")
+        Some("All four native Rust tools completed cleanly.")
     );
 
-    // Assert Round 2 received real tool results from all 3 native tools.
+    // Assert Round 2 received results from the four native entry points.
     let r2 = round2_body_capture
         .lock()
         .unwrap()
@@ -2332,6 +2392,10 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
     assert!(
         r2_text.contains("ToFu runs natively in Rust."),
         "web_fetch output missing from round 2: {r2_text}"
+    );
+    assert!(
+        r2_text.contains("https://doc.rust-lang.org/reference/"),
+        "web_search evidence missing: {r2_text}"
     );
     assert!(
         r2_text.contains("memory_id"),
@@ -2375,8 +2439,10 @@ fn resident_serve_executes_multiturn_anthropic_thinking_and_storage_web_tools_en
         "missing tool_effect intent for schedule_create: {effect_intent_tools:?}"
     );
     assert!(
-        !effect_intent_tools.iter().any(|t| t == "web_fetch"),
-        "read-only web_fetch must not emit mutating tool_effect intent: {effect_intent_tools:?}"
+        !effect_intent_tools
+            .iter()
+            .any(|t| t == "web_fetch" || t == "web_search"),
+        "web reads must preserve read-only settlement: {effect_intent_tools:?}"
     );
 
     // Assert durable memory & scheduled task records exist in `IsolatedTofuDb`!

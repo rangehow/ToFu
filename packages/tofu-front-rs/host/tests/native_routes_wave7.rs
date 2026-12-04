@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::auth_mode::AuthMode;
@@ -20,6 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 #[derive(Default)]
 struct Wave7MockStore {
     records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
+    resource_receipts: Mutex<HashMap<String, (Map<String, Value>, Value)>>,
+    lose_resource_receipt: AtomicBool,
     conversations: Mutex<HashMap<(i64, String), Value>>,
     orch_defs: Mutex<HashMap<(i64, String), Value>>,
     orch_clock: AtomicUsize,
@@ -137,7 +139,7 @@ impl ApiStoragePort for Wave7MockStore {
         &self,
         operation: &str,
         payload: &Map<String, Value>,
-        _command_id: Option<&str>,
+        command_id: Option<&str>,
     ) -> Result<Value, RouteStorageError> {
         let owner = payload
             .get("user_id")
@@ -157,6 +159,12 @@ impl ApiStoragePort for Wave7MockStore {
                     .unwrap_or("")
                     .to_owned();
                 let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                let resource_apply = command_id.filter(|id| id.starts_with("resource-change-apply:"));
+                let mut receipts = self.resource_receipts.lock().unwrap();
+                if let Some((prior, receipt)) = resource_apply.and_then(|id| receipts.get(id)) {
+                    assert_eq!(prior, payload, "the replay must preserve the approved payload");
+                    return Ok(receipt.clone());
+                }
                 let mut guard = self.records.lock().unwrap();
                 let current = guard
                     .get(&(ns.clone(), key.clone()))
@@ -168,7 +176,14 @@ impl ApiStoragePort for Wave7MockStore {
                 }
                 let next_ver = current + 1;
                 guard.insert((ns, key.clone()), (val.clone(), next_ver));
-                Ok(json!({ "key": key, "ok": true, "version": next_ver, "value": val }))
+                let receipt = json!({ "key": key, "ok": true, "version": next_ver, "value": val });
+                if let Some(id) = resource_apply {
+                    receipts.insert(id.into(), (payload.clone(), receipt.clone()));
+                    if self.lose_resource_receipt.swap(false, Ordering::SeqCst) {
+                        return Err(RouteStorageError::new("database_timeout", "Simulated lost apply reply", true, None, None));
+                    }
+                }
+                Ok(receipt)
             }
             "record.delete" => {
                 let ns = payload
@@ -1350,4 +1365,453 @@ async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence()
     let gpu = nodes.iter().find(|node| node["id"] == "gpu-01").unwrap();
     assert_eq!(gpu["online"], true);
     assert_eq!(gpu["compute"]["cpu_cores"], 32);
+}
+
+#[tokio::test]
+async fn browser_restart_requires_one_approval_and_reports_the_supervisor_result() {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+
+    let tmp = new_temp_dir("browser-restart");
+    let supervisor = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let supervisor_port = supervisor.local_addr().unwrap().port();
+    let accepted = Arc::new(Mutex::new(None::<Value>));
+    let supervisor_task = tokio::spawn({
+        let accepted = Arc::clone(&accepted);
+        async move {
+            while let Ok((socket, _)) = supervisor.accept().await {
+                let accepted = Arc::clone(&accepted);
+                tokio::spawn(async move {
+                    let handler = service_fn(
+                        move |request: http::Request<hyper::body::Incoming>| {
+                            let accepted = Arc::clone(&accepted);
+                            async move {
+                                let (parts, body) = request.into_parts();
+                                let (status, response) = if parts.uri.path() == "/restart-deferred"
+                                {
+                                    let bytes = body.collect().await.unwrap().to_bytes();
+                                    let request: Value = serde_json::from_slice(&bytes).unwrap();
+                                    assert_eq!(request["source"], "application-restart");
+                                    let mut accepted = accepted.lock().unwrap();
+                                    assert!(accepted.replace(request).is_none());
+                                    (202, json!({"ok": true, "accepted": true}))
+                                } else {
+                                    assert_eq!(parts.uri.path(), "/status");
+                                    let accepted = accepted.lock().unwrap();
+                                    (
+                                        200,
+                                        json!({"lastRestart": {
+                                            "source": "application-restart",
+                                            "requestedAt": accepted.as_ref().unwrap()["requestedAt"],
+                                            "outcome": "refused",
+                                            "message": "Candidate failed preflight."
+                                        }}),
+                                    )
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    http::Response::builder()
+                                        .status(status)
+                                        .body(Full::new(Bytes::from(response.to_string())))
+                                        .unwrap(),
+                                )
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), handler)
+                        .await;
+                });
+            }
+        }
+    });
+    let routes = NativeRoutes::with_store(Wave7MockStore::new())
+        .with_data_dir(tmp.0.join("data"))
+        .with_project_root(tmp.0.clone())
+        .with_restart_supervisor(supervisor_port);
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_live_admin".to_owned(),
+        make_principal(1, "key_admin", &["admin"], false),
+    );
+    let gate = Arc::new(AuthGate::with_policy(
+        Arc::new(TestValidator { tokens }),
+        AuthMode::MultiUser,
+        false,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let host = FrontHost::new(Config {
+        listen: address,
+        upstream: "http://127.0.0.1:1".parse().unwrap(),
+        static_root: tmp.0.clone(),
+        index_file: tmp.0.join("index.html"),
+        push_secret: None,
+        push_bridge: None,
+        proxy_secret: None,
+    })
+    .unwrap()
+    .with_standalone(true)
+    .with_auth(gate)
+    .with_native_routes(routes);
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(listener, host, shutdown_rx));
+    let headers = [
+        ("Cookie", "tofu_session=tofu_live_admin"),
+        ("Content-Type", "application/json"),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    let restart = "/api/v4/update/restart";
+    let (status, _, pending) = send_raw(address, "POST", restart, &headers, b"{}").await;
+    assert_eq!(status, 202, "{pending}");
+    let id = pending["data"]["pendingApproval"]["id"].as_str().unwrap();
+    let receipt_path = format!("/api/v4/update/lifecycle-approvals/{id}");
+    let payload = json!({"approvalId": id}).to_string();
+    let (status, _, body) = send_raw(address, "POST", restart, &headers, payload.as_bytes()).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(accepted.lock().unwrap().is_none());
+    let (status, _, approved) = send_raw(
+        address,
+        "POST",
+        &format!("{receipt_path}/decide"),
+        &headers,
+        br#"{"approved":true}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{approved}");
+    assert_eq!(approved["data"]["record"]["status"], "approved");
+    let (status, _, receipt) =
+        send_raw(address, "POST", restart, &headers, payload.as_bytes()).await;
+    assert_eq!(status, 202, "{receipt}");
+    assert_eq!(receipt["data"]["restartAccepted"], true);
+    assert!(receipt["data"]["previousBootId"].is_string());
+    let (status, _, _) = send_raw(address, "POST", restart, &headers, payload.as_bytes()).await;
+    assert_eq!(status, 409);
+    let (status, _, outcome) = send_raw(address, "GET", &receipt_path, &headers, b"").await;
+    assert_eq!(status, 200);
+    assert_eq!(outcome["data"]["record"]["status"], "consumed");
+    assert_eq!(
+        outcome["data"]["record"]["previousBootId"],
+        receipt["data"]["previousBootId"]
+    );
+    assert_eq!(
+        outcome["data"]["record"]["restartFailure"],
+        "Candidate failed preflight."
+    );
+    let _ = shutdown.send(());
+    let _ = server.await;
+    supervisor_task.abort();
+}
+
+async fn resource_change_request(
+    routes: &NativeRoutes, method: Method, path: &str, principal: &AuthContext, body: Value,
+) -> (StatusCode, Value) {
+    use http_body_util::BodyExt;
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+    let result = routes.handle(
+        &method, path, None, &headers, bytes::Bytes::from(body.to_string()), Some(principal), "resource-change",
+    ).await.expect("native resource change route");
+    let status = result.status();
+    let bytes = result.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn resource_change_requires_owner_approval_and_recovers_a_lost_apply_reply() {
+    let store = Wave7MockStore::new();
+    let routes = NativeRoutes::with_store(store.clone());
+    let author = make_principal(1, "chat", &["capabilities"], false);
+    let admin = make_principal(1, "admin", &["admin"], false);
+    let other = make_principal(2, "outside", &["admin"], false);
+    let (status, result) = resource_change_request(
+        &routes, Method::POST, "/api/v4/resources/changes", &author,
+        json!({"operation": "register_service", "name": "Notebook metrics", "endpoint": "https://metrics.example.test/v1"}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    assert_eq!(result["data"]["state"], "awaiting_confirmation");
+    assert_eq!(result["data"]["can_confirm"], false);
+    assert!(store.records.lock().unwrap().get(&("resource_fabric_config".into(), "1".into())).is_none());
+    let id = result["data"]["id"].as_str().unwrap();
+    let review = format!("/api/v4/resources/changes/{id}");
+    let confirm = format!("{review}/confirm");
+    assert_eq!(resource_change_request(&routes, Method::GET, &review, &other, json!(null)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &author, json!({})).await.0, StatusCode::FORBIDDEN);
+    store.lose_resource_receipt.store(true, Ordering::SeqCst);
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    drop(routes);
+    let restarted = NativeRoutes::with_store(store.clone());
+    let (_, pending) = resource_change_request(&restarted, Method::GET, &review, &admin, json!(null)).await;
+    assert_eq!(pending["data"]["state"], "applying");
+    assert!(pending["data"].get("config").is_none());
+    let (status, receipt) = resource_change_request(&restarted, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["data"]["state"], "applied");
+    assert_eq!(receipt["data"]["revision"], 1);
+    let (_, replay) = resource_change_request(&restarted, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(replay["data"], receipt["data"]);
+    let guard = store.records.lock().unwrap();
+    let (config, revision) = guard.get(&("resource_fabric_config".into(), "1".into())).unwrap();
+    assert_eq!(*revision, 1);
+    assert_eq!(config["service_nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(config["grants"], json!([]));
+}
+
+#[tokio::test]
+async fn resource_change_refuses_a_stale_review_and_keeps_observation_separate() {
+    let store = Wave7MockStore::new();
+    let routes = NativeRoutes::with_store(store.clone());
+    let admin = make_principal(1, "admin", &["admin"], false);
+    let (status, draft) = resource_change_request(
+        &routes, Method::POST, "/api/v4/resources/changes", &admin,
+        json!({"operation":"register_ssh", "host":"compute.example.test", "user":"dev",
+            "host_key_sha256":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "workspace_root":"/srv/project",
+            "known_hosts":"/srv/trust/known_hosts"}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    let old = draft["data"]["id"].as_str().unwrap();
+    let (status, response) = resource_change_request(
+        &routes, Method::PUT, "/api/v4/devices/fabric/config", &admin, json!({"expected_version":0,"ssh_hosts":[]}),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let (_, stale) = resource_change_request(
+        &routes, Method::POST, &format!("/api/v4/resources/changes/{old}/confirm"), &admin, json!({}),
+    ).await;
+    assert_eq!(stale["data"]["state"], "revision_changed");
+    assert_eq!(stale["data"]["revision"], 1);
+    assert!(store.resource_receipts.lock().unwrap().is_empty());
+    let (status, fresh) = resource_change_request(
+        &routes, Method::POST, "/api/v4/resources/changes", &admin,
+        draft["data"]["preview"]["intent"].clone(),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{fresh}");
+    let fresh = fresh["data"]["id"].as_str().unwrap();
+    let (_, approved) = resource_change_request(
+        &routes, Method::POST, &format!("/api/v4/resources/changes/{fresh}/confirm"), &admin, json!({}),
+    ).await;
+    assert_eq!(approved["data"]["state"], "applied");
+    let config = &store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())].0.clone();
+    assert_eq!(config["ssh_hosts"][0]["roots"][0]["read_only"], true);
+    assert_eq!(config["grants"][0]["capabilities"], json!(["workspace.read", "workspace.search"]));
+    assert_eq!(config["ssh_manifests"], json!([]));
+    let (status, error) = resource_change_request(
+        &routes, Method::POST, "/api/v4/resources/changes", &admin,
+        json!({"operation":"register_service","name":"Unauthorized credential",
+            "endpoint":"https://person:credential@service.example.test"}),
+    ).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!error.to_string().contains("person:credential"));
+}
+
+#[tokio::test]
+async fn colab_authorization_is_owner_bound_and_refreshes_after_api_restart() {
+    use http_body_util::BodyExt;
+    use std::{future::Future, pin::Pin};
+    use tofu_front_host::routes::colab::{
+        ColabBody, ColabNetworkError, ColabReply, ColabRequest, ColabTransport,
+    };
+
+    #[derive(Default)]
+    struct Provider {
+        exchanges: AtomicUsize,
+        refreshes: AtomicUsize,
+        lists: AtomicUsize,
+    }
+
+    impl ColabTransport for Provider {
+        fn send<'a>(
+            &'a self,
+            owner: u64,
+            request: ColabRequest,
+            bearer: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<ColabReply, ColabNetworkError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                assert_eq!(owner, 1);
+                let spec =
+                    json!({"variant":"VARIANT_GPU","accelerator":"T4","shape":"SHAPE_STANDARD"});
+                let body = match request.url.as_str() {
+                    "https://oauth2.googleapis.com/token" => {
+                        assert!(bearer.is_none());
+                        let ColabBody::Form(body) = request.body else {
+                            panic!("expected OAuth form")
+                        };
+                        let fields: HashMap<_, _> = url::form_urlencoded::parse(body.as_bytes())
+                            .into_owned()
+                            .collect();
+                        assert_eq!(fields["client_id"], "oauth-client");
+                        assert_eq!(fields["client_secret"], "oauth-secret");
+                        match fields["grant_type"].as_str() {
+                            "authorization_code" => {
+                                assert_eq!(fields["code"], "google-code");
+                                assert_eq!(fields["code_verifier"].len(), 64);
+                                assert_eq!(fields["redirect_uri"],
+                                    "https://tofu.example/proxy/15000/api/v4/resources/colab/oauth/callback");
+                                self.exchanges.fetch_add(1, Ordering::SeqCst);
+                                json!({"access_token":"short-token", "refresh_token":"persistent-refresh", "expires_in":1,
+                                    "token_type":"Bearer", "scope":"https://www.googleapis.com/auth/colaboratory"})
+                            }
+                            "refresh_token" => {
+                                assert_eq!(fields["refresh_token"], "persistent-refresh");
+                                self.refreshes.fetch_add(1, Ordering::SeqCst);
+                                json!({"access_token":"fresh-token", "expires_in":3600, "token_type":"Bearer"})
+                            }
+                            _ => panic!("unexpected grant type"),
+                        }
+                    }
+                    "https://colaboratory.googleapis.com/v1beta/runtimes" => {
+                        assert_eq!(bearer, Some("fresh-token"));
+                        self.lists.fetch_add(1, Ordering::SeqCst);
+                        json!({"runtimes":[{"name":"runtimes/t4","runtimeSpec":spec,
+                            "connectionInfo":{"url":"https://opaque.invalid", "token":"runtime-secret"}}]})
+                    }
+                    "https://colaboratory.googleapis.com/v1beta/runtimespecs" => {
+                        assert_eq!(bearer, Some("fresh-token"));
+                        json!({"runtimeSpecs":[{"key":spec,"eligible":true}]})
+                    }
+                    origin => panic!("unexpected provider URL {origin}"),
+                };
+                Ok(ColabReply {
+                    status: StatusCode::OK,
+                    body,
+                })
+            })
+        }
+    }
+
+    let directory = new_temp_dir("colab");
+    let data_dir = directory.0.clone();
+    std::fs::create_dir_all(data_dir.join("config")).unwrap();
+    std::fs::write(
+        data_dir.join("config/colab-oauth.json"),
+        json!({
+            "client_id":"oauth-client", "client_secret":"oauth-secret",
+            "redirect_uri":"https://tofu.example/proxy/15000/api/v4/resources/colab/oauth/callback",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let store = Wave7MockStore::new();
+    let provider = Arc::new(Provider::default());
+    let make_routes = || {
+        NativeRoutes::with_store(store.clone())
+            .with_data_dir(data_dir.clone())
+            .with_colab_transport(provider.clone())
+    };
+    let admin = make_principal(1, "admin", &["admin"], false);
+    let outside = make_principal(2, "outside", &["admin"], false);
+    let reader = make_principal(1, "reader", &["capabilities"], false);
+    let collection = "/api/v4/resources/colab";
+    let authorize = "/api/v4/resources/colab/oauth/authorize";
+    let callback = "/api/v4/resources/colab/oauth/callback";
+    let routes = make_routes();
+    assert_eq!(
+        resource_change_request(&routes, Method::POST, authorize, &reader, json!({}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let (status, payload) =
+        resource_change_request(&routes, Method::POST, authorize, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    let auth_url = url::Url::parse(payload["data"]["authorization_url"].as_str().unwrap()).unwrap();
+    assert_eq!(auth_url.host_str(), Some("accounts.google.com"));
+    let state = auth_url
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1;
+    let query = format!("state={state}&code=google-code");
+    let headers = HeaderMap::new();
+    let return_from_google = |principal| {
+        routes.handle(
+            &Method::GET,
+            callback,
+            Some(&query),
+            &headers,
+            bytes::Bytes::new(),
+            Some(principal),
+            "colab-callback",
+        )
+    };
+    let outside_response = return_from_google(&outside).await.unwrap();
+    assert_eq!(outside_response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        outside_response.headers()[http::header::LOCATION],
+        "/proxy/15000/#/devices/colab/authorization-failed"
+    );
+    assert_eq!(provider.exchanges.load(Ordering::SeqCst), 0);
+    let response = return_from_google(&admin).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()[http::header::LOCATION],
+        "/proxy/15000/#/devices/colab"
+    );
+    assert_eq!(
+        response.headers()[http::header::REFERRER_POLICY],
+        "no-referrer"
+    );
+    assert_eq!(
+        return_from_google(&admin).await.unwrap().headers()[http::header::LOCATION],
+        "/proxy/15000/#/devices/colab/authorization-failed"
+    );
+    assert_eq!(provider.exchanges.load(Ordering::SeqCst), 1);
+    {
+        let records = store.records.lock().unwrap();
+        let (value, _) = records
+            .get(&("resource_fabric.colab.authorization.v1".into(), "1".into()))
+            .unwrap();
+        assert!(!value.to_string().contains("persistent-refresh"));
+        assert!(!value.to_string().contains("short-token"));
+        assert!(!value.to_string().contains(&*state));
+        assert!(value["grant"]["sealed_tokens"].is_string());
+    }
+    drop(routes);
+
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let restarted = make_routes();
+    let response = restarted
+        .handle(
+            &Method::GET,
+            collection,
+            None,
+            &headers,
+            bytes::Bytes::new(),
+            Some(&admin),
+            "colab-list",
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-store");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["data"]["runtimes"][0]["name"], "runtimes/t4");
+    assert_eq!(body["data"]["runtime_specs"][0]["eligible"], true);
+    assert!(!body.to_string().contains("runtime-secret"));
+    assert!(!body.to_string().contains("opaque.invalid"));
+    assert_eq!(provider.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.lists.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        resource_change_request(&restarted, Method::GET, collection, &outside, json!(null))
+            .await
+            .1["data"]["connected"],
+        false
+    );
+    assert_eq!(provider.lists.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        resource_change_request(&restarted, Method::DELETE, collection, &admin, json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        resource_change_request(&restarted, Method::GET, collection, &admin, json!(null))
+            .await
+            .1["data"]["connected"],
+        false
+    );
+    assert_eq!(provider.lists.load(Ordering::SeqCst), 1);
 }

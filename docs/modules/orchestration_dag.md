@@ -111,10 +111,24 @@ The authenticated SQLite Sidecar advertises this owner-only command with
 `ownerScopedOrchestrationRoleAdmission` in its health response. The run, its
 journal opening, the initial task checkpoint and replay event,
 and the worker job share the run creation receipt. The boot recovery scans
-leave those accepted records for the eventual resident. The SQLite resident
-currently advertises conversation attempts. Durable model starts over the SQL
-authority return 501 until the resident's fenced execution and settlement
-operations are available.
+leave those accepted records for the resident. The SQL workflow authority
+records role entry under the current lease and prevents a replacement lease
+from obtaining a second entry. The terminal task checkpoint and task replay
+event share a receipt. The final graph transaction verifies that checkpoint
+version before publishing the run outcome. A SQLite Sidecar with the
+`ownerScopedOrchestrationRoleExecution` capability can serve the same
+owner-only public model role as TofuDB. The API also checks that the selected
+resident advertises the role for that storage endpoint. The worker records
+live progress and provider usage, drains a requested stop, and settles a
+request interrupted after entry without sending it again. PostgreSQL model
+role starts still return 501.
+
+The shared graph planner prepares an ordered chain of fresh, tool-free text
+roles with explicit models. It resolves typed text input references against
+the start seed and the already-settled prefix of the same graph. An out-of-order
+receipt or a reference to a future role cannot supply model input. Public role
+admission remains single-node until storage can publish a settled predecessor
+and its successor's queued checkpoint atomically.
 
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 

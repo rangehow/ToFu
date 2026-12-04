@@ -188,6 +188,44 @@ fn tool_free_role_plan_resolves_the_authored_model_and_preserves_seed_and_object
 }
 
 #[test]
+fn linear_role_chain_uses_committed_predecessor_outputs_in_graph_order() {
+    let definition = json!({
+        "name":"Draft and polish",
+        "nodes":[
+            {"id":"stop","type":"control","kind":"stop"},
+            {"id":"polish","type":"role","role":"general","params":{
+                "objective":"Polish the draft","model_override":"gpt-4.1","tools":[],
+                "io":{"inputs":[{"name":"draft","type":"text","from":"draft.text"}]}
+            }},
+            {"id":"start","type":"control","kind":"start","params":{"seed":"Seed draft"}},
+            {"id":"draft","type":"role","role":"general","params":{
+                "objective":"Write a draft","model_override":"gpt-4.1","tools":[]
+            }}
+        ],
+        "edges":[{"from":"draft","to":"polish"},{"from":"polish","to":"stop"},
+            {"from":"start","to":"draft"}]
+    });
+    let chain = engine_runtime::plan_text_role_chain(&definition, "").unwrap();
+    assert_eq!(chain.node_ids().collect::<Vec<_>>(), ["draft", "polish"]);
+    let first = chain.next_step(&[]).unwrap();
+    assert_eq!(first.input_context, "Seed draft");
+    let second = chain.next_step(&[("draft", "Committed draft")]).unwrap();
+    assert_eq!(second.input_context, "## draft\nCommitted draft");
+    assert!(second.messages()[1]["content"].as_str().unwrap().contains("Committed draft"));
+    assert!(chain.next_step(&[("polish", "Wrong role")]).is_none());
+    assert!(chain.next_step(&[("draft", "Draft"), ("polish", "Final")]).is_none());
+
+    let mut invalid = definition.clone();
+    invalid["nodes"][1]["params"]["tools"] = json!(["write_file"]);
+    assert!(engine_runtime::plan_text_role_chain(&invalid, "").is_err());
+    let mut forward = definition;
+    forward["nodes"][3]["params"]["io"] = json!({
+        "inputs":[{"name":"review","type":"text","from":"polish.text"}]
+    });
+    assert!(engine_runtime::plan_text_role_chain(&forward, "").is_err());
+}
+
+#[test]
 fn builtin_definitions_validate_layout_and_compile_plan() {
     let auto = specs::build_autopilot_definition("Autopilot", 40, "worker", "standard", "standard");
     assert!(graph::has_definition_layout(&auto));

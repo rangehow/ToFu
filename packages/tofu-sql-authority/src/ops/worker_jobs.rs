@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use self::process::process_claim_protected;
 use super::timers::py::{column_str, column_text, load_or_empty};
 use super::{register as add, OperationSpec, Registry};
-use crate::codec::{dump, py_eq};
+use crate::codec::dump;
 use crate::error::{fail, internal, OpResult, StorageError};
 use crate::params;
 use crate::payload::{char_len, integer, required_text, Payload};
@@ -727,6 +727,22 @@ fn worker_job_heartbeat(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     )
 }
 
+/// Pin the current SQL worker epoch and job in the caller's write transaction.
+pub(crate) fn claimed_job(session: &Session<'_>, task_id: &str, owner: i64, proof: &Value) -> OpResult<Value> {
+    let Some(proof) = proof.as_object().filter(|proof| proof.len() == 2) else {
+        return fail("database_protocol_error", "Invalid worker publication claim");
+    };
+    let worker_id = required_text(proof, "worker_id", 256)?;
+    let fence = integer(proof, "fencing_token", None, Some(1), None)?;
+    session.lock_key("worker_job", task_id);
+    let row = scoped_job_row(session, task_id, Some(owner), true)?;
+    let authority = lease_authority(session)?;
+    if !live_claim(row.as_ref(), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
+        return fail("database_conflict", "Worker claim cannot publish this job");
+    }
+    job_document(row.as_ref().expect("live claim has a row"))
+}
+
 fn worker_job_claim_state(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let worker_id = required_text(payload, "worker_id", 256)?;
@@ -760,6 +776,18 @@ pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload
     )?;
     let Some(row) = row else { return Ok(Value::Null) };
     let status = col_str(&row, "status")?;
+    let job_kind = col_str(&row, "task_kind")?;
+    let role = job_kind == crate::ops::workflows::text_role::TASK_KIND
+        && crate::ops::workflows::text_role::is_task_id(&task_id);
+    if role {
+        let checkpoint = crate::ops::workflows::text_role::owned_checkpoint(session, &task_id, user_id)?;
+        if matches!(checkpoint["status"].as_str(), Some("done" | "error" | "aborted")) {
+            return Ok(json!({
+                "accepted":false,"alreadyTerminal":true,"taskStatus":checkpoint["status"],
+                "job":job_document(&row)?,
+            }));
+        }
+    }
     if TERMINAL_STATUSES.contains(&status.as_str()) {
         return Ok(json!({"accepted": false, "alreadyTerminal": true, "job": job_document(&row)?}));
     }
@@ -769,7 +797,7 @@ pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload
     let queued = status == "queued";
     // Conversation cancellation still owes a terminal Turn. Keep its queued
     // job claimable for the domain cancel handler; transport is not settlement.
-    let domain_cancel = queued && py_eq(&row.require("task_kind")?.to_json()?, &json!("conversation-attempt"));
+    let domain_cancel = queued && (job_kind == "conversation-attempt" || role);
     let next_status = if queued && !domain_cancel { "cancelled".to_owned() } else { status.clone() };
     let terminal_at_ms = if queued && !domain_cancel { now_ms } else { 0 };
     let cancel_sequence = col_int(&row, "cancel_sequence")? + 1;
@@ -826,6 +854,25 @@ fn worker_job_complete(session: &Session<'_>, payload: &Payload) -> OpResult<Val
     let authority = lease_authority(session)?;
     if !live_claim(row.as_ref(), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
         return Ok(json!({"ok": false, "error": "stale_fence_or_cancelled"}));
+    }
+    let current = row.as_ref().expect("live claim has a row");
+    if col_str(current, "task_kind")? == crate::ops::workflows::text_role::TASK_KIND {
+        let owner = col_int(current, "user_id")?;
+        let Some(run_id) = task_id.strip_prefix("orchestration-role:") else {
+            return fail("database_conflict", "Orchestration worker job has no role run");
+        };
+        let expected = match terminal_status.as_str() {
+            "succeeded" => "done",
+            "cancelled" => "aborted",
+            _ => "error",
+        };
+        let settled = session.fetch_one(
+            "SELECT 1 AS ready FROM orchestration_runs WHERE id=? AND user_id=? AND tenant_id='' AND status=?",
+            &params![run_id, owner, expected],
+        )?;
+        if settled.is_none() || result_ref != task_id {
+            return fail("database_conflict", "Orchestration worker completion requires its settled run");
+        }
     }
     let changed = session.execute(
         "UPDATE storage_worker_jobs SET status=?, result_ref=?, error_json=?, \

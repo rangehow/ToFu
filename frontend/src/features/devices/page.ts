@@ -27,6 +27,8 @@ import { relayStatusText, subscribeRelay, type RelayState } from './relay';
 export interface DevicesPagePorts {
   backToChat(): void;
   openDevice(key: string): void;
+  openColab?(): void;
+  openResourceChange?(id: string): void;
   openWizard(confirmNodeId: string | undefined, focusKey: string): void;
   ensureRelay(): void;
   askResources?(resource?: { id: string; name: string }): void;
@@ -178,13 +180,13 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     const center = fabric?.resource_center;
     const ask = ports.askResources;
     if (fabric?.available && center && ask) {
-      const panel = renderFabricPanel(fabric, store, fabricState, () => render(store.snapshot()));
+      const panel = renderFabricPanel(fabric, store, fabricState, () => render(store.snapshot()), ports.openResourceChange);
       if (panel) advanced.append(panel);
       connections.append(pair, ...banners(snapshot), fleetSection(snapshot));
       const selection = active instanceof HTMLInputElement && focusKey === 'resource-search'
         ? [active.selectionStart, active.selectionEnd] as const : null;
       const alerts = snapshot.disconnected || snapshot.staleSources.includes('fabric') ? banners(snapshot) : [];
-      page.replaceChildren(nav(true), heading, ...alerts,
+      page.replaceChildren(nav(true, fabric.can_manage === true), heading, ...alerts,
         renderResourceCatalog(center, catalogState, ask), connections, advanced);
       if (focusKey) {
         focus(focusKey);
@@ -195,7 +197,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
       }
       return;
     }
-    const fabricSection = fabric ? renderFabricPanel(fabric, store, fabricState, () => render(store.snapshot())) : null;
+    const fabricSection = fabric ? renderFabricPanel(fabric, store, fabricState, () => render(store.snapshot()), ports.openResourceChange) : null;
     const unavailable = source?.state === 'failed'
       ? [createAlert({ variant: 'warning', title: t('devicesPage.resources.unavailable') }).el] : [];
     page.replaceChildren(
@@ -205,7 +207,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     if (focusKey) focus(focusKey);
   };
 
-  const nav = (catalog: boolean) => {
+  const nav = (catalog: boolean, canManage = false) => {
     const bar = el('header', 'devices-page__nav ui-toolbar ui-toolbar--between');
     const back = createButton({ label: t('topbar.backToChat'), variant: 'ghost', onClick: ports.backToChat });
     back.prepend(glyph('M19 12H5m7-7-7 7 7 7'));
@@ -219,7 +221,14 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     });
     add.prepend(glyph('M12 5v14M5 12h14'));
     add.dataset.focusKey = 'add';
-    bar.append(back, add);
+    const actions = el('div', 'ui-row ui-row--wrap');
+    if (canManage && ports.openColab) {
+      const button = createButton({ label: 'Google Colab', variant: 'secondary', onClick: ports.openColab });
+      button.dataset.focusKey = 'colab';
+      actions.append(button);
+    }
+    actions.append(add);
+    bar.append(back, actions);
     return bar;
   };
 

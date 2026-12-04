@@ -326,6 +326,64 @@ configuration bodies, or claims about live placement. It is advertised in
 ordinary owner conversations with storage when the tool engine supports
 conversation interaction.
 
+### Reviewing and applying registrations
+
+Ordinary chat uses `resource_change` to prepare an SSH or external HTTP(S)
+service registration. The tool returns a local review link, and the SSH
+form reaches the same review surface. Draft creation writes a control
+record scoped to the authenticated owner and original configuration
+revision. The review shows the effective endpoint, trust details and
+permission scope. The normal resource inventory changes only after an
+administrator uses the confirmation endpoint.
+
+`POST /api/v4/resources/changes` prepares a draft. `GET
+/api/v4/resources/changes/{change_id}` reads its public state. `POST
+/api/v4/resources/changes/{change_id}/confirm` compares the reviewed
+revision, persists the approved payload and applies it with the same
+storage command ID on every replay. An interrupted confirmation resumes
+through the same endpoint and ID. If the original revision changed before
+approval, the draft reports that a new review is needed. If the apply
+receipt cannot establish whether an effect already committed, the record
+reports that reconciliation is needed.
+
+One change adds one owner-scoped control record. A pending apply stores
+one versioned configuration copy. Terminal states discard that copy and
+retain the intent, approval identity and final status. Status reads make
+no durable writes. External-service registration starts with unknown
+health and no invocation grant. A configured SSH workspace is read-only.
+
+### Google Colab discovery
+
+The Google Colab action in Resources opens the account connection and
+inventory panel. The server reads the owner's assigned runtimes and account
+eligibility for hardware specifications concurrently when the panel opens or
+the owner refreshes it. The projection contains runtime identities and specs.
+Google's runtime proxy tokens and connection URLs stay within the provider
+response.
+
+Enable the Colab API for a Google web OAuth client. Register the exact browser
+callback `https://<tofu-host>/api/v4/resources/colab/oauth/callback` with
+Google, including any public reverse-proxy path prefix. Put `client_id`, `client_secret`, and `redirect_uri` in
+`data/config/colab-oauth.json` on the server and restrict that file to the
+service account. Local HTTP redirects work on loopback for development.
+Google's consent grants the Colab scope to the Tofu owner who initiated the
+flow.
+
+The state and S256 verifier are owner-bound and expire after ten minutes. The
+storage authority consumes the verifier by compare-and-swap before the server
+exchanges the code. The access and refresh tokens use the existing bound secret
+envelope. Keep `data/config/.secret_encryption.key` with storage backups when
+the key comes from that file. The most recent authorization supersedes an older
+callback. Removing the Tofu connection erases the local grant without deleting
+Google runtimes. Managed outbound requests inherit the server's shared proxy,
+bypass and route health policy.
+
+Discovery uses Google’s live REST authority rather than projecting a simulated
+device. Runtime provisioning, isolated task sessions and file transfer still
+require their own runtime wiring. [Colab runtime API](https://developers.google.com/colab/api/reference/rest)
+and [Google web OAuth](https://developers.google.com/identity/protocols/oauth2/web-server)
+define the provider boundary.
+
 ## Verification and limits
 
 ```sh

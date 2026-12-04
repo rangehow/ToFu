@@ -9,7 +9,7 @@ use crate::json_util::{canonical_digest, decode_strict_json, sha256_hex, StrictJ
 
 use super::program::readiness;
 use super::records_action::{
-    apply_action_result_core, normalize_workspace, research_direction_hash,
+    apply_action_result_core, binding_applies, normalize_workspace, research_direction_hash,
 };
 
 const JOURNAL_PART_CHARS: usize = 30_000;
@@ -116,18 +116,27 @@ fn read_material(
 fn confirmed_final_answer(message: &Value) -> Option<&str> {
     let text = message["content"].as_str()?;
     let (final_answer, leading) = message["_responses_items"].as_array()?.split_last()?;
-    if leading.iter().any(|item| item["type"] != "reasoning") {
+    if leading.iter().any(|item| item["type"] != "reasoning")
+        || final_answer["type"] != "message"
+        || final_answer["role"] != "assistant"
+        || final_answer["phase"] != "final_answer"
+        || final_answer.get("status").is_some_and(|status| status != "completed")
+        || (!final_answer["agent"].is_null() && final_answer["agent"]["agent_name"] != "/root")
+    {
         return None;
     }
-    let [content] = final_answer["content"].as_array()?.as_slice() else {
+    let content = final_answer["content"].as_array()?;
+    if content.is_empty() {
         return None;
-    };
-    (final_answer["type"] == "message"
-        && final_answer["role"] == "assistant"
-        && final_answer["phase"] == "final_answer"
-        && content["type"] == "output_text"
-        && content["text"] == text)
-        .then_some(text)
+    }
+    let mut remaining = text;
+    for part in content {
+        if part["type"] != "output_text" {
+            return None;
+        }
+        remaining = remaining.strip_prefix(part["text"].as_str()?)?;
+    }
+    remaining.is_empty().then_some(text)
 }
 
 pub(super) struct VerifiedFirstAnswer<'a> {
@@ -275,12 +284,15 @@ pub(super) fn verify_first_answer<'a>(
         return Err(Unsupported);
     }
 
-    if !workspace["capability_bindings"].is_null()
-        && !workspace["capability_bindings"]
-            .as_array()
-            .is_some_and(Vec::is_empty)
-    {
-        return Err(Unsupported);
+    if let Some(bindings) = workspace.get("capability_bindings").filter(|value| !value.is_null()) {
+        let bindings = bindings.as_array().ok_or(InvalidJournal)?;
+        for binding in bindings {
+            let capability = binding["capability"].as_str().ok_or(InvalidJournal)?;
+            let enabled = binding["enabled"].as_bool().ok_or(InvalidJournal)?;
+            if enabled && binding_applies(action, capability) {
+                return Err(Unsupported);
+            }
+        }
     }
     let mut current_basis =
         json!({"hypothesis":workspace["hypothesis"],"protocol":workspace["protocol"]});
@@ -403,6 +415,22 @@ mod tests {
         };
         assert!(check(vec![answer.clone()]));
         assert!(check(vec![reasoning.clone(), answer.clone()]));
+        let mut split = answer.clone();
+        split["content"] = json!([
+            {"type":"output_text","text":"dra"},
+            {"type":"output_text","text":"ft"}
+        ]);
+        split["status"] = json!("completed");
+        split["agent"] = json!({"agent_name":"/root"});
+        assert!(check(vec![reasoning.clone(), split.clone()]));
+        let mut unresolved = split.clone();
+        unresolved["status"] = json!("in_progress");
+        assert!(!check(vec![unresolved]));
+        let mut foreign = split.clone();
+        foreign["agent"] = json!({"agent_name":"/worker"});
+        assert!(!check(vec![foreign]));
+        split["content"][1]["type"] = json!("refusal");
+        assert!(!check(vec![split]));
         assert!(!check(vec![reasoning.clone()]));
         assert!(!check(vec![answer.clone(), reasoning.clone()]));
         assert!(!check(vec![answer.clone(), answer.clone()]));
@@ -446,7 +474,8 @@ mod tests {
         "_responses_items":[
             {"type":"reasoning","id":"rs_fixture","encrypted_content":"opaque","summary":[]},
             {"type":"message","role":"assistant","phase":"final_answer",
-             "content":[{"type":"output_text","text":content}]}
+             "content":[{"type":"output_text","text":&content[..1]},
+                        {"type":"output_text","text":&content[1..]}]}
         ]}});
         assert!(confirmed_final_answer(&json!({"role":"assistant","content":content})).is_none());
         let (mut response_header, mut response_parts) = material(&binding, "response", &response);
@@ -500,6 +529,24 @@ mod tests {
         assert_eq!(proposed["usage_snapshot"]["agent_tokens"], 47);
         assert_eq!(proposed["tool_receipts"], json!([]));
         assert!(!proposed.to_string().contains("rs_fixture"));
+
+        let mut with_other_tools = workspace.clone();
+        with_other_tools["capability_bindings"] = json!([{
+            "capability":"compute.submit","provider":"retained","tool":"mcp__retained__submit",
+            "schema_hash":"schema","enabled":true,"argument_defaults":{},"notes":"",
+        }]);
+        let recovered = verify(11, &with_other_tools, &response_parts).unwrap();
+        assert_eq!(
+            recovered["workspace"]["capability_bindings"],
+            with_other_tools["capability_bindings"]
+        );
+        with_other_tools["capability_bindings"][0]["capability"] = json!("literature.search");
+        assert!(matches!(
+            verify(11, &with_other_tools, &response_parts),
+            Err(ManuscriptResumeError::Unsupported)
+        ));
+        with_other_tools["capability_bindings"][0]["enabled"] = json!(false);
+        assert!(verify(11, &with_other_tools, &response_parts).is_ok());
 
         assert!(matches!(
             verify(12, &workspace, &response_parts),

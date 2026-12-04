@@ -1552,6 +1552,27 @@ fn attended_checkpoint_usage(events: &[Value]) -> Option<TurnUsageTotals> {
     (pending.is_none() && usage.rounds > 0).then_some(usage)
 }
 
+fn load_owned_reference(
+    client: &StorageV2Client,
+    owner: u64,
+    id: &str,
+) -> Result<Option<tofu_business_domains::conv_ref::reference::ConversationReference>, String> {
+    use tofu_business_domains::conv_ref::reference::{read_reference, ReadError};
+    match read_reference(id, false, |window, before| {
+        let mut payload = json!({
+            "user_id":owner,"conv_id":id,"derive_messages":true,"message_window":window,
+        });
+        if let Some(before) = before {
+            payload["before_sequence"] = json!(before);
+        }
+        client.query("conversation.get", payload.as_object(), None, None)
+    }) {
+        Ok(reference) => Ok(reference),
+        Err(ReadError::Storage(error)) if matches!(error.code.as_str(), "database_not_found" | "database_forbidden") => Ok(None),
+        Err(_) => Err("Could not read a consistent owned conversation reference".into()),
+    }
+}
+
 fn load_initial_messages(
     client: &StorageV2Client,
     owner_user_id: u64,
@@ -1566,11 +1587,14 @@ fn load_initial_messages(
     }
     let mut chain = Vec::new();
     let mut visited = HashSet::new();
+    let mut references = HashMap::new();
+    let load_references = config.get("_loadOwnedConversationReferences") == Some(&Value::Bool(true));
     let mut cursor = turn
         .get("parentTurnId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let submitted_parent = cursor.clone();
     while let Some(parent_id) = cursor {
         if chain.len() >= MAX_HISTORY_CHAIN_STEPS || !visited.insert(parent_id.clone()) {
             break;
@@ -1578,18 +1602,49 @@ fn load_initial_messages(
         let parent = read_turn_record(client, owner_user_id, conversation_id, &parent_id)
             .map_err(|err| format!("failed reading parent turn {parent_id}: {}", err.message))?;
         let actor = parent.get("actor").and_then(Value::as_str).unwrap_or("");
-        let content = parent
-            .get("projection")
-            .and_then(|p| p.get("content"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if !content.is_empty() {
-            let role = match actor {
-                "assistant" => Role::Assistant,
-                _ => Role::User,
+        let projection = parent["projection"].as_object();
+        let content = projection.and_then(|p| p.get("content")).and_then(Value::as_str).unwrap_or("");
+        let mut formatted = content.to_owned();
+        if let Some(projection) = projection.filter(|_| actor == "human") {
+            use tofu_tasks_handlers::conv_message_builder::{
+                format_conversation_references, format_reply_quotes,
             };
-            chain.push(Message::text(role, content));
+            if !content.is_empty() {
+                formatted = format_reply_quotes(projection, content);
+            }
+            let ids = projection.get("convRefs").and_then(Value::as_array).filter(|ids| !ids.is_empty());
+            if ids.is_some() && !load_references && submitted_parent.as_deref() == Some(parent_id.as_str()) {
+                return Err("Conversation reference scope is unavailable for the submitted Turn".into());
+            }
+            if let Some(ids) = ids.filter(|_| load_references) {
+                let mut selected = Vec::with_capacity(ids.len());
+                for entry in ids {
+                    let id = entry["id"].as_str().filter(|id| !id.is_empty() && *id != conversation_id)
+                        .ok_or("Invalid owned conversation reference")?;
+                    use std::collections::hash_map::Entry;
+                    let reference = match references.entry(id.to_owned()) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => entry.insert(
+                            load_owned_reference(client, owner_user_id, id)?),
+                    };
+                    match reference {
+                        Some(reference) => selected.push(json!({
+                            "id":id, "title":reference.title, "text":reference.text,
+                        })),
+                        None if submitted_parent.as_deref() == Some(parent_id.as_str()) => {
+                            return Err("A submitted conversation reference is no longer available".into());
+                        }
+                        None => selected.push(json!({
+                            "id":id, "title":entry["title"], "text":"The referenced conversation is no longer available.",
+                        })),
+                    }
+                }
+                formatted = format_conversation_references(&selected, &formatted);
+            }
+        }
+        if !formatted.is_empty() {
+            let role = if actor == "assistant" { Role::Assistant } else { Role::User };
+            chain.push(Message::text(role, formatted));
         }
         cursor = parent
             .get("parentTurnId")
@@ -2443,9 +2498,31 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
-    let browser = consultation.is_none().then(|| {
-        super::tools::browser::BrowserTools::for_turn(&ctx.browser, &Value::Object(attempt_config.clone()))
-    }).flatten();
+    let web_search_enabled =
+        consultation.is_none() && super::tools::web::search_enabled(&attempt_config);
+    if !web_search_enabled {
+        if let Some(specs) = attempt_config
+            .get_mut("tools")
+            .and_then(Value::as_array_mut)
+        {
+            specs.retain(|spec| !super::tools::web::is_search_spec(spec));
+        }
+    } else if ctx.mcp_client.is_some() || ctx.web_config.search_endpoint.is_some() {
+        let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
+        if let Some(specs) = specs.as_array_mut() {
+            super::tools::web::advertise_search(specs);
+        }
+    }
+
+    let browser = consultation
+        .is_none()
+        .then(|| {
+            super::tools::browser::BrowserTools::for_turn(
+                &ctx.browser,
+                &Value::Object(attempt_config.clone()),
+            )
+        })
+        .flatten();
     if let Some(browser) = &browser {
         let mut specs = attempt_config.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
         browser.advertise(ctx.owner_user_id, &mut specs);
@@ -2494,6 +2571,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         None => &provider,
     };
     let mut turn_web_cfg = ctx.web_config.clone();
+    turn_web_cfg.search_enabled = web_search_enabled;
     if let Some(endpoint) = attempt_config
         .get("searchEndpoint")
         .or_else(|| attempt_config.get("search_endpoint"))
@@ -3106,7 +3184,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         None => ResidentControlHandler::new(Arc::clone(&registry)),
     };
     handler.bind_storage_client(Arc::clone(&authority.client));
-    let kinds: &[_] = if authority.backend == StorageBackend::TofuDb {
+    let can_execute_roles = authority.backend == StorageBackend::TofuDb
+        || (authority.backend == StorageBackend::Sqlite
+            && authority.client.health(None)["ownerScopedOrchestrationRoleExecution"] == 1);
+    let kinds: &[_] = if can_execute_roles {
         &[CONVERSATION_ATTEMPT_KIND, orchestration_text_role::KIND]
     } else {
         &[CONVERSATION_ATTEMPT_KIND]

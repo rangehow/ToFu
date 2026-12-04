@@ -1,5 +1,27 @@
 # Free search reliability
 
+## Native multi-engine search
+
+`SearchRuntime::web_search` applies one deadline to provider responses and
+optional page acquisition. Results received by that deadline remain available,
+with a timeout fact for each unfinished engine and a partial-coverage marker.
+SearXNG results retain warnings about unavailable upstream engines. Follow-up
+candidates with uncertain relevance remain distinguishable from established
+matches. Waiting for every engine can spend the full request timeout and
+hide results that already arrived.
+
+The default native engine set includes the independent Mwmbl public index.
+Its anonymous v2 search response feeds the common URL and relevance checks.
+A Mwmbl result carries a coverage warning when the query requests freshness.
+[Mwmbl API v2](https://api.mwmbl.org/api/v2/docs)
+
+The resident model can request independent queries in one `web_search` call.
+The owner-bound search host uses the common native search pipeline and
+the shared outbound transport. `web_fetch` projects focused passages after
+reading the received source, so evidence beyond a short preview stays eligible.
+Offline verification uses the `http_fetch` Rust tests, the MCP exact route
+and owner-isolation tests, and the resident streaming and tools suite.
+
 Tofu-search's search capability must work without paid search APIs, subscription
 credentials or a hosted service purchase. Public engines and local extraction
 remain the core. A caller may configure a self-hosted SearXNG instance; this is

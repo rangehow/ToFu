@@ -154,7 +154,7 @@ pub fn validate_forwarded_server_options(
             }
         }
         if item.starts_with('-') {
-            return Some("unsupported server option; run `python server.py --help`".into());
+            return Some("unsupported server option. Run `tofu ctl --help`".into());
         }
         return Some("positional server arguments are not supported".into());
     }

@@ -1,8 +1,4 @@
-//! Native Rust bootstrap status HTTP server (SSE EventBus + API config form),
-//! bootstrap runtime config loader, and LLM diagnosis client.
-//!
-//! Replaces `bootstrap_pkg/status_page.py` (871L) and `bootstrap_pkg/runtime.py`
-//! (226L) natively inside `tofu`.
+//! Loopback SSE status page, API configuration form and startup settings.
 
 use crate::bootstrap_providers;
 use serde_json::{json, Map, Value};
@@ -10,7 +6,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -25,7 +20,6 @@ pub const MAX_EVENT_BYTES: usize = 16 * 1024;
 pub const MAX_SUBSCRIBERS: usize = 8;
 pub const MAX_JSON_BYTES: usize = 16 * 1024;
 pub const MAX_HANDLERS: usize = 12;
-const MAX_DIAGNOSIS_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SseEvent {
@@ -209,15 +203,6 @@ impl Default for EventBus {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct BootstrapConfig {
-    pub api_keys: Vec<String>,
-    pub base_url: String,
-    pub model: String,
-    pub host: String,
-    pub port: u16,
-}
-
 /// Validate `PORT` from environment (1..=65535, default 15000).
 pub fn runtime_port(env: &Env) -> Result<u16, String> {
     let raw = env.get("PORT").map(String::as_str).unwrap_or("15000");
@@ -225,43 +210,13 @@ pub fn runtime_port(env: &Env) -> Result<u16, String> {
         .ok_or_else(|| format!("PORT must be an integer from 1 to 65535 (got '{raw}')"))
 }
 
-/// Read bootstrap LLM & server config from merged environment + dotenv.
-pub fn get_config(env: &Env) -> Result<BootstrapConfig, String> {
-    let api_keys: Vec<String> =
-        if let Some(keys_env) = env.get("LLM_API_KEYS").filter(|s| !s.is_empty()) {
-            keys_env
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        } else if let Some(single) = env.get("LLM_API_KEY").filter(|s| !s.is_empty()) {
-            vec![single.clone()]
-        } else {
-            Vec::new()
-        };
-    let base_url = env
-        .get("LLM_BASE_URL")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| "https://api.openai.com/v1".into());
-    let model = env
-        .get("LLM_MODEL")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| "gpt-4.1-mini".into());
+/// Read the native serving endpoint from merged environment and dotenv.
+pub fn get_config(env: &Env) -> Result<(String, u16), String> {
     let host = env
         .get("BIND_HOST")
         .cloned()
         .unwrap_or_else(|| "0.0.0.0".into());
-    let port = runtime_port(env)?;
-    Ok(BootstrapConfig {
-        api_keys,
-        base_url,
-        model,
-        host,
-        port,
-    })
+    Ok((host, runtime_port(env)?))
 }
 
 /// Merge `.env` values into process environment without overwriting existing vars.
@@ -272,205 +227,6 @@ pub fn load_dotenv_into_env(project: &Path) -> Result<Env, String> {
         merged.entry(k).or_insert(v);
     }
     Ok(merged)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LlmDiagnosis {
-    pub packages: Vec<String>,
-    pub diagnosis: String,
-    pub unresolvable: bool,
-}
-
-fn strip_markdown_fences(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    let without_open = if let Some(rest) = trimmed.strip_prefix("```json") {
-        rest.trim_start()
-    } else if let Some(rest) = trimmed.strip_prefix("```") {
-        rest.trim_start()
-    } else {
-        trimmed
-    };
-    without_open
-        .strip_suffix("```")
-        .map(str::trim_end)
-        .unwrap_or(without_open)
-}
-
-/// Ask the configured LLM API to diagnose a startup traceback and suggest pip packages.
-pub fn call_llm_diagnosis(error_text: &str, cfg: &BootstrapConfig, env: &Env) -> LlmDiagnosis {
-    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-    let tail = truncate_tail_utf8(error_text, 6000);
-    let prompt = format!(
-        "You are a Python dependency troubleshooter.\n\n\
-         The user ran ``python server.py`` and got the error below.\n\
-         Your job:\n\
-         1. Diagnose the root cause.\n\
-         2. If the fix is to ``pip install`` one or more packages, list them.\n\
-         3. If the error is NOT fixable via pip (e.g. wrong Python version,\n\
-            missing C libraries, code bugs), set \"unresolvable\" to true\n\
-            and explain why in \"diagnosis\".\n\n\
-         RULES:\n\
-         - Return ONLY valid JSON — no markdown fences, no commentary.\n\
-         - Package names must be pip-installable names\n\
-           (e.g. \"python-dateutil\" not \"dateutil\").\n\
-         - If a ModuleNotFoundError names a module like \"foo.bar\",\n\
-           the pip package is usually just \"foo\" — but use your knowledge\n\
-           to map correctly (e.g. module \"cv2\" → pip \"opencv-python\").\n\
-         - When you see a missing package, suggest only dependencies actually\n\
-           required by the failing native Quart stack.\n\
-         - Never suggest system packages (apt/yum), only pip packages.\n\
-         - Personal deployments use SQLite. Distributed PostgreSQL is an\n\
-           externally managed platform dependency. Never suggest installing a\n\
-           database server, changing deployment mode, or falling back between\n\
-           storage authorities.\n\n\
-         Respond with this JSON schema:\n\
-         {{\n\
-           \"packages\": [\"pkg1\", \"pkg2\"],\n\
-           \"diagnosis\": \"Human-readable explanation\",\n\
-           \"unresolvable\": false\n\
-         }}\n\n\
-         --- ERROR OUTPUT ---\n\
-         {tail}\n\
-         --- END ---\n"
-    );
-
-    let body = json!({
-        "model": cfg.model,
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": 1024,
-        "temperature": 0.2,
-        "stream": false,
-    })
-    .to_string();
-
-    let bypass_host = bootstrap_providers::parse_http_url(&url)
-        .ok()
-        .is_some_and(|parsed| {
-            env.get("PROXY_BYPASS_DOMAINS")
-                .map(|raw| {
-                    raw.split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .any(|suffix| parsed.host.ends_with(suffix))
-                })
-                .unwrap_or(false)
-        });
-
-    let mut last_err = String::from("no API keys configured");
-    for key in &cfg.api_keys {
-        // Write Authorization header to a private 0600 temp file so neither key
-        // nor request body leaks on process argv.
-        let tmp_cfg = std::env::temp_dir().join(format!(
-            ".tofu-llm-cfg-{}-{}.tmp",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let escaped_key = key.replace('\\', "\\\\").replace('"', "\\\"");
-        let cfg_content = format!("header = \"Authorization: Bearer {escaped_key}\"\n");
-        let write_ok = (|| -> io::Result<()> {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp_cfg)?;
-            f.write_all(cfg_content.as_bytes())
-        })();
-        if let Err(err) = write_ok {
-            last_err = err.to_string();
-            continue;
-        }
-        let mut real_cmd = Command::new("curl");
-        real_cmd.args([
-            "-sS",
-            "--max-time",
-            "60",
-            "--max-filesize",
-            &(MAX_DIAGNOSIS_BYTES + 1).to_string(),
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "-K",
-            &tmp_cfg.to_string_lossy(),
-            "--data-binary",
-            "@-",
-        ]);
-        if bypass_host {
-            real_cmd.args(["--noproxy", "*"]);
-        }
-        real_cmd.arg(&url);
-        real_cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let result = (|| -> Result<LlmDiagnosis, String> {
-            let mut child = real_cmd.spawn().map_err(|e| e.to_string())?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(body.as_bytes());
-            }
-            let out = child.wait_with_output().map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
-            }
-            if out.stdout.len() > MAX_DIAGNOSIS_BYTES {
-                return Err("Diagnosis response exceeds 64 KiB".into());
-            }
-            let raw: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-            let content = raw["choices"][0]["message"]["content"]
-                .as_str()
-                .ok_or_else(|| "missing message content".to_owned())?;
-            let stripped = strip_markdown_fences(content);
-            let diag: Value = serde_json::from_str(stripped).map_err(|e| e.to_string())?;
-            let Some(obj) = diag.as_object() else {
-                return Err("Invalid diagnosis response shape".into());
-            };
-            let packages = match obj.get("packages") {
-                None => Vec::new(),
-                Some(Value::Array(arr)) => {
-                    let mut out = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        let Some(s) = item.as_str() else {
-                            return Err("Invalid diagnosis response shape".into());
-                        };
-                        out.push(s.to_owned());
-                    }
-                    out
-                }
-                _ => return Err("Invalid diagnosis response shape".into()),
-            };
-            let diagnosis = match obj.get("diagnosis") {
-                None => String::new(),
-                Some(Value::String(s)) => s.clone(),
-                _ => return Err("Invalid diagnosis response shape".into()),
-            };
-            let unresolvable = match obj.get("unresolvable") {
-                None => false,
-                Some(Value::Bool(b)) => *b,
-                _ => return Err("Invalid diagnosis response shape".into()),
-            };
-            Ok(LlmDiagnosis {
-                packages,
-                diagnosis,
-                unresolvable,
-            })
-        })();
-        let _ = std::fs::remove_file(&tmp_cfg);
-        match result {
-            Ok(diag) => return diag,
-            Err(err) => last_err = err,
-        }
-    }
-
-    LlmDiagnosis {
-        packages: Vec::new(),
-        diagnosis: format!("Could not reach LLM API to diagnose the error: {last_err}"),
-        unresolvable: true,
-    }
 }
 
 /// Validate a configuration text field identically to `status_page._config_text`.

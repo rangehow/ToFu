@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn tofu_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tofu")
@@ -1634,6 +1634,13 @@ fn bootstrap_cli_help_version_validation_and_busy_port_refusal() {
     assert!(String::from_utf8_lossy(&bad_opt.stderr)
         .contains("server command-line options are not supported"));
 
+    let retired = Command::new(tofu_bin())
+        .args(["bootstrap", "--python=/unused/python3"])
+        .output()
+        .unwrap();
+    assert_eq!(retired.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&retired.stderr).contains("--python was removed"));
+
     // Invalid PORT rejected with exit 2
     let bad_port = Command::new(tofu_bin())
         .args(["bootstrap", "--project", &dir.path().to_string_lossy()])
@@ -1671,6 +1678,176 @@ fn bootstrap_cli_help_version_validation_and_busy_port_refusal() {
         String::from_utf8_lossy(&busy_res.stderr).contains("Refusing to switch ports implicitly")
     );
     drop(listener);
+}
+
+#[test]
+fn bootstrap_starts_the_native_server_without_probing_a_python_interpreter() {
+    let dir = TempDir::new("bootstrap-native-only");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    fs::write(
+        dir.path().join(".env"),
+        format!("BIND_HOST=127.0.0.1\nPORT={port}\n"),
+    )
+    .unwrap();
+    let server = dir.path().join("tofu-server");
+    let interpreter = dir.path().join("python-probe");
+    for (path, script) in [
+        (&server, "#!/bin/sh\nprintf '%s\\n' \"$@\" > native-argv\n"),
+        (
+            &interpreter,
+            "#!/bin/sh\nprintf probed > \"$TOFU_TEST_PYTHON_PROBE\"\n",
+        ),
+    ] {
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(
+        dir.path().join(".tofu_env.json"),
+        json!({"python": interpreter}).to_string(),
+    )
+    .unwrap();
+
+    let output = Command::new(tofu_bin())
+        .args(["bootstrap", "--project"])
+        .arg(dir.path())
+        .env_remove("PORT")
+        .env_remove("BIND_HOST")
+        .env("TOFU_SERVER_BINARY", &server)
+        .env(
+            "TOFU_TEST_PYTHON_PROBE",
+            dir.path().join("python-was-invoked"),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let argv = fs::read_to_string(dir.path().join("native-argv")).unwrap();
+    assert_eq!(argv, format!("serve\n--listen\n127.0.0.1:{port}\n"));
+    assert!(!dir.path().join("python-was-invoked").exists());
+}
+
+#[test]
+fn bootstrap_reports_the_native_failure_and_restarts_with_saved_config() {
+    struct BootstrapChild(std::process::Child);
+    impl BootstrapChild {
+        fn exit_code(&mut self) -> Option<i32> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    return status.code();
+                }
+                assert!(Instant::now() < deadline, "bootstrap did not exit");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    impl Drop for BootstrapChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = TempDir::new("bootstrap-native-failure");
+    let endpoint = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let port = endpoint.port();
+    let secret = "private-bootstrap-credential";
+    fs::write(
+        dir.path().join(".env"),
+        format!("BIND_HOST=127.0.0.1\nPORT={port}\nLLM_API_KEY={secret}\n"),
+    )
+    .unwrap();
+    let server = dir.path().join("tofu-server");
+    fs::write(
+        &server,
+        r#"#!/bin/sh
+if [ "$LLM_API_KEYS" = "new-bootstrap-key" ] && [ "$LLM_MODEL" = "fixture-model" ]; then
+  exit 0
+fi
+printf 'startup fixture: %s\n' "$LLM_API_KEY" >&2
+exit 47
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+    let start = || {
+        BootstrapChild(
+            Command::new(tofu_bin())
+                .args(["bootstrap", "--project"])
+                .arg(dir.path())
+                .env_remove("PORT")
+                .env_remove("BIND_HOST")
+                .env_remove("LLM_API_KEY")
+                .env_remove("LLM_API_KEYS")
+                .env_remove("LLM_MODEL")
+                .env("TOFU_SERVER_BINARY", &server)
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let status_request = |request: &str| -> std::io::Result<String> {
+        let mut stream = TcpStream::connect_timeout(&endpoint, Duration::from_millis(100))?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.write_all(request.as_bytes())?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        Ok(response)
+    };
+    let events_request =
+        format!("GET /bootstrap/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    let read_events = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            // The launcher briefly listens on this port during its preflight check.
+            // Wait for the HTTP status stream itself before sending a config write.
+            if let Ok(response) = status_request(&events_request) {
+                if response.starts_with("HTTP/1.1 200") {
+                    break response;
+                }
+            }
+            assert!(Instant::now() < deadline, "status page unavailable");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    let mut failed = start();
+    let events = read_events();
+    assert!(events.contains("event: done"), "{events}");
+    assert!(
+        events.contains("tofu-server exited with code 47"),
+        "{events}"
+    );
+    assert!(events.contains("tofu doctor"), "{events}");
+    assert!(events.contains("startup fixture: [redacted]"), "{events}");
+    assert!(!events.contains(secret));
+    assert_eq!(
+        unsafe { libc::kill(failed.0.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    assert_eq!(failed.exit_code(), Some(47));
+
+    let mut restarted = start();
+    read_events();
+    let body = r#"{"api_key":"new-bootstrap-key","model":"fixture-model"}"#;
+    let response = status_request(&format!(
+        "POST /bootstrap/save-config HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    ))
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains(r#""ok":true"#), "{response}");
+    assert_eq!(restarted.exit_code(), Some(0));
 }
 
 #[test]

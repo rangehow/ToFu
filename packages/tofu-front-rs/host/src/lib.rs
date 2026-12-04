@@ -379,14 +379,6 @@ impl FrontHost {
                 return Ok(with_request_id(resp, &request_id));
             }
         }
-        if let Some(routes) = &self.native_routes {
-            if matches!(
-                request.uri().path(),
-                "/api/browser/poll" | "/api/v4/browser/poll"
-            ) {
-                routes.note_browser_poll_attempt();
-            }
-        }
         let mut principal: Option<AuthContext> = None;
         if let Some(auth) = &self.auth {
             let path = request.uri().path();
@@ -737,9 +729,6 @@ impl FrontHost {
         }
         if matches!(req_path, "/api/desktop/poll" | "/api/v4/desktop/poll") {
             routes.note_desktop_poll();
-        } else if matches!(req_path, "/api/browser/poll" | "/api/v4/browser/poll") {
-            routes.note_browser_poll();
-            routes.note_browser_poll_attempt();
         } else if matches!(
             req_path,
             "/api/v4/mcp/connect"

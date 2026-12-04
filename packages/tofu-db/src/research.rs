@@ -180,9 +180,17 @@ pub struct ArtifactUpsertRequest {
 }
 
 #[derive(Clone, Debug)]
-pub struct ManuscriptSettlement {
+pub struct ActionSettlement {
     pub terminal: Value,
     pub response_digest: String,
+    pub analysis: Option<AnalysisEvidence>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AnalysisEvidence {
+    pub request_digest: String,
+    pub experiment_task: String,
+    pub run_id: String,
 }
 
 #[derive(Clone, Debug)]
@@ -201,7 +209,7 @@ pub enum ResearchRequest {
     },
     WorkspacePut {
         artifact_proof: Option<Value>,
-        manuscript_settlement: Option<ManuscriptSettlement>,
+        action_settlement: Option<ActionSettlement>,
         paper_hash: String,
         lang: String,
         expected_revision: u64,
@@ -855,10 +863,10 @@ fn research_action_record(
         .transpose()
 }
 
-fn manuscript_terminal_key(
+fn action_terminal_key(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
-    settlement: &ManuscriptSettlement,
+    settlement: &ActionSettlement,
 ) -> io::Result<String> {
     let terminal = &settlement.terminal;
     let owner_id = tx.owner_user_id();
@@ -932,7 +940,82 @@ fn manuscript_terminal_key(
             "Research response accounting or action effects changed",
         ));
     }
+    if let Some(evidence) = &settlement.analysis {
+        validate_analysis_source(database, tx, &key, &actor["binding"], &usage, settlement, evidence)?;
+    }
     Ok(key)
+}
+
+fn validate_analysis_source(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    key: &str,
+    binding: &Value,
+    usage: &Value,
+    settlement: &ActionSettlement,
+    evidence: &AnalysisEvidence,
+) -> io::Result<()> {
+    let invalid = || conflict("Research analysis source or request evidence changed");
+    let call = format!("{key}1");
+    let (intent, 1) = research_action_record(database, tx, "research.model_call_intents.v1", &call)?
+        .ok_or_else(invalid)? else { return Err(invalid()); };
+    let (request, 1) = research_action_record(database, tx, "research.request_contexts.v1", &format!("{key}{}", evidence.request_digest))?
+        .ok_or_else(invalid)? else { return Err(invalid()); };
+    let (response, 1) = research_action_record(database, tx, "research.model_responses.v1", &call)?
+        .ok_or_else(invalid)? else { return Err(invalid()); };
+    let definition = &request["action_definition"];
+    if [usage, &intent, &request, &response].iter().any(|row| row["schema_version"] != 1)
+        || usage["usage_mapping_received"] != true || usage["ordinal"] != 1
+        || usage["admission_id"] != intent["admission_id"]
+        || intent["binding"] != *binding || intent["request_digest"] != evidence.request_digest
+        || intent["ordinal"] != 1 || intent["round_index"] != 0
+        || request["binding"] != *binding || request["request_digest"] != evidence.request_digest
+        || definition["action"] != "analyze" || definition["confirm_external_writes"] != false
+        || definition["expected_revision"] != binding["revision"] || definition["lang"] != binding["lang"]
+        || response["binding"] != *binding || response["ordinal"] != 1
+        || response["admission_id"] != intent["admission_id"] || response["response_digest"] != settlement.response_digest
+    {
+        return Err(invalid());
+    }
+    if binding["task_id"] == evidence.experiment_task {
+        return Err(invalid());
+    }
+    let owner = tx.owner_user_id();
+    let experiment = json!({"task_id":evidence.experiment_task}).to_string();
+    let experiment_key = format!("{owner}:{:x}:", Sha256::digest(experiment.as_bytes()));
+    let (prior, 1) = research_action_record(database, tx, ACTION_TERMINAL, &experiment_key)?
+        .ok_or_else(invalid)? else { return Err(invalid()); };
+    if prior["schema_version"] != 1 || prior["user_id"] != owner || prior["task_id"] != evidence.experiment_task
+        || prior["direction_hash"] != binding["direction_hash"] || prior["lang"] != binding["lang"]
+        || prior["action"] != "experiment" || prior["status"] != "done"
+        || prior["replay_allowed"] != false || prior["result"]["action"] != "experiment"
+    {
+        return Err(invalid());
+    }
+    let workspace = workspace_get(database, tx, binding["direction_hash"].as_str().ok_or_else(invalid)?,
+        binding["lang"].as_str().ok_or_else(invalid)?)?.ok_or_else(invalid)?;
+    let current: Value = serde_json::from_slice(&workspace).map_err(|_| invalid())?;
+    let runs = &current["workspace"]["runs"];
+    let matched = runs.as_array().into_iter().flatten().find(|run| {
+        run["id"] == evidence.run_id && run["task_id"] == evidence.experiment_task
+            && run["execution_status"] == "completed"
+    }).ok_or_else(invalid)?;
+    let updated = &settlement.terminal["result"]["workspace"];
+    if current["revision"] != binding["revision"] || updated["stage"] != "evidence"
+        || ["runs", "figures", "tables", "hypothesis", "protocol", "source_files", "manuscript",
+            "compilation", "publication", "capability_bindings"].iter()
+            .any(|field| updated[field] != current["workspace"][field])
+        || !prior["result"]["workspace"]["runs"].as_array().is_some_and(|runs| runs.contains(matched))
+        || !matched["tool_receipts"].as_array().is_some_and(|receipts| receipts.iter().any(|row| {
+            row["status"] == "done" && row["result_digest"].as_str().is_some_and(|digest| digest.len() == 64
+                && digest.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')))
+                && row["artifact_ref"].as_str().is_some_and(|path| !path.is_empty())
+                && matched["artifact_refs"].as_array().is_some_and(|refs| refs.contains(&row["artifact_ref"]))
+        }))
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 pub fn execute(
@@ -961,13 +1044,13 @@ pub fn execute(
             updated_at_seconds,
             workspace,
             artifact_proof,
-            manuscript_settlement,
+            action_settlement,
             physical_updated_at_ms,
         } => {
-            let terminal = manuscript_settlement
+            let terminal = action_settlement
                 .as_ref()
                 .map(|pending| {
-                    manuscript_terminal_key(database, transaction, pending)
+                    action_terminal_key(database, transaction, pending)
                         .map(|key| (key, &pending.terminal))
                 })
                 .transpose()?;

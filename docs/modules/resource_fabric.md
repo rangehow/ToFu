@@ -372,6 +372,20 @@ no durable writes. External-service registration starts with unknown
 health and no invocation grant. An SSH workspace starts read-only unless
 the owner explicitly approves write access to its registered root.
 
+### Registering a Home workspace in chat
+
+Specify the workspace name and its existing Home directory in the
+conversation. `register_workspace` returns a review with the directory and
+the requested access. Approval checks the canonical directory and saves its
+resource, root grant, and primary logical binding together. The default is
+read-only. An explicit write request appears in the review. The Home server’s
+own storage is excluded.
+
+An automatically registered current directory was rejected because a
+conversation may use an unintended working directory. The saved logical ID
+survives a later move and can be used in resource placement queries.
+The settled route fixture used a 265-byte approval record.
+
 ### Google Colab discovery and allocation
 
 The Google Colab action in Resources opens the account connection and

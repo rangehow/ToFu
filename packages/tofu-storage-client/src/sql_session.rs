@@ -188,6 +188,17 @@ fn refusal(code: &str, message: &'static str) -> WireResponse {
     }
 }
 
+fn paper_library_read(operation: &str) -> bool {
+    matches!(
+        operation,
+        "paper.library.list"
+            | "paper.library.summaries"
+            | "paper.library.get"
+            | "paper.library.reader"
+            | "paper.library.inputs"
+    )
+}
+
 fn supported_kind(
     operation: &str,
     worker_owner_scope: bool,
@@ -224,6 +235,7 @@ fn supported_kind(
         }
         "system.health" => Some("health"),
         "system.metrics" => Some("metrics"),
+        operation if paper_library_read(operation) => Some("query"),
         "system.schema_version"
         | "credential.exists"
         | "credential.validate"
@@ -603,6 +615,8 @@ impl SessionTransport for SqlSession {
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.is_empty()))
             || (manual_record && record_digest.is_none())
+            || (paper_library_read(operation)
+                && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
                 && !myday_record
                 && !manual_record

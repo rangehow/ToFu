@@ -39,6 +39,15 @@ export function openResourceChange(
       return;
     }
     const { intent } = current.preview;
+    if (intent.operation === 'register_workspace') {
+      body.append(el('h3', '', t('devicesPage.change.registerWorkspace')));
+      renderFacts([
+        [t('devicesPage.wizard.name'), intent.name],
+        [t('devicesPage.fabric.sshRootPath'), intent.workspace_root],
+      ]);
+      renderApproval(current, t(intent.workspace_write ? 'devicesPage.change.readWrite' : 'devicesPage.change.readOnly'));
+      return;
+    }
     if (intent.operation === 'prepare_colab') {
       renderColab(current);
       return;

@@ -7,7 +7,9 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::sync::Arc;
 use tofu_llm::sse_framer::{SseFramer, MAX_SSE_EVENT_BYTES};
-use tofu_oauth::accounts::{accounts_revalidate_row, issued_for_account_row, ACCOUNT_FIELD};
+use tofu_oauth::accounts::{
+    accounts_reject_generation, accounts_revalidate_row, issued_for_account_row, ACCOUNT_FIELD,
+};
 use tofu_oauth::cloaking::{build_codex_headers, CODEX_CLIENT_VERSION, CODEX_USER_AGENT};
 use tofu_oauth::codex_native::validate_codex_account_snapshot;
 use tofu_oauth::flow_manager::{validate_codex_destination, validate_scoped_native_headers};
@@ -134,6 +136,51 @@ impl Route {
             .collect()
     }
 
+    async fn reject_generation(&self, store: &RouteStore) -> Option<()> {
+        let scope = json!({"owner_user_id":self.owner,"tenant_id":self.tenant});
+        let scope = scope.as_object()?;
+        let mut attempted_revision = None;
+        loop {
+            let mut row = store.query("model_routing.get", scope.clone()).await.ok()?;
+            let revision = row["revision"].as_i64()?;
+            if attempted_revision.is_some_and(|attempted| revision <= attempted) {
+                return None;
+            }
+            let document = row["document"].as_object_mut()?;
+            let mut rejected = accounts_reject_generation(
+                document.get(ACCOUNT_FIELD)?.as_array()?,
+                "codex",
+                &self.account,
+                &self.generation,
+            )
+            .ok()?;
+            if rejected["changed"] != true {
+                return Some(());
+            }
+            document.insert(ACCOUNT_FIELD.into(), rejected["rows"].take());
+            document.insert("revision".into(), json!(revision.checked_add(1)?));
+            let mut payload = scope.clone();
+            payload.insert("expected_revision".into(), json!(revision));
+            payload.insert("updated_at".into(), json!(now_seconds()));
+            payload.insert("document".into(), row["document"].take());
+            let nonce = crate::routes::random_hex(16).ok()?;
+            match store
+                .command(
+                    "model_routing.commit",
+                    payload,
+                    Some(format!("codex-rejected:{nonce}")),
+                )
+                .await
+            {
+                Ok(_) => return Some(()),
+                Err(error) if error.http_status() == StatusCode::CONFLICT => {
+                    attempted_revision = Some(revision);
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     pub(super) async fn complete(
         self,
         store: &RouteStore,
@@ -165,21 +212,33 @@ impl Route {
             serde_json::to_vec(&envelope["out"]).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let owner = self.owner;
         let endpoint = self.endpoint.clone();
-        let store = store.clone();
+        let authorization_store = store.clone();
         let config = config.to_path_buf();
+        let route = Arc::new(self);
+        let held_route = Arc::clone(&route);
         let authorize: AuthorizeCodexHeaders = Arc::new(move || {
-            let (route, store, config) = (self.clone(), store.clone(), config.clone());
+            let (route, store, config) = (
+                held_route.clone(),
+                authorization_store.clone(),
+                config.clone(),
+            );
             Box::pin(async move { route.authorize(&store, &config).await })
         });
-        let stream = execution
+        let reply = execution
             .send_codex_text(CodexTextRequest {
                 owner,
                 endpoint,
                 payload,
                 authorize,
             })
-            .await?;
-        completed_text(stream).ok_or(StatusCode::BAD_GATEWAY)
+            .await;
+        match reply {
+            Err(StatusCode::UNAUTHORIZED) => {
+                route.reject_generation(store).await;
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            }
+            reply => completed_text(reply?).ok_or(StatusCode::BAD_GATEWAY),
+        }
     }
 }
 
@@ -233,16 +292,18 @@ mod tests {
     use crate::routes::execution::{CodexTextFuture, TaskExecutionFailure, TaskExecutionPort};
     use crate::routes::{ApiStoragePort, RouteStorageError};
     use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Mutex;
     use tofu_oauth::jwt::account_fingerprint;
 
     // The fixture token has a synthetic ChatGPT subject and no usable signature.
     const TOKEN: &str = "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZXN0In19.fixture";
 
     struct Store {
-        document: Value,
+        document: Mutex<Value>,
         ciphertext: String,
         route_secret: String,
         revision: AtomicI64,
+        replace_on_commit: std::sync::atomic::AtomicBool,
     }
 
     impl ApiStoragePort for Store {
@@ -255,7 +316,7 @@ mod tests {
             assert_eq!(payload["tenant_id"], "team");
             Ok(match operation {
                 "model_routing.get" => {
-                    json!({"revision":self.revision.load(Ordering::SeqCst),"document":self.document})
+                    json!({"revision":self.revision.load(Ordering::SeqCst),"document":*self.document.lock().unwrap()})
                 }
                 "model_routing.secret.get" => match payload["secret_reference"].as_str() {
                     Some("oauth_test_generation") => json!({"ciphertext":self.ciphertext}),
@@ -268,15 +329,36 @@ mod tests {
 
         fn command(
             &self,
-            _operation: &str,
-            _payload: &Map<String, Value>,
-            _command_id: Option<&str>,
+            operation: &str,
+            payload: &Map<String, Value>,
+            command_id: Option<&str>,
         ) -> Result<Value, RouteStorageError> {
-            panic!("authorization may only read")
+            assert_eq!(operation, "model_routing.commit");
+            assert_eq!(payload["owner_user_id"], 7);
+            assert_eq!(payload["tenant_id"], "team");
+            assert!(command_id.is_some());
+            let mut document = self.document.lock().unwrap();
+            if self.replace_on_commit.swap(false, Ordering::SeqCst) {
+                document[ACCOUNT_FIELD][0]["secret_reference"] = json!("oauth_new_generation");
+                self.revision.fetch_add(1, Ordering::SeqCst);
+            }
+            if payload["expected_revision"] != self.revision.load(Ordering::SeqCst) {
+                return Err(RouteStorageError::new(
+                    "database_conflict",
+                    "revision changed",
+                    false,
+                    None,
+                    None,
+                ));
+            }
+            *document = payload["document"].clone();
+            let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+            assert_eq!(document["revision"], revision);
+            Ok(json!({"revision":revision}))
         }
     }
 
-    struct Execution(Vec<u8>);
+    struct Execution(Result<Vec<u8>, StatusCode>);
 
     impl TaskExecutionPort for Execution {
         fn send_codex_text(&self, request: CodexTextRequest) -> CodexTextFuture<'_> {
@@ -299,7 +381,7 @@ mod tests {
                     format!("Bearer {TOKEN}")
                 );
                 assert!(headers["authorization"].is_sensitive());
-                Ok(self.0.clone())
+                self.0.clone()
             })
         }
 
@@ -367,10 +449,11 @@ mod tests {
         )
         .unwrap();
         let fixture = Arc::new(Store {
-            document,
+            document: Mutex::new(document),
             ciphertext,
             route_secret,
             revision: AtomicI64::new(4),
+            replace_on_commit: std::sync::atomic::AtomicBool::new(false),
         });
         let store = RouteStore(fixture.clone());
         let route = match super::super::authorized_text_target(
@@ -392,7 +475,7 @@ mod tests {
                 "content":[{"type":"output_text","text":"suggestion"}]}]},
         });
         let transport: SharedTaskExecutionPort =
-            Arc::new(Execution(format!("data: {completed}\n\n").into_bytes()));
+            Arc::new(Execution(Ok(format!("data: {completed}\n\n").into_bytes())));
         assert_eq!(
             route
                 .clone()
@@ -400,10 +483,10 @@ mod tests {
                 .await,
             Ok("suggestion".into())
         );
-        let truncated: SharedTaskExecutionPort = Arc::new(Execution(
+        let truncated: SharedTaskExecutionPort = Arc::new(Execution(Ok(
             b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"suggestion\"}\n\n"
                 .to_vec(),
-        ));
+        )));
         assert_eq!(
             route
                 .clone()
@@ -414,9 +497,44 @@ mod tests {
         fixture.revision.store(5, Ordering::SeqCst);
         assert_eq!(
             route
+                .clone()
                 .complete(&store, config.path(), Some(&transport), &messages)
                 .await,
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
+
+        let rejected: SharedTaskExecutionPort = Arc::new(Execution(Err(StatusCode::UNAUTHORIZED)));
+        fixture.revision.store(4, Ordering::SeqCst);
+        assert_eq!(
+            route
+                .clone()
+                .complete(&store, config.path(), Some(&rejected), &messages)
+                .await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(
+            fixture.document.lock().unwrap()[ACCOUNT_FIELD][0]["expires_at"],
+            0
+        );
+        assert_eq!(fixture.revision.load(Ordering::SeqCst), 5);
+
+        // Simulate a generation replacement winning between the rejection's read and CAS.
+        fixture.document.lock().unwrap()[ACCOUNT_FIELD][0]["expires_at"] =
+            json!(now_seconds() + 1800.0);
+        fixture.revision.store(4, Ordering::SeqCst);
+        fixture.replace_on_commit.store(true, Ordering::SeqCst);
+        assert_eq!(
+            route
+                .complete(&store, config.path(), Some(&rejected), &messages)
+                .await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        let document = fixture.document.lock().unwrap();
+        assert_eq!(
+            document[ACCOUNT_FIELD][0]["secret_reference"],
+            "oauth_new_generation"
+        );
+        assert!(document[ACCOUNT_FIELD][0]["expires_at"].as_f64().unwrap() > now_seconds());
+        assert_eq!(fixture.revision.load(Ordering::SeqCst), 5);
     }
 }

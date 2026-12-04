@@ -1102,6 +1102,8 @@ checkpoint. The publication transaction rechecks the old producer, original
 checkpoints, review state and both producer segments of the physical journal,
 then writes the results, artifacts and list entry together. Paid responses
 remain retained when their rubric is malformed or the evaluation needs revision.
+Both storage selections serve the published index through the default Research
+records list. SQLite scopes the prefix and any cursor to the configured owner.
 
 The transition adds at most three retained review response and usage pairs to
 the run, plus the existing two physical journal records per entered slot. In

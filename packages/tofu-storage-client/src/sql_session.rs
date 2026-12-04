@@ -95,6 +95,7 @@ impl SessionConnector for SqlConnector {
             orchestration_first_edge_branch: false,
             orchestration_checklist_role: false,
             orchestration_first_edge_checklist: false,
+            orchestration_control_recovery: false,
         };
         session.set_timeout(timeout)?;
         let _binding = cancellation
@@ -144,6 +145,8 @@ impl SessionConnector for SqlConnector {
         session.orchestration_first_edge_checklist = session.orchestration_first_edge_branch
             && session.orchestration_checklist_role
             && health["ownerScopedOrchestrationFirstEdgeChecklist"] == 1;
+        session.orchestration_control_recovery = session.orchestration_role_execution
+            && health["ownerScopedOrchestrationControlRecovery"] == 1;
         Ok(Box::new(session))
     }
 }
@@ -163,6 +166,7 @@ struct SqlSession {
     orchestration_first_edge_branch: bool,
     orchestration_checklist_role: bool,
     orchestration_first_edge_checklist: bool,
+    orchestration_control_recovery: bool,
 }
 
 fn refusal(code: &str, message: &'static str) -> WireResponse {
@@ -242,6 +246,7 @@ fn supported_kind(
         | "credential.touch"
         | "compaction_archive.create"
         | "compaction_archive.update_summary"
+        | "model_routing.commit"
         | "turn.append_settled"
         | "turn.create_pair"
         | "project.dispatch.commit"
@@ -306,17 +311,37 @@ fn myday_goal_record(owner: u64, operation: &str, payload: &Map<String, Value>) 
             }))
 }
 
+fn research_task_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 160
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+fn research_index_suffix(suffix: &str) -> bool {
+    suffix.split_once(':').is_some_and(|(timestamp, id)| {
+        timestamp.len() == 13 && timestamp.bytes().all(|byte| byte.is_ascii_digit())
+            && research_task_id(id)
+    })
+}
+
+fn research_index_list(owner: u64, payload: &Map<String, Value>) -> bool {
+    let prefix = format!("{owner}:");
+    payload.get("prefix").and_then(Value::as_str) == Some(prefix.as_str())
+        && payload.get("tenant_id").is_none_or(|tenant| tenant == "")
+        && ["after_key", "before_key"].into_iter().all(|cursor| {
+            payload.get(cursor).is_none_or(|value| {
+                value.as_str().is_some_and(|key| key.is_empty()
+                    || key.strip_prefix(&prefix).is_some_and(research_index_suffix))
+            })
+        })
+}
+
 fn research_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
     let Some(key) = payload.get("key").and_then(Value::as_str) else { return false };
     let Some(suffix) = key.strip_prefix(&format!("{owner}:")) else { return false };
-    let task = |id: &str| !id.is_empty() && id.len() <= 160
-        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
     let publication = crate::contract::research_publication();
     match payload.get("namespace") {
-        Some(namespace) if namespace == &publication["runs"] => task(suffix),
-        Some(namespace) if namespace == &publication["index"] => suffix.split_once(':').is_some_and(|(timestamp, id)| {
-            timestamp.len() == 13 && timestamp.bytes().all(|byte| byte.is_ascii_digit()) && task(id)
-        }),
+        Some(namespace) if namespace == &publication["runs"] => research_task_id(suffix),
+        Some(namespace) if namespace == &publication["index"] => research_index_suffix(suffix),
         Some(namespace) if namespace == &publication["budgets"] => suffix.len() == 64
             && suffix.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
         _ => false,
@@ -388,6 +413,11 @@ impl SessionTransport for SqlSession {
         if chain_request && !self.orchestration_role_chain {
             return Ok(refusal("database_unsupported", "SQL Sidecar orchestration role chains are unavailable"));
         }
+        let control_recovery = operation == "orchestration.run.update_status"
+            && payload.contains_key("native_control_recovery");
+        if control_recovery && !self.orchestration_control_recovery {
+            return Ok(refusal("database_unsupported", "SQL Sidecar deterministic orchestration recovery is unavailable"));
+        }
         let role_admission = self.orchestration_role_admission
             && operation == "orchestration.run.create"
             && payload.contains_key("native_text_role");
@@ -406,7 +436,8 @@ impl SessionTransport for SqlSession {
             "event.bounds" | "event.list" if role_key("task_id") => Some("query"),
             "orchestration.run.update_status" if payload.contains_key("native_text_role_entry")
                 || payload.contains_key("native_text_role_finish")
-                || payload.contains_key("native_text_role_stop") => Some("command"),
+                || payload.contains_key("native_text_role_stop")
+                || control_recovery => Some("command"),
             "orchestration.event.project" if payload.contains_key("native_text_role_progress") => Some("command"),
             "task_results.checkpoint" if role_key("key") => Some("command"),
             _ => None,
@@ -415,6 +446,11 @@ impl SessionTransport for SqlSession {
             && payload.get("namespace").and_then(Value::as_str) == Some(MYDAY_GOAL_NAMESPACE);
         if myday_record && !myday_goal_record(self.owner, operation, payload) {
             return Ok(refusal("database_forbidden", "My Day goal record escaped the configured owner"));
+        }
+        let research_index = operation == "record.list"
+            && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);
+        if research_index && !research_index_list(self.owner, payload) {
+            return Ok(refusal("database_forbidden", "Research index request escaped the configured owner"));
         }
         let discovery_publication = operation == "record.put"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
@@ -431,6 +467,8 @@ impl SessionTransport for SqlSession {
             && research_keyed_record(self.owner, payload);
         let kind = if myday_record {
             Some(if operation == "record.put" { "command" } else { "query" })
+        } else if research_index {
+            Some("query")
         } else if role_admission || discovery_publication || discovery_review {
             Some("command")
         } else if self.turn_event_owner_scope && operation == "turn.attempt.create"
@@ -541,7 +579,10 @@ impl SessionTransport for SqlSession {
                 "SQL Sidecar request escaped the configured owner",
             ));
         }
-        let model_routing = matches!(operation, "model_routing.get" | "model_routing.secret.get");
+        let model_routing = matches!(
+            operation,
+            "model_routing.get" | "model_routing.commit" | "model_routing.secret.get"
+        );
         if (model_routing || role_admission || role_operation.is_some() || discovery_review)
             && payload.get("tenant_id").is_some_and(|tenant| tenant != "")
         {

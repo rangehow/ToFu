@@ -1,6 +1,8 @@
 //! Orchestration run headers and events (`operations_pkg/_runs.py`).
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tofu_contracts::orchestration_control_recovery::{self as recovery, ControlRecovery, ControlSourceHistory};
 
 use super::goal::goal_event_append;
 use super::text_role;
@@ -227,6 +229,12 @@ pub(super) fn run_list(session: &Session<'_>, payload: &Payload) -> OpResult<Val
 pub(super) fn run_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let run_id = required_text(payload, "run_id", 200)?;
     let (user_id, tenant_id) = run_owner(payload)?;
+    if let Some(proof) = payload.get(recovery::FIELD) {
+        if payload.contains_key("status") || !tenant_id.is_empty() || session.backend != "sqlite" {
+            return protocol("Invalid deterministic orchestration recovery scope");
+        }
+        return recover_control_run(session, &run_id, user_id, proof);
+    }
     let status = run_status(payload, false)?;
     let now = now_ms();
     let final_value = payload.get("final").filter(|value| !value.is_null());
@@ -464,6 +472,67 @@ pub(super) fn run_retire_all(session: &Session<'_>, payload: &Payload) -> OpResu
 }
 
 /// `_orchestration_event_append`; returns whether the row was inserted.
+fn recover_control_run(
+    session: &Session<'_>,
+    id: &str,
+    owner: i64,
+    proof: &Value,
+) -> OpResult<Value> {
+    let Ok(proof) = serde_json::from_value::<ControlRecovery>(proof.clone()) else {
+        return protocol("Invalid deterministic orchestration recovery");
+    };
+    let scoped = Payload::from_iter([
+        ("run_id".into(), json!(id)),
+        ("user_id".into(), json!(owner)),
+    ]);
+    // This write command already holds SQLite's immediate transaction.
+    let source = run_get(session, &scoped)?;
+    let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
+    if source["created_at"].as_u64() != Some(proof.source_created_at)
+        || !proof.matches_successor(id, &format!("recover_{}", &hash[..40]))
+        || !recovery::is_interrupted(
+            source["status"].as_str().unwrap_or_default(),
+            &source["error"],
+            source["created_by"].as_str().unwrap_or_default(),
+        )
+        || text_role::has_resident_role(session, id, owner, "", false)?
+    {
+        return fail("database_conflict", "Orchestration recovery source changed");
+    }
+    let page = event_page(session, &scoped)?;
+    if !matches!(
+        recovery::source_history(&page, proof.source_cursor),
+        Some(ControlSourceHistory::Ready)
+    ) || !proof.matches_source_journal(&page)
+    {
+        return fail(
+            "database_conflict",
+            "Orchestration recovery source has ambiguous events",
+        );
+    }
+    let successor = Payload::from_iter([
+        ("run_id".into(), json!(proof.successor_run_id)),
+        ("user_id".into(), json!(owner)),
+        ("orch_id".into(), source["orch_id"].clone()),
+        ("name".into(), source["name"].clone()),
+        ("input".into(), source["input"].clone()),
+        ("created_by".into(), source["created_by"].clone()),
+        (
+            "completed_control_flow".into(),
+            proof.completion(&source["definition"]),
+        ),
+    ]);
+    run_create(session, &successor)?;
+    let mut claim = scoped;
+    claim.insert("sequence".into(), json!(proof.source_cursor));
+    claim.insert(
+        "event".into(),
+        recovery::claim_event(&proof.successor_run_id),
+    );
+    append_event(session, &claim)?;
+    Ok(json!({"successor_run_id":proof.successor_run_id}))
+}
+
 pub(super) fn append_event(session: &Session<'_>, payload: &Payload) -> OpResult<bool> {
     let run_id = required_text(payload, "run_id", 200)?;
     let (user_id, tenant_id) = run_owner(payload)?;

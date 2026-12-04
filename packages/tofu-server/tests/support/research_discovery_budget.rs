@@ -355,6 +355,11 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
             detail.starts_with("HTTP/1.1 200") && !detail.contains("review_dispatch_v1"),
             "{detail}"
         );
+        let list = super::get(server.address, "/api/v4/research/records?limit=1");
+        assert!(
+            list.starts_with("HTTP/1.1 200") && list.contains(task),
+            "{list}"
+        );
         let repeated = resume();
         assert!(
             repeated.starts_with("HTTP/1.1 200") && repeated.contains("\"deduped\":true"),
@@ -532,6 +537,24 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
         detail.starts_with("HTTP/1.1 200") && detail.contains("Recovered survey"),
         "{detail}"
     );
+    let list = super::get(server.address, "/api/v4/research/records?limit=1");
+    assert!(
+        list.starts_with("HTTP/1.1 200") && list.contains(task) && list.contains("\"total\":1"),
+        "{list}"
+    );
+    if sqlite {
+        let namespace = "research.run_index.v1";
+        for payload in [
+            json!({"namespace":namespace,"prefix":"2:","limit":1}),
+            json!({"namespace":namespace,"prefix":"1:","after_key":"2:9999999999989:other","limit":1}),
+            json!({"namespace":namespace,"prefix":"1:","tenant_id":"other","limit":1}),
+        ] {
+            let error = storage
+                .query("record.list", payload.as_object(), None, None)
+                .unwrap_err();
+            assert_eq!(error.code, "database_forbidden");
+        }
+    }
     assert_eq!(
         get("research.model_budget_bindings.v1", &budget_key)["value"],
         budget

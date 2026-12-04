@@ -38,7 +38,7 @@
 //! - `GET` / `HEAD` `/api/v4/project/coordination/responsibilities`
 //! - `GET` / `HEAD` `/api/v4/project/coordination/responsibilities/read`
 //! - `GET` / `HEAD` `/api/v4/project/coordination/shared-files` (empty fast-path)
-//! - `GET` / `HEAD` `/api/v4/project/coordination/batches` (empty-dispatch fast-path)
+//! - `GET` / `HEAD` `/api/v4/project/coordination/batches`
 //!
 //! Intentionally kept proxied to Python:
 //! - Filesystem/git-worktree/subprocess endpoints (`/api/v4/project/{status,set,
@@ -5881,47 +5881,27 @@ async fn handle_coordination_batches(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
-        Ok(id) => id,
+    match require_scope_owner(method, path, principal, "chat", request_id) {
+        Ok(_) => {}
         Err(resp) => return Some(*resp),
+    }
+    let fields = ["path", "commandId"];
+    let query = match parse_continuity_query(query, &fields, &fields) {
+        Ok(query) => query,
+        Err(error) => return Some(v4_bad_request(method, &error, path, request_id)),
     };
-    let raw_path = decode_proxy_path_arg(query, "path");
-    let command_id = query_param(query, "commandId").unwrap_or_default();
-    if raw_path.is_empty() || raw_path.chars().count() > 4096 {
-        return Some(v4_bad_request(method, "path is required", path, request_id));
-    }
-    if command_id.is_empty() || command_id.chars().count() > 256 {
-        return Some(v4_bad_request(
+    Some(
+        super::project_workspace::read_batch_receipt(
+            routes,
             method,
-            "commandId is required",
             path,
-            request_id,
-        ));
-    }
-    let project = normalize_project_path(&raw_path);
-    if project.is_empty() {
-        return Some(v4_bad_request(method, "path is required", path, request_id));
-    }
-
-    let mut gp = Map::new();
-    gp.insert(
-        "namespace".to_owned(),
-        Value::String(DISPATCH_LEGACY_NAMESPACE.to_owned()),
-    );
-    gp.insert(
-        "key".to_owned(),
-        Value::String(dispatch_project_key(owner, &project)),
-    );
-    match routes.query("record.get", gp).await {
-        Ok(Value::Null) => Some(v4_conditional_read_response(
-            method,
             headers,
-            &json!({"batch": Value::Null}),
+            principal.expect("authenticated chat principal"),
+            &query,
             request_id,
-        )),
-        Ok(_) => None,
-        Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
-    }
+        )
+        .await,
+    )
 }
 
 // ── Wave 6: Responsibilities pause/cancel/reconcile & Shared-Files read/refresh/register ──

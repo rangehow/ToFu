@@ -93,6 +93,20 @@ pub fn sqlite_kind(
             Some("query")
         }
         "record.put" if namespace == WAITS => {
+            if let Some(registration) = payload.get(REGISTER) {
+                return (payload.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "namespace"
+                            | "user_id"
+                            | "owner_user_id"
+                            | "tenant_id"
+                            | NATIVE_SCOPE
+                            | REGISTER
+                    )
+                }) && Registration::parse(registration).is_some())
+                .then_some("command");
+            }
             let value = payload.get("value")?;
             let compared = payload.get("expected_version")?.as_i64()? > 0;
             (compared
@@ -104,5 +118,49 @@ pub fn sqlite_kind(
             .then_some("command")
         }
         _ => None,
+    }
+}
+
+/// The resident worker presents its current publication fence when it registers
+/// a wait. The owner and the continuation configuration come from storage.
+pub const REGISTER: &str = "device_wait_registration";
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Registration {
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub attempt_id: String,
+    pub worker_claim: Value,
+    pub device: Value,
+    pub reason: String,
+}
+
+impl Registration {
+    pub fn parse(value: &Value) -> Option<Self> {
+        let request: Self = serde_json::from_value(value.clone()).ok()?;
+        let device = request.device.as_object()?;
+        let claim = request.worker_claim.as_object()?;
+        (wait_id(&request.conversation_id)
+            && wait_id(&request.turn_id)
+            && wait_id(&request.attempt_id)
+            && claim.len() == 2
+            && wait_id(claim.get("worker_id")?.as_str()?)
+            && claim.get("fencing_token")?.as_i64()? > 0
+            && device.len() == 4
+            && device_key(device.get("key")?.as_str()?)
+            && wait_id(device.get("selector")?.as_str()?)
+            && device
+                .get("agentId")
+                .is_some_and(|value| value.is_null() || value.as_str().is_some_and(wait_id))
+            && device.get("name").is_some_and(|value| {
+                value.is_null()
+                    || value
+                        .as_str()
+                        .is_some_and(|name| name.chars().count() <= 256)
+            })
+            && (1..=2000).contains(&request.reason.chars().count())
+            && !request.reason.trim().is_empty())
+        .then_some(request)
     }
 }

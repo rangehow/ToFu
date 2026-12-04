@@ -22,6 +22,7 @@ path = "src/lib.rs"
 [dependencies]
 tofu-front-push = { path = "../push" }
 tofu-contracts = { path = "../../tofu-contracts" }
+tofu-channels-router = { path = "../../tofu-channels-router" }
 tofu-conversation-sync = { path = "../../tofu-conversation-sync" }
 tofu-research = { path = "../../tofu-research" }
 tofu-project = { path = "../../tofu-project" }

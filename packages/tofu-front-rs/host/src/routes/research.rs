@@ -15,7 +15,7 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    percent_decode_segment, query_param, require_owner_id, sha256_hex, sort_json_value,
+    percent_decode_segment, query_param, require_owner_id, sha256_hex,
     v4_bad_request, v4_conditional_read_response, v4_internal_error, v4_not_found,
     v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
@@ -116,17 +116,70 @@ fn valid_task_id(task_id: &str) -> bool {
 }
 
 fn canonical_digest(value: &Value) -> String {
-    let sorted = sort_json_value(value);
-    let encoded = serde_json::to_string(&sorted).unwrap_or_else(|_| "null".to_owned());
-    sha256_hex(encoded.as_bytes())
+    tofu_research::json_util::canonical_digest(value)
 }
 
-fn task_prefix(owner_id: i64, task_id: &str) -> Result<String, &'static str> {
+pub(super) fn task_prefix(owner_id: i64, task_id: &str) -> Result<String, &'static str> {
     if !valid_task_id(task_id) {
         return Err("Invalid Research observation task identity");
     }
     let digest = canonical_digest(&json!({"task_id": task_id}));
     Ok(format!("{owner_id}:{digest}:"))
+}
+
+async fn load_action_terminal(
+    routes: &NativeRoutes,
+    owner: i64,
+    task_id: &str,
+) -> Result<Option<Value>, RouteStorageError> {
+    let Ok(prefix) = task_prefix(owner, task_id) else { return Ok(None); };
+    let payload = Map::from_iter([
+        ("namespace".to_owned(), json!(TERMINAL_NAMESPACE)),
+        ("key".to_owned(), json!(prefix)),
+    ]);
+    let row = routes.query("record.get", payload).await?;
+    if row.is_null() {
+        return Ok(None);
+    }
+    let value = extract_v1_record_value(&row)?;
+    let consistent_result = value.get("result").is_none_or(|result| {
+        let digest = if result.is_null() { Value::Null } else { json!(canonical_digest(result)) };
+        value.get("result_digest") == Some(&digest)
+    });
+    if value.get("user_id").and_then(Value::as_i64) != Some(owner)
+        || value.get("task_id").and_then(Value::as_str) != Some(task_id)
+        || !consistent_result
+    {
+        return Err(RouteStorageError::new(
+            "database_integrity", "Research terminal identity or result is invalid", false, None, None,
+        ));
+    }
+    Ok(Some(Value::Object(value.clone())))
+}
+
+pub(super) async fn load_public_action_task(
+    routes: &NativeRoutes,
+    owner: i64,
+    task_id: &str,
+) -> Result<Option<Value>, RouteStorageError> {
+    let Some(terminal) = load_action_terminal(routes, owner, task_id).await? else {
+        return Ok(None);
+    };
+    let mut task = json!({
+        "id":task_id, "task_id":task_id, "kind":"research-action", "status":terminal["status"],
+        "finished_at":terminal["finished_at"], "result":terminal["result"],
+        "result_available":terminal.get("result").is_some(), "result_digest":terminal["result_digest"],
+        "error":terminal["error"], "artifact_quality":terminal["artifact_quality"],
+        "replay_allowed":false, "readSource":"durable",
+        "meta":{"action":terminal["action"],"lang":terminal["lang"],
+                "expected_revision":terminal["expected_revision"],
+                "committed_workspace_revision":terminal["committed_workspace_revision"],
+                "error_kind":terminal["error_kind"]},
+    });
+    if let Some(created_at) = terminal.get("created_at") {
+        task["created_at"] = created_at.clone();
+    }
+    Ok(Some(task))
 }
 
 fn research_direction_hash(direction: &str) -> String {
@@ -1298,69 +1351,17 @@ pub(crate) async fn handle(
             ))
         }
         ResearchRoute::ActionTerminal(task_id) => {
-            let prefix = match task_prefix(owner_id, &task_id) {
-                Ok(p) => p,
-                Err(detail) => return Some(v4_bad_request(method, detail, path, request_id)),
-            };
-            let mut payload = Map::new();
-            payload.insert(
-                "namespace".to_owned(),
-                Value::String(TERMINAL_NAMESPACE.to_owned()),
-            );
-            payload.insert("key".to_owned(), Value::String(prefix));
-            let row = match routes.query("record.get", payload).await {
-                Ok(v) => v,
-                Err(err) => {
-                    return Some(v4_storage_problem(method, &err, path, request_id, false));
-                }
-            };
-            if row.is_null() {
-                return Some(v4_conditional_read_response(
-                    method,
-                    headers,
-                    &json!({"found": false, "terminal": null}),
-                    request_id,
-                ));
+            if let Err(detail) = task_prefix(owner_id, &task_id) {
+                return Some(v4_bad_request(method, detail, path, request_id));
             }
-            let val = match extract_v1_record_value(&row) {
-                Ok(v) => v,
-                Err(err) => {
-                    return Some(v4_storage_problem(method, &err, path, request_id, false));
-                }
+            let value = match load_action_terminal(routes, owner_id, &task_id).await {
+                Ok(value) => value,
+                Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
             };
-            if val.get("user_id").and_then(Value::as_i64) != Some(owner_id)
-                || val.get("task_id").and_then(Value::as_str) != Some(task_id.as_str())
-            {
-                let err = RouteStorageError::new(
-                    "database_integrity",
-                    "Research terminal owner/task identity is invalid",
-                    false,
-                    None,
-                    None,
-                );
-                return Some(v4_storage_problem(method, &err, path, request_id, false));
-            }
-            if let Some(res) = val.get("result") {
-                let expected = if res.is_null() {
-                    Value::Null
-                } else {
-                    Value::String(canonical_digest(res))
-                };
-                if val.get("result_digest") != Some(&expected) {
-                    let err = RouteStorageError::new(
-                        "database_integrity",
-                        "Research terminal result digest is invalid",
-                        false,
-                        None,
-                        None,
-                    );
-                    return Some(v4_storage_problem(method, &err, path, request_id, false));
-                }
-            }
             Some(v4_conditional_read_response(
                 method,
                 headers,
-                &json!({"found": true, "terminal": Value::Object(val.clone())}),
+                &json!({"found": value.is_some(), "terminal": value}),
                 request_id,
             ))
         }

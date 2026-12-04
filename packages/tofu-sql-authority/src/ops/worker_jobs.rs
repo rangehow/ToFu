@@ -815,6 +815,14 @@ fn worker_job_complete(session: &Session<'_>, payload: &Payload) -> OpResult<Val
     if changed != 1 {
         return Ok(json!({"ok": false, "error": "stale_fence_or_cancelled"}));
     }
+    if task_id.starts_with("conversation-attempt:") {
+        let row = row.as_ref().expect("validated live worker");
+        let scheduler_status = if terminal_status == "succeeded" { "ok" } else { "error" };
+        session.execute(
+            "UPDATE storage_scheduled_tasks SET last_execution_status=? WHERE user_id=? AND task_type='agent' AND last_execution_task_id=? AND last_execution_status='running'",
+            &params![scheduler_status, col_int(row, "user_id")?, &task_id],
+        )?;
+    }
     Ok(
         json!({"ok": true, "job": existing_document(job_row(session, &task_id)?, "'NoneType' object is not subscriptable")?}),
     )

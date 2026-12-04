@@ -161,5 +161,59 @@ fn timer_delivery_is_atomic_and_preserves_the_live_turn() {
         Ok(json!(jobs.iter().map(|job| job.text("task_id")).collect::<Vec<_>>()))
     }, deadline()).unwrap();
     assert_eq!(tasks, json!([started["execution_task_id"]]));
+
+    command("conversation.create", "agent-conversation", json!({"conv_id":"agent-target","user_id":11}));
+    let query = |operation: &str, value: Value| {
+        let spec = &registry()[operation];
+        backend.query(|session| (spec.handler)(session, value.as_object().unwrap()), deadline()).unwrap()
+    };
+    let revision = query("conversation.get", json!({
+        "conv_id":"agent-target","user_id":11,"derive_messages":false,
+    }))["metadata"]["rev"].as_u64().unwrap();
+    command("scheduler.task.create", "create-agent", json!({
+        "user_id":11,"task_id":"agent","name":"Watch changes","schedule":"* * * * *",
+        "command":"Review changes","task_type":"agent","target_conv_id":"agent-target",
+        "created_at":now,"updated_at":now,
+    }));
+    let task_query = json!({"task_id":"agent","user_id":11});
+    let old = query("scheduler.task.get", task_query.clone());
+    let launch = |user_id, tools: Value, config: Value, id: &str| {
+        command("scheduler.task.update", id, json!({
+            "task_id":"agent","user_id":user_id,"manual_delivery":{
+                "target":"agent-target","tools_config":tools,"config":config,
+                "command_id":"manual:agent","now":now,"expected_revision":revision,
+            },
+        }))
+    };
+    let tools = old["tools_config"].clone();
+    let model = json!({"model":"gpt-4.1"});
+    assert_eq!(launch(12, tools.clone(), model.clone(), "agent-foreign")["outcome"], "missing");
+    assert_eq!(launch(11, json!({"search":false}), model.clone(), "agent-changed")["outcome"], "changed");
+    assert_eq!(launch(11, tools.clone(), json!({"model":"gpt-4.1","planMode":true}), "agent-plan")["outcome"], "busy");
+    let accepted = launch(11, tools.clone(), model.clone(), "agent-start");
+    assert_eq!(accepted["outcome"], "started", "{accepted}");
+    assert_eq!(launch(11, tools.clone(), model.clone(), "agent-start"), accepted);
+    assert_eq!(launch(11, tools, model, "agent-busy")["outcome"], "busy");
+    let execution = &accepted["execution_task_id"];
+    let row = query("scheduler.task.get", task_query.clone());
+    assert_eq!(row["last_execution_task_id"], *execution);
+    assert_eq!(row["last_execution_status"], "running");
+    assert_eq!(row["execution_count"].as_i64().unwrap(), old["execution_count"].as_i64().unwrap()+1);
+    assert_eq!(query("worker_job.get", json!({"task_id":execution,"user_id":11}))["status"], "queued");
+    let claim = |id| command("worker_job.claim_next", id, json!({
+        "worker_id":"scheduler-test/worker","task_kinds":["conversation-attempt"],
+        "now_ms":2000,"lease_ms":60000,
+    }));
+    let mut job = claim("claim-neighbor");
+    if job["taskId"] == started["execution_task_id"] {
+        job = claim("claim-scheduled");
+    }
+    assert_eq!(job["taskId"], *execution);
+    let settlement = command("worker_job.complete", "complete-scheduled", json!({
+        "task_id":execution,"worker_id":"scheduler-test/worker","fencing_token":job["fencingToken"],
+        "terminal_status":"failed","now_ms":2100,
+    }));
+    assert_eq!(settlement["ok"], true, "{settlement}");
+    assert_eq!(query("scheduler.task.get", task_query)["last_execution_status"], "error");
     backend.close();
 }

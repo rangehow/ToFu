@@ -982,6 +982,7 @@ pub fn stop(_params: &Value) -> Value {
     policy.insert("active".into(), false.into());
     if let Err(e) = write_policy(&policy) {
         log::warn(&format!("[Adapter] {e}"));
+        return json!({"error":"Adapter stop policy could not be persisted"});
     }
     stop_proc();
     status_value(&policy)

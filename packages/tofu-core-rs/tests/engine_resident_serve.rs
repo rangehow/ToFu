@@ -3739,7 +3739,7 @@ fn sql_orchestration_role_is_durable_but_resident_does_not_advertise_execution()
             "definition":{"name":"Summary","nodes":[
                 {"id":"start","type":"control","kind":"start"},
                 {"id":"role","type":"role","role":"general",
-                 "params":{"tools":[],"model_override":"gpt-4.1"}},
+                 "params":{"objective":"Summarize the draft","tools":[],"model_override":"gpt-4.1"}},
                 {"id":"stop","type":"control","kind":"stop"}
             ],"edges":[{"from":"start","to":"role"},{"from":"role","to":"stop"}]},
             "messages":[{"role":"system","content":"Role policy"},{"role":"user","content":"Draft"}],
@@ -3799,13 +3799,15 @@ fn sql_orchestration_role_is_durable_but_resident_does_not_advertise_execution()
         "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
         "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
     }));
+    let definition = &input["native_text_role"]["definition"];
+    assert!(tofu_orchestration::engine_runtime::plan_text_role_flow(definition, "Draft").is_ok());
     let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
     let refusal = app.request(
         "POST",
         "/api/v4/orchestrations/tasks",
         token,
         Some(json!({
-            "definition":input["native_text_role"]["definition"],"input":"Draft",
+            "definition":definition,"input":"Draft",
         })),
         501,
     );

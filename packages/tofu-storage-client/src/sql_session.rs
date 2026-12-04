@@ -370,6 +370,66 @@ fn desktop_read_scope(
     Some(in_partition && payload.get("tenant_id").is_none_or(|tenant| tenant == ""))
 }
 
+fn resource_observation_kind(
+    owner: u64,
+    operation: &str,
+    payload: &Map<String, Value>,
+) -> Option<&'static str> {
+    use tofu_db::desktop_pairing_contract::node_id;
+
+    if payload.get("user_id").and_then(Value::as_u64) != Some(owner)
+        || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
+    {
+        return None;
+    }
+
+    let storage = crate::contract::resource_fabric_records();
+    let namespace = payload.get("namespace")?;
+    let owner_key = owner.to_string();
+    let prefix = format!("{owner_key}:");
+    let owned_node = |key: &str| key.strip_prefix(&prefix).is_some_and(node_id);
+    let key = payload.get("key").and_then(Value::as_str);
+    if namespace == &storage["config"] {
+        return (operation == "record.get" && key == Some(owner_key.as_str())).then_some("query");
+    }
+    if namespace == &storage["ssh_observation"] {
+        return (operation == "record.list"
+            && payload.get("prefix").and_then(Value::as_str) == Some(prefix.as_str())
+            && ["after_key", "before_key"].iter().all(|field| {
+                payload.get(*field).is_none_or(|value| {
+                    value
+                        .as_str()
+                        .is_some_and(|cursor| cursor.is_empty() || owned_node(cursor))
+                })
+            }))
+        .then_some("query");
+    }
+    if namespace != &storage["native_manifest"] {
+        return None;
+    }
+    let node = key?.strip_prefix(&prefix).filter(|id| node_id(id))?;
+    match operation {
+        "record.get" => Some("query"),
+        "record.put" => {
+            let observation = payload.get("value")?.as_object()?;
+            let credential = observation.get("credential_id")?.as_str()?;
+            (!credential.is_empty()
+                && credential.chars().count() <= 128
+                && observation
+                    .get("received_at_ms")
+                    .and_then(Value::as_u64)
+                    .is_some()
+                && observation.get("manifest")?["node"]["id"] == node
+                && payload
+                    .get("expected_version")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|version| version >= 0))
+            .then_some("command")
+        }
+        _ => None,
+    }
+}
+
 fn research_task_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 160
         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
@@ -521,6 +581,18 @@ impl SessionTransport for SqlSession {
         if desktop_read == Some(false) {
             return Ok(refusal("database_forbidden", "Desktop query escaped the configured owner"));
         }
+        let resource_storage = crate::contract::resource_fabric_records();
+        let resource_kind = if matches!(operation, "record.get" | "record.list" | "record.put")
+            && ["config", "native_manifest", "ssh_observation"].iter()
+                .any(|field| payload.get("namespace") == Some(&resource_storage[*field]))
+        {
+            let Some(kind) = resource_observation_kind(self.owner, operation, payload) else {
+                return Ok(refusal("database_forbidden", "Resource observation escaped the configured owner or record operation"));
+            };
+            Some(kind)
+        } else {
+            None
+        };
         let research_index = operation == "record.list"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);
         if research_index && !research_index_list(self.owner, payload) {
@@ -565,7 +637,9 @@ impl SessionTransport for SqlSession {
             && self.desktop_confirmation && desktop::sqlite_confirmation(self.owner, payload).is_some();
         let desktop_replacement = self.desktop_replacement && operation == "record.put"
             && desktop::sqlite_replacement(payload, self.owner);
-        let kind = if desktop_confirmation || desktop_replacement {
+        let kind = if resource_kind.is_some() {
+            resource_kind
+        } else if desktop_confirmation || desktop_replacement {
             Some("command")
         } else if desktop_record {
             Some(if matches!(operation, "record.get" | "record.list") { "query" } else { "command" })
@@ -649,7 +723,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && !manual_record && !desktop_record && !desktop_replacement && !myday_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
+            || (operation == "record.put" && resource_kind.is_none() && !manual_record && !desktop_record && !desktop_replacement && !myday_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -674,6 +748,7 @@ impl SessionTransport for SqlSession {
             || (paper_library_read(operation)
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
+                && resource_kind.is_none()
                 && !myday_record
                 && desktop_read != Some(true)
                 && !desktop_record

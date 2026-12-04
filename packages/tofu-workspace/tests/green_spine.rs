@@ -6,6 +6,66 @@ use git2::{Oid, Repository, Signature};
 use tempfile::TempDir;
 use tofu_workspace::green_spine;
 
+use tofu_workspace::landing_preview::{preview_landing, PathDisposition};
+
+#[test]
+fn landing_preview_distinguishes_mergeable_edits_from_real_overlap() {
+    let (dir, repo) = init_repo();
+    let baseline = "first\n2\n3\n4\n5\n6\nlast\n";
+    for name in ["carry", "overlap", "staged", "clean"] {
+        fs::write(dir.path().join(name), baseline).unwrap();
+    }
+    let mut index = repo.index().unwrap();
+    for name in ["carry", "overlap", "staged", "clean"] {
+        index.add_path(Path::new(name)).unwrap();
+    }
+    index.write().unwrap();
+    let parent = repo.head().unwrap().peel_to_commit().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let base = repo
+        .commit(Some("HEAD"), &sig(), &sig(), "base", &tree, &[&parent])
+        .unwrap();
+    let base_commit = repo.find_commit(base).unwrap();
+    let mut builder = repo.treebuilder(Some(&tree)).unwrap();
+    for name in ["carry", "overlap", "staged", "clean"] {
+        let blob = repo.blob(b"topic\n2\n3\n4\n5\n6\nlast\n").unwrap();
+        builder.insert(name, blob, 0o100644).unwrap();
+    }
+    let topic_tree = repo.find_tree(builder.write().unwrap()).unwrap();
+    let topic = repo
+        .commit(None, &sig(), &sig(), "topic", &topic_tree, &[&base_commit])
+        .unwrap();
+
+    let carry = "first\n2\n3\n4\n5\n6\nlocal end\n";
+    fs::write(dir.path().join("carry"), carry).unwrap();
+    fs::write(dir.path().join("overlap"), "local\n2\n3\n4\n5\n6\nlast\n").unwrap();
+    fs::write(dir.path().join("staged"), "staged").unwrap();
+    index.add_path(Path::new("staged")).unwrap();
+    index.write().unwrap();
+    let before_index = fs::read(repo.path().join("index")).unwrap();
+    let dirty_blob = Oid::hash_object(git2::ObjectType::Blob, carry.as_bytes()).unwrap();
+    let plan = preview_landing(dir.path(), &topic.to_string()).unwrap();
+    let dispositions: Vec<_> = plan
+        .paths
+        .iter()
+        .map(|p| (p.path.as_str(), p.disposition))
+        .collect();
+    assert_eq!(
+        dispositions,
+        vec![
+            ("carry", PathDisposition::CarryForward),
+            ("clean", PathDisposition::Clean),
+            ("overlap", PathDisposition::Overlap),
+            ("staged", PathDisposition::Staged),
+        ]
+    );
+    assert!(!plan.no_observed_blockers);
+    assert_eq!(repo.head().unwrap().target(), Some(base));
+    assert_eq!(fs::read(repo.path().join("index")).unwrap(), before_index);
+    assert_eq!(fs::read_to_string(dir.path().join("carry")).unwrap(), carry);
+    assert!(repo.find_blob(dirty_blob).is_err());
+}
+
 fn sig() -> Signature<'static> {
     Signature::now("Test Author", "test@tofu.local").unwrap()
 }

@@ -355,6 +355,11 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
             detail.starts_with("HTTP/1.1 200") && !detail.contains("review_dispatch_v1"),
             "{detail}"
         );
+        let list = super::get(server.address, "/api/v4/research/records?limit=1");
+        assert!(
+            list.starts_with("HTTP/1.1 200") && list.contains(task),
+            "{list}"
+        );
         let repeated = resume();
         assert!(
             repeated.starts_with("HTTP/1.1 200") && repeated.contains("\"deduped\":true"),

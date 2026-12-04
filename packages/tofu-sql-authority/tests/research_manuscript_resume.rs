@@ -165,7 +165,7 @@ fn assert_recovery(analysis: bool) {
                 "research.model_responses.v1",
                 &call,
                 json!({
-                    "binding":binding,"ordinal":1,"response_digest":digest,"admission_id":"call",
+                    "schema_version":1,"binding":binding,"ordinal":1,"response_digest":digest,"admission_id":"call",
                 }),
             );
             put(

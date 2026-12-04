@@ -46,6 +46,12 @@ fn run(
         .ok_or("research_survey_invalid_job")?;
     let phase = match job["taskKind"].as_str() {
         Some(map::JOB_KIND) => Phase::Map,
+        Some(map::MAP_BATCH_JOB) => Phase::MapBatch(
+            job["payload"]["surveyBatchOrdinal"]
+                .as_u64()
+                .filter(|ordinal| *ordinal >= 2)
+                .ok_or("research_survey_invalid_job")?,
+        ),
         Some(map::SYNTHESIS_JOB) => Phase::Synthesis,
         _ => return Err("research_survey_invalid_job".into()),
     };
@@ -76,8 +82,8 @@ fn run(
         .ok_or("research_survey_missing_run")?;
     let run = &row["value"];
     let request = map::admission(task, run).ok_or("research_survey_unverified_harvest")?;
-    if !run["checkpoint"][phase.state_key()].is_null() {
-        let state: State = serde_json::from_value(run["checkpoint"][phase.state_key()].clone())
+    if !phase.retained(run).is_null() {
+        let state: State = serde_json::from_value(phase.retained(run).clone())
             .map_err(|_| "research_survey_unverified_map")?;
         return match state.settlement {
             Some(settlement) if settlement.response[phase.response_key()].is_object() => Ok(()),
@@ -87,7 +93,7 @@ fn run(
     }
     let plan = &run["checkpoint"][PLAN];
     let input = match phase {
-        Phase::Map => prepare_map(ctx, run, &request, current_claim)?,
+        Phase::Map | Phase::MapBatch(_) => prepare_map(ctx, run, &request, phase, current_claim)?,
         Phase::Synthesis => prepare_synthesis(task, run, &request)?,
     };
     let identity = json!([
@@ -169,6 +175,10 @@ fn run(
     current_claim()?;
     let reserve = match phase {
         Phase::Map => Transition::Reserve(intent.clone()),
+        Phase::MapBatch(ordinal) => Transition::ReserveMapBatch {
+            ordinal,
+            intent: intent.clone(),
+        },
         Phase::Synthesis => Transition::ReserveSynthesis(intent.clone()),
     };
     let receipt = command(version, reserve, "reserve")?;
@@ -229,6 +239,10 @@ fn run(
     };
     let settle = match phase {
         Phase::Map => Transition::Settle(settlement),
+        Phase::MapBatch(ordinal) => Transition::SettleMapBatch {
+            ordinal,
+            settlement,
+        },
         Phase::Synthesis => Transition::SettleSynthesis(settlement),
     };
     let receipt = command(expected_version, settle, "settle")?;
@@ -289,6 +303,7 @@ fn prepare_map(
     ctx: &ServeContext,
     run: &Value,
     request: &tofu_contracts::research_discovery_birth::BirthRequest,
+    phase: Phase,
     current_claim: impl Fn() -> Result<(), String>,
 ) -> Result<SurveyInput, String> {
     let owner = ctx.owner_user_id;
@@ -327,7 +342,7 @@ fn prepare_map(
     }
     let batch = survey::plan_batches(&prepared)
         .into_iter()
-        .next()
+        .nth(usize::try_from(phase.ordinal() - 1).map_err(|_| "research_survey_invalid_job")?)
         .ok_or("research_survey_missing_evidence")?;
     let papers = batch["papers"]
         .as_array()

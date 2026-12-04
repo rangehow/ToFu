@@ -1138,8 +1138,15 @@ retained response and two physical journal rows per run. In the local fixture
 the map reports 178 tokens and synthesis reports 94. A synthesis with
 unconfirmed usage retains its intent and cannot be replayed. The candidate
 survey and gap map retain original paper IDs, method rows and counterevidence.
-Survey remains open for evidence verification. Multi-batch maps and inputs
-requiring reduction still need their own native recovery paths.
+After a partial map, resume can queue the next batch in the frozen planner
+order. The worker rechecks original source hashes, and the authority requires
+contiguous unused source IDs and all prior intent and settlement rows before
+reserving the next physical ordinal against the same budget. Each batch adds
+one retained response and two physical journal rows. A fixture with 26 papers
+charges 178 tokens for the first 25 and 94 tokens for the remaining paper.
+A lost usage receipt leaves its intent pending and prevents advancing to the
+next batch. Multi-batch reduction and synthesis, as well as evidence
+verification, still need native recovery paths.
 
 A Research record resume for a verified frozen plan can enqueue the missing
 initial reviews on the selected authority's resident worker. Admission

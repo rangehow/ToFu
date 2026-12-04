@@ -79,7 +79,7 @@ pub(crate) fn transition(
         return Err(refused());
     }
     survey::record_progress(&mut run, task, phase, settling, updated_at);
-    run["checkpoint"][phase.state_key()] = json!(state);
+    phase.write_state(&mut run, state).ok_or_else(refused)?;
     discovery_birth::put(
         database,
         tx,

@@ -29,10 +29,11 @@ use tofu_media_studio::motion::initial_production::{
     accept_initial_video_from_artifact, accept_initial_video_with_subtitles, render_initial_video,
     InitialVideoArtifact, InitialVideoRender, InitialVideoSpec,
 };
+use tofu_media_studio::motion::narration_revision::{revise_narration, NarrationRevision};
 use tofu_media_studio::motion::scene_author::MAX_TOKENS_PER_ROUND;
 use tofu_media_studio::motion::scene_revision::{
-    admit_scene_revision, revise_scene_controlled, SceneAuthorInput, SceneChange,
-    SceneRevisionRequest,
+    admit_scene_revision, revise_scene_controlled, scene_asset_target, SceneAsset,
+    SceneAuthorInput, SceneChange, SceneRevisionRequest,
 };
 use tofu_media_studio::motion::subtitle_revision::{
     admit_subtitle_revision, revise_subtitles_controlled, SubtitleRevisionRequest,
@@ -544,8 +545,11 @@ impl SubtitleTaskPort for MotionSubtitles {
                     _ => unavailable(),
                 },
             )?;
-        let renderer =
-            absolute_binary(motion_renderer_path(&self.data_dir)).ok_or_else(unavailable)?;
+        let renderer = if matches!(operation, SceneOperation::SetNarration(_)) {
+            None
+        } else {
+            Some(absolute_binary(motion_renderer_path(&self.data_dir)).ok_or_else(unavailable)?)
+        };
         let (ffmpeg, ffprobe) = motion_codec_paths(&self.data_dir);
         let ffmpeg = absolute_binary(ffmpeg).ok_or_else(unavailable)?;
         let ffprobe = absolute_binary(ffprobe).ok_or_else(unavailable)?;
@@ -586,14 +590,102 @@ impl SubtitleTaskPort for MotionSubtitles {
         let parent_field = if op == "regen" { "regen_of" } else { "edit_of" };
         let mut start = json!({"task_id":id, "scene_id":scene, "op":op});
         start[parent_field] = json!(parent);
+        let speech_routes = self.speech_routes.clone();
+        let async_runtime = tokio::runtime::Handle::try_current().ok();
+        let asset_target = if let SceneOperation::SwapAsset { target, .. } = &operation {
+            Some(
+                scene_asset_target(&workdir, owner_id, &scene, target.as_deref()).map_err(
+                    |error| {
+                        TaskExecutionFailure::new(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_scene_asset",
+                            "Invalid scene asset",
+                            error.to_string(),
+                        )
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
         self.spawn(task, move |worker_task| {
+            if let SceneOperation::SetNarration(text) = &operation {
+                let duration = revise_narration(
+                    &NarrationRevision {
+                        job: &workdir,
+                        task: &worker_task.id,
+                        owner: owner_id,
+                        scene: &scene,
+                        text,
+                        ffmpeg: &ffmpeg,
+                        ffprobe: &ffprobe,
+                    },
+                    &mut |command| {
+                        let timeout = if command.get_program() == ffprobe.as_os_str() {
+                            FRAME_DEADLINE
+                        } else {
+                            BURN_DEADLINE
+                        };
+                        execute_native_program(command, timeout, &worker_task.cancel)
+                    },
+                    &mut |manifest, text| {
+                        film_owner::speak_owned(
+                            speech_routes.as_deref(),
+                            async_runtime.as_ref(),
+                            worker_task,
+                            text,
+                            manifest["voice"].as_str().unwrap_or_default(),
+                            manifest["speed"]
+                                .as_f64()
+                                .or_else(|| manifest["speed"].as_str()?.parse().ok()),
+                        )
+                    },
+                    || worker_task.begin_publication(),
+                )?;
+                return Ok(
+                    json!({"applied":true,"scene_id":scene,"op":op,"edit_of":parent,
+                    "final_path":"final.mp4","duration":duration}),
+                );
+            }
+            let asset = if let (SceneOperation::SwapAsset { query, kind, .. }, Some(target)) =
+                (&operation, asset_target)
+            {
+                let runtime = async_runtime
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("motion asset client unavailable"))?;
+                let media = block_on_provider(
+                    runtime,
+                    worker_task,
+                    tofu_front_host::routes::motion::resolve_replacement_media(
+                        speech_routes.as_deref(),
+                        worker_task.owner,
+                        &worker_task.tenant,
+                        query,
+                        kind,
+                        target.video,
+                    ),
+                )?
+                .ok_or_else(|| io::Error::other("no verified replacement media was returned"))?;
+                Some(SceneAsset {
+                    reference: target.reference,
+                    query: query.clone(),
+                    bytes: media.bytes,
+                    suffix: media.suffix,
+                    attribution: media.attribution,
+                })
+            } else {
+                None
+            };
             let request = SceneRevisionRequest {
                 workdir: &workdir,
                 attempt_id: &worker_task.id,
                 owner_user_id: owner_id,
                 scene_id: &scene,
-                change: scene_change(&operation),
-                hyperframes: &renderer,
+                change: asset
+                    .as_ref()
+                    .map(SceneChange::SwapAsset)
+                    .unwrap_or_else(|| scene_change(&operation)),
+                hyperframes: renderer.as_deref().expect("scene render has HyperFrames"),
                 ffmpeg: &ffmpeg,
                 ffprobe: &ffprobe,
                 subtitle_font: "",
@@ -702,7 +794,9 @@ fn unavailable() -> TaskExecutionFailure {
 
 fn scene_change(operation: &SceneOperation) -> SceneChange<'_> {
     match operation {
-        SceneOperation::Regenerate => SceneChange::Render,
+        SceneOperation::Regenerate
+        | SceneOperation::SetNarration(_)
+        | SceneOperation::SwapAsset { .. } => SceneChange::Render,
         SceneOperation::Rewrite(instruction) => SceneChange::Rewrite(instruction),
         SceneOperation::Restore(version) => SceneChange::Restore(*version),
     }
@@ -713,7 +807,27 @@ fn scene_operation_name(operation: &SceneOperation) -> &'static str {
         SceneOperation::Regenerate => "regen",
         SceneOperation::Rewrite(_) => "rewrite",
         SceneOperation::Restore(_) => "revert",
+        SceneOperation::SetNarration(_) => "set_narration",
+        SceneOperation::SwapAsset { .. } => "swap_asset",
     }
+}
+
+fn block_on_provider<T>(
+    runtime: &tokio::runtime::Handle,
+    task: &Task,
+    request: impl std::future::Future<Output = T>,
+) -> io::Result<T> {
+    let (signal, stopped) = tokio::sync::oneshot::channel();
+    let _stop_guard = task.cancel.on_cancel(move || {
+        let _ = signal.send(());
+    });
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = stopped => Err(io::Error::new(io::ErrorKind::Interrupted, "motion provider call cancelled")),
+            response = request => Ok(response),
+        }
+    })
 }
 
 fn author_scene(

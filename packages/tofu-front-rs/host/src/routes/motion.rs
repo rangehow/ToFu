@@ -17,10 +17,12 @@
 //! `_motion_runtime` answers authoritatively.
 
 mod finished_poll;
+mod replacement_media;
 mod speech;
 mod subtitle_task;
 
 pub use speech::synthesize_motion_speech;
+pub use replacement_media::{resolve_replacement_media, ReplacementMedia};
 
 pub use subtitle_task::{
     InitialMotionSource, SceneOperation, StartInitialVideo, StartMotionFilm, StartSceneRevision,
@@ -1149,18 +1151,17 @@ pub(crate) async fn handle(
             if op == "rewrite" {
                 return scene_revision(task_id, scene_id, SceneOperation::Rewrite(instruction)).await;
             }
-            match check_disk_revision_parent(routes, &task_id, owner_id) {
-                RevisionParentCheck::NotFound => {
-                    Some(v4_not_found(method, "not_found", path, request_id))
-                }
-                RevisionParentCheck::NotDone => Some(v4_bad_request(
-                    method,
-                    "job must be done before revising a scene",
-                    path,
-                    request_id,
-                )),
-                RevisionParentCheck::ReadyFallthrough => None,
+            if op == "set_narration" {
+                return scene_revision(task_id, scene_id, SceneOperation::SetNarration(instruction)).await;
             }
+            let kind = parsed.get("asset_kind").and_then(Value::as_str)
+                .map(str::trim).filter(|kind| !kind.is_empty()).unwrap_or("stock").to_ascii_lowercase();
+            let target = parsed.get("target").and_then(Value::as_str).map(str::trim)
+                .filter(|target| !target.is_empty()).map(str::to_owned);
+            if !matches!(kind.as_str(), "stock" | "generate" | "t2v") || instruction.chars().count() > 400 {
+                return Some(v4_bad_request(method, "asset_kind must be stock, generate or t2v, with a query of at most 400 characters", path, request_id));
+            }
+            scene_revision(task_id, scene_id, SceneOperation::SwapAsset { query: instruction, kind, target }).await
         }
         MotionRoute::SceneRevert { task_id, scene_id } => {
             if !valid_id(&scene_id) {

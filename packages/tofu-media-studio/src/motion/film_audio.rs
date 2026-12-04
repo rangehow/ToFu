@@ -13,7 +13,7 @@ pub(super) fn narration(
     duration: f64,
     ffmpeg: &Path,
     ffprobe: &Path,
-    speak: &mut dyn FnMut(&str) -> io::Result<Option<Vec<u8>>>,
+    speak: &mut dyn FnMut(&Value) -> io::Result<Option<Vec<u8>>>,
     run: &mut dyn FnMut(&mut Command) -> io::Result<Output>,
 ) -> io::Result<Option<PathBuf>> {
     let audio = directory.join("audio");
@@ -27,7 +27,7 @@ pub(super) fn narration(
         if text.is_empty() {
             continue;
         }
-        let Some(bytes) = speak(text)? else {
+        let Some(bytes) = speak(scene)? else {
             let _ = fs::remove_dir_all(&audio);
             return Ok(None);
         };

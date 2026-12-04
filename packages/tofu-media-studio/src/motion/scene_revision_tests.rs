@@ -297,3 +297,45 @@ fn a_linked_motion_job_cannot_redirect_its_owner_to_another_film() {
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
     assert_eq!(film.read("final.mp4"), "published film");
 }
+
+#[test]
+fn asset_swap_keeps_the_previous_asset_available_to_the_scene_snapshot() {
+    let job = Film::fixture();
+    fs::create_dir(job.0.join("scenes/scene-01/assets")).unwrap();
+    let prior = r#"<img src="assets/previous.png">"#;
+    fs::write(job.0.join("scenes/scene-01/index.html"), prior).unwrap();
+    fs::write(
+        job.0.join("scenes/scene-01/assets/previous.png"),
+        b"previous",
+    )
+    .unwrap();
+    let target = scene_asset_target(&job.0, 1, "scene-01", None).unwrap();
+    assert!(!target.video);
+    assert_eq!(target.reference, "assets/previous.png");
+    let asset = SceneAsset {
+        reference: target.reference,
+        query: "A harbor at sunset".into(),
+        bytes: b"new image".to_vec(),
+        suffix: ".png".into(),
+        attribution: json!({"provider":"fixture"}),
+    };
+    let result = revise_scene(
+        &job.request(SceneChange::SwapAsset(&asset)),
+        &mut codec,
+        &mut no_author,
+        || false,
+    )
+    .unwrap();
+    assert_eq!(result.version, Some(2));
+    assert_eq!(
+        job.read("scenes/scene-01/index.html"),
+        r#"<img src="assets/media-attempt.png">"#
+    );
+    assert_eq!(job.read("scenes/scene-01/.versions/2.html"), prior);
+    assert_eq!(job.read("scenes/scene-01/assets/previous.png"), "previous");
+    assert_eq!(
+        job.read("scenes/scene-01/assets/media-attempt.png"),
+        "new image"
+    );
+    assert_eq!(job.read("final.mp4"), "new film.mp4");
+}

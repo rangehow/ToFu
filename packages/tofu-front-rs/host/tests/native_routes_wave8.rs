@@ -582,7 +582,40 @@ async fn spawn_mock_external_http_server(chat_reply: &'static str, exchange: Opt
                 let target = first_line.split_whitespace().nth(1).unwrap_or("/");
                 let body_part = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
 
-                if target.starts_with("/chat/completions") {
+                if target == "/responses" {
+                    let length = req_text.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                    }).unwrap();
+                    let mut body = body_part.as_bytes().to_vec();
+                    if body.len() < length {
+                        let offset = body.len();
+                        body.resize(length, 0);
+                        s.read_exact(&mut body[offset..]).await.unwrap();
+                    }
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(body["model"], "mock-gpt");
+                    assert_eq!(body["store"], false);
+                    assert_eq!(body["stream"], false);
+                    assert_eq!(body["max_output_tokens"], 2048);
+                    assert!(body.get("messages").is_none());
+                    assert_eq!(body["input"][0]["role"], "developer");
+                    assert!(body["input"][1]["content"][0]["text"].as_str().unwrap().contains("Publish the release"));
+                    if let Some(exchange) = exchange.as_ref() {
+                        let previous = exchange.calls.fetch_add(1, Ordering::SeqCst);
+                        if previous == 0 {
+                            exchange.started.notify_one();
+                            exchange.release.notified().await;
+                        }
+                    }
+                    let incomplete = chat_reply == "No structured suggestions";
+                    let (status, text) = if incomplete { ("incomplete", r#"{"items":[{"text":"Do not publish partial output"}]}"#) } else { ("completed", chat_reply) };
+                    let response = json!({"id":"resp-mock-1", "model":"mock-gpt", "status":status, "output":[
+                        {"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":text}]}
+                    ]}).to_string();
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len());
+                    s.write_all(response.as_bytes()).await.unwrap();
+                } else if target.starts_with("/chat/completions") {
                     if let Some(exchange) = exchange.as_ref() {
                         let previous = exchange.calls.fetch_add(1, Ordering::SeqCst);
                         if previous == 0 {
@@ -988,6 +1021,15 @@ async fn wave8_streaming_video_upload_bounded_memory_and_validation() {
 
 #[tokio::test]
 async fn myday_decomposition_persists_pending_suggestions_for_the_owned_goal() {
+    verify_myday_decomposition("local").await;
+}
+
+#[tokio::test]
+async fn myday_decomposition_accepts_responses_provider() {
+    verify_myday_decomposition("openai_responses").await;
+}
+
+async fn verify_myday_decomposition(protocol: &str) {
     use http_body_util::BodyExt;
 
     let tmp = new_temp_dir("myday-decompose");
@@ -1003,7 +1045,7 @@ async fn myday_decomposition_persists_pending_suggestions_for_the_owned_goal() {
             "models":[{"creator_id":"local","model_id":"mock-gpt","display_name":"Mock","capabilities":["text"],"context_window":8192}],
             "providers":[{"provider_id":"mock-openai","name":"Mock","scope":"local"}],
             "provider_accesses":[{"provider_access_id":"myday-local","provider_id":"mock-openai","enabled":true,"quota_policy":{}}],
-            "connections":[{"connection_id":"myday-local","provider_access_id":"myday-local","base_url":format!("http://{address}"),"protocol":"local","priority":1,"enabled":true}],
+            "connections":[{"connection_id":"myday-local","provider_access_id":"myday-local","base_url":format!("http://{address}"),"protocol":protocol,"priority":1,"enabled":true}],
             "credentials":[{"credential_id":"myday-key","provider_access_id":"myday-local","kind":"local_identity","enabled":true,"secret_reference":"","authorization":{"connection_ids":["myday-local"],"models":[{"creator_id":"local","model_id":"mock-gpt"}]},"quota_policy":{}}],
             "offerings":[{"offering_id":"myday-local","provider_access_id":"myday-local","identity_state":"confirmed","model":{"creator_id":"local","model_id":"mock-gpt"},"capabilities":["text"],"context_window":8192,"enabled":true,"stale":false,"priority":1}],
             "deployments":[{"deployment_id":"myday-local","offering_id":"myday-local","connection_id":"myday-local","wire_model_id":"mock-gpt","priority":1,"max_output_tokens":2048,"identity_confidence":"high","probe_status":"passed"}],

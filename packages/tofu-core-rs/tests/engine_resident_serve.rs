@@ -2490,6 +2490,79 @@ fn split_resident_stdin_reaches_the_command_and_model() {
     fs::remove_dir_all(root).unwrap();
 }
 
+
+#[test]
+fn timer_delivery_commits_one_worker_and_keeps_busy_timers_active() {
+    let root = unique_test_dir("timer-delivery");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let conversation = "timer-delivery";
+    let now = "2026-12-04T09:00:00";
+    let command = |operation: &str, id: &str, payload: Value| {
+        client.command(operation, payload.as_object(), Some(id), None).unwrap()
+    };
+    command("conversation.create", "timer-conversation", json!({
+        "conv_id": conversation, "user_id": OWNER_ID, "title": "Timer delivery"
+    }));
+    for id in ["start", "waiting"] {
+        command("timer.create", id, json!({
+            "timer_id": id, "user_id": OWNER_ID, "conv_id": conversation,
+            "check_instruction": "Check status", "continuation_message": format!("Run {id} timer"),
+            "created_at": now, "updated_at": now
+        }));
+    }
+    let fire = |timer: &str, request: &str, plan: bool| {
+        command("timer.update", request, json!({
+            "timer_id": timer, "user_id": OWNER_ID,
+            "delivery": {"now": now, "config": {"model": "gpt-4.1", "planMode": plan}}
+        }))
+    };
+    assert_eq!(fire("start", "plan-busy", true)["outcome"], "busy");
+    let first = fire("start", "fire-first", false);
+    assert_eq!(first["outcome"], "started");
+    assert_eq!(fire("start", "fire-first", false), first);
+    assert_eq!(fire("start", "duplicate", false)["outcome"], "inactive");
+    let job = read_worker_job(&client, first["execution_task_id"].as_str().unwrap());
+    assert_eq!(job["status"], "queued");
+    assert_eq!(fire("waiting", "busy-lane", false)["outcome"], "busy");
+    let timer = client.query("timer.get", json!({
+        "timer_id": "waiting", "user_id": OWNER_ID
+    }).as_object(), None, None).unwrap();
+    assert_eq!(timer["status"], "active");
+
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let control = root.join("control.json");
+    let (calls, inputs) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        let _ = calls.send(request);
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        let payload = sse_text("Timer ran.") + &sse_finish("stop") + "data: [DONE]\n\n";
+        sse_chunk(&mut socket, &payload).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let child = ResidentChild::spawn(
+        &storage, &data, &control, &provider.base_url(), "timer-delivery",
+        root.join("engine.stderr"),
+    );
+    let turn_id = job["payload"]["turnId"].as_str().unwrap();
+    wait_until("scheduled timer settlement", || {
+        let turn = read_turn_record(&client, OWNER_ID, conversation, turn_id).ok()?;
+        (turn["status"] == "completed").then_some(turn)
+    });
+    let request = inputs.recv_timeout(WATCHDOG).unwrap();
+    assert!(request["messages"].as_array().unwrap().iter().any(|message| {
+        message["content"].as_str().is_some_and(|text| text.contains("Run start timer"))
+    }));
+    assert_eq!(fire("waiting", "now-idle", false)["outcome"], "started");
+    drop(child);
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn atomic_turn_admission_survives_caller_loss_and_replay() {
     let root = unique_test_dir("atomic-turn-admission");

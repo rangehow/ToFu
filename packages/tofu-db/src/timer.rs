@@ -575,6 +575,13 @@ pub enum Request {
         expected_status: Option<String>,
         updated_at_ms: u64,
     },
+    Deliver {
+        timer_id: String,
+        config: Map<String, Value>,
+        expected_revision: Option<u64>,
+        now: String,
+        updated_at_ms: u64,
+    },
     PollAppend {
         timer_id: String,
         poll: Map<String, Value>,
@@ -604,6 +611,7 @@ impl Request {
             Self::Create { .. }
                 | Self::Cancel { .. }
                 | Self::Update { .. }
+                | Self::Deliver { .. }
                 | Self::PollAppend { .. }
                 | Self::PollCommit { .. }
                 | Self::Progress { .. }
@@ -647,6 +655,10 @@ impl Request {
             {
                 timer_id.len() + serde_json::to_vec(updates).map_or(0, |raw| raw.len())
             }
+            Self::Deliver { timer_id, config, now, updated_at_ms, .. }
+                if !now.is_empty() && now.chars().count() <= 64 && *updated_at_ms > 0 => {
+                timer_id.len() + now.len() + serde_json::to_vec(config).map_or(0, |raw| raw.len())
+            }
             Self::PollAppend { timer_id, poll } if valid_poll_document(poll, false) => {
                 timer_id.len() + serde_json::to_vec(poll).map_or(0, |raw| raw.len())
             }
@@ -689,6 +701,7 @@ impl Request {
             | Self::Get { timer_id }
             | Self::Cancel { timer_id, .. }
             | Self::Update { timer_id, .. }
+            | Self::Deliver { timer_id, .. }
             | Self::PollAppend { timer_id, .. }
             | Self::PollCommit { timer_id, .. }
             | Self::Progress { timer_id, .. }
@@ -707,6 +720,99 @@ fn valid_poll_document(poll: &Map<String, Value>, require_time: bool) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|value| value.chars().count() <= 80)
         && serde_json::to_vec(poll).is_ok_and(|raw| raw.len() <= MAX_TIMER_POLL_DOCUMENT_BYTES)
+}
+
+fn deliver(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    timer_id: &str,
+    config: &Map<String, Value>,
+    expected_revision: Option<u64>,
+    now: &str,
+    at_ms: u64,
+) -> io::Result<Value> {
+    let Some(mut timer) = read_document(database, tx, timer_id)? else {
+        return Ok(json!({"outcome":"missing"}));
+    };
+    let status = text_field(&timer, "status")?;
+    if status != "active" {
+        return Ok(json!({"outcome":"inactive","status":status}));
+    }
+    let conversation = text_field(&timer, "conv_id")?;
+    let mode = config.get("planMode").and_then(Value::as_bool).unwrap_or(false);
+    if mode {
+        return Ok(json!({"outcome":"busy"}));
+    }
+    let command = format!("timer:{timer_id}");
+    let text = format!("⏱️ **[Timer Watcher Triggered — {timer_id}]**\n\n{}",
+        text_field(&timer, "continuation_message")?);
+    let (outcome, task) = if !crate::conversation_header::active_exists(database, tx, conversation)? {
+        ("target_missing", Value::Null)
+    } else {
+        if crate::turn::lane_has_live_attempt(database, tx, conversation, "main")? {
+            return Ok(json!({"outcome":"busy"}));
+        }
+        if config.get("model").and_then(Value::as_str).is_none_or(str::is_empty) {
+            return Ok(json!({"outcome":"model_missing"}));
+        }
+        let id = || uuid::Uuid::new_v4().to_string();
+        let pair = crate::turn::CreatePairRequest {
+            dispatch_worker: true,
+            conversation_id: conversation.to_owned(),
+            command_id: command.clone(),
+            dispatch_mode: "conversation_executor".into(),
+            lane_id: "main".into(),
+            input_actor: "human".into(),
+            output_actor: "assistant".into(),
+            input_projection: Map::from_iter([
+                ("content".into(), json!(text)), ("timestamp".into(), json!(now)),
+                ("_timer".into(), json!(true)), ("_timerId".into(), json!(timer_id)),
+                ("initiator".into(), json!("timer")),
+            ]),
+            input_presentation_id: format!("{command}:input"),
+            output_presentation_id: format!("{command}:output"),
+            input_kind: "input".into(), output_kind: "timer_reply".into(),
+            run_id: String::new(), config: config.clone(), parent_turn_id: None,
+            require_lane_idle: true, require_parent_is_lane_tail: false,
+            expected_parent_projection_revision: None, expected_conversation_revision: expected_revision,
+            require_parent_not_stopped: false, reject_if_human_queued: false,
+            input_turn_id: id(), output_turn_id: id(), input_attempt_id: None,
+            output_attempt_id: id(), queue_binding: None, created_at_ms: at_ms,
+            committed_at_ms: at_ms,
+            defaults: crate::conversation_header::TurnDefaults {
+                allow_create: false, title: String::new(),
+                settings_json: b"{}".to_vec(), created_at_ms: at_ms,
+            },
+        };
+        let result = crate::turn::create_pair(database, tx, &pair)?;
+        let result: Value = serde_json::from_slice(&result)
+            .map_err(|_| invalid_data("timer Turn receipt cannot be decoded"))?;
+        if result["aborted"] == true {
+            return Ok(json!({"outcome":"busy"}));
+        }
+        let task = result["attempt"]["taskId"].as_str().filter(|id| !id.is_empty())
+            .ok_or_else(|| invalid_data("timer Turn has no bound worker"))?;
+        ("started", json!(task))
+    };
+
+    delete_indexes(database, tx, &timer)?;
+    timer.insert("updated_at".into(), json!(now));
+    if outcome == "target_missing" {
+        timer.insert("status".into(), json!("failed"));
+        timer.insert("last_poll_decision".into(), json!("dispatch_failed"));
+        timer.insert("last_poll_reason".into(), json!("target conversation no longer exists"));
+    } else {
+        timer.insert("status".into(), json!("triggered"));
+        timer.insert("triggered_at".into(), json!(now));
+        timer.insert("last_poll_decision".into(), json!(outcome));
+        if !task.is_null() {
+            timer.insert("execution_task_id".into(), task.clone());
+        }
+    }
+    put_document(database, tx, timer_id, &timer, at_ms, None)?;
+    write_indexes(database, tx, &timer)?;
+    adjust_active_count(database, tx, true, false)?;
+    Ok(json!({"outcome":outcome,"execution_task_id":task}))
 }
 
 pub(crate) fn execute(
@@ -813,6 +919,11 @@ pub(crate) fn execute(
             write_indexes(database, tx, &document)?;
             adjust_active_count(database, tx, was_active, is_active)?;
             Ok(Some(br#"{"changed":true}"#.to_vec()))
+        }
+        Request::Deliver { timer_id, config, expected_revision, now, updated_at_ms } => {
+            let value = deliver(database, tx, timer_id, config, *expected_revision, now, *updated_at_ms)?;
+            Ok(Some(serde_json::to_vec(&value)
+                .map_err(|_| invalid_data("timer delivery response cannot be encoded"))?))
         }
         Request::PollAppend { timer_id, poll } => {
             let response = match append_poll(database, tx, timer_id, poll, false)? {

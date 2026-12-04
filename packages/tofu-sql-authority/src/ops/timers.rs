@@ -214,7 +214,110 @@ const TIMER_UPDATE_ALLOWED: &[&str] = &[
     "condition_kind",
 ];
 
+fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "delivery")) {
+        return fail("database_protocol_error", "Unexpected timer delivery field");
+    }
+    let Some(delivery) = payload["delivery"].as_object().filter(|value| {
+        value.keys().all(|key| matches!(key.as_str(), "config" | "now" | "expected_revision"))
+    }) else {
+        return fail("database_protocol_error", "Invalid timer delivery");
+    };
+    let Some(config) = delivery.get("config").filter(|value| value.is_object()) else {
+        return fail("database_protocol_error", "Timer delivery requires a configuration object");
+    };
+    let now = required_text(delivery, "now", 64)?;
+    let expected_revision = delivery.get("expected_revision");
+    if expected_revision.is_some_and(|revision| revision.as_u64().is_none()) {
+        return fail("database_protocol_error", "Invalid timer conversation revision");
+    }
+    let id = timer_id(payload)?;
+    let owner = timer_owner(payload)?;
+    session.lock_key("timer", &id);
+    let timer = timer_get(session, payload)?;
+    if timer.is_null() {
+        return Ok(json!({"outcome":"missing"}));
+    }
+    let status = timer["status"].as_str().unwrap_or("");
+    if status != "active" {
+        return Ok(json!({"outcome":"inactive","status":status}));
+    }
+    if config["planMode"] == true {
+        return Ok(json!({"outcome":"busy"}));
+    }
+    let conversation = timer["conv_id"].as_str().unwrap_or("");
+    let exists = session.fetch_one(
+        "SELECT id FROM storage_conversations WHERE id=? AND user_id=?",
+        &params![conversation, owner],
+    )?.is_some();
+    let mut publication = Value::Null;
+    let mut task = Value::Null;
+    let outcome = if !exists {
+        "target_missing"
+    } else {
+        if config["model"].as_str().is_none_or(str::is_empty) {
+            return Ok(json!({"outcome":"model_missing"}));
+        }
+        let command = format!("timer:{id}");
+        let message = format!("⏱️ **[Timer Watcher Triggered — {id}]**\n\n{}",
+            timer["continuation_message"].as_str().unwrap_or(""));
+        let request = json!({
+            "user_id":owner,"conversation_id":conversation,"command_id":command,
+            "dispatch_mode":"conversation_executor","dispatch_worker":true,
+            "kind":"timer_reply","require_lane_idle":true,
+            "input_projection":{"content":message,"timestamp":now,"_timer":true,"_timerId":id,"initiator":"timer"},
+            "config":config,"expected_conversation_revision":expected_revision
+        });
+        let operation = "turn.create_pair";
+        let spec = &super::registry()[operation];
+        let request = request.as_object().expect("owned Turn operation is an object");
+        let result = match (spec.handler)(session, request) {
+            Ok(result) => result,
+            Err(crate::error::Failure::Storage(error))
+                if matches!(error.code.as_str(), "turn_in_progress" | "turn_lane_advanced") =>
+            {
+                return Ok(json!({"outcome":"busy"}));
+            }
+            Err(error) => return Err(error),
+        };
+        task = result["attempt"]["taskId"].clone();
+        if task.as_str().is_none_or(str::is_empty) {
+            return fail("database_integrity", "Timer Turn has no bound worker");
+        }
+        publication = spec.after.expect("Turn operations publish")(session, operation, request, result)?;
+        "started"
+    };
+    let status = if outcome == "target_missing" { "failed" } else { "triggered" };
+    let decision = if outcome == "target_missing" { "dispatch_failed" } else { outcome };
+    let changes = json!({
+        "timer_id": id, "user_id": owner, "expected_status":"active", "status":status,
+        "updated_at":now, "last_poll_decision":decision,
+    });
+    let mut changes = changes.as_object().expect("timer update is an object").clone();
+    if outcome == "target_missing" {
+        changes.insert("last_poll_reason".into(), json!("target conversation no longer exists"));
+    } else {
+        changes.insert("triggered_at".into(), json!(now));
+        if !task.is_null() {
+            changes.insert("execution_task_id".into(), task.clone());
+        }
+    }
+    if timer_update(session, &changes)?["changed"] != true {
+        return fail("database_conflict", "Timer changed during delivery");
+    }
+    let result = json!({"outcome":outcome,"execution_task_id":task});
+    if publication["_storageCommitContract"].is_string() {
+        publication["value"] = result;
+        Ok(publication)
+    } else {
+        Ok(result)
+    }
+}
+
 fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.contains_key("delivery") {
+        return deliver_timer(session, payload);
+    }
     let timer_id = timer_id(payload)?;
     let user_id = timer_owner(payload)?;
     let values: Vec<(&str, &Value)> =

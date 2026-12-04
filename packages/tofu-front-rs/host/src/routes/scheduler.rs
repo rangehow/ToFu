@@ -20,7 +20,7 @@
 //! Dynamic fallthroughs to Python:
 //! - `GET /scheduler/tasks/{id}/history` when `execution_count > 0` (reads in-process ring buffer)
 //! - `POST /scheduler/tasks/{id}/trigger` when task is an eligible agent task (starts live turn)
-//! - `POST /timer/{id}/{check,trigger}` when timer is `active` (runs live watcher/check)
+//! - `POST /timer/{id}/check` when timer is `active` (runs the readiness check)
 //! - Scheduled task reads whose row carries a project creator grant.
 
 use crate::auth::AuthContext;
@@ -220,7 +220,10 @@ pub(crate) async fn handle(
         SchedulerRoute::TimerCancel(timer_id) => Some(
             handle_timer_cancel(routes, method, path, &timer_id, principal, request_id).await,
         ),
-        SchedulerRoute::TimerCheck(timer_id) | SchedulerRoute::TimerTrigger(timer_id) => {
+        SchedulerRoute::TimerTrigger(timer_id) => Some(
+            handle_timer_trigger(routes, method, path, &timer_id, principal, request_id).await
+        ),
+        SchedulerRoute::TimerCheck(timer_id) => {
             handle_timer_inactive_or_fallthrough(
                 routes, method, path, &timer_id, principal, request_id,
             )
@@ -1097,6 +1100,119 @@ async fn handle_timer_cancel(
             request_id,
         ),
     }
+}
+
+async fn handle_timer_trigger(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    timer_id: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(principal) = principal else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let Some(owner) = require_owner_id(Some(principal)) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if !principal.has_scope("admin") {
+        return v4_forbidden(method, "Admin scope required", path, request_id);
+    }
+    let timer_payload = Map::from_iter([
+        ("timer_id".into(), json!(timer_id)),
+        ("user_id".into(), json!(owner)),
+    ]);
+    let timer = match routes.query("timer.get", timer_payload.clone()).await {
+        Ok(Value::Null) => return v4_not_found(method, "Timer not found", path, request_id),
+        Ok(timer) => timer,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let status = timer["status"].as_str().unwrap_or("");
+    if status != "active" {
+        return v4_problem_with_code(
+            method, StatusCode::CONFLICT, "timer_inactive",
+            &format!("Timer is not active (status={status})"), path, request_id,
+        );
+    }
+    let conversation = timer["conv_id"].as_str().unwrap_or("");
+    let metadata = match routes.query(
+        "conversation.get", Map::from_iter([
+            ("conv_id".into(), json!(conversation)),
+            ("user_id".into(), json!(owner)),
+            ("derive_messages".into(), json!(false)),
+        ]),
+    ).await {
+        Ok(value) => value.get("metadata").cloned(),
+        Err(error) if error.code == "database_not_found" => None,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let stored = super::conversations::public_settings(
+        metadata.as_ref().and_then(|value| value.get("settings")), false,
+    );
+    let mut captured = super::conversations::public_settings(timer.get("tools_config"), false)
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    for key in ["model", "modelRef", "preferredProviderId", "externalRuntime", "serverModel",
+                "planMode", "autoApply", "extraDirs", "readOnlyDirs", "thinkingDepth"] {
+        captured.remove(key);
+    }
+    let mut config = super::conversations::resolve_conv_settings_map(
+        &captured,
+        stored.as_object().unwrap_or(&Map::new()),
+    );
+    if stored["planMode"] == true {
+        config.insert("planMode".into(), json!(true));
+    }
+    for capability in ["autopilot", "autopilotEnabled", "desktopEnabled", "humanGuidanceEnabled"] {
+        config.insert(capability.into(), json!(false));
+    }
+    let mut delivery = json!({"config":config,"now":local_iso_now()});
+    if let Some(revision) = metadata.as_ref().and_then(|value| value["rev"].as_u64()) {
+        delivery["expected_revision"] = json!(revision);
+    }
+    let mut payload = timer_payload;
+    payload.insert("delivery".into(), delivery);
+    let nonce = match random_hex(16) {
+        Ok(nonce) => nonce,
+        Err(_) => return v4_internal_error(method, "Cannot assign timer delivery request", path, request_id),
+    };
+    match routes.command("timer.update", payload, Some(format!("timer.deliver:{nonce}"))).await {
+        Ok(value) => match value["outcome"].as_str() {
+            Some("started") => v4_json_response(
+                method, StatusCode::OK,
+                &json!({"execution_task_id":value["execution_task_id"]}), request_id,
+            ),
+            Some("missing") => v4_not_found(method, "Timer not found", path, request_id),
+            Some("inactive") => v4_problem_with_code(
+                method, StatusCode::CONFLICT, "timer_inactive",
+                &format!("Timer is not active (status={})", value["status"].as_str().unwrap_or("")),
+                path, request_id,
+            ),
+            Some("busy") => timer_delivery_retry(method, path, request_id),
+            Some("target_missing") => v4_problem_with_code(
+                method, StatusCode::CONFLICT, "timer_inactive",
+                "Target conversation no longer exists", path, request_id,
+            ),
+            Some("model_missing") => v4_problem_with_code(
+                method, StatusCode::SERVICE_UNAVAILABLE, "execution_host_unavailable",
+                "The continuation has no model configuration", path, request_id,
+            ),
+            _ => v4_internal_error(method, "Storage did not confirm timer delivery", path, request_id),
+        },
+        Err(error) if matches!(error.code.as_str(), "turn_in_progress" | "turn_lane_advanced" | "database_conflict") => {
+            timer_delivery_retry(method, path, request_id)
+        }
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+fn timer_delivery_retry(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method, StatusCode::CONFLICT, "timer_delivery_retry",
+        "Timer delivery is waiting for the conversation lane", path, request_id,
+    )
 }
 
 async fn handle_timer_inactive_or_fallthrough(

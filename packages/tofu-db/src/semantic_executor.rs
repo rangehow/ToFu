@@ -6997,6 +6997,25 @@ fn compile_timer(
             now: scheduler_optional_text(&payload, "now", 64)?,
             updated_at_ms: now_unix_ms.max(1),
         },
+        "timer.update" if payload.contains_key("delivery") => {
+            if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "delivery")) {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            let delivery = payload["delivery"].as_object()
+                .filter(|delivery| delivery.keys().all(|key| matches!(key.as_str(), "config" | "now" | "expected_revision")))
+                .ok_or(SemanticExecutionError::InvalidPayload)?;
+            let config = delivery.get("config").and_then(Value::as_object)
+                .cloned().ok_or(SemanticExecutionError::InvalidPayload)?;
+            crate::timer::Request::Deliver {
+                timer_id: timer_id(&payload)?,
+                config,
+                expected_revision: delivery.get("expected_revision").map(|revision| {
+                    revision.as_u64().ok_or(SemanticExecutionError::InvalidPayload)
+                }).transpose()?,
+                now: required_text(delivery, "now", 64)?.to_owned(),
+                updated_at_ms: now_unix_ms.max(1),
+            }
+        }
         "timer.update" => {
             let numeric = ["poll_count", "promotion_streak", "fallback_streak"];
             let allowed = [

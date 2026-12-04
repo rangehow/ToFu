@@ -2612,6 +2612,11 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
         "tmr_1",
         json!({"id": "tmr_1", "user_id": 1, "status": "active", "conv_id": "conv-1"}),
     );
+    store.seed_conversation(1, "conv-1", json!({"metadata": {"rev": 42, "settings": {
+        "model": "gpt-4.1", "planMode": true
+    }}}));
+    store.push_override("timer.update", Ok(json!({"outcome": "busy"})));
+    store.push_override("timer.update", Ok(json!({"outcome": "started", "execution_task_id": "timer-job"})));
     store.seed_timer_poll_log(1, "tmr_1", vec![json!({"decision": "wait"})]);
 
     let mut tokens = HashMap::new();
@@ -2803,6 +2808,25 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
             Some("upstream")
         );
     }
+    for (status, task) in [(409, Value::Null), (200, json!("timer-job"))] {
+        let triggered = send(
+            server.addr, "POST", "/api/v4/timer/tmr_1/trigger",
+            &[("Authorization", "Bearer tofu_admin_owner1")],
+        ).await;
+        assert_eq!(triggered.status, status, "{}", triggered.json());
+        assert_eq!(triggered.headers.get("x-proxied-by"), None);
+        if status == 409 {
+            assert_eq!(triggered.json()["code"], "timer_delivery_retry");
+        } else {
+            assert_eq!(triggered.json()["data"]["execution_task_id"], task);
+        }
+    }
+    let commands = store.recorded_commands();
+    let delivery = commands.iter().find(|command| command.operation == "timer.update").unwrap();
+    assert_eq!(delivery.payload["user_id"], 1);
+    assert_eq!(delivery.payload["delivery"]["config"]["model"], "gpt-4.1");
+    assert_eq!(delivery.payload["delivery"]["config"]["planMode"], true);
+    assert_eq!(delivery.payload["delivery"]["expected_revision"], 42);
     let cancelled = send(
         server.addr,
         "POST",

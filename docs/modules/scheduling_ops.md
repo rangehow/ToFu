@@ -345,6 +345,15 @@ Clock jobs use `schedule_create` (cron/`once:`); readiness waiters use `timer_cr
 
 **Problem:** a row's `task_type` selects the authority its execution runs with: built-in types (`optimizer`, `provider_probe_daily`, `model_intelligence_daily`, `storage_backup`, `reserve_reclaim`, `daily_report_backfill`) mint system-scoped principals or sweep the whole deployment, and `router_watchdog_review` belongs to the Router Watchdog. `schedule_manage` update forwarded any `updates` object, and `update_task` accepted `task_type`, so a model could turn its own row into a built-in type (or set poll/execution bookkeeping, conversation routing and agent tool settings); `schedule_create` never checked `task_type` server-side; and an agent's `condition_regex` was not validated as a timer's is, so an invalid one kept every code-tier poll ambiguous. **Decision:** `tool_defs` declares `SCHEDULABLE_TASK_TYPES` (command, python, prompt, agent) and `TOOL_UPDATABLE_FIELDS`, and the published schemas are built from them. The tool boundary refuses other create types and other update fields by name; `update_task` lets a row switch only among the schedulable types and applies the code-execution gate to the new type, so built-in and service rows keep the type their owner created whatever the caller. Agents and timers share `validate_condition_regex`. **Alternatives rejected:** an execution-time owner check per built-in handler (each new handler must remember it, and the row is already corrupted); refusing service types in `create_task` (the Router Watchdog legitimately creates its review rows with an owner principal). Specification: `tests/scheduler/test_scheduler_tool_boundary.py`.
 
+The Rust `POST /api/v4/timer/{timer_id}/trigger` route delivers a continuation
+without running its readiness check. TofuDB and the SQL authority commit its
+Turn, worker job, and triggered receipt in one transaction. The stable
+`timer:{timer_id}` command identifies that delivery. The transaction fences the
+conversation settings used to build the task. Plan mode and occupied lanes
+return `409 timer_delivery_retry` and leave the timer active. This preserves
+the continuation while the resident engine lacks durable transfer of late
+steers to the next Turn. The readiness check has a separate entry point.
+
 Restart resumes durable active timers regardless of creation age, including
 `max_polls=0` watchers. Offline elapsed time does not consume actual poll budget
 or justify rewriting a timer as expired. `TOFU_TIMER_MAX_AGE_HOURS` is retired

@@ -217,7 +217,6 @@ const EXECUTION_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v4/chat/stdin-response"),
     ("POST", "/api/v4/chat/human-response"),
     ("POST", "/api/v4/scheduler/tasks/{task_id}/trigger"),
-    ("POST", "/api/v4/timer/{timer_id}/trigger"),
     ("POST", "/api/v4/channels/outbox/{item_id}/approve"),
     ("POST", "/api/v4/motion/videos"),
     (
@@ -330,7 +329,6 @@ mod tests {
             ("POST", "/api/v4/chat/abort/task-1"),
             ("POST", "/api/v4/chat/stdin-response"),
             ("POST", "/api/v4/scheduler/tasks/t1/trigger"),
-            ("POST", "/api/v4/timer/t1/trigger"),
             ("POST", "/api/v4/channels/outbox/item/approve"),
             ("POST", "/api/v4/motion/videos"),
             ("POST", "/api/v4/motion/videos/v1/scenes/s1/regen"),

@@ -42,6 +42,9 @@ use tofu_storage_client::{
     StorageV2Client,
 };
 
+#[path = "support/colab_execution.rs"]
+mod colab_execution_tests;
+
 const AUTH_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 const OWNER_ID: u64 = 7;
 const TENANT_ID: u64 = 1;

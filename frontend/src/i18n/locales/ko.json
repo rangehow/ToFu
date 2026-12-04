@@ -7141,6 +7141,7 @@
   "devicesPage.resources.openInChat": "채팅에서 열기",
   "devicesPage.resources.noMatches": "검색과 일치하는 리소스가 없습니다.",
   "devicesPage.resources.empty": "추가한 리소스가 여기에 표시됩니다.",
+  "devicesPage.colab.chatUse": "승인된 Colab 할당 {id}로 ",
   "devicesPage.colab.use": "Colab 사용",
   "devicesPage.colab.offer": "런타임을 만들면 Colab 할당량이 소모되거나 요금이 발생할 수 있습니다.",
   "devicesPage.colab.failed": "Google에서 런타임을 만들지 못했다고 보고했습니다.",

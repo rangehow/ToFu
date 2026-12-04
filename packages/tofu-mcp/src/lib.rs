@@ -25,6 +25,8 @@ pub mod host;
 pub mod launcher;
 #[cfg(feature = "native-network")]
 mod managed_search;
+#[cfg(feature = "native-network")]
+mod managed_colab;
 pub mod names;
 pub mod network;
 pub mod progressive;

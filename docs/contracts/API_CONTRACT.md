@@ -914,6 +914,11 @@ It is bounded metadata, never the original binary or extracted evidence.
 | `DELETE /api/v4/media/attachments/<id>` | Removes the attachment lifecycle or only its shared scope; `draft=1` is composer cleanup and returns 409 rather than deleting content already retained by a turn/library. |
 | `GET /api/v4/videos/<id>` | Compatibility status projection backed by durable attachment metadata after the transient worker registry expires or the process restarts. |
 
+The native composer document parser indexes plain text, CSV/TSV, RTF and Word
+DOCX main-story text, including text inside tables. DOCX reads its main XML
+member within the 8 MiB Office XML limit and streams the original package on
+source download.
+
 The authenticated owner is explicit at every repository call. IDs and all
 client-supplied attachment metadata are untrusted: turn creation resolves each
 ID again, drops missing/foreign IDs, deduplicates them, and caps the list at 20.

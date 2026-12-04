@@ -1,11 +1,19 @@
 # Rust rewrite: evidence and target architecture
 
-> **Completion (2026-12-04).** The phased rewrite is complete: every tracked
-> `.py`/`.pyi`/`.pyc` file and the Python test/build tooling were removed, and
-> the production server, execution host, storage authorities, manager and CLI
-> are Rust binaries. The inventories and per-phase tables below record the
-> migration history; they are not a current Python dependency map.
+> **Python retirement (2026-12-04).** Every tracked `.py`, `.pyi`, and
+> `.pyc` file and the Python test/build tooling were removed. The server,
+> execution host, storage authorities, manager, and CLI are Rust binaries.
+> The inventories and per-phase tables below describe historical milestones.
 
+On 2026-12-05, the route-inventory test on source revision `8b46c9db6` recorded
+744 of 744 documented v4 endpoints answered by the native router (308 reads,
+436 writes). This test checks whether routes return a response with a mock
+storage authority and generic request bodies. A valid error response satisfies
+the route assertion. Behavioral parity requires operation-specific evidence,
+including persistence, authorization, execution and recovery where applicable.
+For example, My Day goal decomposition still needs to connect its model call
+and suggestion persistence. The owning route behavior tests and `tofu-server`
+storage-backed HTTP suite provide workflow-level evidence.
 
 Status: the owner decided on 2026-11-18 to rewrite Tofu fully in Rust, reached
 incrementally behind the contracts (A2 below), each phase shippable and

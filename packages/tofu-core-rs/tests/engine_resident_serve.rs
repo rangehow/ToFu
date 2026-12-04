@@ -4828,23 +4828,26 @@ fn exercise_fenced_project_consultation(
         changes.push(assignment("rejected", request("rejected")));
         ("rejected".to_owned(), String::new(), "rejected".to_owned())
     };
-    let mut indexes = Vec::new();
-    for grant in changes.iter_mut().filter(|change| change["collection"] == "assignments") {
-        let sequence = indexes.len() + 1;
-        grant["value"]["sequence"] = json!(sequence);
-        indexes.push(json!({
-            "collection":"indexes","id":format!("assignments:order:{sequence:020}"),
-            "expected_version":0,"value":{"sequence":sequence,"id":grant["id"]},
-        }));
-    }
-    let assignment_count = indexes.len();
-    changes.extend(indexes);
-    client.command("project.dispatch.commit", json!({
-        "user_id":OWNER_ID,"project_path":project,"expected_revision":0,"changes":changes,
-        "head":{"format":"tofu.project-dispatch-cutover/v2","phase":"ready","nextSequence":assignment_count,
-            "counts":{"assignments":assignment_count,"batches":usize::from(sql_backend.is_some()),
-                "coordinatorSettlements":0,"requestBudgets":0,"scopeChanges":0}}
-    }).as_object(), Some("project-grants"), None).unwrap();
+    let mut assignment_count = 0;
+    let mut append_grants = |revision, mut changes: Vec<Value>, command_id| {
+        let mut indexes = Vec::new();
+        for grant in changes.iter_mut().filter(|change| change["collection"] == "assignments") {
+            assignment_count += 1;
+            grant["value"]["sequence"] = json!(assignment_count);
+            indexes.push(json!({
+                "collection":"indexes","id":format!("assignments:order:{assignment_count:020}"),
+                "expected_version":0,"value":{"sequence":assignment_count,"id":grant["id"]},
+            }));
+        }
+        changes.extend(indexes);
+        client.command("project.dispatch.commit", json!({
+            "user_id":OWNER_ID,"project_path":project,"expected_revision":revision,"changes":changes,
+            "head":{"format":"tofu.project-dispatch-cutover/v2","phase":"ready","nextSequence":assignment_count,
+                "counts":{"assignments":assignment_count,"batches":usize::from(sql_backend.is_some()),
+                    "coordinatorSettlements":0,"requestBudgets":0,"scopeChanges":0}}
+        }).as_object(), Some(command_id), None).unwrap();
+    };
+    append_grants(0, changes, "project-grants");
     let read_assignment = move |storage: &StorageV2Client, id: &str| {
         storage.query("project.dispatch.get", json!({
             "user_id":OWNER_ID,"project_path":project,"collection":"assignments","id":id
@@ -4916,6 +4919,8 @@ fn exercise_fenced_project_consultation(
     );
     let http = sql_backend.map(|_| ComposedHttp::start(root, storage_cfg));
     if let Some(http) = &http {
+        let empty = "/api/v4/project/coordination/assignments?path=%2Fempty-documented-project";
+        assert_eq!(http.request("GET", empty, SQL_PROJECT_TOKEN, None, 200)["data"]["assignments"], json!([]));
         let dispatch = |kind, id, status| http.dispatch(SQL_PROJECT_TOKEN, project, kind, id, status);
         let response = dispatch("assignments", "unsupported", 501);
         assert_eq!(response["code"], "project_dispatch_scope_unavailable");
@@ -4995,10 +5000,7 @@ fn exercise_fenced_project_consultation(
         request["dependencies"] = json!([dependency]);
         assignment(id, request)
     };
-    client.command("project.dispatch.commit", json!({
-        "user_id":OWNER_ID,"project_path":project,"expected_revision":1,"head":{},
-        "changes":[dependency_grant("dependent"),dependency_grant("after-review-changed")]
-    }).as_object(), Some("dependent-grants"), None).unwrap();
+    append_grants(1, vec![dependency_grant("dependent"), dependency_grant("after-review-changed")], "dependent-grants");
     let birth = |id: &str, nonce: &str| {
         client.command("turn.create_pair", json!({
             "user_id":OWNER_ID,"conversation_id":id,"dispatch_mode":"project_dispatch_birth_v1",
@@ -5105,10 +5107,7 @@ fn exercise_fenced_project_consultation(
         }]);
         assignment(id, request)
     };
-    client.command("project.dispatch.commit", json!({
-        "user_id":OWNER_ID,"project_path":project,"expected_revision":2,"head":{},
-        "changes":[child_grant("after-withdrawal"),child_grant("queued-before-withdrawal")]
-    }).as_object(), Some("transitive-dependency-grants"), None).unwrap();
+    append_grants(2, vec![child_grant("after-withdrawal"), child_grant("queued-before-withdrawal")], "transitive-dependency-grants");
     assert!(birth("after-withdrawal", "transitive-review-still-pending").is_err());
     review("consult", "accept", revision, "restore-prerequisite-review");
     let to_queue = birth("after-withdrawal", "birth-before-withdrawal").unwrap();

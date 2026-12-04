@@ -3,7 +3,7 @@
 //! - `GET` / `HEAD` `/api/v4/conversations/search` (mirrors `routes/conversations_search.py`)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}` (mirrors `routes/conversations.py:get_conv`)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/preview`
-//! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/export` (`format=markdown` native; `format=text` falls through)
+//! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/export` (Markdown transcript or bounded text reference)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/sync` (settled/idle snapshot native; active/refs/autoTranslate falls through)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/messages/by-id/{msgId}/activity`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/compactions`
@@ -49,7 +49,7 @@ use crate::routes::{
     json_bytes_response, native_error_response, native_storage_error_response, now_millis,
     optional_bool, optional_str, parse_json_body, percent_decode_segment, random_hex,
     require_owner_id, sort_json_value, v4_bad_request, v4_conditional_read_response, v4_conflict,
-    v4_envelope_json, v4_json_response, v4_not_found, v4_problem, v4_problem_with_code,
+    v4_envelope_json, v4_forbidden, v4_json_response, v4_not_found, v4_problem, v4_problem_with_code,
     v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
@@ -60,6 +60,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
+
+mod reference_export;
 
 const CONVERSATION_SETTINGS_JSON: &str =
     include_str!("../../../../../contracts/conversation_settings_v1.json");
@@ -549,8 +551,12 @@ pub(crate) async fn handle(
                 return None;
             }
             let conv_id = percent_decode_segment(raw_conv_id)?;
-            handle_export_conversation(routes, &conv_id, method, path, query, principal, request_id)
-                .await
+            Some(
+                handle_export_conversation(
+                    routes, &conv_id, method, path, query, headers, principal, request_id,
+                )
+                .await,
+            )
         }
         [raw_conv_id, "sync"] => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -6364,18 +6370,28 @@ fn render_export_markdown(conv_id: &str, messages: &[Value], include_tool_detail
     format!("{}\n", joined.trim_end())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_export_conversation(
     routes: &NativeRoutes,
     conv_id: &str,
     method: &Method,
     path: &str,
     query: Option<&str>,
+    headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
-) -> Option<Response<BoxBody>> {
+) -> Response<BoxBody> {
     let Some(user_id) = require_owner_id(principal) else {
-        return Some(v4_unauthorized(method, path, request_id));
+        return v4_unauthorized(method, path, request_id);
     };
+    if !principal.is_some_and(|p| p.has_scope("conversations")) {
+        return v4_forbidden(
+            method,
+            "Missing required scope: conversations",
+            path,
+            request_id,
+        );
+    }
     let params = parse_query_multi(query);
     let include_details = !matches!(
         query_first(&params, "include_tool_details")
@@ -6385,40 +6401,46 @@ async fn handle_export_conversation(
         "0" | "false" | "no"
     );
     let format_raw = query_first(&params, "format")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .unwrap_or("text")
-        .trim()
         .to_ascii_lowercase();
     if format_raw != "text" && format_raw != "markdown" {
-        return Some(v4_bad_request(
+        return v4_bad_request(
             method,
             "format must be one of text, markdown",
             path,
             request_id,
-        ));
+        );
     }
     if format_raw == "text" {
-        // Bounded prose `@`-mention format stays in Python (`lib.conv_ref.get_conversation`).
-        return None;
+        return match reference_export::render(routes, user_id, conv_id, include_details).await {
+            Ok(Some(text)) => {
+                v4_conditional_read_response(method, headers, &json!({"text": text}), request_id)
+            }
+            Ok(None) => v4_not_found(method, "Conversation not found", path, request_id),
+            Err(err) => v4_storage_problem(method, &err, path, request_id, false),
+        };
     }
     let document = match get_document(routes, conv_id, user_id, 0, None).await {
         Ok(Some(doc)) => doc,
         Ok(None) => {
-            return Some(v4_not_found(
+            return v4_not_found(
                 method,
                 "Conversation not found",
                 path,
                 request_id,
-            ))
+            );
         }
         Err(err) if err.code == "database_conflict" => {
-            return Some(v4_conflict(
+            return v4_conflict(
                 method,
                 "conversation_changed_during_export",
                 path,
                 request_id,
-            ));
+            );
         }
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, true)),
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, true),
     };
     let messages = document
         .get("messages")
@@ -6446,7 +6468,7 @@ async fn handle_export_conversation(
     if let Ok(cl) = HeaderValue::from_str(&len.to_string()) {
         resp.headers_mut().insert(http::header::CONTENT_LENGTH, cl);
     }
-    Some(resp)
+    resp
 }
 
 // ── 6-8. Turn Tool Results, Turn Images, Turn Tool Effects ────────────

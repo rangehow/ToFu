@@ -2203,6 +2203,8 @@ async fn wave5_conversations_search_resolve_export_sync_turns_images_autopilot_a
         "conv_w5",
         json!({
             "id": "conv_w5",
+            "metadata": {"title":"Wave 5 Chat", "rev":2},
+            "message_page": {"total_count":2,"start":0,"end":2},
             "title": "Wave 5 Chat",
             "settings": {"model": "claude-sonnet-4-6", "autopilotEnabled": false},
             "settingsVersion": 1,

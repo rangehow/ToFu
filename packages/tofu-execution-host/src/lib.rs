@@ -25,6 +25,7 @@
 //!   settled receipts;
 //! - no `std::process` or Python fallback exists in this crate.
 
+pub mod direct_billing;
 pub mod engine;
 pub mod error;
 pub mod host;

@@ -12,6 +12,13 @@ tests offline, so a clean runner can use the same locked inputs as a local run.
 Use the owning manifest for focused checks. The deployment and production
 restart checks have separate evidence.
 
+The standalone engine lifecycle job covers resident Stop and signal-driven
+drain, a killed worker recovering against a reopened storage authority, and
+checkpoint presentation across resume. The front-host workspace exercises
+conversation SSE cursor and `Last-Event-ID` resume. The execution-host suite
+runs the native attempt through durable Turn settlement against an isolated
+TofuDB authority.
+
 ## Autonomous lead decision-quality controls
 
 The offline [autonomous lead owner-QA rubric](../tests/fixtures/autonomous_lead_quality/README.md)

@@ -5809,6 +5809,48 @@
     }
 
     #[test]
+    fn conversation_metadata_title_guard_preserves_an_intervening_rename() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let owner = 11;
+        let conversation = "title-guard";
+        let create = request(
+            "conversation.create",
+            owner,
+            json!({"conv_id": conversation, "user_id": owner, "title": "Initial", "updated_at": 5}),
+            Some("title-guard-create"),
+        );
+        execute(&mut database, &create, 1_000).unwrap();
+        let rename = |id, updates| {
+            request(
+                "conversation.metadata.update",
+                owner,
+                json!({"conv_id": conversation, "user_id": owner, "updates": updates}),
+                Some(id),
+            )
+        };
+        let read = request(
+            "conversation.get",
+            owner,
+            json!({"conv_id": conversation, "user_id": owner}),
+            None,
+        );
+        let first = rename("first-title", json!({"title":"First result","expected_title":"Initial"}));
+        assert_eq!(execute(&mut database, &first, 2_000).unwrap()["applied"], true);
+        let manual = rename("manual-title", json!({"title":"Manual name"}));
+        assert_eq!(execute(&mut database, &manual, 3_000).unwrap()["applied"], true);
+        let before = execute(&mut database, &read, 4_000).unwrap()["metadata"].clone();
+        assert_eq!(before["title"], "Manual name");
+        let stale = rename("stale-title", json!({
+            "title": "Stale result", "expected_title": "First result", "updated_at": 6
+        }));
+        let conflict = json!({"applied":false,"missing":false,"conflict":true,"rev":before["rev"]});
+        assert_eq!(execute(&mut database, &stale, 5_000).unwrap(), conflict);
+        assert_eq!(execute(&mut database, &stale, 6_000).unwrap(), conflict);
+        assert_eq!(execute(&mut database, &read, 7_000).unwrap()["metadata"], before);
+    }
+
+    #[test]
     fn conversation_create_preserves_count_receipt_owner_and_global_id_semantics() {
         let directory = tempfile::tempdir().unwrap();
         {

@@ -9,6 +9,7 @@
 #[path = "orchestration_goal_claim.rs"]
 pub(crate) mod goal_claim;
 pub(crate) mod migration;
+pub(crate) mod text_role;
 
 use std::io;
 
@@ -1225,14 +1226,19 @@ fn run_create(
     let p = &request.payload;
     let id = text(p, "run_id", MAX_ORCHESTRATION_RUN_ID_CHARACTERS)?;
     let completed = p.get("completed_control_flow");
-    let definition = match completed {
-        Some(value) => Value::Object(object(
+    let role = p.get(text_role::FIELD).map(|value| text_role::plan(value, label)).transpose()?;
+    if role.is_some() && (completed.is_some() || p.contains_key("definition")) {
+        return Err(invalid_input("orchestration run admits exactly one prepared definition"));
+    }
+    let definition = match (&role, completed) {
+        (Some(role), _) => Value::Object(role.definition.clone()),
+        (None, Some(value)) => Value::Object(object(
             value
                 .as_object()
                 .ok_or_else(|| invalid_input("invalid completed control flow"))?,
             "definition",
         )?),
-        None => Value::Object(object(p, "definition")?),
+        (None, None) => Value::Object(object(p, "definition")?),
     };
     let now = request.now_ms;
     let core = RunCore {
@@ -1247,6 +1253,16 @@ fn run_create(
         created_at: now,
     };
     let mut state = initial_state(now);
+    if let Some(role) = &role {
+        if core.created_by == GOAL_CREATED_BY {
+            return Err(invalid_input("an orchestration text role is not a chat Goal run"));
+        }
+        for (index, event) in role.events.iter().enumerate() {
+            append_event(database, tx, &core, &mut state, index as u64 + 1, event.clone(), now)?;
+        }
+        create_run(database, tx, &core, &state, now)?;
+        return bounded_response(&text_role::stage(database, tx, id, now, role)?);
+    }
     if let Some(completed) = completed {
         let final_text = completed["final"]
             .as_str()

@@ -416,6 +416,7 @@ pub enum TransactionIrStep {
     ConversationMetadataUpdate {
         conversation_id: String,
         title: Option<String>,
+        expected_title: Option<String>,
         updated_at_ms: Option<u64>,
         committed_at_ms: u64,
         slot: usize,
@@ -3222,6 +3223,7 @@ impl TransactionIr {
                 TransactionIrStep::ConversationMetadataUpdate {
                     conversation_id,
                     title,
+                    expected_title,
                     updated_at_ms,
                     committed_at_ms,
                     slot,
@@ -3233,7 +3235,7 @@ impl TransactionIr {
                     *initialized = true;
                     if conversation_id.is_empty()
                         || conversation_id.chars().count() > 256
-                        || title.is_none() && updated_at_ms.is_none()
+                        || title.is_none() && (updated_at_ms.is_none() || expected_title.is_some())
                         || *committed_at_ms == 0
                     {
                         return Err(invalid_input("invalid conversation metadata update step"));
@@ -3241,6 +3243,7 @@ impl TransactionIr {
                     literal_bytes = literal_bytes
                         .checked_add(conversation_id.len())
                         .and_then(|bytes| bytes.checked_add(title.as_ref().map_or(0, String::len)))
+                        .and_then(|bytes| bytes.checked_add(expected_title.as_ref().map_or(0, String::len)))
                         .ok_or_else(|| {
                             invalid_input("Transaction IR literal byte count overflow")
                         })?;
@@ -7783,6 +7786,7 @@ fn prepare_transaction_ir_mode(
             TransactionIrStep::ConversationMetadataUpdate {
                 conversation_id,
                 title,
+                expected_title,
                 updated_at_ms,
                 committed_at_ms,
                 slot,
@@ -7793,6 +7797,7 @@ fn prepare_transaction_ir_mode(
                     &crate::conversation_header::MetadataUpdateRequest {
                         conversation_id: conversation_id.clone(),
                         title: title.clone(),
+                        expected_title: expected_title.clone(),
                         updated_at_ms: *updated_at_ms,
                         committed_at_ms: *committed_at_ms,
                     },

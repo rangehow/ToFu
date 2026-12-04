@@ -616,6 +616,7 @@ mod tests {
             &super::super::MetadataUpdateRequest {
                 conversation_id: id.to_owned(),
                 title: None,
+                expected_title: None,
                 updated_at_ms: Some(at),
                 committed_at_ms: at,
             },

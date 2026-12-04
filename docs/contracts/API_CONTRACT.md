@@ -1515,7 +1515,9 @@ Raw Markdown HTML stays escaped, missing rendering falls back to escaped source,
 `GET /api/artifacts/{id}/download` is a raw attachment carve-out: verified original
 bytes, safe filename, `nosniff`, and `private, no-store`. HTML/SVG download defaults
 to inert text; `interactive=1` explicitly selects the original executable format
-and carries a warning. Binary-envelope artifacts have no raw/view/source exposure.
+and carries a warning. Binary-envelope artifacts have no raw/view/source exposure. The Rust inline
+`GET /api/artifacts/{id}/raw` route serves stored Markdown, HTML and SVG as
+inert text after checking the current conversation owner.
 Owned rich actions resolve through `/api/response-assets/artifacts/{id}` with the
 origin conversation; download reads decode the same snapshot, never its source path.
 No dependency fetching, directory hosting, storage migration or second lifecycle

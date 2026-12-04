@@ -268,12 +268,6 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             Some(Arc::clone(&self.command_registry)),
             None,
         );
-        if let Some(client) = &self.config.storage_client {
-            tools = tools.with_storage(
-                Arc::clone(client),
-                task.identity.conversation_id.clone(),
-            );
-        }
         // Autonomous delegated work uses the project decision gate.
         let delegated = ["dagNodeId", "dag_node_id"].iter().any(|key| {
             task.context[*key].as_str().is_some_and(|value| !value.trim().is_empty())
@@ -285,6 +279,12 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         }) && self.config.storage_client.is_some() && !task.identity.conversation_id.is_empty() {
             tools = tools.with_conversation_human_gates(
                 Arc::clone(&self.human_gates), task.identity.turn_id.clone(),
+            );
+        }
+        if let Some(client) = &self.config.storage_client {
+            tools = tools.with_storage(
+                Arc::clone(client),
+                task.identity.conversation_id.clone(),
             );
         }
         Ok(EnginePorts {

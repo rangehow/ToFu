@@ -528,28 +528,9 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
             "required": ["pattern"]
         }),
     );
-    map.insert(
-        "web_search".into(),
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "max_results": {"type": "integer"}
-            },
-            "required": ["query"]
-        }),
-    );
-    map.insert(
-        "web_fetch".into(),
-        json!({
-            "type": "object",
-            "properties": {
-                "url": {"type": "string"},
-                "max_chars": {"type": "integer"}
-            },
-            "required": ["url"]
-        }),
-    );
+    map.insert("web_search".into(), super::web::search_parameters());
+    map.insert("web_fetch".into(), super::web::fetch_parameters());
+    map.insert("fetch_url".into(), super::web::fetch_parameters());
     map.insert(
         "pdf_extract".into(),
         json!({

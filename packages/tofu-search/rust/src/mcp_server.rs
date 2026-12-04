@@ -46,7 +46,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "web_search",
-            "description": "Search the web across configured engines (SearXNG, DuckDuckGo, Bing, Brave, Marginalia, BYOK/gateway APIs) in parallel, fetch and clean top pages in pure Rust, and return ranked query-focused excerpts.",
+            "description": "Search the web across configured engines (SearXNG, DuckDuckGo, Bing, Brave, Mwmbl, Marginalia, BYOK/gateway APIs) in parallel, fetch and clean top pages in pure Rust, and return ranked query-focused excerpts.",
             "annotations": read_only_annotations(),
             "inputSchema": {
                 "type": "object",

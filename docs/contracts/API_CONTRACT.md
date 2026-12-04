@@ -41,20 +41,17 @@ and deadlines (as the conversation catalog loader does).
 This boundary never eagerly reads an SSE or download stream. Verify with
 `tests/api/test_api_v4_response_json.py` and the catalog browser journey.
 
-The browser transport and public Python/TypeScript SDKs project a recognized
+The browser transport and public TypeScript SDK project a recognized
 successful v4 `{data, meta}` envelope back to the historical caller shape.
 For object `data`, the projection supplies `ok: true` when absent and preserves
 an explicit `ok` value. It unwraps exactly once; nested domain `data`/`meta`
 fields remain intact. This is client compatibility behavior, not a wire field.
 Non-success HTTP bodies are preserved for typed error handling.
 
-`contracts/api_v4.yaml` is the machine-readable authority for the v4 wire
-contract. Changes flow one way: edit the OpenAPI 3.1 source, then run
-`python3 scripts/gen_api_v4_contract.py`. The generated outputs are dependency-
-free server release constants, the strict server `TypedDict`/Pydantic boundary,
-plus TypeScript, desktop Python, and Kotlin client DTOs. Ordinary boot imports
-only the constants; validators and the OpenAPI document load on a v4 response.
-`make contracts-check` rejects drift.
+`contracts/api_v4.yaml` defines the v4 release bootstrap and wire envelopes.
+The front host embeds the bootstrap OpenAPI JSON in `routes/meta.rs`, and
+the TypeScript and Kotlin clients consume the release DTOs. The full HTTP
+operation table and its generator use `contracts/api_v1.yaml`.
 
 The declared generic product boundary envelopes every successful JSON value,
 including arrays, null, and logical failures. Only a top-level `ok: true`

@@ -59,6 +59,11 @@ terminal outcome stay in the API process for the original one-hour replay
 window. The existing orchestration push channel carries completion events.
 Graphs requiring the resident executor return `501` before either admission.
 
+The Rust graph owner can also prepare a linear, fresh-context assistant role
+with an explicitly selected model and an empty tool list. Its execution plan
+keeps the canonical definition, rendered role objective, effective graph
+input, and flow-start event together for the shared invocation owner.
+
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 
 Use-case routes live in `orchestration_{definition,authoring,runtime,task,

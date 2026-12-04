@@ -97,6 +97,7 @@ impl Drop for Storage {
 
 enum Fixture {
     Outbox,
+    OutboxRecovery,
     Probe,
     Inbox,
 }
@@ -159,6 +160,7 @@ fn https_fixture(directory: &Path, fixture: Fixture) -> (Process, u64) {
         .arg(&cert)
         .arg("-extfile")
         .arg(&extensions));
+    let recovers_outbox = matches!(fixture, Fixture::OutboxRecovery);
     let program = match fixture {
         Fixture::Probe => {
             r#"import https from 'node:https';
@@ -200,39 +202,60 @@ process.stdin.once('end', () => {
 process.stdin.resume();
 "#
         }
-        Fixture::Outbox => {
+        Fixture::Outbox | Fixture::OutboxRecovery => {
             r#"
 
 import https from 'node:https';
-import {readFileSync} from 'node:fs';
-let posted = 0;
+import {existsSync, readFileSync, writeFileSync} from 'node:fs';
+const directory = process.argv[3];
+const recover = process.argv[4] === 'recover';
+const item = 'ob0123456789abcdef0123456789abcdef';
+const bodyFor = marker => '[Tofu 代发] approved fixture\n\n<!-- tofuOutbox:' + marker + ' -->';
+const delivered = {id:321, created_at:'2025-01-02T00:00:00Z', user:{id:19}, body:bodyFor(item)};
+const wrongOwner = {...delivered, id:901, user:{id:23}};
+const wrongMarker = {...delivered, id:902, body:bodyFor('ob11111111111111111111111111111111')};
+const comments = '/repos/foo/bar/issues/12/comments';
+let posted = 0, history = 0;
 const server = https.createServer({
   key: readFileSync(process.argv[1]), cert: readFileSync(process.argv[2]),
 }, (req, res) => {
-  if (req.method !== 'POST' || req.url !== '/repos/foo/bar/issues/12/comments' ||
-    req.headers.authorization !== 'Bearer native-mock-github-token-one' ||
+  if (req.headers.authorization !== 'Bearer native-mock-github-token-one' ||
     req.headers['x-github-api-version'] !== '2022-11-28') {
     process.exitCode = 2;
-    res.writeHead(403).end();
+    return res.writeHead(403).end();
+  }
+  if (recover && req.method === 'GET' && req.url === comments + '?per_page=100') {
+    ++history;
+    const witnesses = [wrongOwner, wrongMarker];
+    if (existsSync(directory + '/reveal-github-receipt')) witnesses.push(delivered);
+    res.writeHead(200, {'content-type':'application/json'}).end(JSON.stringify(witnesses));
+    writeFileSync(directory + '/github-history-read', String(history));
     return;
+  }
+  if (req.method !== 'POST' || req.url !== comments) {
+    process.exitCode = 2;
+    return res.writeHead(403).end();
   }
   let bytes = '';
   req.setEncoding('utf8');
   req.on('data', chunk => { bytes += chunk; });
   req.on('end', () => {
     const body = JSON.parse(bytes).body;
-    if (++posted !== 1 || body !== '[Tofu 代发] approved fixture\n\n<!-- tofuOutbox:ob0123456789abcdef0123456789abcdef -->') {
+    if (++posted !== 1 || body !== bodyFor(item)) {
       process.exitCode = 3;
       res.writeHead(422).end();
       return;
     }
-    res.writeHead(201, {'content-type':'application/json'}).end(JSON.stringify({
-      id:321, created_at:'2025-01-02T00:00:00Z', user:{id:19}, body,
-    }));
+    res.writeHead(201, {'content-type':'application/json'}).end(
+      JSON.stringify(recover ? wrongOwner : delivered),
+    );
   });
 });
 server.listen(0,'127.0.0.1', () => process.stdout.write(JSON.stringify({port:server.address().port}) + '\n'));
-process.stdin.once('end', () => { if (posted !== 1) process.exitCode = 4; server.close(); });
+process.stdin.once('end', () => {
+  if (posted !== 1 || (recover && history < 2)) process.exitCode = 4;
+  server.close();
+});
 process.stdin.resume();
 "#
         }
@@ -303,6 +326,7 @@ process.stdin.resume();
             .arg(&key)
             .arg(&cert)
             .arg(directory)
+            .arg(if recovers_outbox { "recover" } else { "normal" })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -334,9 +358,19 @@ fn write_local_github_vault(config: &Path) {
 
 #[test]
 fn approved_outbox_item_is_posted_once_by_the_resident_child_and_keeps_its_receipt() {
+    exercise_github_outbox(Fixture::Outbox);
+}
+
+#[test]
+fn github_outbox_requires_an_owned_exact_receipt_before_consuming_its_active_item() {
+    exercise_github_outbox(Fixture::OutboxRecovery);
+}
+
+fn exercise_github_outbox(fixture: Fixture) {
+    let recovers = matches!(fixture, Fixture::OutboxRecovery);
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path();
-    let (mut github, port) = https_fixture(config, Fixture::Outbox);
+    let (mut github, port) = https_fixture(config, fixture);
     let storage = Storage::start(config);
     write_local_github_vault(config);
     storage.put(
@@ -408,6 +442,29 @@ fn approved_outbox_item_is_posted_once_by_the_resident_child_and_keeps_its_recei
         .unwrap();
     send_wake(2, &mut input, &mut replies);
     send_wake(3, &mut input, &mut replies);
+    if recovers {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let item = storage.get(&item_key);
+            assert_ne!(item["value"]["state"], "sent", "Unowned POST receipt was accepted");
+            if item["value"]["state"] == "unknown" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Ambiguous POST did not remain recoverable");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(storage.get(&new_key)["value"]["itemId"], ITEM);
+        send_wake(4, &mut input, &mut replies);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !config.join("github-history-read").exists() {
+            assert!(Instant::now() < deadline, "Outbox did not query recovery history");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(storage.get(&item_key)["value"]["state"], "unknown");
+        assert_eq!(storage.get(&new_key)["value"]["itemId"], ITEM);
+        std::fs::write(config.join("reveal-github-receipt"), "").unwrap();
+        send_wake(5, &mut input, &mut replies);
+    }
 
     let due = Instant::now() + Duration::from_secs(10);
     loop {
@@ -427,7 +484,7 @@ fn approved_outbox_item_is_posted_once_by_the_resident_child_and_keeps_its_recei
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(storage.get(&old_key).is_null());
-    send_wake(4, &mut input, &mut replies);
+    send_wake(6, &mut input, &mut replies);
     drop(input);
     assert!(host.0.wait().unwrap().success());
     github.0.stdin.take();

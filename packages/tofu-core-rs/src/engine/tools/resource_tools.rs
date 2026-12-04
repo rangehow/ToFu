@@ -47,6 +47,7 @@ fn query_schema() -> Value {
         "properties": {
             "query": {"type": "string", "description": "Part of a resource ID, name, type, or node name."},
             "placement": placement_advice::schema(),
+            "shared_roots_on": {"type":"string","description":"List the current workspace shares advertised by one paired node ID."},
         },
         "additionalProperties": false
     })
@@ -148,7 +149,9 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     } else {
         return invalid_registration();
     };
+    let shares_on = args.get("shared_roots_on").and_then(Value::as_str);
     let mut native_nodes = Vec::new();
+    let mut native_credentials = std::collections::BTreeMap::new();
     let prefix = format!("{}:", ctx.owner_user_id);
     let mut after = String::new();
     loop {
@@ -185,6 +188,12 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             let Ok(node_id) = NodeId::parse(id) else {
                 return invalid_registration();
             };
+            if shares_on == Some(id) {
+                return shared_roots(ctx, id, node["credentialId"].as_str().unwrap_or_default());
+            }
+            if let Some(credential) = node["credentialId"].as_str() {
+                native_credentials.insert(id.to_owned(), credential.to_owned());
+            }
             native_nodes.push(NativeNodeProjection {
                 node_id,
                 name: node["name"].as_str().unwrap_or(id).into(),
@@ -200,6 +209,9 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         if page.len() < STORAGE_MAX_RECORD_PAGE {
             break;
         }
+    }
+    if shares_on.is_some() {
+        return draft_error("Choose a registered paired node ID.");
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -231,7 +243,15 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             }
         }
     }
-    let inventory = match registered::project_with_ssh_observations(config, native_nodes, vec![], ssh_observations, now) {
+    let native_manifests = if args.get("placement").is_some() {
+        match native_manifest_evidence(ctx, &native_credentials, now) {
+            Ok(manifests) => manifests,
+            Err(error) => return error,
+        }
+    } else {
+        Vec::new()
+    };
+    let inventory = match registered::project_with_ssh_observations(config, native_nodes, native_manifests, ssh_observations, now) {
         Ok(inventory) => inventory,
         Err(_) => return invalid_registration(),
     };
@@ -285,6 +305,70 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     }
 }
 
+fn native_manifest_evidence(
+    ctx: &StorageToolContext<'_>,
+    credentials: &std::collections::BTreeMap<String, String>,
+    now: f64,
+) -> Result<Vec<tofu_resource_fabric::NodeManifest>, ToolRun> {
+    if credentials.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owner = i64::try_from(ctx.owner_user_id).map_err(|_| invalid_registration())?;
+    let mut after = String::new();
+    let mut manifests = Vec::new();
+    loop {
+        let payload = registered::observation_page_query(registered::NATIVE_MANIFEST_NAMESPACE, owner, &after);
+        let page = ctx.client.query("record.list", Some(&payload), None, None)
+            .map_err(|error| storage_err_run("resource_query", error))?;
+        let rows = page.as_array().ok_or_else(invalid_registration)?;
+        for row in rows {
+            let observation: registered::NativeObservation = serde_json::from_value(row["value"].clone())
+                .map_err(|_| invalid_registration())?;
+            let node = &observation.manifest.node.id;
+            let key = format!("{owner}:{node}");
+            if row["key"] != key || key <= after {
+                return Err(invalid_registration());
+            }
+            after = key;
+            if credentials.get(node.as_str()) == Some(&observation.credential_id)
+                && !observation.manifest.is_expired(now)
+            {
+                manifests.push(observation.manifest);
+            }
+        }
+        if rows.len() < registered::OBSERVATION_PAGE_SIZE {
+            return Ok(manifests);
+        }
+    }
+}
+
+fn shared_roots(ctx: &StorageToolContext<'_>, node: &str, credential: &str) -> ToolRun {
+    let query = json!({
+        "namespace": registered::NATIVE_MANIFEST_NAMESPACE,
+        "key": format!("{}:{node}", ctx.owner_user_id),
+        "user_id": ctx.owner_user_id,
+    });
+    let row = match ctx.client.query("record.get", query.as_object(), None, None) {
+        Ok(row) => row,
+        Err(error) => return storage_err_run("resource_query", error),
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
+    let roots = serde_json::from_value::<registered::NativeObservation>(row["value"].clone())
+        .ok()
+        .filter(|observation| !credential.is_empty()
+            && observation.credential_id == credential && observation.manifest.node.id.as_str() == node)
+        .map(|observation| registered::declared_workspace_roots(&observation.manifest, now).to_vec())
+        .unwrap_or_default();
+    ToolRun::Finished {
+        output: json!({
+            "evidence": "paired_node_shared_roots",
+            "node": node,
+            "roots": roots,
+        }).to_string(),
+        is_error: false,
+    }
+}
+
 fn change_schema() -> Value {
     json!({
         "type": "object",
@@ -326,8 +410,12 @@ fn change_schema() -> Value {
             "port": {"type": "integer", "description": "SSH port, defaults to 22."},
             "host_key_sha256": {"type": "string", "description": "For register_ssh, the verified OpenSSH SHA-256 fingerprint."},
             "known_hosts": {"type": "string", "description": "Optional absolute trust file on Home; omit to use its default."},
-            "workspace_root": {"type": "string", "description": "Absolute Home directory for register_workspace, or optional SSH directory for register_ssh."},
-            "workspace_write":{"type":"boolean","description":"Grant write access only when the owner asks for it for the exact workspace root."}
+            "workspace_root": {"type": "string", "description": "Absolute Home or paired-node directory for register_workspace, or optional SSH directory for register_ssh."},
+            "workspace_write":{"type":"boolean","description":"Grant write access only when the owner asks for it for the exact workspace root."},
+            "native":{"type":"object","description":"For a paired workspace, copy the identifiers from resource_query shared_roots_on.",
+                "properties":{"node_id":{"type":"string"},"root_id":{"type":"string"},"filesystem_id":{"type":"string"}},
+                "required":["node_id","root_id","filesystem_id"],"additionalProperties":false
+            }
         },
         "required": ["operation"],
         "additionalProperties": false

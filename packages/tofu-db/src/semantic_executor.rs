@@ -3877,11 +3877,19 @@ fn compile_channel_approval_records(
     ))
 }
 
+struct ResearchResumeIndex {
+    logical_key: String,
+    summary: Value,
+    index_version: u64,
+    record_version: u64,
+    budget_key: String,
+}
+
 fn research_resume_index(
     payload: &Map<String, Value>,
     namespace: &str,
     owner: u64,
-) -> Result<Option<(String, Value, u64, u64)>, SemanticExecutionError> {
+) -> Result<Option<ResearchResumeIndex>, SemanticExecutionError> {
     let Some(index_version) = payload.get("research_resume_index_version") else {
         return Ok(None);
     };
@@ -3940,12 +3948,13 @@ fn research_resume_index(
         .and_then(Value::as_u64)
         .filter(|version| *version > 0)
         .ok_or(SemanticExecutionError::InvalidPayload)?;
-    Ok(Some((
-        format!("{owner}:{created_at:013}:{task}"),
-        Value::Object(summary),
+    Ok(Some(ResearchResumeIndex {
+        logical_key: format!("{owner}:{created_at:013}:{task}"),
+        summary: Value::Object(summary),
         index_version,
         record_version,
-    )))
+        budget_key: format!("{owner}:{:x}", Sha256::digest(task.as_bytes())),
+    }))
 }
 
 fn compile_record(
@@ -4098,8 +4107,8 @@ fn compile_record(
             let value_json = canonical_json(payload.get("value").unwrap_or(&Value::Null))?;
             let index = research_resume_index(&payload, &namespace, owner_user_id)?;
             let (expected_version, result) = match &index {
-                Some((_, _, _, version)) => (
-                    Some(*version),
+                Some(index) => (
+                    Some(index.record_version),
                     TransactionIrResult::SlotArray {
                         slots: if payload.contains_key("publication_pair") {
                             vec![0, 1, 2, 3]
@@ -4125,14 +4134,25 @@ fn compile_record(
                 updated_at_ms: now_unix_ms,
                 slot: 0,
             }];
-            if let Some((logical_key, summary, expected_version, _)) = index {
+            if let Some(index) = index {
+                steps.insert(
+                    0,
+                    TransactionIrStep::EntityRequireAbsent {
+                        key: record_key(
+                            tenant_id,
+                            owner_user_id,
+                            "research.model_budget_bindings.v1",
+                            &index.budget_key,
+                        )?,
+                    },
+                );
                 let namespace = "research.run_index.v1";
                 steps.push(TransactionIrStep::VersionedDocumentPut {
-                    key: record_key(tenant_id, owner_user_id, namespace, &logical_key)?,
+                    key: record_key(tenant_id, owner_user_id, namespace, &index.logical_key)?,
                     namespace: namespace.to_owned(),
-                    logical_key,
-                    value_json: canonical_json(&summary)?,
-                    expected_version: Some(expected_version),
+                    logical_key: index.logical_key,
+                    value_json: canonical_json(&index.summary)?,
+                    expected_version: Some(index.index_version),
                     updated_at_ms: now_unix_ms,
                     slot: 1,
                 });

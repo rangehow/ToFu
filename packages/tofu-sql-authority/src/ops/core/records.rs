@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use super::codecs::{encoded_task_result_document, hydrated_task_result_value, project_usage_container};
 use super::invocations::{
@@ -559,6 +560,10 @@ fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Val
         || payload.get("expected_version").and_then(Value::as_str) != Some(expected_protocol)
     {
         return protocol("Invalid Research resume identity or version");
+    }
+    let budget_key = format!("{owner}:{:x}", Sha256::digest(task.as_bytes()));
+    if !record_get_value(session, "research.model_budget_bindings.v1", &budget_key)?.is_null() {
+        return fail("database_conflict", "Research recovery has a retained budget binding");
     }
     let mut summary = Map::new();
     for field in [

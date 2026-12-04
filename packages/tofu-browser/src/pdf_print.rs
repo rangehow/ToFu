@@ -268,6 +268,8 @@ fn isolated_command(executable: &Path, profile: &Path) -> io::Result<Command> {
         .arg(executable)
         .args([
             "--remote-debugging-pipe",
+            "--headless",
+            "--disable-extensions",
             "--disable-background-networking",
             "--disable-gpu",
             "--no-first-run",

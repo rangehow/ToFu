@@ -218,9 +218,29 @@ pub fn py_round_i64(x: f64) -> i64 {
     x.round_ties_even() as i64
 }
 
-fn usd_to_micro(v: Option<&Value>) -> i64 {
-    let usd = v.and_then(Value::as_f64).unwrap_or(0.0);
-    py_round_i64(usd * (MICRO_PER_USD as f64))
+fn money_decimal(value: Option<&Value>, default: f64) -> RpcResult<f64> {
+    match value {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value
+            .as_f64()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .ok_or_else(|| RpcError::value_error("Invalid wallet cost or multiplier")),
+    }
+}
+
+fn checked_money_integer(amount: f64) -> RpcResult<i64> {
+    // i64::MAX rounds up to 2^63 as a float. Equality is also out of range.
+    if !amount.is_finite() || amount < 0.0 || amount >= i64::MAX as f64 {
+        return Err(RpcError::value_error(
+            "Wallet cost exceeds the signed microcredit range",
+        ));
+    }
+    Ok(amount as i64)
+}
+
+fn usd_to_micro(v: Option<&Value>) -> RpcResult<i64> {
+    let usd = money_decimal(v, 0.0)?;
+    checked_money_integer((usd * MICRO_PER_USD as f64).round_ties_even())
 }
 
 pub fn stable_id_op(payload: &Value) -> RpcResult<Value> {
@@ -254,21 +274,29 @@ pub fn command_id_op(payload: &Value) -> RpcResult<Value> {
 
 pub fn cost_breakdown_op(payload: &Value) -> RpcResult<Value> {
     let model = payload.get("model").and_then(Value::as_str).unwrap_or("");
-    let margin = payload.get("margin").and_then(Value::as_f64).unwrap_or(0.0);
-    let cc = payload.get("cc").and_then(Value::as_object);
-    let (inp, out, cr, cw) = match cc {
-        None => (0i64, 0i64, 0i64, 0i64),
-        Some(m) if m.is_empty() => (0, 0, 0, 0),
-        Some(m) => (
-            usd_to_micro(m.get("inputCostUsd")),
-            usd_to_micro(m.get("outputCostUsd")),
-            usd_to_micro(m.get("cacheReadCostUsd")),
-            usd_to_micro(m.get("cacheWriteCostUsd")),
-        ),
+    let margin = money_decimal(payload.get("margin"), 0.0)?;
+    let cc = match payload.get("cc") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(costs)) => Some(costs),
+        Some(_) => {
+            return Err(RpcError::value_error(
+                "Wallet cost components must be an object",
+            ))
+        }
     };
-    let base = inp + out + cr + cw;
-    let margin_micro = ((base as f64) * margin) as i64;
-    let total = base + margin_micro;
+    let component = |key| usd_to_micro(cc.and_then(|costs| costs.get(key)));
+    let inp = component("inputCostUsd")?;
+    let out = component("outputCostUsd")?;
+    let cr = component("cacheReadCostUsd")?;
+    let cw = component("cacheWriteCostUsd")?;
+    let overflow = || RpcError::value_error("Wallet cost exceeds the signed microcredit range");
+    let base = [inp, out, cr, cw]
+        .into_iter()
+        .try_fold(0_i64, |sum, amount| {
+            sum.checked_add(amount).ok_or_else(overflow)
+        })?;
+    let margin_micro = checked_money_integer((base as f64) * margin)?;
+    let total = base.checked_add(margin_micro).ok_or_else(overflow)?;
     let mut components = Map::new();
     components.insert("input".to_owned(), json!(inp));
     components.insert("output".to_owned(), json!(out));
@@ -303,12 +331,20 @@ pub fn cost_breakdown_op(payload: &Value) -> RpcResult<Value> {
 }
 
 pub fn cost_estimate_op(payload: &Value) -> RpcResult<Value> {
-    let micro = payload.get("micro").and_then(Value::as_i64).unwrap_or(0);
-    let headroom = payload
-        .get("headroom")
-        .and_then(Value::as_f64)
-        .unwrap_or(1.5);
-    Ok(json!(((micro as f64) * headroom) as i64))
+    let micro = match payload.get("micro") {
+        None | Some(Value::Null) => 0,
+        Some(value) => value
+            .as_i64()
+            .filter(|amount| *amount >= 0)
+            .ok_or_else(|| RpcError::value_error("Invalid wallet cost estimate"))?,
+    };
+    let headroom = money_decimal(payload.get("headroom"), 1.5)?;
+    let estimate = if headroom == 1.0 {
+        micro
+    } else {
+        checked_money_integer((micro as f64) * headroom)?
+    };
+    Ok(json!(estimate))
 }
 
 pub fn cost_display_op(payload: &Value) -> RpcResult<Value> {
@@ -1024,4 +1060,45 @@ pub fn janitor_resolve_ttl_op(payload: &Value) -> RpcResult<Value> {
         return Ok(json!({"ttl": DEFAULT_RESERVE_TTL_S, "invalid_env": true}));
     }
     Ok(json!({"ttl": DEFAULT_RESERVE_TTL_S, "invalid_env": false}))
+}
+
+#[cfg(test)]
+mod checked_cost_tests {
+    use super::*;
+
+    #[test]
+    fn billing_cost_rejects_overflow_and_invalid_components() {
+        let too_large_component = json!({"cc":{"inputCostUsd":9_223_372_036_855.0}});
+        let too_large_total =
+            json!({"cc":{"inputCostUsd":6_000_000_000_000.0,"outputCostUsd":6_000_000_000_000.0}});
+        let too_large_margin = json!({"cc":{"inputCostUsd":6_000_000_000_000.0},"margin":1.0});
+        let invalid = json!({"cc":{"inputCostUsd":"unknown"}});
+        for payload in [
+            too_large_component,
+            too_large_total,
+            too_large_margin,
+            invalid,
+        ] {
+            assert!(cost_breakdown_op(&payload).is_err(), "{payload}");
+        }
+        assert!(cost_estimate_op(&json!({"micro":i64::MAX, "headroom":1.5})).is_err());
+    }
+
+    #[test]
+    fn billing_cost_keeps_component_and_margin_rounding() {
+        let breakdown = cost_breakdown_op(&json!({
+            "model":"fixture",
+            "cc":{"inputCostUsd":0.0000025,"outputCostUsd":0.0000035,"cacheReadCostUsd":0.000001},
+            "margin":0.2,
+        }))
+        .unwrap();
+        assert_eq!(
+            breakdown["components"],
+            json!({"input":2,"output":4,"cache_read":1,"cache_write":0})
+        );
+        assert_eq!(breakdown["base_micro"], 7);
+        assert_eq!(breakdown["margin_micro"], 1);
+        assert_eq!(breakdown["micro"], 8);
+        assert_eq!(cost_estimate_op(&json!({"micro":7})).unwrap(), 10);
+    }
 }

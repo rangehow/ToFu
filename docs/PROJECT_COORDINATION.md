@@ -8266,5 +8266,9 @@ revoked grant that never reaches the model. The typed SQL client also supports
 the existing owner-scoped compaction archive create, list, read, and summary
 update operations. Archive persistence and readback are verified independently
 of the successful tool-free Turn, which completes without a recovery checkpoint.
-The SQL public gate still requires verification of the production model-routing
-path.
+The SQLite fixture uses the production model resolver to read the owner's
+stored routing document and encrypted credential, then reaches the loopback
+endpoint. The SQL client restricts model and secret reads to the configured
+owner's unlabeled tenant scope. The fixture queues supported grants after the resident reports readiness.
+The public SQL gate remains in place pending verification through the HTTP
+admission route.

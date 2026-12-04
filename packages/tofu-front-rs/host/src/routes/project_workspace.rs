@@ -1993,7 +1993,8 @@ async fn handle_coordination_dispatch_post(
                     request_id,
                 ));
             }
-            Some(Value::String(s)) if s.trim().is_empty() => {
+            Some(Value::String(s)) if s.trim().is_empty()
+                && !(path == "/api/v4/project/coordination/assignments/review" && *req_key == "note") => {
                 return Some(v4_bad_request(
                     method,
                     &format!("'{req_key}' must be non-empty"),
@@ -2010,6 +2011,12 @@ async fn handle_coordination_dispatch_post(
         _ => None,
     } {
         return Some(consultation::dispatch(routes, method, path, principal.expect("authenticated chat principal"), &parsed, id_field, batch, request_id).await);
+    }
+    if path == "/api/v4/project/coordination/assignments/review" {
+        return Some(consultation::review(routes, method, path, principal.expect("authenticated chat principal"), &parsed, request_id).await);
+    }
+    if path == "/api/v4/project/coordination/assignments/revoke" {
+        return Some(consultation::revoke(routes, method, path, principal.expect("authenticated chat principal"), &parsed, request_id).await);
     }
     None
 }

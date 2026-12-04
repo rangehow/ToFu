@@ -426,6 +426,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "tofu-project"
 version = "0.1.0"
 dependencies = [
@@ -436,6 +444,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tofu-contracts",
  "url",
 ]
 

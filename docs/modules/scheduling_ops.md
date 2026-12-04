@@ -657,7 +657,10 @@ he checks items off himself.
   uses the shared subscription network route and its selected first-party
   destination. Before sending it verifies the owner routing revision, exact
   account generation and bearer account grant. Expired or rotated account
-  credentials refuse delivery. The route returns a rate-limit error if the
+  credentials refuse delivery. An upstream 401 expires only the rejected
+  generation through the owner-scoped model-routing revision check, without
+  resending the provider request. A concurrent replacement remains eligible.
+  The route returns a rate-limit error if the
   provider declines the optional call. Failed calls and incomplete Responses
   preserve the goal record. A concurrent item edit is retained by
   reapplying the suggestion merge to the latest goal version. A changed goal

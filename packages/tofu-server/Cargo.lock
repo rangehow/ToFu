@@ -2402,6 +2402,7 @@ dependencies = [
  "tofu-front-push",
  "tofu-knowledge-studio",
  "tofu-licensing",
+ "tofu-llm",
  "tofu-model-routing",
  "tofu-orchestration",
  "tofu-project",
@@ -2467,6 +2468,18 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
+]
+
+[[package]]
+name = "tofu-llm"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

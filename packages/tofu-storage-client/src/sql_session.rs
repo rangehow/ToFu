@@ -92,6 +92,7 @@ impl SessionConnector for SqlConnector {
             desktop_pairing: false,
             desktop_device_waits: false,
             desktop_device_wait_registration: false,
+            desktop_device_wait_delivery: false,
             desktop_confirmation: false,
             desktop_defaults: false,
             desktop_replacement: false,
@@ -142,6 +143,7 @@ impl SessionConnector for SqlConnector {
         session.desktop_pairing = self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
         session.desktop_device_waits = self.backend == "sqlite" && health["ownerScopedDesktopDeviceWaits"] == 1;
         session.desktop_device_wait_registration = self.backend == "sqlite" && health["ownerScopedDesktopDeviceWaitRegistration"] == 1;
+        session.desktop_device_wait_delivery = self.backend == "sqlite" && health["ownerScopedDesktopDeviceWaitDelivery"] == 1;
         session.desktop_confirmation = session.desktop_pairing && health["ownerScopedDesktopConfirmation"] == 1;
         session.desktop_defaults = session.desktop_confirmation && health["ownerScopedDesktopDefaults"] == 1;
         session.desktop_replacement = session.desktop_confirmation && health["ownerScopedDesktopReplacement"] == 1;
@@ -181,6 +183,7 @@ struct SqlSession {
     desktop_pairing: bool,
     desktop_device_waits: bool,
     desktop_device_wait_registration: bool,
+    desktop_device_wait_delivery: bool,
     desktop_confirmation: bool,
     desktop_defaults: bool,
     desktop_replacement: bool,
@@ -694,6 +697,9 @@ impl SessionTransport for SqlSession {
             }
             if payload.contains_key(tofu_db::desktop_device_waits::REGISTER) && !self.desktop_device_wait_registration {
                 return Ok(refusal("database_unsupported", "SQL Sidecar desktop wait registration is unavailable"));
+            }
+            if payload.contains_key(tofu_db::desktop_device_waits::DELIVER) && !self.desktop_device_wait_delivery {
+                return Ok(refusal("database_unsupported", "SQL Sidecar desktop wait delivery is unavailable"));
             }
             let scope = tofu_db::desktop_device_waits::sqlite_kind(self.owner, operation, payload);
             if scope.is_none() {

@@ -7,7 +7,8 @@ use tofu_contracts::desktop_device_waits::{self as waits, PENDING, WAITS};
 use crate::codec::load;
 use crate::error::{fail, OpResult};
 use crate::ops::core::records::{self, record_delete_owned, record_get_owned, record_put_owned};
-use crate::ops::turns::require_owner_publication_claim;
+use crate::ops::identity::credential_get;
+use crate::ops::turns::{lane_has_live_attempt, require_owner_publication_claim};
 use crate::params;
 use crate::payload::Payload;
 use crate::session::Session;
@@ -41,6 +42,7 @@ pub(crate) fn execute(session: &Session<'_>, operation: &str, payload: &Payload)
             Ok(rows)
         }
         "record.put" if payload.contains_key(waits::REGISTER) => register(session, owner, payload),
+        "record.put" if payload.contains_key(waits::DELIVER) => deliver(session, owner, payload),
         "record.put" => cancel(session, owner, payload),
         _ => fail("database_forbidden", "Desktop wait operation is outside the native scope"),
     }
@@ -167,4 +169,134 @@ fn put(session: &Session<'_>, namespace: &str, key: &str, value: &Value, version
         .as_object()
         .unwrap(),
     )
+}
+
+fn deliver(session: &Session<'_>, owner: u64, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::desktop_pairing::{binding_version, NODES, NODE_CREDENTIALS};
+    use waits::WakeCandidate;
+
+    let now_ms = records::now_ms() as u64;
+    let Ok(request) = serde_json::from_value::<waits::Delivery>(payload[waits::DELIVER].clone()) else {
+        return fail("database_protocol_error", "Invalid desktop wait delivery");
+    };
+    if !request.valid(now_ms) || !request.tenant_label.is_empty() {
+        return fail("database_protocol_error", "Invalid desktop wait delivery observation");
+    }
+    let Ok(owner_id) = i64::try_from(owner) else {
+        return fail("database_forbidden", "Invalid configured desktop wait owner");
+    };
+    let forbidden = || {
+        registration_error(waits::RegistrationRejection::Forbidden(
+            "Desktop wake requires the active owner bridge binding",
+        ))
+    };
+    let node = get(session, NODES, &format!("{owner}:{}", request.agent_id))?;
+    let binding = get(session, NODE_CREDENTIALS, &format!("{owner}:{}", request.credential_id))?;
+    if !request.matches_active_node(owner, &node["value"])
+        || binding_version(&binding, owner, &request.credential_id, &request.agent_id).is_none()
+    {
+        return Err(forbidden());
+    }
+    let credential = credential_get(
+        session,
+        json!({
+            "owner_user_id":owner,"tenant_id":"","credential_id":request.credential_id,
+        })
+        .as_object()
+        .unwrap(),
+    )?;
+    if !request.permits_credential(&credential, now_ms) {
+        return Err(forbidden());
+    }
+    let mut pending =
+        match request.read_pending(owner, |namespace, key| get(session, namespace, key), registration_error)? {
+            WakeCandidate::Pending(pending) => pending,
+            WakeCandidate::Unchanged(response) => return Ok(response),
+        };
+
+    let conversation = pending.conversation.as_str();
+    let header = session.fetch_one(
+        "SELECT settings_json, rev FROM storage_conversations WHERE id=? AND user_id=?",
+        &params![conversation, owner_id],
+    )?;
+    let mut execution = Value::Null;
+    let mut publication = Value::Null;
+    let outcome = if let Some(header) = header {
+        let settings = load(header.get("settings_json"))?;
+        let Some(settings) = settings.as_object() else {
+            return fail("database_integrity", "Desktop wake conversation settings are malformed");
+        };
+        if settings.get("planMode").is_some_and(|mode| mode == true)
+            || lane_has_live_attempt(session, owner_id, conversation, "main")?
+            || session.fetch_one(
+                "SELECT id FROM storage_queue_items WHERE conv_id=? AND user_id=?                  AND kind IN ('real','goal_continuation') LIMIT 1",
+                &params![conversation, owner_id],
+            )?.is_some()
+        {
+            return Ok(json!({"outcome":"busy"}));
+        }
+        let config = match request.continuation_config(&pending, settings) {
+            Ok(config) => config,
+            Err(outcome) => return Ok(json!({"outcome":outcome})),
+        };
+        let identity = serde_json::to_vec(&(owner, &request.wait_id)).map_err(|_| {
+            registration_error(waits::RegistrationRejection::Integrity("Desktop wake identity cannot be encoded"))
+        })?;
+        let command = format!("device-wait:{:x}", Sha256::digest(identity));
+        let turn = json!({
+            "user_id":owner,"conversation_id":conversation,"command_id":command,
+            "dispatch_mode":"conversation_executor","dispatch_worker":true,
+            "kind":"proactive_reply","require_lane_idle":true,"reject_if_human_queued":true,
+            "expected_conversation_revision":header.int("rev")?,
+            "input_projection":request.input_projection(&pending, &node["value"], now_ms),
+            "config":config,
+        });
+        let turn = turn.as_object().expect("owned Turn request is an object");
+        let spec = &crate::ops::registry()["turn.create_pair"];
+        let result = match (spec.handler)(session, turn) {
+            Ok(result) => result,
+            Err(crate::error::Failure::Storage(error))
+                if matches!(
+                    error.code.as_str(),
+                    "turn_in_progress" | "turn_lane_advanced" | "turn_superseded_by_human"
+                ) =>
+            {
+                return Ok(json!({"outcome":"busy"}));
+            }
+            Err(error) => return Err(error),
+        };
+        if result["aborted"] == true {
+            return Ok(json!({"outcome":"busy"}));
+        }
+        execution = result["attempt"]["taskId"].clone();
+        if execution.as_str().is_none_or(str::is_empty) {
+            return fail("database_integrity", "Desktop wake Turn has no bound worker");
+        }
+        publication = spec.after.expect("Turn operations publish")(session, "turn.create_pair", turn, result)?;
+        request.close(&mut pending, Some(&command), now_ms);
+        "started"
+    } else {
+        request.close(&mut pending, None, now_ms);
+        "target_missing"
+    };
+
+    put(session, WAITS, &pending.key, &pending.wait, pending.version)?;
+    let deleted = record_delete_owned(
+        session,
+        json!({
+            "namespace":PENDING,"key":pending.pointer_key,"expected_version":pending.pointer_version,
+        })
+        .as_object()
+        .unwrap(),
+    )?;
+    if deleted["deleted"] != true {
+        return fail("database_conflict", "Desktop wake pending pointer changed");
+    }
+    let value = json!({"outcome":outcome,"wait":pending.wait,"execution_task_id":execution});
+    if publication["_storageCommitContract"].is_string() {
+        publication["value"] = value;
+        Ok(publication)
+    } else {
+        Ok(value)
+    }
 }

@@ -1867,21 +1867,21 @@ other source-decoder policies are separate from this transport boundary.
 
 ## Owned response resource projections
 
-`GET /api/response-surfaces/providers` and `/resources` require the shared auth
-boundary and exactly one context: `runId`, or `conversationId` plus `turnId`.
-Context comes from the mounted task, not rich JSON. No owner/path override or
-duplicate query parameter is accepted. Resources additionally require `provider`
-and optionally a registered `connection` and exact `queue`. Responses are private,
-no-store raw JSON; resource snapshots reuse the rich-response schema definitions.
-The source owner is `routes/response_assets.py`, calling `lib/response_surfaces/__init__.py`.
+`GET /api/response-surfaces/providers` and `/resources` authenticate through
+the shared front door. Both accept `conversationId` and `turnId`, then resolve
+the exact current Attempt and live conversation in the selected owner storage.
+Owner, path and duplicate query parameters are rejected. Resources also
+require `provider` and accept `connection` and `queue`. A queue requires a
+connection. Responses are private, no-store raw JSON.
 
-Providers return `{providers:[{id,connection?,requiresQueue?}]}`. Resources return
-`{version:1,provider,snapshot}` with server read time and provider quantities.
-Unknown capacity stays null; missing pending is not zero. Missing ownership returns
-404, malformed input 400 and provider failure 503 without private transport detail.
-Authenticated ownership is rechecked after external reads. No endpoint submits,
-reserves, cancels or reallocates compute. Existing Turn commands remain the sole
-form-answer write path; read-only resource data grants no write authority.
+The Rust front host returns `{providers:[]}` when the owner has no enabled MCP
+connections or recorded live bridge activity. Configured connections need a
+live resource-catalog binding before the host can confirm their capabilities.
+Discovery without that binding and resource reads return
+`503 resource_unavailable`. Malformed input returns 400 and missing or foreign
+context returns 404. Live resource snapshots use the rich-response schema and
+require another ownership check after the provider read. These routes are
+read-only. Existing Turn commands own form submission.
 
 ### Execution dependency and boot availability
 

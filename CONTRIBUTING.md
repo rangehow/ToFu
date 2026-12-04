@@ -96,31 +96,31 @@ semantics. Git history is the incident archive.
 ## Test ladder
 
 ```bash
-# default development loop: frozen current changes and valid evidence reuse
+# Quick check for the root Cargo workspace
 make test
-make test-plan
 
-# smallest relevant test file or directory
-make test TESTS="tests/project_mod/test_verification_defaults.py"
+# Smallest relevant test in its owning crate
+cargo test --locked --offline --manifest-path packages/tofu-core-rs/Cargo.toml \
+  --test engine_resident_serve
 
-# current generated frontend graph
+# Current generated frontend graph
 npm run check:frontend
 
-# domain gates
-make test-unit
-make test-api
+# Native HTTP and process recovery
+make -k test-api
+make -k test-chaos
 make test-frontend
 
-# full release gate
-make test-full
+# Root workspace and standalone runtime owners
+make -k test-full
 ```
 
-`make test-affected` aliases `make test`. These affected checks do not replace
-the domain or release gate. Ordinary CI uses affected Python verification;
-nightly, manual and release-tag CI retains full qualification and coverage.
-Use direct pytest for case-level debugging or specialized markers.
-Do not rerun an unchanged suite. Test policy and marker
-semantics live in [docs/TESTING_STRATEGY.md](docs/TESTING_STRATEGY.md).
+The root Cargo workspace excludes the standalone server, front host,
+execution host, engine, storage authorities and native project tooling.
+`make test-native` includes these owners. `make -k` continues independent
+targets after a failure and still returns a failing exit status.
+Use the owning crate's Cargo command for case-level debugging. Follow the
+local verification policy in [docs/RUST_BUILDS.md](docs/RUST_BUILDS.md).
 
 ## Documentation lifecycle
 

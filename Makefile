@@ -6,38 +6,76 @@
 #  target below drives the Cargo workspace or the Node frontend build.
 #
 #  Usage:
-#    make test          — cargo test --workspace
+#    make test          — root Cargo workspace
+#    make test-full     — root workspace and standalone runtime owners
 #    make lint          — cargo fmt --check (clippy is opt-in below)
 #    make clippy        — cargo clippy --workspace --all-targets
 #    make healthcheck   — Rust `tofu healthcheck`
 #    make stop          — Rust `tofu ctl stop`
-#    make ci            — fmt check + test
+#    make ci            — fmt check and full runtime tests
 # ═══════════════════════════════════════════════════════════════
 
 CARGO ?= cargo
 TOFU ?= $(CARGO) run --quiet --locked -p tofu-cli --bin tofu --
 
-.PHONY: help test test-full test-unit test-api test-api-core test-chaos test-slow test-visual test-e2e test-frontend test-all test-coverage lint clippy fmt healthcheck stop ci smoke
+RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
+ENGINE_MANIFEST = packages/tofu-core-rs/Cargo.toml
+NATIVE_STORAGE_MANIFEST = packages/tofu-db/Cargo.toml
+
+.PHONY: help test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-frontend test-all test-coverage lint clippy fmt healthcheck stop ci smoke
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
 
-test: ## Run the Rust workspace tests
-	$(CARGO) test --workspace --locked --offline
+test: ## Run the root Cargo workspace tests
+	$(RUST_TEST) --workspace
 
-test-full: test ## Retained alias: full Rust workspace tests
+test-full: test test-native ## Run the root workspace and standalone runtime suites
 
-test-unit: test ## Retained alias: Rust unit tests
-test-api: test ## Retained alias: Rust integration tests
-test-api-core: test ## Retained alias: Rust API tests
-test-chaos: test ## Retained alias: Rust fault tests
-test-slow: test ## Retained alias: Rust slow tests
+test-native: test-api test-execution-host test-engine test-storage test-project ## Run the standalone runtime suites
+
+test-unit: test ## Run the root workspace tests
+
+test-api: test-api-core test-server ## Test native HTTP, SSE, WebSockets and production composition
+
+test-api-core: ## Run the standalone front-host suite
+	$(RUST_TEST) --manifest-path packages/tofu-front-rs/host/Cargo.toml
+
+test-server: ## Run the composed server suite
+	$(RUST_TEST) --manifest-path packages/tofu-server/Cargo.toml
+
+test-execution-host: ## Run the native task owner suite
+	$(RUST_TEST) --manifest-path packages/tofu-execution-host/Cargo.toml
+
+test-engine: ## Run the resident Rust engine suite
+	$(RUST_TEST) --manifest-path $(ENGINE_MANIFEST)
+
+test-storage: test-tofudb test-sql-authority ## Run both storage authority suites
+
+test-tofudb: ## Run the native TofuDB suite
+	$(RUST_TEST) --manifest-path $(NATIVE_STORAGE_MANIFEST)
+
+test-sql-authority: ## Run the SQL authority suite
+	$(RUST_TEST) --manifest-path packages/tofu-sql-authority/Cargo.toml
+
+test-project: ## Run native Git workspace and publication tests
+	$(RUST_TEST) --manifest-path packages/tofu-project/Cargo.toml
+
+test-chaos: test-engine-recovery test-storage-recovery ## Exercise real engine and storage process recovery
+
+test-engine-recovery: ## Exercise the resident engine and its recovery contracts
+	$(RUST_TEST) --manifest-path $(ENGINE_MANIFEST) --test engine_resident_serve --test engine_restart_projection --test engine_storage_v2
+
+test-storage-recovery: ## Verify that an acknowledged write survives abrupt storage exit
+	$(RUST_TEST) --manifest-path $(NATIVE_STORAGE_MANIFEST) --test online_backup_process restarted_daemon_recovers_an_acknowledged_write_and_can_back_it_up
+
+test-slow: test-native ## Run the standalone runtime suites, including process tests
 test-visual: ## Browser/visual tests are not part of the Rust workspace
 	@echo "test-visual retired with the Python tooling"
-test-e2e: test ## Rust end-to-end entry is the workspace tests
-test-all: test ## Retained alias: all Rust tests
-test-coverage: test ## Retained alias: Rust tests (coverage is external)
+test-e2e: test-api test-chaos ## Run HTTP and process-recovery integration suites
+test-all: test-full ## Run the root workspace and standalone runtime suites
+test-coverage: test-full ## Run the Rust suites (coverage is external)
 
 test-frontend: ## Build and validate the Vite frontend
 	node scripts/build_frontend.mjs
@@ -56,7 +94,7 @@ healthcheck: ## Run the Rust healthcheck
 stop: ## Stop the running Tofu server through the Rust manager
 	$(TOFU) ctl stop
 
-ci: fmt test ## Full Rust-only CI pipeline
+ci: fmt test-full ## Run formatting and the Rust verification suites
 
 smoke: ## Rust smoke tests
 	$(CARGO) test --workspace --locked --offline -- smoke

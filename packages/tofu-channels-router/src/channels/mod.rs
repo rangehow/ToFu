@@ -5,6 +5,8 @@ pub mod codec;
 pub mod contracts;
 pub mod delivery;
 pub mod github;
+#[cfg(feature = "native-outbox")]
+pub mod github_sender;
 pub mod model;
 pub mod outbox;
 pub mod platforms;

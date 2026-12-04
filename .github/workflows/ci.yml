@@ -19,11 +19,16 @@ jobs:
           - packages/tofu-project/Cargo.toml
           - packages/tofu-contracts/Cargo.toml
           - packages/tofu-channel-stdio/Cargo.toml
+          - packages/tofu-mcp/Cargo.toml
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - uses: actions/setup-node@v4
+        if: matrix.manifest == 'packages/tofu-mcp/Cargo.toml'
+        with:
+          node-version-file: .node-version
       - name: Format
         if: matrix.manifest == 'Cargo.toml'
         run: cargo fmt --all -- --check

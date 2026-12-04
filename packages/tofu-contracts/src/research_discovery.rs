@@ -52,6 +52,7 @@ pub struct PublicationEvidence {
     pub request_digest: String,
     pub stages_digest: String,
     pub total_tokens: u64,
+    completed_stages: usize,
 }
 
 fn exact_fields(value: &Value, fields: &[&str]) -> bool {
@@ -86,14 +87,14 @@ fn request_digest(run: &Value, hash: impl Fn(&[u8]) -> String) -> Option<String>
     Some(hash(&sorted_bytes(Value::Object(identity))?))
 }
 
-fn stages_digest(run: &Value, hash: impl Fn(&[u8]) -> String) -> Option<String> {
+fn stages_digest(run: &Value, count: usize, hash: impl Fn(&[u8]) -> String) -> Option<String> {
     let checkpoint = &run["checkpoint"];
     if checkpoint["version"] != 1 {
         return None;
     }
     let stages = &checkpoint["stages"];
     let mut prefix = Map::new();
-    for (name, version, contract) in STAGES {
+    for (name, version, contract) in STAGES.into_iter().take(count) {
         let stage = &stages[name];
         if stage["ok"] != true
             || stage["checkpoint_version"] != version
@@ -121,8 +122,36 @@ impl PublicationEvidence {
         }
         Some(Self {
             request_digest: request_digest(value, &hash)?,
-            stages_digest: stages_digest(value, hash)?,
+            stages_digest: stages_digest(value, STAGES.len(), hash)?,
+            completed_stages: STAGES.len(),
             total_tokens: value["result"]["usage"]["total"]["total_tokens"].as_u64()?,
+        })
+    }
+
+    pub fn from_ideation(
+        run: &Value,
+        total_tokens: u64,
+        hash: impl Fn(&[u8]) -> String,
+    ) -> Option<Self> {
+        let progress = &run["research_progress"];
+        if progress["schema_version"] != 1
+            || progress["run_id"] != run["task_id"]
+            || progress["stage"] != "ideate"
+            || !matches!(
+                progress["activity"].as_str(),
+                Some("stage_done" | "stage_skipped")
+            )
+            || !run["checkpoint"]["stages"]["evaluate"].is_null()
+            || !run["checkpoint"]["stages"]["publish"].is_null()
+        {
+            return None;
+        }
+        let completed_stages = STAGES.len() - 1;
+        Some(Self {
+            request_digest: request_digest(run, &hash)?,
+            stages_digest: stages_digest(run, completed_stages, hash)?,
+            total_tokens,
+            completed_stages,
         })
     }
 
@@ -141,7 +170,7 @@ impl PublicationEvidence {
             || !matches!(run["status"].as_str(), Some("pending" | "running"))
             || !run["checkpoint"]["stages"]["publish"].is_null()
             || request_digest(run, &hash)? != self.request_digest
-            || stages_digest(run, &hash)? != self.stages_digest
+            || stages_digest(run, self.completed_stages, &hash)? != self.stages_digest
             || !bounded(budget)
             || !exact_fields(
                 budget,
@@ -306,10 +335,24 @@ impl ModelJournal {
         Some(())
     }
 
-    pub fn finish(self, expected: &PublicationEvidence) -> bool {
-        self.ordinal > 0
+    pub fn matches_prefix(&self, ordinal: u64, tokens: u64) -> bool {
+        self.ordinal == ordinal
             && self.pending.is_none()
             && self.account_max == self.total
-            && self.total == expected.total_tokens
+            && self.total == tokens
+    }
+
+    pub fn distinct_producer(&self, candidate: &str) -> bool {
+        self.producer
+            .as_deref()
+            .is_some_and(|producer| producer != candidate)
+    }
+
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+
+    pub fn finish(self, expected: &PublicationEvidence) -> bool {
+        self.ordinal > 0 && self.matches_prefix(self.ordinal, expected.total_tokens)
     }
 }

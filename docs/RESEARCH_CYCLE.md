@@ -1081,6 +1081,26 @@ do not identify the judge slot, retain the returned rubric, or freeze the
 judge count, so recovery preserves confirmed prior work without guessing which
 model call to repeat.
 
+The selected storage authority can now reserve and settle an initial-review
+attempt in one transaction per transition. Admission requires the retained
+evaluation plan, the original ideation completion receipt, writer death, and
+a complete journal matching the checkpointed tokens. Both TofuDB and SQLite
+write the versioned run and immutable physical intent together. A later
+command cannot reserve an already-entered slot, even when the owner lost its
+acknowledgement. The matching attempt can settle once with exact provider
+usage and the original response, including a malformed rubric or an actual
+charge above the reservation. Later reservations use the actual cumulative
+charge. Pending intents and unidentified old calls remain held. This storage
+capability does not wire the public resume endpoint to a model runner.
+
+The transition adds at most three retained review response and usage pairs to
+the run, plus the existing two physical journal records per entered slot. In
+the authority fixture a reservation of 20 tokens preserves a 25-token actual
+charge, bringing the previous 20-token balance to 45. A later reservation
+against the original 100-token budget refuses 56 tokens. A transaction fault
+between the SQLite journal and run writes rolls back the intent as well.
+
+
 `model_attempt_journal` retains immutable producer-tagged intent and terminal
 records with per-attempt and cumulative tokens. Failed observations fence later
 sends while allowing cleanup of the original unsent lease. Unknown usage, gaps

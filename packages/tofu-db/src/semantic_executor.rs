@@ -4196,6 +4196,28 @@ fn compile_record(
                 },
             )
         }
+        "record.put" if payload.get("expected_version").and_then(Value::as_str)
+            == Some(tofu_contracts::research_review_dispatch::protocol()) =>
+        {
+            use tofu_contracts::research_review_dispatch::{scoped_task, DispatchCommand};
+            let logical_key = required_text(&payload, "key", 512)?;
+            let task = scoped_task(owner_user_id, logical_key)
+                .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
+            if namespace != tofu_contracts::research_discovery::RUNS
+                || payload.get("user_id").is_some_and(|user| user.as_u64() != Some(owner_user_id))
+            {
+                return Err(SemanticExecutionError::AuthorityScopeMismatch);
+            }
+            let command: DispatchCommand = serde_json::from_value(
+                payload.get("research_review").cloned().ok_or(SemanticExecutionError::InvalidPayload)?,
+            ).map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            (
+                vec![TransactionIrStep::ResearchReviewTransition {
+                    task: task.to_owned(), command, updated_at_ms: now_unix_ms, slot: 0,
+                }],
+                TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
+            )
+        }
         "record.put" if namespace == "channels.v1" && payload.contains_key("channels_approval") => {
             compile_channel_approval_records(&payload, tenant_id, owner_user_id, now_unix_ms)?
         }

@@ -405,9 +405,15 @@ impl SessionTransport for SqlSession {
             && payload.get("research_resume_record_version").is_some_and(Value::is_u64)
             && payload.get("research_resume_index_version").is_some_and(Value::is_u64)
             && research_keyed_record(self.owner, payload);
+        let discovery_review = operation == "record.put"
+            && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
+            && payload.get("expected_version").and_then(Value::as_str)
+                == crate::contract::research_budget()["x-tofu-review-dispatch"].as_str()
+            && payload.get("research_review").is_some_and(Value::is_object)
+            && research_keyed_record(self.owner, payload);
         let kind = if myday_record {
             Some(if operation == "record.put" { "command" } else { "query" })
-        } else if role_admission || discovery_publication {
+        } else if role_admission || discovery_publication || discovery_review {
             Some("command")
         } else if self.turn_event_owner_scope && operation == "turn.attempt.create"
             && payload.get("operation").and_then(Value::as_str) == Some("regenerate")
@@ -478,7 +484,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && !manual_record && !myday_record && !discovery_publication)
+            || (operation == "record.put" && !manual_record && !myday_record && !discovery_publication && !discovery_review)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {

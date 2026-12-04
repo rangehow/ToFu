@@ -89,6 +89,23 @@ impl Sidecar {
         }
     }
 
+    pub(super) fn execute_fixture_sql(&self, statement: &str) {
+        self.backend
+            .command(
+                "test.setup",
+                "",
+                None,
+                &|session| {
+                    session.execute(statement, &[])?;
+                    Ok(Value::Null)
+                },
+                Instant::now() + Duration::from_secs(10),
+                false,
+                None,
+            )
+            .unwrap();
+    }
+
     pub(super) fn seed(&self, operation: &str, payload: Value, command: &str) -> Value {
         let spec = &tofu_sql_authority::ops::registry()[operation];
         self.backend

@@ -641,6 +641,21 @@ fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Val
 }
 
 pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::research_review_dispatch::{protocol as review_protocol, scoped_task, DispatchCommand};
+    if payload.get("expected_version").and_then(Value::as_str) == Some(review_protocol()) {
+        let owner = crate::payload::integer(payload, "user_id", None, Some(1), None)? as u64;
+        let key = required_text_512(payload, "key")?;
+        let Some(task) = scoped_task(owner, &key) else {
+            return fail("database_forbidden", "Research review record escaped the configured owner");
+        };
+        if payload.get("namespace").and_then(Value::as_str) != Some(tofu_contracts::research_discovery::RUNS) {
+            return protocol("Research review requires the discovery record namespace");
+        }
+        let Some(command) = payload.get("research_review").and_then(|value| serde_json::from_value::<DispatchCommand>(value.clone()).ok()) else {
+            return protocol("Invalid Research review transition");
+        };
+        return discovery_publication::transition_review(session, owner, task, command);
+    }
     if payload.contains_key("research_resume_index_version") {
         return put_research_resume(session, payload);
     }

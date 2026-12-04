@@ -28,6 +28,7 @@ const UNAVAILABLE_REASONS: &[&str] = &[
     "recovery_pending",
     "recovery_cancelled",
     "cancelled",
+    "unrelated_serp",
 ];
 
 /// Safe typed engine failure fact (`diagnostics.engine_error_fact`).

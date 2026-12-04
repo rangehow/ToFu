@@ -632,3 +632,56 @@ fn verify_attended_sql_resume(operation: &str) {
     assert_eq!(read("tail"), tail["turn"]);
     backend.close();
 }
+
+#[test]
+fn scoped_sql_live_guidance_checks_the_attempt_and_projection_before_accepting() {
+    let directory = tempfile::tempdir().unwrap();
+    let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();
+    let conversation = "scoped-live-guidance";
+    let created = invoke(&backend, "turn.create_pair", "guidance-birth", json!({
+        "conversation_id":conversation,"user_id":11,"command_id":"guidance-birth",
+        "input_projection":{"content":"Ask one question"},"conversation_defaults":{"allowCreate":true},
+    })).unwrap();
+    let turn = &created["turn"]["turnId"];
+    let attempt = &created["attempt"]["attemptId"];
+    let task = "guidance-sql-task";
+    invoke(&backend, "turn.attempt.bind", "guidance-bind", json!({
+        "user_id":11,"attempt_id":attempt,"task_id":task,
+    })).unwrap();
+    let projection = json!({"content":"","toolRounds":[{
+        "toolCallId":"question-1","toolName":"ask_human","status":"awaiting_human",
+        "guidanceId":"fixture-guidance","guidanceQuestion":"Which target?","guidanceType":"free_text",
+    }]});
+    let publish = |id| invoke(&backend, "turn.event.record", id, json!({
+        "user_id":11,"attempt_id":attempt,"task_id":task,"status":"running",
+        "event_type":"tool_result","projection":projection,
+    }));
+    publish("guidance-question").unwrap();
+    let read = || backend.query(|session| {
+        (registry()["turn.get"].handler)(session, json!({
+            "user_id":11,"conversation_id":conversation,"turn_id":turn,
+        }).as_object().unwrap())
+    }, Instant::now() + Duration::from_secs(10)).unwrap();
+    let before = read();
+    let revision = before["projectionRevision"].as_u64().unwrap();
+    let request = |attempt: Value, revision: u64, text: &str| json!({
+        "user_id":11,"conversation_id":conversation,"turn_id":turn,"expected_projection_revision":revision,
+        "human_guidance_answer":{"guidanceId":"fixture-guidance","response":text,
+            "commandId":"answer-live","expectedAttemptId":attempt,"expectedProjectionRevision":revision},
+    });
+    let submit = |id, payload| invoke(&backend, "turn.projection.update", id, payload);
+    assert_eq!(submit("foreign-attempt", request(json!("different"), revision, "first"))
+        .unwrap_err().code, "turn_projection_stale");
+    assert_eq!(submit("stale-revision", request(attempt.clone(), revision - 1, "first"))
+        .unwrap_err().code, "turn_projection_stale");
+    assert_eq!(read(), before);
+    let accepted = submit("accepted", request(attempt.clone(), revision, " Keep the exact answer ")).unwrap();
+    assert_eq!(accepted["turn"]["currentAttemptId"], *attempt);
+    assert_eq!(accepted["turn"]["projection"]["toolRounds"][0]["guidanceAnswerAttemptId"], *attempt);
+    assert_eq!(submit("retry", request(attempt.clone(), revision, " Keep the exact answer ")).unwrap()["idempotentReplay"], true);
+    assert_eq!(submit("changed-answer", request(attempt.clone(), revision, "different")).unwrap_err().code, "database_conflict");
+    publish("delayed-worker-projection").unwrap();
+    assert_eq!(read()["projection"]["toolRounds"][0]["guidanceAnswerAttemptId"], *attempt);
+    assert_eq!(read()["projection"]["toolRounds"][0]["guidanceResponse"], " Keep the exact answer ");
+    backend.close();
+}

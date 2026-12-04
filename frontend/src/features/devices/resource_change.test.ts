@@ -41,3 +41,29 @@ it('reviews a stored resource change before confirming and refreshes its applied
     close();
   }
 });
+
+it('checks whether Colab can reuse a runtime and requires a click to submit paid creation', async () => {
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 0, revision: null, can_confirm: true,
+    preview: { intent: { operation: 'prepare_colab', requirements: { variant: 'VARIANT_GPU' } } },
+  };
+  const spec = { variant: 'VARIANT_GPU', accelerator: 'T4', shape: 'SHAPE_STANDARD' };
+  const prepare = vi.fn().mockResolvedValue({ ...draft, state: 'colab_offered', colab: { spec } });
+  const confirm = vi.fn().mockResolvedValue({ ...draft, state: 'applying', colab: { spec } });
+  const client = { resourceChange: vi.fn().mockResolvedValue(draft), prepareResourceChange: prepare, confirmResourceChange: confirm };
+  const close = openResourceChange({ client } as unknown as DevicesStore, draft.id, vi.fn());
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.colab.offer')));
+    expect(document.body.textContent).toContain('T4');
+    expect(prepare).toHaveBeenCalledWith(draft.id);
+    expect(confirm).not.toHaveBeenCalled();
+    const create = Array.from(document.querySelectorAll('button'))
+      .find(button => button.textContent === t('devicesPage.colab.create'))!;
+    create.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.colab.pending')));
+    expect(confirm).toHaveBeenCalledOnce();
+  } finally {
+    close();
+  }
+});

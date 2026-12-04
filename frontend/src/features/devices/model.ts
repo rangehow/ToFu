@@ -470,16 +470,24 @@ export const PRESETS = {
 } as const satisfies Record<string, Tiers>;
 export type PresetName = keyof typeof PRESETS;
 
+export interface ColabSpec {
+  variant: string;
+  accelerator: string;
+  shape: string;
+}
+
 export type ResourceChangeIntent =
   | { operation: 'register_ssh'; host: string; user: string; host_key_sha256: string;
       port?: number; name?: string; known_hosts?: string; workspace_root?: string }
-  | { operation: 'register_service'; name: string; endpoint: string };
+  | { operation: 'register_service'; name: string; endpoint: string }
+  | { operation: 'prepare_colab'; requirements?: Partial<ColabSpec> };
 
 export interface ResourceChange {
   id: string;
-  state: 'awaiting_confirmation' | 'applying' | 'applied' | 'revision_changed' | 'needs_reconciliation';
+  state: 'awaiting_confirmation' | 'applying' | 'applied' | 'revision_changed' | 'needs_reconciliation' | 'colab_offered' | 'colab_failed';
   base_revision: number;
   revision: number | null;
-  preview: { resource_id: string; intent: ResourceChangeIntent };
+  preview: { resource_id?: string; intent: ResourceChangeIntent };
+  colab?: { spec: ColabSpec; runtime?: string; outcome?: 'created' | 'reused'; provider_code?: number };
   can_confirm: boolean;
 }

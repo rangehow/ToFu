@@ -4,6 +4,7 @@
 use crate::{
     access::{default_connect_timeout_s, SshAccess},
     capability::{WORKSPACE_READ, WORKSPACE_SEARCH},
+    colab::{Runtime, RuntimeRequirement, RuntimeSpec},
     path::RootPath,
 };
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
@@ -28,6 +29,10 @@ pub enum ChangeIntent {
         known_hosts: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_root: Option<String>,
+    },
+    PrepareColab {
+        #[serde(default)]
+        requirements: RuntimeRequirement,
     },
     RegisterService {
         name: String,
@@ -69,6 +74,44 @@ pub enum Settlement {
     NeedsReconciliation {
         approver: String,
     },
+    Colab {
+        allocation: ColabAllocation,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "phase", deny_unknown_fields)]
+pub enum ColabAllocation {
+    Offered {
+        grant_id: String,
+        spec: RuntimeSpec,
+    },
+    Creating {
+        grant_id: String,
+        spec: RuntimeSpec,
+        approver: String,
+        request_id: String,
+        runtime_id: String,
+        operation: Option<String>,
+    },
+    Ready {
+        grant_id: String,
+        runtime: Runtime,
+        outcome: ColabOutcome,
+        approver: Option<String>,
+    },
+    Failed {
+        approver: String,
+        spec: RuntimeSpec,
+        provider_code: i64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColabOutcome {
+    Reused,
+    Created,
 }
 
 pub fn change_key(owner: u64, id: &str) -> String {
@@ -112,6 +155,9 @@ struct Registration {
 impl ChangeIntent {
     fn registration(&self, default_known_hosts: &str) -> Result<Registration, String> {
         match self {
+            Self::PrepareColab { .. } => {
+                Err("Colab allocations use the provider authority.".into())
+            }
             Self::RegisterSsh {
                 host,
                 user,
@@ -197,6 +243,10 @@ impl ChangeIntent {
     pub fn preview(&self) -> Result<Value, String> {
         // Only represent the default trust file here. The Home resolves its
         // actual path when preparing the authorized commit.
+        if let Self::PrepareColab { requirements } = self {
+            requirements.validate()?;
+            return Ok(json!({"intent": self}));
+        }
         let registration = self.registration("/.ssh/known_hosts")?;
         let intent = match self {
             Self::RegisterSsh { known_hosts, .. } => {
@@ -215,6 +265,7 @@ impl ChangeIntent {
                 }
                 review
             }
+            Self::PrepareColab { .. } => unreachable!("handled before registration"),
             Self::RegisterService { .. } => json!({
                 "operation": "register_service", "name": registration.value["name"],
                 "endpoint": registration.value["services"][0]["endpoint_ref"],
@@ -281,17 +332,44 @@ impl ChangeIntent {
 
 impl ChangeRecord {
     pub fn view(&self, can_confirm: bool) -> Result<Value, String> {
-        let (state, revision) = match self.settlement {
+        let (state, revision) = match &self.settlement {
             Settlement::AwaitingConfirmation => ("awaiting_confirmation", None),
             Settlement::Applying { .. } => ("applying", None),
             Settlement::Applied { revision, .. } => ("applied", Some(revision)),
             Settlement::RevisionChanged { revision } => ("revision_changed", Some(revision)),
             Settlement::NeedsReconciliation { .. } => ("needs_reconciliation", None),
+            Settlement::Colab { allocation } => (
+                match allocation {
+                    ColabAllocation::Offered { .. } => "colab_offered",
+                    ColabAllocation::Creating { .. } => "applying",
+                    ColabAllocation::Ready { .. } => "applied",
+                    ColabAllocation::Failed { .. } => "colab_failed",
+                },
+                None,
+            ),
         };
-        Ok(json!({
+        let mut response = json!({
             "id": self.id, "state": state, "base_revision": self.base_revision,
             "revision": revision, "conversation_id": self.conversation_id,
             "preview": self.intent.preview()?, "can_confirm": can_confirm,
-        }))
+        });
+        if let Settlement::Colab { allocation } = &self.settlement {
+            response["colab"] = match allocation {
+                ColabAllocation::Offered { spec, .. } | ColabAllocation::Creating { spec, .. } => {
+                    json!({"spec": spec})
+                }
+                ColabAllocation::Ready {
+                    runtime, outcome, ..
+                } => {
+                    json!({"spec": runtime.runtime_spec, "runtime": runtime.name, "outcome": outcome})
+                }
+                ColabAllocation::Failed {
+                    spec,
+                    provider_code,
+                    ..
+                } => json!({"spec": spec, "provider_code": provider_code}),
+            };
+        }
+        Ok(response)
     }
 }

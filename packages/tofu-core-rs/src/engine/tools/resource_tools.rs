@@ -37,7 +37,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a resource registration for the owner to review in Tofu. Ask for missing trust facts. Return the review action without claiming the resource has been registered. Credentials are entered outside chat.",
+                "description": "Prepare a registration or a Colab runtime request. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -179,7 +179,17 @@ fn change_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "operation": {"type": "string", "enum": ["register_ssh", "register_service"]},
+            "operation": {"type": "string", "enum": ["register_ssh", "register_service", "prepare_colab"]},
+            "requirements": {
+                "type": "object",
+                "description": "Optional Colab hardware constraints. Omit unused constraints.",
+                "properties": {
+                    "variant": {"type":"string","enum":["VARIANT_CPU","VARIANT_GPU","VARIANT_TPU"]},
+                    "accelerator": {"type":"string","description":"Provider accelerator name, such as T4."},
+                    "shape": {"type":"string","enum":["SHAPE_STANDARD","SHAPE_HIGHMEM"]}
+                },
+                "additionalProperties": false
+            },
             "name": {"type": "string", "description": "Required for a service, optional for SSH."},
             "endpoint": {"type": "string", "description": "For register_service, an HTTP(S) endpoint without credentials or query parameters."},
             "host": {"type": "string", "description": "For register_ssh, the authorized host."},
@@ -219,9 +229,7 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         return error;
     }
     let Ok(intent) = serde_json::from_value::<ChangeIntent>(args.clone()) else {
-        return draft_error(
-            "Use the resource_change fields for the selected registration operation.",
-        );
+        return draft_error("Use the resource_change fields for the selected operation.");
     };
     if let Err(message) = intent.preview() {
         return draft_error(&message);
@@ -246,23 +254,27 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         }
         return draft_result(&record);
     }
-    let config_key = json!({
-        "namespace": registered::CONFIG_NAMESPACE, "key": ctx.owner_user_id.to_string(),
-        "user_id": ctx.owner_user_id
-    });
-    let config = match ctx
-        .client
-        .query("record.get", config_key.as_object(), None, None)
-    {
-        Ok(config) => config,
-        Err(error) => return storage_err_run("resource_change", error),
-    };
-    let base_revision = if config.is_null() {
+    let base_revision = if matches!(&intent, ChangeIntent::PrepareColab { .. }) {
         0
-    } else if let Some(revision) = config["version"].as_i64().filter(|version| *version > 0) {
-        revision
     } else {
-        return invalid_registration();
+        let config_key = json!({
+            "namespace": registered::CONFIG_NAMESPACE, "key": ctx.owner_user_id.to_string(),
+            "user_id": ctx.owner_user_id
+        });
+        let config = match ctx
+            .client
+            .query("record.get", config_key.as_object(), None, None)
+        {
+            Ok(config) => config,
+            Err(error) => return storage_err_run("resource_change", error),
+        };
+        if config.is_null() {
+            0
+        } else if let Some(revision) = config["version"].as_i64().filter(|version| *version > 0) {
+            revision
+        } else {
+            return invalid_registration();
+        }
     };
     let record = ChangeRecord {
         owner: ctx.owner_user_id,

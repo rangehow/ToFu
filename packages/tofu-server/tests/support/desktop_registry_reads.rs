@@ -84,6 +84,24 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
     assert_eq!(json_response(&change_default(json!("fixture-1")), 200)["data"], restored["data"]);
     json_response(&change_default(json!("fixture-2")), 404);
     assert_eq!(list("/api/v4/devices/defaults")["data"]["defaults"]["computer"], "fixture-1");
+    let policy_record = || sidecar.query_fixture(
+        "record.get",
+        json!({"namespace":"desktop.device_policy.v1", "key":"1"}),
+    );
+    let before = policy_record();
+    let mut forged = before["value"].clone();
+    forged["defaults"]["computer"] = json!("fixture-2");
+    let payload = json!({
+        "namespace":"desktop.device_policy.v1", "key":"1",
+        "expected_version":before["version"], "value":forged,
+    });
+    assert_eq!(
+        client.command("record.put", payload.as_object(), Some("forged-default"), None)
+            .unwrap_err().code,
+        "database_conflict",
+    );
+    assert_eq!(policy_record(), before);
+
 
     assert_eq!(list("/api/v4/desktop/status")["data"]["connected"], false);
 

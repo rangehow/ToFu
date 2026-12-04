@@ -643,16 +643,19 @@ impl SessionTransport for SqlSession {
         let desktop_record = desktop_read.is_none()
             && self.desktop_pairing
             && desktop::sqlite_record(self.owner, operation, payload);
-        let desktop_confirmation = operation == "record.device_policy_commit"
+        let desktop_policy = operation == "record.device_policy_commit"
             && self.desktop_confirmation
             && (desktop::sqlite_confirmation(self.owner, payload).is_some()
                 || desktop::sqlite_rename(self.owner, payload).is_some()
-                || desktop::sqlite_ceiling(self.owner, payload).is_some());
+                || desktop::sqlite_ceiling(self.owner, payload).is_some()
+                || desktop::sqlite_defaults(self.owner, operation, payload));
+        let desktop_defaults = operation == "record.put" && self.desktop_confirmation
+            && desktop::sqlite_defaults(self.owner, operation, payload);
         let desktop_replacement = self.desktop_replacement && operation == "record.put"
             && desktop::sqlite_replacement(payload, self.owner);
         let kind = if resource_kind.is_some() {
             resource_kind
-        } else if desktop_confirmation || desktop_replacement {
+        } else if desktop_policy || desktop_replacement || desktop_defaults {
             Some("command")
         } else if desktop_record {
             Some(if matches!(operation, "record.get" | "record.list") { "query" } else { "command" })
@@ -738,7 +741,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && resource_kind.is_none() && !manual_record && !desktop_record && !desktop_replacement && !myday_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
+            || (operation == "record.put" && resource_kind.is_none() && !manual_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -796,7 +799,7 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
-        if desktop_confirmation || desktop_replacement || desktop_record || desktop_read == Some(true) {
+        if desktop_policy || desktop_replacement || desktop_defaults || desktop_record || desktop_read == Some(true) {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
         if role_operation.is_some() && operation == "task_results.checkpoint" {

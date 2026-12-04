@@ -82,7 +82,7 @@ impl ResourcePresence {
     }
 }
 
-use tofu_resource_fabric::registered::{self, config_list, CONFIG_NAMESPACE};
+use tofu_resource_fabric::registered::{self, config_list, SshObservation, CONFIG_NAMESPACE, OBSERVATION_PAGE_SIZE, SSH_OBSERVATION_NAMESPACE};
 const MANIFEST_NAMESPACE: &str = "desktop.resource_manifest.v1";
 const CONFIG_FIELDS: &[&str] = &[
     "home_roots",
@@ -306,14 +306,39 @@ pub(in crate::routes) async fn observe_manifest(
     Ok(Some(false))
 }
 
+async fn read_ssh_observations(
+    routes: &NativeRoutes,
+    owner: i64,
+    config: &Map<String, Value>,
+) -> Result<Vec<SshObservation>, RouteStorageError> {
+    if config.get("ssh_hosts").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+        return Ok(Vec::new());
+    }
+    let mut after = String::new();
+    let mut observations = Vec::new();
+    loop {
+        let page = routes.query("record.list", SshObservation::page_query(owner, &after)).await?;
+        let rows = page.as_array().ok_or_else(|| integrity_err("Invalid SSH observation page"))?;
+        for row in rows {
+            let observation = SshObservation::decode_row(owner, row).map_err(integrity_err)?;
+            after = SshObservation::key(owner, &observation.manifest.node.id);
+            observations.push(observation);
+        }
+        if rows.len() < OBSERVATION_PAGE_SIZE {
+            return Ok(observations);
+        }
+    }
+}
+
 async fn build_inventory(
     routes: &NativeRoutes,
     owner: i64,
     config: &Map<String, Value>,
 ) -> Result<Result<Inventory, String>, RouteStorageError> {
-    let (records, policy) = tokio::try_join!(
+    let (records, policy, ssh_observations) = tokio::try_join!(
         list_node_records(routes, owner),
         read_device_policy(routes, owner),
+        read_ssh_observations(routes, owner, config),
     )?;
     let policy = policy.0;
     let now_ms = now_millis();
@@ -369,10 +394,11 @@ async fn build_inventory(
             read_write: false,
         });
     }
-    Ok(registered::project(
+    Ok(registered::project_with_ssh_observations(
         config,
         native_nodes,
         native_manifests,
+        ssh_observations,
         now,
     ))
 }
@@ -538,7 +564,7 @@ pub(super) async fn discover_ssh(
     let Some(owner) = owner(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let (mut config, rev) = match load_config(routes, owner).await {
+    let (config, rev) = match load_config(routes, owner).await {
         Ok(result) => result,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
@@ -555,10 +581,11 @@ pub(super) async fn discover_ssh(
         return v4_not_found(method, "SSH node is not registered", path, request_id);
     };
     let probe = tokio::task::spawn_blocking(move || {
-        tofu_resource_fabric::adapters::ssh::discover_host(host.ssh, host.node_id, &host.name)
+        tofu_resource_fabric::adapters::ssh::discover_configured_host(host.clone())
+            .map(|manifest| SshObservation::new(&host, manifest))
     })
     .await;
-    let manifest = match probe {
+    let observation = match probe {
         Ok(Ok(manifest)) => manifest,
         Ok(Err(_)) | Err(_) => return v4_problem_with_code(
             method,
@@ -569,22 +596,26 @@ pub(super) async fn discover_ssh(
             request_id,
         ),
     };
-    let mut observations: Vec<NodeManifest> = match config_list(&config, "ssh_manifests") {
-        Ok(observations) => observations,
-        Err(message) => {
-            return v4_storage_problem(method, &integrity_err(message), path, request_id, false)
-        }
+    let key = SshObservation::key(owner, &observation.manifest.node.id);
+    let query = json!({"namespace": SSH_OBSERVATION_NAMESPACE, "key": key, "user_id": owner});
+    let record = match routes.query("record.get", query.as_object().unwrap().clone()).await {
+        Ok(record) => record,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-    observations.retain(|old| old.node.id != manifest.node.id);
-    observations.push(manifest.clone());
-    config.insert("ssh_manifests".into(), json!(observations));
-    match write_config(routes, owner, &config, rev).await {
-        Ok(rev) => v4_json_response(
-            method,
-            StatusCode::OK,
-            &json!({ "rev": rev, "manifest": manifest }),
-            request_id,
-        ),
+    let Some(expected_version) = record["version"].as_i64().or_else(|| record.is_null().then_some(0)) else {
+        return v4_storage_problem(method, &integrity_err("Invalid SSH observation revision"), path, request_id, false);
+    };
+    let payload = json!({
+        "namespace": SSH_OBSERVATION_NAMESPACE, "key": key, "user_id": owner,
+        "value": observation, "expected_version": expected_version,
+    });
+    match routes.command("record.put", payload.as_object().unwrap().clone(), None).await {
+        Ok(_) => {
+            routes.notify_devices_changed(owner);
+            v4_json_response(
+                method, StatusCode::OK, &json!({"rev": rev, "manifest": observation.manifest}), request_id,
+            )
+        }
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
 }

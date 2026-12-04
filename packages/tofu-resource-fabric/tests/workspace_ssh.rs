@@ -56,3 +56,38 @@ fn copies_workspace_to_from_and_between_registered_ssh_roots() {
     assert_eq!(fs::read(remote.join("newer")).unwrap(), b"do not replace");
     assert_eq!(tree_version(&home).unwrap(), expected);
 }
+
+#[test]
+#[ignore = "requires the loopback fixture and TOFU_TEST_WORKSPACE_SSH_ACCESS"]
+fn probes_registered_ssh_storage_in_one_pinned_session() {
+    use tofu_resource_fabric::{
+        adapters::ssh::discover_configured_host, inventory::SshHostProjection,
+    };
+
+    let access: SshAccess = serde_json::from_slice(
+        &fs::read(std::env::var_os("TOFU_TEST_WORKSPACE_SSH_ACCESS").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(access.host, "127.0.0.1");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("authorized folder");
+    std::fs::create_dir(&root).unwrap();
+    let projection: SshHostProjection = serde_json::from_value(serde_json::json!({
+        "node_id":"ssh-fixture","name":"SSH fixture","ssh":access,"online":false,
+        "roots":[
+            {"resource_id":"my-root","name":"Project","path":root,"read_only":true},
+            {"resource_id":"missing-root","name":"Absent","path":scratch.path().join("missing")}
+        ]
+    }))
+    .unwrap();
+    let manifest = discover_configured_host(projection).unwrap();
+    let storage = manifest.storage.unwrap();
+    assert_eq!(storage.roots.len(), 1);
+    assert_eq!(storage.roots[0].id.as_str(), "my-root");
+    assert_eq!(storage.roots[0].path, root.to_str().unwrap());
+    assert!(
+        storage.disk_total_gib.is_some_and(|gib| gib > 0.0),
+        "{storage:?}"
+    );
+    assert!(storage.disk_free_gib.is_some());
+}

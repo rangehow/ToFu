@@ -7205,6 +7205,7 @@
   "devicesPage.fabric.tab.network": "Network & services",
   "devicesPage.fabric.cpu": "CPU cores",
   "devicesPage.fabric.ram": "Memory",
+  "devicesPage.fabric.storageAvailable": "Free storage of {total} GiB",
   "devicesPage.fabric.gpu": "Accelerators",
   "devicesPage.fabric.discovered": "Discovered resources",
   "devicesPage.fabric.runtimes": "Runtimes & toolchains",

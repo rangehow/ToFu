@@ -155,6 +155,7 @@ export interface FabricNodeSummary {
   access: Array<'local' | 'native' | 'ssh' | 'service'>;
   resources: FabricResourceSummary[];
   compute?: FabricComputeFacts;
+  storage?: { disk_total_gib: number; disk_free_gib: number };
   runtimes?: string[];
   reachability?: FabricReachabilityCell[];
   shared_resources?: FabricSharedResource[];

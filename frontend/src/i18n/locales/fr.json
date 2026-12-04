@@ -7205,6 +7205,7 @@
   "devicesPage.fabric.tab.network": "Réseau et services",
   "devicesPage.fabric.cpu": "Cœurs CPU",
   "devicesPage.fabric.ram": "Mémoire",
+  "devicesPage.fabric.storageAvailable": "Espace libre sur {total} Gio",
   "devicesPage.fabric.gpu": "Accélérateurs",
   "devicesPage.fabric.discovered": "Ressources détectées",
   "devicesPage.fabric.runtimes": "Environnements et chaînes d’outils",

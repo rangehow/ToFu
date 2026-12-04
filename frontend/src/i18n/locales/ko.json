@@ -7205,6 +7205,7 @@
   "devicesPage.fabric.tab.network": "네트워크 및 서비스",
   "devicesPage.fabric.cpu": "CPU 코어",
   "devicesPage.fabric.ram": "메모리",
+  "devicesPage.fabric.storageAvailable": "사용 가능 저장 공간 / 총 {total} GiB",
   "devicesPage.fabric.gpu": "가속기",
   "devicesPage.fabric.discovered": "자동 검색된 리소스",
   "devicesPage.fabric.runtimes": "런타임 및 도구 체인",

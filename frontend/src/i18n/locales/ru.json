@@ -7205,6 +7205,7 @@
   "devicesPage.fabric.tab.network": "Сеть и сервисы",
   "devicesPage.fabric.cpu": "Ядра CPU",
   "devicesPage.fabric.ram": "Память",
+  "devicesPage.fabric.storageAvailable": "Свободно из {total} ГиБ",
   "devicesPage.fabric.gpu": "Ускорители",
   "devicesPage.fabric.discovered": "Обнаруженные ресурсы",
   "devicesPage.fabric.runtimes": "Среды выполнения и инструменты",

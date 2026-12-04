@@ -34,6 +34,7 @@ pub fn collect_observations(agent_id: &str, now: f64, revision: u64) -> Vec<Valu
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut observations = std::collections::HashMap::new();
     for entry in targets {
         let Some(target) = entry.get("target").and_then(Value::as_str) else {
             continue;
@@ -48,17 +49,25 @@ pub fn collect_observations(agent_id: &str, now: f64, revision: u64) -> Vec<Valu
         if target.is_empty() || url.is_empty() {
             continue;
         }
-        let started = Instant::now();
-        let (state, http_status, latency_ms, detail) = match http::get(url, PROBE_TIMEOUT) {
-            Ok(resp) => (
-                classify_http(resp.status),
-                Some(resp.status),
-                Some((started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0),
-                None,
-            ),
-            Err(HttpError::Timeout) => ("unavailable", None, None, Some("probe timeout".into())),
-            Err(HttpError::Unreachable(msg)) => ("unavailable", None, None, Some(msg)),
-        };
+        let (state, http_status, latency_ms, detail) =
+            *observations.entry(url).or_insert_with(|| {
+                let started = Instant::now();
+                match http::probe_status(url, PROBE_TIMEOUT) {
+                    Ok(status) => (
+                        classify_http(status),
+                        Some(status),
+                        Some((started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0),
+                        None,
+                    ),
+                    Err(HttpError::Timeout) => ("unavailable", None, None, Some("probe timeout")),
+                    Err(HttpError::Unreachable(_)) => (
+                        "unavailable",
+                        None,
+                        None,
+                        Some("probe connection unavailable"),
+                    ),
+                }
+            });
         let mut obs = serde_json::Map::new();
         obs.insert("source_node_id".into(), json!(agent_id));
         obs.insert("target".into(), json!(target));
@@ -76,7 +85,7 @@ pub fn collect_observations(agent_id: &str, now: f64, revision: u64) -> Vec<Valu
             obs.insert("latency_ms".into(), json!(ms));
         }
         if let Some(d) = detail {
-            obs.insert("detail".into(), json!(crate::util::truncate_chars(&d, 256)));
+            obs.insert("detail".into(), json!(d));
         }
         out.push(Value::Object(obs));
     }

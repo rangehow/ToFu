@@ -7205,6 +7205,7 @@
   "devicesPage.fabric.tab.network": "网络与服务拓扑",
   "devicesPage.fabric.cpu": "CPU 核心",
   "devicesPage.fabric.ram": "内存",
+  "devicesPage.fabric.storageAvailable": "可用存储（总计 {total} GiB）",
   "devicesPage.fabric.gpu": "GPU / 加速器",
   "devicesPage.fabric.discovered": "自动发现的资源",
   "devicesPage.fabric.runtimes": "运行环境与工具链",

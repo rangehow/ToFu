@@ -129,6 +129,22 @@ Every node manifest separates five layers across seven resource dimensions
 5. **Authorization**: stays external (Home ceilings, grants, exports) and is
    never trusted from node self-reports.
 
+### Registered SSH storage and native reachability
+
+Refreshing an SSH node collects OS, compute and toolchain facts and checks
+its registered workspace directories in the same pinned SSH session.
+Storage evidence reports the roots that answered and filesystem capacity
+when they share one reported filesystem. Disk measurements are observational.
+The SSH probe stores one latest observation per owner and node. Its digest
+binds the observation to the registered connection and roots. Discovery
+refreshes leave the reviewed configuration revision available for approval.
+
+Native network discovery requests HTTP status for each configured endpoint
+through the node’s existing route authority. Declarations referring to the
+same URL reuse its result for that refresh. Probe bodies and transport error
+text stay outside the manifest. Fetching page contents was rejected because
+directed reachability requires only status, latency, and the observed route.
+
 ### Secret redaction guard
 
 Manifests and deltas strictly forbid secret material (keys such as `api_key`,

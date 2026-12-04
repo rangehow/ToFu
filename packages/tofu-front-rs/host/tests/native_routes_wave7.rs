@@ -82,7 +82,7 @@ impl ApiStoragePort for Wave7MockStore {
                         items.push(json!({ "key": rkey, "value": val, "version": ver }));
                     }
                 }
-                if ns == "desktop.node.v1" {
+                if ns == "desktop.node.v1" || ns == "resource_fabric.ssh_observation.v1" {
                     return Ok(json!(items));
                 }
                 Ok(json!({ "items": items, "next_cursor": null }))
@@ -1909,6 +1909,47 @@ async fn colab_authorization_is_owner_bound_and_refreshes_after_api_restart() {
         false
     );
     assert_eq!(provider.lists.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires the loopback fixture and TOFU_TEST_WORKSPACE_SSH_ACCESS"]
+async fn ssh_resource_refresh_preserves_the_approved_configuration_revision() {
+    let access = std::env::var_os("TOFU_TEST_WORKSPACE_SSH_ACCESS").unwrap();
+    let ssh: Value = serde_json::from_slice(&std::fs::read(access).unwrap()).unwrap();
+    assert_eq!(ssh["host"], "127.0.0.1");
+    let root = tempfile::tempdir().unwrap();
+    let store = Wave7MockStore::new();
+    let key = ("resource_fabric_config".into(), "1".into());
+    store.records.lock().unwrap().insert(key.clone(), (json!({
+        "ssh_hosts":[{"node_id":"ssh-fixture","name":"SSH fixture","ssh":ssh,"online":false,
+            "roots":[{"resource_id":"ssh-root","name":"SSD","path":root.path()}]}]
+    }), 5));
+    let routes = NativeRoutes::with_store(store.clone());
+    let admin = make_principal(1, "ssh-admin", &["admin"], false);
+    let collection = "/api/v4/resources/changes";
+    let (status, draft) = resource_change_request(&routes, Method::POST, collection, &admin,
+        json!({"operation":"register_service","name":"Status","endpoint":"https://status.example.test"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    let (status, response) = resource_change_request(&routes, Method::POST,
+        "/api/v4/devices/fabric/ssh-hosts/ssh-fixture/discover", &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["rev"], 5);
+    assert_eq!(response["manifest"]["storage"]["roots"][0]["id"], "ssh-root");
+    assert_eq!(store.records.lock().unwrap()[&key].1, 5);
+
+    let (status, snapshot) = resource_change_request(&routes, Method::GET, "/api/v4/resources", &admin, json!(null)).await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    let node = snapshot["resource_center"]["nodes"].as_array().unwrap().iter()
+        .find(|node| node["id"] == "ssh-fixture").unwrap();
+    assert_eq!(node["online"], true);
+    assert!(node["storage"]["disk_total_gib"].as_f64().is_some());
+
+    let confirm = format!("{collection}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+    let (status, receipt) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["data"]["state"], "applied", "{receipt}");
+    assert_eq!(receipt["data"]["revision"], 6);
 }
 
 #[cfg(unix)]

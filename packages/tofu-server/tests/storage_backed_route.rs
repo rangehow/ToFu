@@ -878,6 +878,26 @@ fn ordinary_browser_send_persists_a_worker_job_through_native_storage() {
     assert_eq!(job["payload"]["attemptId"], attempt);
     assert_eq!(job["payload"]["principal"]["owner_user_id"], 1);
     assert_eq!(job["payload"]["principal"]["tenant_id"], "1");
+
+    // This is the generated browser's actual default snapshot query when the
+    // page reloads while an admitted Attempt is still waiting for the resident worker.
+    let snapshot = get(
+        server.address,
+        &format!("/api/v4/conversations/{conversation}/sync?segmentPayload=refs&toolPayload=lazy&turnWindow=tail-96&artifactHint=has-any&providerReplayPayload=none"),
+    );
+    assert!(snapshot.starts_with("HTTP/1.1 200 "), "{snapshot}");
+    let snapshot: Value =
+        serde_json::from_str(snapshot.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(snapshot["contract"], "tofu.conversation-sync.snapshot/v1");
+    assert_eq!(snapshot["conversationId"], conversation);
+    assert_eq!(snapshot["scope"]["ownerId"], 1);
+    assert_eq!(snapshot["attempts"][0]["attemptId"], attempt);
+    assert_eq!(snapshot["attempts"][0]["taskId"], task);
+    assert!(
+        snapshot["cursor"].as_str().unwrap().starts_with("c2."),
+        "{snapshot}"
+    );
+    assert_eq!(snapshot["turns"][0]["projection"]["content"], "Run this native Turn");
 }
 
 #[test]

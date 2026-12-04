@@ -733,10 +733,13 @@ pub(crate) async fn change_project_lifecycle(
             }
         }
         let current = lifecycle_from_state(&snapshot.head_state)?;
-        if delegated.is_some() && current.state == tofu_project::project_lifecycle::ProjectFollowUp::Archived
+        if delegated.is_some()
+            && current.state == tofu_project::project_lifecycle::ProjectFollowUp::Archived
             && action != FollowUpAction::Archive
         {
-            return Err(DispatchError::Conflict("Restoring archived follow-up requires the owner".into()));
+            return Err(DispatchError::Conflict(
+                "Restoring archived follow-up requires the owner".into(),
+            ));
         }
         if current.revision != expected_revision {
             return Err(DispatchError::Conflict(
@@ -900,6 +903,8 @@ pub async fn apply_transition_effects(
             Some(port) => {
                 let owner = user_id;
                 let project = project_path.to_owned();
+                let abort_port = Arc::clone(&port);
+                let abort_project = project.clone();
                 let joined = tokio::task::spawn_blocking(move || {
                     let mut report = EffectReport::default();
                     let mut aborted: BTreeSet<String> = BTreeSet::new();
@@ -907,23 +912,11 @@ pub async fn apply_transition_effects(
                         if !aborted.insert(command.worker_conv_id.clone()) {
                             continue;
                         }
-                        match port.abort_worker(owner, &project, command) {
+                        match abort_port.abort_worker(owner, &abort_project, command) {
                             Ok(()) => report.aborted.push(command.worker_conv_id.clone()),
                             Err(error) => report
                                 .errors
                                 .push(format!("abort worker {}: {error}", command.node_id)),
-                        }
-                    }
-                    let mut spawned: BTreeSet<String> = BTreeSet::new();
-                    for command in &spawn_commands {
-                        if !spawned.insert(command.spawn_idempotency_key.clone()) {
-                            continue;
-                        }
-                        match port.spawn_worker(owner, &project, command) {
-                            Ok(()) => report.spawned.push(command.spawn_idempotency_key.clone()),
-                            Err(error) => report
-                                .errors
-                                .push(format!("spawn worker {}: {error}", command.node_id)),
                         }
                     }
                     report
@@ -935,6 +928,30 @@ pub async fn apply_transition_effects(
                         .errors
                         .push(format!("dispatch effect worker task failed: {error}")),
                 }
+                let mut started = BTreeSet::new();
+                let mut jobs = tokio::task::JoinSet::new();
+                for command in spawn_commands {
+                    if !started.insert(command.spawn_idempotency_key.clone()) {
+                        continue;
+                    }
+                    let project = project.clone();
+                    let port = Arc::clone(&port);
+                    jobs.spawn_blocking(move || {
+                        port.spawn_worker(owner, &project, &command)
+                            .map(|_| command.spawn_idempotency_key)
+                            .map_err(|error| format!("spawn worker {}: {error}", command.node_id))
+                    });
+                }
+                while let Some(result) = jobs.join_next().await {
+                    match result {
+                        Ok(Ok(key)) => report.spawned.push(key),
+                        Ok(Err(error)) => report.errors.push(error),
+                        Err(error) => report
+                            .errors
+                            .push(format!("dispatch spawn task failed: {error}")),
+                    }
+                }
+                report.spawned.sort();
             }
             None => {
                 for command in &abort_commands {
@@ -959,10 +976,8 @@ pub async fn apply_transition_effects(
             .await
         {
             Some(conversation_id) => {
-                // At most one delivery per DAG revision: the commit wrapper
-                // records `dispatchLastWake`, so a replay is silent. The SSE
-                // broker wakes a live coordinator and the push hub a
-                // reconnecting one; both read the materialized DAG.
+                // The execution owner uses the intent identity for the Turn.
+                // Push and SSE tell the browser about the accepted Turn.
                 let key = format!(
                     "dag-wake:{}",
                     sha256_hex(

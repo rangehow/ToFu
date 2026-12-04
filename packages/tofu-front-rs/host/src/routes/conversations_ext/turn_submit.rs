@@ -603,9 +603,10 @@ mod tests {
         )
         .await;
         assert_eq!(first.0, StatusCode::OK, "{}", first.1);
-        assert_eq!(first, retry);
-        assert_eq!(first.1["conversationId"], "ordinary-conversation");
-        assert!(first.1.get("_needsStart").is_none());
+        assert_eq!(retry.0, StatusCode::OK, "{}", retry.1);
+        assert_eq!(first.1["data"], retry.1["data"]);
+        assert_eq!(first.1["data"]["conversationId"], "ordinary-conversation");
+        assert!(first.1["data"].get("_needsStart").is_none());
         let mut body = browser_body();
         body["conversation"]["allowCreate"] = json!(false);
         assert_eq!(

@@ -5,9 +5,80 @@ use std::collections::BTreeSet;
 use serde_json::{json, Map, Value};
 
 use tofu_orchestration::{
-    adoption, chat_projection, contracts, events, graph, io_plane, journal, lifecycle, rpc,
-    runtime_state, specs, usage_accounting, validation,
+    adoption, chat_projection, contracts, engine_runtime, events, graph, io_plane, journal,
+    lifecycle, recovery_runtime, rpc, runtime_state, specs, usage_accounting, validation,
 };
+
+#[test]
+fn control_flow_executes_and_builds_durable_replay_evidence() {
+    let definition = json!({
+        "name":"Native control flow",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start","params":{"seed":"seed text"}},
+            {"id":"barrier","type":"control","kind":"barrier"},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[{"from":"start","to":"barrier"},{"from":"barrier","to":"stop"}]
+    });
+    let input = "operator input";
+    let run = engine_runtime::execute_control_flow(&definition, input).unwrap();
+    assert_eq!(run.inspection["ok"], true);
+    assert_eq!(run.result["final"], input);
+    assert_eq!(run.result["agents_run"], 0);
+    assert_eq!(run.result["status"], "completed");
+    assert_eq!(run.events[0]["type"], "flow_start");
+    assert_eq!(run.events[1]["type"], "flow_complete");
+    assert_eq!(run.events[1]["outcome"], run.result["outcome"]);
+    assert_eq!(run.events[1]["lifecycle_status"], "done");
+
+    let journal =
+        recovery_runtime::build_begin_events(&run.definition, input, &Map::new(), "", false, None);
+    assert_eq!(
+        journal[0]["definition_hash"],
+        journal::fingerprint(&run.definition)
+    );
+    assert_eq!(
+        journal[0]["input_hash"],
+        journal::fingerprint(&json!(input))
+    );
+    assert_eq!(journal[1]["seed_count"], 0);
+
+    let seeded = engine_runtime::execute_control_flow(&definition, "").unwrap();
+    assert_eq!(seeded.result["final"], "seed text");
+}
+
+#[test]
+fn control_flow_refuses_effects_and_incomplete_graphs() {
+    use engine_runtime::ControlFlowRunError;
+
+    let role = specs::build_autopilot_definition("Autopilot", 2, "worker", "standard", "standard");
+    assert!(matches!(
+        engine_runtime::execute_control_flow(&role, ""),
+        Err(ControlFlowRunError::RequiresResidentExecutor)
+    ));
+
+    let mut flow = json!({
+        "name":"Incomplete run",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"stop","type":"control","kind":"stop"},
+            {"id":"other","type":"control","kind":"barrier"}
+        ],
+        "edges":[{"from":"start","to":"stop"}]
+    });
+    assert!(matches!(
+        engine_runtime::execute_control_flow(&flow, ""),
+        Err(ControlFlowRunError::RequiresResidentExecutor)
+    ));
+    flow["edges"] = json!([{"from":"start","to":"missing"}]);
+    let Err(ControlFlowRunError::InvalidDefinition(inspection)) =
+        engine_runtime::execute_control_flow(&flow, "")
+    else {
+        panic!("expected graph validation diagnostics");
+    };
+    assert_eq!(inspection["ok"], false);
+    assert!(!inspection["diagnostics"].as_array().unwrap().is_empty());
+}
 
 #[test]
 fn builtin_definitions_validate_layout_and_compile_plan() {

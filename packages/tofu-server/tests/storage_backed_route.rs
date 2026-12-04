@@ -45,6 +45,8 @@ mod document_attachments;
 mod knowledge_reindex;
 #[path = "support/knowledge_batch_upload.rs"]
 mod knowledge_batch_upload;
+#[path = "support/knowledge_library_delete.rs"]
+mod knowledge_library_delete;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,

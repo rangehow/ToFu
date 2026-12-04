@@ -994,7 +994,7 @@ async fn handle_agent_run(
     http_resp
 }
 
-fn decode_base64_std(input: &str) -> Result<Vec<u8>, &'static str> {
+pub(super) fn decode_base64_std(input: &str) -> Result<Vec<u8>, &'static str> {
     let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
         return Err("empty base64");

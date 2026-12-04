@@ -21,6 +21,7 @@ pub mod runtime_assets;
 pub mod scene_author;
 mod scene_publication;
 pub mod scene_revision;
+pub mod narration_revision;
 pub mod shot_recipes;
 pub mod srt;
 pub mod storyboard;

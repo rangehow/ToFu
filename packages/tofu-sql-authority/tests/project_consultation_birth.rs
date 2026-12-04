@@ -158,6 +158,7 @@ fn project_consultation_birth_and_paid_entry_are_atomic_and_replay_safe() {
             }),
         )
     };
+    assert_eq!(query("system.schema_version", json!({}))["projectConsultationDispatch"], 1);
     let read_job = || query("worker_job.get", json!({"user_id":11,"task_id":task}));
     assert!(read_attempt()["config"]["_projectConsultationV1"].is_string());
     let mut queue = json!({

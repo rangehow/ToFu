@@ -35,6 +35,12 @@ pub enum SceneOperation {
     Regenerate,
     Rewrite(String),
     Restore(u64),
+    SetNarration(String),
+    SwapAsset {
+        query: String,
+        kind: String,
+        target: Option<String>,
+    },
 }
 
 pub struct StartSceneRevision {
@@ -182,8 +188,20 @@ pub(super) async fn start_scene(
     path: &str,
     request: StartSceneRevision,
 ) -> Option<Response<BoxBody>> {
-    let runtime = Arc::clone(routes.motion_subtitle_tasks.as_ref()?);
     let request_id = request.request_id.clone();
+    let Some(runtime) = routes.motion_subtitle_tasks.clone() else {
+        return Some(respond(
+            method,
+            path,
+            &request_id,
+            Err(TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "motion_worker_unavailable",
+                "Motion worker unavailable",
+                "The motion scene worker is not configured on this host.",
+            )),
+        ));
+    };
     let result = tokio::task::spawn_blocking(move || runtime.start_scene(request))
         .await
         .unwrap_or_else(|_| {

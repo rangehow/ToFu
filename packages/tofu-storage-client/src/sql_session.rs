@@ -1,0 +1,360 @@
+//! Authenticated SQL Sidecar transport for the shared typed storage client.
+//! Only operations with verified owner scope and replay semantics are sent.
+
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::client::{unix_ms_after, ClientConfig, SessionConnector};
+
+use crate::session::{
+    connect, idle_socket, SessionTransport, TransportError, TransportResult, WireResponse,
+};
+use crate::{Cancellation, StorageError, StorageResult};
+
+fn wire_contract() -> &'static (String, usize) {
+    static CONTRACT: OnceLock<(String, usize)> = OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        let document: Value =
+            serde_json::from_str(include_str!("../../../contracts/storage_v1_rpc.json"))
+                .expect("SQL Sidecar contract is valid JSON");
+        let protocol = document["protocol"]
+            .as_str()
+            .expect("Sidecar protocol")
+            .into();
+        let maximum = document["maximumFrameBytes"]
+            .as_u64()
+            .expect("Sidecar frame bound") as usize;
+        (protocol, maximum)
+    })
+}
+
+pub(crate) fn protocol() -> &'static str {
+    &wire_contract().0
+}
+
+pub(crate) struct SqlConnector {
+    host: String,
+    port: u16,
+    token: Arc<str>,
+    owner: u64,
+    backend: &'static str,
+}
+
+impl SqlConnector {
+    pub(crate) fn new(config: &ClientConfig) -> StorageResult<Self> {
+        let token = std::str::from_utf8(&config.secret).map_err(|_| {
+            StorageError::new("database_protocol_error", "SQL Sidecar token must be UTF-8")
+        })?;
+        // storage.v1 authenticates the selected authority, not a tenant
+        // session. Its current scoped operation set cannot enforce v2 tenant
+        // claims, so a tenant-bound connection cannot use this bridge.
+        if config.tenant_id.is_some() {
+            return Err(StorageError::new(
+                "database_unsupported",
+                "Tenant-scoped SQL Sidecar sessions are unavailable",
+            ));
+        }
+        Ok(Self {
+            host: config.host.clone(),
+            port: config.port,
+            token: Arc::from(token),
+            owner: config.owner_id,
+            backend: config.backend.name(),
+        })
+    }
+}
+
+impl SessionConnector for SqlConnector {
+    fn open(
+        &self,
+        timeout: Duration,
+        cancellation: Option<&Cancellation>,
+    ) -> TransportResult<Box<dyn SessionTransport>> {
+        let stream = connect(&self.host, self.port, timeout)?;
+        stream.set_nodelay(true)?;
+        let mut session = SqlSession {
+            stream,
+            token: self.token.clone(),
+            owner: self.owner,
+            reusable: false,
+        };
+        session.set_timeout(timeout)?;
+        let _binding = cancellation
+            .map(|cancel| session.stream.try_clone().map(|stream| cancel.bind(stream)))
+            .transpose()?;
+        let response =
+            session.request("system.health", &Map::new(), None, unix_ms_after(timeout))?;
+        if response.status != 0 {
+            return Err(TransportError::Wire {
+                code: response
+                    .error_code
+                    .unwrap_or_else(|| "database_protocol_error".into()),
+                message: response
+                    .error_message
+                    .unwrap_or_else(|| "SQL Sidecar authentication failed".into()),
+                retryable: response.retryable,
+            });
+        }
+        let health = response
+            .payload_value
+            .as_ref()
+            .ok_or_else(|| TransportError::Protocol("Missing SQL Sidecar health reply".into()))?;
+        if health["backend"] != self.backend || health["protocol"] != protocol() {
+            return Err(TransportError::Protocol(
+                "SQL Sidecar backend does not match connection document".into(),
+            ));
+        }
+        Ok(Box::new(session))
+    }
+}
+
+struct SqlSession {
+    stream: TcpStream,
+    token: Arc<str>,
+    owner: u64,
+    reusable: bool,
+}
+
+fn refusal(code: &str, message: &'static str) -> WireResponse {
+    WireResponse {
+        status: 1,
+        payload: Vec::new(),
+        payload_value: None,
+        error_code: Some(code.into()),
+        error_message: Some(message.into()),
+        retryable: false,
+    }
+}
+
+fn supported_kind(operation: &str) -> Option<&'static str> {
+    match operation {
+        "system.health" => Some("health"),
+        "system.metrics" => Some("metrics"),
+        "system.schema_version"
+        | "credential.exists"
+        | "credential.validate"
+        | "conversation.count"
+        | "conversation.get"
+        | "conversation.list"
+        | "turn.get"
+        | "turn.attempt.get"
+        | "worker_job.get"
+        | "project.dispatch.get"
+        | "project.dispatch.list"
+        | "project.dispatch.projects"
+        | "record.get" => Some("query"),
+        "conversation.create"
+        | "credential.touch"
+        | "turn.append_settled"
+        | "turn.create_pair"
+        | "project.dispatch.commit"
+        | "turn.attempt.dispatch_worker" => Some("command"),
+        _ => None,
+    }
+}
+
+fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
+    let text = |field| payload.get(field).and_then(Value::as_str);
+    let Some(suffix) = text("key").and_then(|key| key.strip_prefix(&format!("{owner}:"))) else {
+        return false;
+    };
+    matches!(
+        text("namespace"),
+        Some(
+            "project.coordination.binding.v1"
+                | "project.dispatch.stop.v1"
+                | "conversation.pending_abort.v1"
+        )
+    ) && suffix.len() == 64
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn read_frame(stream: &mut TcpStream) -> TransportResult<Value> {
+    let mut length = [0u8; 4];
+    loop {
+        match stream.read(&mut length[..1]) {
+            Ok(0) => return Err(TransportError::ConnectionClosed),
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    stream.read_exact(&mut length[1..]).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            TransportError::Protocol("Incomplete SQL Sidecar frame length".into())
+        } else {
+            error.into()
+        }
+    })?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length == 0 || length > wire_contract().1 {
+        return Err(TransportError::Protocol(
+            "Invalid SQL Sidecar frame length".into(),
+        ));
+    }
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body)?;
+    serde_json::from_slice(&body)
+        .map_err(|_| TransportError::Protocol("Invalid SQL Sidecar frame JSON".into()))
+}
+
+impl SessionTransport for SqlSession {
+    fn set_timeout(&mut self, timeout: Duration) -> TransportResult<()> {
+        let timeout = timeout.max(Duration::from_millis(1));
+        self.stream.set_read_timeout(Some(timeout))?;
+        self.stream.set_write_timeout(Some(timeout))?;
+        Ok(())
+    }
+
+    fn request(
+        &mut self,
+        operation: &str,
+        payload: &Map<String, Value>,
+        command_id: Option<&str>,
+        deadline_unix_ms: u64,
+    ) -> TransportResult<WireResponse> {
+        let Some(kind) = supported_kind(operation) else {
+            return Ok(refusal(
+                "database_unsupported",
+                "SQL Sidecar operation has no verified owner-scoped transport",
+            ));
+        };
+        if matches!(kind, "query" | "command") && (kind == "command") != command_id.is_some() {
+            return Ok(refusal(
+                "database_protocol_error",
+                "SQL Sidecar operation kind mismatch",
+            ));
+        }
+        if ["user_id", "owner_user_id"].iter().any(|field| {
+            payload
+                .get(*field)
+                .is_some_and(|id| id.as_u64() != Some(self.owner))
+        }) || (operation == "record.get" && !owner_keyed_record(self.owner, payload))
+        {
+            return Ok(refusal(
+                "database_forbidden",
+                "SQL Sidecar request escaped the configured owner",
+            ));
+        }
+        let mut body = payload.clone();
+        if matches!(operation, "credential.exists" | "credential.touch") {
+            body.insert("owner_user_id".into(), json!(self.owner));
+        }
+        if !matches!(
+            operation,
+            "system.health" | "system.metrics" | "system.schema_version"
+        ) {
+            body.insert("user_id".into(), json!(self.owner));
+        }
+        // The legacy receipt table is shared across owners. Scope new receipt
+        // identities to this vetted owner while preserving exact retry bytes.
+        let receipt = command_id.filter(|_| kind == "command").map(|id| {
+            format!(
+                "native-sql:{}:{:x}",
+                self.owner,
+                Sha256::digest(id.as_bytes())
+            )
+        });
+        let request_id = uuid::Uuid::new_v4().to_string();
+        // One contiguous write carries the length prefix and body together.
+        let mut framed = vec![0; 4];
+        serde_json::to_writer(
+            &mut framed,
+            &json!({
+                "protocol":protocol(),"auth":self.token.as_ref(),"request_id":request_id,
+                "deadline_unix_ms":deadline_unix_ms,"kind":kind,"operation":operation,
+                "payload":body,"command_id":receipt,"keep_alive":true,
+            }),
+        )
+        .map_err(|_| TransportError::Codec("SQL Sidecar request JSON cannot be encoded".into()))?;
+        let length = framed.len() - 4;
+        if length > wire_contract().1 {
+            return Ok(refusal(
+                "storage_payload_too_large",
+                "SQL Sidecar frame exceeds the protocol limit",
+            ));
+        }
+        framed[..4].copy_from_slice(&(length as u32).to_be_bytes());
+        self.reusable = false;
+        self.stream.write_all(&framed)?;
+        let response = read_frame(&mut self.stream)?;
+        if response["protocol"] != protocol() || response["request_id"] != request_id {
+            return Err(TransportError::Protocol(
+                "SQL Sidecar response identity mismatch".into(),
+            ));
+        }
+        self.reusable = response["keep_alive"].is_object();
+        match response["ok"].as_bool() {
+            Some(true) if response.get("result").is_some() => Ok(WireResponse {
+                status: 0,
+                payload: Vec::new(),
+                payload_value: Some({
+                    let value = &response["result"];
+                    if operation == "credential.validate"
+                        && value["owner_user_id"].as_u64() != Some(self.owner)
+                    {
+                        Value::Null
+                    } else {
+                        value.clone()
+                    }
+                }),
+                error_code: None,
+                error_message: None,
+                retryable: false,
+            }),
+            Some(false) => {
+                let error = &response["error"];
+                let (Some(code), Some(message), Some(retryable)) = (
+                    error["code"].as_str(),
+                    error["message"].as_str(),
+                    error["retryable"].as_bool(),
+                ) else {
+                    return Err(TransportError::Protocol(
+                        "SQL Sidecar error frame is malformed".into(),
+                    ));
+                };
+                Ok(WireResponse {
+                    status: 1,
+                    payload: Vec::new(),
+                    payload_value: None,
+                    error_code: Some(code.into()),
+                    error_message: Some(message.into()),
+                    retryable,
+                })
+            }
+            _ => Err(TransportError::Protocol(
+                "SQL Sidecar result frame is malformed".into(),
+            )),
+        }
+    }
+
+    fn request_many(
+        &mut self,
+        requests: &[(String, Map<String, Value>)],
+        deadline: u64,
+    ) -> TransportResult<Vec<Option<WireResponse>>> {
+        requests
+            .iter()
+            .map(|(operation, payload)| self.request(operation, payload, None, deadline).map(Some))
+            .collect()
+    }
+
+    fn interrupt_handle(&mut self) -> Option<TcpStream> {
+        self.stream.try_clone().ok()
+    }
+
+    fn probe_liveness(&mut self) -> bool {
+        self.reusable && idle_socket(&self.stream)
+    }
+
+    fn close(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}

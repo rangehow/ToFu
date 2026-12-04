@@ -2729,6 +2729,13 @@ fn timer_delivery_commits_one_worker_and_keeps_busy_timers_active() {
             "delivery": {"now": now, "config": {"model": "gpt-4.1", "planMode": plan}}
         }))
     };
+    let checked = |request: &str| {
+        command("timer.update", request, json!({
+            "timer_id":"waiting","user_id":OWNER_ID,
+            "delivery":{"now":now,"config":{"model":"gpt-4.1"},"only_if_ready":true}
+        }))
+    };
+    assert_eq!(checked("without-readiness")["outcome"], "not_ready");
     assert_eq!(fire("start", "plan-busy", true)["outcome"], "busy");
     let first = fire("start", "fire-first", false);
     assert_eq!(first["outcome"], "started");
@@ -2769,7 +2776,15 @@ fn timer_delivery_commits_one_worker_and_keeps_busy_timers_active() {
     assert!(request["messages"].as_array().unwrap().iter().any(|message| {
         message["content"].as_str().is_some_and(|text| text.contains("Run start timer"))
     }));
-    assert_eq!(fire("waiting", "now-idle", false)["outcome"], "started");
+    command("timer.poll.commit", "waiting-ready", json!({
+        "timer_id":"waiting","user_id":OWNER_ID,"poll_id":"waiting.p1",
+        "poll_time":now,"decision":"ready","reason":"Saved readiness verdict"
+    }));
+    let ready = checked("now-ready");
+    assert_eq!(ready["outcome"], "started");
+    assert_eq!(ready["reason"], "Saved readiness verdict");
+    assert_eq!(checked("now-ready"), ready);
+    assert_eq!(checked("already-delivered")["outcome"], "inactive");
     drop(child);
     drop(db);
     fs::remove_dir_all(root).unwrap();

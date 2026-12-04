@@ -219,7 +219,7 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         return fail("database_protocol_error", "Unexpected timer delivery field");
     }
     let Some(delivery) = payload["delivery"].as_object().filter(|value| {
-        value.keys().all(|key| matches!(key.as_str(), "config" | "now" | "expected_revision"))
+        value.keys().all(|key| matches!(key.as_str(), "config" | "now" | "expected_revision" | "only_if_ready"))
     }) else {
         return fail("database_protocol_error", "Invalid timer delivery");
     };
@@ -231,6 +231,11 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if expected_revision.is_some_and(|revision| revision.as_u64().is_none()) {
         return fail("database_protocol_error", "Invalid timer conversation revision");
     }
+    let only_if_ready = match delivery.get("only_if_ready") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        _ => return fail("database_protocol_error", "Invalid timer readiness requirement"),
+    };
     let id = timer_id(payload)?;
     let owner = timer_owner(payload)?;
     session.lock_key("timer", &id);
@@ -241,6 +246,9 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let status = timer["status"].as_str().unwrap_or("");
     if status != "active" {
         return Ok(json!({"outcome":"inactive","status":status}));
+    }
+    if only_if_ready && timer["last_poll_decision"] != "ready" {
+        return Ok(json!({"outcome":"not_ready"}));
     }
     if config["planMode"] == true {
         return Ok(json!({"outcome":"busy"}));
@@ -305,7 +313,10 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if timer_update(session, &changes)?["changed"] != true {
         return fail("database_conflict", "Timer changed during delivery");
     }
-    let result = json!({"outcome":outcome,"execution_task_id":task});
+    let mut result = json!({"outcome":outcome,"execution_task_id":task});
+    if only_if_ready {
+        result["reason"] = json!(timer["last_poll_reason"].as_str().unwrap_or(""));
+    }
     if publication["_storageCommitContract"].is_string() {
         publication["value"] = result;
         Ok(publication)

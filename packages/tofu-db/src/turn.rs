@@ -1057,6 +1057,35 @@ fn turn_key(
     entity_key(transaction, TURN_DOCUMENT_NAMESPACE, &encoded)
 }
 
+/// Check persisted human Turn projections under the deleting owner's transaction.
+pub(crate) fn has_owned_document_attachment(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    document_id: &str,
+    digest: &str,
+) -> io::Result<bool> {
+    let (mut start, end) = EntityKey::prefix_range(
+        transaction.tenant_id(), transaction.owner_user_id(), TURN_DOCUMENT_NAMESPACE, b"",
+    )?;
+    loop {
+        let page = database.entity_scan(transaction, &start, &end, INDEX_PAGE_ROWS)?;
+        for (key, raw) in &page {
+            let document = materialize_turn_at(database, transaction, Some(key), raw)?;
+            if document.get("actor").and_then(Value::as_str) == Some("human")
+                && document.get("projection").and_then(Value::as_object).is_some_and(|projection| {
+                    tofu_contracts::document_attachments::references_document(projection, document_id, digest)
+                })
+            {
+                return Ok(true);
+            }
+        }
+        if page.len() < INDEX_PAGE_ROWS {
+            return Ok(false);
+        }
+        start = after_key(&page.last().expect("full Turn page").0, transaction, TURN_DOCUMENT_NAMESPACE)?;
+    }
+}
+
 /// Cross-authority reads for the exact Swarm lifecycle admission/continue
 /// fences (`swarm/lifecycle.rs`). They expose committed Turn/attempt documents
 /// for witness checks only and grant no mutation authority.

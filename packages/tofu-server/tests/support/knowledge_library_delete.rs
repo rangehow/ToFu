@@ -59,7 +59,7 @@ fn verify_removal(root: PathBuf, connection: Value, foreign_connection: Value) {
     let server = start_server_at_connection(root.clone(), connection.clone(), |_, _| {});
     let other = start_server_at_connection(
         scratch(&format!("{}-foreign-delete", server.address.port())),
-        foreign_connection,
+        foreign_connection.clone(),
         |_, cmd| {
             cmd.env("TOFUDB_OWNER_ID", "2")
                 .env("TOFU_AUTH_MODE", "multi-user");
@@ -91,6 +91,28 @@ fn verify_removal(root: PathBuf, connection: Value, foreign_connection: Value) {
 
     let alone = library("library.txt", b"Library-only source to remove.");
     let alone_id = alone["id"].as_str().unwrap();
+    let foreign_file = root.join("foreign-storage.json");
+    std::fs::write(&foreign_file, foreign_connection.to_string()).unwrap();
+    let foreign_storage =
+        StorageV2Client::new(read_connection_file(&foreign_file).unwrap()).unwrap();
+    foreign_storage.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let decoy = "foreign-document-decoy";
+    foreign_storage
+        .command(
+            "turn.append_settled",
+            json!({
+                "conversation_id":decoy,"user_id":2,"command_id":decoy,
+                "actor":"human","turn_id":decoy,
+                "projection":{"content":"Foreign-only reference","attachments":[{
+                    "kind":"document","attachmentId":alone_id
+                }]},
+                "conversation_defaults":{"allowCreate":true}
+            })
+            .as_object(),
+            Some(decoy),
+            None,
+        )
+        .unwrap();
     let foreign = request_with_token(
         other.address,
         "DELETE",
@@ -121,7 +143,8 @@ fn verify_removal(root: PathBuf, connection: Value, foreign_connection: Value) {
     delete(draft_id, 404);
     assert!(index_source(draft_id).is_file());
 
-    for (number, library_first) in [(0, false), (1, true)] {
+    for (number, library_first, old_scope) in [(0, false, false), (1, true, false), (2, true, true)]
+    {
         let conv = format!("knowledge-shared-{number}");
         let text = format!("Preserve the original committed for Turn {number}.");
         let source = if library_first {
@@ -143,16 +166,41 @@ fn verify_removal(root: PathBuf, connection: Value, foreign_connection: Value) {
             assert_eq!(shared["id"], id);
             assert_eq!(shared["scope"], "shared");
         }
-        // A stale library-only deletion cannot win after the attachment commits.
-        let stale = storage
-            .command(
-                "knowledge.document.delete",
-                json!({"user_id":1,"document_id":id,"expected_scope":"library"}).as_object(),
-                Some(&format!("stale-library-delete-{number}")),
-                None,
-            )
-            .unwrap();
-        assert_eq!(stale["scope_mismatch"], true);
+        if old_scope {
+            // Recreate the old durable bug using the actual submitted Turn above.
+            let document = storage
+                .query(
+                    "knowledge.document.metadata",
+                    json!({"user_id":1,"document_id":id}).as_object(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let result = storage
+                .command(
+                    "knowledge.document.patch",
+                    json!({
+                        "user_id":1,"document_id":id,"expected_scope":"shared",
+                        "expected_sha256":document["sha256"],"updates":{"scope":"library"},
+                    })
+                    .as_object(),
+                    Some("legacy-library-scope"),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(result["scope"], "library");
+        } else {
+            // A stale library-only deletion cannot win after the attachment commits.
+            let stale = storage
+                .command(
+                    "knowledge.document.delete",
+                    json!({"user_id":1,"document_id":id,"expected_scope":"library"}).as_object(),
+                    Some(&format!("stale-library-delete-{number}")),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(stale["scope_mismatch"], true);
+        }
         let foreign = request_with_token(
             other.address,
             "DELETE",

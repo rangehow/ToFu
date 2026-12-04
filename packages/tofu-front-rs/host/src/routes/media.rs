@@ -418,6 +418,9 @@ pub(crate) async fn delete_knowledge_document_and_files(
             "database_conflict", "Knowledge document scope changed before deletion", false, None, None,
         ));
     }
+    if expected_scope == Some("library") && result["library_membership_removed"] == true {
+        return Ok(true);
+    }
     let Some(deleted) = result.get("document").and_then(Value::as_object) else {
         return Ok(false);
     };

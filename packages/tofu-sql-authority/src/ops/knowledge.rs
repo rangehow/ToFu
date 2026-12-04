@@ -1046,6 +1046,19 @@ fn knowledge_document_delete(session: &Session<'_>, payload: &Payload) -> OpResu
             return Ok(json!({"deleted": false, "scope_mismatch": true}));
         }
     }
+    if payload.get("expected_scope").and_then(Value::as_str) == Some("library")
+        && super::turns::has_owned_document_attachment(
+            session, user_id, &document_id, document["sha256"].as_str().unwrap_or_default(),
+        )?
+    {
+        let updated = knowledge_document_patch(session, &into_map(json!({
+            "user_id":user_id,"document_id":document_id,"updates":{"scope":"attachment"},
+        })))?;
+        if updated["scope"] != "attachment" {
+            return internal("Referenced knowledge document disappeared");
+        }
+        return Ok(json!({"deleted":false,"library_membership_removed":true}));
+    }
     // The caller unlinks asset files by stored_name; chunk bodies and enriched
     // asset text are never consumed and would blow the bounded command receipt.
     let asset_names = session.fetch_all(

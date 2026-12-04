@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use self::process::process_claim_protected;
 use super::timers::py::{column_str, column_text, load_or_empty};
 use super::{register as add, OperationSpec, Registry};
-use crate::codec::{dump, py_eq};
+use crate::codec::dump;
 use crate::error::{fail, internal, OpResult, StorageError};
 use crate::params;
 use crate::payload::{char_len, integer, required_text, Payload};

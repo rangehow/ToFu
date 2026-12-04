@@ -155,6 +155,9 @@ pub fn record_get_value(session: &Session<'_>, namespace: &str, key: &str) -> Op
     let mut payload = Map::new();
     payload.insert("namespace".into(), Value::from(namespace));
     payload.insert("key".into(), Value::from(key));
+    if namespace == "task_results" {
+        return record_get_owned(session, &payload);
+    }
     record_get(session, &payload)
 }
 

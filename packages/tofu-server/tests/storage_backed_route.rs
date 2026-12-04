@@ -412,6 +412,16 @@ fn request_with_body(
     token: Option<&str>,
     body: &str,
 ) -> String {
+    String::from_utf8_lossy(&request_with_body_bytes(address, method, path, token, body)).into_owned()
+}
+
+fn request_with_body_bytes(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+) -> Vec<u8> {
     let mut stream =
         TcpStream::connect_timeout(&address, Duration::from_secs(5)).expect("connect server");
     stream
@@ -427,7 +437,7 @@ fn request_with_body(
         .unwrap();
     let mut response = Vec::new();
     stream.read_to_end(&mut response).unwrap();
-    String::from_utf8_lossy(&response).into_owned()
+    response
 }
 
 #[test]

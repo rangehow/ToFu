@@ -1522,8 +1522,10 @@ Binary-envelope artifacts have no raw/view/source exposure. The Rust inline
 `GET /api/artifacts/{id}/raw` route serves stored Markdown, HTML and SVG as
 inert text after checking the current conversation owner.
 `GET /api/artifacts/{id}/export?format=pdf` checks the same owner and accepts
-only PDF. The Rust handler returns `503 pdf_render_failed` while the isolated
-browser rendering worker is unavailable.
+only PDF. The Rust browser owner renders an A4 PDF with 14 mm margins in a
+disposable Chromium print process. JavaScript and resource requests outside the
+document are blocked. The attachment uses `private, no-store` and `nosniff`.
+If the isolated renderer is unavailable, the route returns `503 pdf_render_failed`.
 The Rust rich-action endpoint `GET /api/response-assets/artifacts/{id}` requires
 `conversationId` to match the stored origin for an owned inline artifact. A
 metadata request returns `{artifactId}`. Adding `download=1` rechecks the origin

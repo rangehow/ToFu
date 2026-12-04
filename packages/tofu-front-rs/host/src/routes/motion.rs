@@ -382,61 +382,9 @@ fn find_playwright_chromium(project_root: &Path) -> String {
             return t.to_owned();
         }
     }
-    let mut cache_roots: Vec<PathBuf> = Vec::new();
-    if let Ok(pw) = std::env::var("PLAYWRIGHT_BROWSERS_PATH") {
-        let t = pw.trim();
-        if !t.is_empty() && t != "0" {
-            cache_roots.push(PathBuf::from(t));
-        }
-    }
-    cache_roots.push(
-        project_root
-            .join(".tofu-install-cache")
-            .join("ms-playwright"),
-    );
-    if let Ok(home) = std::env::var("HOME") {
-        cache_roots.push(PathBuf::from(home).join(".cache").join("ms-playwright"));
-    }
-    for root in cache_roots {
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        dirs.sort();
-        dirs.reverse();
-        for dir in dirs {
-            let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name.starts_with("chromium_headless_shell-") {
-                for rel in [
-                    "chrome-headless-shell-linux64/chrome-headless-shell",
-                    "chrome-linux/headless_shell",
-                ] {
-                    let p = dir.join(rel);
-                    if p.is_file() {
-                        return p.to_string_lossy().into_owned();
-                    }
-                }
-            } else if name.starts_with("chromium-") {
-                let p = dir.join("chrome-linux").join("chrome");
-                if p.is_file() {
-                    return p.to_string_lossy().into_owned();
-                }
-            }
-        }
-    }
-    for bin in [
-        "google-chrome",
-        "google-chrome-stable",
-        "chromium",
-        "chromium-browser",
-    ] {
-        if let Some(p) = find_on_path(bin) {
-            return p.to_string_lossy().into_owned();
-        }
-    }
-    String::new()
+    tofu_browser::pdf_print::managed_chromium(project_root)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 fn probe_motion_env(data_dir: &Path, project_root: &Path) -> Value {

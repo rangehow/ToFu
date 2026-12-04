@@ -103,7 +103,7 @@ fn execute_fenced_indexed_append(
                 transaction,
                 &request.task_id,
                 worker_claim,
-                crate::worker_job::RolePublication::Progress,
+                crate::worker_job::RolePublication::Replay,
             ) {
                 Ok(_) => None,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {

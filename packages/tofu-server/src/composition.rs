@@ -100,7 +100,7 @@ fn native_execution(
         Arc::new(NullEventSink),
     ));
     let execution = NativeExecution::new(host).with_command_registry(commands).with_human_gates(human_gates)
-        .with_compaction_storage(storage_client);
+        .with_compaction_storage(storage_client, config.data_dir.join("config"));
     let execution = Arc::new(match resident_control {
         Some(path) => execution.with_resident_control(path),
         None => execution,
@@ -111,18 +111,27 @@ fn native_execution(
 /// Build the composition. Configuration/storage errors are typed and abort
 /// startup; no fallback owner is selected.
 pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
-    let storage = storage::open(&config)?;
-    let owner_id = config
-        .storage
-        .as_ref()
-        .map(|storage| storage.owner_id)
-        .unwrap_or_else(default_owner_id);
     let resident_control = (std::env::var("TOFU_PROCESS_ROLE").as_deref() == Ok("api")).then(|| {
         std::env::var_os("TOFU_PROJECT_PATH").filter(|path| !path.is_empty())
             .map(|project| PathBuf::from(project).join("data"))
             .unwrap_or_else(|| config.data_dir.clone())
             .join(tofu_execution_host::engine::EXECUTION_SERVICE_STATE_NAME)
     });
+    compose_with_resident(config, resident_control)
+}
+
+/// Compose the API against an explicitly selected resident state file.
+/// Standalone callers can pass None to use the in-process control owners.
+pub fn compose_with_resident(
+    config: ServerConfig,
+    resident_control: Option<PathBuf>,
+) -> Result<Composition, ServerError> {
+    let storage = storage::open(&config)?;
+    let owner_id = config
+        .storage
+        .as_ref()
+        .map(|storage| storage.owner_id)
+        .unwrap_or_else(default_owner_id);
     let local_browser = resident_control.is_none().then(||
         tofu_browser::bridge::BrowserBridge::new(config.data_dir.join("config")));
     let browser: Arc<dyn tofu_browser::bridge::BridgePort> = match &resident_control {

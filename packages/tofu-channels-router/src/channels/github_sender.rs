@@ -487,8 +487,8 @@ impl GitHubOutbox {
         };
         let result = match input {
             Ok(text) => {
-                let marker =
-                    github::marker_suffix(item["id"].as_str().expect("validated outbox ID"));
+                let item_id = item["id"].as_str().expect("validated outbox ID");
+                let marker = github::marker_suffix(item_id);
                 let payload = json!({"body": format!("{text}{marker}")});
                 let response = self.request(account, url.clone(), Some(&payload));
                 if let Err(GitHubRequestError::NotSubmitted { retry_after_ms }) = response {
@@ -506,7 +506,7 @@ impl GitHubOutbox {
                         .map_or(Step::Blocked, |_| Step::Deferred(at)));
                 }
                 state.last_mutation = Some(Instant::now());
-                classify_submission(response, state)
+                classify_submission(response, state, item_id, &account.uid)
             }
             Err(code) => failed(code),
         };
@@ -539,6 +539,7 @@ impl GitHubOutbox {
         state: &mut PassState,
     ) -> StorageResult<Step> {
         let item = &row["value"];
+        let item_id = item["id"].as_str().expect("validated outbox ID");
         if !item["githubDeliveryBinding"].is_null()
             && item["githubDeliveryBinding"] != account.binding()
         {
@@ -552,8 +553,18 @@ impl GitHubOutbox {
             .append_pair("per_page", &per_page.to_string());
         let mut visited = HashSet::new();
         while visited.insert(page.clone()) {
-            let Ok(response) = self.request(account, page.clone(), None) else {
-                return Ok(Step::Blocked);
+            let response = match self.request(account, page.clone(), None) {
+                Ok(response) => response,
+                Err(GitHubRequestError::NotSubmitted { retry_after_ms: Some(delay) }) if delay > 0 => {
+                    // Only the history read was deferred. Keep the prior POST's state
+                    // and evidence so the next pass can only reconcile it again.
+                    let retry_at = now_ms().saturating_add(delay);
+                    let mut waiting = item.clone();
+                    waiting["notBeforeMs"] = json!(retry_at);
+                    return Ok(self.compare_put(key, row, waiting)?
+                        .map_or(Step::Blocked, |_| Step::Deferred(Some(retry_at))));
+                }
+                Err(_) => return Ok(Step::Blocked),
             };
             if let Some(at) = response.resume_at_ms(now_ms()) {
                 state.blocked_until_ms = at;
@@ -562,23 +573,14 @@ impl GitHubOutbox {
                 return Ok(Step::Blocked);
             };
             for comment in comments {
-                let marker = github::outbox_marker(comment["body"].as_str().unwrap_or_default());
-                if item["id"] != marker {
-                    continue;
-                }
-                let Ok((external_id, sender)) =
-                    github::comment_reference(comment, issue_comment_kind())
-                else {
+                let Some(external_id) = delivery_witness(comment, item_id, &account.uid) else {
                     continue;
                 };
-                if sender != account.uid || external_id.is_empty() {
-                    continue;
-                }
                 let mut next = transition(
                     "channels.outbox.reconcile_text",
                     json!({
                         "record": item, "owner_uid": account.uid, "now_ms": now_ms(),
-                        "history": [{"outbox_marker": marker, "external_id": external_id}]
+                        "history": [{"outbox_marker": item_id, "external_id": external_id}]
                     }),
                 )?["record"]
                     .clone();
@@ -658,9 +660,22 @@ fn issue_comment_kind() -> i64 {
         .expect("GitHub comment kind")
 }
 
+/// Only a comment by the authorized GitHub owner carrying this item's
+/// exact marker can acknowledge delivery or settle an ambiguous POST.
+fn delivery_witness(comment: &Value, item_id: &str, owner_uid: &str) -> Option<String> {
+    let marker = github::outbox_marker(comment["body"].as_str()?);
+    if marker != item_id {
+        return None;
+    }
+    let (external_id, author_uid) = github::comment_reference(comment, issue_comment_kind()).ok()?;
+    (author_uid == owner_uid && !external_id.is_empty()).then_some(external_id)
+}
+
 fn classify_submission(
     response: Result<GitHubResponse, GitHubRequestError>,
     state: &mut PassState,
+    item_id: &str,
+    owner_uid: &str,
 ) -> Value {
     let Ok(response) = response else {
         return failed("unknown");
@@ -670,12 +685,8 @@ fn classify_submission(
         return failed("rate_limited");
     }
     if response.status == 201 {
-        if let Ok((external_id, _)) =
-            github::comment_reference(&response.body, issue_comment_kind())
-        {
-            if !external_id.is_empty() {
-                return json!({"ok": true, "externalId": external_id});
-            }
+        if let Some(external_id) = delivery_witness(&response.body, item_id, owner_uid) {
+            return json!({"ok": true, "externalId": external_id});
         }
         return failed("unknown");
     }

@@ -400,6 +400,10 @@ impl StorageV2Client {
         }
     }
 
+    pub fn backend(&self) -> StorageBackend {
+        self.backend
+    }
+
     pub fn endpoint(&self) -> (&str, u16) {
         (&self.host, self.port)
     }

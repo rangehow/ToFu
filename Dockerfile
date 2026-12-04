@@ -4,7 +4,7 @@
 # its dependency environments are retired; static frontend assets are built
 # once by Node and the serving process is `tofu-server`.
 
-FROM rust:1.85-bookworm AS rust-builder
+FROM rust:1.100.0-bookworm AS rust-builder
 RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -16,12 +16,25 @@ RUN cargo build --release --locked --features embedded-mimalloc \
       --manifest-path packages/tofu-server/Cargo.toml \
     && cargo build --release --locked \
       --manifest-path packages/tofu-sql-authority/Cargo.toml \
+    && cargo build --release --locked \
+      --manifest-path packages/tofu-tasks-runtime/Cargo.toml \
+      --bin tofu-tasks-runtime-cli \
     && cargo build --release --locked -p tofu-cli -p tofu-manager
 
 FROM node:22-bookworm AS frontend-builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends chromium \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
+COPY package.json package-lock.json .npmrc ./
+RUN npm ci
 COPY . .
-RUN node scripts/build_frontend.mjs
+COPY --from=rust-builder \
+    /build/packages/tofu-tasks-runtime/target/release/tofu-tasks-runtime-cli \
+    /usr/local/bin/tofu-tasks-runtime-cli
+RUN TOFU_CHROMIUM=/usr/bin/chromium \
+    TOFU_TASKS_RUNTIME_CLI=/usr/local/bin/tofu-tasks-runtime-cli \
+    npm run build:frontend
 
 FROM debian:bookworm-slim AS runtime-base
 ARG TOFU_UID=10001

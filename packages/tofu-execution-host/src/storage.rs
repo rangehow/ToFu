@@ -82,12 +82,20 @@ impl NativeEnginePortsFactory {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        let owner_targets = match task.context["headlessRoute"].as_object() {
+            Some(selection) if task.context.get("headlessCheckpoint").is_some() => {
+                Some(self.owner_wire_targets(task, selection, &provider)?)
+            }
+            _ => None,
+        };
+        let primary = owner_targets.as_ref().and_then(|targets| targets.first());
         let base_url = provider
             .get("baseUrl")
             .or_else(|| provider.get("base_url"))
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
+            .or_else(|| primary.map(|target| target.base_url.clone()))
             .or_else(|| self.config.default_provider_base_url.clone())
             .ok_or(HostError::ProviderNotConfigured)?;
         let api_key = provider
@@ -102,8 +110,9 @@ impl NativeEnginePortsFactory {
             .and_then(Value::as_str)
             .or(self.config.default_protocol.as_deref())
             .unwrap_or("openai");
-        let protocol = ProviderDialect::parse(protocol_name)
-            .map(|dialect| dialect.to_protocol())
+        let protocol = primary
+            .map(|target| target.protocol)
+            .or_else(|| ProviderDialect::parse(protocol_name).map(|dialect| dialect.to_protocol()))
             .or_else(|| Protocol::parse(protocol_name))
             .ok_or_else(|| HostError::LaunchFailed {
                 detail: format!("unsupported provider protocol {protocol_name:?}"),
@@ -149,7 +158,10 @@ impl NativeEnginePortsFactory {
             max_tokens,
         };
         let mut routes = std::collections::HashMap::new();
-        routes.insert(task.model.clone(), vec![target]);
+        routes.insert(
+            task.model.clone(),
+            owner_targets.unwrap_or_else(|| vec![target]),
+        );
         if let Some(fallback) = task
             .fallback_model
             .as_ref()

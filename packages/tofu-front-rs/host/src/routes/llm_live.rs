@@ -825,37 +825,35 @@ async fn handle_agent_run(
         if !is_async && !stream {
             return v4_bad_request(method, "Client tools require stream=true or async=true.", path, request_id);
         }
-        if obj.get("model").is_some_and(Value::is_object) {
-            return v4_bad_request(method, "Structured model selection is unavailable for headless client tools.", path, request_id);
-        }
     }
     let preferred_provider = obj.get("routing").and_then(|routing| routing["preferred_provider_id"].as_str())
         .or(preferred_provider);
     let tenant = tenant_id_str(Some(ctx));
-    let target_res = resolve_owner_provider_target(
-        routes,
-        owner_id,
-        &tenant,
-        requested_model,
-        preferred_provider,
-        "chat",
-    )
-    .await;
-
     let task_id = format!(
         "agent_{}",
         random_hex(12).unwrap_or_else(|_| format!("{}", now_millis()))
     );
     if let Some(tools) = client_tools {
-        let target = match target_res {
-            Ok(target) => target,
-            Err(message) => return v4_service_unavailable(method, &message, path, request_id),
+        let target = match obj.get("model").and_then(Value::as_object) {
+            Some(model) => match client_task::owner_route(model, obj.get("routing"), preferred_provider, &tenant) {
+                Ok(target) => target,
+                Err(message) => return v4_bad_request(method, message, path, request_id),
+            },
+            None => match resolve_owner_provider_target(
+                routes, owner_id, &tenant, requested_model, preferred_provider, "chat",
+            ).await {
+                Ok(target) => client_task::Provider::Direct(target),
+                Err(message) => return v4_service_unavailable(method, &message, path, request_id),
+            },
         };
         return client_task::start(
             routes, ctx, owner_id, &task_id, conv_id.as_deref(), messages, system_prompt, tools,
             target, temperature, max_tokens, is_async, method, path, request_id,
         ).await;
     }
+    let target_res = resolve_owner_provider_target(
+        routes, owner_id, &tenant, requested_model, preferred_provider, "chat",
+    ).await;
     let model_label = target_res
         .as_ref()
         .map(|target| target.model_id.as_str())

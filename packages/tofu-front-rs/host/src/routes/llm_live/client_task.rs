@@ -22,6 +22,53 @@ pub(super) fn accepted(method: &Method, task_id: &str, request_id: &str) -> Resp
     response
 }
 
+pub(super) enum Provider<'a> {
+    Direct(ResolvedProviderTarget),
+    OwnerRoute { model: &'a str, selection: Value },
+}
+
+pub(super) fn owner_route<'a>(
+    model: &'a Map<String, Value>,
+    routing: Option<&Value>,
+    preferred_provider: Option<&str>,
+    tenant: &str,
+) -> Result<Provider<'a>, &'static str> {
+    if routing.is_some_and(|routing| {
+        !routing.is_object()
+            || routing.get("required_context").is_some()
+            || routing.get("price_budget").is_some()
+    }) {
+        return Err("Headless client tools do not support routing context or price constraints.");
+    }
+    if model.len() != 2 {
+        return Err("Expected creator_id and model_id, or provider_id and offering_id.");
+    }
+    let field = |key: &str| {
+        model
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let selection = match (
+        field("creator_id"),
+        field("model_id"),
+        field("provider_id"),
+        field("offering_id"),
+    ) {
+        (Some(creator), Some(model), None, None) => Provider::OwnerRoute {
+            model,
+            selection: json!({"tenantId":tenant, "creatorId":creator, "preferredProviderId":preferred_provider}),
+        },
+        (None, None, Some(provider), Some(offering)) => Provider::OwnerRoute {
+            model: offering,
+            selection: json!({"tenantId":tenant, "providerId":provider, "offeringId":offering}),
+        },
+        _ => return Err("Expected creator_id and model_id, or provider_id and offering_id."),
+    };
+    Ok(selection)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn start(
     routes: &NativeRoutes,
@@ -32,7 +79,7 @@ pub(super) async fn start(
     mut messages: Vec<Value>,
     system: Option<&str>,
     tools: &Value,
-    target: ResolvedProviderTarget,
+    target: Provider<'_>,
     temperature: Option<f64>,
     max_tokens: Option<u64>,
     is_async: bool,
@@ -51,14 +98,34 @@ pub(super) async fn start(
     if let Some(system) = system.filter(|_| !messages.iter().any(|row| row["role"] == "system")) {
         messages.insert(0, json!({"role": "system", "content": system}));
     }
+    let (model, provider_id, mut provider, route) = match &target {
+        Provider::Direct(target) => (
+            target.model_id.as_str(),
+            Some(target.provider_id.as_str()),
+            json!({
+                "baseUrl": target.base_url, "wireModel": target.wire_model, "apiKey": target.api_key,
+                "protocol": target.protocol, "extraHeaders": target.extra_headers,
+            }),
+            Value::Null,
+        ),
+        Provider::OwnerRoute { model, selection } => (
+            *model,
+            selection["providerId"].as_str(),
+            json!({}),
+            selection.clone(),
+        ),
+    };
+    provider["temperature"] = json!(temperature);
+    provider["maxTokens"] = json!(max_tokens);
+    provider["tools"] = tools.clone();
     let mut journal = match persist_task_upsert(
         &routes.store_arc(),
         owner,
         task_id,
         conversation,
-        &target.model_id,
+        model,
         &messages,
-        Some(&target.provider_id),
+        provider_id,
     )
     .await
     {
@@ -68,13 +135,8 @@ pub(super) async fn start(
 
     let request = json!({
         "kind": "native-turn", "taskId": task_id, "conversationId": task_id,
-        "turnId": task_id, "attemptId": task_id, "model": target.model_id,
-        "messages": messages,
-        "provider": {
-            "baseUrl": target.base_url, "wireModel": target.wire_model, "apiKey": target.api_key,
-            "protocol": target.protocol, "extraHeaders": target.extra_headers,
-            "temperature": temperature, "maxTokens": max_tokens, "tools": tools,
-        },
+        "turnId": task_id, "attemptId": task_id, "model": model,
+        "messages": messages, "provider": provider, "headlessRoute": route,
         "checkpoint": journal.checkpoint_receipt(),
     });
     let started =

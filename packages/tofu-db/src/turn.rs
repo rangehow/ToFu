@@ -12590,6 +12590,39 @@ pub(crate) fn current_attempt_bound_to_task(
     .is_some())
 }
 
+/// Read the registering attempt and its current Turn in the same transaction
+/// as the wait write. A settled/pending/superseded attempt has no authority.
+pub(crate) fn desktop_wait_attempt_config(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &tofu_contracts::desktop_device_waits::Registration,
+    task_id: &str,
+) -> io::Result<Option<Value>> {
+    let Some(attempt) = load_attempt_for_update(database, transaction, &request.attempt_id)? else {
+        return Ok(None);
+    };
+    let document = &attempt.document;
+    if attempt.conversation_id != request.conversation_id
+        || document["turnId"] != request.turn_id
+        || document["taskId"] != task_id
+        || document["status"] != "running"
+        || document["_queueState"] != ""
+    {
+        return Ok(None);
+    }
+    let Some(turn) = load_current_turn_header_for_attempt(
+        database, transaction, &request.attempt_id, document, &attempt.conversation_id,
+    )? else {
+        return Ok(None);
+    };
+    if turn.document["status"] != "running" || turn.document["laneId"] != "main" {
+        return Ok(None);
+    }
+    let config = document["_config"].as_object()
+        .ok_or_else(|| invalid_data("attempt execution config is malformed"))?;
+    Ok(Some(Value::Object(config.clone())))
+}
+
 pub(crate) fn attempt_get(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

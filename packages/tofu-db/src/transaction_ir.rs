@@ -1138,6 +1138,11 @@ pub enum TransactionIrStep {
         key: EntityKey,
         condition: EntityWriteCondition,
     },
+    DesktopWaitRegistration {
+        request: Box<tofu_contracts::desktop_device_waits::Registration>,
+        now_unix_ms: u64,
+        slot: usize,
+    },
     DesktopTokenDetach {
         request: Box<tofu_contracts::desktop_pairing::TokenDetach>,
         now_unix_ms: u64,
@@ -2032,6 +2037,7 @@ impl TransactionIr {
                 | TransactionIrStep::CompactionArchivePrune { slot, .. }
                 | TransactionIrStep::EntityRead { slot, .. }
                 | TransactionIrStep::DesktopPairingReplacement { slot, .. }
+                | TransactionIrStep::DesktopWaitRegistration { slot, .. }
                 | TransactionIrStep::DesktopTokenDetach { slot, .. }
                 | TransactionIrStep::DesktopPairingRedemption { slot, .. }
                 | TransactionIrStep::DeviceNodeWitness { slot, .. }
@@ -5997,6 +6003,7 @@ impl TransactionIr {
                             | TransactionIrStep::TenantUserSetRole { .. }
                             | TransactionIrStep::TenantUserRecordLogin { .. }
                             | TransactionIrStep::DesktopPairingReplacement { .. }
+                            | TransactionIrStep::DesktopWaitRegistration { .. }
                             | TransactionIrStep::DesktopTokenDetach { .. }
                             | TransactionIrStep::DesktopPairingRedemption { .. }
                             | TransactionIrStep::CredentialCreate { .. }
@@ -6539,6 +6546,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::TurnEventRecord { .. }
                 | TransactionIrStep::TurnAttemptClaim { .. }
                 | TransactionIrStep::TurnAttemptBind { .. }
+                | TransactionIrStep::DesktopWaitRegistration { .. }
                 | TransactionIrStep::TurnAttemptStart { .. }
                 | TransactionIrStep::TurnEventsList { .. }
                 | TransactionIrStep::TurnEventsPrune { .. }
@@ -6597,6 +6605,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::TenantUserAuthentication { .. }
                 | TransactionIrStep::TenantUserRecordLogin { .. }
                 | TransactionIrStep::DesktopPairingReplacement { .. }
+                | TransactionIrStep::DesktopWaitRegistration { .. }
                 | TransactionIrStep::DesktopTokenDetach { .. }
                 | TransactionIrStep::DesktopPairingRedemption { .. }
                 | TransactionIrStep::CredentialCreate { .. }
@@ -8696,6 +8705,11 @@ fn prepare_transaction_ir_mode(
             }
             TransactionIrStep::DesktopPairingReplacement { request, now_unix_ms, slot } => {
                 slots[*slot] = Some(Some(crate::desktop_pairing::replace(
+                    database, &mut transaction, request, *now_unix_ms,
+                )?));
+            }
+            TransactionIrStep::DesktopWaitRegistration { request, now_unix_ms, slot } => {
+                slots[*slot] = Some(Some(crate::desktop_wait_registration::register(
                     database, &mut transaction, request, *now_unix_ms,
                 )?));
             }

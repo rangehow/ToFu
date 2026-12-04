@@ -162,6 +162,286 @@
         })
     }
 
+    fn seed_desktop_wait_registration(
+        database: &mut AuthorityDatabase,
+    ) -> (Request, Request, String) {
+        use tofu_contracts::desktop_device_waits::{REGISTER, WAITS};
+        let mut call = |operation, value, command| {
+            execute(
+                database,
+                &request(operation, 11, value, Some(command)),
+                1_000,
+            )
+            .unwrap()
+        };
+        let conversation = "native-wait-conversation";
+        let device = "native-wait-desktop";
+        let hash = format!("{:x}", Sha256::digest(format!("id:{device}")));
+        let device_key = &hash[..32];
+        call(
+            "record.put",
+            json!({
+                "namespace":"desktop.node.v1","key":format!("11:{device}"),"expected_version":0,
+                "value":{"version":1,"owner":11,"nodeId":device,"state":"active"},
+            }),
+            "desktop-fixture-node",
+        );
+        call(
+            "conversation.create",
+            json!({
+                "conv_id":conversation,"user_id":11,"settings":{"desktopEnabled":true},
+            }),
+            "desktop-fixture-conversation",
+        );
+        let pair = call(
+            "turn.create_pair",
+            json!({
+                "conversation_id":conversation,"user_id":11,"command_id":"desktop-fixture-turn",
+                "input_projection":{"content":"Wait for the registered desktop"},
+                "dispatch_mode":"conversation_executor","dispatch_worker":true,
+                "config":{"model":"wait-model","desktopEnabled":true,"schedulerEnabled":true,"toolSchemas":[{}]},
+            }),
+            "desktop-fixture-turn",
+        );
+        let attempt = &pair["attempt"]["attemptId"];
+        let turn = &pair["turn"]["turnId"];
+        let task = &pair["attempt"]["taskId"];
+        let job = call(
+            "worker_job.claim_next",
+            json!({
+                "user_id":11,"worker_id":"desktop-wait-worker","task_kinds":["conversation-attempt"],
+                "now_ms":1_000,"lease_ms":60_000,
+            }),
+            "desktop-fixture-worker",
+        );
+        assert_eq!(job["taskId"], *task, "{job}");
+        let claim = json!({"worker_id":"desktop-wait-worker","fencing_token":job["fencingToken"]});
+        let start = request(
+            "turn.attempt.start",
+            11,
+            json!({
+                "user_id":11,"attempt_id":attempt,"task_id":task,"worker_claim":claim,
+            }),
+            Some("desktop-fixture-attempt"),
+        );
+        let put = request(
+            "record.put",
+            11,
+            json!({
+                "namespace":WAITS,"user_id":11,
+                REGISTER:{
+                    "conversationId":conversation,"turnId":turn,"attemptId":attempt,"workerClaim":claim,
+                    "device":{"selector":device,"agentId":device,"name":null,"key":device_key},
+                    "reason":"The current turn needs this desktop",
+                },
+            }),
+            Some("native-desktop-wait"),
+        );
+        (put, start, format!("11:{device_key}:{conversation}"))
+    }
+
+    fn desktop_wait_registration_rows(
+        database: &mut AuthorityDatabase,
+        pointer: &str,
+    ) -> (usize, Value) {
+        use tofu_contracts::desktop_device_waits::{PENDING, WAITS};
+        let waits = execute(
+            database,
+            &request(
+                "record.list",
+                11,
+                json!({"namespace":WAITS,"prefix":"11:"}),
+                None,
+            ),
+            2_100,
+        )
+        .unwrap();
+        let pending = execute(
+            database,
+            &request(
+                "record.get",
+                11,
+                json!({"namespace":PENDING,"key":pointer}),
+                None,
+            ),
+            2_100,
+        )
+        .unwrap();
+        let waits = waits.as_array().expect("native wait rows");
+        if let Some(wait) = waits.first() {
+            assert_eq!(wait["value"]["waitId"], pending["value"]["waitId"]);
+            assert_eq!(
+                wait["value"]["conversationId"],
+                pending["value"]["conversationId"]
+            );
+        } else {
+            assert!(
+                pending.is_null(),
+                "wait index remained without its record: {pending}"
+            );
+        }
+        (waits.len(), pending)
+    }
+
+    #[test]
+    fn desktop_wait_registration_requires_a_live_owned_attempt_and_replays() {
+        use tofu_contracts::desktop_device_waits::REGISTER;
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let (put, start, pointer) = seed_desktop_wait_registration(&mut database);
+        let pending = execute(&mut database, &put, 2_000).unwrap_err();
+        assert_eq!(pending.code(), "database_conflict");
+        assert_eq!(
+            execute(&mut database, &start, 2_000).unwrap()["status"],
+            "running"
+        );
+        let original: Value = serde_json::from_slice(&put.payload).unwrap();
+        for (field, value) in [
+            ("conversationId", json!("another-conversation")),
+            ("turnId", json!("another-turn")),
+            (
+                "workerClaim",
+                json!({"worker_id":"desktop-wait-worker","fencing_token":99}),
+            ),
+        ] {
+            let mut modified = original.clone();
+            modified[REGISTER][field] = value;
+            let rejected = execute(
+                &mut database,
+                &request("record.put", 11, modified, Some(field)),
+                2_010,
+            );
+            assert_eq!(rejected.unwrap_err().code(), "database_conflict");
+        }
+        for (owner, tenant, command) in [(12, 7, "other-owner"), (11, 8, "other-tenant")] {
+            let mut foreign = put.clone();
+            let mut payload = original.clone();
+            payload["user_id"] = json!(owner);
+            foreign.payload = serde_json::to_vec(&payload).unwrap();
+            foreign.owner_id = owner;
+            foreign.tenant_id = Some(tenant);
+            foreign.command_id = Some(command.to_owned());
+            assert_eq!(
+                execute(&mut database, &foreign, 2_020).unwrap_err().code(),
+                "database_conflict"
+            );
+        }
+        let request_desktop = |enabled, command| {
+            request(
+                "conversation.settings.update",
+                11,
+                json!({
+                    "conv_id":original[REGISTER]["conversationId"],"user_id":11,"updates":{"desktopEnabled":enabled},
+                }),
+                Some(command),
+            )
+        };
+        execute(
+            &mut database,
+            &request_desktop(false, "disable-native-desktop-wait"),
+            2_030,
+        )
+        .unwrap();
+        assert_eq!(
+            execute(&mut database, &put, 2_040).unwrap_err().code(),
+            "database_forbidden"
+        );
+        assert_eq!(
+            desktop_wait_registration_rows(&mut database, &pointer),
+            (0, Value::Null)
+        );
+        execute(
+            &mut database,
+            &request_desktop(true, "enable-native-desktop-wait"),
+            2_050,
+        )
+        .unwrap();
+
+        let accepted = execute(&mut database, &put, 2_100).unwrap();
+        assert_eq!(accepted["created"], true);
+        assert_eq!(
+            accepted["wait"]["wake"]["toolsConfig"],
+            json!({"model":"wait-model","schedulerEnabled":true})
+        );
+        assert_eq!(execute(&mut database, &put, 2_101).unwrap(), accepted);
+        let mut retry = put.clone();
+        retry.command_id = Some("different-call-same-device".into());
+        assert_eq!(
+            execute(&mut database, &retry, 2_102).unwrap(),
+            json!({"wait":accepted["wait"],"created":false})
+        );
+        let stopped = request(
+            "worker_job.request_cancel",
+            11,
+            json!({
+                "user_id":11,"task_id":accepted["wait"]["source"]["taskId"],
+                "now_ms":2_103,"reason":"test owner stop",
+            }),
+            Some("stop-native-wait-attempt"),
+        );
+        execute(&mut database, &stopped, 2_103).unwrap();
+        retry.command_id = Some("register-after-owner-stop".into());
+        assert_eq!(
+            execute(&mut database, &retry, 2_104).unwrap_err().code(),
+            "database_conflict"
+        );
+        assert_eq!(desktop_wait_registration_rows(&mut database, &pointer).0, 1);
+        drop(database);
+        let mut reopened = AuthorityDatabase::open(directory.path()).unwrap();
+        assert_eq!(desktop_wait_registration_rows(&mut reopened, &pointer).0, 1);
+        assert_eq!(execute(&mut reopened, &put, 2_200).unwrap(), accepted);
+    }
+
+    #[test]
+    fn desktop_wait_registration_wal_fault_recovers_both_record_and_pointer_or_neither() {
+        let baseline_vfs = prepared_vfs();
+        let mut baseline = simulated_database(baseline_vfs.clone());
+        let (put, start, _) = seed_desktop_wait_registration(&mut baseline);
+        execute(&mut baseline, &start, 2_000).unwrap();
+        baseline_vfs.arm_fault(None).unwrap();
+        assert_eq!(
+            execute(&mut baseline, &put, 2_100).unwrap()["created"],
+            true
+        );
+        let trace = baseline_vfs.trace().unwrap();
+        drop(baseline);
+
+        let mut failed_before_commit = false;
+        for (index, operation) in trace.iter().enumerate() {
+            if !matches!(
+                operation,
+                Operation::Write | Operation::SyncData | Operation::SyncAll
+            ) {
+                continue;
+            }
+            let vfs = prepared_vfs();
+            let mut database = simulated_database(vfs.clone());
+            let (put, start, pointer) = seed_desktop_wait_registration(&mut database);
+            execute(&mut database, &start, 2_000).unwrap();
+            vfs.arm_fault(Some(FaultRule {
+                operation_number: index as u64 + 1,
+                action: FaultAction::ErrorBefore(io::ErrorKind::Interrupted),
+            }))
+            .unwrap();
+            let result = execute(&mut database, &put, 2_100);
+            drop(database);
+            vfs.crash().unwrap();
+            vfs.arm_fault(None).unwrap();
+            let mut recovered =
+                AuthorityDatabase::open_with_vfs(std::path::Path::new("/data"), vfs).unwrap();
+            let (waits, _) = desktop_wait_registration_rows(&mut recovered, &pointer);
+            assert!(waits <= 1);
+            if result.is_ok() {
+                assert_eq!(waits, 1);
+            }
+            failed_before_commit |= result.is_err() && waits == 0;
+        }
+        assert!(
+            failed_before_commit,
+            "fault campaign must exercise a failed commit"
+        );
+    }
+
     #[test]
     fn turn_cleanup_is_bounded_owner_scoped_receipted_and_reference_safe() {
         let directory = tempfile::tempdir().unwrap();

@@ -110,13 +110,15 @@ fn read_material(
 }
 
 // The legacy stream compatibility reason defaults to "stop" when a finish
-// event is missing. A phase message was retained only from the native
-// Responses terminal output, which separately supplies "length" if incomplete.
+// event is missing. Phase messages came from native terminal output, which
+// separately reports incomplete generation. The writer kept passive reasoning
+// before the phase messages without a replay marker for this sequence.
 fn confirmed_final_answer(message: &Value) -> Option<&str> {
     let text = message["content"].as_str()?;
-    let [final_answer] = message["_responses_items"].as_array()?.as_slice() else {
+    let (final_answer, leading) = message["_responses_items"].as_array()?.split_last()?;
+    if leading.iter().any(|item| item["type"] != "reasoning") {
         return None;
-    };
+    }
     let [content] = final_answer["content"].as_array()?.as_slice() else {
         return None;
     };
@@ -344,6 +346,35 @@ mod tests {
     }
 
     #[test]
+    fn retained_reasoning_does_not_authorize_effects_or_ambiguous_answers() {
+        let reasoning = json!({"type":"reasoning","id":"rs_fixture","summary":[]});
+        let answer = json!({"type":"message","role":"assistant","phase":"final_answer",
+                           "content":[{"type":"output_text","text":"draft"}]});
+        let check = |items: Vec<Value>| {
+            let message = json!({"role":"assistant","content":"draft","_responses_items":items});
+            confirmed_final_answer(&message).is_some()
+        };
+        assert!(check(vec![answer.clone()]));
+        assert!(check(vec![reasoning.clone(), answer.clone()]));
+        assert!(!check(vec![reasoning.clone()]));
+        assert!(!check(vec![answer.clone(), reasoning.clone()]));
+        assert!(!check(vec![answer.clone(), answer.clone()]));
+        for kind in [
+            "function_call",
+            "custom_tool_call",
+            "web_search_call",
+            "program_output",
+            "compaction",
+            "tofu_replay_order",
+        ] {
+            assert!(!check(vec![json!({"type":kind}), answer.clone()]));
+        }
+        let mut mismatched = answer;
+        mismatched["content"][0]["text"] = json!("different draft");
+        assert!(!check(vec![reasoning, mismatched]));
+    }
+
+    #[test]
     fn restores_accounted_manuscript_and_rejects_tampered_or_inapplicable_evidence() {
         let workspace = normalize_workspace("Evidence", "en", &json!({}), 7).unwrap();
         let basis = json!({"hypothesis":workspace["hypothesis"],"protocol":workspace["protocol"]});
@@ -365,8 +396,11 @@ mod tests {
         let content =
             json!({"summary":"A recovered draft","manuscript":{"title":"Draft"}}).to_string();
         let response = json!({"finish":"stop","message":{"role":"assistant","content":content,
-            "_responses_items":[{"type":"message","role":"assistant","phase":"final_answer",
-                "content":[{"type":"output_text","text":content}]}]}});
+        "_responses_items":[
+            {"type":"reasoning","id":"rs_fixture","encrypted_content":"opaque","summary":[]},
+            {"type":"message","role":"assistant","phase":"final_answer",
+             "content":[{"type":"output_text","text":content}]}
+        ]}});
         assert!(confirmed_final_answer(&json!({"role":"assistant","content":content})).is_none());
         let (mut response_header, mut response_parts) = material(&binding, "response", &response);
         let call_id = "0123456789abcdef0123456789abcdef";
@@ -418,6 +452,7 @@ mod tests {
         assert_eq!(proposed["workspace"]["manuscript"]["title"], "Draft");
         assert_eq!(proposed["usage_snapshot"]["agent_tokens"], 47);
         assert_eq!(proposed["tool_receipts"], json!([]));
+        assert!(!proposed.to_string().contains("rs_fixture"));
 
         assert!(matches!(
             verify(12, &workspace, &response_parts),

@@ -72,7 +72,11 @@ pub(super) fn seed_other(seed: impl Fn(&str, Value, &str) -> Value) {
     );
 }
 
-pub(super) fn multipart(server: &RunningServer, path: &str, files: &[(&str, &str, &[u8])]) -> String {
+pub(super) fn multipart(
+    server: &RunningServer,
+    path: &str,
+    files: &[(&str, &str, &[u8])],
+) -> String {
     multipart_with_token(server, path, files, None)
 }
 
@@ -260,6 +264,70 @@ fn verify_batch(root: PathBuf, connection: Value, other_connection: Value) {
     assert_ne!(separate["data"]["indexed"][0]["id"], id);
     assert_eq!(separate["data"]["indexed"][0]["duplicate"], false);
 
+    let search = |address, token, query| {
+        request_with_body(
+            address,
+            "POST",
+            "/api/v4/knowledge/search",
+            token,
+            &json!({"query": query, "limit": 4}).to_string(),
+        )
+    };
+    let assert_evidence = |response: String, document_id: &str, excerpt: &str| {
+        let response = json_response(&response, 200);
+        assert_eq!(response["data"]["count"], 1, "{response}");
+        let result = &response["data"]["results"][0];
+        assert!(result["evidence_id"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{document_id}:")));
+        assert!(
+            result["excerpt"].as_str().unwrap().contains(excerpt),
+            "{result}"
+        );
+    };
+    let other_id = separate["data"]["indexed"][0]["id"].as_str().unwrap();
+    assert_evidence(search(server.address, None, "red panda"), id, "red panda");
+    assert_evidence(
+        search(other.address, Some(OTHER_KEY), "red panda"),
+        other_id,
+        "red panda",
+    );
+    assert_evidence(
+        search(server.address, None, "retain its link"),
+        attached,
+        "retain its link",
+    );
+    assert_eq!(
+        json_response(
+            &search(other.address, Some(OTHER_KEY), "retain its link"),
+            200
+        )["data"]["count"],
+        0
+    );
+
+    upload(
+        COMPOSER,
+        &[(
+            "file",
+            "private-preview.txt",
+            b"Unpublished marmot reference.",
+        )],
+        200,
+    );
+    assert_eq!(
+        json_response(&search(server.address, None, "marmot"), 200)["data"]["count"],
+        0
+    );
+    json_response(
+        &request(server.address, "DELETE", &format!("{LIBRARY}/{attached}")),
+        200,
+    );
+    assert_eq!(
+        json_response(&search(server.address, None, "retain its link"), 200)["data"]["count"],
+        0
+    );
+
     let private = start_server_at_connection(
         scratch(&format!("{}-private", server.address.port())),
         connection,
@@ -278,6 +346,7 @@ fn verify_batch(root: PathBuf, connection: Value, other_connection: Value) {
     );
     assert!(refused.starts_with("HTTP/1.1 401 "), "{refused}");
     assert!(get(private.address, url).starts_with("HTTP/1.1 401 "));
+    json_response(&search(private.address, None, "red panda"), 401);
     let original = sources.join(format!("{id}.source"));
     let outside = root.join("outside-source");
     std::fs::rename(original.clone(), &outside).unwrap();

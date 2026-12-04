@@ -288,7 +288,7 @@ mod tests {
     use rusqlite::Connection;
 
     #[test]
-    fn initializes_v71_and_migrates_from_v70() {
+    fn initializes_current_schema_and_migrates_from_v70() {
         let connection = Connection::open_in_memory().unwrap();
         let session = Session::new(&connection, "test", None, true);
         initialize_schema(&session).unwrap();
@@ -297,8 +297,10 @@ mod tests {
             .unwrap()
             .unwrap()
             .text("meta_value");
-        assert_eq!(version, "71");
+        let current_version = contract().version.to_string();
+        assert_eq!(version, current_version);
         assert!(table_exists(&session, "swarm_run_lifecycle").unwrap());
+        assert!(column_exists(&session, "orchestration_runs", "resident_role_cursor").unwrap());
         for index in [
             "idx_swarm_lifecycle_key",
             "idx_swarm_sessions_run",
@@ -312,8 +314,11 @@ mod tests {
             .iter()
             .any(|s| deferred_index_name(s) == "idx_storage_command_receipts_v2_committed"));
 
-        // Simulate a v70 database lacking swarm_run_lifecycle and its indexes.
+        // Simulate v70 without the lifecycle tables, indexes, or resident role cursor.
         session.execute("DROP TABLE swarm_run_lifecycle", &[]).unwrap();
+        session
+            .execute("ALTER TABLE orchestration_runs DROP COLUMN resident_role_cursor", &[])
+            .unwrap();
         for index in ["idx_swarm_sessions_run", "idx_swarm_mailbox_run", "idx_swarm_mailbox_disposed_key"] {
             session.execute(&format!("DROP INDEX {index}"), &[]).unwrap();
         }
@@ -326,8 +331,9 @@ mod tests {
             .unwrap()
             .unwrap()
             .text("meta_value");
-        assert_eq!(upgraded, "71");
+        assert_eq!(upgraded, current_version);
         assert!(table_exists(&session, "swarm_run_lifecycle").unwrap());
+        assert!(column_exists(&session, "orchestration_runs", "resident_role_cursor").unwrap());
         assert!(session.index_exists("idx_swarm_lifecycle_key").unwrap());
         assert!(session.index_exists("idx_swarm_mailbox_disposed_key").unwrap());
     }

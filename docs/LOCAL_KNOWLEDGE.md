@@ -208,6 +208,14 @@ Upload, reindex, and delete return bounded metadata projections only; parsed
 body text is always read back through the bounded content endpoint. Composer
 attachment previews fetch it on demand instead of holding client-side copies.
 
+Native batch upload accepts the multipart fields `file` and `files` within
+the existing 32 MiB request limit. The response includes a metadata-only
+success or error for each file and the current library view. Repeated
+source bytes reuse the owner's existing index and original. Uploading an
+existing draft publishes it in the library. A previously submitted
+attachment becomes shared so its conversation keeps access. The original
+can be downloaded through the returned owner-scoped `sourceUrl`.
+
 Native reindex reopens the original within the selected user's source
 directory and checks the saved byte length and SHA-256 before parsing. The
 text, CSV, TSV, RTF and DOCX parsers rebuild the chunks and search terms locally.

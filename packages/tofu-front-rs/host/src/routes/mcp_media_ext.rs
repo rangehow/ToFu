@@ -10,7 +10,6 @@
 //! - `POST` `/api/v4/desktop/build`
 
 use crate::auth::AuthContext;
-use crate::routes::multipart::parse_multipart;
 use crate::routes::{
     is_split_execution, parse_json_body, percent_decode_segment, require_owner_id, v4_bad_request,
     v4_json_response, v4_not_found, v4_unauthorized, NativeRoutes,
@@ -252,32 +251,9 @@ pub(crate) async fn handle(
             }
             None
         }
-        McpMediaExtRoute::KnowledgeUpload => {
-            let parts = match parse_multipart(headers, body) {
-                Ok(p) => p,
-                Err(_) => {
-                    return Some(v4_bad_request(
-                        method,
-                        "No files provided",
-                        path,
-                        request_id,
-                    ))
-                }
-            };
-            let has_file = parts.iter().any(|p| {
-                matches!(p.name.as_str(), "files" | "file")
-                    && p.filename.as_deref().is_some_and(|f| !f.trim().is_empty())
-            });
-            if !has_file {
-                return Some(v4_bad_request(
-                    method,
-                    "No files provided",
-                    path,
-                    request_id,
-                ));
-            }
-            None
-        }
+        McpMediaExtRoute::KnowledgeUpload => Some(
+            super::knowledge_batch_upload::upload(routes, owner, method, path, headers, body, request_id).await,
+        ),
         McpMediaExtRoute::KnowledgeReindex(doc_id) => Some(
             super::knowledge_reindex::reindex(routes, owner, &doc_id, method, path, headers, request_id).await,
         ),

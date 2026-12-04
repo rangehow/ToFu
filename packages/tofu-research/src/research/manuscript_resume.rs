@@ -109,6 +109,25 @@ fn read_material(
     Ok(material)
 }
 
+// The legacy stream compatibility reason defaults to "stop" when a finish
+// event is missing. A phase message was retained only from the native
+// Responses terminal output, which separately supplies "length" if incomplete.
+fn confirmed_final_answer(message: &Value) -> Option<&str> {
+    let text = message["content"].as_str()?;
+    let [final_answer] = message["_responses_items"].as_array()?.as_slice() else {
+        return None;
+    };
+    let [content] = final_answer["content"].as_array()?.as_slice() else {
+        return None;
+    };
+    (final_answer["type"] == "message"
+        && final_answer["role"] == "assistant"
+        && final_answer["phase"] == "final_answer"
+        && content["type"] == "output_text"
+        && content["text"] == text)
+        .then_some(text)
+}
+
 /// Return the updated workspace and the original accounted result for a
 /// first-call manuscript whose provider returned a final JSON object.
 pub fn prepare_manuscript_settlement(
@@ -235,7 +254,7 @@ pub fn prepare_manuscript_settlement(
     {
         return Err(Unsupported);
     }
-    let text = message["content"].as_str().ok_or(Unsupported)?;
+    let text = confirmed_final_answer(message).ok_or(Unsupported)?;
     let proposal = decode_strict_json(
         text,
         StrictJsonOptions {
@@ -343,8 +362,12 @@ mod tests {
                              "messages":[{"role":"user","content":"Write"}], "tools":[]});
         let (mut request_header, request_parts) = material(&binding, "request", &request);
         request_header["value"]["action_definition"] = definition;
-        let response = json!({"finish":"stop","message":{"role":"assistant",
-            "content":json!({"summary":"A recovered draft","manuscript":{"title":"Draft"}}).to_string()}});
+        let content =
+            json!({"summary":"A recovered draft","manuscript":{"title":"Draft"}}).to_string();
+        let response = json!({"finish":"stop","message":{"role":"assistant","content":content,
+            "_responses_items":[{"type":"message","role":"assistant","phase":"final_answer",
+                "content":[{"type":"output_text","text":content}]}]}});
+        assert!(confirmed_final_answer(&json!({"role":"assistant","content":content})).is_none());
         let (mut response_header, mut response_parts) = material(&binding, "response", &response);
         let call_id = "0123456789abcdef0123456789abcdef";
         response_header["value"]["admission_id"] = json!(call_id);

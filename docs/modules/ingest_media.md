@@ -124,9 +124,9 @@ artifacts with identical content can be acknowledged again. An artifact
 conflict or stale record version rolls back the entire transaction.
 
 On NativeDB, action resume can settle a manuscript when the original executor
-is proven dead on its recorded host, the first provider response is final and
-contains no tool calls, and the original request, usage and workspace revision
-are verified. The workspace update and normal action terminal result share one
+is proven dead on its recorded host, the first response carries a matching
+native Responses final-answer item with no tool calls, and the original
+request, usage and workspace revision are verified. The workspace update and normal action terminal result share one
 transaction. The original accounting is retained without a further model call.
 Actions with unfinished model calls, tool effects, later rounds or a different
 storage authority remain outside this recovery path.

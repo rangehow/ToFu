@@ -385,8 +385,11 @@ mod tests {
         });
         let request = json!({"action_definition":definition,"max_output":100,
             "messages":[{"role":"user","content":"Write"}],"tools":[]});
-        let response = json!({"finish":"stop","message":{"role":"assistant",
-            "content":json!({"summary":"Acknowledged draft","manuscript":{"title":"Draft"}}).to_string()}});
+        let content =
+            json!({"summary":"Acknowledged draft","manuscript":{"title":"Draft"}}).to_string();
+        let response = json!({"finish":"stop","message":{"role":"assistant","content":content,
+            "_responses_items":[{"type":"message","role":"assistant","phase":"final_answer",
+                "content":[{"type":"output_text","text":content}]}]}});
         let request_id = canonical_digest(&request);
         let response_id = canonical_digest(&response);
         let call_id = "0123456789abcdef0123456789abcdef";

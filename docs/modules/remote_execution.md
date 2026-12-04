@@ -184,7 +184,10 @@ keeps a durable node registry in its selected storage authority
   credential and its binding, activate it, reset the device policy, revoke the
   old credential, and remove its binding. SQLite fresh confirmation checks the
   pending record version and credential before committing the active node and
-  its reset device policy in the same transaction.
+  its reset device policy in the same transaction. When the Home observes the
+  exact predecessor credential online, it can also confirm a new node ID and
+  retain both nodes. This confirmation clears the relation from the new node
+  and preserves the live predecessor's credential and device policy.
 - **Credentials are bound to one node.** The poll gate (`routes/desktop.py`
   `_node_admission`) admits only an active record bound to the presented
   credential. Another node ID presenting it (a copied config) is refused with
@@ -815,14 +818,12 @@ Decision:
   and activation of a different same-ID incarnation commit the registry transition
   and policy cleanup together. Even empty cleanup
   advances the revision and ends the previous ceiling acknowledgement window.
-  An explicitly paired new ID can still take policy from its exact offline
-  predecessor: old-row retirement and transfer to the witnessed active target
-  are atomic, in a separate commit after new-ID confirmation. A reused
-  predecessor ID fails the durable witness; a predecessor observed online is
-  skipped. Presence is not part of the durable transaction. Older pending
-  records without a predecessor credential binding cannot transfer.
-  Conflicts return HTTP 409; reread before retrying. Credential revocation and
-  bridge disconnection are separate effects, not transaction rollback claims.
+  Same-ID replacement commits credential revocation and binding cleanup with
+  the node transition. Bridge disconnection is a runtime effect. A new ID with
+  an observed live predecessor can be confirmed while both keep their own
+  credentials and policy. Offline predecessor transfer additionally requires
+  the exact source credential and a safe offline witness before retiring the
+  source and moving policy. Conflicts return HTTP 409.
   Successful transitions invalidate Home policy and reconcile with execution.
   `GET /api/v4/desktop/nodes` reports `tiers` as the effective intersection.
   SQL serializes on record locks; TofuDB checks witnesses in the entity

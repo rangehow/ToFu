@@ -4603,6 +4603,29 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
     assert_eq!(policy["value"]["ceilings"]["other-node"], ceiling);
     assert_eq!(policy["value"]["defaults"]["computer"], "other-node");
     assert!(policy["value"]["defaults"]["server"].is_null());
+    let twin_code = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
+    let twin = app.request_with_auth("POST", "/api/desktop/pair", "", Some(json!({
+        "code":twin_code["data"]["code"], "node_id":"pairing-twin",
+        "previous_node_id":"pairing-fixture-node", "kind":"server",
+    })), &[201]);
+    let twin_token = twin["data"]["token"].as_str().unwrap();
+    let poll_twin = |expected: u16| {
+        app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {twin_token}"), Some(json!({
+            "agent":{"agent_id":"pairing-twin","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
+        })), &[expected])
+    };
+    assert_eq!(poll_twin(200)["node"]["fingerprint"], twin["data"]["fingerprint"]);
+    let unobserving_ingress = ComposedHttp::start(&root, &storage);
+    unobserving_ingress.request("POST", "/api/v4/desktop/nodes/pairing-twin/confirm", owner, Some(json!({})), 404);
+    drop(unobserving_ingress);
+    assert_eq!(poll_twin(200)["node"]["fingerprint"], twin["data"]["fingerprint"]);
+    let confirmed = app.request("POST", "/api/v4/desktop/nodes/pairing-twin/confirm", owner, Some(json!({})), 200);
+    assert_eq!(confirmed["data"]["state"], "active");
+    assert_eq!(confirmed["data"]["revoked_credentials"], json!([]));
+    assert!(poll_twin(200).get("node").is_none());
+    assert!(poll_node(&app, replacement_token, 200).get("node").is_none());
+    assert_eq!(read(binding(new_id))["value"]["nodeId"], "pairing-fixture-node");
+
     let fresh = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
     for _ in 0..10 {
         redeem(&app, "invalid-link", &[409]);

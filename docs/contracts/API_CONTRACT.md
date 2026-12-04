@@ -9,6 +9,12 @@
 
 ## 0. API v4 release boundary
 
+The licensing status, device, export ledger and certificate operations under
+`/api/v4/licensing` require an authenticated owner. The issuer operations
+under `/api/v4/licensing/admin` require the `admin` scope before entering
+the Rust licensing handlers. The OpenAPI operation records in
+`contracts/api_v1.yaml` supply this policy to the front host.
+
 `TurnProjection.usageComplete` is optional. Explicit `false` means reported
 usage is a paid lower bound and an earlier request remains unreceipted; absence
 does not certify completeness. Continue, checkpoint resume and guidance restore

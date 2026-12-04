@@ -4,6 +4,7 @@
 //! `human_gate_runtime.py`, `human_gate_request_identity.py`).
 
 use std::fmt::Write as _;
+use std::time::Instant;
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -12,12 +13,14 @@ use crate::events::{
     event_preview, human_gate_notify_event, human_gate_request_event, human_gate_resolved_event,
     trace_activity_snapshot,
 };
+use crate::graph::GraphNavigator;
 use crate::journal::fingerprint;
-use crate::lifecycle::outcome_from_result;
+use crate::lifecycle::{classify_terminal_outcome, outcome_from_result};
 use crate::runtime_state::{append_role_context, subflow_deliverable};
 use crate::specs::{
     resolve_node_runtime_param, DEFAULT_HUMAN_APPROVAL_TIMEOUT, MAX_SUBFLOW_DEPTH, VERIFIER_ROLES,
 };
+use crate::validation::prepare_definition;
 
 fn py_round_1(v: f64) -> f64 {
     if !v.is_finite() {
@@ -477,6 +480,98 @@ pub fn execution_finish_plan(
     json!({
         "flow_complete_event": flow_complete_event,
         "result_base": result_base,
+    })
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ControlFlowRunError {
+    InvalidDefinition(Value),
+    RequiresResidentExecutor,
+}
+
+/// Canonical definition, terminal result, and lifecycle events from a linear
+/// control graph. A durable caller opens its journal with this definition and
+/// the original input before publishing the lifecycle events.
+#[derive(Debug)]
+pub struct ControlFlowRun {
+    pub definition: Value,
+    pub inspection: Value,
+    pub result: Value,
+    pub events: [Value; 2],
+}
+
+/// Execute a graph with one explicit start and stop and optional barriers
+/// between them. The entire graph must be consumed before reporting success.
+pub fn execute_control_flow(
+    definition: &Value,
+    input: &str,
+) -> Result<ControlFlowRun, ControlFlowRunError> {
+    use ControlFlowRunError::RequiresResidentExecutor;
+
+    let (canonical, inspection) = prepare_definition(definition, false);
+    let Some(definition) = canonical else {
+        return Err(ControlFlowRunError::InvalidDefinition(inspection));
+    };
+    let nodes = definition["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|node| Some((node["id"].as_str()?.to_owned(), node.clone())))
+        .collect();
+    let edges = definition["edges"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let graph = GraphNavigator::from_edges(nodes, edges);
+    let start_id = graph.find_start().map_err(|_| RequiresResidentExecutor)?;
+    let started = Instant::now();
+    let start = execution_start_plan(&definition, &graph.nodes, &start_id, input);
+    let mut node_id = start_id.as_str();
+    let mut visited = 0;
+    loop {
+        let step = walk_step(
+            &graph.nodes,
+            &graph.fwd,
+            Some(node_id),
+            None,
+            visited,
+            graph.nodes.len(),
+        )
+        .map_err(|_| RequiresResidentExecutor)?;
+        visited += 1;
+        let successors = graph.fwd[node_id].as_array().map_or(0, Vec::len);
+        match (step["type"].as_str(), step["kind"].as_str(), successors) {
+            (Some("control"), Some("start"), 1) if visited == 1 => {}
+            (Some("control"), Some("barrier"), 1) if visited > 1 => {}
+            (Some("control"), Some("stop"), 0) if visited == graph.nodes.len() => break,
+            _ => return Err(RequiresResidentExecutor),
+        }
+        node_id = step["next"]
+            .as_str()
+            .and_then(|next| graph.nodes.get(next))
+            .and_then(|node| node["id"].as_str())
+            .ok_or(RequiresResidentExecutor)?;
+    }
+
+    let outcome = classify_terminal_outcome("completed", "", "", "", None, &[], &[]);
+    let finish = execution_finish_plan(
+        &outcome.as_dict(),
+        0,
+        started.elapsed().as_secs_f64(),
+        start["context"].as_str().unwrap_or_default(),
+        &Value::Null,
+    );
+    let mut result = finish["result_base"].clone();
+    for field in ["transcript", "trace", "loop_exits", "artifacts"] {
+        result[field] = json!([]);
+    }
+    Ok(ControlFlowRun {
+        definition,
+        inspection,
+        result,
+        events: [
+            start["flow_start_event"].clone(),
+            finish["flow_complete_event"].clone(),
+        ],
     })
 }
 

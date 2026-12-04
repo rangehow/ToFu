@@ -12,6 +12,17 @@ tests offline, so a clean runner can use the same locked inputs as a local run.
 Use the owning manifest for focused checks. The deployment and production
 restart checks have separate evidence.
 
+`make test-frontend` builds the Rust note registry, checks the browser's
+published API calls against the generated HTTP operation index, and runs the
+Node and Vitest suites plus the Vite production build. The standalone HTTP
+integration tests exercise the composed server, including its authentication
+and request gates. `make contracts-check` checks that `contracts/api_v1.yaml`
+reproduces the Rust HTTP types and endpoint index.
+
+`make test-mcp` runs the Rust bridge against recorded MCP responses over
+stdio. The Node fixture supplies deterministic replies, delays and process
+exits. Rust tests assert tool results, catalog rows and deadline behavior.
+
 The standalone engine lifecycle job covers resident Stop and signal-driven
 drain, a killed worker recovering against a reopened storage authority, and
 checkpoint presentation across resume. The front-host workspace exercises

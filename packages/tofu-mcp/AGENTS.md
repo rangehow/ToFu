@@ -54,15 +54,12 @@ cutover status and verification evidence.
 Build with a `CARGO_TARGET_DIR` on local disk (`$TMPDIR`). Run the commands
 under `nice -n 19 ionice -c3` while the host is loaded.
 
-1. Run `cargo test`, `cargo clippy --all-targets -- -D warnings` and
-   `cargo fmt --check`. `tests/recorded_session.rs` needs `python3`, or set
-   `REPLAY_PYTHON`.
-2. Run the Python contract suites, one file per process on a loaded host:
-   `TOFU_MCP_HOST_BIN=<target>/release/tofu-mcp-host PYTHONPATH=<repo> <repo>/.venv/bin/python3 -m pytest -q tests/mcp_protocol/test_rust_<area>_parity.py`,
-   then `tests/mcp_protocol/test_rust_coverage_map.py`: every surviving oracle
-   file in `tests/mcp_protocol` must be named in some suite's `COVERS` and
-   every retired Python-bridge oracle file in `RETIRED_COVERS`. Without the
-   variable, the suites build the binary with Cargo.
-3. If the Rust host's recorded-session outcomes change on purpose, regenerate
-   the golden file with
-   `TOFU_MCP_HOST_BIN=<target>/release/tofu-mcp-host .venv/bin/python3 packages/tofu-mcp/scripts/gen_session_golden.py`.
+Run `make test-mcp` from the repository root or `cargo test --locked --offline`
+from this crate. The integration suite launches
+`tests/fixtures/mcp_sessions/replay_server.mjs` with Node and talks to it
+through the production Rust stdio client. The recorded session checks the
+committed golden results and catalog. The deadline tests check handshake and
+call budgets against separate recorded delays.
+
+Use `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`
+for additional local checks.

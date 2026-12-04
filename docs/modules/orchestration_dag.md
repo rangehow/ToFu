@@ -40,6 +40,14 @@ the run APIs. Gating, fencing, and translation policy:
 
 ## Application boundary
 
+`packages/tofu-orchestration/src/engine_runtime.rs` executes validated linear
+control graphs with an explicit start, optional barriers, and an explicit stop.
+It uses the existing graph walk, input/seed selection and lifecycle events.
+The caller can initialize the existing execution journal from the canonical
+definition and original input before publishing those events. Other topologies
+and effectful nodes require the resident graph executor. The HTTP starts still
+require resident scheduling, with an atomic publication boundary for durable runs.
+
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 
 Use-case routes live in `orchestration_{definition,authoring,runtime,task,

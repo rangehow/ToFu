@@ -22,7 +22,7 @@ RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 ENGINE_MANIFEST = packages/tofu-core-rs/Cargo.toml
 NATIVE_STORAGE_MANIFEST = packages/tofu-db/Cargo.toml
 
-.PHONY: help test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-frontend test-all test-coverage lint clippy fmt healthcheck stop ci smoke
+.PHONY: help test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-frontend test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -33,7 +33,7 @@ test: ## Run the root Cargo workspace tests
 
 test-full: test test-native ## Run the root workspace and standalone runtime suites
 
-test-native: test-api test-execution-host test-engine test-storage test-project ## Run the standalone runtime suites
+test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-channel-stdio test-mcp ## Run the standalone runtime suites
 
 test-unit: test ## Run the root workspace tests
 
@@ -62,6 +62,15 @@ test-sql-authority: ## Run the SQL authority suite
 test-project: ## Run native Git workspace and publication tests
 	$(RUST_TEST) --manifest-path packages/tofu-project/Cargo.toml
 
+test-contracts: ## Verify generated HTTP and event wire contracts
+	$(RUST_TEST) --manifest-path packages/tofu-contracts/Cargo.toml
+
+test-channel-stdio: ## Exercise native stdio peer, link and adapter behavior
+	$(RUST_TEST) --manifest-path packages/tofu-channel-stdio/Cargo.toml
+
+test-mcp: ## Verify the native MCP client and recorded stdio sessions
+	$(RUST_TEST) --manifest-path packages/tofu-mcp/Cargo.toml
+
 test-chaos: test-engine-recovery test-storage-recovery ## Exercise real engine and storage process recovery
 
 test-engine-recovery: ## Exercise the resident engine and its recovery contracts
@@ -77,8 +86,16 @@ test-e2e: test-api test-chaos ## Run HTTP and process-recovery integration suite
 test-all: test-full ## Run the root workspace and standalone runtime suites
 test-coverage: test-full ## Run the Rust suites (coverage is external)
 
-test-frontend: ## Build and validate the Vite frontend
-	node scripts/build_frontend.mjs
+test-frontend: ## Build and test the browser against the Rust contracts
+	$(CARGO) build --locked --offline --manifest-path packages/tofu-tasks-runtime/Cargo.toml --bin tofu-tasks-runtime-cli
+	npm run check:frontend
+	npm run test:unit
+
+contracts: ## Generate Rust HTTP types and the endpoint index
+	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- contracts
+
+contracts-check: ## Check generated HTTP contract artifacts
+	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- contracts --check
 
 lint: fmt ## Formatting gate
 

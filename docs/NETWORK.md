@@ -46,10 +46,14 @@ direct hosts, and resolves eligible proxy credentials through the vault port.
 An explicit request proxy pins the route. Otherwise local hosts and configured
 bypasses go direct, and the origin's allowed proxy pool and environment routes
 feed the shared health ranker. A missing or unreadable settings file fails the
-policy read. The resident still needs to compose probe admission, connection
-reports and the verified machine-egress listener around these specifications.
-The evaluator uses no network I/O and runs under
-`cargo test --locked --offline --manifest-path packages/tofu-core-lib/Cargo.toml --test network_route_policy`.
+policy read. `tofu_core_lib::network_auth::route_health` owns the native
+probe claims, healthy route ranking, backoff, and per-origin observations.
+A cold managed plan yields probe work and an empty attempt list until a route
+responds. A superseded probe cannot replace a newer request result or survive
+a topology change. The resident must run and report these probes through the
+shared request transport and supply the verified machine-egress listener.
+The evaluator and health table use no network I/O. Run their tests with
+`cargo test --locked --offline --manifest-path packages/tofu-core-lib/Cargo.toml --test network_route_policy --test network_route_health`.
 
 Problem: only known subscription endpoints received route selection and
 connection failover, while generic and async requests could repeatedly select

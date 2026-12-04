@@ -1,6 +1,6 @@
 //! Native Rust handlers for API v4 channel reads and thread configuration
 //! mutations (mirrors `routes/api_v1/channels.py` + `lib/channels/*`):
-//! - `GET` / `HEAD` / `PUT` `/api/v4/channels/github`
+//! - `GET` / `HEAD` `/api/v4/channels/github`
 //! - `GET` / `HEAD` `/api/v4/channels/{wecom,qq,wechat}` (falls through to
 //!   Python when WeChat has a pending `login.state == "waiting"` QR payload)
 //! - `GET` / `HEAD` `/api/v4/channels/{dx,github,wecom,qq,wechat}/threads`
@@ -16,6 +16,7 @@
 //! - `PUT /api/v4/channels/{wecom,qq,wechat}` (live QQ/WeChat
 //!   network probes, encrypted vault writes, and supervisor session notifications).
 //! - `GET /api/v4/channels/outbox/{id}/attachments/{idx}`.
+//! GitHub Settings updates use the authenticated resident execution port.
 
 use crate::auth::AuthContext;
 use crate::routes::router::global_router_conversation_id;
@@ -2768,16 +2769,7 @@ async fn handle_github_account_update(
                     request_id,
                 ));
             }
-            let cfg = routes.config_dir();
-            let entry_clone = entry.clone();
-            let tok_opt = tokio::task::spawn_blocking(move || {
-                crate::routes::fernet::vault_get_entry(&cfg, &entry_clone)
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten();
-            let Some(t) = tok_opt.filter(|s| !s.is_empty()) else {
+            let Some(t) = read_github_credential(routes, &entry).await else {
                 return Some(channel_error(
                     method,
                     "credential_missing",
@@ -2803,23 +2795,67 @@ async fn handle_github_account_update(
     }
 
     let current_cred = account.get("credential").and_then(Value::as_object);
-    let native = routes.task_execution().cloned();
-    let changed_base = native.is_some() && api_base != previous_api_base;
-    if changed_base && cred_update.is_none() {
-        if enabled_opt == Some(true) {
-            return Some(channel_error(
+    let current_name = current_cred
+        .and_then(|credential| credential.get("name"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty());
+    if let Some(execution) = routes.task_execution().cloned() {
+        let changed_base = api_base != previous_api_base;
+        if changed_base && cred_update.is_none() {
+            if enabled_opt == Some(true) {
+                return Some(channel_error(
+                    method,
+                    "credential_missing",
+                    "Select a credential for the new GitHub API URL",
+                    path,
+                    request_id,
+                ));
+            }
+            // A stored token was verified for the previous API URL.
+            cred_update = Some(None);
+        }
+        if token.is_none() && enabled_opt == Some(true) {
+            if let Some(name) = current_name {
+                token = read_github_credential(routes, name).await;
+            }
+            if token.is_none() {
+                return Some(channel_error(
+                    method,
+                    "credential_missing",
+                    "Add a GitHub token before enabling the account",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        if enabled_opt.is_none() && !changed_base && cred_update.is_none() {
+            let view = render_github_account_view(routes, owner_id, &account).await;
+            return Some(v4_json_response(method, StatusCode::OK, &view, request_id));
+        }
+        return Some(
+            commit_github_account_update(
+                routes,
                 method,
-                "credential_missing",
-                "Select a credential for the new GitHub API URL",
                 path,
                 request_id,
-            ));
-        }
-        // A stored token was verified for the previous API URL.
-        cred_update = Some(None);
+                owner_id,
+                &key,
+                account_version,
+                account,
+                enabled_opt,
+                changed_base,
+                parsed.contains_key("token"),
+                api_base,
+                cred_update,
+                token,
+                execution,
+            )
+            .await,
+        );
     }
+
     if token.is_none()
-        && (enabled_opt == Some(true) || (native.is_none() && parsed.contains_key("apiBaseUrl")))
+        && (enabled_opt == Some(true) || parsed.contains_key("apiBaseUrl"))
         && cred_update.is_none()
     {
         if let Some(cur_name) = current_cred
@@ -2847,33 +2883,6 @@ async fn handle_github_account_update(
                 request_id,
             ));
         }
-    }
-
-    if let Some(execution) = native {
-        if enabled_opt.is_none() && !changed_base && cred_update.is_none() {
-            let view = render_github_account_view(routes, owner_id, &account).await;
-            return Some(v4_json_response(method, StatusCode::OK, &view, request_id));
-        }
-        return Some(
-            commit_github_account_update(
-                routes,
-                method,
-                path,
-                request_id,
-                owner_id,
-                &key,
-                account_version,
-                account,
-                enabled_opt,
-                changed_base,
-                parsed.contains_key("token"),
-                api_base,
-                cred_update,
-                token,
-                execution,
-            )
-            .await,
-        );
     }
 
     // Any token probe or active/enabling supervisor transition falls through cleanly to Python.
@@ -2962,6 +2971,17 @@ async fn handle_github_account_update(
 
     let view = render_github_account_view(routes, owner_id, &saved_account).await;
     Some(v4_json_response(method, StatusCode::OK, &view, request_id))
+}
+
+async fn read_github_credential(routes: &NativeRoutes, name: &str) -> Option<String> {
+    let config_dir = routes.config_dir();
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || crate::routes::fernet::vault_get_entry(&config_dir, &name))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .filter(|token| !token.is_empty())
 }
 
 fn github_managed_entry(base: &str, name: &str) -> bool {

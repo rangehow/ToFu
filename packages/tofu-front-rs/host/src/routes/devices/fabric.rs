@@ -206,24 +206,24 @@ pub(in crate::routes) async fn observe_manifest(
     routes: &NativeRoutes,
     principal: &AuthContext,
     frame: &Map<String, Value>,
-) -> Result<bool, RouteStorageError> {
+) -> Result<Option<bool>, RouteStorageError> {
     if !principal.scopes.contains(BRIDGE_SCOPE) {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(owner) = require_owner_id(Some(principal)) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(id) = frame.get("agent_id").and_then(Value::as_str) else {
-        return Ok(false);
+        return Ok(None);
     };
     if NodeId::parse(id).is_err() || !frame.contains_key("protocol_features") {
-        return Ok(false);
+        return Ok(None);
     }
     let Some((node, _)) = read_node_row(routes, owner, id).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     if node["state"] != "active" || node["credentialId"].as_str() != Some(&principal.key_id) {
-        return Ok(false);
+        return Ok(None);
     }
     let now = now_millis();
     if routes
@@ -239,7 +239,7 @@ pub(in crate::routes) async fn observe_manifest(
         .filter(|observation| observation.credential_id == principal.key_id);
     let updated = if let Some(full) = frame.get("manifest") {
         let Ok(full) = serde_json::from_value::<NodeManifest>(full.clone()) else {
-            return Ok(true);
+            return Ok(Some(true));
         };
         if full.node.id.as_str() != id
             || full.validate().is_err()
@@ -250,38 +250,38 @@ pub(in crate::routes) async fn observe_manifest(
                     .any(|obs| obs.source_node_id != full.node.id)
             })
         {
-            return Ok(true);
+            return Ok(Some(true));
         }
         if previous.as_ref().is_some_and(|current| {
             full.inventory.collected_at < current.manifest.inventory.collected_at
                 || (full.node.boot_id == current.manifest.node.boot_id
                     && full.inventory.generation < current.manifest.inventory.generation)
         }) {
-            return Ok(true);
+            return Ok(Some(true));
         }
         full
     } else if let Some(delta) = frame.get("manifest_delta") {
         let Some(previous) = &previous else {
-            return Ok(true);
+            return Ok(Some(true));
         };
         let Ok(delta) = serde_json::from_value::<InventoryDelta>(delta.clone()) else {
-            return Ok(true);
+            return Ok(Some(true));
         };
         if delta
             .network_observations
             .iter()
             .any(|obs| obs.source_node_id != delta.node_id)
         {
-            return Ok(true);
+            return Ok(Some(true));
         }
         match apply_delta(&previous.manifest, &delta, now as f64 / 1000.0) {
             Ok(ManifestMergeOutcome::Applied { manifest }) => *manifest,
-            _ => return Ok(true),
+            _ => return Ok(Some(true)),
         }
     } else {
-        return Ok(
-            previous.is_none_or(|observation| observation.manifest.is_expired(now as f64 / 1000.0))
-        );
+        return Ok(Some(previous.is_none_or(|observation| {
+            observation.manifest.is_expired(now as f64 / 1000.0)
+        })));
     };
     let observation = ManifestObservation {
         credential_id: principal.key_id.clone(),
@@ -303,7 +303,7 @@ pub(in crate::routes) async fn observe_manifest(
         )
         .await?;
     routes.notify_devices_changed(owner);
-    Ok(false)
+    Ok(Some(false))
 }
 
 async fn build_inventory(

@@ -432,6 +432,71 @@ async fn openapi_documents() -> Result<&'static OpenApiDocuments, ()> {
         .map_err(|_| ())
 }
 
+async fn handle_artifact_raw(
+    routes: &NativeRoutes,
+    method: &Method,
+    artifact_id: &str,
+    principal: Option<&AuthContext>,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return plain_json_error(method, StatusCode::UNAUTHORIZED, "Authentication required");
+    };
+    let missing = || plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
+    if artifact_id.is_empty() {
+        return missing();
+    }
+    let payload = Map::from_iter([
+        ("user_id".into(), json!(owner_id)),
+        ("artifact_id".into(), json!(artifact_id)),
+        ("include_content".into(), Value::Bool(true)),
+    ]);
+    let mut row = match routes.query("artifact.get", payload).await {
+        Ok(Value::Object(row)) => row,
+        Ok(_) => return missing(),
+        Err(error) => return plain_json_error(method, error.http_status(), &error.message),
+    };
+    if matches!(
+        row.get("source").and_then(Value::as_str),
+        Some("response_file" | "response_asset")
+    ) || !matches!(
+        row.get("format").and_then(Value::as_str),
+        Some("markdown" | "html" | "svg")
+    ) {
+        return missing();
+    }
+    let Some(conversation_id) = row
+        .get("conv_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return missing();
+    };
+    let payload = Map::from_iter([
+        ("user_id".into(), json!(owner_id)),
+        ("conv_id".into(), json!(conversation_id)),
+        ("include_messages".into(), Value::Bool(false)),
+    ]);
+    match routes.query("conversation.get", payload).await {
+        Ok(Value::Object(_)) => {}
+        Ok(_) => return missing(),
+        Err(error) => return plain_json_error(method, error.http_status(), &error.message),
+    }
+    let Some(Value::String(content)) = row.remove("content") else {
+        return missing();
+    };
+    let mut response = text_body_response(
+        method,
+        StatusCode::OK,
+        "text/plain; charset=utf-8",
+        "private, no-store",
+        content.into_bytes(),
+    );
+    response
+        .headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+}
+
 async fn handle_artifact_non_v4(
     routes: &NativeRoutes,
     method: &Method,
@@ -718,6 +783,9 @@ pub(crate) async fn handle(
             if let Some((raw_id, action)) = rest.split_once('/') {
                 if !raw_id.is_empty() && matches!(action, "view" | "raw" | "download" | "export") {
                     let id = percent_decode_segment(raw_id).unwrap_or_default();
+                    if action == "raw" {
+                        return Some(handle_artifact_raw(routes, method, &id, principal).await);
+                    }
                     return Some(
                         handle_artifact_non_v4(routes, method, headers, &id, action, principal)
                             .await,
@@ -1043,18 +1111,42 @@ pub(crate) async fn handle(
             }
             (&obj, None)
         };
-        let manifest_resync_required = match super::devices::observe_manifest(routes, principal, frame).await {
-            Ok(value) => value,
-            Err(_) => return Some(plain_json_error(
-                method, StatusCode::SERVICE_UNAVAILABLE, "Resource manifest could not be recorded",
-            )),
+        let batches = if negotiated_version.is_some() {
+            let batch = |field| {
+                obj.get(field)
+                    .map_or(Some(&[][..]), |value| value.as_array().map(Vec::as_slice))
+            };
+            let results = batch("results");
+            let streams = batch("streams");
+            let (Some(results), Some(streams)) = (results, streams) else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "desktop_delivery_frame_invalid",
+                ));
+            };
+            Some((results, streams))
+        } else {
+            None
         };
+        let now = now_seconds();
+        let (manifest_resync_required, commands) =
+            match super::devices::poll_device(routes, principal, frame, batches, now).await {
+                Ok(value) => value,
+                Err(_) => {
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Desktop poll could not be processed",
+                    ));
+                }
+            };
         routes.note_desktop_poll();
         if let Some(version) = negotiated_version {
             return Some(raw_json_response(method, StatusCode::OK, &json!({
                 "protocol_version": version,
-                "server_time": now_seconds(),
-                "commands": [],
+                "server_time": now,
+                "commands": commands,
                 "manifest_resync_required": manifest_resync_required,
             })));
         }

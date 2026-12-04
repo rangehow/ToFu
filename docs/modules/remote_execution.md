@@ -13,8 +13,8 @@ the same thing; the tool field keeps the name `device`.
 | Wire admission/lifetime policy | `lib/desktop_wire/`, `contracts/desktop_bridge_v3.schema.json` |
 | Node protocol: pairing links, permission tiers, node listing, attachment migration | `lib/desktop_wire/node_protocol.py`, `contracts/desktop_node_v1.schema.json` |
 | Bridge credential resolution | `lib/bridge_auth.py`, `routes/_bridge_caller.py` |
-| Poll HTTP adapter | `routes/desktop.py` |
-| Device registry, command queue, claims, streams and TTLs | `packages/tofu-desktop/` (Rust `DesktopEngine` + `tofu-desktop-cli jsonl`); `lib/desktop/bridge.py` is the thin RPC facade |
+| Poll HTTP adapter | `packages/tofu-front-rs/host/src/routes/devices/poll.rs` and the `/api/desktop/poll` handler in `routes/non_v4.rs` |
+| Live command queue, claims, streams and TTLs | `packages/tofu-desktop/` (`DesktopEngine`, instantiated by the Rust HTTP host) |
 | Bridge owner across the API/execution split | `lib/desktop/bridge_relay.py` over `lib/runtime/loopback_relay.py` |
 | Node ID and attachments per host (shared home directories) | `lib/desktop_agent/host_identity.py`, `lib/desktop_agent/config.py::node_identity` |
 | Node status/listing/removal, pairing, distribution API | `routes/api_v1/desktop.py` |
@@ -23,6 +23,14 @@ the same thing; the tool field keeps the name `device`.
 | Node runtime (bridge loop, command execution) | `lib/desktop_agent/`; its Rust replacement `tofu node` in `packages/tofu-node/` (same contracts, config and journal; every command, the tray and browser-relay pairing are ported; see its README) |
 | Node links: one loop per joined server + local server | `lib/desktop_agent/links.py` |
 | Joining: redeem a pairing link, persist the attachment | `lib/desktop_agent/attachments.py`, `lib/desktop_agent/config.py` |
+
+The Home poll registers a negotiated v3 node in the command engine only after
+checking its active registry binding and bridge credential. The engine
+identifies the connection by owner, tenant, node and credential. A re-paired
+node cannot replay or settle work claimed under the previous credential.
+Each poll applies stream frames before final results and takes pending commands
+using the Home's current permission ceiling. Commands carry the original node
+ID on the wire. The legacy flat frame supports presence and manifest updates.
 | Agent permission policy | `lib/desktop_agent/_permissions.py` |
 | Remote project binding | `lib/desktop/remote.py`, `lib/conv_config/` |
 | Cross-node resource inventory, workspace resolution, placement, service topology, version and receipt decisions | `packages/tofu-resource-fabric/`; [resource fabric](resource_fabric.md) |

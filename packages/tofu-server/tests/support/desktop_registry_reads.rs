@@ -3,7 +3,7 @@
 use super::knowledge_batch_upload::json_response;
 use super::*;
 use sha2::{Digest, Sha256};
-use tofu_storage_client::{read_connection_file, StorageV2Client};
+use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 
 const BRIDGE_TOKEN: &str = "tofu_live_desktop_registry_read_fixture";
 
@@ -52,6 +52,7 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
     let client =
         StorageV2Client::new(read_connection_file(&root.join("storage-connection.json")).unwrap())
             .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     let list = |path| json_response(&get(server.address, path), 200);
     let nodes = list("/api/v4/desktop/nodes");
     assert_eq!(nodes["data"]["nodes"].as_array().unwrap().len(), 1);
@@ -125,9 +126,30 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
             "credential.list",
             json!({"owner_user_id":1,"tenant_id":"elsewhere"}),
         ),
+        (
+            "credential.get",
+            json!({"owner_user_id":1,"tenant_id":"elsewhere","credential_id":"bridge-1"}),
+        ),
     ] {
         assert_eq!(
             query(operation, payload).unwrap_err().code,
+            "database_forbidden"
+        );
+    }
+    for (owner, tenant) in [(2, ""), (1, "elsewhere")] {
+        let forged = json!({
+            "owner_user_id":owner,"tenant_id":tenant,"credential_id":"bridge-1","revoked_at":2,
+        });
+        assert_eq!(
+            client
+                .command(
+                    "credential.revoke",
+                    forged.as_object(),
+                    Some("forged-revocation"),
+                    None
+                )
+                .unwrap_err()
+                .code,
             "database_forbidden"
         );
     }

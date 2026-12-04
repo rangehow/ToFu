@@ -1,0 +1,195 @@
+//! A knowledge delete removes library membership without invalidating committed Turns.
+use super::knowledge_batch_upload::{json_response, multipart, seed_other, OTHER_KEY};
+use super::*;
+use tofu_storage_client::{
+    read_connection_file, ClientConfig, KnownCredentialRedactor, StorageV2Client,
+};
+
+const LIBRARY: &str = "/api/v4/knowledge/documents";
+const COMPOSER: &str = "/api/v4/media/attachments";
+
+#[test]
+fn removes_only_library_membership_through_sqlite() {
+    let root = scratch("knowledge-library-delete-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    seed_other(|op, body, cmd| sidecar.seed(op, body, cmd));
+    let sqlite = json!({
+        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    });
+    let mut other = sqlite.clone();
+    other["ownerId"] = json!(2);
+    verify_removal(root, sqlite, other);
+}
+
+#[test]
+fn removes_only_library_membership_through_tofu_db() {
+    let root = scratch("knowledge-library-delete-tofudb");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database.clone()));
+    let other_authority = authority_with_owner(Some(database), 2);
+    let other = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        other_authority.port,
+        TOKEN.as_bytes(),
+        2,
+        Some(1),
+    ))
+    .unwrap();
+    other.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    seed_other(|op, body, cmd| {
+        other
+            .command(op, body.as_object(), Some(cmd), None)
+            .unwrap()
+    });
+    verify_removal(
+        root,
+        json!({
+            "host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1,
+        }),
+        json!({
+            "host":"127.0.0.1","port":other_authority.port,"token":TOKEN,"ownerId":2,"tenantId":1,
+        }),
+    );
+}
+
+fn verify_removal(root: PathBuf, connection: Value, foreign_connection: Value) {
+    let server = start_server_at_connection(root.clone(), connection.clone(), |_, _| {});
+    let other = start_server_at_connection(
+        scratch(&format!("{}-foreign-delete", server.address.port())),
+        foreign_connection,
+        |_, cmd| {
+            cmd.env("TOFUDB_OWNER_ID", "2")
+                .env("TOFU_AUTH_MODE", "multi-user");
+        },
+    );
+    let file = root.join("owner-storage.json");
+    std::fs::write(&file, connection.to_string()).unwrap();
+    let storage = StorageV2Client::new(read_connection_file(&file).unwrap()).unwrap();
+    storage.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let library = |name: &str, body: &[u8]| -> Value {
+        json_response(&multipart(&server, LIBRARY, &[("files", name, body)]), 200)["data"]
+            ["indexed"][0]
+            .clone()
+    };
+    let composer = |name: &str, body: &[u8]| -> Value {
+        json_response(&multipart(&server, COMPOSER, &[("file", name, body)]), 200)["data"]
+            ["attachment"]
+            .clone()
+    };
+    let delete = |id: &str, status| {
+        json_response(
+            &request(server.address, "DELETE", &format!("{LIBRARY}/{id}")),
+            status,
+        )
+    };
+    let get_source = |url: &str| get(server.address, url);
+    let sources = server.data_dir.join("knowledge-files/1/sources");
+    let index_source = |id: &str| sources.join(format!("{id}.source"));
+
+    let alone = library("library.txt", b"Library-only source to remove.");
+    let alone_id = alone["id"].as_str().unwrap();
+    let foreign = request_with_token(
+        other.address,
+        "DELETE",
+        &format!("{LIBRARY}/{alone_id}"),
+        Some(OTHER_KEY),
+    );
+    json_response(&foreign, 404);
+    assert!(index_source(alone_id).is_file());
+    let response = delete(alone_id, 200);
+    assert!(response["data"]["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|doc| doc["id"] != alone_id));
+    assert!(!index_source(alone_id).exists());
+    assert!(get_source(alone["sourceUrl"].as_str().unwrap()).starts_with("HTTP/1.1 404 "));
+    assert!(
+        get(server.address, &format!("{LIBRARY}/{alone_id}/content")).starts_with("HTTP/1.1 404 ")
+    );
+    delete(alone_id, 404);
+    delete("missing-document", 404);
+
+    let draft = composer(
+        "unsent.txt",
+        b"Unsubmitted draft has no library membership.",
+    );
+    let draft_id = draft["attachmentId"].as_str().unwrap();
+    delete(draft_id, 404);
+    assert!(index_source(draft_id).is_file());
+
+    for (number, library_first) in [(0, false), (1, true)] {
+        let conv = format!("knowledge-shared-{number}");
+        let text = format!("Preserve the original committed for Turn {number}.");
+        let source = if library_first {
+            library("keep.txt", text.as_bytes())
+        } else {
+            composer("keep.txt", text.as_bytes())
+        };
+        let id = source[if library_first { "id" } else { "attachmentId" }]
+            .as_str()
+            .unwrap();
+        let submit = request_with_body(server.address, "POST", &format!("/api/v4/conversations/{conv}/turns"), None,
+            &json!({
+                "commandId":conv,"message":{"text":"","attachments":[{"kind":"document","attachmentId":id}]},
+                "conversation":{"allowCreate":true},"config":{"model":"gpt-4.1"},
+            }).to_string());
+        let turn = json_response(&submit, 200)["data"]["submittedTurn"]["turnId"].clone();
+        if !library_first {
+            let shared = library("keep.txt", text.as_bytes());
+            assert_eq!(shared["id"], id);
+            assert_eq!(shared["scope"], "shared");
+        }
+        // A stale library-only deletion cannot win after the attachment commits.
+        let stale = storage
+            .command(
+                "knowledge.document.delete",
+                json!({"user_id":1,"document_id":id,"expected_scope":"library"}).as_object(),
+                Some(&format!("stale-library-delete-{number}")),
+                None,
+            )
+            .unwrap();
+        assert_eq!(stale["scope_mismatch"], true);
+        let foreign = request_with_token(
+            other.address,
+            "DELETE",
+            &format!("{LIBRARY}/{id}"),
+            Some(OTHER_KEY),
+        );
+        json_response(&foreign, 404);
+        let unshared = delete(id, 200);
+        assert!(unshared["data"]["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|doc| doc["id"] != id));
+        delete(id, 404);
+        let metadata = storage
+            .query(
+                "knowledge.document.metadata",
+                json!({"user_id":1,"document_id":id}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(metadata["scope"], "attachment");
+        let stored_turn = storage
+            .query(
+                "turn.get",
+                json!({"user_id":1,"conversation_id":conv,"turn_id":turn}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            stored_turn["projection"]["attachments"][0]["attachmentId"],
+            id
+        );
+        assert_eq!(std::fs::read(&index_source(id)).unwrap(), text.as_bytes());
+        let downloaded = get_source(source["sourceUrl"].as_str().unwrap());
+        assert_eq!(downloaded.split_once("\r\n\r\n").unwrap().1, text);
+    }
+}

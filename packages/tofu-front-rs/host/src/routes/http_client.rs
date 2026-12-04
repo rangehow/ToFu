@@ -10,7 +10,7 @@
 //!   and unbuffered `-N` SSE streaming without adding TLS crates to `Cargo.toml`).
 
 use crate::routes::fernet::open_bound_secret;
-use crate::routes::NativeRoutes;
+use crate::routes::{NativeRoutes, RouteStore};
 use crate::{full_body, BoxBody, BoxError};
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
@@ -651,8 +651,9 @@ fn str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> &'a str {
         .unwrap_or("")
 }
 
-async fn resolve_secret_plaintext(
-    routes: &NativeRoutes,
+pub(super) async fn resolve_secret_plaintext(
+    store: &RouteStore,
+    config_dir: &std::path::Path,
     owner_user_id: i64,
     tenant_id: &str,
     secret_ref: &str,
@@ -667,7 +668,7 @@ async fn resolve_secret_plaintext(
         "secret_reference".to_owned(),
         Value::String(secret_ref.to_owned()),
     );
-    let Value::Object(row) = routes
+    let Value::Object(row) = store
         .query("model_routing.secret.get", payload)
         .await
         .ok()?
@@ -679,7 +680,7 @@ async fn resolve_secret_plaintext(
         return None;
     }
     open_bound_secret(
-        &routes.config_dir(),
+        config_dir,
         ciphertext,
         "model-routing-credential",
         owner_user_id,
@@ -872,7 +873,7 @@ pub(crate) async fn resolve_owner_provider_target(
     let api_key = if let Some(cred) = cred_obj {
         let secret_ref = str_field(cred, "secret_reference");
         if !secret_ref.is_empty() {
-            resolve_secret_plaintext(routes, owner_user_id, tenant_id, secret_ref)
+            resolve_secret_plaintext(routes.route_store(), &routes.config_dir(), owner_user_id, tenant_id, secret_ref)
                 .await
                 .unwrap_or_default()
         } else {

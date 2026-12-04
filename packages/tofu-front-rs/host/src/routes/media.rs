@@ -9,11 +9,12 @@
 //!   `processing` record requires OS PID liveness or `mark_failed` reconciliation)
 
 use crate::auth::AuthContext;
+use crate::routes::knowledge_source::open_document_source;
 use crate::routes::multipart::parse_multipart;
 use crate::routes::{
     attachment_content_disposition, guess_mime_type, http_idempotency_command_id,
     percent_decode_segment, percent_encode_component, query_param, random_hex, require_owner_id,
-    serve_conditional_file, v4_bad_request, v4_conditional_read_response, v4_conflict,
+    v4_bad_request, v4_conditional_read_response, v4_conflict,
     v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code,
     v4_service_unavailable, v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
@@ -208,22 +209,6 @@ fn store_archive_blocking(
     }
 }
 
-pub(super) fn knowledge_source_root(routes: &NativeRoutes, owner_id: i64) -> PathBuf {
-    routes
-        .data_dir()
-        .join("knowledge-files")
-        .join(owner_id.to_string())
-        .join("sources")
-}
-
-fn knowledge_asset_root(routes: &NativeRoutes, owner_id: i64) -> PathBuf {
-    routes
-        .data_dir()
-        .join("knowledge-files")
-        .join(owner_id.to_string())
-        .join("assets")
-}
-
 pub(super) fn is_safe_basename(name: &str) -> bool {
     !name.is_empty()
         && Path::new(name)
@@ -392,7 +377,7 @@ pub(crate) fn attachment_ref(doc: &Map<String, Value>) -> Map<String, Value> {
     result
 }
 
-async fn fetch_doc_metadata(
+pub(super) async fn fetch_doc_metadata(
     routes: &NativeRoutes,
     owner_id: i64,
     doc_id: &str,
@@ -430,7 +415,7 @@ pub(crate) async fn delete_knowledge_document_and_files(
         .await?;
     if result["scope_mismatch"] == true {
         return Err(crate::routes::RouteStorageError::new(
-            "database_conflict", "Attachment is already retained", false, None, None,
+            "database_conflict", "Knowledge document scope changed before deletion", false, None, None,
         ));
     }
     let Some(deleted) = result.get("document").and_then(Value::as_object) else {
@@ -456,14 +441,13 @@ pub(crate) async fn delete_knowledge_document_and_files(
             }
         }
     }
-    let src_root = knowledge_source_root(routes, owner_id);
-    let asset_root = knowledge_asset_root(routes, owner_id);
+    let data_dir = routes.data_dir().to_path_buf();
     let _ = tokio::task::spawn_blocking(move || {
         if is_safe_basename(&stored_name) {
-            let _ = std::fs::remove_file(src_root.join(&stored_name));
+            let _ = super::knowledge_source::unlink_original(&data_dir, owner_id, &stored_name);
         }
         for name in asset_names {
-            let _ = std::fs::remove_file(asset_root.join(&name));
+            let _ = super::knowledge_source::unlink_asset(&data_dir, owner_id, &name);
         }
     })
     .await;
@@ -597,23 +581,14 @@ pub(crate) async fn handle(
                 }
             };
             let stored_name = doc.get("stored_name").and_then(Value::as_str).unwrap_or("");
-            if !is_safe_basename(stored_name) {
-                return Some(v4_not_found(
-                    method,
-                    "Attachment source not found",
-                    path,
-                    request_id,
-                ));
-            }
-            let file_path = knowledge_source_root(routes, owner_id).join(stored_name);
-            if !file_path.is_file() {
-                return Some(v4_not_found(
-                    method,
-                    "Attachment source not found",
-                    path,
-                    request_id,
-                ));
-            }
+            let data_dir = routes.data_dir().to_path_buf();
+            let stored_name = stored_name.to_owned();
+            let file = match tokio::task::spawn_blocking(move || {
+                open_document_source(&data_dir, owner_id, &stored_name)
+            }).await {
+                Ok(Ok(file)) => tokio::fs::File::from_std(file),
+                _ => return Some(v4_not_found(method, "Attachment source not found", path, request_id)),
+            };
             let meta = parse_media_metadata(&doc);
             let name = doc
                 .get("name")
@@ -633,20 +608,21 @@ pub(crate) async fn handle(
             if download {
                 extra.push((CONTENT_DISPOSITION, attachment_content_disposition(name)));
             }
-            Some(
-                serve_conditional_file(
-                    method,
-                    headers,
-                    &file_path,
-                    mime,
-                    "private, no-store",
-                    &extra,
-                    "Attachment source not found",
-                    path,
-                    request_id,
-                )
-                .await,
-            )
+            let options = crate::static_http::StaticOptions {
+                content_type: Some(HeaderValue::from_str(mime)
+                    .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))),
+                cache_control: "private, no-store",
+                is_font: false,
+                advertise_accept_ranges: true,
+            };
+            Some(match crate::static_http::serve_open_file_result(method, headers, file, options).await {
+                Ok(mut response) => {
+                    response.headers_mut().extend(extra);
+                    response
+                }
+                Err(StatusCode::NOT_FOUND) => v4_not_found(method, "Attachment source not found", path, request_id),
+                Err(_) => v4_internal_error(method, "Internal server error", path, request_id),
+            })
         }
         MediaRoute::AttachmentDelete(attachment_id) => {
             let draft_only = query_param(query, "draft")

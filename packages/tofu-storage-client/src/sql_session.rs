@@ -92,6 +92,7 @@ impl SessionConnector for SqlConnector {
             orchestration_role_admission: false,
             orchestration_role_execution: false,
             orchestration_role_chain: false,
+            orchestration_first_edge_branch: false,
         };
         session.set_timeout(timeout)?;
         let _binding = cancellation
@@ -134,6 +135,8 @@ impl SessionConnector for SqlConnector {
             && health["ownerScopedOrchestrationRoleExecution"] == 1;
         session.orchestration_role_chain = session.orchestration_role_execution
             && health["ownerScopedOrchestrationRoleChain"] == 1;
+        session.orchestration_first_edge_branch = session.orchestration_role_chain
+            && health["ownerScopedOrchestrationFirstEdgeBranch"] == 1;
         Ok(Box::new(session))
     }
 }
@@ -150,6 +153,7 @@ struct SqlSession {
     orchestration_role_admission: bool,
     orchestration_role_execution: bool,
     orchestration_role_chain: bool,
+    orchestration_first_edge_branch: bool,
 }
 
 fn refusal(code: &str, message: &'static str) -> WireResponse {
@@ -300,7 +304,11 @@ impl SessionTransport for SqlSession {
         let is_chain_id = |id: &Value| {
             id.as_str().is_some_and(|id| id.starts_with("orchestration-role-step:"))
         };
-        let chain_request = payload.get("native_text_role").is_some_and(|role| role["version"] == 2)
+        let prepared_version = payload.get("native_text_role").and_then(|role| role["version"].as_u64());
+        if prepared_version == Some(3) && !self.orchestration_first_edge_branch {
+            return Ok(refusal("database_unsupported", "SQL Sidecar first-edge orchestration branches are unavailable"));
+        }
+        let chain_request = matches!(prepared_version, Some(2 | 3))
             || payload.contains_key("native_text_role_stop")
             || ["task_id", "key"].iter().any(|field| payload.get(*field).is_some_and(is_chain_id))
             || ["native_text_role_entry", "native_text_role_finish", "native_text_role_progress"]
@@ -340,6 +348,17 @@ impl SessionTransport for SqlSession {
             Some("command")
         } else if operation == "knowledge.document.replace"
             && payload.get("expected_updated_at").is_some_and(Value::is_number)
+        {
+            Some("command")
+        } else if operation == "knowledge.document.patch"
+            && payload.get("expected_sha256").is_some_and(Value::is_string)
+            && matches!(
+                (
+                    payload.get("expected_scope").and_then(Value::as_str),
+                    payload.get("updates").and_then(|updates| updates.get("scope")).and_then(Value::as_str),
+                ),
+                (Some(_), Some("library" | "shared")) | (Some("shared"), Some("attachment"))
+            )
         {
             Some("command")
         } else if role_operation.is_some() {

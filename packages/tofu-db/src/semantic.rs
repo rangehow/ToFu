@@ -381,7 +381,8 @@ pub(crate) fn admit_streamed_request<'request>(
 mod tests {
     use super::*;
     use crate::generated_storage_operations::{
-        StorageOperationKind, STORAGE_OPERATIONS, STORAGE_OPERATION_COUNT,
+        StorageOperationKind, STORAGE_OPERATIONS, STORAGE_OPERATIONS_SHA256,
+        STORAGE_OPERATION_COUNT,
     };
 
     fn request(operation: &str, command_id: Option<&str>) -> Request {
@@ -413,6 +414,9 @@ mod tests {
 
     #[test]
     fn generated_catalog_is_sorted_complete_and_classified() {
+        use sha2::{Digest, Sha256};
+        use std::collections::BTreeMap;
+
         assert_eq!(STORAGE_OPERATIONS.len(), STORAGE_OPERATION_COUNT);
         assert!(STORAGE_OPERATIONS
             .windows(2)
@@ -423,6 +427,20 @@ mod tests {
         .unwrap();
         let operations = catalog["operations"].as_array().unwrap();
         assert_eq!(operations.len(), STORAGE_OPERATION_COUNT);
+        let canonical: Vec<BTreeMap<&str, &serde_json::Value>> = operations
+            .iter()
+            .map(|operation| {
+                operation
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value))
+                    .collect()
+            })
+            .collect();
+        let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&canonical).unwrap()));
+        assert_eq!(catalog["operationsSha256"], digest);
+        assert_eq!(STORAGE_OPERATIONS_SHA256, digest);
         for (actual, expected) in STORAGE_OPERATIONS.iter().zip(operations) {
             assert_eq!(actual.name, expected["name"].as_str().unwrap());
             assert_eq!(actual.domain, expected["domain"].as_str().unwrap());
@@ -436,6 +454,12 @@ mod tests {
                 actual.receipt_required,
                 expected["receiptRequired"].as_bool().unwrap(),
                 "{}",
+                actual.name
+            );
+            assert_eq!(
+                actual.receipt_when_true,
+                expected["receiptWhenTrue"].as_str(),
+                "{} conditional receipt",
                 actual.name
             );
         }

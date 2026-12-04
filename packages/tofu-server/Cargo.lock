@@ -2402,6 +2402,7 @@ dependencies = [
  "tofu-front-push",
  "tofu-knowledge-studio",
  "tofu-licensing",
+ "tofu-model-routing",
  "tofu-orchestration",
  "tofu-project",
  "tofu-research",
@@ -2509,6 +2510,19 @@ dependencies = [
  "hex",
  "regex",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
+]
+
+[[package]]
+name = "tofu-model-routing"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "ipnet",
+ "percent-encoding",
+ "regex",
  "serde_json",
  "sha2 0.10.9",
  "url",

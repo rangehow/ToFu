@@ -2226,6 +2226,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     };
     if job["taskKind"] == orchestration_text_role::KIND
         || job["taskKind"] == orchestration_text_role::CHAIN_KIND
+        || job["taskKind"] == orchestration_text_role::FIRST_EDGE_KIND
     {
         orchestration_text_role::execute(ctx, &job, task_id, &claim);
         return;
@@ -3302,12 +3303,20 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         None => ResidentControlHandler::new(Arc::clone(&registry)),
     };
     handler.bind_storage_client(Arc::clone(&authority.client));
+    let storage_health = if matches!(authority.backend, StorageBackend::TofuDb | StorageBackend::Sqlite) {
+        authority.client.health(None)
+    } else {
+        Value::Null
+    };
     let can_execute_roles = authority.backend == StorageBackend::TofuDb
-        || (authority.backend == StorageBackend::Sqlite
-            && authority.client.health(None)["ownerScopedOrchestrationRoleExecution"] == 1);
-    let can_execute_chains = matches!(authority.backend, StorageBackend::TofuDb | StorageBackend::Sqlite)
-        && authority.client.health(None)["ownerScopedOrchestrationRoleChain"] == 1;
-    let kinds: &[_] = if can_execute_chains {
+        || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
+    let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
+    let kinds: &[_] = if can_execute_chains && storage_health["ownerScopedOrchestrationFirstEdgeBranch"] == 1 {
+        &[
+            CONVERSATION_ATTEMPT_KIND, orchestration_text_role::KIND,
+            orchestration_text_role::CHAIN_KIND, orchestration_text_role::FIRST_EDGE_KIND,
+        ]
+    } else if can_execute_chains {
         &[CONVERSATION_ATTEMPT_KIND, orchestration_text_role::KIND, orchestration_text_role::CHAIN_KIND]
     } else if can_execute_roles {
         &[CONVERSATION_ATTEMPT_KIND, orchestration_text_role::KIND]

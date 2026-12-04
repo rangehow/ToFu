@@ -43,6 +43,10 @@ mod manual_compaction_sql;
 mod document_attachments;
 #[path = "support/knowledge_reindex.rs"]
 mod knowledge_reindex;
+#[path = "support/knowledge_batch_upload.rs"]
+mod knowledge_batch_upload;
+#[path = "support/knowledge_library_delete.rs"]
+mod knowledge_library_delete;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,

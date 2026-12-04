@@ -884,65 +884,43 @@ async fn handle_delete_document(
     let Some(owner) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let mut get_payload = Map::new();
-    get_payload.insert("user_id".to_owned(), Value::from(owner));
-    get_payload.insert(
-        "document_id".to_owned(),
-        Value::String(document_id.to_owned()),
-    );
-    let raw = match routes.query("knowledge.document.get", get_payload).await {
-        Ok(val) => val,
-        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    let missing = || v4_not_found(method, "Knowledge document not found", path, request_id);
+    let doc = match super::media::fetch_doc_metadata(routes, owner, document_id).await {
+        Ok(Some(doc)) => doc,
+        Ok(None) => return missing(),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-    let Some(doc) = raw.as_object() else {
-        return v4_not_found(method, "Knowledge document not found", path, request_id);
-    };
-    let scope = doc
-        .get("scope")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("library");
-    if matches!(scope, "draft" | "attachment") {
-        return v4_not_found(method, "Knowledge document not found", path, request_id);
-    }
-    if scope == "shared" {
-        let mut patch = Map::new();
-        patch.insert("user_id".to_owned(), Value::from(owner));
-        patch.insert(
-            "document_id".to_owned(),
-            Value::String(document_id.to_owned()),
-        );
-        patch.insert("scope".to_owned(), Value::String("attachment".to_owned()));
-        let cmd_id = random_hex(12)
-            .ok()
-            .map(|s| format!("knowledge.document.scope:{owner}:{s}"));
-        match routes
-            .command("knowledge.document.patch", patch, cmd_id)
-            .await
-        {
-            Ok(Value::Null) => {
-                return v4_not_found(method, "Knowledge document not found", path, request_id)
+    match doc.get("scope").and_then(Value::as_str) {
+        Some("shared") => {
+            let Some(digest) = doc.get("sha256").and_then(Value::as_str) else {
+                return super::v4_internal_error(method, "Knowledge document has no source digest", path, request_id);
+            };
+            let patch = Map::from_iter([
+                ("user_id".into(), json!(owner)),
+                ("document_id".into(), json!(document_id)),
+                ("expected_scope".into(), json!("shared")),
+                ("expected_sha256".into(), json!(digest)),
+                ("updates".into(), json!({"scope":"attachment"})),
+            ]);
+            let command = super::http_idempotency_command_id(
+                "knowledge.document.remove_library_membership", owner, document_id, headers, request_id,
+            );
+            match routes.command("knowledge.document.patch", patch, Some(command)).await {
+                Ok(updated) if updated["scope"] == "attachment" => {}
+                Ok(_) => return missing(),
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
             }
-            Ok(_) => {}
-            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
         }
-    } else {
-        match crate::routes::media::delete_knowledge_document_and_files(
-            routes,
-            owner,
-            document_id,
-            None,
-            headers,
-            request_id,
-        )
-        .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                return v4_not_found(method, "Knowledge document not found", path, request_id)
+        Some("library") => {
+            match super::media::delete_knowledge_document_and_files(
+                routes, owner, document_id, Some("library"), headers, request_id,
+            ).await {
+                Ok(true) => {}
+                Ok(false) => return missing(),
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
             }
-            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
         }
+        _ => return missing(),
     }
     match fetch_default_status_payload(routes, owner).await {
         Ok(status) => v4_json_response(method, StatusCode::OK, &status, request_id),

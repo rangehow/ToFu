@@ -10,6 +10,10 @@ use crate::BoxBody;
 use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::research_review_dispatch::{ReviewState, STATE as REVIEW_STATE};
+use tofu_research::research::evaluation_resume::{
+    FrozenReviewPolicy, InitialReview, JudgeEvidence, JudgeReceipt, ReviewProgress,
+};
 use tofu_research::research::published_resume::{
     prepare_atomic_publication, published_discovery_result, PublishedResumeError,
 };
@@ -50,6 +54,47 @@ fn acknowledged(row: &Value, task: &str) -> bool {
     row["value"]["task_id"] == task
         && row["value"]["published_resume_v1"] == true
         && matches!(row["value"]["status"].as_str(), Some("done" | "degraded"))
+}
+
+fn completed_review(record: &Value) -> Option<Value> {
+    let state: ReviewState =
+        serde_json::from_value(record["checkpoint"][REVIEW_STATE].clone()).ok()?;
+    if state.pending.is_some() {
+        return None;
+    }
+    let retained = state
+        .settled
+        .into_iter()
+        .map(|entry| {
+            let receipt = entry.receipt;
+            let response = match receipt.response {
+                Value::String(text) => serde_json::from_str(&text).ok()?,
+                response => response,
+            };
+            Some(JudgeEvidence::Settled(JudgeReceipt {
+                slot: receipt.slot,
+                request_digest: receipt.request_digest,
+                attempt_ordinal: receipt.attempt_ordinal,
+                model: receipt.model,
+                usage: receipt.usage,
+                response,
+            }))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let policy = FrozenReviewPolicy {
+        model: state.policy.model,
+        primary_judges: state.policy.primary_judges,
+        budget_binding_digest: state.policy.budget_binding_digest,
+        previous_attempt_ordinal: state.policy.previous_attempt_ordinal,
+    };
+    match InitialReview::prepare(record, policy)
+        .ok()?
+        .progress(&retained)
+        .ok()?
+    {
+        ReviewProgress::Checkpoint(checkpoint) => Some(checkpoint),
+        _ => None,
+    }
 }
 
 pub(super) async fn resume(
@@ -104,13 +149,21 @@ pub(super) async fn resume(
     }
 
     let budget_key = format!("{owner}:{:x}", Sha256::digest(task.as_bytes()));
-    let budgeted = match routes.query("record.get", lookup(BUDGET_NAMESPACE, &budget_key)).await {
+    let budgeted = match routes
+        .query("record.get", lookup(BUDGET_NAMESPACE, &budget_key))
+        .await
+    {
         Ok(row) => !row.is_null(),
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
     let active = matches!(record["status"].as_str(), Some("pending" | "running"));
     if active != budgeted || (budgeted && !record["checkpoint"]["stages"]["publish"].is_null()) {
         return unsupported(method, path, request_id);
+    }
+    if budgeted && record["checkpoint"]["stages"]["evaluate"].is_null() {
+        if let Some(checkpoint) = completed_review(&record) {
+            record["checkpoint"]["stages"]["evaluate"] = checkpoint;
+        }
     }
     let mutation_time = now_millis();
     let mut publication = None;

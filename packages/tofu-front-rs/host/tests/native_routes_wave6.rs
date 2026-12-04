@@ -942,14 +942,14 @@ async fn orchestration_task_runs_linear_control_flow_and_refuses_effects() {
     let response = send_body(host.addr, "POST", path, &headers, input.to_string().as_bytes()).await;
     assert_eq!(response.status, 201, "{:?}", response.json());
     let response = response.json();
-    assert_eq!(response["start"]["kind"], "durable");
-    assert_eq!(response["definitionSource"], "inline");
-    let id = response["start"]["id"].as_str().unwrap();
+    assert_eq!(response["data"]["start"]["kind"], "durable");
+    assert_eq!(response["data"]["definitionSource"], "inline");
+    let id = response["data"]["start"]["id"].as_str().unwrap();
     let run_path = format!("{path}/{id}");
     let detail = send(host.addr, "GET", &run_path, &headers).await;
     assert_eq!(detail.status, 200);
-    assert_eq!(detail.json()["run"]["status"], "done");
-    assert_eq!(detail.json()["run"]["final"], "result");
+    assert_eq!(detail.json()["data"]["run"]["status"], "done");
+    assert_eq!(detail.json()["data"]["run"]["final"], "result");
     let other = [("Authorization", "Bearer tofu_user_2")];
     assert_eq!(send(host.addr, "GET", &run_path, &other).await.status, 404);
 

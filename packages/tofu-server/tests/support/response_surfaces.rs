@@ -2,7 +2,7 @@
 
 use super::knowledge_batch_upload::{json_response, seed_other, OTHER_KEY};
 use super::*;
-use tofu_storage_client::{read_connection_file, StorageV2Client};
+use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 
 const PROVIDERS: &str = "/api/response-surfaces/providers";
 const RESOURCES: &str = "/api/response-surfaces/resources";
@@ -39,6 +39,7 @@ fn enforces_resource_surface_scope_with_tofu_db() {
     let config = root.join("foreign-storage.json");
     std::fs::write(&config, foreign.to_string()).unwrap();
     let client = StorageV2Client::new(read_connection_file(&config).unwrap()).unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     seed_other(|op, body, id| {
         client
             .command(op, body.as_object(), Some(id), None)

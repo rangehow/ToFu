@@ -229,11 +229,22 @@ fn check_dependencies(
                 database, transaction, [coordinator, recipient], scope.project, created,
             )?;
             if !born && node.participants_valid && !node.stopped {
+                let receipt_key = format!("{project_key}:birth_receipts:{id}");
+                let receipt = record(database, transaction, contract::DOCUMENTS, &receipt_key)?;
+                let execution = receipt.as_ref().map_or(&Value::Null, |(receipt, _)| &receipt["execution"]);
                 if let (Some(attempt), Some(turn)) = (
-                    assignment["execution"]["attemptId"].as_str(), assignment["execution"]["turnId"].as_str(),
+                    execution["attemptId"].as_str(), execution["turnId"].as_str(),
                 ) {
+                    if *execution != assignment["execution"] {
+                        graph.add(id, node, &scope);
+                        continue;
+                    }
                     if let Some(bytes) = attempt_get_with_config(database, transaction, attempt, true)? {
-                        node.attempt = serde_json::from_slice(&bytes).map_err(|_| invalid_data("Malformed prerequisite Attempt"))?;
+                        let document: Value = serde_json::from_slice(&bytes)
+                            .map_err(|_| invalid_data("Malformed prerequisite Attempt"))?;
+                        if document["config"][CONSULTATION] == request_fingerprint(&assignment["request"]) {
+                            node.attempt = document;
+                        }
                     }
                     if let Some(bytes) = get_with_projection(database, transaction, recipient, turn, false, None)? {
                         node.turn = serde_json::from_slice(&bytes).map_err(|_| invalid_data("Malformed prerequisite Turn"))?;

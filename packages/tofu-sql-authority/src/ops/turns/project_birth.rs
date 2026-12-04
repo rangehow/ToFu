@@ -54,13 +54,22 @@ fn check_dependencies(
             (node.participants_valid, node.stopped) =
                 participant_evidence(session, owner, project, [coordinator, recipient], created)?;
             if !born && node.participants_valid && !node.stopped {
+                let receipt = record(session, DOCUMENTS, &format!("{project_key}:birth_receipts:{id}"))?;
+                let execution = &receipt["value"]["execution"];
                 if let (Some(attempt_id), Some(turn_id)) = (
-                    assignment["execution"]["attemptId"].as_str(), assignment["execution"]["turnId"].as_str(),
+                    execution["attemptId"].as_str(), execution["turnId"].as_str(),
                 ) {
+                    if *execution != assignment["execution"] {
+                        graph.add(id, node, &scope);
+                        continue;
+                    }
                     let attempt = json!({
                         "user_id":owner,"attempt_id":attempt_id,"include_execution_config":true,
                     });
-                    node.attempt = super::read::attempt_get(session, attempt.as_object().unwrap())?;
+                    let attempt = super::read::attempt_get(session, attempt.as_object().unwrap())?;
+                    if attempt["config"][CONSULTATION] == request_fingerprint(&assignment["request"]) {
+                        node.attempt = attempt;
+                    }
                     let turn = json!({
                         "user_id":owner,"conv_id":recipient,"turn_id":turn_id,"include_projection":false,
                     });

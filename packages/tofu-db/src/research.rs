@@ -10,6 +10,7 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::entity::EntityKey;
@@ -179,6 +180,12 @@ pub struct ArtifactUpsertRequest {
 }
 
 #[derive(Clone, Debug)]
+pub struct ManuscriptSettlement {
+    pub terminal: Value,
+    pub response_digest: String,
+}
+
+#[derive(Clone, Debug)]
 pub enum ResearchRequest {
     ArtifactUpsert(ArtifactUpsertRequest),
     ArtifactsGet {
@@ -194,6 +201,7 @@ pub enum ResearchRequest {
     },
     WorkspacePut {
         artifact_proof: Option<Value>,
+        manuscript_settlement: Option<ManuscriptSettlement>,
         paper_hash: String,
         lang: String,
         expected_revision: u64,
@@ -824,6 +832,109 @@ fn workspace_put(
     Ok(value_json)
 }
 
+const ACTION_TERMINAL: &str = "research.action_terminal.v1";
+
+fn research_action_record(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    namespace: &str,
+    key: &str,
+) -> io::Result<Option<(Value, u64)>> {
+    let physical = versioned_document::record_key(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        namespace,
+        key,
+    )?;
+    versioned_document::get_value_with_version(database, transaction, &physical, namespace, key)?
+        .map(|(value, version)| {
+            let value = serde_json::from_slice(&value)
+                .map_err(|_| invalid_data("invalid retained Research journal document"))?;
+            Ok((value, version))
+        })
+        .transpose()
+}
+
+fn manuscript_terminal_key(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    settlement: &ManuscriptSettlement,
+) -> io::Result<String> {
+    let terminal = &settlement.terminal;
+    let owner_id = tx.owner_user_id();
+    let task = terminal["task_id"]
+        .as_str()
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 160
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        })
+        .ok_or_else(|| invalid_input("invalid Research task identity"))?;
+    let task = serde_json::to_vec(&json!({"task_id":task}))
+        .map_err(|_| invalid_input("invalid Research task identity"))?;
+    let key = format!("{owner_id}:{:x}:", Sha256::digest(task));
+    let (actor, 1) = research_action_record(database, tx, "research.execution_owners.v1", &key)?
+        .ok_or_else(|| conflict("Research executor claim is missing"))?
+    else {
+        return Err(conflict("Research executor claim changed"));
+    };
+    if actor["schema_version"] != 1
+        || actor["replay_allowed"] != false
+        || actor["binding"]["user_id"] != owner_id
+        || actor["binding"]["task_id"] != terminal["task_id"]
+        || actor["binding"]["direction_hash"] != terminal["direction_hash"]
+        || actor["binding"]["lang"] != terminal["lang"]
+        || actor["binding"]["revision"] != terminal["expected_revision"]
+        || research_action_record(database, tx, "research.execution_owner_heads.v1", &key)?
+            .is_some()
+        || research_action_record(database, tx, ACTION_TERMINAL, &key)?.is_some()
+    {
+        return Err(conflict("Research executor or terminal claim changed"));
+    }
+
+    #[cfg(feature = "native-runtime-checkpoints")]
+    let exited =
+        tofu_runtime::checkpoint_writer::legacy_research_writer_quiescent(&actor["process"])
+            .unwrap_or(false);
+    #[cfg(not(feature = "native-runtime-checkpoints"))]
+    let exited = false;
+    if !exited {
+        return Err(conflict("Research executor death is not established"));
+    }
+
+    let call = format!("{key}1");
+    let (usage, 1) = research_action_record(database, tx, "research.model_call_usage.v1", &call)?
+        .ok_or_else(|| conflict("Research usage evidence is missing"))?
+    else {
+        return Err(conflict("Research usage evidence changed"));
+    };
+    if usage["binding"] != actor["binding"]
+        || usage["response_digest"] != settlement.response_digest
+        || usage["usage_snapshot"] != terminal["usage_snapshot"]
+        || research_action_record(
+            database,
+            tx,
+            "research.model_call_intents.v1",
+            &format!("{key}2"),
+        )?
+        .is_some()
+        || research_action_record(
+            database,
+            tx,
+            "research.action_observation_intents.v1",
+            &call,
+        )?
+        .is_some()
+    {
+        return Err(conflict(
+            "Research response accounting or action effects changed",
+        ));
+    }
+    Ok(key)
+}
+
 pub fn execute(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -850,19 +961,50 @@ pub fn execute(
             updated_at_seconds,
             workspace,
             artifact_proof,
+            manuscript_settlement,
             physical_updated_at_ms,
-        } => workspace_put(
-            database,
-            transaction,
-            paper_hash,
-            lang,
-            *expected_revision,
-            *updated_at_seconds,
-            workspace,
-            artifact_proof.as_ref(),
-            *physical_updated_at_ms,
-        )
-        .map(Some),
+        } => {
+            let terminal = manuscript_settlement
+                .as_ref()
+                .map(|pending| {
+                    manuscript_terminal_key(database, transaction, pending)
+                        .map(|key| (key, &pending.terminal))
+                })
+                .transpose()?;
+            let saved = workspace_put(
+                database,
+                transaction,
+                paper_hash,
+                lang,
+                *expected_revision,
+                *updated_at_seconds,
+                workspace,
+                artifact_proof.as_ref(),
+                *physical_updated_at_ms,
+            )?;
+            if let Some((logical_key, value)) = terminal {
+                let key = versioned_document::record_key(
+                    transaction.tenant_id(),
+                    transaction.owner_user_id(),
+                    ACTION_TERMINAL,
+                    &logical_key,
+                )?;
+                versioned_document::put(
+                    database,
+                    transaction,
+                    PutRequest {
+                        key,
+                        namespace: ACTION_TERMINAL.to_owned(),
+                        logical_key,
+                        value_json: serde_json::to_vec(value)
+                            .map_err(|_| invalid_input("invalid Research terminal result"))?,
+                        expected_version: Some(0),
+                        updated_at_ms: *physical_updated_at_ms,
+                    },
+                )?;
+            }
+            Ok(Some(saved))
+        }
     }
 }
 

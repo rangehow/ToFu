@@ -4,6 +4,7 @@ pub mod contracts;
 pub mod decisions;
 pub mod discovery_lit;
 pub mod execution_observation;
+pub mod manuscript_resume;
 pub mod observation_audit;
 pub mod program;
 pub mod published_resume;

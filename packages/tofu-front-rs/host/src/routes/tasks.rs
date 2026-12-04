@@ -1648,6 +1648,15 @@ async fn handle_get_task(
         }
     };
     let Some((record, updated_at_ms)) = owned else {
+        if !durable_only {
+            match super::research::load_public_action_task(routes, owner, task_id).await {
+                Ok(Some(action)) => {
+                    return Some(v4_conditional_read_response(method, headers, &action, request_id));
+                }
+                Ok(None) => {}
+                Err(error) => return Some(super::v4_storage_problem(method, &error, path, request_id, false)),
+            }
+        }
         return Some(v4_not_found(method, "Task not found", path, request_id));
     };
     let bounds = match read_event_bounds(routes, task_id).await {

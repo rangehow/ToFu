@@ -2,39 +2,89 @@
 //! record precedes file and index changes. The target ref moves last by CAS.
 
 use super::*;
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
 const PENDING: &str = "tofu-landing-pending.json";
 
-struct IndexLock(PathBuf);
+struct IndexLock {
+    path: PathBuf,
+    owner: PathBuf,
+    _lease: File,
+}
 
 impl IndexLock {
     fn acquire(index: &Path) -> ProjectResult<Self> {
         let path = index.with_file_name("index.lock");
+        let owner = index.with_file_name("tofu-landing-index-owner");
+        let lease = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(index.with_file_name("tofu-landing-publication.lock"))?;
+        lease.try_lock_exclusive().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                ProjectError::WorkspaceBusy("Another native landing owns the index".into())
+            } else {
+                error.into()
+            }
+        })?;
+        // The kernel releases the lease on process exit. Matching inodes prove
+        // that any surviving Git lock came from this publisher.
+        if Self::owns(&path, &owner) {
+            fs::remove_file(&path)?;
+        }
+        match fs::remove_file(&owner) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
         OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&path)
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    ProjectError::WorkspaceBusy(format!(
-                        "Git index lock exists at {}",
-                        path.display()
-                    ))
-                } else {
-                    landing_err(format!("locking {}: {error}", path.display()))
-                }
-            })?;
-        Ok(Self(path))
+            .mode(0o600)
+            .open(&owner)?;
+        let lock = Self {
+            path,
+            owner,
+            _lease: lease,
+        };
+        fs::hard_link(&lock.owner, &lock.path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                ProjectError::WorkspaceBusy(format!(
+                    "Git index lock exists at {}",
+                    lock.path.display()
+                ))
+            } else {
+                error.into()
+            }
+        })?;
+        Ok(lock)
+    }
+
+    fn owns(path: &Path, owner: &Path) -> bool {
+        match (fs::symlink_metadata(path), fs::symlink_metadata(owner)) {
+            (Ok(path), Ok(owner)) => {
+                path.is_file()
+                    && owner.is_file()
+                    && path.dev() == owner.dev()
+                    && path.ino() == owner.ino()
+            }
+            _ => false,
+        }
     }
 }
 
 impl Drop for IndexLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if Self::owns(&self.path, &self.owner) {
+            let _ = fs::remove_file(&self.path);
+        }
+        let _ = fs::remove_file(&self.owner);
     }
 }
 
@@ -86,7 +136,10 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> ProjectResult<()> {
     )
 }
 
-fn checkout(start: &Path, env: &HashMap<String, String>) -> ProjectResult<(String, PathBuf)> {
+pub(super) fn checkout(
+    start: &Path,
+    env: &HashMap<String, String>,
+) -> ProjectResult<(String, PathBuf)> {
     let top = cl_git(
         start,
         &["rev-parse", "--show-toplevel"],
@@ -108,6 +161,10 @@ fn checkout(start: &Path, env: &HashMap<String, String>) -> ProjectResult<(Strin
     )?
     .stdout_str();
     Ok((top, PathBuf::from(index.trim_end_matches('\n'))))
+}
+
+pub(super) fn pending_path(index: &Path) -> PathBuf {
+    index.with_file_name(PENDING)
 }
 
 fn ok(value: &Value) -> bool {
@@ -389,12 +446,28 @@ struct ConflictInputs {
 
 enum PublicationMode<'a> {
     Publish,
+    Queued { target: &'a str, branch: &'a str },
     Prepare(&'a Path),
     Resolve(&'a Path),
 }
 
 pub fn land(start: &Path, branch: &str, env: &HashMap<String, String>) -> ProjectResult<Value> {
     publish(start, branch, PublicationMode::Publish, env)
+}
+
+pub(super) fn land_queued(
+    start: &Path,
+    target: &str,
+    branch: &str,
+    source: &str,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    publish(
+        start,
+        source,
+        PublicationMode::Queued { target, branch },
+        env,
+    )
 }
 
 pub fn prepare_resolution(
@@ -527,7 +600,7 @@ fn publish(
         return Err(ProjectError::value("expected a branch name or commit"));
     }
     let (top, index) = checkout(start, env)?;
-    let record_path = index.with_file_name(PENDING);
+    let record_path = pending_path(&index);
     if record_path.exists() {
         return Ok(refused_json(
             "an interrupted landing is pending",
@@ -540,6 +613,14 @@ fn publish(
         return Ok(preflight);
     }
     let target = string(&preflight, "branch_ref")?;
+    if let PublicationMode::Queued {
+        target: expected, ..
+    } = mode
+    {
+        if expected != target {
+            return Err(landing_err("the integration checkout changed branches"));
+        }
+    }
     let validation =
         bl_land_now_validate_rust(&top, branch, target, string(&preflight, "source_ref")?, env)?;
     if !ok(&validation) {
@@ -590,18 +671,22 @@ fn publish(
     let families = gi_affected_families(&changed_paths);
     if families == ["i18n"] {
         if let Err(error) = verify_i18n_tree(Path::new(&top), tree, env) {
-            return Ok(refused_json(
+            let mut outcome = refused_json(
                 &error.to_string(),
                 families,
                 "Run npm run generate:i18n against the merged sources and retry.",
-            ));
+            );
+            outcome["repair_kind"] = json!("generated_outputs");
+            return Ok(outcome);
         }
     } else if !families.is_empty() {
-        return Ok(refused_json(
+        let mut outcome = refused_json(
             "landing requires generated-output reconciliation",
             families,
             "Reconcile generated outputs using their owning build.",
-        ));
+        );
+        outcome["repair_kind"] = json!("generated_outputs");
+        return Ok(outcome);
     }
     let mut plan = cl_plan_steps_rust(
         &top,
@@ -619,7 +704,17 @@ fn publish(
     let refusals = plan["refusals"]
         .as_array()
         .ok_or_else(|| landing_err("Git did not return landing refusals"))?;
-    if let PublicationMode::Publish = mode {
+    if matches!(
+        mode,
+        PublicationMode::Publish | PublicationMode::Queued { .. }
+    ) {
+        if matches!(mode, PublicationMode::Queued { .. })
+            && steps.iter().any(|step| step["carried"] == true)
+        {
+            return Err(ProjectError::WorkspaceBusy(
+                "the integration checkout acquired local edits".into(),
+            ));
+        }
         if !refusals.is_empty() {
             return Ok(refused_json(
                 "local edits overlap the landing",
@@ -710,7 +805,7 @@ fn publish(
                     step["executable"] = json!(step["new"]["mode"] == "100755");
                 }
             }
-            PublicationMode::Publish => unreachable!(),
+            PublicationMode::Publish | PublicationMode::Queued { .. } => unreachable!(),
         }
     }
     let unsupported: Vec<String> = steps
@@ -732,12 +827,31 @@ fn publish(
         source,
         &format!(
             "Merge '{}' into '{}'",
-            string(&preflight, "label")?,
+            match mode {
+                PublicationMode::Queued { branch, .. } => branch,
+                _ => string(&preflight, "label")?,
+            },
             string(&preflight, "target")?
         ),
         env,
     )?;
 
+    if matches!(mode, PublicationMode::Queued { .. })
+        && !cl_git(
+            Path::new(&top),
+            &["status", "--porcelain", "-z"],
+            env,
+            &[],
+            None,
+            true,
+        )?
+        .stdout
+        .is_empty()
+    {
+        return Err(ProjectError::WorkspaceBusy(
+            "the integration checkout has local edits".into(),
+        ));
+    }
     let _lock = IndexLock::acquire(&index)?;
     if record_path.exists() {
         return Ok(refused_json(
@@ -782,8 +896,11 @@ fn publish(
 
 pub fn recover(start: &Path, env: &HashMap<String, String>) -> ProjectResult<Value> {
     let (top, index) = checkout(start, env)?;
+    let record_path = pending_path(&index);
+    if !record_path.exists() {
+        return Ok(json!({"status": "no_pending_landing"}));
+    }
     let _lock = IndexLock::acquire(&index)?;
-    let record_path = index.with_file_name(PENDING);
     if !record_path.exists() {
         return Ok(json!({"status": "no_pending_landing"}));
     }
@@ -912,8 +1029,14 @@ mod tests {
 
         let receipt = land(top, "topic", &std::env::vars().collect()).unwrap();
         assert_eq!(receipt["status"], "landed", "{receipt}");
-        assert_eq!(fs::read_to_string(top.join("created/nested/first")).unwrap(), "one");
-        assert_eq!(fs::read_to_string(top.join("created/nested/second")).unwrap(), "two");
+        assert_eq!(
+            fs::read_to_string(top.join("created/nested/first")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            fs::read_to_string(top.join("created/nested/second")).unwrap(),
+            "two"
+        );
         assert!(!top.join(".git").join(PENDING).exists());
     }
 
@@ -1056,6 +1179,10 @@ mod tests {
         let journal = index.with_file_name(PENDING);
         write_atomic(&journal, &serde_json::to_vec(&record).unwrap(), 0o600).unwrap();
         cl_apply_steps(&root, &record.steps[..1], std::process::id()).unwrap();
+        let abandoned_owner = index.with_file_name("tofu-landing-index-owner");
+        let abandoned_lock = index.with_file_name("index.lock");
+        File::create(&abandoned_owner).unwrap();
+        fs::hard_link(&abandoned_owner, &abandoned_lock).unwrap();
         // Simulate a later editor after a publisher stopped mid-way.
         fs::write(top.join("two.txt"), "intervening edit\n").unwrap();
         let refusal = recover(top, &env).unwrap();
@@ -1067,6 +1194,8 @@ mod tests {
             "intervening edit\n"
         );
         assert!(journal.exists());
+        assert!(!abandoned_lock.exists());
+        assert!(!abandoned_owner.exists());
 
         fs::write(top.join("two.txt"), "old\n").unwrap();
         assert_eq!(recover(top, &env).unwrap()["status"], "landed");

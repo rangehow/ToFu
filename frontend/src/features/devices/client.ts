@@ -9,7 +9,7 @@
 import { ApiError, request as transportRequest, type RequestOptions } from '../../api/transport';
 import type {
   DefaultKind, DefaultsView, DefaultsWriteResponse, DevicePermissions, FabricOwnerConfig, FabricSnapshot,
-  HomeFacts, PermissionsView, Source, Tiers, WireBrowserClient, WireNode, WireWait,
+  HomeFacts, PermissionsView, ResourceChange, ResourceChangeIntent, Source, Tiers, WireBrowserClient, WireNode, WireWait,
 } from './model';
 
 export type Request = <T = unknown>(path: string, options?: RequestOptions) => Promise<T>;
@@ -39,6 +39,9 @@ export interface DevicesClient {
   setCeiling(nodeId: string, tiers: Partial<Tiers>, expectedRevision: number): Promise<DevicePermissions>;
   setDefault(kind: DefaultKind, nodeId: string | null): Promise<DefaultsWriteResponse>;
   saveFabricConfig?(config: FabricOwnerConfig, expectedVersion?: number): Promise<FabricSnapshot>;
+  createResourceChange?(intent: ResourceChangeIntent): Promise<ResourceChange>;
+  resourceChange?(id: string, signal: AbortSignal): Promise<ResourceChange>;
+  confirmResourceChange?(id: string): Promise<ResourceChange>;
   discoverSshHost?(nodeId: string): Promise<{ rev: number; manifest: unknown }>;
 }
 
@@ -108,6 +111,9 @@ export function createDevicesClient(request: Request = transportRequest): Device
       };
     }),
     fabric: signal => read(async () => get<FabricSnapshot>('/api/v4/devices/fabric', signal)),
+    createResourceChange: intent => send('/api/v4/resources/changes', 'POST', intent),
+    resourceChange: (id, signal) => get(`/api/v4/resources/changes/${path(id)}`, signal),
+    confirmResourceChange: id => send(`/api/v4/resources/changes/${path(id)}/confirm`, 'POST'),
     // The mint route ignores a body kind: the redeeming node declares its own kind.
     pairCode: base => request<PairCode>('/api/v4/desktop/pair-code', {
       method: 'POST', query: base ? { base } : {}, onError: 'throw',

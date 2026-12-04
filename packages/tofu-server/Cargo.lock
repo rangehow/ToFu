@@ -2190,6 +2190,7 @@ dependencies = [
  "tofu-project",
  "tofu-resource-fabric",
  "tofu-storage-client",
+ "tofu-tasks-handlers",
  "tofu-tools",
  "url",
  "webpki-roots",
@@ -2418,6 +2419,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "url",
 ]
 
 [[package]]

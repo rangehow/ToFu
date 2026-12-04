@@ -1076,6 +1076,12 @@ fields also omitted by the browser event stream.
 The corresponding `/turns/history` cursor page applies the same selectors
 before returning the older Turns.
 
+Ordinary text submissions accept `replyQuotes` as an array of strings.
+The submitted Turn keeps the message text and quoted excerpts separately.
+The resident worker renders the excerpts as quote blocks in the model prompt,
+including when replaying earlier Turns. Regeneration reads the saved excerpts,
+and its revision-bound `inputUpdate.replyQuotes` can replace or clear them.
+
 The browser can regenerate an ordinary text reply at the end of its lane
 through `POST /api/v4/conversations/{id}/turns/{turnId}/attempts`. The
 existing Turn keeps its identity. The storage authority checks both the
@@ -1105,6 +1111,17 @@ confirmed source usage. This route covers ordinary interrupted generation
 without an unfinished prose tail. If its successor also dies, storage retains
 the interruption for review. Specialized workflow operations retain their
 separate execution boundary.
+
+The same route accepts the advertised `checkpoint_resume` anchor for an
+ordinary interrupted Turn with a paid prose draft after a verified completed
+tool checkpoint. The authority moves the draft into the Turn's
+`rolledBack` history in the transaction that admits the successor. The
+checkpoint must cover the retained completed tool receipts. Before making a
+model call, the resident verifies the saved draft against the source log,
+proves the archived tool boundary, and restores all confirmed source use.
+Later Turns and their saved branches stay available. The resumed request
+starts from the verified checkpoint messages. The rollback history remains
+visible after the successor settles.
 
 ### 2.16 Content-addressed Paper report start
 

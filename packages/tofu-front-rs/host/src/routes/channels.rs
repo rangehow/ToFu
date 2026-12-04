@@ -2507,15 +2507,28 @@ async fn handle_bot_account_update(
         }
     }
 
-    // Dynamic fallthroughs for live probes, QR login, or active/enabling supervisor sessions.
+    let unavailable = match channel {
+        "qq" => "qq_unavailable",
+        "wechat" => "wechat_unavailable",
+        _ => "channel_runtime_unavailable",
+    };
     if channel == "qq" && resolved_secret.is_some() && app_id.is_some() {
-        return None;
+        return Some(channel_error(
+            method, unavailable, "Live QQ probing requires the native channel runtime",
+            path, request_id,
+        ));
     }
     if login_opt == Some(true) {
-        return None;
+        return Some(channel_error(
+            method, unavailable, "QR login requires the native channel runtime",
+            path, request_id,
+        ));
     }
     if !stop_only && (was_enabled || enabled_opt == Some(true)) {
-        return None;
+        return Some(channel_error(
+            method, unavailable, "Enabling this channel requires the native channel runtime",
+            path, request_id,
+        ));
     }
 
     // Changes requiring a platform session were already refused above.
@@ -2529,7 +2542,9 @@ async fn handle_bot_account_update(
         })
         .await;
         if !matches!(save_res, Ok(Ok(_))) {
-            return None;
+            return Some(crate::routes::v4_internal_error(
+                method, "Failed to store the channel secret", path, request_id,
+            ));
         }
     }
 
@@ -2557,7 +2572,10 @@ async fn handle_bot_account_update(
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            return None;
+            return Some(channel_error(
+                method, unavailable, "The active account requires the native channel runtime",
+                path, request_id,
+            ));
         }
         let plan = tofu_channels_router::channels::platforms::bots_apply_update(&json!({
             "current": current,

@@ -1258,7 +1258,7 @@ fn retained_bot_accounts_can_be_disabled_or_cancel_setup_via_real_storage() {
         let response = request_with_body(
             server.address, "PUT", &format!("/api/v4/channels/{channel}"), None, payload,
         );
-        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{channel} {payload}: {response}");
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
     let qq = put("qq", r#"{"enabled":false}"#, 200);

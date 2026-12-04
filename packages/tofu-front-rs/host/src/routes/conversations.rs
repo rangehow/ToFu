@@ -8958,6 +8958,8 @@ async fn handle_compact_conversation(
     let metadata_count = conv_obj
         .get("metadata")
         .and_then(|metadata| metadata.get("msg_count"))
+        .or_else(|| conv_obj.get("msgCount"))
+        .or_else(|| conv_obj.get("msg_count"))
         .and_then(Value::as_i64);
     if protection.is_none() && metadata_count == Some(0) {
         return Some(v4_problem_with_code(

@@ -993,6 +993,32 @@ lock before changing the checkout. Treating every dirty file as a conflict
 obscures independent edits, while publishing directly from a preview would
 race writers.
 
+### Rust publication and recovery
+
+From the chosen target checkout, run `tofu-project-cli land <branch>`.
+`--into <checkout>` selects the target explicitly from another directory.
+The publisher plans the committed merge and the local carry-forward outside
+the index lock. Under `index.lock` it rechecks HEAD, the affected index
+entries, and the observed file identities. It writes affected working files,
+then publishes the prepared index, then advances the target branch with
+compare-and-swap. The receipt gives the previous HEAD and carried paths.
+Unrelated staged changes and the source branch are retained.
+
+Before the first write, the publisher syncs a mode-0600 recovery record in
+the checkout's Git directory. Its size is proportional to the affected
+file contents plus the prepared index, and it is removed on success.
+`tofu-project-cli recover-landing` resumes an interrupted publication when
+HEAD, the index and affected files still match the recorded before or after
+states. Unexpected content leaves the record intact and identifies the
+affected paths. If Git's index lock remains after process death, verify
+its owner is gone before clearing it, then use the recovery command.
+
+Git's index lock coordinates Git writers. Independent filesystem editors can
+still race the file writes, so the publisher checks each file identity before
+writing and checks projected bytes again before advancing HEAD. Generated
+outputs that require regeneration and directory/type conflicts retain their
+owning reconciliation workflows.
+
 ### Retired Python publisher
 
 Problem: repository guidance has agents commit in an isolated worktree and merge the branch into

@@ -6,6 +6,7 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::process;
 
 use serde_json::{json, Map, Value};
+use tofu_project::git_landing_engine::publication;
 use tofu_project::rpc::{dispatch_op, RpcState};
 
 const USAGE: &str = "\
@@ -13,6 +14,8 @@ tofu-project-cli — pure-Rust project shell analysis, workspace/delivery/lanes/
 
 USAGE:
   tofu-project-cli <COMMAND> [--json <PAYLOAD>]
+  tofu-project-cli land <BRANCH> [--into <CHECKOUT>]
+  tofu-project-cli recover-landing [--into <CHECKOUT>]
   tofu-project-cli jsonl
 
 COMMANDS:
@@ -156,6 +159,32 @@ fn run_jsonl() -> Result<(), String> {
     Ok(())
 }
 
+fn run_landing(args: &[String]) -> Result<bool, String> {
+    let (branch, remaining) = match args[0].as_str() {
+        "land" => {
+            let branch = args.get(1).ok_or("land requires a branch")?;
+            (Some(branch.as_str()), &args[2..])
+        }
+        _ => (None, &args[1..]),
+    };
+    let checkout = match remaining {
+        [] => env::current_dir().map_err(|error| error.to_string())?,
+        [option, path] if option == "--into" => std::path::PathBuf::from(path),
+        _ => return Err("expected --into <checkout>".into()),
+    };
+    let environment = env::vars().collect();
+    let result = match branch {
+        Some(branch) => publication::land(&checkout, branch, &environment),
+        None => publication::recover(&checkout, &environment),
+    }
+    .map_err(|error| error.to_json_string())?;
+    println!("{result}");
+    Ok(matches!(
+        result["status"].as_str(),
+        Some("landed" | "already-merged" | "no_pending_landing")
+    ))
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
@@ -165,6 +194,16 @@ fn main() {
     if matches!(args[0].as_str(), "-V" | "--version") {
         println!("tofu-project-cli {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    if matches!(args[0].as_str(), "land" | "recover-landing") {
+        match run_landing(&args) {
+            Ok(true) => return,
+            Ok(false) => process::exit(1),
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        }
     }
     let res = if args[0] == "jsonl" {
         run_jsonl()

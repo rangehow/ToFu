@@ -247,6 +247,15 @@ subscribers (chain of recall). Text above the ordinary tool-result inline
 limit (`lib.tools.result_value.INLINE_LIMIT`) is spilled to an owner-scoped
 tool-result artifact and referenced by `artifact_ref` and event ID.
 
+**Native non-waking observations.** For a subscribed GitHub thread, the
+owner-bound channel child appends a `reference` to the Global Router's
+existing project mailbox after all current subscribers have durable
+`started`, `steered`, or `queued` Turn receipts for the event. It uses the
+mailbox's ticket, locator and immutable arrival protocol. The observation
+receipt names the immutable original for that event and subscriber set.
+Replays reuse the original even after partial receipt writes. This
+path leaves Turn dispatch and final event routing to their existing owners.
+
 **Native delivery preparation.** The owner-bound Rust channel child reads
 the current Global Router binding from its server-owned home and checks
 destination conversations through the same tenant-scoped storage session.

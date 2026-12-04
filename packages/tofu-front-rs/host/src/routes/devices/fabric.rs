@@ -432,22 +432,29 @@ pub(super) async fn put(
         Ok(patch) => patch,
         Err(message) => return v4_bad_request(method, &message, path, request_id),
     };
-    let Some(expected) = patch
-        .remove("expected_version")
-        .and_then(|v| v.as_i64())
-        .filter(|v| *v >= 0)
-    else {
-        return v4_bad_request(method, "expected_version is required", path, request_id);
+    let expected = match patch.remove("expected_version") {
+        Some(value) => match value.as_i64().filter(|version| *version >= 0) {
+            Some(version) => Some(version),
+            None => {
+                return v4_bad_request(
+                    method,
+                    "expected_version must be a nonnegative integer",
+                    path,
+                    request_id,
+                )
+            }
+        },
+        None => None,
     };
     let (mut config, rev) = match load_config(routes, owner).await {
         Ok(result) => result,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-    if expected != rev {
+    if expected.is_some_and(|version| version != rev) {
         return v4_problem_with_code(
             method,
             StatusCode::CONFLICT,
-            "conflict",
+            "fabric_config_conflict",
             "The resource configuration changed. Refresh it and review the change again.",
             path,
             request_id,

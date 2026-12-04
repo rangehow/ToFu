@@ -506,3 +506,36 @@ fn a_proven_unsent_request_stays_queued_until_the_shared_recovery_time() {
     .unwrap();
     assert_eq!(item(&store.client, FIRST)["state"], "sent");
 }
+
+#[test]
+fn a_rate_limit_refusal_can_retry_only_after_complete_history() {
+    let store = Store::new();
+    store.queue(FIRST, THREAD, 1, "unknown");
+    let mut paused = item(&store.client, FIRST);
+    paused["error"] = json!("rate_limited");
+    put(&store.client, &format!("u7/outbox/{FIRST}"), paused);
+
+    executor(&store.client, |request| {
+        assert!(request.body.is_none());
+        Ok(response(500, Value::Null, &[]))
+    })
+    .run_pass()
+    .unwrap();
+    assert_eq!(item(&store.client, FIRST)["state"], "unknown");
+
+    let report = executor(&store.client, |request| {
+        assert!(request.body.is_none());
+        Ok(response(200, json!([]), &[]))
+    })
+    .run_pass()
+    .unwrap();
+    assert_eq!(item(&store.client, FIRST)["state"], "queued");
+    assert!(report.retry_at_ms.is_some());
+    executor(&store.client, |request| {
+        assert!(request.body.is_some());
+        Ok(response(201, comment(111, 19, FIRST), &[]))
+    })
+    .run_pass()
+    .unwrap();
+    assert_eq!(item(&store.client, FIRST)["state"], "sent");
+}

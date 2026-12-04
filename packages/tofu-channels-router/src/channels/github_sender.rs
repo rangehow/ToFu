@@ -567,6 +567,23 @@ impl GitHubOutbox {
                     .map_or(Step::Blocked, |_| Step::Sent));
             }
             let next = github::parse_link_rel(response.header("link"), "next");
+            // A definitive rate-limit response permits retry after complete
+            // reconciliation. A timeout or interrupted send has no such evidence.
+            if next.is_empty() && item["error"] == "rate_limited" {
+                let now = now_ms();
+                let mut queued = transition(
+                    "channels.outbox.reconcile_text",
+                    json!({"record": item, "owner_uid": account.uid, "now_ms": now, "history": []}),
+                )?["record"]
+                    .clone();
+                queued
+                    .as_object_mut()
+                    .expect("reconciliation record")
+                    .remove("notBeforeMs");
+                return Ok(self
+                    .compare_put(key, row, queued)?
+                    .map_or(Step::Blocked, |_| Step::Deferred(Some(now))));
+            }
             let Some(next_page) = request_target(&account.base, &page, &next) else {
                 break;
             };

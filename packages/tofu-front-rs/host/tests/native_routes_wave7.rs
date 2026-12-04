@@ -933,6 +933,7 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
         1,
         "conv-w7",
         json!({
+            "message_page": {"total_count":1,"start":0,"end":1},
             "metadata": {"id": "conv-w7", "title": "Wave7 Conv", "updated_at": 1700000000},
             "messages": [{"role": "user", "content": "Hello Wave7"}],
         }),

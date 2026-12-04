@@ -18,6 +18,13 @@ crate-type = ["rlib"]
 name = "tofu-channels-router-cli"
 path = "src/bin/tofu_channels_router_cli.rs"
 
+[features]
+native-outbox = ["dep:tofu-storage-client"]
+
+[[test]]
+name = "github_sender"
+required-features = ["native-outbox"]
+
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -26,6 +33,11 @@ regex = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 url = "2"
+tofu-storage-client = { path = "../tofu-storage-client", optional = true }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tofu-db = { path = "../tofu-db", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

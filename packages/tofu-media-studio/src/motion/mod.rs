@@ -11,6 +11,7 @@ pub mod engine_helpers;
 pub mod fill;
 pub mod fonts;
 pub mod gates;
+pub mod initial_production;
 pub mod quality;
 pub mod recipe;
 pub mod render;

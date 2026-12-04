@@ -125,7 +125,11 @@ impl HumanGateDecision {
             return None;
         }
         let deadline = request["continuation"]["expires_at"].as_f64()?;
+        let automatic_expiry = self.answer.is_null();
         let resolution = match self.mode.as_str() {
+            "approve" if automatic_expiry && deadline > 0.0 && now_seconds >= deadline => {
+                "cancelled"
+            }
             "approve" if deadline > 0.0 && self.answer.is_boolean() => {
                 if now_seconds >= deadline {
                     "cancelled"
@@ -154,7 +158,7 @@ impl HumanGateDecision {
             || claim["key"] != request["continuation"]["key"]
             || claim["input_hash"] != request["continuation"]["input_hash"]
             || claim["decision_request_id"] != self.request_id
-            || claim["decision_answer"] != self.answer
+            || claim.get("decision_answer") != Some(&self.answer)
             || claim["result"]["aborted"] != aborted
             || claim["continuation_claim"]
                 .as_str()
@@ -164,6 +168,9 @@ impl HumanGateDecision {
             || resolved["node_id"] != request["node_id"]
             || resolved["mode"] != self.mode
             || resolved["resolution"] != resolution
+            || (resolved["continuation_expired"] == true) != automatic_expiry
+            || (automatic_expiry
+                && self.final_text() != request["continuation"]["context"].as_str())
             || complete["type"] != "flow_complete"
             || complete["lifecycle_status"] != terminal
             || complete["ok"].as_bool() != Some(!aborted)

@@ -4921,6 +4921,11 @@ fn exercise_fenced_project_consultation(
     if let Some(http) = &http {
         let empty = "/api/v4/project/coordination/assignments?path=%2Fempty-documented-project";
         assert_eq!(http.request("GET", empty, SQL_PROJECT_TOKEN, None, 200)["data"]["assignments"], json!([]));
+        client.command("project.dispatch.commit", json!({
+            "user_id":OWNER_ID,"project_path":"/empty-documented-project","expected_revision":0,
+            "head":{"dagPump":{}},"changes":[],
+        }).as_object(), Some("another-project-owner-starts-the-head"), None).unwrap();
+        assert_eq!(http.request("GET", empty, SQL_PROJECT_TOKEN, None, 200)["data"]["assignments"], json!([]));
         let dispatch = |kind, id, status| http.dispatch(SQL_PROJECT_TOKEN, project, kind, id, status);
         let response = dispatch("assignments", "unsupported", 501);
         assert_eq!(response["code"], "project_dispatch_scope_unavailable");

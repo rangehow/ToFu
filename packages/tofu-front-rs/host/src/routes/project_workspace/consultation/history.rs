@@ -26,7 +26,12 @@ impl Dispatch<'_> {
             Err(error) => return Err(error),
         };
         let state = &head["value"]["state"];
-        if state.as_object().is_some_and(Map::is_empty) {
+        // Other project services can own parts of the same head before assignment
+        // history has entered cutover. The format identifies a history snapshot.
+        if state
+            .as_object()
+            .is_some_and(|state| !state.contains_key("format"))
+        {
             return Ok(false);
         }
         seg_validate_head(

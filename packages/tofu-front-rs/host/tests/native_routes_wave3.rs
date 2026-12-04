@@ -2932,7 +2932,7 @@ async fn artifacts_and_paper_full_crud_and_fallthroughs() {
 // ── Test 9: MyDay Full CRUD + Linked Goal Fallthrough
 
 #[tokio::test]
-async fn myday_goals_full_crud_and_linked_fallthrough() {
+async fn myday_goals_full_crud_and_unavailable_linked_evidence() {
     let store = Wave3MockStore::new();
     let (server, _, _) = start_wave3_server(Arc::clone(&store), None).await;
     let auth1 = &[
@@ -3047,7 +3047,7 @@ async fn myday_goals_full_crud_and_linked_fallthrough() {
     assert_eq!(list.json()["data"]["goals"].as_array().unwrap().len(), 1);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Linked goal falls through on GET, then DELETE /link unlinks natively!
+    // A legacy incomplete link keeps the goal visible without claiming evidence.
     let (mut linked_goal, ver2) = store
         .get_record("myday.goal.v1", &format!("1:{gid}"))
         .unwrap();
@@ -3055,10 +3055,12 @@ async fn myday_goals_full_crud_and_linked_fallthrough() {
     store.seed_record("myday.goal.v1", &format!("1:{gid}"), linked_goal, ver2);
 
     let list_linked = send_req(server.addr, "GET", "/api/v4/myday/goals", auth1, b"").await;
-    assert_eq!(
-        list_linked.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    assert_eq!(list_linked.status, 200);
+    let linked = &list_linked.json()["data"]["goals"][0];
+    assert_eq!(linked["id"], gid);
+    assert_eq!(linked["request"]["available"], false);
+    assert!(linked["progress"]["percent"].is_null());
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     let unlinked = send_req(
         server.addr,

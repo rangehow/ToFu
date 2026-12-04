@@ -698,14 +698,14 @@ he checks items off himself.
   is not cancelled; every counted item weighs the same. Floor means 100 only
   when everything counted is done. The server computes it on every view.
 - A goal can map to one Coordinator request (`link`: project, Coordinator,
-  `request.delegation.attemptId`, the owner's request Turn). Its Workers are
-  evidence items read fresh on every view, through one bounded source-cohort
-  read (`ProjectDispatchRepository.request_rows`) and the owner's live-task
-  set. No attempt, delivery or transcript is read: grant revoked → cancelled;
-  reworked by a later Worker → cancelled (superseded); Coordinator review
-  accept → completed; no execution → pending; live task → in progress
-  (running); review rework or reject → in progress; otherwise in progress
-  (awaiting review). A settled request is reported as such and is not turned
+  `request.delegation.attemptId`, the owner's request Turn). The native link
+  and goal-list routes read the selected owner's exact source cohort and
+  settlement from the project dispatch store. Worker state uses that evidence
+  and the owner's running jobs. A revoked or superseded grant is cancelled,
+  Coordinator acceptance completes the item, and rejection cancels it. A
+  Worker without execution is pending. Running, rework and awaiting review
+  are in progress. Worker evidence uses no attempt, delivery or transcript.
+  A settled request is reported as such and is not turned
   into done items. The owner's status on a Worker item is stored as an
   override (`origin` evidence, `manual`); "follow Worker" removes it.
 - Bounded load (DB measurement 2026-11-08: 249 concurrent calendar scans

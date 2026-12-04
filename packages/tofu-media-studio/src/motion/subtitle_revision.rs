@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use super::subtitle_publication::{
     publish_subtitle_revision, recover_subtitle_publication, PublishedSubtitleRevision, SourceState,
 };
-use super::{audio_cues::sha256_file, gates, srt, subtitle};
+use super::{audio_cues::sha256_file, concat, gates, srt, subtitle};
 
 const FILM_DURATION_TOLERANCE_S: f64 = 0.15;
 
@@ -139,19 +139,15 @@ pub fn prepare_subtitle_revision(
             .ok_or_else(|| invalid("ASS compilation failed"))?;
         fs::write(stage.join("subtitles.ass"), ass)?;
         let media = stage.join("final.mp4");
+        let subtitle_filter = stage_subtitle_filter(&stage, &manifest)?;
         let output = run(Command::new(request.ffmpeg)
             .current_dir(&stage)
-            .args(["-nostdin", "-loglevel", "error", "-n", "-i"])
+            .args(["-nostdin", "-loglevel", "warning", "-n", "-i"])
             .arg(&master)
             .arg("-i")
             .arg(&published)
+            .args(["-map", "0:v:0", "-map", "1:a?", "-vf", subtitle_filter])
             .args([
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a?",
-                "-vf",
-                "ass=subtitles.ass",
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
@@ -168,6 +164,9 @@ pub fn prepare_subtitle_revision(
             .arg(&media))?;
         if !output.status.success() {
             return Err(io::Error::other("subtitle codec failed"));
+        }
+        if concat::font_burn_failed(&String::from_utf8_lossy(&output.stderr)) {
+            return Err(invalid("subtitle renderer could not find a fallback font"));
         }
         let media_digest = sha256_file(&owned_input(&stage, "final.mp4")?)?;
         let verified = probe(request.ffprobe, &media, run)?;
@@ -200,6 +199,33 @@ pub fn prepare_subtitle_revision(
         let _ = fs::remove_dir_all(request.candidate_dir);
     }
     result
+}
+
+fn stage_subtitle_filter(stage: &Path, manifest: &Value) -> io::Result<&'static str> {
+    let fontsdir = match manifest.get("burn_in_fontsdir") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(path)) => path.trim(),
+        Some(_) => return Err(invalid("invalid subtitle font directory")),
+    };
+    if fontsdir.is_empty() {
+        return Ok("ass=subtitles.ass");
+    }
+    let source = Path::new(fontsdir).canonicalize()?;
+    if !source.is_dir() {
+        return Err(invalid("subtitle font path is not a directory"));
+    }
+    // Pass a fixed local name instead of embedding a path in FFmpeg's filter grammar.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(source, stage.join("fonts"))?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(source, stage.join("fonts"))?;
+    #[cfg(any(unix, windows))]
+    return Ok("ass=subtitles.ass:fontsdir=fonts");
+    #[cfg(not(any(unix, windows)))]
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "subtitle font directory requires symbolic links",
+    ))
 }
 
 pub(super) fn owned_manifest(job: &Path, owner_id: u64) -> io::Result<Value> {

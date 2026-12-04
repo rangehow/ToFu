@@ -7,7 +7,7 @@
  * Entry point: createFabricPanel. Dependencies: ui kit, i18n, devices store.
  */
 import { t } from '../../i18n';
-import { createButton, createField, toast } from '../../ui';
+import { createButton, createDisclosureSummary, createField, toast } from '../../ui';
 import { el } from './dom';
 import type { DevicesStore } from './live';
 import type {
@@ -369,22 +369,24 @@ function renderSshForm(
   form.className = 'ui-card ui-stack devices-fabric__ssh-form';
   form.append(el('h3', 'devices-fabric__detail-title', t('devicesPage.fabric.addSshTitle')));
 
-  const idField = createField({ label: t('devicesPage.fabric.sshNodeId'), size: 'sm' });
-  (idField.control as HTMLInputElement).placeholder = 'backend-server';
   const hostField = createField({ label: t('devicesPage.fabric.sshHost'), size: 'sm' });
-  (hostField.control as HTMLInputElement).placeholder = '10.0.0.12';
+  (hostField.control as HTMLInputElement).placeholder = 'compute.example.com';
   const userField = createField({ label: t('devicesPage.fabric.sshUser'), size: 'sm' });
-  (userField.control as HTMLInputElement).placeholder = 'dev';
   const portField = createField({ label: t('devicesPage.fabric.sshPort'), value: '22', size: 'sm' });
   const knownHostsField = createField({ label: t('devicesPage.fabric.sshKnownHosts'), value: '~/.ssh/known_hosts', size: 'sm' });
   const keyFpField = createField({ label: t('devicesPage.fabric.sshHostKey'), size: 'sm' });
-  (keyFpField.control as HTMLInputElement).placeholder = 'SHA256:...';
+  (keyFpField.control as HTMLInputElement).placeholder = 'SHA256:…';
   const rootField = createField({ label: t('devicesPage.fabric.sshRootPath'), size: 'sm' });
   (rootField.control as HTMLInputElement).placeholder = '/srv/project';
 
   const grid = el('div', 'devices-fabric__ssh-grid');
-  grid.append(idField.el, hostField.el, userField.el, portField.el, knownHostsField.el, keyFpField.el, rootField.el);
-  form.append(grid);
+  grid.append(hostField.el, userField.el, keyFpField.el);
+  const advanced = el('details');
+  advanced.append(createDisclosureSummary(document, t('devicesPage.resources.connections')));
+  const options = el('div', 'devices-fabric__ssh-grid');
+  options.append(portField.el, knownHostsField.el, rootField.el);
+  advanced.append(options);
+  form.append(grid, advanced);
 
   const actions = el('div', 'ui-row ui-row--wrap');
   const save = createButton({
@@ -406,53 +408,56 @@ function renderSshForm(
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (!store.client.saveFabricConfig) return;
-    const nodeId = (idField.control as HTMLInputElement).value.trim();
     const host = (hostField.control as HTMLInputElement).value.trim();
     const user = (userField.control as HTMLInputElement).value.trim();
-    const port = Number.parseInt((portField.control as HTMLInputElement).value.trim() || '22', 10);
+    const port = Number((portField.control as HTMLInputElement).value.trim() || '22');
     const knownHosts = (knownHostsField.control as HTMLInputElement).value.trim();
     const hostKey = (keyFpField.control as HTMLInputElement).value.trim();
     const rootPath = (rootField.control as HTMLInputElement).value.trim();
-    if (!nodeId || !host || !user || !knownHosts || !hostKey || !rootPath) {
+    if (!host || !user || !knownHosts || !hostKey || !Number.isInteger(port) || port < 1 || port > 65535) {
       toast(t('devicesPage.fabric.sshMissingFields'), { variant: 'error' });
       return;
     }
+    const nodeId = 'ssh.' + host.toLowerCase().replace(/[^a-z\d.-]/g, '_') + '.' + port + '.' + user;
+    if (fabric.config.ssh_hosts.some(entry => entry.node_id === nodeId)) {
+      toast(t('devicesPage.fabric.sshExists'), { variant: 'error' });
+      return;
+    }
     state.busyAction = 'save-ssh';
-    rerender();
+    save.disabled = true;
     try {
       const next = structuredClone(fabric.config);
-      next.ssh_hosts = next.ssh_hosts.filter(h => h.node_id !== nodeId);
       next.ssh_hosts.push({
         node_id: nodeId,
-        name: nodeId,
-        online: true,
+        name: host,
+        online: false,
         labels: ['ssh'],
         ssh: {
           host,
-          port: Number.isFinite(port) && port > 0 ? port : 22,
+          port,
           user,
           known_hosts: knownHosts,
           host_key_sha256: hostKey,
           connect_timeout_s: 15,
         },
-        roots: [{
+        roots: rootPath ? [{
           resource_id: `${nodeId}.workspace`,
           name: 'workspace',
           path: rootPath,
-          read_only: false,
-          capabilities: ['workspace.exec'],
-        }],
-        read_write: true,
+          read_only: true,
+        }] : [],
+        read_write: false,
       });
       await store.client.saveFabricConfig(next, fabric.rev);
       state.sshFormOpen = false;
       toast(t('devicesPage.fabric.sshSaved', { name: nodeId }), { variant: 'success' });
       await store.refresh();
+      rerender();
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), { variant: 'error' });
     } finally {
       state.busyAction = null;
-      rerender();
+      save.disabled = false;
     }
   });
   return form;
@@ -475,7 +480,7 @@ export function renderFabricPanel(
   title.id = 'devicesFabricTitle';
   titleBox.append(title, el('p', 'devices-muted', t('devicesPage.fabric.subtitle')));
   header.append(titleBox);
-  if (store.client.saveFabricConfig) {
+  if (fabric.can_manage !== false && store.client.saveFabricConfig) {
     const addSsh = createButton({
       label: t('devicesPage.fabric.addSsh'),
       variant: 'secondary',

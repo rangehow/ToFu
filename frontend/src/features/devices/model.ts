@@ -223,6 +223,7 @@ export interface FabricOwnerConfig {
 
 export interface FabricSnapshot {
   available: boolean;
+  can_manage?: boolean;
   rev: number;
   config: FabricOwnerConfig;
   resource_center: FabricResourceCenter | null;

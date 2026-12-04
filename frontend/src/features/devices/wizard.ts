@@ -52,7 +52,7 @@ function codeBlock(value: string, className = ''): HTMLElement {
 }
 
 function headlessCommand(code: PairCode): string {
-  return code.command || `python -m lib.desktop_agent --join '${code.link}'`;
+  return code.command || `tofu node --join '${code.link}'`;
 }
 
 export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, confirmNodeId?: string,

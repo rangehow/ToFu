@@ -188,6 +188,84 @@ impl RemoteOp {
     }
 }
 
+// Use a file containing only the exact registered key. Strict host checking
+// against the original file alone would also accept its other trusted keys.
+pub fn discover_host(
+    mut access: SshAccess,
+    node_id: NodeId,
+    name: &str,
+) -> std::result::Result<crate::discovery::NodeManifest, TransportError> {
+    use base64::engine::general_purpose::STANDARD_NO_PAD;
+    use sha2::{Digest, Sha256};
+    access.validate().map_err(|error| TransportError::Refused {
+        detail: error.message,
+    })?;
+    let host = access.host.trim_start_matches('[').trim_end_matches(']');
+    let host_pattern = if access.port == 22 {
+        host.to_owned()
+    } else {
+        format!("[{host}]:{}", access.port)
+    };
+    let keys = Command::new("ssh-keygen")
+        .args(["-F", &host_pattern, "-f", &access.known_hosts])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| TransportError::Refused {
+            detail: "Could not read the registered SSH trust file".into(),
+        })?;
+    let mut pinned = tempfile::NamedTempFile::new().map_err(|_| TransportError::Refused {
+        detail: "Could not prepare the SSH trust file".into(),
+    })?;
+    let public_keys = String::from_utf8_lossy(&keys.stdout);
+    if public_keys
+        .lines()
+        .any(|line| line.starts_with("@revoked "))
+    {
+        return Err(TransportError::Refused {
+            detail: "The SSH host key has been revoked".into(),
+        });
+    }
+    let matching = public_keys
+        .lines()
+        .find_map(|line| {
+            let mut columns = line.split_ascii_whitespace();
+            let pattern = columns.next()?;
+            if pattern.starts_with(['#', '@']) {
+                return None;
+            }
+            let key_type = columns.next()?;
+            let encoded = columns.next()?;
+            let bytes = BASE64.decode(encoded).ok()?;
+            let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(&bytes)));
+            (fingerprint == access.host_key_sha256).then_some((key_type, encoded))
+        })
+        .ok_or_else(|| TransportError::Refused {
+            detail: "The registered SSH fingerprint is missing from the trust file".into(),
+        })?;
+    writeln!(pinned, "{host_pattern} {} {}", matching.0, matching.1).map_err(|_| {
+        TransportError::Refused {
+            detail: "Could not pin the SSH host key".into(),
+        }
+    })?;
+    access.known_hosts = pinned.path().to_string_lossy().into_owned();
+    let required_root = RootPath::parse("/").expect("valid discovery root");
+    let discovery_id = ResourceId::parse("ssh.discovery").expect("valid discovery resource ID");
+    let transport = SshTransport::new(access, required_root, node_id, discovery_id, "discovery")
+        .map_err(|error| TransportError::Refused {
+            detail: error.message,
+        })?;
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| TransportError::Refused {
+            detail: "System time unavailable".into(),
+        })?;
+    transport.discover(
+        name,
+        time.as_secs_f64(),
+        crate::discovery::MANIFEST_TTL_SECONDS,
+    )
+}
+
 /// Parse the key=value stdout emitted by `DISCOVER_SCRIPT` into a basic
 /// `NodeManifest` for an SSH-only (agentless) host.
 pub fn parse_discovery_output(
@@ -345,6 +423,8 @@ pub fn build_command(access: &SshAccess, op: &RemoteOp) -> Result<SshCommand> {
         }
     }
     let mut argv: Vec<String> = vec![
+        "-F".into(),
+        "/dev/null".into(),
         "-T".into(),
         "-o".into(),
         "BatchMode=yes".into(),
@@ -777,6 +857,21 @@ mod tests {
         assert!(joined.contains("-p 2222"));
         assert!(joined.contains("dev@gpu.example.com"));
         assert!(command.argv.last().unwrap().starts_with("sh -c '"));
+    }
+
+    #[test]
+    fn a_known_host_requires_the_registered_fingerprint_before_connecting() {
+        let trust = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            trust.path(),
+            "[gpu.example.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
+        ).unwrap();
+        let mut access = access();
+        access.known_hosts = trust.path().to_str().unwrap().into();
+        let result = discover_host(access, NodeId::parse("gpu").unwrap(), "GPU");
+        assert!(
+            matches!(result, Err(TransportError::Refused { detail }) if detail.contains("registered SSH fingerprint"))
+        );
     }
 
     #[test]

@@ -1,11 +1,10 @@
 # Resource Fabric 2.0: unified cluster resource & network topology
 
-Status: the Rust authority (`packages/tofu-resource-fabric/`), all 8 JSON Schema
-contracts, Native node auto-discovery (`packages/tofu-node/src/inventory/`),
-Home bridge/model-routing/egress/distributed-workspace/API wiring, and the
-Resource Center 2.0 UI (`frontend/src/features/devices/fabric_panel.ts`) + chat
-execution-location pill are implemented and verified. Remaining live-environment
-limits are stated under [Verification and limits](#verification-and-limits).
+The Rust front host now serves the resource catalog from the Resource Fabric
+crate and the selected storage authority. The Resources workspace uses that
+snapshot for search, resource detail, connections, and topology. From ordinary
+chat, `resource_query` reads registered resource identities. Active remote
+execution, Colab lifecycle, and migration jobs require their own runtime wiring.
 
 The multi-device design ([one Home, equal nodes](../MULTI_DEVICE_NETWORK_DESIGN.md),
 [remote execution](remote_execution.md)) answers *which device executes a
@@ -45,7 +44,7 @@ authority.
 | Outbound HTTP transport, proxies, route health observations | `lib/http_transport/`, `lib/network_routes.py` (`export_fabric_observations`) |
 | Task lifecycle, Turns, distributed workspace tool routing, approvals | `lib/tasks_pkg/`, `lib/agent_core/`, `lib/desktop/remote.py`, `lib/tasks_pkg/handlers/project.py` |
 | Resource Fabric 2.0 Rust authority (inventory, 7-dim manifest/delta, Network Fabric, Resource Graph, 5D joint placement, `tofu://` resolution, SSH execution & discovery, service topology, version & receipt decisions) | `packages/tofu-resource-fabric/` (`tofu-fabric`) and the 8 schemas in `contracts/{resource_fabric_v1,distributed_workspace_v1,service_resource_v1,node_manifest_v1,network_observation_v1,network_service_export_v1,resource_capability_v1,resource_graph_v1}.schema.json` |
-| Thin Python boundary & owner durable fabric config CAS (`resource_fabric_config`) | `lib/desktop/fabric.py`, `routes/api_v1/devices.py` (`/api/v4/devices/fabric*`) |
+| Native Fabric HTTP boundary and owner-scoped configuration CAS | `packages/tofu-front-rs/host/src/routes/devices/fabric.rs` |
 | Resource Center 2.0 UI & chat execution-location pill | `frontend/src/features/devices/fabric_panel.ts`, `frontend/src/features/devices/drawer.ts`, `frontend/src/runtime/sections/ui/tool_rounds.js` |
 
 The inventory is an ephemeral **projection**, not a second node or model
@@ -301,72 +300,46 @@ Deployment, Credential}` (`contracts/model_routing_v2.schema.json`).
 | grant revoked | no candidate, including other access paths |
 | shared filesystem | comparable across nodes through `filesystem_id` |
 
-## Python boundary & Resource Center 2.0 API/UI
+## Native API and Resources workspace
 
-`lib/desktop/fabric.py` locates the built `tofu-fabric` binary, sends one JSON
-object on stdin, and decodes one on stdout. It owns no cache, inventory, retry
-loop, or fallback Python implementation (missing binary reports
-`fabric_unavailable`).
+- `GET /api/v4/resources` returns the owner-scoped graph and inventory summary
+  without the administrator's edit configuration.
+- `GET /api/v4/devices/fabric` keeps the existing snapshot shape for the browser.
+  Callers with the capabilities scope may read the projection. Administrators
+  also receive edit configuration.
+- `PUT /api/v4/devices/fabric/config` validates the complete resulting graph
+  before committing the selected storage authority's expected revision and
+  publishing `devices.changed`.
+- `POST /api/v4/devices/fabric/ssh-hosts/<node_id>/discover` probes a registered
+  SSH host using its exact pinned host key, then saves the observation against
+  the configuration revision used for that probe.
+- Native polls from credentials bound to active owner nodes carry validated
+  manifests and deltas, with a resync response on gaps. Current liveness is
+  process-local. A successful reconnect starts a fresh observation stream.
+  Observations do not grant operational capabilities.
 
-CLI commands: `self-check`, `build-inventory`, `validate`, `resource-center`,
-`resolve`, `resolve-uri`, `place`, `capabilities`, `version-check`, `retry`,
-`plan`, `service-topology`, `ssh-argv`, `ssh-exec`, `ssh-parse-discovery`,
-`apply-manifest`, `apply-delta`, `network-observe`, `network-topology`,
-`network-place`, `network-settle-task`, `resource-graph`, `joint-place`.
-
-HTTP API (`routes/api_v1/devices.py`, OpenAPI contract `contracts/api_v1.yaml`):
-- `GET /api/v4/devices/fabric` — owner's Resource Center 2.0 projection (nodes,
-  manifests, reachability matrix, network exports, workspaces, services,
-  resource graph summary).
-- `PUT /api/v4/devices/fabric/config` — validates through `tofu-fabric` before
-  committing via storage CAS (`resource_fabric_config`) and emitting
-  `devices.changed`.
-- `POST /api/v4/devices/fabric/ssh-hosts/<node_id>/discover` — runs read-only
-  SSH host discovery and stores the discovered manifest.
-
-UI (`frontend/src/features/devices/fabric_panel.ts`, `drawer.ts`):
-- Mounted inside the Devices page when `sources.fabric` is available (gracefully
-  omitted on older Homes).
-- Four tabs: **Nodes & compute** (hardware/GPU/runtimes/reachability/shared
-  resources + SSH Discover button), **Model pool**, **Workspaces**, and
-  **Network & services** (directed reachability matrix, authorized exports,
-  service topology), plus an inline **Add SSH host** onboarding form.
+The main workspace remains reachable at `#/devices`. Its default view is a
+searchable catalog. Connection settings and topology open on demand. Chat
+handoff preserves the existing draft and requires the user to send it.
+`resource_query` returns registration identities without credentials,
+configuration bodies, or claims about live placement. It is advertised in
+ordinary owner conversations with storage when the tool engine supports
+conversation interaction.
 
 ## Verification and limits
 
 ```sh
-# Rust Resource Fabric 2.0 authority (156 tests: unit + Part-1 + Part-2 + 8-schema contracts)
-make fabric-test
-
-# Native Rust node check/clippy/fmt
-cd packages/tofu-node && cargo check --locked --offline && cargo clippy --locked --offline --lib --bins -- -D warnings && cargo fmt --check
-
-# Home integration, bridge, model routing, hardware-never-limits-work
-PYTHONPATH=$PWD .venv/bin/python3 -m pytest -q \
-  tests/desktop/test_resource_fabric_boundary.py \
-  tests/desktop/test_resource_fabric_v2_integration.py \
-  tests/desktop/test_device_routing.py \
-  tests/desktop/test_desktop_bridge_v3.py \
-  tests/meta/test_hardware_never_limits_work.py
-
-# Frontend Resource Center 2.0 UI, i18n, styles, typecheck, production bundle canary
-npm run test:unit -- frontend/src/features/devices/
+cargo test --locked --offline -p tofu-resource-fabric
+cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.toml --test native_routes_wave7 resource_
+cargo check --locked --offline --manifest-path packages/tofu-execution-host/Cargo.toml
+npm run test:unit -- frontend/src/features/devices
 npm run typecheck:modules
-PATH="$PWD/.venv/bin:$PATH" PYTHONPATH=$PWD npm run build:frontend
 ```
 
-Explicit limits not exercised by the offline automated suite:
-- **Live multi-host SSH soak**: SSH command construction, escaping, containment,
-  exit mapping, and remote POSIX scripts (including `Discover`, atomic versioned
-  write, conflict, `ListDir`, `FindFiles`, `Grep`, `RunCommand`) are exercised
-  under local `sh` against temporary directories, not against live remote SSH
-  daemons. A live multi-host soak remains required before claiming production
-  SSH behavior.
-- **`packages/tofu-node` unit test dev-dependency**: `cargo check --locked --offline`
-  and `cargo clippy --locked --offline --lib --bins -- -D warnings` pass cleanly;
-  `cargo test --offline` in `packages/tofu-node` cannot run in this offline
-  environment because dev-dependency `jsonschema` requires uncached crate
-  `borrow-or-share v0.2.4`.
+The HTTP tests exercise scoped projections and version conflicts plus a bound
+node's manifest, stale delta, and a different credential's poll. Live SSH,
+native bridge command delivery, authentic Google Colab execution, and actual
+cross-node cutover are separate runtime exercises.
 
 ## Alternatives considered
 

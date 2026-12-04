@@ -4614,8 +4614,8 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/devices.py",
-        handler: "device_fabric",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+        handler: "get",
     },
     Operation {
         method: "PUT",
@@ -4630,8 +4630,8 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/devices.py",
-        handler: "update_device_fabric_config",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+        handler: "put",
     },
     Operation {
         method: "POST",
@@ -4646,7 +4646,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/devices.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "discover_ssh_host",
     },
     Operation {
@@ -10760,6 +10760,22 @@ pub static OPERATIONS: &[Operation] = &[
         documented: true,
         owner: "routes/api_v1/research.py",
         handler: "research_workspace_draft_protocol",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/resources"),
+        rule: "/api/v4/resources",
+        operation_id: Some("resources_list"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("capabilities"),
+        public: Some(false),
+        required_scopes: Some(&["capabilities"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+        handler: "get",
     },
     Operation {
         method: "GET",
@@ -41579,6 +41595,19 @@ pub type ApiV1DevicesV4UpdateDeviceDefaults3PutResponseN500 = Problem;
 
 /// `503` JSON response of `PUT /api/v4/devices/defaults`.
 pub type ApiV1DevicesV4UpdateDeviceDefaults3PutResponseN503 = Problem;
+
+/// `200` JSON response of `GET /api/v4/resources`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourcesListResponseN200 {
+    #[serde(rename = "data")]
+    pub data: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `503` JSON response of `GET /api/v4/resources`.
+pub type ResourcesListResponseN503 = Problem;
 
 /// `200` JSON response of `GET /api/v4/devices/fabric`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

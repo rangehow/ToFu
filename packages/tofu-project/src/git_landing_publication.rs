@@ -373,43 +373,59 @@ fn finish(
         "previous_head": record.head, "source": record.source, "carried_paths": carried}))
 }
 
-fn verify_i18n_tree(root: &Path, tree: &str, env: &HashMap<String, String>) -> ProjectResult<()> {
-    let snapshot = TempDirGuard::new("tofu-landing-i18n-")?;
+fn verify_generated_tree(
+    root: &Path,
+    tree: &str,
+    family: &str,
+    env: &HashMap<String, String>,
+) -> ProjectResult<()> {
+    let snapshot = TempDirGuard::new("tofu-landing-generated-")?;
     let archive = snapshot.path().join("candidate.tar");
     let archive_arg = format!("--output={}", archive.display());
-    let generator = gi_command("i18n", true, "")?;
-    cl_git(
-        root,
-        &[
-            "archive",
-            &archive_arg,
-            tree,
-            "--",
-            "frontend/src/i18n",
-            &generator[1],
+    let generator = gi_command(family, true, "")?;
+    let sources = match family {
+        "i18n" => vec!["frontend/src/i18n", generator[1].as_str()],
+        "styles" => vec![
+            "frontend/src",
+            generator[1].as_str(),
+            "scripts/style_token_policy.mjs",
+            "static/styles.css",
+            "static/settings.css",
         ],
-        env,
-        &[],
-        None,
-        true,
-    )?;
+        _ => {
+            return Err(landing_err(format!(
+                "unsupported generated family: {family}"
+            )))
+        }
+    };
+    let mut archive_arguments = vec!["archive", &archive_arg, tree, "--"];
+    archive_arguments.extend(sources);
+    cl_git(root, &archive_arguments, env, &[], None, true)?;
     let extracted = Command::new("tar")
         .args(["-xf"])
         .arg(&archive)
         .current_dir(snapshot.path())
         .output()
-        .map_err(|error| landing_err(format!("extracting merged locale sources: {error}")))?;
+        .map_err(|error| landing_err(format!("extracting merged {family} sources: {error}")))?;
     if !extracted.status.success() {
-        return Err(landing_err("could not extract merged locale sources"));
+        return Err(landing_err(format!(
+            "could not extract merged {family} sources"
+        )));
+    }
+    if family == "styles" && root.join("node_modules").is_dir() {
+        std::os::unix::fs::symlink(
+            root.join("node_modules"),
+            snapshot.path().join("node_modules"),
+        )?;
     }
     let verified = Command::new(&generator[0])
         .args(&generator[1..])
         .current_dir(snapshot.path())
         .output()
-        .map_err(|error| landing_err(format!("running the locale generator: {error}")))?;
+        .map_err(|error| landing_err(format!("running the {family} generator: {error}")))?;
     if !verified.status.success() {
         return Err(landing_err(format!(
-            "merged locale artifacts failed verification: {}",
+            "merged {family} artifacts failed verification: {}",
             truncate_chars(String::from_utf8_lossy(&verified.stderr).trim(), 800)
         )));
     }
@@ -669,24 +685,32 @@ fn publish(
         ));
     }
     let families = gi_affected_families(&changed_paths);
-    if families == ["i18n"] {
-        if let Err(error) = verify_i18n_tree(Path::new(&top), tree, env) {
+    for family in families {
+        let (verification, command) = match family.as_str() {
+            "i18n" => (
+                verify_generated_tree(Path::new(&top), tree, &family, env),
+                "npm run generate:i18n",
+            ),
+            "styles" => (
+                verify_generated_tree(Path::new(&top), tree, &family, env),
+                "npm run generate:styles",
+            ),
+            _ => (
+                Err(landing_err(
+                    "landing requires generated-output reconciliation",
+                )),
+                "the owning generator",
+            ),
+        };
+        if let Err(error) = verification {
             let mut outcome = refused_json(
                 &error.to_string(),
-                families,
-                "Run npm run generate:i18n against the merged sources and retry.",
+                vec![family],
+                &format!("Run {command} against the merged sources and retry."),
             );
             outcome["repair_kind"] = json!("generated_outputs");
             return Ok(outcome);
         }
-    } else if !families.is_empty() {
-        let mut outcome = refused_json(
-            "landing requires generated-output reconciliation",
-            families,
-            "Reconcile generated outputs using their owning build.",
-        );
-        outcome["repair_kind"] = json!("generated_outputs");
-        return Ok(outcome);
     }
     let mut plan = cl_plan_steps_rust(
         &top,
@@ -960,6 +984,53 @@ mod tests {
         let accepted = land(top, source_branch, &env).unwrap();
         assert_eq!(accepted["status"], "landed", "{accepted}");
         assert_eq!(fs::read_to_string(top.join(generated)).unwrap(), "updated");
+    }
+
+    #[test]
+    fn styles_and_locales_must_both_match_before_publication() {
+        let repo = fixture();
+        let top = repo.path();
+        let locale = "frontend/src/i18n/locales/en.json";
+        let locale_out = "frontend/src/i18n/contract.generated.ts";
+        let css = "frontend/src/styles/style.css";
+        let css_out = "static/styles.css";
+        let locale_gen = "scripts/gen_i18n_contract.mjs";
+        let css_gen = "scripts/compose_frontend_styles.mjs";
+        for path in [locale, locale_out, css, css_out, locale_gen, css_gen] {
+            fs::create_dir_all(top.join(path).parent().unwrap()).unwrap();
+        }
+        for path in [locale, locale_out, css, css_out] {
+            fs::write(top.join(path), "original").unwrap();
+        }
+        for (source, generated, generator) in
+            [(locale, locale_out, locale_gen), (css, css_out, css_gen)]
+        {
+            fs::write(top.join(generator), format!(
+                "import {{readFileSync}} from 'node:fs';\nif (readFileSync('{source}', 'utf8') !== readFileSync('{generated}', 'utf8')) process.exit(1);\n"
+            )).unwrap();
+        }
+        fs::write(top.join("scripts/style_token_policy.mjs"), "").unwrap();
+        fs::write(top.join("static/settings.css"), "").unwrap();
+        git(top, &["add", "."]);
+        git(top, &["commit", "-qm", "presentation authority"]);
+        let before = git(top, &["rev-parse", "HEAD"]);
+        git(top, &["switch", "-qc", "presentation"]);
+        for path in [locale, locale_out, css] {
+            fs::write(top.join(path), "updated").unwrap();
+        }
+        git(top, &["commit", "-qam", "update presentation"]);
+        git(top, &["switch", "--quiet", "main"]);
+        let env = std::env::vars().collect();
+        let refused = land(top, "presentation", &env).unwrap();
+        assert_eq!(refused["status"], "refused", "{refused}");
+        assert_eq!(refused["paths"], json!(["styles"]));
+        assert_eq!(git(top, &["rev-parse", "HEAD"]), before);
+        git(top, &["switch", "--quiet", "presentation"]);
+        fs::write(top.join(css_out), "updated").unwrap();
+        git(top, &["commit", "-qam", "generate styles"]);
+        git(top, &["switch", "--quiet", "main"]);
+        let landed = land(top, "presentation", &env).unwrap();
+        assert_eq!(landed["status"], "landed", "{landed}");
     }
 
     fn fixture() -> TempDirGuard {

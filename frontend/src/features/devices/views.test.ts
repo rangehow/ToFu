@@ -76,11 +76,11 @@ function fakeStore(overrides: Partial<DevicesSnapshot> = {}) {
 const ports = { backToChat: vi.fn(), openDevice: vi.fn(), openWizard: vi.fn(), ensureRelay: vi.fn() };
 
 it.each([
-  { language: 'en', catalog: en, title: 'Devices', home: 'Your Tofu',
+  { language: 'en', catalog: en, title: 'Resources', home: 'Your Tofu',
     fleet: 'Your devices', role: 'A computer',
     body: 'Your conversations, memory and approvals are stored here. Every device below works with this same Tofu; this tab is just a window onto it.',
     states: ['Connected', 'Offline', 'Never connected', 'Waiting for you to confirm', 'Two devices share one identity'] },
-  { language: 'zh', catalog: zh, title: '设备', home: '你的 Tofu',
+  { language: 'zh', catalog: zh, title: '资源', home: '你的 Tofu',
     fleet: '你的设备', role: '一台电脑',
     body: '对话、记忆和审批都保存在这里。下面的设备都连接着同一个 Tofu；这个标签页只是它的一个窗口。',
     states: ['已连接', '离线', '从未连接', '等待你确认', '两台设备使用了同一个身份'] },

@@ -36,6 +36,7 @@ pub mod path;
 pub mod placement;
 pub mod policy;
 pub mod receipt;
+pub mod registered;
 pub mod resource_graph;
 pub mod service;
 pub mod summary;

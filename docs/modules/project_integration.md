@@ -1021,12 +1021,11 @@ writing and checks projected bytes again before advancing HEAD. Generated
 outputs that require regeneration and directory/type conflicts retain their
 owning reconciliation workflows.
 
-For a landing that changes only the i18n generated family, the publisher
-exports the merged locale inputs, generator and artifacts to a temporary
-directory and runs the generator in check mode before taking the index lock.
-It publishes the verified merge tree and returns a refusal if the catalogs
-are stale. Checking the source branch alone could miss changes contributed
-by the target branch.
+For landings that change locale or stylesheet sources, the publisher exports
+the merged inputs, generators and artifacts to a temporary directory and
+runs each affected generator in check mode before taking the index lock.
+Stylesheet validation uses the checkout's installed Node dependencies.
+The publisher refuses stale generated content in the merge tree.
 
 ### Resolve overlapping local edits
 

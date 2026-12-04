@@ -1,0 +1,127 @@
+//! Owner-bound use of the Home command queue by native HTTP callers.
+
+use super::{
+    ceiling_tiers, now_seconds, random_hex, read_device_policy_from_store,
+    read_node_row_from_store, sha256_hex,
+};
+use crate::routes::RouteStore;
+use serde_json::{json, Value};
+use std::time::Duration;
+use tofu_desktop::{state::NewCommand, DesktopEngine};
+use tokio::sync::Notify;
+use tokio::time::{timeout_at, Instant};
+
+// Shared desktop login uses a five-second pickup and result deadline.
+const CODEX_LOGIN_DEADLINE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct CommandBinding {
+    pub(super) owner_scope: String,
+    pub(super) agent_key: String,
+}
+
+impl CommandBinding {
+    pub(super) fn new(owner: i64, tenant: &str, node_id: &str, credential_id: &str) -> Self {
+        let owner_scope = json!([owner, tenant]).to_string();
+        let key = json!([owner, tenant, node_id, credential_id]).to_string();
+        Self {
+            owner_scope,
+            agent_key: sha256_hex(key.as_bytes()),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::routes) struct DesktopCommands {
+    pub(super) engine: DesktopEngine,
+    pub(super) completed: Notify,
+}
+
+struct PendingCommand<'a> {
+    engine: &'a DesktopEngine,
+    id: String,
+}
+
+impl Drop for PendingCommand<'_> {
+    fn drop(&mut self) {
+        self.engine.retire_command(&self.id);
+    }
+}
+
+impl DesktopCommands {
+    pub(in crate::routes) async fn codex_binding(
+        &self,
+        store: &RouteStore,
+        owner: i64,
+        tenant: &str,
+        node_id: &str,
+    ) -> Option<String> {
+        let (policy, _) = read_device_policy_from_store(store, owner).await.ok()?;
+        if ceiling_tiers(&policy, node_id)["codex_login"] != true {
+            return None;
+        }
+        let (node, _) = read_node_row_from_store(store, owner, node_id)
+            .await
+            .ok()??;
+        if node["state"] != "active" || node["nodeId"] != node_id {
+            return None;
+        }
+        let credential = node["credentialId"].as_str()?;
+        let binding = CommandBinding::new(owner, tenant, node_id, credential);
+        let agent = self.engine.agent_snapshot(&binding.agent_key);
+        let codex_login = &agent["capabilities"]["codex_login"];
+        if self
+            .engine
+            .online_connection(&binding.agent_key, &binding.owner_scope, now_seconds())
+            .is_null()
+            || !(codex_login.as_u64() == Some(1) || codex_login.as_bool() == Some(true))
+        {
+            return None;
+        }
+        Some(credential.to_owned())
+    }
+
+    pub(in crate::routes) async fn read_codex_login(
+        &self,
+        owner: i64,
+        tenant: &str,
+        node_id: &str,
+        credential: &str,
+        account: &str,
+    ) -> Option<Value> {
+        let binding = CommandBinding::new(owner, tenant, node_id, credential);
+        let nonce = random_hex(16).ok()?;
+        let id = format!("codex-login:{nonce}");
+        let deadline = Instant::now() + CODEX_LOGIN_DEADLINE;
+        self.engine
+            .enqueue_command(NewCommand {
+                cmd_type: "codex_login_read".to_owned(),
+                params: json!({"account_id":account}),
+                target_agent_id: Some(binding.agent_key),
+                user_id: binding.owner_scope,
+                cmd_id: id.clone(),
+                ttl: Some(CODEX_LOGIN_DEADLINE.as_secs_f64()),
+                stream_limits: None,
+                fire_and_forget: false,
+                now: now_seconds(),
+            })
+            .ok()?;
+        let pending = PendingCommand {
+            engine: &self.engine,
+            id,
+        };
+        loop {
+            let notified = self.completed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let mut command = self.engine.command_snapshot(&pending.id, false);
+            if command.is_null() || Instant::now() >= deadline {
+                return None;
+            }
+            if command["settled"] == true {
+                return command["error"].is_null().then(|| command["result"].take());
+            }
+            timeout_at(deadline, notified).await.ok()?;
+        }
+    }
+}

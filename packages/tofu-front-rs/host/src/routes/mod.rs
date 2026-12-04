@@ -965,11 +965,15 @@ impl NativeRoutes {
     }
 
     /// Maximum request body bytes collected for a claimed mutation route.
-    /// Multipart upload routes receive a 32 MiB ceiling (with per-handler exact
-    /// limits); JSON routes keep the 2 MiB ceiling.
+    /// Multipart uploads have a 32 MiB ceiling. Bridge polls include their
+    /// protocol payload budgets in addition to ordinary JSON framing.
     pub fn max_mutation_body_bytes(&self, method: &Method, path: &str) -> usize {
         if *method == Method::POST && path == "/api/browser/poll" {
             return tofu_browser::bridge::MAX_POLL_BODY_BYTES;
+        }
+        if *method == Method::POST && path == "/api/desktop/poll" {
+            return crate::MAX_NATIVE_JSON_BODY_BYTES
+                + tofu_desktop::config::poll_output_byte_budget();
         }
         if (*method == Method::POST
             && matches!(

@@ -110,7 +110,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a resource registration, workspace move or rollback, or a Colab runtime request. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
+                "description": "Prepare a resource registration, workspace move, service endpoint cutover, rollback, or Colab runtime request. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -252,11 +252,13 @@ fn change_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "operation": {"type": "string", "enum": ["register_ssh", "register_service", "prepare_colab", "move_workspace", "rollback_workspace"]},
+            "operation": {"type": "string", "enum": ["register_ssh", "register_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service"]},
             "workspace_id":{"type":"string","description":"The stable workspace ID to move."},
             "alias":{"type":"string","description":"The binding to move when the workspace has several."},
             "target_resource_id":{"type":"string","description":"The registered workspace resource that will receive the verified copy."},
-            "change_id":{"type":"string","description":"The applied workspace move ID to roll back."},
+            "change_id":{"type":"string","description":"The applied move or cutover ID to roll back."},
+            "service_id":{"type":"string","description":"The stable external service ID to move."},
+            "health_endpoint":{"type":"string","description":"Optional readiness URL on the same origin as the destination."},
             "requirements": {
                 "type": "object",
                 "description": "Optional Colab hardware constraints. Omit unused constraints.",
@@ -268,7 +270,7 @@ fn change_schema() -> Value {
                 "additionalProperties": false
             },
             "name": {"type": "string", "description": "Required for a service, optional for SSH."},
-            "endpoint": {"type": "string", "description": "For register_service, an HTTP(S) endpoint without credentials or query parameters."},
+            "endpoint": {"type": "string", "description": "The new HTTP(S) service endpoint, without credentials or query parameters."},
             "host": {"type": "string", "description": "For register_ssh, the authorized host."},
             "user": {"type": "string", "description": "For register_ssh, the account name."},
             "port": {"type": "integer", "description": "SSH port, defaults to 22."},

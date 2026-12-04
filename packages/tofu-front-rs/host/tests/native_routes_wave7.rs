@@ -1893,3 +1893,88 @@ async fn workspace_migration_copies_replays_a_lost_cutover_and_checks_rollback()
     assert_eq!(store.records.lock().unwrap()[&config_key].1, 3);
     assert_eq!(std::fs::read(target.join("payload.bin")).unwrap(), [0, 0x80, 0xff]);
 }
+
+#[tokio::test]
+async fn service_endpoint_cutover_checks_readiness_preserves_identity_and_rolls_back() {
+    use tofu_front_host::routes::resource_endpoint_probe::{
+        ResourceEndpointNetworkError, ResourceEndpointProbe,
+    };
+    struct Probe {
+        status: AtomicUsize,
+        calls: Mutex<Vec<(u64, String)>>,
+    }
+    impl ResourceEndpointProbe for Probe {
+        fn status<'a>(
+            &'a self,
+            owner: u64,
+            url: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<
+            Output = Result<StatusCode, ResourceEndpointNetworkError>,
+        > + Send + 'a>> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push((owner, url.to_owned()));
+                Ok(StatusCode::from_u16(self.status.load(Ordering::SeqCst) as u16).unwrap())
+            })
+        }
+    }
+    let store = Wave7MockStore::new();
+    let probe = Arc::new(Probe { status: AtomicUsize::new(302), calls: Mutex::new(Vec::new()) });
+    let routes = NativeRoutes::with_store(store.clone()).with_resource_endpoint_probe(probe.clone());
+    let reader = make_principal(1, "chat", &["capabilities"], false);
+    let admin = make_principal(1, "admin", &["admin"], false);
+    let outsider = make_principal(2, "outside", &["admin"], false);
+    let collection = "/api/v4/resources/changes";
+    let old = "https://old.example.test/v1";
+    let new = "https://ready.example.test/v1";
+    let ready = "https://ready.example.test/health";
+    let (status, registration) = resource_change_request(&routes, Method::POST, collection, &reader,
+        json!({"operation":"register_service", "name":"Metrics", "endpoint":old})).await;
+    assert_eq!(status, StatusCode::CREATED, "{registration}");
+    let service = registration["data"]["preview"]["resource_id"].as_str().unwrap();
+    let registration_confirm = format!("{collection}/{}/confirm", registration["data"]["id"].as_str().unwrap());
+    assert_eq!(resource_change_request(&routes, Method::POST, &registration_confirm, &admin, json!({})).await.0, StatusCode::OK);
+
+    let (status, _) = resource_change_request(&routes, Method::POST, collection, &reader,
+        json!({"operation":"move_service", "service_id":service, "endpoint":new, "health_endpoint":"https://other.example.test/health"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, move_draft) = resource_change_request(&routes, Method::POST, collection, &reader,
+        json!({"operation":"move_service", "service_id":service, "endpoint":new, "health_endpoint":ready})).await;
+    assert_eq!(status, StatusCode::CREATED, "{move_draft}");
+    let move_id = move_draft["data"]["id"].as_str().unwrap();
+    let confirm = format!("{collection}/{move_id}/confirm");
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &reader, json!({})).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &outsider, json!({})).await.0, StatusCode::NOT_FOUND);
+    assert!(probe.calls.lock().unwrap().is_empty());
+
+    let (status, _) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let key = ("resource_fabric_config".to_owned(), "1".to_owned());
+    assert_eq!(store.records.lock().unwrap()[&key].0["service_nodes"][0]["services"][0]["endpoint_ref"], old);
+    probe.status.store(204, Ordering::SeqCst);
+    store.lose_resource_receipt.store(true, Ordering::SeqCst);
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(store.records.lock().unwrap()[&key].1, 2);
+    drop(routes);
+
+    let routes = NativeRoutes::with_store(store.clone()).with_resource_endpoint_probe(probe.clone());
+    let (_, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(applied["data"]["state"], "applied", "{applied}");
+    assert_eq!(applied["data"]["service_endpoint"]["target"], new);
+    assert_eq!(probe.calls.lock().unwrap().as_slice(), &[(1, ready.into()), (1, ready.into())]);
+    let published = store.records.lock().unwrap()[&key].0["service_nodes"][0]["services"][0].clone();
+    assert_eq!(published["endpoint_ref"], new);
+    assert_eq!(published["service_id"], service);
+    assert_eq!(published["resource_id"], service);
+
+    let old_readiness = "https://old.example.test/ready";
+    let (_, rollback) = resource_change_request(&routes, Method::POST, collection, &reader,
+        json!({"operation":"rollback_service","change_id":move_id,"health_endpoint":old_readiness})).await;
+    let rollback = format!("{collection}/{}/confirm", rollback["data"]["id"].as_str().unwrap());
+    let (_, restored) = resource_change_request(&routes, Method::POST, &rollback, &admin, json!({})).await;
+    assert_eq!(restored["data"]["state"], "applied", "{restored}");
+    assert_eq!(probe.calls.lock().unwrap().last(), Some(&(1, old_readiness.into())));
+    assert_eq!(store.records.lock().unwrap()[&key].0["service_nodes"][0]["services"][0]["endpoint_ref"], old);
+    assert_eq!(store.records.lock().unwrap()[&key].1, 3);
+    let size = store.records.lock().unwrap()[&("resource_fabric.change.v1".into(), format!("1:{move_id}"))].0.to_string().len();
+    eprintln!("Settled service cutover record: {size} JSON bytes");
+}

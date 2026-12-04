@@ -52,6 +52,7 @@ use ring::digest::{Context, SHA256};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Cursor};
+use tofu_knowledge_studio::knowledge::indexed_document::MAX_OFFICE_XML_MEMBER_BYTES;
 use tofu_knowledge_studio::knowledge::ingest::extract_word_document_text;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -295,8 +296,6 @@ fn strip_xml_tags(xml: &str) -> String {
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
-
-pub(super) const MAX_OFFICE_XML_MEMBER_BYTES: u64 = 8 * 1024 * 1024;
 
 fn extract_ooxml_text(bytes: &[u8]) -> Option<String> {
     let max_xml_bytes = MAX_OFFICE_XML_MEMBER_BYTES as usize;

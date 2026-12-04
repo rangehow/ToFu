@@ -6206,6 +6206,10 @@ fn compile_knowledge(
             } else {
                 crate::knowledge::KnowledgeRequest::DocumentReplace {
                     document,
+                    expected_updated_at: payload.get("expected_updated_at").map(|value|
+                        value.as_f64().filter(|value| value.is_finite() && *value >= 0.0)
+                            .ok_or(SemanticExecutionError::InvalidPayload)
+                    ).transpose()?,
                     now_unix_ms,
                 }
             }

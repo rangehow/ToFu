@@ -41,6 +41,8 @@ mod manual_compaction_sql;
 
 #[path = "support/document_attachments.rs"]
 mod document_attachments;
+#[path = "support/knowledge_reindex.rs"]
+mod knowledge_reindex;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,
@@ -467,6 +469,12 @@ fn assert_document_attachment_lifecycle(server: &RunningServer) {
     assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
     assert!(headers.contains("application/vnd.openxmlformats-officedocument.wordprocessingml.document"), "{headers}");
     assert_eq!(&response[end_of_headers + 4..], word_document);
+    let word_id = document["data"]["attachment"]["attachmentId"].as_str().unwrap();
+    let reindexed = request_with_body(
+        server.address, "POST", &format!("/api/v4/knowledge/documents/{word_id}/reindex"), None, "{}",
+    );
+    assert!(reindexed.starts_with("HTTP/1.1 200 "), "{reindexed}");
+    assert!(reindexed.contains("\"method\":\"docx-local\""), "{reindexed}");
 }
 
 #[test]

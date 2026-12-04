@@ -205,6 +205,7 @@ fn supported_kind(
         | "knowledge.document.find_digest"
         | "knowledge.document.metadata"
         | "knowledge.document.content"
+        | "knowledge.catalog"
         | "conversation.count"
         | "conversation.get"
         | "conversation.list"
@@ -335,6 +336,10 @@ impl SessionTransport for SqlSession {
         } else if self.turn_event_owner_scope && operation == "turn.attempt.create"
             && payload.get("operation").and_then(Value::as_str) == Some("regenerate")
             && payload.get("dispatch_principal").is_some_and(Value::is_object)
+        {
+            Some("command")
+        } else if operation == "knowledge.document.replace"
+            && payload.get("expected_updated_at").is_some_and(Value::is_number)
         {
             Some("command")
         } else if role_operation.is_some() {

@@ -1899,6 +1899,7 @@ pub enum KnowledgeRequest {
     },
     DocumentReplace {
         document: ValidatedDocument,
+        expected_updated_at: Option<f64>,
         now_unix_ms: u64,
     },
     DocumentDelete {
@@ -2520,12 +2521,31 @@ fn document_replace(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     document: &ValidatedDocument,
+    expected_updated_at: Option<f64>,
     now_unix_ms: u64,
 ) -> io::Result<Option<Vec<u8>>> {
     let Some(current) = read_document_record(database, transaction, &document.id)? else {
         return Ok(None);
     };
     let old_assets = list_document_assets(database, transaction, &document.id)?;
+    if expected_updated_at.is_some_and(|expected| {
+        current.updated_at != expected || current.sha256 != document.sha256
+            || current.stored_name != document.stored_name || current.scope != document.scope
+            || current.created_at != document.created_at || current.name != document.name
+            || current.size_bytes != document.size_bytes
+            || current.media_metadata_json != document.media_metadata_json
+            || !old_assets.is_empty() || !document.assets.is_empty()
+    }) {
+        return Err(crate::semantic_executor::conflict_fence("Knowledge document changed before reindex"));
+    }
+    let mut reindexed;
+    let document = if let Some(expected) = expected_updated_at {
+        reindexed = document.clone();
+        reindexed.updated_at = seconds(now_unix_ms).max(expected.next_up());
+        &reindexed
+    } else {
+        document
+    };
     let old_names = old_assets
         .iter()
         .map(|asset| asset.stored_name.clone())
@@ -3397,8 +3417,9 @@ pub(crate) fn execute(
         } => document_create(database, transaction, document, *now_unix_ms).map(Some),
         KnowledgeRequest::DocumentReplace {
             document,
+            expected_updated_at,
             now_unix_ms,
-        } => document_replace(database, transaction, document, *now_unix_ms),
+        } => document_replace(database, transaction, document, *expected_updated_at, *now_unix_ms),
         KnowledgeRequest::DocumentDelete { document_id, expected_scope } => {
             document_delete(database, transaction, document_id, expected_scope.as_deref()).map(Some)
         }

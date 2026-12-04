@@ -9,6 +9,7 @@ use tofu_storage_client::{
 
 const MANIFEST: &str = "desktop.resource_manifest.v1";
 const NODE: &str = "gpu-fixture";
+const FOREIGN_NODE: &str = "gpu-foreign";
 const BRIDGE: &str = "tofu_live_paired_fixture_manifest_key";
 const UNRELATED: &str = "tofu_live_unrelated_fixture_manifest_key";
 const READER: &str = "tofu_live_reader_fixture_manifest_key";
@@ -18,6 +19,9 @@ fn sqlite_admits_manifest_and_delta_from_the_paired_v3_node() {
     let root = scratch("native-manifest-sql");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
     seed(|operation, payload, id| {
+        sidecar.seed(operation, payload, id);
+    });
+    seed_foreign(|operation, payload, id| {
         sidecar.seed(operation, payload, id);
     });
     verify(
@@ -34,7 +38,8 @@ fn tofudb_admits_manifest_and_delta_from_the_paired_v3_node() {
     let database = Arc::new(Mutex::new(
         AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
     ));
-    let authority = authority_with_database(Some(database));
+    let authority = authority_with_database(Some(database.clone()));
+    let foreign = authority_with_owner(Some(database), 2);
     let client = StorageV2Client::new(ClientConfig::new(
         "127.0.0.1",
         authority.port,
@@ -46,6 +51,20 @@ fn tofudb_admits_manifest_and_delta_from_the_paired_v3_node() {
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     seed(|operation, payload, id| {
         client
+            .command(operation, payload.as_object(), Some(id), None)
+            .unwrap();
+    });
+    let foreign_client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        foreign.port,
+        TOKEN.as_bytes(),
+        2,
+        Some(1),
+    ))
+    .unwrap();
+    foreign_client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    seed_foreign(|operation, payload, id| {
+        foreign_client
             .command(operation, payload.as_object(), Some(id), None)
             .unwrap();
     });
@@ -86,6 +105,27 @@ fn seed(command: impl Fn(&str, Value, &str)) {
              "known_hosts":"/tmp/fixture-known-hosts","host_key_sha256":"SHA256:abcdefghijklmnop",
              "connect_timeout_s":15},"roots":[]}]}}),
         "fixture-config",
+    );
+}
+
+fn seed_foreign(command: impl Fn(&str, Value, &str)) {
+    let key = format!("2:{FOREIGN_NODE}");
+    command(
+        "record.put",
+        json!({"namespace":"desktop.node.v1","key":key,
+        "user_id":2,"expected_version":0,"value":{"version":1,"owner":2,"nodeId":FOREIGN_NODE,
+        "state":"active","credentialId":"foreign-binding","name":"Foreign GPU","platform":"linux"}}),
+        "foreign-node",
+    );
+    command(
+        "record.put",
+        json!({"namespace":MANIFEST,"key":key,"user_id":2,"expected_version":0,
+        "value":{"credential_id":"foreign-binding","received_at_ms":1000,
+        "manifest":{"schema":"tofu.node-manifest/v1","node":{"id":FOREIGN_NODE,"name":"Foreign GPU",
+        "kind":"server","platform":"linux","architecture":"x86_64","boot_id":"foreign-boot"},
+        "inventory":{"generation":1,"discovery_state":"complete","discovery_source":"native",
+        "collected_at":1,"ttl_seconds":300}}}}),
+        "foreign-manifest",
     );
 }
 
@@ -169,6 +209,7 @@ fn verify(root: PathBuf, connection: Value, sqlite: bool) {
     assert_eq!(native["online"], true);
     assert_eq!(native["compute"]["cpu_cores"], 24);
     assert!(nodes.iter().any(|node| node["id"] == "ssh-fixture"));
+    assert!(nodes.iter().all(|node| node["id"] != FOREIGN_NODE));
     assert!(public["data"].get("config").is_none());
     assert!(!public.to_string().contains(BRIDGE));
 
@@ -185,8 +226,10 @@ fn verify(root: PathBuf, connection: Value, sqlite: bool) {
             .code,
         "database_conflict"
     );
-    assert!(selected(json!({"namespace":MANIFEST,"key":format!("2:{NODE}"),"user_id":2})).is_err());
+    let foreign =
+        selected(json!({"namespace":MANIFEST,"key":format!("2:{FOREIGN_NODE}"),"user_id":2}));
     if sqlite {
+        assert_eq!(foreign.unwrap_err().code, "database_forbidden");
         assert_eq!(
             selected(json!({"namespace":MANIFEST,"key":key,"user_id":1,"tenant_id":"other"}))
                 .unwrap_err()
@@ -204,6 +247,8 @@ fn verify(root: PathBuf, connection: Value, sqlite: bool) {
             "user_id":1,"after_key":"2:foreign","limit":64})
         )
         .is_err());
+    } else {
+        assert!(foreign.unwrap().is_null());
     }
 }
 

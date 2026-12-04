@@ -1430,6 +1430,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-conversation-sync"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "regex",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "tofu-db"
 version = "0.2.0"
 dependencies = [
@@ -1476,6 +1486,7 @@ dependencies = [
  "sha2",
  "tofu-browser",
  "tofu-contracts",
+ "tofu-conversation-sync",
  "tofu-front-push",
  "tofu-licensing",
  "tofu-orchestration",

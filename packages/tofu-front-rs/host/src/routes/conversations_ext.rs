@@ -17,7 +17,7 @@
 use super::conversations::{native_turn_command_error, raw_v3_ok};
 use crate::auth::AuthContext;
 use crate::routes::{
-    now_millis, now_seconds, parse_json_body, percent_decode_segment, query_param,
+    now_millis, parse_json_body, percent_decode_segment, query_param,
     require_owner_id, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
     v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_problem,
     v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
@@ -28,6 +28,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 const PENDING_RESUME_MAX_ITEMS: usize = 50;
+
+mod stop;
 
 enum ConvExtRoute {
     PendingResumeGet,
@@ -616,22 +618,11 @@ pub(crate) async fn handle(
             Some(abort_attempt(routes, owner, &attempt_id, method, path, request_id).await)
         }
         ConvExtRoute::ChatAbortConv(conv_id) => {
-            if require_owner_id(principal).is_none() {
-                return Some(v4_unauthorized(method, path, request_id));
-            }
-            if routes.has_execution_activity() {
-                return None;
-            }
-            Some(v4_json_response(
-                method,
-                StatusCode::OK,
-                &json!({
-                    "aborted": 0,
-                    "convId": conv_id,
-                    "timestamp": now_seconds(),
-                }),
-                request_id,
-            ))
+            let owner = match require_scope_opt(method, path, principal, "chat", request_id) {
+                Ok(owner) => owner,
+                Err(response) => return Some(response),
+            };
+            Some(stop::abort_before(routes, owner, &conv_id, method, path, request_id).await)
         }
     }
 }

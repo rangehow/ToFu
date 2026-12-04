@@ -296,13 +296,20 @@ impl SessionTransport for SqlSession {
                 status: 0,
                 payload: Vec::new(),
                 payload_value: Some({
-                    let value = &response["result"];
+                    let mut value = response["result"].clone();
+                    // The SQL authority can stage these consultations. Public
+                    // admission also needs a verified resident worker path.
+                    if operation == "system.schema_version" {
+                        if let Some(schema) = value.as_object_mut() {
+                            schema.remove("projectConsultationDispatch");
+                        }
+                    }
                     if operation == "credential.validate"
                         && value["owner_user_id"].as_u64() != Some(self.owner)
                     {
                         Value::Null
                     } else {
-                        value.clone()
+                        value
                     }
                 }),
                 error_code: None,

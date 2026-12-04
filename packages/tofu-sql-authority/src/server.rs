@@ -441,6 +441,7 @@ impl Server {
         match (kind.as_str(), operation.as_str()) {
             ("health", "system.health") => {
                 let mut health = self.backend.health();
+                health["ownerScopedWorkerClaims"] = json!(1);
                 if let Some(pipeline) = self.backend.logical_outbox() {
                     health["logical_outbox"] = pipeline.status();
                     if !pipeline.health_ready() {

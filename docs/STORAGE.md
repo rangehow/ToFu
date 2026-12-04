@@ -3197,3 +3197,11 @@ sending a request, the client rejects owner mismatches, generic record keys
 outside the verified project namespaces, tenant-bound SQL sessions, and worker
 operations that cannot enforce the configured owner. The public consultation
 capability requires an owner-scoped worker execution path.
+
+An authenticated Sidecar that publishes `ownerScopedWorkerClaims: 1` also
+accepts the configured owner on worker claim, horizon, heartbeat, defer,
+cancellation, and completion. Claim selection filters queued jobs and both
+current and older lease epochs before ordering candidates. The Rust client
+requests a persisted claim receipt so losing its reply cannot claim a second
+job. Legacy Sidecar callers that omit the owner keep their existing internal
+queue semantics.

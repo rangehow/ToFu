@@ -689,7 +689,8 @@ impl Poll<'_> {
             "replyToExternalId":event["reply_to_external_id"].as_str().unwrap_or_default(),
             "replyToSenderId":event["reply_to_sender_id"].as_str().unwrap_or_default(),
             "replyToMessageId":"","clientId":"","url":event["url"],"media":[],
-            "disposition":disposition,"state":"pending","deliveries":[],"recordedAtMs":now_ms()});
+            "disposition":disposition,"state":"pending","deliveries":[],"recordedAtMs":now_ms(),
+            "ingressSource":super::pending_delivery::github_source(&self.inbox.storage,&self.account)});
         if self.inbox.put(&key, &Value::Null, &value)?.is_none()
             && self.inbox.get(&key)?["value"]["eventId"] != event_id
         {

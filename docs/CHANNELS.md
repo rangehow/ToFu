@@ -247,6 +247,19 @@ subscribers (chain of recall). Text above the ordinary tool-result inline
 limit (`lib.tools.result_value.INLINE_LIMIT`) is spilled to an owner-scoped
 tool-result artifact and referenced by `artifact_ref` and event ID.
 
+**Native delivery preparation.** The owner-bound Rust channel child reads
+the current Global Router binding from its server-owned home and checks
+destination conversations through the same tenant-scoped storage session.
+New GitHub event claims record their owner, tenant, verified provider
+identity and API origin. The planner accepts only matching pending records
+and reuses the channel routing rules, receipt exclusions and nonhuman
+rendering. It returns route, event and thread versions for later admission.
+It keeps events with missing or stale source bindings pending. This read stage leaves
+Turn creation and receipt acceptance to the execution owner. Conversation execution still
+requires an attended user identity. The delivery owner needs trusted
+nonhuman grants, scope, revocation and cost admission before it can submit
+these plans, as specified by `conversation_execution_identity_v1`.
+
 **Alternatives rejected:** a second inbox, queue or wake loop (constraint 4);
 batching windows or debounce intervals (constraint 5); wrapping command text
 in metadata (breaks verbatim forwarding).

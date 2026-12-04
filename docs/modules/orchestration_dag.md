@@ -80,8 +80,13 @@ exited between the commands. The storage integration reopens the authority
 without a wake or launch from the admitting client. Startup recovery preserves the queued role and its accepted checkpoint.
 Headless replay and checkpoint publication require the current worker lease.
 The task terminal checkpoint and its final replay event commit together.
-Dispatching the model request and publishing the orchestration outcome
-remain required before the public route can admit model roles.
+The TofuDB worker records model entry with the graph's start events before
+dispatch. A replacement lease can observe that entry and cannot obtain
+a fresh permission to send the same request. The current worker closes
+the run and publishes its final graph events using the saved terminal
+checkpoint version. The run remains eligible for recovery if the worker
+exits between checkpoint settlement and graph publication. The public
+model route stays gated until the resident consumes these operations.
 
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 

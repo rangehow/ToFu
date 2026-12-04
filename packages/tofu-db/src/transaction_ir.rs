@@ -91,22 +91,31 @@ fn execute_fenced_indexed_append(
     worker_claim: Option<&crate::worker_job::PublicationClaim>,
 ) -> io::Result<Vec<u8>> {
     if crate::orchestration::text_role::is_task_id(&request.task_id) {
-        let reserved_type = matches!(request.event_type.as_str(), "start" | "done" | "error" | "aborted");
+        let reserved_type = matches!(
+            request.event_type.as_str(),
+            "start" | "done" | "error" | "aborted"
+        );
         let denied = if reserved_type {
             Some("orchestration_role_checkpoint_required")
         } else {
             match crate::worker_job::require_orchestration_role_claim(
-                database, transaction, &request.task_id, worker_claim, false,
+                database,
+                transaction,
+                &request.task_id,
+                worker_claim,
+                crate::worker_job::RolePublication::Progress,
             ) {
                 Ok(_) => None,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Some("worker_claim_stale"),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    Some("worker_claim_stale")
+                }
                 Err(error) => return Err(error),
             }
         };
         if let Some(reason) = denied {
             return serde_json::to_vec(&json!({"inserted": false, "rejected": reason,
                 "task_id": request.task_id, "sequence": request.application_sequence}))
-                .map_err(|_| invalid_input("role event rejection cannot be encoded"));
+            .map_err(|_| invalid_input("role event rejection cannot be encoded"));
         }
     }
     let worker_root =

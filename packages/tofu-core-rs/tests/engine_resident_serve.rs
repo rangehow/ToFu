@@ -3070,7 +3070,9 @@ while IFS= read -r line; do
         printf x >> "$4/wake-requests"
         printf '{"id":%s,"result":{"woken":true}}\n' "$id"
         ;;
-      *'"method":"channel_github_account_probe"'*'"owner_user_id":7'*'"token":"fixture-account-token"'*)
+      *'"method":"channel_github_account_probe"'*)
+        case "$line" in *'"owner_user_id":7'*) ;; *) exit 6 ;; esac
+        case "$line" in *'"token":"fixture-account-token"'*) ;; *) exit 7 ;; esac
         printf x >> "$4/account-probe-requests"
         printf '{"id":%s,"result":{"account":{"identity":{"uid":"19"}}}}\n' "$id"
         ;;

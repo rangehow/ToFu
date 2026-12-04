@@ -1124,6 +1124,103 @@ fn resident_serve_sigkill_mid_turn_recovers_via_engine_recovery_on_restart() {
 }
 
 #[test]
+fn resident_serve_does_not_resume_a_stopped_attempt_after_worker_sigkill() {
+    let root = unique_test_dir("stopped-before-takeover");
+    let db_dir = root.join("db");
+    let data_root = root.join("data");
+    let storage_cfg = root.join("storage.json");
+    let control_file = root.join("control.json");
+    let db = IsolatedTofuDb::open_or_init(db_dir);
+    db.write_storage_config(&storage_cfg);
+    let client = db.client();
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&requests);
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(Some(release_rx));
+    let partial = "Durable partial answer";
+    let provider = MockHttpServer::start(move |mut socket| {
+        read_http_post_json(&mut socket);
+        let request = observed.fetch_add(1, Ordering::Relaxed);
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &sse_text(partial)).unwrap();
+        if request == 0 {
+            let release = release_rx.lock().unwrap().take().unwrap();
+            let _ = release.recv_timeout(WATCHDOG);
+        } else {
+            sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
+            socket.write_all(b"0\r\n\r\n").unwrap();
+        }
+    });
+    let child = ResidentChild::spawn(
+        &storage_cfg,
+        &data_root,
+        &control_file,
+        &provider.base_url(),
+        "worker-stopped-old",
+        root.join("old.stderr"),
+    );
+    let conversation = "stopped-before-takeover";
+    let (turn_id, attempt_id, task_id) = enqueue_turn(
+        &client,
+        conversation,
+        "Wait for Stop",
+        json!({"model": "gpt-4.1"}),
+        conversation,
+    );
+    wait_until("running attempt with a durable partial answer", || {
+        let turn = read_turn_record(&client, OWNER_ID, conversation, &turn_id).ok()?;
+        (turn["status"] == "running" && turn["projection"]["content"] == partial).then_some(turn)
+    });
+    let dead = child.sigkill_and_reap();
+    release_tx.send(()).unwrap();
+
+    // The owner commits Stop while no worker can observe it in memory.
+    let receipt = client
+        .command(
+            "worker_job.request_cancel",
+            json!({"task_id": task_id, "user_id": OWNER_ID, "now_ms": now_unix_ms(),
+            "reason": "attempt_stopped_by_user"})
+            .as_object(),
+            Some("stop-dead-worker"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(receipt["accepted"], true);
+    assert_eq!(receipt["job"]["status"], "running");
+    client.close();
+    let db = IsolatedTofuDb::open_or_init(db.shutdown());
+    db.write_storage_config(&storage_cfg);
+    let client = db.client();
+    let child = ResidentChild::spawn(
+        &storage_cfg,
+        &data_root,
+        &control_file,
+        &provider.base_url(),
+        "worker-stopped-takeover",
+        root.join("takeover.stderr"),
+    );
+    assert_ne!(child.pid(), dead);
+    let job = wait_until("stopped attempt's job closes across takeover", || {
+        let job = read_worker_job(&client, &task_id);
+        (job["status"] == "cancelled").then_some(job)
+    });
+    assert_eq!(job["cancelSequence"], 1);
+    child.terminate_and_expect_clean_exit();
+
+    let turn = read_turn_record(&client, OWNER_ID, conversation, &turn_id).unwrap();
+    assert_eq!(turn["status"], "interrupted");
+    assert_eq!(turn["settlement"]["cause"], "user_abort");
+    assert_eq!(turn["projection"]["content"], partial);
+    assert_eq!(turn["currentAttemptId"], attempt_id);
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+
+    drop(provider);
+    db.shutdown();
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn resident_serve_concurrent_jobs_run_without_pool_cap() {
     const CONCURRENT_JOBS: usize = 3;
     let root = unique_test_dir("concurrent");

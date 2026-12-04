@@ -66,9 +66,9 @@ use super::storage_v2::{
     claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,
     dispatch_attempt_worker, heartbeat_worker_job, list_compaction_archives, read_attempt,
     read_checkpoint_archive, read_turn_record, retire_attempt_interrupted, start_attempt,
-    verify_worker_claim_state, CheckpointArchive, PreparedTurnEvent, SteerRequeue,
-    StorageCredentialRedactor, StorageIdentity, StorageProjection, StorageV2DurableStore,
-    WorkerClaim,
+    verify_worker_claim_state, worker_cancellation_requested, CheckpointArchive, PreparedTurnEvent,
+    SteerRequeue, StorageCredentialRedactor, StorageIdentity, StorageProjection,
+    StorageV2DurableStore, WorkerClaim,
 };
 use super::tools::{
     DomainCliPool, McpHostClient, ProductionToolPort, PyHostClient, PyHostClientConfig,
@@ -1341,13 +1341,7 @@ impl HeartbeatGuard {
                             cancel.cancel("worker_lease_lost");
                             break;
                         }
-                        if reply
-                            .get("job")
-                            .and_then(|j| j.get("cancelRequestedAtMs"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                            > 0
-                        {
+                        if worker_cancellation_requested(&reply["job"]) {
                             let reason = reply
                                 .get("job")
                                 .and_then(|j| j.get("cancelReason"))
@@ -1734,9 +1728,9 @@ fn finish_worker_job(
     claim: &WorkerClaim,
     status: &str,
     error: Value,
-) {
+) -> Option<Value> {
     let cmd_id = format!("complete:{task_id}:{}", claim.fencing_token);
-    if let Err(err) = complete_worker_job(
+    match complete_worker_job(
         client,
         task_id,
         claim,
@@ -1746,10 +1740,20 @@ fn finish_worker_job(
         now_unix_ms(),
         &cmd_id,
     ) {
-        eprintln!(
-            "tofu-engine serve: worker_job.complete({task_id}) failed: {}: {}",
-            err.code, err.message
-        );
+        Ok(mut receipt) if receipt["ok"] == true && receipt["job"].is_object() => {
+            Some(receipt["job"].take())
+        }
+        Ok(_) => {
+            eprintln!("tofu-engine serve: worker_job.complete({task_id}) was not acknowledged");
+            None
+        }
+        Err(err) => {
+            eprintln!(
+                "tofu-engine serve: worker_job.complete({task_id}) failed: {}: {}",
+                err.code, err.message
+            );
+            None
+        }
     }
 }
 
@@ -1793,24 +1797,20 @@ fn settle_cancelled_pending_attempt(
         Ok::<_, StoreError>(response["applied"] == true)
     })();
     match result {
-        Ok(true) => finish_worker_job(
-            &ctx.client,
-            &identity.task_id,
-            claim,
-            "cancelled",
-            json!({}),
-        ),
+        Ok(true) => {
+            finish_worker_job(
+                &ctx.client,
+                &identity.task_id,
+                claim,
+                "cancelled",
+                json!({}),
+            );
+        }
         other => eprintln!(
             "tofu-engine serve: pending cancellation of {} did not settle: {other:?}",
             identity.attempt_id
         ),
     }
-}
-
-fn has_worker_cancellation(state: &Value) -> bool {
-    state["cancelRequestedAtMs"]
-        .as_u64()
-        .is_some_and(|at| at > 0)
 }
 
 /// Handle takeover of an already-entered `running` attempt whose owning process
@@ -1877,16 +1877,19 @@ fn recover_crashed_running_attempt(
         }
     };
 
-    // Close the dead source attempt's worker job before dispatching its successor.
-    finish_worker_job(
+    // Closing the source job serializes with Stop. The receipt reflects any
+    // cancellation committed even after the source's retirement probe.
+    let Some(closed) = finish_worker_job(
         &ctx.client,
         task_id,
         claim,
         "cancelled",
         json!({"code": "server_restart_retired", "sourceAttemptId": attempt_id}),
-    );
+    ) else {
+        return;
+    };
 
-    if ctx.shutdown.load(Ordering::SeqCst) {
+    if worker_cancellation_requested(&closed) || ctx.shutdown.load(Ordering::SeqCst) {
         return;
     }
 
@@ -2092,7 +2095,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         };
         settle_cancelled_pending_attempt(ctx, &claim, &identity);
     };
-    if has_worker_cancellation(&job) {
+    if worker_cancellation_requested(&job) {
         settle_pending_stop();
         return;
     }
@@ -2112,7 +2115,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         Err(err) => {
             // Cancel can win the storage race after claim and before start.
             if verify_worker_claim_state(&ctx.client, task_id, &claim, now_unix_ms())
-                .is_ok_and(|state| state["ok"] == true && has_worker_cancellation(&state))
+                .is_ok_and(|state| state["ok"] == true && worker_cancellation_requested(&state))
             {
                 settle_pending_stop();
                 return;

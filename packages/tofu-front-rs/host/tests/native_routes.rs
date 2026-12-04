@@ -783,6 +783,7 @@ impl ApiStoragePort for MockApiStore {
                 }
                 Ok(json!({"changed": true}))
             }
+            "timer.cancel" => Ok(json!({"changed": true})),
             "scheduler.task.delete" => {
                 let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
                 let tid = payload
@@ -2783,11 +2784,11 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     assert_eq!(tstat_other.status, 404);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 6. History (in-process log), trigger, and timer cancel stay proxied.
+    // 6. History (in-process log) and agent trigger still need a live owner;
+    // timer cancellation is native storage work.
     for (method, path) in [
         ("GET", "/api/v4/scheduler/tasks/task_agent/history"),
         ("POST", "/api/v4/scheduler/tasks/task_agent/trigger"),
-        ("POST", "/api/v4/timer/tmr_1/cancel"),
     ] {
         let resp = send(
             server.addr,
@@ -2802,7 +2803,16 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
             Some("upstream")
         );
     }
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 3);
+    let cancelled = send(
+        server.addr,
+        "POST",
+        "/api/v4/timer/tmr_1/cancel",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(cancelled.status, 200);
+    assert_eq!(cancelled.headers.get("x-proxied-by"), None);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

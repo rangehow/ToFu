@@ -14060,13 +14060,18 @@ pub(crate) fn attempt_create(
         &request.turn_id,
         &request.attempt_id,
     );
-    let settlement = &public["settlement"];
-    accepted_config.insert("_resumeSource".to_owned(), json!({
-        "attemptId": current_attempt_id.as_deref().unwrap_or(""),
-        "taskId": current_attempt.as_ref().and_then(|value| value.get("taskId")).and_then(Value::as_str).unwrap_or(""),
-        "status": current_attempt.as_ref().and_then(|value| value.get("status")).and_then(Value::as_str).unwrap_or(""),
-        "cause": settlement.get("cause").or_else(|| settlement.get("reason")).and_then(Value::as_str).unwrap_or("")
-    }));
+    if request.attended_dispatch.is_some() {
+        // The resident worker rebuilds the prompt from the parent of a fresh reply.
+        accepted_config.remove("_resumeSource");
+    } else {
+        let settlement = &public["settlement"];
+        accepted_config.insert("_resumeSource".to_owned(), json!({
+            "attemptId": current_attempt_id.as_deref().unwrap_or(""),
+            "taskId": current_attempt.as_ref().and_then(|value| value.get("taskId")).and_then(Value::as_str).unwrap_or(""),
+            "status": current_attempt.as_ref().and_then(|value| value.get("status")).and_then(Value::as_str).unwrap_or(""),
+            "cause": settlement.get("cause").or_else(|| settlement.get("reason")).and_then(Value::as_str).unwrap_or("")
+        }));
+    }
     let attempt_document = Map::from_iter([
         (
             "attemptId".to_owned(),

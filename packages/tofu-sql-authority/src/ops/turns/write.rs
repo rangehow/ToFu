@@ -1696,16 +1696,20 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         projection.insert("thinking".into(), json!(""));
     }
     let mut accepted_config = if truthy(raw_config) { as_obj(raw_config) } else { Obj::new() };
-    let cause = if truthy(get(&settlement, "cause")) { get(&settlement, "cause") } else { get(&settlement, "reason") };
-    accepted_config.insert(
-        "_resumeSource".into(),
-        json!({
-            "attemptId": if truthy(&current_id) { current_id.clone() } else { json!("") },
-            "taskId": match &current { Some(row) => row.text("task_id"), None => String::new() },
-            "status": match &current { Some(row) => row.get("status").text_or_empty(), None => String::new() },
-            "cause": text(cause),
-        }),
-    );
+    if dispatch_principal.is_some() {
+        accepted_config.shift_remove("_resumeSource");
+    } else {
+        let cause = if truthy(get(&settlement, "cause")) { get(&settlement, "cause") } else { get(&settlement, "reason") };
+        accepted_config.insert(
+            "_resumeSource".into(),
+            json!({
+                "attemptId": if truthy(&current_id) { current_id.clone() } else { json!("") },
+                "taskId": match &current { Some(row) => row.text("task_id"), None => String::new() },
+                "status": match &current { Some(row) => row.get("status").text_or_empty(), None => String::new() },
+                "cause": text(cause),
+            }),
+        );
+    }
     let new_revision = public_revision + 1;
     let attempt_id = uuid4();
     let accepted_config = bind_accepted_capabilities(Value::Object(accepted_config), &conv_id, &turn_id, &attempt_id);

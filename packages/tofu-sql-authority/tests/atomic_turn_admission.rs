@@ -158,6 +158,13 @@ fn attended_sql_regenerate_rolls_back_the_attempt_if_worker_queueing_fails() {
     assert_eq!(job["status"], "queued");
     assert_eq!(job["payload"]["principal"], principal);
     assert_eq!(job["payload"]["operation"], "regenerate");
+    let execution = backend.query(|session| {
+        (registry()["turn.attempt.get"].handler)(session, json!({
+            "user_id":11,"attempt_id":accepted["attempt"]["attemptId"],"include_execution_config":true,
+        }).as_object().unwrap())
+    }, deadline()).unwrap();
+    assert_eq!(execution["config"]["model"], "fixture");
+    assert!(execution["config"].get("_resumeSource").is_none());
     backend.close();
 }
 

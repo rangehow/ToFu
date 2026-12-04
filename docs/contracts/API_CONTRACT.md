@@ -1076,7 +1076,8 @@ through `POST /api/v4/conversations/{id}/turns/{turnId}/attempts`. The
 existing Turn keeps its identity. The storage authority checks both the
 observed conversation revision and the supplied projection revision, applies
 the Stop fence, and atomically binds the new Attempt to a durable worker job.
-Repeated command IDs return the original Attempt. Input editing, discarding
+The worker rebuilds the prompt from the original input Turn. Repeated command
+IDs return the original Attempt. Input editing, discarding
 later Turns and specialized recovery keep their separate admission rules.
 
 ### 2.16 Content-addressed Paper report start

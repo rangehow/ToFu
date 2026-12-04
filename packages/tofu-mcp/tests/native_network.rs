@@ -5,10 +5,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use tofu_core_lib::network_auth::route_specs::ProxyEnvironment;
 use tofu_mcp::callback::{BindingCalls, NoBinding};
 use tofu_mcp::errors::CallError;
-use tofu_mcp::network::native::{NativeNetworkBinding, NativeNetworkOptions};
+use tofu_mcp::network::native::NativeNetworkBinding;
 use tofu_mcp::network::{NetworkClient, NetworkError};
 
 fn local_redirect() -> (SocketAddr, std::thread::JoinHandle<String>) {
@@ -42,18 +41,14 @@ fn local_redirect() -> (SocketAddr, std::thread::JoinHandle<String>) {
 async fn real_native_binding_uses_exact_local_direct_and_returns_redirects() {
     let config = tempfile::tempdir().unwrap();
     std::fs::write(config.path().join("server_config.json"), "{}").unwrap();
-    let binding = NativeNetworkBinding::new(
-        NativeNetworkOptions {
-            owner_id: 7,
-            config_dir: config.path().to_path_buf(),
-            environment: ProxyEnvironment::default(),
-            direct_hosts: Vec::new(),
-            report_key: [31; 32],
-            backoff_jitter: |delay| delay,
-        },
-        tokio::runtime::Handle::current(),
-        None,
-    );
+    let runtime = tokio::runtime::Handle::current();
+    let invalid_owner =
+        NativeNetworkBinding::for_process(0, config.path().to_path_buf(), runtime.clone(), None)
+            .err()
+            .expect("zero owner must be rejected");
+    assert_eq!(invalid_owner.kind(), std::io::ErrorKind::InvalidInput);
+    let binding = NativeNetworkBinding::for_process(7, config.path().to_path_buf(), runtime, None)
+        .unwrap();
     let (address, fixture) = local_redirect();
     let url = format!("http://{address}/first");
     let network = binding.exact_client(None);

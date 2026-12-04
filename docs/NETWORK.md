@@ -56,6 +56,9 @@ these owners for authenticated host callbacks `network.route_candidates` and
 report to the admitted origin, route and one-use ticket.
 `tofu_mcp::network::native::NativeNetworkBinding` supplies the Rust reqwest
 probe transport and read-only proxy vault when built with `native-network`.
+A Rust host can initialize it with `NativeNetworkBinding::for_process` using its
+authenticated owner, Settings directory and runtime. The binding captures the
+process proxy environment and creates its own report authentication key.
 The exact request client requires an admitted route, validates the requested
 URL against the route query, and returns redirects to its caller. The
 resident execution host passes its authenticated storage owner and settings

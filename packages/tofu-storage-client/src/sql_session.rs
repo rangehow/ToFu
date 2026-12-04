@@ -93,6 +93,7 @@ impl SessionConnector for SqlConnector {
             orchestration_role_execution: false,
             orchestration_role_chain: false,
             orchestration_first_edge_branch: false,
+            orchestration_checklist_role: false,
         };
         session.set_timeout(timeout)?;
         let _binding = cancellation
@@ -137,6 +138,8 @@ impl SessionConnector for SqlConnector {
             && health["ownerScopedOrchestrationRoleChain"] == 1;
         session.orchestration_first_edge_branch = session.orchestration_role_chain
             && health["ownerScopedOrchestrationFirstEdgeBranch"] == 1;
+        session.orchestration_checklist_role = session.orchestration_role_chain
+            && health["ownerScopedOrchestrationChecklistRole"] == 1;
         Ok(Box::new(session))
     }
 }
@@ -154,6 +157,7 @@ struct SqlSession {
     orchestration_role_execution: bool,
     orchestration_role_chain: bool,
     orchestration_first_edge_branch: bool,
+    orchestration_checklist_role: bool,
 }
 
 fn refusal(code: &str, message: &'static str) -> WireResponse {
@@ -362,7 +366,10 @@ impl SessionTransport for SqlSession {
         if prepared_version == Some(3) && !self.orchestration_first_edge_branch {
             return Ok(refusal("database_unsupported", "SQL Sidecar first-edge orchestration branches are unavailable"));
         }
-        let chain_request = matches!(prepared_version, Some(2 | 3))
+        if prepared_version == Some(4) && !self.orchestration_checklist_role {
+            return Ok(refusal("database_unsupported", "SQL Sidecar checklist orchestration roles are unavailable"));
+        }
+        let chain_request = matches!(prepared_version, Some(2 | 3 | 4))
             || payload.contains_key("native_text_role_stop")
             || ["task_id", "key"].iter().any(|field| payload.get(*field).is_some_and(is_chain_id))
             || ["native_text_role_entry", "native_text_role_finish", "native_text_role_progress"]

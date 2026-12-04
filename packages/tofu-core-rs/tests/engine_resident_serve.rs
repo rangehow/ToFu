@@ -2802,6 +2802,115 @@ fn resident_serve_executes_only_one_fenced_project_consultation_request() {
     let db = IsolatedTofuDb::open_or_init(root.join("db"));
     db.write_storage_config(&storage_cfg);
     let client = db.client();
+
+    let _ = exercise_fenced_project_consultation(&root, &storage_cfg, client.clone(), |binding| {
+        client.command("record.put", binding.as_object(), Some("project-binding"), None).unwrap();
+    });
+    db.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn resident_serve_executes_and_settles_one_sql_project_consultation_request() {
+    use tofu_sql_authority::backend::{Backend, Config};
+    use tofu_sql_authority::server::Server;
+
+    struct SqlSidecar {
+        server: Arc<Server>,
+        backend: Arc<Backend>,
+        accept: Option<JoinHandle<()>>,
+        port: u16,
+    }
+
+    impl Drop for SqlSidecar {
+        fn drop(&mut self) {
+            self.server.stop();
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(accept) = self.accept.take() {
+                accept.join().unwrap();
+            }
+            self.backend.close();
+        }
+    }
+
+    let root = unique_test_dir("sql-project-consultation-execution");
+    let storage_cfg = root.join("storage.json");
+    let backend = Arc::new(Backend::start(Config::for_data_dir(root.join("db"))).unwrap());
+    let secret = std::str::from_utf8(AUTH_SECRET).unwrap();
+    let server = Server::new(backend.clone(), secret.to_owned(), false);
+    let listener = Server::bind().unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept = {
+        let listener_owner = server.clone();
+        thread::spawn(move || listener_owner.serve(listener))
+    };
+    let sidecar = SqlSidecar { server, backend, accept: Some(accept), port };
+    fs::write(&storage_cfg, json!({
+        "backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1","port":port,
+        "ownerId":OWNER_ID,"token":secret,
+    }).to_string()).unwrap();
+    let config = tofu_storage_client::read_connection_file(&storage_cfg).unwrap();
+    let client = Arc::new(StorageV2Client::new(config).unwrap());
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    assert_eq!(client.health(None)["ownerScopedTurnEvents"], 1);
+    let execution = exercise_fenced_project_consultation(&root, &storage_cfg, client.clone(), |binding| {
+        let spec = &tofu_sql_authority::ops::registry()["record.put"];
+        sidecar.backend.command(
+            "record.put", &format!("{:x}", sha2::Sha256::digest(binding.to_string())), Some("project-binding"),
+            &|session| (spec.handler)(session, binding.as_object().unwrap()),
+            Instant::now() + WATCHDOG, spec.receipt_required, spec.transaction_timeout_s,
+        ).unwrap();
+    });
+    // A successfully completed tool-free run needs no recovery checkpoint.
+    // Exercise the existing archive lifecycle independently for this owned Turn.
+    let attempt = execution["attemptId"].as_str().unwrap();
+    let archive_id = format!("ckpt-{attempt}");
+    let messages = json!([{"role":"user","content":"consult"},{"role":"assistant","content":"Bounded answer"}]);
+    let created = client.command("compaction_archive.create", json!({
+        "archive_id":archive_id,"conversation_id":"consult","archive_scope":"",
+        "messages":[],"summary":"","trigger":"checkpoint","task_id":format!("conversation-attempt:{attempt}"),
+        "receipt":{"status":"pending","implementation":"suspended_working_context","trigger":"checkpoint"},
+    }).as_object(), Some("test-checkpoint-create"), None).unwrap();
+    assert_eq!(created["archiveId"], archive_id);
+    let finish = json!({
+        "archive_id":archive_id,"archive_scope":"","summary":"","tokens_after":0,"msgs_after":2,
+        "receipt":{"status":"completed","implementation":"suspended_working_context","trigger":"checkpoint",
+                   "attemptId":attempt,"turnId":execution["turnId"]},
+        "post_messages":messages,
+    });
+    let finalize = || client.command("compaction_archive.update_summary", finish.as_object(), Some("test-checkpoint-update"), None).unwrap();
+    assert_eq!(finalize()["updated"], true);
+    assert_eq!(finalize()["updated"], true);
+    let archives = client.query("compaction_archive.list", json!({
+        "conversation_id":"consult","archive_scope":"",
+    }).as_object(), None, None).unwrap();
+    assert!(archives["archives"].as_array().unwrap().iter().any(|item| item["id"] == archive_id));
+    let checkpoint = read_checkpoint_archive(&client, OWNER_ID, "consult", &archive_id).unwrap();
+    assert_eq!(checkpoint["archive"]["receipt"]["status"], "completed", "{checkpoint}");
+    assert_eq!(checkpoint["archive"]["receipt"]["attemptId"], attempt);
+    assert_eq!(checkpoint["postMessages"], messages);
+    let mut other_config = tofu_storage_client::read_connection_file(&storage_cfg).unwrap();
+    other_config.owner_id = OWNER_ID + 1;
+    let other = StorageV2Client::new(other_config).unwrap();
+    other.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let read = other.query("compaction_archive.get", json!({
+        "conversation_id":"consult","archive_id":archive_id,
+    }).as_object(), None, None).unwrap_err();
+    assert_eq!(read.code, "database_not_found");
+    let update = other.command("compaction_archive.update_summary", json!({
+        "archive_id":archive_id,"summary":"unrelated","tokens_after":0,"msgs_after":0,
+    }).as_object(), Some("other-checkpoint"), None).unwrap();
+    assert_eq!(update["updated"], false);
+    drop(sidecar);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn exercise_fenced_project_consultation(
+    root: &Path,
+    storage_cfg: &Path,
+    client: Arc<StorageV2Client>,
+    put_binding: impl FnOnce(Value),
+) -> Value {
     let project = "/project";
     for id in ["lead", "consult", "rejected", "revoked"] {
         client.command("conversation.create", json!({
@@ -2814,10 +2923,10 @@ fn resident_serve_executes_only_one_fenced_project_consultation_request() {
         "turn_id":"source"
     }).as_object(), Some("human-source"), None).unwrap();
     let key = format!("{OWNER_ID}:{:x}", sha2::Sha256::digest(project.as_bytes()));
-    client.command("record.put", json!({
+    put_binding(json!({
         "namespace":"project.coordination.binding.v1","key":key,"expected_version":0,
         "value":{"projectPath":project,"conversationId":"lead","revision":1,"availability":"available"}
-    }).as_object(), Some("project-binding"), None).unwrap();
+    }));
     let now = now_unix_ms() as f64 / 1000.0;
     let changes: Vec<_> = ["consult", "rejected", "revoked"].into_iter().map(|id| json!({
         "collection":"assignments","id":id,"expected_version":0,"value":{
@@ -2891,7 +3000,7 @@ fn resident_serve_executes_only_one_fenced_project_consultation_request() {
             let job = read_worker_job(&client, &staged[id]);
             matches!(job["status"].as_str(), Some("cancelled" | "failed" | "succeeded")).then_some(job)
         });
-        assert_eq!(job["status"], expected, "{job}");
+        assert_eq!(job["status"], expected, "{job}; worker stderr: {}", fs::read_to_string(root.join("engine.stderr")).unwrap_or_default());
     }
     let mut observed = calls.lock().unwrap().clone();
     observed.sort();
@@ -2902,10 +3011,13 @@ fn resident_serve_executes_only_one_fenced_project_consultation_request() {
     assert_eq!(settled["value"]["modelAttempts"][0]["usage_complete"], true);
     assert_eq!(read_assignment(&client, "rejected")["value"]["modelAttempts"][0]["usage_complete"], false);
     assert_eq!(read_assignment(&client, "revoked")["value"]["modelAttempts"], json!([]));
+    let stored_turn = client.query("turn.get", json!({
+        "conversation_id":"consult","turn_id":settled["value"]["execution"]["turnId"],"user_id":OWNER_ID,
+    }).as_object(), None, None).unwrap();
+    assert_eq!(stored_turn["projection"]["content"], "Bounded answer");
     child.terminate_and_expect_clean_exit();
     drop(provider);
-    db.shutdown();
-    let _ = fs::remove_dir_all(&root);
+    settled["value"]["execution"].clone()
 }
 
 #[test]

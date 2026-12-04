@@ -8258,3 +8258,13 @@ Settlement reuses the versioned dispatch record and command receipt.
 The typed storage client can connect to an explicitly selected SQL Sidecar.
 Public SQL consultation dispatch requires owner-scoped worker claims and a
 verified path from queue admission through model settlement.
+
+The resident worker integration also runs the fenced grant against a local
+SQLite Sidecar and a loopback model fixture. It exercises one successful
+request with known usage, one rate-limited request with unknown usage, and a
+revoked grant that never reaches the model. The typed SQL client also supports
+the existing owner-scoped compaction archive create, list, read, and summary
+update operations. Archive persistence and readback are verified independently
+of the successful tool-free Turn, which completes without a recovery checkpoint.
+The SQL public gate still requires verification of the production model-routing
+path.

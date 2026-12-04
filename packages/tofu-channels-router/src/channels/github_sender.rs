@@ -15,9 +15,9 @@ use super::github;
 use super::model::ThreadKey;
 use super::outbox;
 
-const NAMESPACE: &str = "channels.v1";
+pub(super) const NAMESPACE: &str = "channels.v1";
 // Both storage authorities cap record.list pages at 1000.
-const STORAGE_LIST_PAGE_SIZE: usize = 1000;
+pub(super) const STORAGE_LIST_PAGE_SIZE: usize = 1000;
 
 /// The shared network authority resolves the named credential for this owner
 /// on each call, applies its route policy, and returns one response.
@@ -25,6 +25,14 @@ const STORAGE_LIST_PAGE_SIZE: usize = 1000;
 /// It must return redirects to the adapter and must not log the credential or body.
 pub trait GitHubOutbound: Send + Sync {
     fn request(&self, request: GitHubRequest<'_>) -> Result<GitHubResponse, GitHubRequestError>;
+
+    fn get_conditional(
+        &self,
+        request: GitHubRequest<'_>,
+        _condition: Option<(&str, &str)>,
+    ) -> Result<GitHubResponse, GitHubRequestError> {
+        self.request(request)
+    }
 }
 
 pub struct GitHubRequest<'a> {
@@ -125,11 +133,11 @@ pub struct GitHubResponse {
 }
 
 impl GitHubResponse {
-    fn header(&self, name: &str) -> &str {
+    pub(super) fn header(&self, name: &str) -> &str {
         self.headers.get(name).map_or("", String::as_str)
     }
 
-    fn resume_at_ms(&self, now: i64) -> Option<i64> {
+    pub(super) fn resume_at_ms(&self, now: i64) -> Option<i64> {
         github::rate_limit_resume_ms(
             self.status,
             self.header("retry-after"),
@@ -143,15 +151,16 @@ impl GitHubResponse {
 }
 
 #[derive(Clone)]
-struct GitHubAccount {
-    base: Url,
-    credential: String,
+pub(super) struct GitHubAccount {
+    pub(super) base: Url,
+    pub(super) credential: String,
     fingerprint: Option<String>,
-    uid: String,
+    poll_provider_pause: Option<i64>,
+    pub(super) uid: String,
 }
 
 impl GitHubAccount {
-    fn from_record(record: &Value) -> Option<Self> {
+    pub(super) fn from_record(record: &Value) -> Option<Self> {
         if record["enabled"] != true {
             return None;
         }
@@ -169,6 +178,7 @@ impl GitHubAccount {
                 .as_str()
                 .map(str::to_owned),
             uid: uid.into(),
+            poll_provider_pause: record["poll"]["providerRetryAtMs"].as_i64(),
         })
     }
 
@@ -237,6 +247,10 @@ impl GitHubOutbox {
         let Some(account) = read_account(&self.client)? else {
             return Ok(report);
         };
+        if let Some(at) = account.poll_provider_pause.filter(|at| *at > now_ms()) {
+            report.retry_at_ms = Some(at);
+            return Ok(report);
+        }
         let owner = self.client.owner_id();
         let rows = self.scan_index(owner, &active)?;
         let mut items = Vec::new();
@@ -681,7 +695,7 @@ fn classify_submission(
     )
 }
 
-fn request_target(base: &Url, current: &Url, target: &str) -> Option<Url> {
+pub(super) fn request_target(base: &Url, current: &Url, target: &str) -> Option<Url> {
     if target.is_empty() {
         return None;
     }
@@ -719,7 +733,7 @@ fn json_array(value: Value) -> StorageResult<Vec<Value>> {
     }
 }
 
-fn protocol_error(message: &str) -> StorageError {
+pub(super) fn protocol_error(message: &str) -> StorageError {
     StorageError::new("database_protocol_error", message)
 }
 
@@ -732,7 +746,7 @@ fn valid_id(id: &str) -> bool {
     })
 }
 
-fn now_ms() -> i64 {
+pub(super) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

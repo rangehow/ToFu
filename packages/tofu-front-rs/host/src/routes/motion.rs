@@ -22,7 +22,11 @@ mod subtitle_task;
 
 pub use speech::synthesize_motion_speech;
 
-pub use subtitle_task::{SceneOperation, StartMotionFilm, StartSceneRevision, SubtitleTaskPort, SubtitleTaskReplay, FILM_TASK_PREFIX, SCENE_TASK_PREFIX, SUBTITLE_TASK_PREFIX};
+pub use subtitle_task::{
+    InitialMotionSource, SceneOperation, StartInitialVideo, StartMotionFilm, StartSceneRevision,
+    SubtitleTaskPort, SubtitleTaskReplay, FILM_TASK_PREFIX, INITIAL_TASK_PREFIX, SCENE_TASK_PREFIX,
+    SUBTITLE_TASK_PREFIX,
+};
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -180,14 +184,39 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+pub fn valid_motion_job_id(id: &str) -> bool {
+    if let Some(digest) = id.strip_prefix(INITIAL_TASK_PREFIX) {
+        return digest.len() == 64
+            && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    }
+    valid_id(id)
+}
+
+// Lexical classification only; the media owner resolves and opens the file.
+fn names_owned_motion_artifact(path: &str, file: &str) -> bool {
+    let path = Path::new(path);
+    path.file_name().is_some_and(|name| name == file)
+        && path.parent().and_then(Path::file_name).and_then(|name| name.to_str())
+            .is_some_and(|id| id.starts_with(INITIAL_TASK_PREFIX) && valid_motion_job_id(id))
+}
+
 enum WorkdirCheck {
     NotFound,
     Fallthrough,
     Owned(PathBuf),
 }
 
-fn resolve_finished_workdir(routes: &NativeRoutes, task_id: &str, owner_id: i64) -> WorkdirCheck {
-    if !valid_id(task_id) {
+fn initial_tenant_matches(routes: &NativeRoutes, task: &str, tenant: &str, manifest: &Value) -> bool {
+    if !task.starts_with(INITIAL_TASK_PREFIX) {
+        return true;
+    }
+    let recorded = manifest["tenant_id"].as_u64().filter(|id| *id > 0);
+    recorded.is_some()
+        && routes.motion_subtitle_tasks.as_ref().and_then(|runtime| runtime.initial_tenant(tenant)) == recorded
+}
+
+fn resolve_finished_workdir(routes: &NativeRoutes, task_id: &str, owner_id: i64, tenant: &str) -> WorkdirCheck {
+    if !valid_motion_job_id(task_id) {
         return WorkdirCheck::NotFound;
     }
     let workdir = routes
@@ -195,7 +224,7 @@ fn resolve_finished_workdir(routes: &NativeRoutes, task_id: &str, owner_id: i64)
         .join("motion_video")
         .join("jobs")
         .join(task_id);
-    if !workdir.is_dir() {
+    if !std::fs::symlink_metadata(&workdir).is_ok_and(|metadata| metadata.is_dir()) {
         return WorkdirCheck::NotFound;
     }
     let manifest_path = workdir.join("job.json");
@@ -210,7 +239,13 @@ fn resolve_finished_workdir(routes: &NativeRoutes, task_id: &str, owner_id: i64)
         Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
         _ => 0,
     };
-    if manifest_uid != owner_id {
+    let manifest = Value::Object(manifest);
+    if manifest_uid != owner_id || !initial_tenant_matches(routes, task_id, tenant, &manifest) {
+        return WorkdirCheck::NotFound;
+    }
+    if task_id.starts_with(INITIAL_TASK_PREFIX)
+        && !matches!(manifest["state"].as_str(), Some("done" | "degraded"))
+    {
         return WorkdirCheck::NotFound;
     }
     if manifest.get("state").and_then(Value::as_str) == Some("running") {
@@ -233,7 +268,7 @@ fn check_disk_revision_parent(
     if routes.has_recent_motion_start() {
         return RevisionParentCheck::ReadyFallthrough;
     }
-    if !valid_id(task_id) {
+    if !valid_motion_job_id(task_id) {
         return RevisionParentCheck::NotFound;
     }
     let workdir = routes
@@ -538,7 +573,10 @@ pub(crate) async fn handle(
     {
         return Some(response);
     }
-    if let Some(response) = finished_poll::dispatch(routes, owner_id, method, path, query, request_id) {
+    let motion_tenant = tenant_id_str(principal);
+    if let Some(response) =
+        finished_poll::dispatch(routes, owner_id, &motion_tenant, method, path, query, request_id)
+    {
         return Some(response);
     }
 
@@ -717,6 +755,40 @@ pub(crate) async fn handle(
                     }
                 }
             }
+            let font_dir = value_as_py_str(parsed.get("burn_in_fontsdir"));
+            let initial_source = if routes.motion_subtitle_tasks.is_some()
+                && topic.is_empty()
+                && audio_plan_path.is_empty()
+                && audio_base_dir.is_empty()
+                && !has_ap
+                && model.is_empty()
+                && font_dir.trim().is_empty()
+                && parsed.get("narration") == Some(&Value::Bool(false))
+                && parsed.get("scene_author").is_none_or(|value| value.is_null() || *value == false)
+                && parsed.get("burn_in").is_none_or(|value| value.is_null() || value.is_boolean())
+                && creative_raw != "director"
+            {
+                match (srt_text.is_empty(), srt_path_in.is_empty(), scenes_path.is_empty()) {
+                    (false, true, true) if parsed.get("srt").is_some_and(Value::is_string) =>
+                        Some(InitialMotionSource::InlineSrt(srt_text)),
+                    (true, false, true) if names_owned_motion_artifact(&srt_path_in, "final.srt") =>
+                        Some(InitialMotionSource::OwnedSubtitles(PathBuf::from(&srt_path_in))),
+                    (true, true, false) if names_owned_motion_artifact(&scenes_path, "scenes.json") =>
+                        Some(InitialMotionSource::OwnedStoryboard(PathBuf::from(&scenes_path))),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            // The generic owner's administrative file options require scope
+            // before any request-supplied path can be inspected.
+            if initial_source.is_none()
+                && (!srt_path_in.is_empty() || !scenes_path.is_empty() || !audio_plan_path.is_empty()
+                    || !audio_base_dir.is_empty() || !font_dir.trim().is_empty() || has_ap)
+                && !principal.is_some_and(|principal| principal.has_scope("admin"))
+            {
+                return Some(crate::routes::v4_forbidden(method, "admin", path, request_id));
+            }
             if !audio_plan_path.is_empty() {
                 let p = Path::new(&audio_plan_path);
                 if !p.is_file() {
@@ -814,7 +886,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            if !scenes_path.is_empty() && !Path::new(&scenes_path).is_file() {
+            if initial_source.is_none() && !scenes_path.is_empty() && !Path::new(&scenes_path).is_file() {
                 return Some(v4_bad_request(
                     method,
                     "scenes_path is not a file",
@@ -838,12 +910,23 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            if ([srt_path_in.as_str(), scenes_path.as_str(), audio_plan_path.as_str(), audio_base_dir.as_str(),
-                 parsed.get("burn_in_fontsdir").and_then(Value::as_str).unwrap_or_default()]
-                .into_iter().any(|entry| !entry.is_empty()) || has_ap)
-                && !principal.is_some_and(|principal| principal.has_scope("admin"))
-            {
-                return Some(crate::routes::v4_forbidden(method, "admin", path, request_id));
+            if let Some(source) = initial_source {
+                let (width, height) = match aspect {
+                    "1080x1920" => (1080, 1920),
+                    "1920x1080" => (1920, 1080),
+                    "1080x1080" => (1080, 1080),
+                    _ => (1080, 1440),
+                };
+                return subtitle_task::start_initial(routes, method, path, StartInitialVideo {
+                    owner: owner_id,
+                    tenant: motion_tenant,
+                    source,
+                    width,
+                    height,
+                    quality: quality.to_owned(),
+                    burn_in: parsed.get("burn_in").and_then(Value::as_bool).unwrap_or(false),
+                    request_id: request_id.to_owned(),
+                }).await;
             }
             subtitle_task::start_film(routes, method, path, StartMotionFilm {
                 owner: owner_id,
@@ -890,7 +973,7 @@ pub(crate) async fn handle(
                 "media-attribution" => ("media_attribution.txt", "text/plain"),
                 _ => return Some(v4_not_found(method, "not_found", path, request_id)),
             };
-            let workdir = match resolve_finished_workdir(routes, &task_id, owner_id) {
+            let workdir = match resolve_finished_workdir(routes, &task_id, owner_id, &motion_tenant) {
                 WorkdirCheck::NotFound => {
                     return Some(v4_not_found(method, "not_found", path, request_id));
                 }
@@ -917,7 +1000,7 @@ pub(crate) async fn handle(
             )
         }
         MotionRoute::Scenes { task_id } => {
-            let workdir = match resolve_finished_workdir(routes, &task_id, owner_id) {
+            let workdir = match resolve_finished_workdir(routes, &task_id, owner_id, &motion_tenant) {
                 WorkdirCheck::NotFound => {
                     return Some(v4_not_found(method, "not_found", path, request_id));
                 }
@@ -983,7 +1066,7 @@ pub(crate) async fn handle(
             if !valid_id(&scene_id) {
                 return Some(v4_not_found(method, "not_found", path, request_id));
             }
-            let workdir = match resolve_finished_workdir(routes, &task_id, owner_id) {
+            let workdir = match resolve_finished_workdir(routes, &task_id, owner_id, &motion_tenant) {
                 WorkdirCheck::NotFound => {
                     return Some(v4_not_found(method, "not_found", path, request_id));
                 }

@@ -12,6 +12,24 @@ use std::sync::Arc;
 pub const SUBTITLE_TASK_PREFIX: &str = "motion-subtitles-";
 pub const SCENE_TASK_PREFIX: &str = "motion-scene-";
 pub const FILM_TASK_PREFIX: &str = "motion-film-";
+pub const INITIAL_TASK_PREFIX: &str = "motion-initial-";
+
+pub enum InitialMotionSource {
+    InlineSrt(String),
+    OwnedSubtitles(PathBuf),
+    OwnedStoryboard(PathBuf),
+}
+
+pub struct StartInitialVideo {
+    pub owner: i64,
+    pub tenant: String,
+    pub source: InitialMotionSource,
+    pub width: i64,
+    pub height: i64,
+    pub quality: String,
+    pub burn_in: bool,
+    pub request_id: String,
+}
 
 pub enum SceneOperation {
     Regenerate,
@@ -57,6 +75,8 @@ pub trait SubtitleTaskPort: Send + Sync {
         request_id: &str,
     ) -> Result<Value, TaskExecutionFailure>;
     fn start_scene(&self, request: StartSceneRevision) -> Result<Value, TaskExecutionFailure>;
+    fn start_initial(&self, request: StartInitialVideo) -> Result<Value, TaskExecutionFailure>;
+    fn initial_tenant(&self, tenant: &str) -> Option<u64>;
     fn start_film(&self, request: StartMotionFilm) -> Result<Value, TaskExecutionFailure>;
     fn poll(
         &self,
@@ -83,9 +103,13 @@ pub(super) fn control(
         "/api/v4/motion/videos/abort/"
     })?;
     let task = percent_decode_segment(raw)?;
+    let initial = task.starts_with(INITIAL_TASK_PREFIX);
     let film = task.starts_with(FILM_TASK_PREFIX);
-    if !valid_id(&task)
-        || !(film || task.starts_with(SUBTITLE_TASK_PREFIX) || task.starts_with(SCENE_TASK_PREFIX))
+    if !valid_motion_job_id(&task)
+        || !(initial
+            || film
+            || task.starts_with(SUBTITLE_TASK_PREFIX)
+            || task.starts_with(SCENE_TASK_PREFIX))
     {
         return None;
     }
@@ -98,7 +122,9 @@ pub(super) fn control(
     } else {
         runtime.abort(owner, &tenant, &task)
     };
-    if film
+    // A native initial job can have a durable receipt after the live worker
+    // has gone away. The disk reader verifies its own owner and tenant.
+    if (initial || film)
         && result
             .as_ref()
             .is_err_and(|error| error.status == StatusCode::NOT_FOUND)
@@ -106,6 +132,27 @@ pub(super) fn control(
         return None;
     }
     Some(respond(method, path, request_id, result))
+}
+
+pub(super) async fn start_initial(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request: StartInitialVideo,
+) -> Option<Response<BoxBody>> {
+    let runtime = Arc::clone(routes.motion_subtitle_tasks.as_ref()?);
+    let request_id = request.request_id.clone();
+    let result = tokio::task::spawn_blocking(move || runtime.start_initial(request))
+        .await
+        .unwrap_or_else(|_| {
+            Err(TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "motion_worker_unavailable",
+                "Motion worker unavailable",
+                "The motion worker did not confirm initial video admission.",
+            ))
+        });
+    Some(respond(method, path, &request_id, result))
 }
 
 pub(super) async fn start_film(

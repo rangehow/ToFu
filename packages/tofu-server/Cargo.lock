@@ -1534,6 +1534,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-compaction"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "hex",
+ "regex",
+ "serde_json",
+ "sha2",
+ "uuid",
+]
+
+[[package]]
 name = "tofu-contracts"
 version = "0.1.0"
 dependencies = [
@@ -1649,8 +1661,10 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "tofu-browser",
+ "tofu-business-domains",
  "tofu-core-rs",
  "tofu-storage-client",
+ "uuid",
 ]
 
 [[package]]
@@ -1798,6 +1812,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tofu-browser",
+ "tofu-compaction",
  "tofu-core-rs",
  "tofu-db",
  "tofu-execution-host",
@@ -1806,6 +1821,7 @@ dependencies = [
  "tofu-media-studio",
  "tofu-project",
  "tofu-storage-client",
+ "tofu-tasks-core",
  "tokio",
  "uuid",
 ]

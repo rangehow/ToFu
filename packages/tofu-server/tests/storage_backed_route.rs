@@ -1073,9 +1073,9 @@ fn ordinary_browser_regenerate_persists_one_attempt_on_the_existing_reply() {
     store("conversation.create", "regenerate-fixture", json!({
         "conv_id":conversation,"user_id":1,"settings":{"model":"fixture"},
     }));
-    store("turn.append_settled", "input-fixture", json!({
+    let original = store("turn.append_settled", "input-fixture", json!({
         "conversation_id":conversation,"user_id":1,"command_id":"input","turn_id":"original-input",
-        "actor":"human","kind":"input","projection":{"content":"Original input"},
+        "actor":"human","kind":"input","projection":{"content":"Original input","timestamp":123},
     }));
     let source = store("turn.append_settled", "reply-fixture", json!({
         "conversation_id":conversation,"user_id":1,"command_id":"answer","turn_id":"original-answer",
@@ -1095,18 +1095,30 @@ fn ordinary_browser_regenerate_persists_one_attempt_on_the_existing_reply() {
         assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
-    let mut editing = body.clone();
-    editing["inputUpdate"] = json!({"content":"changed"});
-    assert_eq!(submit(&editing, 501)["code"], "execution_operation_unsupported");
-    let result = submit(&body, 200)["data"].clone();
+    let mut editing = body;
+    editing["inputUpdate"] = json!({
+        "content":"Edited input","images":[],"timestamp":999,
+        "segments":[{"type":"text","blockId":"text:terminal","text":"Original input"}],
+        "contextSnapshot":{"blockId":"turn-context","snapshot":{"model":"fixture"}},
+    });
+    assert_eq!(submit(&editing, 400)["code"], "bad_request");
+    editing["expectedInputProjectionRevision"] = original["turn"]["projectionRevision"].clone();
+    let mut deleting = editing.clone();
+    deleting["discardLaterTurnIds"] = json!(["unsafe-delete"]);
+    assert_eq!(submit(&deleting, 501)["code"], "execution_operation_unsupported");
+    let result = submit(&editing, 200)["data"].clone();
     assert_eq!(result["conversationId"], conversation);
     assert_eq!(result["turn"]["turnId"], "original-answer");
     assert_eq!(result["turn"]["status"], "pending");
     assert_eq!(result["attempt"]["operation"], "regenerate");
+    assert_eq!(result["submittedTurn"]["turnId"], "original-input");
+    assert_eq!(result["submittedTurn"]["projection"]["content"], "Edited input");
+    assert_eq!(result["submittedTurn"]["projection"]["segments"][0]["text"], "Edited input");
+    assert_eq!(result["submittedTurn"]["projection"]["timestamp"], 123);
     let task = result["attempt"]["taskId"].as_str().unwrap();
     assert_eq!(task, format!("conversation-attempt:{}", result["attempt"]["attemptId"].as_str().unwrap()));
-    assert_eq!(submit(&body, 200)["data"]["attempt"], result["attempt"]);
-    let mut stale = body.clone();
+    assert_eq!(submit(&editing, 200)["data"]["attempt"], result["attempt"]);
+    let mut stale = editing;
     stale["commandId"] = json!("stale-browser-retry");
     assert_eq!(submit(&stale, 409)["code"], "turn_projection_stale");
     let query = json!({"user_id":1,"task_id":task});
@@ -1803,4 +1815,239 @@ fn compact_honors_current_and_historical_project_bindings_from_real_storage() {
     assert!(!seen.iter().any(|(operation, _)| {
         operation == "turn.compact" || operation == "compaction_archive.create"
     }));
+}
+
+#[test]
+fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_http() {
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+    let directory = scratch("manual-compaction-http");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        authority.port,
+        TOKEN.as_bytes(),
+        1,
+        Some(1),
+    ))
+    .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = provider.local_addr().unwrap();
+    let base_url = format!("http://{address}/v1");
+    let conversation = "manual-compact-http";
+    let mut routing = json!({
+        "contract_version": "tofu.model-routing/v2",
+        "revision": 1,
+        "creators": [{"creator_id":"local","name":"Local"}],
+        "models": [{"creator_id":"local","model_id":"fold","display_name":"Fold","capabilities":["text"],"context_window":16384}],
+        "providers": [{"provider_id":"ollama","name":"Ollama","scope":"local"}],
+        "provider_accesses": [{"provider_access_id":"local","provider_id":"ollama","enabled":true,"quota_policy":{}}],
+        "connections": [{"connection_id":"local","provider_access_id":"local","base_url":base_url,"protocol":"local_serve","priority":1,"enabled":true}],
+        "credentials": [{"credential_id":"local","provider_access_id":"local","kind":"local_identity","enabled":true,"secret_reference":"","authorization":{"connection_ids":["local"],"models":[{"creator_id":"local","model_id":"fold"}]},"quota_policy":{}}],
+        "offerings": [{"offering_id":"local","provider_access_id":"local","identity_state":"confirmed","model":{"creator_id":"local","model_id":"fold"},"capabilities":["text"],"context_window":16384,"enabled":true,"stale":false,"priority":1,
+            "actual_pricing":{"currency":"USD","unit":"per_million_tokens","input":1,"output":0,"cache_read":0,"cache_write":0}}],
+        "deployments": [{"deployment_id":"local","offering_id":"local","connection_id":"local","wire_model_id":"fold-wire","priority":1,"max_output_tokens":2048,"identity_confidence":"high","probe_status":"passed"}],
+        "revocation_history": []
+    });
+    let put_routing = |document: &Value, expected: u64| {
+        let payload = json!({
+            "owner_user_id":1,"tenant_id":"","expected_revision":expected,"document":document,"updated_at":11.0
+        });
+        client
+            .command(
+                "model_routing.commit",
+                payload.as_object(),
+                Some(&format!("manual-route-{expected}")),
+                None,
+            )
+            .unwrap();
+    };
+    put_routing(&routing, 0);
+    let source = format!(
+        "HISTORICAL_FOLD_MARKER {}",
+        "historical evidence ".repeat(1_140)
+    );
+    for (id, actor, text) in [
+        ("manual-old-user", "human", "Keep the owner objective."),
+        ("manual-old-reply", "assistant", source.as_str()),
+        ("manual-latest", "human", "LATEST_MUST_STAY_VERBATIM"),
+    ] {
+        let payload = json!({
+            "conversation_id":conversation,"user_id":1,"command_id":id,"turn_id":id,"actor":actor,
+            "projection":{"content":text},
+            "conversation_defaults":{"allowCreate":true,"settings":{"model":"local/fold"}}
+        });
+        client
+            .command("turn.append_settled", payload.as_object(), Some(id), None)
+            .unwrap();
+    }
+    let before = json!({"conv_id":conversation,"user_id":1,"derive_messages":true});
+    let original = client
+        .query("conversation.get", before.as_object(), None, None)
+        .unwrap();
+    let server = start_server_in(directory, authority.port, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let compact = || {
+        let response = request_with_body(
+            server.address,
+            "POST",
+            &format!("/api/v4/conversations/{conversation}/compact"),
+            None,
+            "{}",
+        );
+        let body: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        (response, body)
+    };
+    provider.set_nonblocking(true).unwrap();
+    let (response, rejection) = compact();
+    assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
+    assert_eq!(rejection["code"], "compaction_requires_execution_host");
+    assert!(matches!(provider.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    assert!(!authority
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(op, _)| op == "compaction_archive.create"));
+    assert_eq!(
+        client
+            .query("conversation.get", before.as_object(), None, None)
+            .unwrap(),
+        original
+    );
+
+    routing["revision"] = json!(2);
+    routing["offerings"][0]["actual_pricing"]["input"] = json!(0);
+    put_routing(&routing, 1);
+    provider.set_nonblocking(false).unwrap();
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let serving = thread::spawn(move || {
+        for usage in [
+            json!({"prompt_tokens":5700}),
+            json!({"prompt_tokens":5700,"completion_tokens":21,"total_tokens":5721}),
+        ] {
+            let (stream, _) = provider.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':') {
+                    if key.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            seen_tx
+                .send((
+                    request_line,
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                ))
+                .unwrap();
+            let chunk = json!({"choices":[{"index":0,"delta":{"content":"Folded historical decisions and evidence."},"finish_reason":"stop"}],"usage":usage});
+            let output = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{output}", output.len()).unwrap();
+        }
+        provider.set_nonblocking(true).unwrap();
+        assert!(matches!(provider.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    });
+
+    let (response, rejection) = compact();
+    assert!(response.starts_with("HTTP/1.1 502 "), "{response}");
+    assert_eq!(rejection["code"], "compaction_summary_failed");
+    assert_eq!(
+        client
+            .query("conversation.get", before.as_object(), None, None)
+            .unwrap(),
+        original
+    );
+    assert!(!authority
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(op, _)| op == "turn.compact"));
+
+    let (response, success) = compact();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let success = &success["data"];
+    assert_eq!(success["ok"], true);
+    assert_eq!(
+        success["receipt"]["summary"]["providerUsage"]["prompt_tokens"],
+        5700
+    );
+    assert_eq!(
+        success["receipt"]["summary"]["providerUsage"]["completion_tokens"],
+        21
+    );
+    assert_eq!(
+        success["receipt"]["summary"]["route"]["modelRoutingRevision"],
+        2
+    );
+    assert_eq!(
+        success["receipt"]["summary"]["route"]["providerAttempts"],
+        1
+    );
+    for _ in 0..2 {
+        let (line, request) = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(line.starts_with("POST /v1/chat/completions "));
+        assert_eq!(request["model"], "fold-wire");
+        assert!(request.get("tools").is_none());
+        let prompt = request["messages"].to_string();
+        assert!(prompt.contains("HISTORICAL_FOLD_MARKER"));
+        assert!(!prompt.contains("LATEST_MUST_STAY_VERBATIM"));
+    }
+
+    serving.join().unwrap();
+    let current = client
+        .query("conversation.get", before.as_object(), None, None)
+        .unwrap();
+    assert_ne!(current["metadata"]["rev"], original["metadata"]["rev"]);
+    let current_messages = current["messages"].as_array().unwrap();
+    assert!(current_messages
+        .iter()
+        .any(|m| m["_isCompactionSummary"] == true));
+    assert!(!current_messages
+        .iter()
+        .any(|m| m["_turnId"] == "manual-old-reply"));
+    assert!(current_messages
+        .iter()
+        .any(|m| m["_turnId"] == "manual-latest" && m["content"] == "LATEST_MUST_STAY_VERBATIM"));
+    let archive_request = json!({
+        "archive_id":success["archiveId"],"conversation_id":conversation,"user_id":1,"include_post_messages":true,
+    });
+    let archive = client
+        .query(
+            "compaction_archive.get",
+            archive_request.as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(archive["messages"], original["messages"]);
+    assert_eq!(
+        archive["archive"]["summary"],
+        "Folded historical decisions and evidence."
+    );
+    assert_eq!(archive["archive"]["receipt"], success["receipt"]);
+    assert!(archive["postMessages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["_isCompactionSummary"] == true));
 }

@@ -60,6 +60,18 @@ an earlier admission result. These break authority selection or lose intervening
 protection. Executable specifications are the manual engine, core boundary and
 coordinator lifecycle tests.
 
+The Rust HTTP route compacts an ordinary idle conversation with a settled
+plain-text transcript and the owner's saved, keyless loopback model. The
+selected offering must explicitly price input, output, cache reads and cache
+writes at zero in the exact resolved routing revision. The request uses one
+provider exchange and needs a complete summary with explicit input and output
+usage. The authority archives the original transcript before summarization and
+applies the summary, post-compaction snapshot and completed receipt together
+after rechecking conversation revision and project protection. Provider errors
+and incomplete usage preserve the canonical transcript. Paid or unverified
+routes and transcripts with replay or media need further native execution
+support and receive a typed refusal.
+
 ### Coordinator context lifecycle
 
 **Problem:** coordinator (Router) conversations live for months, but manual

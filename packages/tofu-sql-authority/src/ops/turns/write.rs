@@ -1256,6 +1256,31 @@ fn resume_ctx_rebound_projection(previous: &Obj, input_update: &Value) -> OpResu
     Ok(next)
 }
 
+fn apply_attended_input_edit(previous: &Obj, input_update: &Value) -> OpResult<Obj> {
+    let update = input_update.as_object().expect("validated attended input update");
+    let mut next = if let Some(context) = update.get("contextSnapshot") {
+        let context = if context.is_null() {
+            Value::Null
+        } else {
+            json!({"blockId":"turn-context","snapshot":context["snapshot"]})
+        };
+        resume_ctx_rebound_projection(previous, &json!({"contextSnapshot":context}))?
+    } else {
+        previous.clone()
+    };
+    if previous.get("content") == update.get("content") {
+        return Ok(next);
+    }
+    for key in ["segments", "originalContent", "translatedContent", "translation",
+        "_translateDone", "_translateSkippedReason", "_translateModel", "_translateFailed",
+        "_translateError", "_translateTaskId", "_translateStatus", "_translateStatusKind",
+        "_translatePartial", "_translatePartialByRound", "_showingTranslation"] {
+        next.shift_remove(key);
+    }
+    next.insert("content".into(), update["content"].clone());
+    super::segments::projection_with_stable_segments(&Value::Object(next), "human", "completed")
+}
+
 fn later_turn_discard_acknowledgement(payload: &Payload) -> OpResult<Option<Vec<String>>> {
     let raw = get(payload, "discard_later_turn_ids");
     if raw.is_null() {
@@ -1375,13 +1400,26 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         if operation != "regenerate" || dispatch_mode != "conversation_executor"
             || get(payload, "target_actor") != "assistant" || get(payload, "target_kind") != "reply"
             || principal["kind"] != "user" || identity["version"] != 1 || identity["attended"] != true
-            || identity["principal"] != *principal || !get(payload, "input_update").is_null()
+            || identity["principal"] != *principal
             || acknowledged.as_ref().is_some_and(|ids| !ids.is_empty())
             || !raw_config["_dispatchRequestStartedAtMs"].as_u64().is_some_and(|clock| clock > 0)
         {
             return fail("database_protocol_error", "Invalid attended regenerate admission");
         }
         super::dispatch::validate_dispatch_principal(principal, user_id)?;
+        let update = get(payload, "input_update");
+        if !update.is_null() {
+            let valid = update.as_object().is_some_and(|fields| {
+                fields.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot"))
+                    && update["content"].as_str().is_some_and(|text| !text.trim().is_empty())
+                    && fields.get("contextSnapshot").is_none_or(|context| {
+                        context.is_null() || context.get("snapshot").is_some_and(Value::is_object)
+                    })
+            });
+            if !valid || get(payload, "expected_input_projection_revision").as_i64().is_none_or(|revision| revision < 0) {
+                return fail("database_protocol_error", "Invalid attended submitted input edit");
+            }
+        }
         let expected = integer(payload, "expected_conversation_revision", None, Some(0), None)?;
         // Take the Stop lock before the conversation row, matching Turn birth.
         let stopped = pending_stop_matches(
@@ -1456,7 +1494,7 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
             .iter()
             .map(|row| Value::String(row.text("turn_id")))
             .collect();
-        return Ok(json!({
+        let mut response = json!({
             "turn": turn_public(session, &turn_row)?,
             "attempt": attempt_public(&attempt_row)?,
             "conversationRevision": conversation_revision(session, &conv_id, user_id)?,
@@ -1464,7 +1502,17 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
             "idempotentReplay": true,
             "_needsStart": attempt_row.text("status") == "pending" && !attempt_row.get("task_id").truthy(),
             "deletedTurnIds": deleted,
-        }));
+        });
+        if dispatch_principal.is_some() && !get(payload, "input_update").is_null() {
+            let Some(parent) = fetch_turn(session, turn_row.get("parent_turn_id"))? else {
+                return fail("database_integrity", "Regenerate replay submitted Turn is missing");
+            };
+            if parent.int("user_id")? != user_id || parent.text("conversation_id") != conv_id {
+                return fail("database_integrity", "Regenerate replay submitted Turn is out of scope");
+            }
+            response["submittedTurn"] = turn_public(session, &parent)?;
+        }
+        return Ok(response);
     }
     if let Some((stopped, revision, expected)) = attended_admission {
         if stopped {
@@ -1498,6 +1546,13 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
                 .any(|key| truthy(get(&projection, key)))
         {
             return fail("turn_parent_invalid", "Only ordinary submitted text can regenerate here");
+        }
+        if !get(payload, "input_update").is_null()
+            && (parent.text("status") != "completed" || parent.get("lane_id") != turn.get("lane_id")
+                || parent.int("ordinal")?.checked_add(1) != Some(turn.int("ordinal")?)
+                || truthy(get(&projection, "_branchLanes")))
+        {
+            return fail("turn_parent_invalid", "The original input is shared with another Turn");
         }
     }
     let public_revision = public["projectionRevision"].as_i64().unwrap_or(0);
@@ -1592,11 +1647,16 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         let next_input = if operation == "regenerate" {
             let expected = get(payload, "expected_input_projection_revision");
             if expected.is_null() || py_int(expected)? != parent.int("projection_revision")? {
-                return fail("database_conflict", "The submitted turn changed since editing began.");
+                let code = if dispatch_principal.is_some() { "turn_projection_stale" } else { "database_conflict" };
+                return fail(code, "The submitted turn changed since editing began.");
             }
-            match input_update {
-                Value::Object(update) => update.clone(),
-                other => as_obj(&json!({"content": python_str(other)})),
+            if dispatch_principal.is_some() {
+                apply_attended_input_edit(&previous_input, input_update)?
+            } else {
+                match input_update {
+                    Value::Object(update) => update.clone(),
+                    other => as_obj(&json!({"content": python_str(other)})),
+                }
             }
         } else {
             resume_ctx_rebound_projection(&previous_input, input_update)?

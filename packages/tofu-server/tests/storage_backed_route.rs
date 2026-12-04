@@ -53,6 +53,8 @@ mod research_discovery_budget;
 mod knowledge_batch_upload;
 #[path = "support/knowledge_library_delete.rs"]
 mod knowledge_library_delete;
+#[path = "support/knowledge_asset.rs"]
+mod knowledge_asset;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,

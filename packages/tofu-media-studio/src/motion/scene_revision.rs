@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const FPS: f64 = 30.0;
 const MAX_SCENE_VERSIONS: usize = 8;
 
+#[derive(Clone, Copy)]
 pub enum SceneChange<'a> {
     Render,
     Restore(u64),
@@ -44,11 +45,57 @@ pub struct SceneAuthorInput<'a> {
     pub instruction: &'a str,
 }
 
+/// Verify owner, scene, and requested history before admitting background work.
+/// The worker rechecks the disk state and captures the source digests.
+pub fn admit_scene_revision(
+    workdir: &Path,
+    owner: u64,
+    scene_id: &str,
+    change: SceneChange<'_>,
+) -> io::Result<Option<String>> {
+    if !valid_id(scene_id) {
+        return Err(missing("motion scene not found"));
+    }
+    let job = workdir.canonicalize()?;
+    let manifest = finished_manifest(&job, owner)?;
+    let scenes: Vec<Value> = serde_json::from_slice(&read(&job, Path::new("scenes.json"))?)?;
+    if !scenes.iter().any(|scene| scene["id"] == scene_id) {
+        return Err(missing("motion scene not found"));
+    }
+    let scene = Path::new("scenes").join(scene_id);
+    if !fs::symlink_metadata(artifact(&job, &scene.join("index.html"))?)?.is_file() {
+        return Err(missing("motion scene composition not found"));
+    }
+    if let SceneChange::Restore(version) = change {
+        let index = scene.join(".versions/versions.json");
+        if !history(&job, &index)?
+            .iter()
+            .any(|row| row["version"].as_u64() == Some(version))
+        {
+            return Err(missing("requested motion scene snapshot does not exist"));
+        }
+    }
+    Ok(manifest["model"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned))
+}
+
 pub fn revise_scene(
     request: &SceneRevisionRequest<'_>,
     run: &mut dyn FnMut(&mut Command) -> io::Result<Output>,
     author: &mut dyn FnMut(SceneAuthorInput<'_>) -> io::Result<String>,
     cancelled: impl Fn() -> bool,
+) -> io::Result<SceneRevisionResult> {
+    revise_scene_controlled(request, run, author, &cancelled, || !cancelled())
+}
+
+pub fn revise_scene_controlled(
+    request: &SceneRevisionRequest<'_>,
+    run: &mut dyn FnMut(&mut Command) -> io::Result<Output>,
+    author: &mut dyn FnMut(SceneAuthorInput<'_>) -> io::Result<String>,
+    cancelled: impl Fn() -> bool,
+    begin_publication: impl FnOnce() -> bool,
 ) -> io::Result<SceneRevisionResult> {
     if !valid_id(request.scene_id) || !valid_id(request.attempt_id) {
         return Err(invalid("invalid motion scene or attempt id"));
@@ -60,12 +107,19 @@ pub fn revise_scene(
     recover_subtitle_publication(&job, request.owner_user_id)?;
     let stage = job.join(format!(".scene-revision-{}", request.attempt_id));
     fs::create_dir(&stage)?;
-    let result = render_and_publish(request, &job, &stage, author, &cancelled, &mut |command| {
-        if cancelled() {
-            return Err(stopped());
-        }
-        run(command)
-    });
+    let result = render_and_publish(
+        request,
+        &job,
+        &stage,
+        author,
+        begin_publication,
+        &mut |command| {
+            if cancelled() {
+                return Err(stopped());
+            }
+            run(command)
+        },
+    );
     let _ = fs::remove_dir_all(stage);
     result
 }
@@ -75,15 +129,10 @@ fn render_and_publish(
     job: &Path,
     stage: &Path,
     author: &mut dyn FnMut(SceneAuthorInput<'_>) -> io::Result<String>,
-    cancelled: &impl Fn() -> bool,
+    begin_publication: impl FnOnce() -> bool,
     run: &mut dyn FnMut(&mut Command) -> io::Result<Output>,
 ) -> io::Result<SceneRevisionResult> {
-    let manifest = owned_manifest(job, request.owner_user_id)?;
-    if !matches!(manifest["state"].as_str(), Some("done" | "degraded")) {
-        return Err(invalid(
-            "motion job must be finished before revising a scene",
-        ));
-    }
+    let manifest = finished_manifest(job, request.owner_user_id)?;
     let width = manifest["width"].as_i64().unwrap_or_default();
     let height = manifest["height"].as_i64().unwrap_or_default();
     if width <= 0 || height <= 0 {
@@ -284,7 +333,7 @@ fn render_and_publish(
         request.owner_user_id,
         sources,
         replacements,
-        cancelled,
+        || !begin_publication(),
     )?;
     for path in evicted {
         let _ = fs::remove_file(path);
@@ -534,6 +583,16 @@ fn valid_id(id: &str) -> bool {
 
 fn missing(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, message)
+}
+
+fn finished_manifest(job: &Path, owner: u64) -> io::Result<Value> {
+    let manifest = owned_manifest(job, owner)?;
+    if !matches!(manifest["state"].as_str(), Some("done" | "degraded")) {
+        return Err(invalid(
+            "motion job must be finished before revising a scene",
+        ));
+    }
+    Ok(manifest)
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

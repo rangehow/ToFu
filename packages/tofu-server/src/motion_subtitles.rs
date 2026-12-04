@@ -9,12 +9,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http::StatusCode;
 use serde_json::{json, Value};
-use tofu_core_rs::engine::{cancel::CancelToken, tools::command::execute_native_program};
+use tofu_core_rs::engine::{
+    cancel::CancelToken,
+    ports::{ProviderPort, ProviderRequest},
+    tools::command::execute_native_program,
+    types::{Message, ProviderOutcome, Role},
+};
+use tofu_execution_host::NativeEnginePortsFactory;
 use tofu_front_host::routes::{
     execution::TaskExecutionFailure,
-    motion::{motion_codec_paths, SubtitleTaskPort, SubtitleTaskReplay, SUBTITLE_TASK_PREFIX},
+    motion::{
+        motion_codec_paths, motion_renderer_path, SceneOperation, StartSceneRevision,
+        SubtitleTaskPort, SubtitleTaskReplay, SCENE_TASK_PREFIX, SUBTITLE_TASK_PREFIX,
+    },
 };
 use tofu_front_push::hub::PushHub;
+use tofu_media_studio::motion::scene_author::MAX_TOKENS_PER_ROUND;
+use tofu_media_studio::motion::scene_revision::{
+    admit_scene_revision, revise_scene_controlled, SceneAuthorInput, SceneChange,
+    SceneRevisionRequest,
+};
 use tofu_media_studio::motion::subtitle_revision::{
     admit_subtitle_revision, revise_subtitles_controlled, SubtitleRevisionRequest,
 };
@@ -30,6 +44,7 @@ pub(crate) struct MotionSubtitles {
     data_dir: PathBuf,
     push: Arc<PushHub>,
     tasks: Mutex<HashMap<String, Worker>>,
+    model_factory: Arc<NativeEnginePortsFactory>,
 }
 
 struct Worker {
@@ -45,6 +60,7 @@ struct Task {
     created_at: i64,
     cancel: CancelToken,
     phase: Mutex<Phase>,
+    initial_phase: &'static str,
 }
 
 enum Phase {
@@ -92,7 +108,7 @@ impl Task {
     }
 
     fn replay(&self) -> SubtitleTaskReplay {
-        let mut events = vec![self.event(0, json!({"type":"phase", "phase":"burn_in"}))];
+        let mut events = vec![self.event(0, json!({"type":"phase", "phase":self.initial_phase}))];
         let phase = lock(&self.phase);
         let (status, result, error, finished_at) = match &*phase {
             Phase::Settled {
@@ -136,10 +152,16 @@ impl Task {
                 Ok(result) => ("done", Some(result), None),
                 Err(_) if matches!(*phase, Phase::Stopping) => ("aborted", None, None),
                 Err(error) => {
-                    let (kind, message) = match error.kind() {
-                        io::ErrorKind::AlreadyExists => ("motion_subtitle_source_changed",
+                    let (kind, message) = match (self.initial_phase, error.kind()) {
+                        ("regen", io::ErrorKind::AlreadyExists) => ("motion_scene_source_changed",
+                            "The scene or its film changed while the revision was running."),
+                        ("regen", io::ErrorKind::TimedOut) => ("motion_scene_codec_timeout",
+                            "A required scene codec operation timed out."),
+                        ("regen", _) => ("motion_scene_revision_failed",
+                            "The motion scene revision could not be completed."),
+                        (_, io::ErrorKind::AlreadyExists) => ("motion_subtitle_source_changed",
                             "The film or its subtitle inputs changed while the revision was running."),
-                        io::ErrorKind::TimedOut => ("motion_subtitle_codec_timeout",
+                        (_, io::ErrorKind::TimedOut) => ("motion_subtitle_codec_timeout",
                             "A required subtitle codec operation timed out."),
                         _ => ("motion_subtitle_revision_failed",
                             "The subtitle revision could not be completed."),
@@ -169,11 +191,16 @@ impl Task {
 }
 
 impl MotionSubtitles {
-    pub(crate) fn new(data_dir: PathBuf, push: Arc<PushHub>) -> Self {
+    pub(crate) fn new(
+        data_dir: PathBuf,
+        push: Arc<PushHub>,
+        model_factory: Arc<NativeEnginePortsFactory>,
+    ) -> Self {
         Self {
             data_dir,
             push,
             tasks: Mutex::new(HashMap::new()),
+            model_factory,
         }
     }
 
@@ -190,6 +217,23 @@ impl MotionSubtitles {
             .filter(|worker| worker.task.owner == owner && worker.task.tenant == tenant)
             .map(|worker| Arc::clone(&worker.task))
             .ok_or_else(|| TaskExecutionFailure::not_found(task))
+    }
+
+    fn spawn(
+        &self,
+        task: Arc<Task>,
+        work: impl FnOnce(&Task) -> io::Result<Value> + Send + 'static,
+    ) -> Result<(), TaskExecutionFailure> {
+        let push = Arc::clone(&self.push);
+        let worker_task = Arc::clone(&task);
+        let thread = thread::Builder::new()
+            .name(task.id.clone())
+            .spawn(move || worker_task.settle(work(&worker_task), &push))
+            .map_err(|_| unavailable())?;
+        let mut tasks = lock(&self.tasks);
+        evict_expired(&mut tasks);
+        tasks.insert(task.id.clone(), Worker { task, thread });
+        Ok(())
     }
 }
 
@@ -239,50 +283,159 @@ impl SubtitleTaskPort for MotionSubtitles {
             created_at: now_millis(),
             cancel: CancelToken::new(),
             phase: Mutex::new(Phase::Rendering),
+            initial_phase: "burn_in",
         });
         let parent = parent.to_owned();
         let start = json!({"task_id":id, "edit_of":parent, "op":OPERATION});
         let style = style.clone();
-        let push = Arc::clone(&self.push);
-        let worker_task = Arc::clone(&task);
-        let thread = thread::Builder::new()
-            .name("motion-subtitle-revision".to_owned())
-            .spawn(move || {
-                let request = SubtitleRevisionRequest {
-                    workdir: &workdir,
-                    candidate_dir: &candidate_dir,
-                    task_id: &parent,
-                    owner_user_id: owner as u64,
-                    overrides: &style,
-                    font_name: "",
-                    ffmpeg: &ffmpeg,
-                    ffprobe: &ffprobe,
-                };
-                let result = revise_subtitles_controlled(
-                    &request,
-                    &mut |command| {
-                        let timeout = if command.get_args().any(|arg| arg == "libx264") {
-                            BURN_DEADLINE
-                        } else {
-                            FRAME_DEADLINE
-                        };
-                        execute_native_program(command, timeout, &worker_task.cancel)
-                    },
-                    || matches!(*lock(&worker_task.phase), Phase::Stopping),
-                    || worker_task.begin_publication(),
-                )
-                .map(|published| {
-                    json!({
-                        "applied": true, "edit_of": parent, "op": OPERATION, "style": style,
-                        "final_path": "final.mp4", "duration": published.duration,
-                    })
-                });
-                worker_task.settle(result, &push);
+        self.spawn(task, move |worker_task| {
+            let request = SubtitleRevisionRequest {
+                workdir: &workdir,
+                candidate_dir: &candidate_dir,
+                task_id: &parent,
+                owner_user_id: owner as u64,
+                overrides: &style,
+                font_name: "",
+                ffmpeg: &ffmpeg,
+                ffprobe: &ffprobe,
+            };
+            revise_subtitles_controlled(
+                &request,
+                &mut |command| {
+                    let timeout = if command.get_args().any(|arg| arg == "libx264") {
+                        BURN_DEADLINE
+                    } else {
+                        FRAME_DEADLINE
+                    };
+                    execute_native_program(command, timeout, &worker_task.cancel)
+                },
+                || matches!(*lock(&worker_task.phase), Phase::Stopping),
+                || worker_task.begin_publication(),
+            )
+            .map(|published| {
+                json!({
+                    "applied": true, "edit_of": parent, "op": OPERATION, "style": style,
+                    "final_path": "final.mp4", "duration": published.duration,
+                })
             })
-            .map_err(|_| unavailable())?;
-        let mut tasks = lock(&self.tasks);
-        evict_expired(&mut tasks);
-        tasks.insert(id, Worker { task, thread });
+        })?;
+        Ok(start)
+    }
+
+    fn start_scene(&self, request: StartSceneRevision) -> Result<Value, TaskExecutionFailure> {
+        let StartSceneRevision {
+            owner,
+            tenant,
+            parent,
+            scene,
+            operation,
+            fallback_model,
+            request_id,
+        } = request;
+        let owner_id = u64::try_from(owner)
+            .ok()
+            .filter(|value| *value != 0)
+            .ok_or_else(|| TaskExecutionFailure::not_found(&parent))?;
+        if parent.is_empty()
+            || parent.len() > 64
+            || !parent
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+        {
+            return Err(TaskExecutionFailure::not_found(&parent));
+        }
+        let workdir = self.data_dir.join("motion_video/jobs").join(&parent);
+        let saved_model =
+            admit_scene_revision(&workdir, owner_id, &scene, scene_change(&operation)).map_err(
+                |error| match error.kind() {
+                    io::ErrorKind::NotFound => TaskExecutionFailure::not_found(&parent),
+                    io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
+                        TaskExecutionFailure::new(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_scene_revision",
+                            "Invalid scene revision",
+                            error.to_string(),
+                        )
+                    }
+                    _ => unavailable(),
+                },
+            )?;
+        let renderer =
+            absolute_binary(motion_renderer_path(&self.data_dir)).ok_or_else(unavailable)?;
+        let (ffmpeg, ffprobe) = motion_codec_paths(&self.data_dir);
+        let ffmpeg = absolute_binary(ffmpeg).ok_or_else(unavailable)?;
+        let ffprobe = absolute_binary(ffprobe).ok_or_else(unavailable)?;
+        let id = format!("{SCENE_TASK_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let model = saved_model.unwrap_or(fallback_model);
+        let provider = match operation {
+            SceneOperation::Rewrite(_) => Some(
+                self.model_factory
+                    .owner_text_provider(
+                        owner_id,
+                        &tenant,
+                        &model,
+                        &id,
+                        MAX_TOKENS_PER_ROUND as u64,
+                    )
+                    .map_err(|_| {
+                        TaskExecutionFailure::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "motion_scene_model_unavailable",
+                            "Scene author unavailable",
+                            "Configure an available text model for the motion job owner.",
+                        )
+                    })?,
+            ),
+            _ => None,
+        };
+        let task = Arc::new(Task {
+            id: id.clone(),
+            owner,
+            tenant,
+            request_id,
+            created_at: now_millis(),
+            cancel: CancelToken::new(),
+            phase: Mutex::new(Phase::Rendering),
+            initial_phase: "regen",
+        });
+        let op = scene_operation_name(&operation);
+        let parent_field = if op == "regen" { "regen_of" } else { "edit_of" };
+        let mut start = json!({"task_id":id, "scene_id":scene, "op":op});
+        start[parent_field] = json!(parent);
+        self.spawn(task, move |worker_task| {
+            let request = SceneRevisionRequest {
+                workdir: &workdir,
+                attempt_id: &worker_task.id,
+                owner_user_id: owner_id,
+                scene_id: &scene,
+                change: scene_change(&operation),
+                hyperframes: &renderer,
+                ffmpeg: &ffmpeg,
+                ffprobe: &ffprobe,
+                subtitle_font: "",
+            };
+            let published = revise_scene_controlled(
+                &request,
+                &mut |command| {
+                    let timeout = if command.get_program() == ffprobe.as_os_str() {
+                        FRAME_DEADLINE
+                    } else {
+                        BURN_DEADLINE
+                    };
+                    execute_native_program(command, timeout, &worker_task.cancel)
+                },
+                &mut |input| author_scene(provider.as_deref(), &model, input, &worker_task.cancel),
+                || worker_task.cancel.is_cancelled(),
+                || worker_task.begin_publication(),
+            )?;
+            let mut result = json!({"applied":true, "scene_id":scene, "op":op,
+                "final_path":"final.mp4", "duration":published.duration});
+            result[parent_field] = json!(parent);
+            if let Some(version) = published.version {
+                result["version"] = json!(version);
+            }
+            Ok(result)
+        })?;
         Ok(start)
     }
 
@@ -304,7 +457,7 @@ impl SubtitleTaskPort for MotionSubtitles {
                 StatusCode::CONFLICT,
                 "motion_task_not_cancellable",
                 "Motion task cannot be cancelled",
-                "The subtitle task is publishing or has already settled.",
+                "The motion task is publishing or has already settled.",
             ))
         }
     }
@@ -337,8 +490,64 @@ fn unavailable() -> TaskExecutionFailure {
         StatusCode::SERVICE_UNAVAILABLE,
         "motion_worker_unavailable",
         "Motion worker unavailable",
-        "The subtitle worker or required FFmpeg tools are unavailable.",
+        "The motion worker or required media tools are unavailable.",
     )
+}
+
+fn scene_change(operation: &SceneOperation) -> SceneChange<'_> {
+    match operation {
+        SceneOperation::Regenerate => SceneChange::Render,
+        SceneOperation::Rewrite(instruction) => SceneChange::Rewrite(instruction),
+        SceneOperation::Restore(version) => SceneChange::Restore(*version),
+    }
+}
+
+fn scene_operation_name(operation: &SceneOperation) -> &'static str {
+    match operation {
+        SceneOperation::Regenerate => "regen",
+        SceneOperation::Rewrite(_) => "rewrite",
+        SceneOperation::Restore(_) => "revert",
+    }
+}
+
+fn author_scene(
+    provider: Option<&dyn ProviderPort>,
+    model: &str,
+    input: SceneAuthorInput<'_>,
+    cancel: &CancelToken,
+) -> io::Result<String> {
+    let provider = provider.ok_or_else(|| io::Error::other("scene author is unavailable"))?;
+    let prompt = ProviderRequest {
+        model: model.to_owned(), round: 1,
+        messages: vec![
+            Message::text(Role::System, "Edit a single HyperFrames composition. Return the complete index.html only. Keep the composition ID, duration, frame size, timeline registration, and local asset references. Keep required captions legible. Apply the requested visual changes and keep external networking out of the composition."),
+            Message::text(Role::User, json!({
+                "instruction": input.instruction, "storyboard": input.scene, "html": input.current_html,
+            }).to_string()),
+        ],
+    };
+    match provider.stream(&prompt, &mut |_| {}, cancel) {
+        ProviderOutcome::Completed {
+            text,
+            tool_calls,
+            finish_reason,
+            ..
+        } if tool_calls.is_empty() && matches!(finish_reason.as_str(), "stop" | "end_turn") => {
+            let text = text.trim();
+            let html = text
+                .strip_prefix("\x60\x60\x60html\n")
+                .and_then(|body| body.strip_suffix("\x60\x60\x60"))
+                .unwrap_or(text);
+            Ok(html.to_owned())
+        }
+        ProviderOutcome::Cancelled { .. } => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "scene author cancelled",
+        )),
+        _ => Err(io::Error::other(
+            "scene author did not return a complete composition",
+        )),
+    }
 }
 
 fn absolute_binary(path: Option<PathBuf>) -> Option<PathBuf> {
@@ -381,6 +590,7 @@ mod tests {
             created_at: 1000,
             cancel: CancelToken::new(),
             phase: Mutex::new(Phase::Rendering),
+            initial_phase: "burn_in",
         }
     }
 

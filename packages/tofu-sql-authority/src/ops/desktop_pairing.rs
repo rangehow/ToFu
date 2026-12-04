@@ -253,3 +253,44 @@ pub(crate) fn replace(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         "node_id":input.node_id, "state":"active", "revoked_credentials":[input.old_credential], "disconnected":[]
     }))
 }
+
+pub(crate) fn detach(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use crate::ops::core::records::record_delete_owned;
+    use crate::ops::identity::credential_get_for_boundary;
+    use tofu_contracts::desktop_pairing::{DetachOperation::*, TokenDetach, DETACH};
+
+    let Some(owner) = payload.get("owner_user_id").and_then(Value::as_u64).filter(|id| *id > 0) else {
+        return fail("database_forbidden", "Desktop token detachment requires the configured owner");
+    };
+    authorize(session, "record.put", payload)?;
+    let Ok(input) = serde_json::from_value::<TokenDetach>(payload[DETACH].clone()) else {
+        return fail("database_protocol_error", "Invalid desktop token detachment");
+    };
+    if !input.valid() {
+        return fail("database_protocol_error", "Invalid desktop token detachment");
+    }
+    let now = crate::ops::core::records::now_ms() as f64 / 1000.0;
+    input.apply(
+        owner,
+        |operation| match operation {
+            Credential(id) => credential_get_for_boundary(session, json!({
+                "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id,
+            }).as_object().unwrap(), true),
+            Revoke(id) => credential_revoke(session, json!({
+                "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id, "revoked_at":now,
+            }).as_object().unwrap()),
+            Record(namespace, key) => record_get_owned(session, json!({
+                "namespace":namespace, "key":key,
+            }).as_object().unwrap()),
+            Put(namespace, key, value, version) => record_put_owned(session, json!({
+                "namespace":namespace, "key":key, "value":value, "expected_version":version,
+            }).as_object().unwrap()),
+            Delete(namespace, key, version) => record_delete_owned(session, json!({
+                "namespace":namespace, "key":key, "expected_version":version,
+            }).as_object().unwrap()),
+        },
+        || crate::error::Failure::Storage(crate::error::StorageError::new(
+            "database_conflict", "Desktop credential binding changed",
+        )),
+    )
+}

@@ -593,6 +593,19 @@ impl ApiStoragePort for Wave5MockStore {
             .and_then(Value::as_i64)
             .unwrap_or(0);
         match operation {
+            "record.put" if payload.contains_key(tofu_contracts::desktop_pairing::DETACH) => {
+                let id = payload[tofu_contracts::desktop_pairing::DETACH]["credential_id"]
+                    .as_str()
+                    .unwrap();
+                let mut credentials = self.credentials.lock().unwrap();
+                let revoked = credentials.get(id).is_some_and(|row| {
+                    row["owner_user_id"] == owner && row["scopes"] == json!(["agents:bridge"])
+                });
+                if revoked {
+                    credentials.remove(id);
+                }
+                Ok(json!({"revoked":revoked,"revoked_credentials":if revoked { vec![id] } else { vec![] }}))
+            }
             "record.put" => {
                 let ns = payload
                     .get("namespace")

@@ -461,6 +461,7 @@ pub struct CompactRequest {
     pub expected_conversation_revision: u64,
     pub summary_turn_id: String,
     pub summary_projection_json: Vec<u8>,
+    pub manual_archive_json: Option<Vec<u8>>,
     pub delete_turn_ids: Vec<String>,
     pub projection_updates: Vec<CompactProjectionUpdate>,
     pub insert_after_turn_id: Option<String>,
@@ -9520,6 +9521,24 @@ pub(crate) fn compact(
     };
     if revision != request.expected_conversation_revision + 1 {
         return Err(invalid_data("Turn compaction revision differs"));
+    }
+    if let Some(archive) = &request.manual_archive_json {
+        let archive_id = summary_projection
+            .get("compaction")
+            .filter(|marker| marker["trigger"] == "manual")
+            .and_then(|marker| marker.get("archiveId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && id.chars().count() <= 128)
+            .ok_or_else(|| invalid_input("Manual compaction archive identity is missing"))?;
+        crate::compaction_archive::finish_manual_compaction(
+            database,
+            transaction,
+            &request.conversation_id,
+            archive_id,
+            request.expected_conversation_revision,
+            archive,
+            request.now_ms,
+        )?;
     }
     store_activity_sync_event(
         database,

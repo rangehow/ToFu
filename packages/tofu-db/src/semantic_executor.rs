@@ -1804,6 +1804,18 @@ fn compile_turn(
         let mut outbox_payload = payload.clone();
         outbox_payload.remove("summary_projection");
         outbox_payload.remove("projection_updates");
+        let manual_archive_json = match outbox_payload.remove("manual_archive") {
+            None => None,
+            Some(archive @ Value::Object(_)) => {
+                let encoded = canonical_json(&archive)?;
+                outbox_payload.insert(
+                    "manualArchiveSha256".to_owned(),
+                    Value::String(format!("{:x}", Sha256::digest(&encoded))),
+                );
+                Some(encoded)
+            }
+            Some(_) => return Err(SemanticExecutionError::InvalidPayload),
+        };
         outbox_payload.insert(
             "summaryProjectionSha256".to_owned(),
             Value::String(format!(
@@ -1827,6 +1839,7 @@ fn compile_turn(
                     expected_conversation_revision,
                     summary_turn_id,
                     summary_projection_json: canonical_json(&Value::Object(summary_projection))?,
+                    manual_archive_json,
                     delete_turn_ids,
                     projection_updates,
                     insert_after_turn_id,

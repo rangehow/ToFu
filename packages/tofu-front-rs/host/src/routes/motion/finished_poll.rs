@@ -1,7 +1,7 @@
 //! Recover the replay terminal for an owned, published motion job on disk.
 
 use super::*;
-use crate::routes::{tasks, v4_json_response, v4_service_unavailable};
+use crate::routes::{tasks, v4_json_response, v4_problem_with_code, v4_service_unavailable};
 use http::StatusCode;
 use std::fs;
 
@@ -37,18 +37,48 @@ pub(super) fn dispatch(
         .flatten()
         .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
     let Some(manifest) = manifest.filter(|value| {
-        manifest_owner(value) == Some(owner) && initial_tenant_matches(routes, &task, tenant, value)
+        manifest_owner(value) == Some(owner) && motion_tenant_matches(routes, &task, tenant, value)
     }) else {
         return Some(not_found());
     };
-    // An owned abort request can still enter the runtime's cancellation path.
+    let durable_film =
+        task.starts_with(FILM_TASK_PREFIX) && manifest["film_publication_version"] == 1;
+    if durable_film && poll.is_none() {
+        return Some(match manifest["state"].as_str() {
+            Some("done" | "degraded" | "aborted" | "failed" | "error") => v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "motion_task_not_cancellable",
+                "The motion task has already settled.",
+                path,
+                request_id,
+            ),
+            _ => v4_service_unavailable(
+                method,
+                "No live owner can cancel the motion job.",
+                path,
+                request_id,
+            ),
+        });
+    }
+    // An owned legacy abort request can still enter the runtime's cancellation path.
     poll?;
     let (status, result, error) = match manifest["state"].as_str() {
-        Some("done" | "degraded") if regular_file(&job.join("final.mp4")) => (
-            "done",
-            json!({"task_id":task,"final_path":"final.mp4","duration":manifest["duration"].as_f64().filter(|duration| duration.is_finite() && *duration > 0.0)}),
-            Value::Null,
-        ),
+        Some("done" | "degraded")
+            if regular_file(&job.join("final.mp4"))
+                && (!durable_film
+                    || (manifest["duration"]
+                        .as_f64()
+                        .is_some_and(|duration| duration.is_finite() && duration > 0.0)
+                        && fs::symlink_metadata(job.join("final.mp4"))
+                            .is_ok_and(|media| media.len() > 0))) =>
+        {
+            (
+                "done",
+                json!({"task_id":task,"final_path":"final.mp4","duration":manifest["duration"].as_f64().filter(|duration| duration.is_finite() && *duration > 0.0)}),
+                Value::Null,
+            )
+        }
         Some("aborted" | "cancelled") => ("aborted", Value::Null, Value::Null),
         Some("failed" | "error") => (
             "error",
@@ -196,6 +226,72 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(abort.status(), StatusCode::NOT_FOUND);
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_film_replays_only_for_its_tenant_and_owner() {
+        let suffix = crate::routes::random_hex(16).unwrap();
+        let data = std::env::temp_dir().join(format!("motion-poll-{suffix}"));
+        let task = format!("{FILM_TASK_PREFIX}{suffix}");
+        let job = data.join("motion_video/jobs").join(&task);
+        fs::create_dir_all(&job).unwrap();
+        let manifest = json!({"task_id":task,"user_id":41,"tenant_id":"17","film_publication_version":1,
+            "state":"done","duration":8.0});
+        fs::write(job.join("job.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::write(job.join("final.mp4"), b"published film").unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(DiskJobsOnly)).with_data_dir(data.clone());
+        let poll = format!("/api/v4/motion/videos/poll/{task}");
+        let abort = format!("/api/v4/motion/videos/abort/{task}");
+        let headers = HeaderMap::new();
+        for (user, tenant, expected) in [
+            (41, "18", StatusCode::NOT_FOUND),
+            (42, "17", StatusCode::NOT_FOUND),
+            (41, "17", StatusCode::OK),
+        ] {
+            let mut caller = principal(user);
+            caller.tenant_id = Some(tenant.to_owned());
+            let response = handle(
+                &routes,
+                &Method::GET,
+                &poll,
+                Some("cursor=25"),
+                &headers,
+                b"",
+                Some(&caller),
+                "film-durable-poll",
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::OK {
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let result: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(result["data"]["events"], json!([]));
+                assert_eq!(result["data"]["status"], "done");
+                assert_eq!(result["data"]["cursor"]["reset"], true);
+            }
+            let response = handle(
+                &routes,
+                &Method::POST,
+                &abort,
+                None,
+                &headers,
+                b"",
+                Some(&caller),
+                "film-durable-abort",
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                response.status(),
+                if expected == StatusCode::OK {
+                    StatusCode::CONFLICT
+                } else {
+                    expected
+                }
+            );
+        }
         fs::remove_dir_all(data).unwrap();
     }
 }

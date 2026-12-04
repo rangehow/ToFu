@@ -25210,6 +25210,15 @@ fn research_published_resume_cas_updates_run_and_index_together() {
     assert!(call("record.put", 11, stale, Some("research-stale-index")).is_err());
     assert_eq!(call("record.get", 11, run.clone(), None).unwrap()["value"]["status"], "aborted");
     assert_eq!(call("record.get", 11, index.clone(), None).unwrap(), Value::Null);
+    let budget_key = format!("11:{:x}", Sha256::digest(b"research_task"));
+    let budget = json!({"namespace":"research.model_budget_bindings.v1","key":budget_key});
+    let mut binding = budget.clone();
+    binding["value"] = json!({"schema_version":1});
+    call("record.put", 11, binding, Some("reserve-research-budget")).unwrap();
+    assert!(call("record.put", 11, recovery.clone(), Some("budgeted-recovery")).is_err());
+    assert_eq!(call("record.get", 11, run.clone(), None).unwrap()["version"], 1);
+    assert_eq!(call("record.get", 11, index.clone(), None).unwrap(), Value::Null);
+    call("record.delete", 11, budget, Some("clear-research-test-binding")).unwrap();
     let result = call("record.put", 11, recovery.clone(), Some("research-resume")).unwrap();
     assert_eq!(result[0]["version"], 2);
     assert_eq!(result[1]["version"], 1);

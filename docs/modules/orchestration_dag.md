@@ -52,8 +52,11 @@ durable-start identity. The owner-scoped `orchestration.run.create` command
 commits the terminal header, execution journal and replay events together in
 both TofuDB and the SQL authority. The completed-control-flow payload nests its
 definition, so an older authority rejects it before creating a pending run.
-Unsupported graphs return `501` before storage mutation. The ephemeral
-`POST /api/v4/orchestrations/run` still requires its resident task and live replay owner.
+The ephemeral `POST /api/v4/orchestrations/run` runs the same linear subset
+and returns an ephemeral start identity. Its owner-scoped cursor replay and
+terminal outcome stay in the API process for the original one-hour replay
+window. The existing orchestration push channel carries completion events.
+Graphs requiring the resident executor return `501` before either admission.
 
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 

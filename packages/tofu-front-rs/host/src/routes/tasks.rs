@@ -1722,7 +1722,7 @@ async fn read_durable_events(
     Ok(out)
 }
 
-fn project_bounded_replay_payload(payload: &Map<String, Value>) -> Map<String, Value> {
+pub(super) fn project_bounded_replay_payload(payload: &Map<String, Value>) -> Map<String, Value> {
     let source_events = payload
         .get("events")
         .and_then(Value::as_array)

@@ -1,4 +1,4 @@
-//! Durable HTTP starts for the native linear orchestration executor.
+//! HTTP starts for the native linear orchestration executor.
 
 use super::*;
 use crate::routes::optional_str;
@@ -18,6 +18,7 @@ pub(super) async fn handle(
     owner_id: i64,
     tenant: &str,
     created_by: &str,
+    durable: bool,
     request_id: &str,
 ) -> Response<BoxBody> {
     let body = match parse_json_body(body, headers, false, false, None) {
@@ -86,9 +87,16 @@ pub(super) async fn handle(
         }
     };
     let run_id = match random_hex(16) {
+        Ok(id) if !durable => format!("{}{id}", super::live_replay::ID_PREFIX),
         Ok(id) => id,
         Err(_) => return v4_internal_error(method, "RunServiceError", path, request_id),
     };
+    if !durable {
+        super::live_replay::publish(
+            routes, owner_id, tenant, &run_id, request_id, run.result, run.events,
+        );
+        return start_response(method, &run_id, &source, &run.inspection, false, request_id);
+    }
     let definition = project_definition_layout(&run.definition);
     let journal = build_begin_events(&definition, &input, &Map::new(), "", false, None);
     let events = [&journal[0], &journal[1], &run.events[0], &run.events[1]];
@@ -122,8 +130,24 @@ pub(super) async fn handle(
             return crate::routes::v4_storage_problem(method, &error, path, request_id, false)
         }
     }
-    let mut response = inspection_response_fields(&run.inspection, false);
-    response["start"] = project_runtime_start(&run_id, "durable").expect("nonempty durable run ID");
+    start_response(method, &run_id, &source, &run.inspection, true, request_id)
+}
+
+fn start_response(
+    method: &Method,
+    run_id: &str,
+    source: &str,
+    inspection: &Value,
+    durable: bool,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let (kind, status) = if durable {
+        ("durable", StatusCode::CREATED)
+    } else {
+        ("ephemeral", StatusCode::OK)
+    };
+    let mut response = inspection_response_fields(inspection, false);
+    response["start"] = project_runtime_start(run_id, kind).expect("nonempty run ID");
     response["definitionSource"] = json!(source);
-    v4_json_response(method, StatusCode::CREATED, &response, request_id)
+    v4_json_response(method, status, &response, request_id)
 }

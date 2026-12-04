@@ -920,6 +920,67 @@ fn default_tokens() -> HashMap<String, AuthContext> {
 }
 
 #[tokio::test]
+async fn orchestration_run_retains_owned_ephemeral_cursor_replay() {
+    let store = Wave6MockStore::new();
+    let host = spawn_host(
+        Arc::clone(&store),
+        AuthMode::Private,
+        default_tokens(),
+        unique_scratch_dir("orchestration-ephemeral"),
+    ).await;
+    let owner = [
+        ("Authorization", "Bearer tofu_user_1"),
+        ("Content-Type", "application/json"),
+    ];
+    let path = "/api/v4/orchestrations/run";
+    let input = json!({
+        "definition": {
+            "name":"Ephemeral flow",
+            "nodes":[
+                {"id":"start","type":"control","kind":"start","params":{"seed":"seed"}},
+                {"id":"stop","type":"control","kind":"stop"}
+            ],
+            "edges":[{"from":"start","to":"stop"}]
+        }
+    });
+    let response = send_body(host.addr, "POST", path, &owner, input.to_string().as_bytes()).await;
+    assert_eq!(response.status, 200, "{:?}", response.json());
+    let response = response.json();
+    assert_eq!(response["data"]["start"]["kind"], "ephemeral");
+    let id = response["data"]["start"]["id"].as_str().unwrap();
+    let poll = format!("{path}/poll/{id}");
+    let replay = send(host.addr, "GET", &poll, &owner).await;
+    assert_eq!(replay.status, 200);
+    let replay = replay.json();
+    let data = &replay["data"];
+    assert_eq!(data["format"], "tofu.task-replay/v1");
+    assert_eq!(data["done"], true);
+    assert_eq!(data["caught_up"], true);
+    assert_eq!(data["result"]["final"], "seed");
+    assert_eq!(data["events"][0]["type"], "flow_start");
+    assert_eq!(data["events"][1]["type"], "flow_complete");
+    assert_eq!(data["events"][2]["type"], "done");
+    assert_eq!(data["next_cursor"], 3);
+    let tail = send(host.addr, "GET", &format!("{poll}?cursor=2"), &owner).await.json();
+    assert_eq!(tail["data"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(tail["data"]["events"][0]["seq"], 2);
+    let future = send(host.addr, "GET", &format!("{poll}?cursor=9"), &owner).await.json();
+    assert_eq!(future["data"]["cursor"], json!({"requested":9,"next":3,"reset":true}));
+    let abort = format!("{path}/abort/{id}");
+    assert_eq!(send_body(host.addr, "POST", &abort, &owner, b"{}").await.status, 409);
+    let other = [("Authorization", "Bearer tofu_user_2")];
+    assert_eq!(send(host.addr, "GET", &poll, &other).await.status, 404);
+    assert_eq!(send_body(host.addr, "POST", &abort, &other, b"{}").await.status, 404);
+    assert!(store.orch_runs.lock().unwrap().is_empty());
+    let effectful = json!({"definition": tofu_orchestration::specs::build_autopilot_definition(
+        "Autopilot", 2, "worker", "standard", "standard",
+    )});
+    let response = send_body(host.addr, "POST", path, &owner, effectful.to_string().as_bytes()).await;
+    assert_eq!(response.status, 501);
+    assert_eq!(host.upstream_hits.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
 async fn orchestration_task_runs_linear_control_flow_and_refuses_effects() {
     let store = Wave6MockStore::new();
     let dir = unique_scratch_dir("orchestration-control");

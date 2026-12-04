@@ -218,6 +218,7 @@ fn supported_kind(
         | "knowledge.document.find_digest"
         | "knowledge.document.metadata"
         | "knowledge.document.content"
+        | "knowledge.asset.get"
         | "knowledge.search.candidates"
         | "knowledge.catalog"
         | "conversation.count"

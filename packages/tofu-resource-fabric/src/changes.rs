@@ -5,7 +5,9 @@ use crate::{
     access::{default_connect_timeout_s, SshAccess},
     capability::{WORKSPACE_READ, WORKSPACE_SEARCH},
     colab::{Runtime, RuntimeRequirement, RuntimeSpec},
+    migration::{TreeVersion, WorkspaceMove},
     path::RootPath,
+    ResourceId, WorkspaceId,
 };
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -33,6 +35,15 @@ pub enum ChangeIntent {
     PrepareColab {
         #[serde(default)]
         requirements: RuntimeRequirement,
+    },
+    MoveWorkspace {
+        workspace_id: WorkspaceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
+        target_resource_id: ResourceId,
+    },
+    RollbackWorkspace {
+        change_id: String,
     },
     RegisterService {
         name: String,
@@ -76,6 +87,37 @@ pub enum Settlement {
     },
     Colab {
         allocation: ColabAllocation,
+    },
+    WorkspaceMigration {
+        migration: WorkspaceMigration,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "phase", deny_unknown_fields)]
+pub enum WorkspaceMigration {
+    Copying {
+        approver: String,
+        placement: WorkspaceMove,
+        version: TreeVersion,
+    },
+    Cutover {
+        approver: String,
+        placement: WorkspaceMove,
+        version: TreeVersion,
+        config: Map<String, Value>,
+    },
+    Applied {
+        approver: String,
+        placement: WorkspaceMove,
+        version: TreeVersion,
+        revision: i64,
+    },
+    Conflict {
+        approver: String,
+        placement: WorkspaceMove,
+        version: TreeVersion,
+        reason: String,
     },
 }
 
@@ -157,6 +199,9 @@ impl ChangeIntent {
         match self {
             Self::PrepareColab { .. } => {
                 Err("Colab allocations use the provider authority.".into())
+            }
+            Self::MoveWorkspace { .. } | Self::RollbackWorkspace { .. } => {
+                Err("Workspace migration uses the workspace authority.".into())
             }
             Self::RegisterSsh {
                 host,
@@ -247,6 +292,27 @@ impl ChangeIntent {
             requirements.validate()?;
             return Ok(json!({"intent": self}));
         }
+        match self {
+            Self::MoveWorkspace {
+                workspace_id,
+                alias,
+                target_resource_id,
+            } => {
+                WorkspaceId::parse(workspace_id.as_str()).map_err(|error| error.message)?;
+                ResourceId::parse(target_resource_id.as_str()).map_err(|error| error.message)?;
+                if let Some(alias) = alias {
+                    crate::ids::validate_alias(alias).map_err(|error| error.message)?;
+                }
+                return Ok(json!({"resource_id": workspace_id, "intent": self}));
+            }
+            Self::RollbackWorkspace { change_id } if valid_change_id(change_id) => {
+                return Ok(json!({"intent": self}));
+            }
+            Self::RollbackWorkspace { .. } => {
+                return Err("Use the ID of an applied workspace move.".into())
+            }
+            _ => {}
+        }
         let registration = self.registration("/.ssh/known_hosts")?;
         let intent = match self {
             Self::RegisterSsh { known_hosts, .. } => {
@@ -265,7 +331,9 @@ impl ChangeIntent {
                 }
                 review
             }
-            Self::PrepareColab { .. } => unreachable!("handled before registration"),
+            Self::PrepareColab { .. }
+            | Self::MoveWorkspace { .. }
+            | Self::RollbackWorkspace { .. } => unreachable!("handled before registration"),
             Self::RegisterService { .. } => json!({
                 "operation": "register_service", "name": registration.value["name"],
                 "endpoint": registration.value["services"][0]["endpoint_ref"],
@@ -338,6 +406,13 @@ impl ChangeRecord {
             Settlement::Applied { revision, .. } => ("applied", Some(revision)),
             Settlement::RevisionChanged { revision } => ("revision_changed", Some(revision)),
             Settlement::NeedsReconciliation { .. } => ("needs_reconciliation", None),
+            Settlement::WorkspaceMigration { migration } => match migration {
+                WorkspaceMigration::Copying { .. } | WorkspaceMigration::Cutover { .. } => {
+                    ("applying", None)
+                }
+                WorkspaceMigration::Applied { revision, .. } => ("applied", Some(revision)),
+                WorkspaceMigration::Conflict { .. } => ("needs_reconciliation", None),
+            },
             Settlement::Colab { allocation } => (
                 match allocation {
                     ColabAllocation::Offered { .. } => "colab_offered",
@@ -369,6 +444,33 @@ impl ChangeRecord {
                     ..
                 } => json!({"spec": spec, "provider_code": provider_code}),
             };
+        }
+        if let Settlement::WorkspaceMigration { migration } = &self.settlement {
+            let (placement, version, reason) = match migration {
+                WorkspaceMigration::Copying {
+                    placement, version, ..
+                }
+                | WorkspaceMigration::Cutover {
+                    placement, version, ..
+                }
+                | WorkspaceMigration::Applied {
+                    placement, version, ..
+                } => (placement, version, None),
+                WorkspaceMigration::Conflict {
+                    placement,
+                    version,
+                    reason,
+                    ..
+                } => (placement, version, Some(reason)),
+            };
+            response["workspace_migration"] = json!({
+                "workspace_id":placement.workspace,
+                "alias":placement.before.alias,
+                "source_resource":placement.source.resource,
+                "target_resource":placement.target.resource,
+                "version":version,
+                "reason":reason,
+            });
         }
         Ok(response)
     }

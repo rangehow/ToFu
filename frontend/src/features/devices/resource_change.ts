@@ -42,6 +42,10 @@ export function openResourceChange(
       renderColab(current);
       return;
     }
+    if (intent.operation === 'move_workspace' || intent.operation === 'rollback_workspace') {
+      renderWorkspaceMigration(current);
+      return;
+    }
     body.append(el('h3', '', intent.operation === 'register_ssh'
       ? t('devicesPage.fabric.addSshTitle') : t('devicesPage.change.registerService')));
     const facts = el('dl', 'devices-drawer__facts');
@@ -72,6 +76,51 @@ export function openResourceChange(
     if (current.can_confirm && store.client.confirmResourceChange) {
       body.append(createButton({
         label: t(current.state === 'applying' || error ? 'devicesPage.retry' : 'devicesPage.wizard.confirm'),
+        variant: 'primary', disabled: busy, onClick: () => void confirm(),
+      }));
+    } else {
+      body.append(el('p', 'devices-muted', t('devicesPage.change.adminOnly')));
+    }
+  }
+
+  function renderWorkspaceMigration(change: ResourceChange): void {
+    const intent = change.preview.intent;
+    if (intent.operation !== 'move_workspace' && intent.operation !== 'rollback_workspace') return;
+    const migration = change.workspace_migration;
+    const moving = intent.operation === 'move_workspace';
+    body.append(el('h3', '', t(moving ? 'devicesPage.change.moveWorkspace' : 'devicesPage.change.rollbackWorkspace')));
+    const rows: [string, string][] = [];
+    if (migration) {
+      rows.push(
+        [t('devicesPage.resources.workspace'), migration.workspace_id],
+        [t('devicesPage.change.workspaceBinding'), migration.alias],
+        [t('devicesPage.change.workspaceSource'), migration.source_resource],
+        [t('devicesPage.change.workspaceTarget'), migration.target_resource],
+        [t('devicesPage.change.workspaceBytes'), new Intl.NumberFormat(undefined, { style: 'unit', unit: 'byte' }).format(migration.version.bytes)],
+      );
+    } else if (moving) {
+      rows.push([t('devicesPage.resources.workspace'), intent.workspace_id]);
+      if (intent.alias) rows.push([t('devicesPage.change.workspaceBinding'), intent.alias]);
+      rows.push([t('devicesPage.change.workspaceTarget'), intent.target_resource_id]);
+    } else {
+      rows.push([t('devicesPage.change.workspaceMoveId'), intent.change_id]);
+    }
+    const facts = el('dl', 'devices-drawer__facts');
+    for (const [label, value] of rows) {
+      const row = el('div', 'devices-drawer__fact');
+      row.append(el('dt', '', label), el('dd', '', value));
+      facts.append(row);
+    }
+    body.append(facts);
+    const status = el('p', 'devices-muted', t(settlementLabel[change.state]));
+    status.setAttribute('role', 'status');
+    body.append(status);
+    if (migration?.reason) body.append(createAlert({ variant: 'warning', title: migration.reason }).el);
+    if (change.state !== 'awaiting_confirmation' && change.state !== 'applying') return;
+    body.append(el('p', 'devices-muted', t(moving ? 'devicesPage.change.workspaceMoveReview' : 'devicesPage.change.workspaceRollbackReview')));
+    if (change.can_confirm && store.client.confirmResourceChange) {
+      body.append(createButton({
+        label: t(change.state === 'applying' || error ? 'devicesPage.retry' : 'devicesPage.wizard.confirm'),
         variant: 'primary', disabled: busy, onClick: () => void confirm(),
       }));
     } else {

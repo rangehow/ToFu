@@ -83,8 +83,35 @@ fn run_row(row: &Row, detail: bool) -> OpResult<Value> {
 pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let run_id = required_text(payload, "run_id", 200)?;
     let (user_id, tenant_id) = run_owner(payload)?;
-    let Some(Value::Object(definition)) = payload.get("definition") else {
+    let completion = payload.get("completed_control_flow");
+    let definition =
+        if let Some(completion) = completion { completion.get("definition") } else { payload.get("definition") };
+    let Some(Value::Object(definition)) = definition else {
         return protocol("Invalid orchestration definition");
+    };
+    let completed = if let Some(completed) = completion {
+        let Some(final_text) = completed["final"].as_str() else {
+            return protocol("completed control flow requires a final result");
+        };
+        let Some(events) = completed["events"].as_array().filter(|events| {
+            events.iter().map(|event| event["type"].as_str()).eq([
+                Some("execution_journal_start"),
+                Some("execution_journal_ready"),
+                Some("flow_start"),
+                Some("flow_complete"),
+            ])
+        }) else {
+            return protocol("completed control flow requires its ordered events");
+        };
+        if text_or_empty(payload, "created_by") == GOAL_RUN_CREATED_BY
+            || events[3]["lifecycle_status"] != "done"
+            || events[3]["ok"] != true
+        {
+            return protocol("invalid completed control flow outcome");
+        }
+        Some((final_text, events))
+    } else {
+        None
     };
     let now = now_ms();
     session.execute(
@@ -95,9 +122,9 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         ),
         &params![
-            run_id,
+            &run_id,
             user_id,
-            tenant_id,
+            &tenant_id,
             text_or_empty(payload, "orch_id"),
             text_or_empty(payload, "name"),
             json_text(&Value::Object(definition.clone()))?,
@@ -108,6 +135,24 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
             now,
         ],
     )?;
+    if let Some((final_text, events)) = completed {
+        let mut boundary = Payload::from_iter([
+            ("run_id".into(), json!(run_id)),
+            ("user_id".into(), json!(user_id)),
+            ("tenant_id".into(), json!(tenant_id)),
+        ]);
+        for (index, event) in events.iter().enumerate() {
+            boundary.insert("sequence".into(), json!(index + 1));
+            boundary.insert("event".into(), event.clone());
+            append_event(session, &boundary)?;
+        }
+        boundary.insert("status".into(), json!("done"));
+        boundary.insert("final".into(), json!(final_text));
+        if run_update(session, &boundary)?["changed"] != true {
+            return fail("database_conflict", "completed control flow run did not settle");
+        }
+        return Ok(json!({"created": true, "completed_control_flow": true}));
+    }
     Ok(json!({"created": true}))
 }
 

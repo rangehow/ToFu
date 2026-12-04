@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs::File, os::fd::OwnedFd, path::Path};
 use tofu_resource_fabric::{
-    colab::runtime_id,
+    colab::get_runtime,
     colab_execution::{file_path, shared_directory, FileReceipt, InputFile},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -39,10 +39,11 @@ impl<'a> Connection<'a> {
         runtime: &str,
         bearer: &str,
     ) -> Result<Self, CallError> {
-        runtime_id(runtime).ok_or_else(unavailable)?;
-        let endpoint = format!("https://colaboratory.googleapis.com/v1beta/{runtime}");
+        let endpoint = get_runtime(runtime).ok_or_else(unavailable)?.url;
         let response = client
-            .send(&endpoint, |http| http.get(&endpoint).bearer_auth(bearer))
+            .send(endpoint.as_str(), |http| {
+                http.get(endpoint.clone()).bearer_auth(bearer)
+            })
             .await
             .map_err(|_| unavailable())?
             .error_for_status()

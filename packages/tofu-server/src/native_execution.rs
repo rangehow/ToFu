@@ -39,11 +39,12 @@ pub struct NativeExecution {
     commands: Option<Arc<ActiveTurnRegistry>>,
     human_gates: Option<Arc<PendingHumanGateRegistry>>,
     resident_control: Option<PathBuf>,
+    compaction_storage: Option<Arc<tofu_storage_client::StorageV2Client>>,
 }
 
 impl NativeExecution {
     pub fn new(host: Arc<NativeExecutionHost>) -> Self {
-        Self { host, commands: None, human_gates: None, resident_control: None }
+        Self { host, commands: None, human_gates: None, resident_control: None, compaction_storage: None }
     }
 
     pub(crate) fn with_command_registry(mut self, commands: Arc<ActiveTurnRegistry>) -> Self {
@@ -53,6 +54,11 @@ impl NativeExecution {
 
     pub(crate) fn with_human_gates(mut self, human_gates: Arc<PendingHumanGateRegistry>) -> Self {
         self.human_gates = Some(human_gates);
+        self
+    }
+
+    pub(crate) fn with_compaction_storage(mut self, storage: Option<Arc<tofu_storage_client::StorageV2Client>>) -> Self {
+        self.compaction_storage = storage;
         self
     }
 
@@ -531,6 +537,12 @@ impl NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn compact_idle_conversation(
+        &self, owner: i64, conversation: &str, document: &Value,
+    ) -> Result<Value, TaskExecutionFailure> {
+        crate::manual_compaction::compact(self.compaction_storage.as_ref(), owner, conversation, document)
+    }
+
     fn control_swarm(
         &self, owner: i64, swarm: &str, agent: Option<&str>,
     ) -> Result<Value, TaskExecutionFailure> {

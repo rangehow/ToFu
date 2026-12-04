@@ -39,6 +39,7 @@ pub mod lifecycle;
 pub mod logging;
 pub mod manager;
 pub mod native_execution;
+mod manual_compaction;
 pub mod server;
 pub mod storage;
 

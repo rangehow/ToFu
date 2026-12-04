@@ -52,12 +52,61 @@ pub(super) async fn submit(
     let Some(config) = parsed.get("config").and_then(Value::as_object) else {
         return bad_request("config object required");
     };
+    let input = match parsed.get("inputUpdate") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(input)) => {
+            if [
+                "images",
+                "attachments",
+                "videos",
+                "pdfTexts",
+                "convRefs",
+                "replyQuotes",
+            ]
+            .iter()
+            .any(|key| input.get(*key).is_some_and(meaningful))
+            {
+                return unsupported();
+            }
+            let Some(content) = input
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+            else {
+                return bad_request("Edited input must contain text");
+            };
+            let mut projection = Map::from_iter([("content".into(), json!(content))]);
+            if let Some(context) = input.get("contextSnapshot") {
+                if !context.is_null() && !context.get("snapshot").is_some_and(Value::is_object) {
+                    return bad_request("contextSnapshot must contain a snapshot object");
+                }
+                projection.insert("contextSnapshot".into(), context.clone());
+            }
+            let Some(revision) = parsed
+                .get("expectedInputProjectionRevision")
+                .and_then(Value::as_u64)
+            else {
+                return bad_request(
+                    "expectedInputProjectionRevision is required for an input edit",
+                );
+            };
+            Some((Value::Object(projection), revision))
+        }
+        Some(_) => return bad_request("inputUpdate must be a projection object"),
+    };
+    if input.is_none()
+        && parsed
+            .get("expectedInputProjectionRevision")
+            .is_some_and(|value| !value.is_null())
+    {
+        return bad_request("expectedInputProjectionRevision requires an input edit");
+    }
     if parsed.iter().any(|(field, value)| match field.as_str() {
         "commandId" | "operation" | "expectedProjectionRevision" | "config" | "resumeAnchor" => {
             false
         }
         "discardLaterTurnIds" => meaningful(value),
-        "inputUpdate" | "expectedInputProjectionRevision" => !value.is_null(),
+        "inputUpdate" | "expectedInputProjectionRevision" => false,
         _ => true,
     }) || protected(conversation_id, config)
         || [
@@ -119,6 +168,8 @@ pub(super) async fn submit(
         "operation":"regenerate", "dispatch_mode":"conversation_executor",
         "target_actor":"assistant", "target_kind":"reply",
         "resume_anchor":parsed.get("resumeAnchor"),
+        "input_update":input.as_ref().map(|(projection, _)| projection),
+        "expected_input_projection_revision":input.as_ref().map(|(_, revision)| revision),
         "dispatch_principal":config["_conversationExecutionIdentity"]["principal"], "config":config,
     });
     let receipt_id = format!(

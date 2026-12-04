@@ -63,6 +63,17 @@ pub const MAX_HUMAN_GATE_RESPONSE_LENGTH: usize = 8000;
 
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
+    fn compact_idle_conversation(
+        &self, _owner: i64, _tenant: &str, _conversation: &str, _document: &Value,
+    ) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::CONFLICT,
+            "compaction_requires_execution_host",
+            "Compaction unavailable",
+            "This execution owner cannot run manual conversation compaction.",
+        ))
+    }
+
     fn start_headless_client_task(&self, _owner: i64, _request: &Value) -> Result<(), TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::NOT_IMPLEMENTED,

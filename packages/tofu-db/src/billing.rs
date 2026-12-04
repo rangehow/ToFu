@@ -825,6 +825,21 @@ fn guard_native_reservation(
                 "native admission requires an unreleased reservation",
             ));
         }
+        let other_admission = match entry.kind.as_str() {
+            BILLING_NATIVE_ADMISSION_KIND => Some(BILLING_REQUEST_ADMISSION_KIND),
+            BILLING_REQUEST_ADMISSION_KIND => Some(BILLING_NATIVE_ADMISSION_KIND),
+            _ => None,
+        };
+        if let Some(other) = other_admission {
+            if existing(db, t, &lookup(&entry.kind))?.is_none()
+                && existing(db, t, &lookup(other))?.is_some()
+            {
+                return Err(err(
+                    io::ErrorKind::AlreadyExists,
+                    "Reservation already admits a different execution path",
+                ));
+            }
+        }
         if entry.kind == BILLING_REQUEST_INVOICE_KIND
             && existing(db, t, &lookup(BILLING_REQUEST_ADMISSION_KIND))?.is_none()
         {

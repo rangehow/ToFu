@@ -1452,6 +1452,12 @@ Direct relays with a positive paid hold use `request_settlement.py` after the
 same preflight reservation. Problem: absent usage previously normalized to zero,
 and a cold sweeper could refund dispatched work with no Task record. Decision:
 the shared wallet barrier acknowledges `request_admission` before provider entry;
+the single-call Rust port returns a grant to only the acknowledged contender.
+It binds the requested model and provider before any send and refuses a second
+execution path on the same hold. A receipt replay within that contender's
+invocation is safe; another invocation, including after restart, cannot obtain
+a second grant. Its invoice must match the admitted route and contain at most
+one physical-attempt quote. Historical admission notes remain recoverable;
 the existing transport budget port observes every physical attempt, including
 retries and abandoned unsent plans. Pricing uses its sealed logical model and
 provider identity. Complete counters, valid cache fields and a verified provider
@@ -1460,7 +1466,12 @@ outcome are required; default estimated prices cannot fund an invoice.
 `request_invoice` freezes the complete cost/usage evidence before wallet
 settlement. Its closed schema and 4,000-character storage limit come from the
 billing section of `contracts/tofudb_ir_v1.json`. The existing janitor consumes
-that invoice idempotently without repricing. Unknown spend, missing invoices,
+that invoice idempotently without repricing. The Rust execution host now owns
+the invoice persistence and recovery port in `direct_billing.rs`. It verifies
+the wallet owner and exact original hold, then confirms the debit and release
+from the ledger after settlement. The scheduled reserve sweep and paid model
+entry points still require native composition. The legacy SQL Sidecar
+transport also requires scoped wallet operation support. Unknown spend, missing invoices,
 overflow and lost acknowledgements retain the original hold. Explicit zero
 usage and proven unsent attempts remain distinct from unknown usage. Verified
 HTTP responses expose `billing_status=pending_usage` or `pending_settlement`

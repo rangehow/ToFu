@@ -3,6 +3,7 @@
 use serde_json::{json, Map, Value};
 
 use super::goal::goal_event_append;
+use super::text_role;
 use super::{
     get_or, int_of, int_or_zero, is_run_status, is_terminal_column, is_terminal_status, json_text, now_ms, or_empty,
     protocol, run_owner, sql_str, terminal_params, TERMINAL_STATUS_SQL,
@@ -84,9 +85,20 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
     let run_id = required_text(payload, "run_id", 200)?;
     let (user_id, tenant_id) = run_owner(payload)?;
     let completion = payload.get("completed_control_flow");
-    let definition =
-        if let Some(completion) = completion { completion.get("definition") } else { payload.get("definition") };
-    let Some(Value::Object(definition)) = definition else {
+    let prepared = payload.get("native_text_role");
+    if prepared.is_some() && (completion.is_some() || payload.contains_key("definition")
+        || text_or_empty(payload, "created_by") == GOAL_RUN_CREATED_BY) {
+        return protocol("Invalid orchestration text role admission");
+    }
+    let role = prepared.map(|value| text_role::prepare(value, &tenant_id)).transpose()?;
+    let definition = if let Some(role) = &role {
+        Some(role.definition)
+    } else if let Some(completion) = completion {
+        completion.get("definition").and_then(Value::as_object)
+    } else {
+        payload.get("definition").and_then(Value::as_object)
+    };
+    let Some(definition) = definition else {
         return protocol("Invalid orchestration definition");
     };
     let completed = if let Some(completed) = completion {
@@ -135,6 +147,20 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
             now,
         ],
     )?;
+    if let Some(role) = role {
+        let mut boundary = Payload::from_iter([
+            ("run_id".into(), json!(run_id)),
+            ("user_id".into(), json!(user_id)),
+        ]);
+        for (index, event) in role.events.iter().enumerate() {
+            boundary.insert("sequence".into(), json!(index + 1));
+            boundary.insert("event".into(), event.clone());
+            if !append_event(session, &boundary)? {
+                return fail("database_conflict", "The orchestration journal already contains the role opening");
+            }
+        }
+        return text_role::stage(session, &run_id, user_id, now, &role);
+    }
     if let Some((final_text, events)) = completed {
         let mut boundary = Payload::from_iter([
             ("run_id".into(), json!(run_id)),
@@ -214,6 +240,9 @@ pub(super) fn run_update(session: &Session<'_>, payload: &Payload) -> OpResult<V
         &params![&run_id, user_id, &tenant_id],
     )?;
     let Some(row) = row else { return Ok(json!({"changed": false})) };
+    if text_role::has_resident_role(session, &run_id, user_id, &tenant_id, false)? {
+        return protocol("Orchestration role lifecycle requires its durable authority");
+    }
     if is_terminal_column(row.get("status")) && row.get("status").as_str() != Some(status.as_str()) {
         return Ok(json!({"changed": false}));
     }
@@ -283,6 +312,11 @@ fn retire_runs(session: &Session<'_>, payload: &Payload, owner: Option<(i64, Str
     let mut candidates: Vec<Value> = Vec::new();
     for row in &rows {
         let boundary = [row.get("id").clone(), row.get("user_id").clone(), row.get("tenant_id").clone()];
+        if text_role::has_resident_role(
+            session, &row.text("id"), int_of(row.get("user_id"))?, &row.text("tenant_id"), true,
+        )? {
+            continue;
+        }
         if row.get("status").as_str() == Some("paused") {
             let last = session.fetch_one(
                 concat!(
@@ -483,11 +517,22 @@ fn append_event(session: &Session<'_>, payload: &Payload) -> OpResult<bool> {
 }
 
 pub(crate) fn event_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    guard_role_replay(session, payload)?;
     let inserted = append_event(session, payload)?;
     Ok(json!({"inserted": inserted, "accepted": true}))
 }
 
+fn guard_role_replay(session: &Session<'_>, payload: &Payload) -> OpResult<()> {
+    let run_id = required_text(payload, "run_id", 200)?;
+    let (user_id, tenant) = run_owner(payload)?;
+    if text_role::has_resident_role(session, &run_id, user_id, &tenant, false)? {
+        return protocol("Orchestration role replay requires its durable authority");
+    }
+    Ok(())
+}
+
 pub(super) fn event_project(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    guard_role_replay(session, payload)?;
     let (user_id, tenant_id) = run_owner(payload)?;
     let status = run_status(payload, true)?;
     if is_terminal_status(&status) {

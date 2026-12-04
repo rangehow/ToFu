@@ -32,7 +32,7 @@ impl From<RouteStorageError> for Error {
 impl Error {
     fn problem(&self, method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
         let (status, code, detail) = match self {
-            Self::InvalidInput => (StatusCode::BAD_REQUEST, "bad_request", "A project path and dispatch identity are required."),
+            Self::InvalidInput => (StatusCode::BAD_REQUEST, "bad_request", "A project path, dispatch identity and valid operation fields are required."),
             Self::Missing => (StatusCode::NOT_FOUND, "not_found", "The dispatch record does not exist in the owned project."),
             Self::Unsupported | Self::Refused(RetryRefusal::RequiresSpecializedAdmission) => (
                 StatusCode::NOT_IMPLEMENTED,
@@ -618,7 +618,6 @@ fn context<'a>(
     routes: &'a NativeRoutes,
     auth: &'a AuthContext,
     input: &Map<String, Value>,
-    text_dependencies: bool,
 ) -> Result<Dispatch<'a>, Error> {
     let raw_path = input["projectPath"].as_str()
         .filter(|text| !text.trim().is_empty() && !text.contains('\0'))
@@ -633,7 +632,7 @@ fn context<'a>(
             chat_scope: auth.has_scope("chat"),
         },
         now: now_seconds(),
-        text_dependencies,
+        text_dependencies: false,
     })
 }
 
@@ -647,7 +646,7 @@ pub(super) async fn review(
 ) -> Response<BoxBody> {
     let result = async {
         let id = identity(&input["assignmentId"])?;
-        context(routes, auth, input, false)?.review(id, input).await
+        context(routes, auth, input)?.review(id, input).await
     }.await;
     match result {
         Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
@@ -668,13 +667,14 @@ pub(super) async fn dispatch(
 ) -> Response<BoxBody> {
     let result = async {
         let id = identity(&input[id_field])?;
+        let mut context = context(routes, auth, input)?;
         let capability = routes.query("system.schema_version", Map::new()).await?;
         if capability["projectConsultationDispatch"] != 1
             || (capability["projectConsultationOwnerOnly"] == true && auth.tenant_id.is_some())
         {
             return Err(Error::Unsupported);
         }
-        let context = context(routes, auth, input, capability["projectConsultationTextDependencies"] == 1)?;
+        context.text_dependencies = capability["projectConsultationTextDependencies"] == 1;
         if batch {
             context.batch(id).await
         } else {

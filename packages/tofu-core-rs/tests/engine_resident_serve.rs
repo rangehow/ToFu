@@ -3153,7 +3153,7 @@ done
         )
     };
     let path = data.join("account-probe-requests");
-    assert_eq!(probe(OWNER_ID + 1).unwrap_err().detail, "control_refused");
+    assert_eq!(probe(OWNER_ID + 1).unwrap_err().code, "control_refused");
     assert!(!path.exists());
     assert_eq!(probe(OWNER_ID).unwrap()["account"]["identity"]["uid"], "19");
     assert_eq!(fs::read(&path).unwrap(), b"x");

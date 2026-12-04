@@ -2858,21 +2858,8 @@ async fn handle_github_account_update(
         && (enabled_opt == Some(true) || parsed.contains_key("apiBaseUrl"))
         && cred_update.is_none()
     {
-        if let Some(cur_name) = current_cred
-            .and_then(|c| c.get("name"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            let cfg = routes.config_dir();
-            let cur_owned = cur_name.to_owned();
-            token = tokio::task::spawn_blocking(move || {
-                crate::routes::fernet::vault_get_entry(&cfg, &cur_owned)
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
-            .filter(|s| !s.is_empty());
+        if let Some(cur_name) = current_name {
+            token = read_github_credential(routes, cur_name).await;
         }
         if enabled_opt == Some(true) && token.is_none() {
             return Some(channel_error(

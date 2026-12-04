@@ -74,6 +74,9 @@ The authority archives the original transcript before summarization and applies
 the summary, post-compaction snapshot and completed receipt together after
 rechecking conversation revision and project protection. Unverified prices
 and transcripts with replay or media receive a typed refusal.
+For an empty ordinary conversation, the HTTP route returns `nothing_to_compact`
+from the owned message count, including the flattened count on older storage
+documents. This decision is available to the front-only deployment.
 
 ### Coordinator context lifecycle
 

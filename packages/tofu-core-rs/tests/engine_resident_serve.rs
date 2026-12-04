@@ -3080,6 +3080,32 @@ fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
         "orchestration_role_checkpoint_required"
     );
 
+    let raw_delta = json!({"type":"delta","taskId":task_id,"seq":3,"content":"Durable part"});
+    let graph_delta = json!({
+        "type":"step_delta","node_id":"role","kind":"content","chunk":"Durable part",
+    });
+    let frame = json!({"sequence":3,"event":raw_delta,"projected":[graph_delta]});
+    let project = |proof: &Value, events: Value| {
+        client.command("orchestration.event.project", json!({
+            "user_id":OWNER_ID,"run_id":run_id,
+            "native_text_role_progress":{"task_id":task_id,"worker_claim":proof,"events":events},
+        }).as_object(), None, None)
+    };
+    let mut invalid = frame.clone();
+    invalid["sequence"] = json!(4);
+    invalid["event"]["seq"] = json!(4);
+    invalid["projected"][0]["chunk"] = json!("A different chunk");
+    let mut skipped = frame.clone();
+    skipped["sequence"] = json!(5);
+    skipped["event"]["seq"] = json!(5);
+    assert!(project(&active, json!([skipped])).is_err());
+    assert!(project(&stale, json!([frame])).is_err());
+    assert!(project(&active, json!([frame,invalid])).is_err());
+    let bounds = client.query("event.bounds", json!({"task_id":task_id}).as_object(), None, None).unwrap();
+    assert_eq!(bounds["next_cursor"], 3);
+    assert_eq!(project(&active, json!([frame])).unwrap()["results"][0]["inserted"], true);
+    assert_eq!(project(&active, json!([frame])).unwrap()["results"][0]["inserted"], false);
+
     let mut checkpoint = result["value"].clone();
     checkpoint["status"] = json!("done");
     checkpoint["content"] = json!("Settled role");
@@ -3123,10 +3149,10 @@ fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
         )
     };
     assert!(finish("unsettled-role-flow", &active, 1, "Not saved").is_err());
-    let terminal = settle("terminal-settlement", 3, &active).unwrap();
+    let terminal = settle("terminal-settlement", 4, &active).unwrap();
     assert_eq!(terminal["version"], 2);
-    assert_eq!(settle("terminal-settlement", 3, &active).unwrap(), terminal);
-    assert!(settle("terminal-settlement", 4, &active).is_err());
+    assert_eq!(settle("terminal-settlement", 4, &active).unwrap(), terminal);
+    assert!(settle("terminal-settlement", 5, &active).is_err());
     assert_eq!(read_checkpoint()["status"], "done");
     assert_eq!(read_checkpoint()["content"], "Settled role");
     let stop = client.command("worker_job.request_cancel", json!({
@@ -3184,9 +3210,11 @@ fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
         )
         .unwrap();
     let graph = graph["events"].as_array().unwrap();
-    assert_eq!(graph.len(), 6);
-    assert_eq!(graph[4]["type"], "step_complete");
-    assert_eq!(graph[5]["type"], "flow_complete");
+    assert_eq!(graph.len(), 7);
+    assert_eq!(graph[4]["type"], "step_delta");
+    assert_eq!(graph[4]["chunk"], "Durable part");
+    assert_eq!(graph[5]["type"], "step_complete");
+    assert_eq!(graph[6]["type"], "flow_complete");
     let replay = client
         .query(
             "event.list",
@@ -3198,8 +3226,9 @@ fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
             None,
         )
         .unwrap();
-    assert_eq!(replay.as_array().unwrap().len(), 3);
-    assert_eq!(replay[2]["event"]["type"], "done");
+    assert_eq!(replay.as_array().unwrap().len(), 4);
+    assert_eq!(replay[2]["event"], raw_delta);
+    assert_eq!(replay[3]["event"]["type"], "done");
     db.shutdown();
     fs::remove_dir_all(root).unwrap();
 }
@@ -3371,12 +3400,10 @@ fn orchestration_role_resident_uses_owner_model_and_recovers_without_reissuing()
             None,
         )
         .unwrap();
-    assert_eq!(events["events"][4]["type"], "step_complete");
-    assert_eq!(
-        events["events"][4]["outputProjection"]["usage"]["total_tokens"],
-        16
-    );
-    assert_eq!(events["events"][5]["type"], "flow_complete");
+    let graph = events["events"].as_array().unwrap();
+    let step = graph.iter().find(|event| event["type"] == "step_complete").unwrap();
+    assert_eq!(step["outputProjection"]["usage"]["total_tokens"], 16);
+    assert_eq!(graph.last().unwrap()["type"], "flow_complete");
     wait_job(&client, stopped, "cancelled");
     assert_eq!(read_run(&client, stopped)["status"], "aborted");
     assert!(observed.try_recv().is_err());
@@ -3924,6 +3951,7 @@ fn public_durable_orchestration_negotiates_resident_and_replays_after_api_reopen
             let _ = finish.lock().unwrap().recv_timeout(WATCHDOG);
         } else {
             sse_chunk(&mut socket, &sse_text("From the resident model")).unwrap();
+            let _ = finish.lock().unwrap().recv_timeout(WATCHDOG);
             sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
         }
         let _ = sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n"));
@@ -3993,6 +4021,19 @@ fn public_durable_orchestration_negotiates_resident_and_replays_after_api_reopen
     drop(app);
     let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
     let events_url = format!("{start_path}/{id}/events");
+    let progress = wait_until("persisted live step delta after reopening the API", || {
+        let response = app.request("GET", &events_url, token, None, 200);
+        let events = response["data"]["events"].as_array()?;
+        assert_eq!(response["data"]["status"], "running");
+        events
+            .iter()
+            .any(|event| {
+                event["type"] == "step_delta" && event["chunk"] == "From the resident model"
+            })
+            .then(|| response["data"]["next_cursor"].as_u64().unwrap())
+    });
+    release.send(()).unwrap();
+
     let data = wait_until("public durability and usage", || {
         let event_response = app.request("GET", &events_url, token, None, 200);
         let events = &event_response["data"];
@@ -4000,8 +4041,27 @@ fn public_durable_orchestration_negotiates_resident_and_replays_after_api_reopen
     });
     assert_eq!(data["status"], "done");
     let events = data["events"].as_array().unwrap();
-    assert_eq!(events.len(), 6);
-    let step = &events[4];
+    let step = events
+        .iter()
+        .find(|event| event["type"] == "step_complete")
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "step_delta")
+            .count(),
+        1
+    );
+    let remainder = app.request(
+        "GET",
+        &format!("{events_url}?cursor={progress}"),
+        token,
+        None,
+        200,
+    );
+    let tail = remainder["data"]["events"].as_array().unwrap();
+    assert!(tail.iter().all(|event| event["type"] != "step_delta"));
+    assert!(tail.iter().any(|event| event["type"] == "flow_complete"));
     assert_eq!(step["output"], "From the resident model");
     assert_eq!(step["outputProjection"]["usage"]["total_tokens"], 16);
     let cursor = data["next_cursor"].as_u64().unwrap();

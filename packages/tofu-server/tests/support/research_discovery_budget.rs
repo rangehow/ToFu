@@ -384,7 +384,8 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
                 "slot":slot,"request_digest":request,"nonce":nonce,"reserved_tokens":reserved_tokens
             }})
         };
-        assert!(command(&format!("2:{task}"), "cross-owner", 1, reserve(1, 20)).is_err());
+        let foreign_key = format!("2:{task}");
+        assert!(command(&foreign_key, "cross-owner", 1, reserve(1, 20)).is_err());
         assert!(command(&run_key, "old-alive", 1, reserve(1, 20)).is_err());
         assert_eq!(get("research.runs.v1", &run_key), before);
         old.kill().unwrap();

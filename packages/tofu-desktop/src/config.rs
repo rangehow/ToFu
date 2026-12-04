@@ -48,3 +48,15 @@ pub fn command_batch_limit() -> usize {
         .as_u64()
         .expect("command_batch is an integer") as usize
 }
+
+/// Combined serialized item budget of the two outboxes sent in one poll.
+pub fn poll_output_byte_budget() -> usize {
+    let limits = &bridge_contract()["x-resource-limits"];
+    let results = limits["result_bytes_floor"]
+        .as_u64()
+        .expect("result_bytes_floor is an integer") as usize;
+    let streams = limits["stream_bytes_floor"]
+        .as_u64()
+        .expect("stream_bytes_floor is an integer") as usize;
+    results + streams
+}

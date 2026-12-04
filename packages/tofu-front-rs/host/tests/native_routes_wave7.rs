@@ -984,6 +984,13 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
             "messages": [{"role": "user", "content": "Hello Wave7"}],
         }),
     );
+    store.records.lock().unwrap().insert(
+        ("desktop.node.v1".into(), "1:gpu-01".into()),
+        (json!({
+            "version": 1, "owner": 1, "nodeId": "gpu-01", "state": "active",
+            "credentialId": "bridge-1", "name": "GPU"
+        }), 1),
+    );
 
     let routes = NativeRoutes::with_store(store)
         .with_data_dir(data_dir.clone())
@@ -999,6 +1006,10 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
     tokens.insert(
         "tok-limited".to_owned(),
         make_principal(2, "key_limited", &["conversations"], false),
+    );
+    tokens.insert(
+        "tok-bridge".to_owned(),
+        make_principal(1, "bridge-1", &["agents:bridge"], false),
     );
     let gate = Arc::new(AuthGate::with_policy(
         Arc::new(TestValidator { tokens }),
@@ -1034,6 +1045,22 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
         ("Authorization", "Bearer tok-limited"),
         ("Content-Type", "application/json"),
     ];
+    let desktop_poll = serde_json::to_vec(&json!({
+        "agent": {"agent_id":"gpu-01", "protocol_version":3, "execution_slots":0,
+            "active_command_ids":[], "protocol_features":{"resource_manifest":1}},
+        "results": [{"id":"previous-command", "result":{"stdout":"x".repeat(3 * 1024 * 1024)}, "error":null}],
+        "streams": []
+    })).unwrap();
+    let (status, _, reply) = send_raw(
+        front_addr,
+        "POST",
+        "/api/desktop/poll",
+        &[("X-Bridge-Secret", "tok-bridge"), ("Content-Type", "application/json")],
+        &desktop_poll,
+    ).await;
+    assert_eq!(status, 200);
+    assert_eq!(reply["protocol_version"], 3);
+    assert_eq!(reply["commands"], json!([]));
 
     // 1. Unauthenticated refusal on protected Wave 7 routes -> 401
     let (st, _, _) = send_raw(front_addr, "GET", "/api/v4/server-config", &[], b"").await;

@@ -326,15 +326,22 @@ async fn authorized_text_target(
                 continue;
             };
             if private["oauth"] == "codex" {
-                if candidate["subscription_account_id"]
-                    .as_str()
-                    .is_none_or(str::is_empty)
+                if let Some(route) = codex::Route::issue(
+                    &authority.document,
+                    &candidate,
+                    &binding,
+                    query.clone(),
+                    revision,
+                    config,
+                )
+                .await
                 {
+                    return Ok(TextTarget::Codex(route));
+                }
+                if private["codex_account_fingerprints"].is_null() {
                     continue;
                 }
-                return codex::Route::issue(&authority.document, &candidate, &binding, query, revision)
-                    .map(TextTarget::Codex)
-                    .ok_or(unavailable);
+                return Err(unavailable);
             }
             if !endpoint.starts_with("https://") && info["local_inference"] != true {
                 continue;

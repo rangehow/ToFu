@@ -8774,13 +8774,18 @@ fn compile_conversation(
                 .ok_or(SemanticExecutionError::InvalidPayload)?;
             if updates
                 .keys()
-                .any(|key| !matches!(key.as_str(), "title" | "updated_at"))
+                .any(|key| !matches!(key.as_str(), "title" | "updated_at" | "expected_title"))
             {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             let title = match updates.get("title") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(value)) => Some(value.clone()),
+                _ => return Err(SemanticExecutionError::InvalidPayload),
+            };
+            let expected_title = match updates.get("expected_title") {
+                None => None,
+                Some(Value::String(value)) if title.is_some() => Some(value.clone()),
                 _ => return Err(SemanticExecutionError::InvalidPayload),
             };
             let updated_at_ms = match updates.get("updated_at") {
@@ -8798,6 +8803,7 @@ fn compile_conversation(
                 vec![TransactionIrStep::ConversationMetadataUpdate {
                     conversation_id,
                     title,
+                    expected_title,
                     updated_at_ms,
                     committed_at_ms: now_unix_ms,
                     slot: 0,

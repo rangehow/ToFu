@@ -1170,7 +1170,7 @@ fn conversation_metadata_update(session: &Session<'_>, payload: &Payload) -> OpR
         _ => return protocol("Invalid conversation metadata updates"),
     };
     let unknown: Vec<String> =
-        updates.keys().filter(|key| !matches!(key.as_str(), "title" | "updated_at")).cloned().collect();
+        updates.keys().filter(|key| !matches!(key.as_str(), "title" | "updated_at" | "expected_title")).cloned().collect();
     if !unknown.is_empty() {
         return protocol(&format!("Unsupported conversation metadata updates: {}", sorted_repr(unknown)));
     }
@@ -1178,6 +1178,11 @@ fn conversation_metadata_update(session: &Session<'_>, payload: &Payload) -> OpR
         None | Some(Value::Null) => None,
         Some(Value::String(text)) => Some(text.clone()),
         Some(_) => return protocol("Invalid conversation title"),
+    };
+    let expected_title = match updates.get("expected_title") {
+        None => None,
+        Some(Value::String(value)) if title.is_some() => Some(value.as_str()),
+        _ => return protocol("Invalid expected conversation title"),
     };
     let updated_at = match updates.get("updated_at") {
         None | Some(Value::Null) => None,
@@ -1188,12 +1193,15 @@ fn conversation_metadata_update(session: &Session<'_>, payload: &Payload) -> OpR
     };
     session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
     let Some(row) = session.fetch_one(
-        "SELECT rev FROM storage_conversations WHERE id=? AND user_id=?",
+        "SELECT rev, title FROM storage_conversations WHERE id=? AND user_id=?",
         &params![conv_id.as_str(), user_id],
     )?
     else {
         return Ok(json!({"applied": false, "missing": true, "rev": null}));
     };
+    if expected_title.is_some_and(|expected| row.text("title") != expected) {
+        return Ok(json!({"applied": false, "missing": false, "conflict": true, "rev": py_int(row.get("rev"))?}));
+    }
     let mut assignments = Vec::new();
     let mut values = Vec::new();
     if let Some(title) = title {

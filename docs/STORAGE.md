@@ -767,6 +767,13 @@ code units; middle pages, count/shape ambiguity, or a larger suffix/prefix use
 the authoritative full decoder and then slice. Windowed reads never select or
 return the unrelated aggregate `search_text` corpus.
 
+An asynchronous title author can include `expected_title` with `title` in
+`conversation.metadata.update`'s `updates`. Both Rust authorities compare the
+title within the owning conversation write transaction. A mismatch returns
+`applied: false, missing: false, conflict: true` with the current transcript
+revision and preserves the title and recency. Authorities predating this
+condition reject it as an unsupported update field.
+
 The metadata-only `conversation.list` query accepts optional bounded
 `project_path` and `title_contains` filters. The Sidecar combines them with the
 required owner predicate before ordering and limiting, then applies

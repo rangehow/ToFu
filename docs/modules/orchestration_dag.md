@@ -68,8 +68,18 @@ owner's unlabeled scope and applies the same boundary to the task inspection
 and control APIs.
 
 Effectful durable starts and other unsupported graphs return HTTP 501 before
-admission. Durable role starts need an atomic link between the run journal
-and resident queue so a restart can recover the same invocation.
+public admission. The native TofuDB orchestration repository can now admit a
+prepared, tool-free role in one storage transaction. The transaction writes
+the pending run, journal opening, headless task checkpoint, initial task
+event and a deterministic worker job. The queue and checkpoint reuse
+the existing task repositories. Retrying the same command replays its
+receipt without creating a second job.
+
+A separate run-then-enqueue sequence would leave a pending run if the caller
+exited between the commands. The storage integration reopens the authority
+without a wake or launch from the admitting client. The resident must still
+bind the claim to the checkpoint and publish the orchestration outcome before
+the public route can admit model roles.
 
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 

@@ -2789,6 +2789,124 @@ fn headless_task_checkpoint_and_replay_commit_or_roll_back_together() {
 }
 
 #[test]
+fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
+    let root = unique_test_dir("durable-orchestration-role-admission");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let run_id = "durable-role-run";
+    let task_id = "orchestration-role:durable-role-run";
+    let begin = json!({
+        "run_id":run_id,"user_id":OWNER_ID,"tenant_id":"","name":"Summarize","input":"Owner draft",
+        "native_text_role":{
+            "version":1,
+            "definition":{"name":"Summarize","nodes":[
+                {"id":"start","type":"control","kind":"start"},
+                {"id":"role","type":"role","role":"general","params":{"tools":[],"model_override":"gpt-4.1"}},
+                {"id":"stop","type":"control","kind":"stop"}],
+                "edges":[{"from":"start","to":"role"},{"from":"role","to":"stop"}]},
+            "node_id":"role","model":"gpt-4.1",
+            "messages":[{"role":"system","content":"Role policy."},{"role":"user","content":"Summarize Owner draft."}],
+            "events":[{"type":"execution_journal_start"},{"type":"execution_journal_ready"}],
+        }
+    });
+    let accept = |storage: &StorageV2Client, input: &Value| {
+        storage.command(
+            "orchestration.run.create",
+            input.as_object(),
+            Some(run_id),
+            None,
+        )
+    };
+    // Drop the admitting session without starting a worker or sending a wake.
+    accept(&client, &begin).unwrap();
+    client.close();
+    drop(client);
+    let db = IsolatedTofuDb::open_or_init(db.shutdown());
+    let client = db.client();
+    let receipt = accept(&client, &begin).unwrap();
+    assert_eq!(
+        receipt,
+        json!({
+            "created":true,"native_text_role":true,"runId":run_id,"taskId":task_id,"checkpointVersion":1,
+        })
+    );
+    let mut changed = begin.clone();
+    changed["input"] = json!("Different draft");
+    assert!(accept(&client, &changed).is_err());
+
+    let query = |operation, payload: Value| {
+        client
+            .query(operation, payload.as_object(), None, None)
+            .unwrap()
+    };
+    let run = query(
+        "orchestration.run.get",
+        json!({"run_id":run_id,"user_id":OWNER_ID}),
+    );
+    assert_eq!(run["status"], "pending");
+    assert_eq!(run["input"], "Owner draft");
+    assert_eq!(run["definition"], begin["native_text_role"]["definition"]);
+    let events = query(
+        "orchestration.event.page",
+        json!({"run_id":run_id,"user_id":OWNER_ID,"cursor":0}),
+    );
+    assert_eq!(
+        events["events"],
+        json!([
+            {"seq":1,"type":"execution_journal_start"},{"seq":2,"type":"execution_journal_ready"}
+        ])
+    );
+    let result = query(
+        "record.get",
+        json!({"namespace":"task_results","key":task_id,"user_id":OWNER_ID}),
+    );
+    assert_eq!(
+        result["value"]["messages_snapshot"],
+        begin["native_text_role"]["messages"]
+    );
+    assert_eq!(result["value"]["status"], "running");
+    assert_eq!(
+        result["value"]["metadata"]["orchestrationTextRole"]["runId"],
+        run_id
+    );
+    let replay = query(
+        "event.list",
+        json!({"task_id":task_id,"after_sequence":0,"limit":2}),
+    );
+    assert_eq!(replay.as_array().unwrap().len(), 1);
+    assert_eq!(replay[0]["event"]["type"], "start");
+
+    let kind = &["orchestration-text-role"];
+    assert_eq!(read_worker_job(&client, task_id)["status"], "queued");
+    let claimed = claim_next_worker_job(
+        &client,
+        "role-worker",
+        kind,
+        now_unix_ms(),
+        60_000,
+        "claim-role",
+    )
+    .unwrap();
+    assert_eq!(claimed["taskId"], task_id);
+    assert_eq!(claimed["payload"]["runId"], run_id);
+    assert_eq!(claimed["payload"]["checkpointVersion"], 1);
+    assert_eq!(accept(&client, &begin).unwrap(), receipt);
+    let next = claim_next_worker_job(
+        &client,
+        "other-worker",
+        kind,
+        now_unix_ms(),
+        60_000,
+        "claim-other",
+    )
+    .unwrap();
+    assert!(next.is_null(), "{next}");
+
+    db.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn atomic_turn_admission_survives_caller_loss_and_replay() {
     let root = unique_test_dir("atomic-turn-admission");
     let data = root.join("data");

@@ -1462,6 +1462,9 @@ the existing transport budget port observes every physical attempt, including
 retries and abandoned unsent plans. Pricing uses its sealed logical model and
 provider identity. Complete counters, valid cache fields and a verified provider
 outcome are required; default estimated prices cannot fund an invoice.
+Price conversion, component sums, margin and reserve estimates reject invalid
+values or charges outside the signed microcredit range before writing a hold
+or invoice.
 
 `request_invoice` freezes the complete cost/usage evidence before wallet
 settlement. Its closed schema and 4,000-character storage limit come from the

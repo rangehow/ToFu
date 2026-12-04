@@ -4383,8 +4383,8 @@ fn public_sqlite_redeems_a_desktop_pairing_once() {
 fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
     let root = unique_test_dir("native-desktop-pair-redemption");
     let storage = root.join("storage.json");
-    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
-    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let mut db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let mut sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
     let client = if let Some(db) = &db {
         db.write_storage_config(&storage);
         db.client()
@@ -4404,6 +4404,14 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
         "prefix":"tofu_live_","scopes":["admin"],"rate_limit_rpm":0,"rate_limit_tpd":0,
         "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(owner)),
     }));
+    let foreign_owner = "tofu_live_desktop_pair_foreign_fixture";
+    if sqlite {
+        issue("credential.create", "pair-foreign-owner", json!({
+            "owner_user_id":OWNER_ID + 1,"tenant_id":"","credential_id":"pair-foreign-owner",
+            "name":"pair-foreign-owner","prefix":"tofu_live_","scopes":["admin"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(foreign_owner)),
+        }));
+    }
     let app = ComposedHttp::start(&root, &storage);
     let mint = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
     let code = mint["data"]["code"].as_str().unwrap();
@@ -4415,18 +4423,18 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
     let redeem = |app: &ComposedHttp, secret: &str, statuses: &[u16]| app.request_with_auth(
         "POST", "/api/desktop/pair", "", Some(pair_body(secret)), statuses,
     );
+    let write_schema = |sidecar: &SqlSidecar, sql: &str| {
+        sidecar.backend.command(
+            "test.desktop_pairing_schema", "", None,
+            &|session| {
+                session.execute(sql, &[])?;
+                Ok(Value::Null)
+            },
+            Instant::now() + WATCHDOG, false, None,
+        ).unwrap();
+    };
     if let Some(sidecar) = &sidecar {
-        let write_schema = |sql: &str| {
-            sidecar.backend.command(
-                "test.desktop_pairing_schema", "", None,
-                &|session| {
-                    session.execute(sql, &[])?;
-                    Ok(Value::Null)
-                },
-                Instant::now() + WATCHDOG, false, None,
-            ).unwrap();
-        };
-        write_schema(concat!(
+        write_schema(sidecar, concat!(
             "CREATE TRIGGER force_desktop_pairing_failure BEFORE INSERT ON storage_records ",
             "WHEN NEW.namespace = 'desktop.node.v1' BEGIN ",
             "SELECT RAISE(ABORT, 'test-only failure recording a pending desktop'); END",
@@ -4442,7 +4450,7 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
             },
             Instant::now() + WATCHDOG,
         ).unwrap();
-        write_schema("DROP TRIGGER force_desktop_pairing_failure");
+        write_schema(sidecar, "DROP TRIGGER force_desktop_pairing_failure");
     }
     // Separate ingress instances have separate failure budgets. Both hit the same
     // authority for aliases of one record and only one may receive a credential.
@@ -4461,21 +4469,56 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
     let token = paired["token"].as_str().unwrap();
     drop(other_app);
     drop(app);
+    drop(client);
+    if let Some(authority) = db.take() {
+        authority.shutdown();
+        let reopened = IsolatedTofuDb::open_or_init(root.join("db"));
+        reopened.write_storage_config(&storage);
+        db = Some(reopened);
+    }
+    if let Some(authority) = sidecar.take() {
+        drop(authority);
+        sidecar = Some(SqlSidecar::start(&root, &storage));
+    }
     let app = ComposedHttp::start(&root, &storage);
     let poll = app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {token}"), Some(json!({
         "agent":{"agent_id":"pairing-fixture-node","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
     })), &[200]);
     assert_eq!(poll["node"], json!({"state":"pending_confirmation","fingerprint":paired["fingerprint"]}));
     assert_eq!(poll["commands"], json!([]));
+    if let Some(sidecar) = &sidecar {
+        let confirm = "/api/v4/desktop/nodes/pairing-fixture-node/confirm";
+        app.request("POST", confirm, foreign_owner, Some(json!({})), 401);
+        write_schema(sidecar, concat!(
+            "CREATE TRIGGER force_desktop_confirmation_failure BEFORE INSERT ON storage_records ",
+            "WHEN NEW.namespace = 'desktop.device_policy.v1' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure storing the confirmed desktop policy'); END",
+        ));
+        let confirmation = json!({"name": "Confirmed fixture"});
+        app.request("POST", confirm, owner, Some(confirmation.clone()), 500);
+        let pending_poll = app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {token}"), Some(json!({
+            "agent":{"agent_id":"pairing-fixture-node","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
+        })), &[200]);
+        assert_eq!(pending_poll["node"], poll["node"]);
+        write_schema(sidecar, "DROP TRIGGER force_desktop_confirmation_failure");
+        let activated = app.request("POST", confirm, owner, Some(confirmation), 200);
+        assert_eq!(activated["data"]["state"], "active");
+        assert!(activated["data"]["revoked_credentials"].as_array().unwrap().is_empty());
+        let active_poll = app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {token}"), Some(json!({
+            "agent":{"agent_id":"pairing-fixture-node","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
+        })), &[200]);
+        assert!(active_poll.get("node").is_none());
+        app.request("POST", confirm, owner, Some(json!({})), 409);
+        assert_eq!(active_poll["commands"], json!([]));
+    }
     redeem(&app, code, &[409]);
     redeem(&app, link, &[409]);
     let fresh = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
     for _ in 0..8 {
-        redeem(&app, code, &[409]);
+        redeem(&app, "invalid-link", &[409]);
     }
     redeem(&app, fresh["data"]["code"].as_str().unwrap(), &[429]);
     drop(app);
-    drop(client);
     drop(sidecar);
     if let Some(db) = db { db.shutdown(); }
     fs::remove_dir_all(root).unwrap();

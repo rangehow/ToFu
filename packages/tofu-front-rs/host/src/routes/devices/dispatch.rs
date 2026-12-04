@@ -21,7 +21,7 @@ pub(super) struct CommandBinding {
 }
 
 impl CommandBinding {
-    fn owner_scope(owner: i64, tenant: &str) -> String {
+    pub(super) fn owner_scope(owner: i64, tenant: &str) -> String {
         json!([owner, tenant]).to_string()
     }
 

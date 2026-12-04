@@ -266,9 +266,77 @@ pub fn sqlite_record(
                     _ => true,
                 }
         }
-        (Some(NODES), "record.get") => text("key")
-            .and_then(|key| key.strip_prefix(&prefix))
-            .is_some_and(node_id),
+        (Some(NODES), "record.get" | "record.list") => {
+            let owned_node = |key: &str| key.strip_prefix(&prefix).is_some_and(node_id);
+            if operation == "record.get" {
+                text("key").is_some_and(owned_node)
+            } else {
+                text("prefix") == Some(prefix.as_str())
+                    && ["after_key", "before_key"].into_iter().all(|cursor| {
+                        payload.get(cursor).is_none_or(|value| {
+                            value.as_str().is_some_and(|key| key.is_empty() || owned_node(key))
+                        })
+                    })
+            }
+        }
         _ => false,
     }
+}
+
+/// A fresh confirmation changes the existing pending incarnation in place.
+pub fn sqlite_confirmation(owner: u64, payload: &serde_json::Map<String, Value>) -> Option<&Value> {
+    let nodes = payload.get("nodes")?.as_array()?;
+    let [node] = nodes.as_slice() else {
+        return None;
+    };
+    let id = node.get("id")?.as_str()?;
+    let credential = node.get("credential")?.as_str()?;
+    let next = node.get("next")?;
+    if payload.get("owner")?.as_u64() != Some(owner)
+        || payload
+            .get("user_id")
+            .is_some_and(|id| id.as_u64() != Some(owner))
+        || payload.get("tenant_id").is_some_and(|id| id != "")
+        || payload.get("namespace")?.as_str() != Some("desktop.device_policy.v1")
+        || payload.get("key")?.as_str() != Some(owner.to_string().as_str())
+        || payload.get("value")?["owner"].as_u64() != Some(owner)
+        || payload.get("check_only")?.as_bool() != Some(false)
+        || payload.get("expected_version")?.as_u64().is_none()
+        || !node_id(id)
+        || credential.is_empty()
+        || node["version"].as_u64().is_none_or(|version| version == 0)
+        || node["active"].as_bool() != Some(false)
+        || next["state"] != "active"
+        || next["owner"] != owner
+        || next["nodeId"] != id
+        || next["credentialId"] != credential
+        || next["origin"] != "pairing"
+        || !next["predecessor"].is_null()
+        || !next["replacement"].is_null()
+        || !next["conflict"].is_null()
+        || next["name"]
+            .as_str()
+            .is_none_or(|name| name.chars().count() > 80)
+        || next["confirmedAt"].as_f64().is_none_or(|time| time <= 0.0)
+    {
+        return None;
+    }
+    Some(node)
+}
+
+pub fn confirms_current_node(row: &Value, witness: &Value) -> bool {
+    let mut next = row["value"].clone();
+    if next["state"] != "pending"
+        || next["credentialId"] != witness["credential"]
+        || row["version"] != witness["version"]
+        || !next["predecessor"].is_null()
+        || !next["replacement"].is_null()
+    {
+        return false;
+    }
+    let expected = &witness["next"];
+    for field in ["state", "name", "confirmedAt", "conflict"] {
+        next[field] = expected[field].clone();
+    }
+    next == *expected
 }

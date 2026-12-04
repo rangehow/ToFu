@@ -16,6 +16,7 @@ pub use error::{DesktopError, DesktopResult};
 pub use rpc::RpcEngine;
 pub use state::DesktopEngine;
 pub use tofu_runtime_ops::desktop::node_registry::pending_poll_fingerprint;
+pub use tofu_runtime_ops::desktop::pairing::dispatch as pairing_operation;
 
 #[cfg(test)]
 mod tests;

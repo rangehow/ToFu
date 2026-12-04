@@ -68,6 +68,17 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
     )
     .unwrap();
     assert_eq!(owned["value"]["credentialId"], "bridge-1");
+    let page = query(
+        "record.list",
+        json!({"namespace":"desktop.node.v1","prefix":"1:","after_key":"1:fixture-0"}),
+    )
+    .unwrap();
+    assert_eq!(page.as_array().unwrap().len(), 1);
+    assert_eq!(page[0]["key"], "1:fixture-1");
+    let credentials = query("credential.list", json!({"owner_user_id":1,"tenant_id":""})).unwrap();
+    assert_eq!(credentials.as_array().unwrap().len(), 1);
+    assert_eq!(credentials[0]["id"], "bridge-1");
+    assert!(credentials[0].get("secret_hash").is_none());
     for (operation, payload) in [
         (
             "record.get",

@@ -288,6 +288,7 @@ pub struct NativeRoutes {
     uploads_dir_override: Option<PathBuf>,
     project_root_override: Option<PathBuf>,
     last_desktop_poll_ms: AtomicU64,
+    desktop_pairing_attempts: devices::pairing_redeem::Attempts,
     resource_presence: devices::ResourcePresence,
     #[cfg(unix)]
     pub(crate) workspace_bridge: desktop_workspace::WorkspaceBridge,
@@ -398,6 +399,7 @@ impl NativeRoutes {
             project_root_override: None,
             last_desktop_poll_ms: AtomicU64::new(0),
             resource_presence: devices::ResourcePresence::default(),
+            desktop_pairing_attempts: devices::pairing_redeem::Attempts::default(),
             #[cfg(unix)]
             workspace_bridge: Default::default(),
             desktop_commands: Arc::new(devices::DesktopCommands::default()),
@@ -1588,6 +1590,11 @@ impl NativeRoutes {
             compat_llm::handle(self, method, path, headers, &body, principal, request_id).await
         {
             return Some(response);
+        }
+        if *method == Method::POST && path == "/api/desktop/pair" {
+            return Some(devices::pairing_redeem::handle(
+                self, method, headers, &body, peer_ip, request_id,
+            ).await);
         }
         if let Some(response) = non_v4::handle(
             self, method, path, query, headers, &body, principal, request_id,

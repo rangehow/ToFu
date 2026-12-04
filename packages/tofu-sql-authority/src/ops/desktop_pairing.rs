@@ -1,0 +1,134 @@
+//! SQLite transaction adapter for desktop pairing and bridge credential birth.
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tofu_contracts::desktop_pairing::{Redemption, INDEX, NODES, NODE_CREDENTIALS, RECORDS, REDEEM};
+
+use crate::error::{fail, OpResult};
+use crate::ops::core::records::{record_get_owned, record_put_owned};
+use crate::ops::identity::{credential_create, credential_revoke};
+use crate::payload::Payload;
+use crate::session::Session;
+
+pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if session.sqlite_connection().is_none() {
+        return fail("database_unsupported", "Desktop pairing redemption requires SQLite");
+    }
+    let Some(owner) = payload.get("owner_user_id").and_then(Value::as_u64).filter(|id| *id > 0) else {
+        return fail("database_forbidden", "Desktop pairing requires the configured owner");
+    };
+    if payload.keys().any(|key| !matches!(key.as_str(), "namespace" | "owner_user_id" | "user_id" | REDEEM)) {
+        return fail("database_protocol_error", "Invalid desktop pairing redemption payload");
+    }
+    let Ok(input) = serde_json::from_value::<Redemption>(payload[REDEEM].clone()) else {
+        return fail("database_protocol_error", "Invalid desktop pairing redemption");
+    };
+    if !input.valid() {
+        return fail("database_protocol_error", "Invalid desktop pairing redemption");
+    }
+    let get = |namespace: &str, key: &str| {
+        record_get_owned(session, json!({"namespace": namespace, "key": key}).as_object().unwrap())
+    };
+    let put = |namespace: &str, key: &str, value: &Value, version| {
+        record_put_owned(
+            session,
+            json!({
+                "namespace": namespace, "key": key, "value": value, "expected_version": version
+            })
+            .as_object()
+            .unwrap(),
+        )
+    };
+    let index = get(INDEX, &input.index_key())?;
+    let Some(key) = input.indexed_pairing(owner, &index) else {
+        return fail("database_conflict", "Pairing code or link is unavailable");
+    };
+    let pairing = get(RECORDS, key)?;
+    let now = crate::ops::core::records::now_ms() as f64 / 1000.0;
+    let Some(consumed) = input.consume(&pairing, owner, key, now) else {
+        return fail("database_conflict", "Pairing code or link is unavailable");
+    };
+    if !consumed.tenant.is_empty() {
+        return fail("database_forbidden", "Desktop pairing escaped the SQLite owner scope");
+    }
+    let node_key = format!("{owner}:{}", input.node_id);
+    let current = get(NODES, &node_key)?;
+    let predecessor = match &input.previous_node_id {
+        Some(previous) => get(NODES, &format!("{owner}:{previous}"))?,
+        None => Value::Null,
+    };
+    let hex = format!(
+        "{:X}",
+        Sha256::digest(format!("tofu-node-fingerprint/v1\0{}\0{}", input.node_id, input.credential_id))
+    );
+    let fingerprint = format!("{}-{}", &hex[..4], &hex[4..8]);
+    let Some(pending) = input.pending_node(owner, &current, &predecessor, &fingerprint, now) else {
+        return fail("database_conflict", "Pairing code or link is unavailable");
+    };
+    put(RECORDS, key, &consumed.value, consumed.version)?;
+    credential_create(
+        session,
+        json!({
+            "credential_id": input.credential_id, "owner_user_id": owner, "tenant_id": consumed.tenant,
+            "account_user_id": consumed.account, "name": input.credential_name(), "prefix": input.prefix,
+            "secret_hash": input.secret_hash, "scopes": ["agents:bridge"], "rate_limit_rpm": 0,
+            "rate_limit_tpd": 0, "metadata": input.metadata(), "created_at": now,
+        })
+        .as_object()
+        .unwrap(),
+    )?;
+    put(NODES, &node_key, &pending.value, pending.version)?;
+    put(
+        NODE_CREDENTIALS,
+        &format!("{owner}:{}", input.credential_id),
+        &json!({
+            "version": 1, "owner": owner, "credentialId": input.credential_id, "nodeId": input.node_id
+        }),
+        0,
+    )?;
+    if let Some(credential) = pending.superseded {
+        credential_revoke(
+            session,
+            json!({
+                "credential_id": credential, "owner_user_id": owner, "tenant_id": consumed.tenant, "revoked_at": now
+            })
+            .as_object()
+            .unwrap(),
+        )?;
+    }
+    Ok(json!({"owner_id": owner, "fingerprint": fingerprint}))
+}
+
+pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payload) -> OpResult<()> {
+    let namespace = payload.get("namespace").and_then(Value::as_str);
+    if !matches!(namespace, Some(RECORDS | INDEX | NODES)) {
+        return Ok(());
+    }
+    // The native owner session attaches its owner to this narrow record family.
+    // Other authenticated sidecar authorities retain their existing protocol.
+    let Some(owner) = payload.get("owner_user_id") else { return Ok(()) };
+    let Some(owner) = owner.as_u64().filter(|owner| *owner > 0) else {
+        return fail("database_forbidden", "Desktop pairing requires the configured owner");
+    };
+    let mut scoped = payload.clone();
+    scoped.remove("owner_user_id");
+    if scoped.remove("user_id").is_some_and(|id| id.as_u64() != Some(owner)) {
+        return fail("database_forbidden", "Desktop pairing escaped the configured SQLite owner");
+    }
+    if session.sqlite_connection().is_none()
+        || !tofu_contracts::desktop_pairing::sqlite_record(owner, operation, &scoped)
+    {
+        return fail("database_forbidden", "Desktop pairing escaped the configured SQLite owner");
+    }
+    if namespace == Some(INDEX) {
+        let index = record_get_owned(session, payload)?;
+        if !index.is_null()
+            && !index["value"]["pairingKey"]
+                .as_str()
+                .is_some_and(|key| tofu_contracts::desktop_pairing::pairing_key(owner, key))
+        {
+            return fail("database_conflict", "Desktop pairing index belongs to another owner");
+        }
+    }
+    Ok(())
+}

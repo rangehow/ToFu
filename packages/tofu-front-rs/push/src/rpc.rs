@@ -24,11 +24,15 @@ pub struct SocketHandle {
     pub user_id: String,
     pub req_id: String,
     client: Arc<PushClient>,
-    link: Arc<BridgeLink>,
+    link: Option<Arc<BridgeLink>>,
 }
 
 impl SocketHandle {
-    pub(crate) fn new(id: SocketId, client: Arc<PushClient>, link: Arc<BridgeLink>) -> Self {
+    pub(crate) fn new(
+        id: SocketId,
+        client: Arc<PushClient>,
+        link: Option<Arc<BridgeLink>>,
+    ) -> Self {
         Self {
             id,
             user_id: client.user_id.clone(),
@@ -47,8 +51,8 @@ impl SocketHandle {
         self.client.enqueue_control(text);
     }
 
-    pub(crate) fn link(&self) -> &BridgeLink {
-        &self.link
+    pub(crate) fn link(&self) -> Option<&BridgeLink> {
+        self.link.as_deref()
     }
 }
 
@@ -71,13 +75,36 @@ impl RpcLane for BridgeRpcLane {
         {
             return false;
         }
-        socket
-            .link()
-            .send(json!({"op": "rpc", "socket": socket.id, "frame": frame}));
+        if let Some(link) = socket.link() {
+            link.send(json!({"op": "rpc", "socket": socket.id, "frame": frame}));
+        }
         true
     }
 
     fn close(&self, _socket: &SocketHandle) {
         // The bridge `close` op already ends the Python session of the socket.
     }
+}
+
+/// Reject RPC requests until a native session is composed. Notifications
+/// have no response, as required by JSON-RPC.
+pub(crate) struct UnavailableRpcLane;
+
+impl RpcLane for UnavailableRpcLane {
+    fn receive(&self, socket: &SocketHandle, frame: &Value) -> bool {
+        if frame.get("jsonrpc").is_none() {
+            return false;
+        }
+        if let Some(id) = frame.get("id") {
+            socket.enqueue_rpc(Arc::from(
+                json!({"jsonrpc":"2.0", "id":id, "error":{
+                    "code":-32601, "message":"Method not found"
+                }})
+                .to_string(),
+            ));
+        }
+        true
+    }
+
+    fn close(&self, _socket: &SocketHandle) {}
 }

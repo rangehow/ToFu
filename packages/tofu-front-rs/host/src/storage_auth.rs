@@ -368,6 +368,60 @@ impl AuthGate {
         }
     }
 
+    async fn validate_credential(
+        &self,
+        token: String,
+    ) -> Result<Option<AuthContext>, GateDecision> {
+        let validator = Arc::clone(&self.validator);
+        match tokio::task::spawn_blocking(move || validator.validate(&token)).await {
+            Ok(Ok(context)) => Ok(context),
+            Ok(Err(AuthError::Storage(code))) => Err(GateDecision::Unavailable { code }),
+            Ok(Err(_)) => Ok(None),
+            Err(_) => Err(GateDecision::Unavailable {
+                code: "validator_task_failed".to_string(),
+            }),
+        }
+    }
+
+    /// Authenticate an upgrade before a connection can read subscriptions or stop a task.
+    pub(crate) async fn authorize_push(
+        &self,
+        headers: &HeaderMap,
+        peer: SocketAddr,
+        host: &str,
+    ) -> GateDecision {
+        if browser_request_is_cross_site(headers, host) {
+            return GateDecision::ForbiddenCrossSite;
+        }
+        let candidate = select_credential(headers, None);
+        if !candidate.token.is_empty() {
+            match self.validate_credential(candidate.token).await {
+                Ok(Some(context)) => return GateDecision::Allow(Some(context)),
+                Ok(None) => {}
+                Err(refusal) => return refusal,
+            }
+        }
+        // An untrusted hostname pointing at loopback must not acquire an open
+        // local-admin socket. Explicit remote-open mode is the existing opt-in.
+        let local_host = host
+            .parse::<http::uri::Authority>()
+            .ok()
+            .is_some_and(|authority| {
+                let hostname = authority.host();
+                hostname.eq_ignore_ascii_case("localhost")
+                    || hostname
+                        .trim_matches(['[', ']'])
+                        .parse()
+                        .is_ok_and(crate::auth_mode::is_loopback_ip)
+            });
+        if self.mode == AuthMode::Open
+            && (self.open_allow_remote || (address_is_loopback(peer) && local_host))
+        {
+            return GateDecision::Allow(Some(local_admin_context()));
+        }
+        GateDecision::Unauthorized
+    }
+
     /// Decide one API request. The generated operation table decides
     /// `public` / `required_scopes`; this method selects a credential, verifies
     /// it through the storage-backed port, and applies the auth mode's
@@ -395,17 +449,9 @@ impl AuthGate {
         let candidate = select_credential(headers, query);
         let has_token = candidate.source != Source::None && !candidate.token.is_empty();
         let context = if has_token {
-            let validator = Arc::clone(&self.validator);
-            let token = candidate.token.clone();
-            match tokio::task::spawn_blocking(move || validator.validate(&token)).await {
-                Ok(Ok(context)) => context,
-                Ok(Err(AuthError::Storage(code))) => return GateDecision::Unavailable { code },
-                Ok(Err(_)) => None,
-                Err(_) => {
-                    return GateDecision::Unavailable {
-                        code: "validator_task_failed".to_string(),
-                    }
-                }
+            match self.validate_credential(candidate.token).await {
+                Ok(context) => context,
+                Err(refusal) => return refusal,
             }
         } else {
             None

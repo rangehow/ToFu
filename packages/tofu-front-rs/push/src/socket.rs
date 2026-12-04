@@ -106,10 +106,13 @@ pub fn admit_request(
     }
 }
 
+pub type AbortTask = Box<dyn Fn(&str) + Send + Sync>;
+
 pub struct Admitted {
     pub id: SocketId,
     pub client: Arc<PushClient>,
-    pub link: Arc<BridgeLink>,
+    pub link: Option<Arc<BridgeLink>>,
+    pub abort_task: Option<AbortTask>,
     pub subprotocol: Option<String>,
 }
 
@@ -139,7 +142,8 @@ pub async fn admit(
     Ok(Admitted {
         id,
         client,
-        link,
+        link: Some(link),
+        abort_task: None,
         subprotocol: reply.subprotocol,
     })
 }
@@ -158,16 +162,20 @@ pub async fn serve_socket<S>(
     mut socket: WebSocketStream<S>,
     admitted: Admitted,
     hub: Arc<PushHub>,
-    bridge: Arc<Bridge>,
+    bridge: Option<Arc<Bridge>>,
     rpc: Arc<dyn RpcLane>,
     timing: PushTiming,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let Admitted {
-        id, client, link, ..
+        id,
+        client,
+        link,
+        abort_task,
+        ..
     } = admitted;
-    let handle = SocketHandle::new(id, Arc::clone(&client), Arc::clone(&link));
+    let handle = SocketHandle::new(id, Arc::clone(&client), link.clone());
     let mut ping_at = Instant::now() + timing.ping_after_idle;
     let mut receive_by = Instant::now() + timing.receive_idle;
     let mut mirrored: Option<oneshot::Receiver<Value>> = None;
@@ -186,7 +194,9 @@ pub async fn serve_socket<S>(
                 Outgoing::Closed => break End::Release,
             },
             _ = sleep_until(ping_at) => {
-                link.send(json!({"op": "heartbeat"}));
+                if let Some(link) = &link {
+                    link.send(json!({"op": "heartbeat"}));
+                }
                 if socket.send(Message::text(ping_frame().as_ref())).await.is_err() {
                     break End::Gone;
                 }
@@ -196,7 +206,7 @@ pub async fn serve_socket<S>(
             incoming = socket.next(), if mirrored.is_none() => match incoming {
                 Some(Ok(Message::Text(text))) => {
                     receive_by = Instant::now() + timing.receive_idle;
-                    match receive_frame(text.as_bytes(), &handle, &hub, &bridge, rpc.as_ref()) {
+                    match receive_frame(text.as_bytes(), &handle, &hub, bridge.as_deref(), abort_task.as_deref(), rpc.as_ref()) {
                         Received::Release => break End::Release,
                         Received::AwaitMirror(ack) => mirrored = Some(ack),
                         Received::Done => {}
@@ -204,7 +214,7 @@ pub async fn serve_socket<S>(
                 }
                 Some(Ok(Message::Binary(bytes))) => {
                     receive_by = Instant::now() + timing.receive_idle;
-                    match receive_frame(&bytes, &handle, &hub, &bridge, rpc.as_ref()) {
+                    match receive_frame(&bytes, &handle, &hub, bridge.as_deref(), abort_task.as_deref(), rpc.as_ref()) {
                         Received::Release => break End::Release,
                         Received::AwaitMirror(ack) => mirrored = Some(ack),
                         Received::Done => {}
@@ -232,10 +242,13 @@ pub async fn serve_socket<S>(
     }
     rpc.close(&handle);
     client.disconnect();
-    for change in hub.unregister(id) {
-        link.send_mirror(&change);
+    let changes = hub.unregister(id);
+    if let Some(link) = link {
+        for change in changes {
+            link.send_mirror(&change);
+        }
+        link.send(json!({"op": "close", "socket": id}));
     }
-    link.send(json!({"op": "close", "socket": id}));
 }
 
 enum Received {
@@ -250,7 +263,8 @@ fn receive_frame(
     bytes: &[u8],
     handle: &SocketHandle,
     hub: &PushHub,
-    bridge: &Bridge,
+    bridge: Option<&Bridge>,
+    abort_task: Option<&(dyn Fn(&str) + Send + Sync)>,
     rpc: &dyn RpcLane,
 ) -> Received {
     let Ok(raw) = serde_json::from_slice::<Value>(bytes) else {
@@ -260,7 +274,7 @@ fn receive_frame(
         return Received::Done;
     }
     if let Value::Object(frame) = &raw {
-        if let Some(ack) = handle_client_frame(frame, handle, hub, bridge) {
+        if let Some(ack) = handle_client_frame(frame, handle, hub, bridge, abort_task) {
             return Received::AwaitMirror(ack);
         }
     }
@@ -269,11 +283,12 @@ fn receive_frame(
 
 /// Port of `routes/push.py::_handle_client_frame`. Returns the Python
 /// acknowledgement to await when a subscription is the owner's first.
-pub fn handle_client_frame(
+fn handle_client_frame(
     frame: &Map<String, Value>,
     handle: &SocketHandle,
     hub: &PushHub,
-    bridge: &Bridge,
+    bridge: Option<&Bridge>,
+    abort_task: Option<&(dyn Fn(&str) + Send + Sync)>,
 ) -> Option<oneshot::Receiver<Value>> {
     if frame.is_empty() {
         return None;
@@ -291,38 +306,48 @@ pub fn handle_client_frame(
         "subscribe" if !channel.is_empty() => {
             if let Some(task_id) = task_id {
                 if let Some(change) = hub.subscribe(handle.id, channel, task_id) {
-                    return handle.link().send_mirror(&change);
+                    return handle.link().and_then(|link| link.send_mirror(&change));
                 }
             }
         }
         "unsubscribe" if !channel.is_empty() => {
             if let Some(task_id) = task_id {
                 if let Some(change) = hub.unsubscribe(handle.id, channel, task_id) {
-                    handle.link().send_mirror(&change);
+                    if let Some(link) = handle.link() {
+                        link.send_mirror(&change);
+                    }
                 }
             }
         }
         "abort" if channel == "chat" && frame.get("taskId").is_some() && task_id != Some("*") => {
-            handle.link().send(json!({
-                "op": "abort",
-                "taskId": frame.get("taskId"),
-                "userId": handle.user_id,
-                "rid": handle.req_id,
-            }));
+            if let Some(link) = handle.link() {
+                link.send(json!({
+                    "op": "abort",
+                    "taskId": frame.get("taskId"),
+                    "userId": handle.user_id,
+                    "rid": handle.req_id,
+                }));
+            } else if let (Some(abort), Some(task_id)) = (abort_task, task_id) {
+                abort(task_id);
+            }
         }
         "ping" => {
             let mut pong = Map::new();
             pong.insert("channel".into(), json!("system"));
             pong.insert("type".into(), json!("pong"));
             pong.insert("t".into(), frame.get("t").cloned().unwrap_or(Value::Null));
-            if frame.get("buildProbe") == Some(&Value::Bool(true)) {
+            if let (true, Some(bridge), Some(link)) = (
+                frame.get("buildProbe") == Some(&Value::Bool(true)),
+                bridge,
+                handle.link(),
+            ) {
                 let build_id = bridge.build_id();
                 if !build_id.is_empty() {
                     pong.insert("buildId".into(), json!(build_id));
                 }
                 // Python requests a background refresh and answers with the
                 // last snapshot; the refreshed id rides the next probe.
-                handle.link().send(json!({"op": "build_probe"}));
+                link.send(json!({"op": "build_probe"}));
             }
             handle.enqueue_control(Arc::from(dumps_sorted_ascii(&Value::Object(pong))));
         }

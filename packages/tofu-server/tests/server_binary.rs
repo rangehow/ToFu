@@ -7,7 +7,7 @@
 //! - a resident-execution start is a typed `503 execution_host_unavailable`;
 //! - the process has no child process (no Python fallback);
 //! - `tofu-server check` reports the same truthful gaps;
-//! - a named `TOFU_FRONT_UPSTREAM` / `TOFU_PUSH_SECRET` cannot start.
+//! - a named `TOFU_FRONT_UPSTREAM` cannot start.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -336,7 +336,7 @@ fn check_reports_the_truthful_composition_without_binding() {
     assert_eq!(report["nativeRoutes"]["mounted"], true);
     assert_eq!(report["storage"]["mode"], "unconfigured");
     assert_eq!(report["conversationSse"]["mounted"], false);
-    assert_eq!(report["push"]["socketDoor"], false);
+    assert_eq!(report["push"]["socketDoor"], true);
     assert_eq!(report["execution"]["available"], true);
     assert_eq!(report["execution"]["owner"], "native-core");
     assert_eq!(report["engine"]["available"], false);
@@ -393,18 +393,16 @@ fn named_python_upstream_is_refused() {
 }
 
 #[test]
-fn push_socket_secret_is_refused_instead_of_silently_ignored() {
+fn push_socket_does_not_require_an_upstream_bridge() {
     let output = base_command()
         .arg("check")
         .env("TOFU_PUSH_SECRET", "secret")
         .output()
         .expect("run tofu-server check");
-    assert_eq!(output.status.code(), Some(2), "config refusal exit code");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("requires the Python publish bridge"),
-        "refusal names the missing push owner:\n{stderr}"
-    );
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("boot report");
+    assert_eq!(report["push"]["socketDoor"], true);
+    assert_eq!(report["push"]["controlRpc"], false);
 }
 
 #[test]

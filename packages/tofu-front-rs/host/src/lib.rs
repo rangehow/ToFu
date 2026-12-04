@@ -285,7 +285,72 @@ impl FrontHost {
         self
     }
 
-    /// Access the native `/api/push` hub when `TOFU_PUSH_SECRET` is configured.
+    /// Install an authenticated standalone socket on the shared wake hub.
+    pub fn with_native_push(
+        mut self: Arc<Self>,
+        hub: Arc<tofu_front_push::hub::PushHub>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("push attaches before the host is shared")
+            .push = Some(Arc::new(PushFrontDoor::native(hub)));
+        self
+    }
+
+    async fn handle_push(
+        &self,
+        push: &PushFrontDoor,
+        request: Request<Incoming>,
+        peer: SocketAddr,
+    ) -> Response<BoxBody> {
+        if !push.is_native() {
+            return push
+                .handle(request, peer)
+                .await
+                .map(|body| body.map_err(BoxError::from).boxed());
+        }
+        let Some(auth) = &self.auth else {
+            return text_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Push authentication unavailable",
+            );
+        };
+        let host = request
+            .headers()
+            .get(http::header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        let decision = auth.authorize_push(request.headers(), peer, host).await;
+        let status = match decision {
+            GateDecision::Allow(Some(principal)) => {
+                if let Some(owner_id) = principal.owner_user_id.filter(|owner| *owner > 0) {
+                    let abort = self
+                        .native_routes
+                        .as_ref()
+                        .and_then(|routes| routes.task_execution())
+                        .cloned()
+                        .map(|execution| -> tofu_front_push::socket::AbortTask {
+                            Box::new(move |task_id| {
+                                let _ = execution.abort_task(owner_id, task_id);
+                            })
+                        });
+                    let request_id = resolve_request_id(request.headers(), request.uri().query());
+                    return push
+                        .handle_native(request, owner_id, request_id, abort)
+                        .map(|body| body.map_err(BoxError::from).boxed());
+                }
+                StatusCode::UNAUTHORIZED
+            }
+            GateDecision::ForbiddenCrossSite => StatusCode::FORBIDDEN,
+            GateDecision::Unavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::UNAUTHORIZED,
+        };
+        text_response(
+            status,
+            status.canonical_reason().unwrap_or("Push handshake refused"),
+        )
+    }
+
+    /// Access the shared hub for a configured `/api/push` socket.
     pub fn push_hub(&self) -> Option<Arc<tofu_front_push::hub::PushHub>> {
         self.push.as_ref().map(|door| Arc::clone(door.hub()))
     }
@@ -297,8 +362,7 @@ impl FrontHost {
     ) -> Result<Response<BoxBody>, Infallible> {
         if let Some(push) = &self.push {
             if PushFrontDoor::accepts(&request) {
-                let response = push.handle(request, peer).await;
-                return Ok(response.map(|body| body.map_err(BoxError::from).boxed()));
+                return Ok(self.handle_push(push, request, peer).await);
             }
         }
         let request_id = resolve_request_id(request.headers(), request.uri().query());
@@ -1105,7 +1169,12 @@ pub async fn serve(
 ) -> Result<(), BoxError> {
     loop {
         tokio::select! {
-            _ = &mut shutdown => return Ok(()),
+            _ = &mut shutdown => {
+                if let Some(push) = &host.push {
+                    push.shutdown();
+                }
+                return Ok(());
+            }
             accepted = listener.accept() => {
                 let (stream, peer) = accepted?;
                 let host = Arc::clone(&host);

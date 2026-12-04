@@ -1183,6 +1183,133 @@ async fn wave6_fernet_credentials_users_skills_and_provider_secrets() {
 }
 
 #[tokio::test]
+async fn standalone_push_authenticates_subscribes_and_delivers_native_events() {
+    #[derive(Default)]
+    struct AbortRecorder(Mutex<Vec<(i64, String)>>);
+
+    impl tofu_front_host::routes::execution::TaskExecutionPort for AbortRecorder {
+        fn start_task(
+            &self,
+            _: i64,
+            _: &Value,
+        ) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
+            unreachable!("socket admission does not start tasks")
+        }
+
+        fn abort_task(
+            &self,
+            owner: i64,
+            task_id: &str,
+        ) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
+            self.0.lock().unwrap().push((owner, task_id.to_owned()));
+            Ok(json!({"accepted": true}))
+        }
+    }
+
+    async fn handshake(addr: SocketAddr, extra: &str) -> (TcpStream, String) {
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET /api/push HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Protocol: tofu.push.v1, tofu.origin-proof.test\r\n{extra}\r\n"
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\n") {
+            response.push(socket.read_u8().await.unwrap());
+        }
+        (socket, String::from_utf8(response).unwrap().to_ascii_lowercase())
+    }
+    async fn send_frame(socket: &mut TcpStream, text: &str) {
+        let length = u8::try_from(text.len()).unwrap();
+        assert!(length < 126);
+        let mask = [0x37, 0xfa, 0x21, 0x3d];
+        let mut frame = vec![0x81, 0x80 | length];
+        frame.extend(mask);
+        frame.extend(text.bytes().enumerate().map(|(i, byte)| byte ^ mask[i % 4]));
+        socket.write_all(&frame).await.unwrap();
+    }
+    async fn read_frame(socket: &mut TcpStream) -> (u8, Vec<u8>) {
+        let kind = socket.read_u8().await.unwrap();
+        let length = socket.read_u8().await.unwrap();
+        assert!(length < 126, "short unmasked server frame");
+        let mut data = vec![0; length.into()];
+        socket.read_exact(&mut data).await.unwrap();
+        (kind, data)
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub = Arc::new(tofu_front_push::hub::PushHub::new());
+        let aborts = Arc::new(AbortRecorder::default());
+        let host = FrontHost::new(Config {
+            listen: addr,
+            upstream: "http://127.0.0.1:1".parse().unwrap(),
+            static_root: PathBuf::new(),
+            index_file: PathBuf::new(),
+            push_secret: None,
+            push_bridge: None,
+            proxy_secret: None,
+        })
+        .unwrap()
+        .with_standalone(true)
+        .with_auth(Arc::new(AuthGate::with_policy(
+            Arc::new(MockValidator { tokens: default_tokens() }),
+            AuthMode::Private,
+            false,
+        )))
+        .with_native_routes(NativeRoutes::with_store(Wave6MockStore::new())
+            .with_task_execution(aborts.clone()))
+        .with_native_push(Arc::clone(&hub));
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(serve(listener, host, stopped));
+
+        let (_, response) = handshake(addr, "").await;
+        assert!(response.starts_with("http/1.1 401"));
+        let (_, response) = handshake(
+            addr,
+            "Origin: https://foreign.example\r\nCookie: tofu_session=tofu_admin_1\r\n",
+        )
+        .await;
+        assert!(response.starts_with("http/1.1 403"));
+        let (mut socket, response) = handshake(
+            addr,
+            &format!("Origin: http://{addr}\r\nCookie: tofu_session=tofu_admin_1\r\n"),
+        )
+        .await;
+        assert!(response.starts_with("http/1.1 101"), "{response}");
+        assert!(response.contains("sec-websocket-protocol: tofu.push.v1\r\n"));
+        assert!(!response.contains("tofu.origin-proof"));
+        send_frame(&mut socket, r#"{"action":"subscribe","channel":"timer"}"#).await;
+        send_frame(&mut socket, r#"{"action":"abort","channel":"chat","taskId":"owned-task","userId":"2"}"#).await;
+        send_frame(&mut socket, r#"{"action":"ping","t":17}"#).await;
+        let (kind, pong) = read_frame(&mut socket).await;
+        assert_eq!(kind, 0x81);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&pong).unwrap(),
+            json!({"channel":"system","type":"pong","t":17}),
+        );
+        assert_eq!(*aborts.0.lock().unwrap(), vec![(1, "owned-task".to_owned())]);
+        let event: Arc<str> = Arc::from(r#"{"type":"timer_changed"}"#);
+        assert_eq!(hub.deliver("timer", "*", "2", None, Arc::clone(&event)), 0);
+        assert_eq!(hub.deliver("timer", "*", "1", None, Arc::clone(&event)), 1);
+        assert_eq!(read_frame(&mut socket).await, (0x81, event.as_bytes().to_vec()));
+        send_frame(&mut socket, r#"{"jsonrpc":"2.0","id":1,"method":"task.peek"}"#).await;
+        let (_, rpc_response) = read_frame(&mut socket).await;
+        let rpc_response: Value = serde_json::from_slice(&rpc_response).unwrap();
+        assert_eq!(rpc_response["error"]["code"], -32601);
+        assert_eq!(rpc_response["id"], 1);
+        shutdown.send(()).unwrap();
+        assert_eq!(read_frame(&mut socket).await, (0x88, 1001u16.to_be_bytes().to_vec()));
+        serving.await.unwrap().unwrap();
+    })
+    .await
+    .expect("native socket journey completed");
+}
+
+#[tokio::test]
 async fn active_timer_cancellation_is_native_and_owner_scoped() {
     let store = Wave6MockStore::new();
     store.timers.lock().unwrap().extend([

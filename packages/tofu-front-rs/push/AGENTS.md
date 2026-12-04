@@ -1,19 +1,13 @@
 # tofu-front-push guidance
 
-Phase 1e of `docs/RUST_REWRITE_EVIDENCE.md`: a standalone `WS /api/push`
-library. No parent executable host or manifest is tracked under
-`packages/tofu-front-rs`; historical scratch-host integration is not current
-routing or runtime qualification. The tracked Python handler remains
-`routes/push.py::push_ws`. Module map in `src/lib.rs`; the Python peer of the bridge is
-`lib/agent_core/push_front_door.py` and the shared handshake policy is
-`routes/push.py::_decide_push_handshake`.
+The `WS /api/push` library owns the protocol loop and the shared push hub.
+`../host` authenticates standalone sockets and injects the owner and task
+abort port. `docs/ARCHITECTURE.md` owns the server composition contract.
 
-- Python's `PushHub`/`PushClient` (`lib/agent_core/push.py`) and
-  `routes/push.py::push_ws` are the behavioural oracle until Python's socket
-  path is deleted: change both sides together and keep
-  `tests/blackbox/test_blackbox_push*.py` green against both servers.
-- Frames Rust builds must be Python's exact bytes (`python_json.rs`); frames
-  Python publishes arrive encoded and are never re-encoded.
+- Run this crate's socket and bridge tests and the front host's
+  `standalone_push_authenticates_subscribes_and_delivers_native_events` test.
+- Preserve the wire encoding in `python_json.rs`. Publishers supply encoded
+  frames, and the hub forwards those bytes verbatim.
 - Constants are named after their source (`socket.rs`); add no timers,
   retries or caps of our own. The crate spawns no runtime or pool.
 - Standalone manifest and lock (own `[workspace]`). If a host adds an enclosing

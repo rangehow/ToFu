@@ -2704,6 +2704,75 @@ fn split_resident_stdin_reaches_the_command_and_model() {
 
 
 #[test]
+fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
+    let root = unique_test_dir("timer-manage-tool");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage_cfg = root.join("storage.json");
+    db.write_storage_config(&storage_cfg);
+    let data_root = root.join("data");
+    fs::create_dir_all(&data_root).unwrap();
+
+    let timer = json!({"timer_id":"managed-timer","user_id":OWNER_ID});
+    let mut creation = timer.clone();
+    creation["conv_id"] = json!("timer-manage");
+    creation["check_instruction"] = json!("Inspect the fixture");
+    creation["continuation_message"] = json!("Report timer readiness");
+    creation["created_at"] = json!("2026-12-04T09:00:00Z");
+    creation["updated_at"] = creation["created_at"].clone();
+    client.command("timer.create", creation.as_object(), Some("managed-timer"), None).unwrap();
+
+    let advertised = Arc::new(Mutex::new(Vec::new()));
+    let reported = Arc::clone(&advertised);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let body = read_http_post_json(&mut socket);
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        ).unwrap();
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let payload = if last["role"] == "tool" {
+            sse_text("Timer test completed.") + &sse_finish("stop")
+        } else {
+            let advertised_count = body["tools"].as_array().into_iter().flatten()
+                .filter(|tool| tool["function"]["name"] == "timer_manage")
+                .count();
+            reported.lock().unwrap().push(advertised_count);
+            sse_tool_call("timer-cancel", "timer_manage", r#"{"action":"cancel","timer_id":"managed-timer"}"#)
+                + &sse_finish("tool_calls")
+        };
+        sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+        socket.flush().unwrap();
+    });
+    let child = ResidentChild::spawn(
+        &storage_cfg, &data_root, &root.join("control.json"), &provider.base_url(),
+        "worker-timer-management", root.join("engine.stderr"),
+    );
+
+    for (suffix, enabled, expected) in [("disabled", false, "active"), ("enabled", true, "cancelled")] {
+        let (turn, _, _) = enqueue_turn(
+            &client, "timer-manage", "Check the timer management tool.",
+            json!({
+                "model":"gpt-4.1", "schedulerEnabled":enabled,
+                "tools":[tofu_contracts::timer_management::specification()],
+            }), suffix,
+        );
+        wait_until("timer management Turn settlement", || {
+            let row = read_turn_record(&client, OWNER_ID, "timer-manage", &turn).ok()?;
+            (row["status"] == "completed").then_some(row)
+        });
+        let row = client.query("timer.get", timer.as_object(), None, None).unwrap();
+        assert_eq!(row["status"], expected);
+    }
+    assert_eq!(*advertised.lock().unwrap(), [0, 1]);
+    child.terminate_and_expect_clean_exit();
+    drop(provider);
+    let _ = db.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn timer_delivery_commits_one_worker_and_keeps_busy_timers_active() {
     let root = unique_test_dir("timer-delivery");
     let db = IsolatedTofuDb::open_or_init(root.join("db"));

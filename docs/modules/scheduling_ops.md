@@ -49,9 +49,11 @@ committed reason with the worker task. It leaves poll history and budget
 untouched. A timer that still needs a new readiness poll returns
 `timer_readiness_unavailable` until a native poll executor is composed.
 
-The resident `timer_manage` tool uses the calling Turn's authenticated
-storage owner for listing, status, history, and cancellation. Cancellation
-uses the tool call's stable command identity. The authority stamps newly
+The resident `timer_manage` tool is available in owner conversations with
+scheduling enabled. Plan mode and delegated roles are refused before storage
+entry. The tool uses the calling Turn's authenticated storage owner for
+listing, status, history, and cancellation. Cancellation uses the tool call's
+stable command identity. The authority stamps newly
 cancelled timers, so replay returns the original receipt without changing
 the timestamp or touching another owner's timer.
 

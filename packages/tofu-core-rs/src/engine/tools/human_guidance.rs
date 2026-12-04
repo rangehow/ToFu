@@ -37,6 +37,17 @@ impl ProductionToolPort {
             })
     }
 
+    pub(super) fn permits_owner_conversation_tools(context: &Map<String, Value>) -> bool {
+        Self::permits_conversation_input(Some(context))
+            && context
+                .get("sessionRole")
+                .or_else(|| context.get("session_role"))
+                .and_then(Value::as_str)
+                .is_none_or(|role| {
+                    role.trim().is_empty() || role.eq_ignore_ascii_case("unspecified")
+                })
+    }
+
     pub fn with_command_stdin(mut self) -> Self {
         self.command_stdin = true;
         self

@@ -211,3 +211,41 @@ pub fn format_manage_outcome(action: &str, timer_id: &str, data: &Value) -> Stri
         _ => format!("Error: Unknown timer_manage action: {action}. Use cancel/status/list/log."),
     }
 }
+
+pub fn specification() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "timer_manage",
+            "description": concat!(
+                "Manage Timer Watchers — cancel, check status, list active timers, ",
+                "or view the poll log."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["cancel", "status", "list", "log"],
+                        "description": concat!(
+                            "'cancel' — cancel an active timer\n",
+                            "'status' — get details of a specific timer\n",
+                            "'list' — list all timers\n",
+                            "'log' — view poll log for a timer"
+                        )
+                    },
+                    "timer_id": {
+                        "type": "string",
+                        "description": "Timer ID (required for cancel/status/log)"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max log entries to return (default 20)",
+                        "default": 20
+                    }
+                },
+                "required": ["action"]
+            }
+        }
+    })
+}

@@ -90,6 +90,7 @@ impl SessionConnector for SqlConnector {
             consultation_dispatch: false,
             manual_compaction: false,
             desktop_pairing: false,
+            desktop_device_waits: false,
             desktop_confirmation: false,
             desktop_defaults: false,
             desktop_replacement: false,
@@ -138,6 +139,7 @@ impl SessionConnector for SqlConnector {
         session.manual_compaction =
             self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
         session.desktop_pairing = self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
+        session.desktop_device_waits = self.backend == "sqlite" && health["ownerScopedDesktopDeviceWaits"] == 1;
         session.desktop_confirmation = session.desktop_pairing && health["ownerScopedDesktopConfirmation"] == 1;
         session.desktop_defaults = session.desktop_confirmation && health["ownerScopedDesktopDefaults"] == 1;
         session.desktop_replacement = session.desktop_confirmation && health["ownerScopedDesktopReplacement"] == 1;
@@ -175,6 +177,7 @@ struct SqlSession {
     consultation_dispatch: bool,
     manual_compaction: bool,
     desktop_pairing: bool,
+    desktop_device_waits: bool,
     desktop_confirmation: bool,
     desktop_defaults: bool,
     desktop_replacement: bool,
@@ -662,7 +665,23 @@ impl SessionTransport for SqlSession {
             && desktop::sqlite_defaults(self.owner, operation, payload);
         let desktop_replacement = self.desktop_replacement && operation == "record.put"
             && desktop::sqlite_replacement(payload, self.owner);
-        let kind = if resource_kind.is_some() {
+        let device_wait_kind = if operation.starts_with("record.")
+            && tofu_db::desktop_device_waits::namespace(payload).is_some()
+        {
+            if !self.desktop_device_waits {
+                return Ok(refusal("database_unsupported", "SQL Sidecar desktop waits are unavailable"));
+            }
+            let scope = tofu_db::desktop_device_waits::sqlite_kind(self.owner, operation, payload);
+            if scope.is_none() {
+                return Ok(refusal("database_forbidden", "Desktop wait request escaped the configured owner"));
+            }
+            scope
+        } else {
+            None
+        };
+        let kind = if device_wait_kind.is_some() {
+            device_wait_kind
+        } else if resource_kind.is_some() {
             resource_kind
         } else if desktop_policy || desktop_replacement || desktop_defaults {
             Some("command")
@@ -750,7 +769,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && resource_kind.is_none() && !manual_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
+            || (operation == "record.put" && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -775,6 +794,7 @@ impl SessionTransport for SqlSession {
             || (paper_library_read(operation)
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
+                && device_wait_kind.is_none()
                 && resource_kind.is_none()
                 && !myday_record
                 && desktop_read != Some(true)
@@ -808,6 +828,10 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
+        if device_wait_kind.is_some() {
+            body.insert(tofu_db::desktop_device_waits::NATIVE_SCOPE.into(), Value::Bool(true));
+            body.insert("owner_user_id".into(), json!(self.owner));
+        }
         if desktop_policy || desktop_replacement || desktop_defaults || desktop_record || desktop_read == Some(true) {
             body.insert("owner_user_id".into(), json!(self.owner));
         }

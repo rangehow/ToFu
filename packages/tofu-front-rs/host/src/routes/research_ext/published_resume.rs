@@ -2,6 +2,7 @@
 //! Reads and writes the same owner-scoped Research records and compact index.
 
 use super::RUNS_NAMESPACE;
+use crate::routes::execution::DurableJobAvailability;
 use crate::routes::{
     now_millis, random_hex, v4_internal_error, v4_json_response, v4_not_found,
     v4_problem_with_code, v4_storage_problem, NativeRoutes,
@@ -379,32 +380,48 @@ async fn resume_survey(
         let summaries = [input["summary"].clone()];
         tofu_research::research::survey::reduce_groups(&summaries)["needed"] == false
     });
-    let synthesis_state = &record["checkpoint"][survey_map::SYNTHESIS_STATE];
-    let synthesis_available = valid_synthesis_input && synthesis_state.is_null() && routes.task_execution()
-        .is_some_and(|port| port.supports_durable_research_survey_synthesis(owner));
     let multi_synthesis = survey_map::multi_synthesis_input(task, record, |bytes| format!("{:x}", Sha256::digest(bytes)))
         .filter(|input| tofu_research::research::survey::synthesis_fits(&input.summaries, input.reduced_from.as_deref()))
         .map(|input| SurveyPhase::MultiSynthesis(input.ordinal));
-    let multi_synthesis_available = multi_synthesis.is_some_and(|phase| phase.retained(record).is_null())
-        && routes.task_execution().is_some_and(|port| port.supports_durable_research_survey_multi_synthesis(owner));
-    let next_map = survey_map::map_frontier(task, record);
-    let map_batch_available = next_map.is_some_and(|phase| phase.retained(record).is_null())
-        && routes.task_execution().is_some_and(|port| port.supports_durable_research_survey_map_batch(owner));
-    let Ok((reduction, reduce_available)) = survey_reduction_frontier(routes, owner, task, record) else {
+    let Ok([next_reduce, recorded_reduce]) = survey_reduction_frontier(task, record) else {
         return conflict(method, path, request_id, "The retained Survey reduction group changed");
     };
-    let phase = if valid_synthesis_input
-        && (synthesis_available || !synthesis_state.is_null())
-    {
-        SurveyPhase::Synthesis
-    } else if let Some(multi) = multi_synthesis.filter(|phase| multi_synthesis_available || !phase.retained(record).is_null()) {
-        multi
-    } else if let Some(reduce) = reduction {
-        reduce
-    } else if let Some(next) = next_map.filter(|phase| map_batch_available || !phase.retained(record).is_null()) {
-        next
-    } else {
-        SurveyPhase::Map
+    let candidates = [
+        valid_synthesis_input.then_some(SurveyPhase::Synthesis),
+        multi_synthesis,
+        next_reduce,
+        recorded_reduce,
+        survey_map::map_frontier(task, record),
+        Some(SurveyPhase::Map),
+    ];
+    let mut selected = None;
+    for phase in candidates.into_iter().flatten() {
+        if !phase.retained(record).is_null() {
+            selected = Some(phase);
+            break;
+        }
+        let availability = routes.task_execution().map_or(
+            DurableJobAvailability::Unsupported,
+            |port| port.survey_worker_availability(owner, phase.kind()),
+        );
+        match availability {
+            DurableJobAvailability::Available => {
+                selected = Some(phase);
+                break;
+            }
+            DurableJobAvailability::Unsupported => {}
+            DurableJobAvailability::ProbeUnavailable => return v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "research_survey_runtime_unavailable",
+                "Cannot confirm the live Research Survey execution owner. Resume can be retried.",
+                path,
+                request_id,
+            ),
+        }
+    }
+    let Some(phase) = selected else {
+        return unsupported(method, path, request_id);
     };
     let field = match phase {
         SurveyPhase::Map | SurveyPhase::MapBatch(_) => "survey_map",
@@ -445,17 +462,6 @@ async fn resume_survey(
             _ => conflict(method, path, request_id, "The Survey phase cannot be retried from its retained model evidence"),
         };
     }
-        let available = match phase {
-        SurveyPhase::Map => routes.task_execution()
-            .is_some_and(|port| port.supports_durable_research_survey_map(owner)),
-        SurveyPhase::Reduce(_) | SurveyPhase::ReduceGroup { .. } => reduce_available,
-        SurveyPhase::Synthesis => synthesis_available,
-        SurveyPhase::MultiSynthesis(_) => multi_synthesis_available,
-        SurveyPhase::MapBatch(_) => map_batch_available,
-    };
-    if !available {
-        return unsupported(method, path, request_id);
-    }
     let mut worker_payload = json!({"researchTaskId":task});
     if let SurveyPhase::MapBatch(ordinal) = phase {
         worker_payload["surveyBatchOrdinal"] = json!(ordinal);
@@ -488,45 +494,36 @@ async fn resume_survey(
     }
 }
 
-/// Finds the next checked group or the last durable receipt when the runtime
-/// is unavailable. An unresolved group blocks the rest of the level.
-fn survey_reduction_frontier(
-    routes: &NativeRoutes,
-    owner: i64,
-    task: &str,
-    record: &Value,
-) -> Result<(Option<SurveyPhase>, bool), ()> {
+/// Select the next group and its previous ready receipt without probing any
+/// runtime. An unresolved group blocks the rest of the level.
+fn survey_reduction_frontier(task: &str, record: &Value) -> Result<[Option<SurveyPhase>; 2], ()> {
     let Some(summaries) = survey_map::reduction_summaries(task, record) else {
-        return Ok((None, false));
+        return Ok([None, None]);
     };
     let reduction = tofu_research::research::survey::reduce_groups(&summaries);
     let Some(groups) = reduction["groups"].as_array() else {
-        return Ok((None, false));
+        return Ok([None, None]);
     };
     let mut last = None;
     for (index, group) in groups.iter().enumerate() {
         let phase = survey_map::reduction_phase(summaries.len() as u64, index as u64 + 1);
         let state = phase.retained(record);
         if state.is_null() {
-            let available = routes.task_execution().is_some_and(|port| match phase {
-                SurveyPhase::Reduce(_) => port.supports_durable_research_survey_reduce(owner),
-                _ => port.supports_durable_research_survey_reduce_group(owner),
-            });
-            return Ok(if available { (Some(phase), true) } else { (last, false) });
+            return Ok([Some(phase), last]);
         }
         let expected_ids = group.as_array().into_iter().flatten()
             .flat_map(|summary| summary["paper_ids"].as_array().into_iter().flatten())
             .collect::<Vec<_>>();
         let result = &state["settlement"]["response"]["reduce_summary"];
         if result.is_null() {
-            return Ok((Some(phase), false));
+            return Ok([Some(phase), last]);
         }
         if result["paper_ids"] != json!(expected_ids) {
             return Err(());
         }
         last = Some(phase);
     }
-    Ok((last, false))
+    Ok([None, last])
 }
 
 #[cfg(test)]

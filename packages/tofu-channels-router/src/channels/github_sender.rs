@@ -2,11 +2,12 @@
 //! The host supplies credential resolution and networking through `GitHubOutbound`.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use tofu_storage_client::{StorageError, StorageResult, StorageV2Client};
+use tofu_storage_client::{CredentialFiles, StorageError, StorageResult, StorageV2Client};
 use url::Url;
 
 use super::contracts::channels_contract;
@@ -29,6 +30,8 @@ pub trait GitHubOutbound: Send + Sync {
 pub struct GitHubRequest<'a> {
     pub owner_id: u64,
     pub credential_name: &'a str,
+    pub github_user_id: &'a str,
+    pub api_base_url: &'a Url,
     pub url: &'a Url,
     pub api_version: &'a str,
     /// A JSON body selects POST. An absent body selects GET.
@@ -37,6 +40,67 @@ pub struct GitHubRequest<'a> {
 
 #[derive(Debug, Clone, Copy)]
 pub struct GitHubRequestError;
+
+/// Exact-name, owner-scoped access to the vault used by channel Settings.
+/// The outbound host resolves a token immediately before preparing its routed
+/// request. Account changes or an owner mismatch fail closed.
+pub struct GitHubVault {
+    client: Arc<StorageV2Client>,
+    files: CredentialFiles,
+}
+
+impl GitHubVault {
+    pub fn new(client: Arc<StorageV2Client>, config_dir: &Path) -> Self {
+        Self {
+            client,
+            files: CredentialFiles::in_config_dir(config_dir),
+        }
+    }
+
+    pub fn resolve(
+        &self,
+        request: &GitHubRequest<'_>,
+    ) -> Result<Option<GitHubToken>, GitHubRequestError> {
+        if request.owner_id != self.client.owner_id() || request.owner_id == 0 {
+            return Ok(None);
+        }
+        let account = read_account(&self.client).map_err(|_| GitHubRequestError)?;
+        let Some(account) = account.filter(|account| {
+            account.credential == request.credential_name
+                && account.uid == request.github_user_id
+                && &account.base == request.api_base_url
+                && approved_origin(&account.base, request.url)
+        }) else {
+            return Ok(None);
+        };
+        if account.credential != account.credential.to_ascii_lowercase() {
+            return Ok(None);
+        }
+        let managed_name = format!("channel.u{}.github.token", request.owner_id);
+        if account.credential != managed_name
+            && (account.credential.starts_with("channel.")
+                || account.credential.starts_with("skill."))
+        {
+            return Ok(None);
+        }
+        let value = self
+            .files
+            .read_vault_entry(&account.credential)
+            .map_err(|_| GitHubRequestError)?;
+        Ok(value
+            .filter(|token| !token.is_empty() && !token.contains(char::is_whitespace))
+            .map(GitHubToken))
+    }
+}
+
+/// Plaintext is scoped to the routed request and deliberately has no Debug implementation.
+pub struct GitHubToken(String);
+
+impl GitHubToken {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 pub struct GitHubResponse {
     pub status: i64,
@@ -144,7 +208,7 @@ impl GitHubOutbox {
             report.retry_at_ms = Some(state.blocked_until_ms);
             return Ok(report);
         }
-        let Some(account) = self.account()? else {
+        let Some(account) = read_account(&self.client)? else {
             return Ok(report);
         };
         let owner = self.client.owner_id();
@@ -204,7 +268,7 @@ impl GitHubOutbox {
                     report.retry_at_ms = Some(report.retry_at_ms.map_or(at, |other| other.min(at)));
                     break;
                 }
-                let Some(current) = self.account()? else {
+                let Some(current) = read_account(&self.client)? else {
                     return Ok(report);
                 };
                 if current.binding() != account.binding() {
@@ -235,11 +299,6 @@ impl GitHubOutbox {
             }
         }
         Ok(report)
-    }
-
-    fn account(&self) -> StorageResult<Option<GitHubAccount>> {
-        let key = format!("u{}/account/github", self.client.owner_id());
-        Ok(GitHubAccount::from_record(&self.get(&key)?["value"]))
     }
 
     fn scan_index(&self, owner: u64) -> StorageResult<Vec<Value>> {
@@ -355,8 +414,7 @@ impl GitHubOutbox {
                 std::thread::sleep(spacing.saturating_sub(last.elapsed()));
             }
             // The owner could change the account while waiting for GitHub's rate spacing.
-            if self
-                .account()?
+            if read_account(&self.client)?
                 .is_none_or(|current| current.binding() != account.binding())
             {
                 return Ok(Step::Blocked);
@@ -485,6 +543,8 @@ impl GitHubOutbox {
             let response = self.outbound.request(GitHubRequest {
                 owner_id: self.client.owner_id(),
                 credential_name: &account.credential,
+                github_user_id: &account.uid,
+                api_base_url: &account.base,
                 url: &url,
                 api_version: channels_contract()["x-github"]["apiVersion"]
                     .as_str()
@@ -556,11 +616,21 @@ fn request_target(base: &Url, current: &Url, target: &str) -> Option<Url> {
         return None;
     }
     let target = current.join(target).ok()?;
-    (target.origin() == base.origin()
+    approved_origin(base, &target).then_some(target)
+}
+
+fn approved_origin(base: &Url, target: &Url) -> bool {
+    target.origin() == base.origin()
         && target.username().is_empty()
         && target.password().is_none()
-        && target.fragment().is_none())
-    .then_some(target)
+        && target.fragment().is_none()
+}
+
+fn read_account(client: &StorageV2Client) -> StorageResult<Option<GitHubAccount>> {
+    let key = format!("u{}/account/github", client.owner_id());
+    let payload = json!({"namespace": NAMESPACE, "key": key});
+    let row = client.query("record.get", payload.as_object(), None, None)?;
+    Ok(GitHubAccount::from_record(&row["value"]))
 }
 
 fn transition(operation: &str, payload: Value) -> StorageResult<Value> {

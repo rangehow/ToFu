@@ -443,41 +443,57 @@ pub(crate) fn fernet_decrypt(key: &[u8], token: &str) -> Option<Vec<u8>> {
 /// key lazily on its first write). An entry that fails to decrypt is skipped,
 /// as `get_entries_with_prefixes` skips it.
 pub fn vault_values(store: &Path, key: &Path) -> std::io::Result<Vec<(String, Option<String>)>> {
-    let bytes = match std::fs::read(store) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    // `read_json(..., default=None)`: an unreadable store holds no entries.
-    let store: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let Some(entries) = store.get("entries").and_then(Value::as_object) else {
+    let Some(entries) = vault_entries(store)? else {
         return Ok(Vec::new());
     };
-    let key = match std::fs::read(key) {
-        Ok(key) => key,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+    let Some(key) = read_vault_file(key)? else {
+        return Ok(Vec::new());
     };
     let key = key.trim_ascii();
     let sorted: BTreeMap<&String, &Value> = entries.iter().collect();
     let mut values = Vec::new();
     for (name, row) in sorted {
-        let Some(token) = row
-            .get("ct")
-            .and_then(Value::as_str)
-            .filter(|ct| !ct.is_empty())
-        else {
-            continue;
-        };
-        let Some(plain) = fernet_decrypt(key, token) else {
-            continue;
-        };
-        let Ok(plain) = String::from_utf8(plain) else {
+        let Some(plain) = open_vault_entry(key, row) else {
             continue;
         };
         values.push((env_var_name(name), Some(plain)));
     }
     Ok(values)
+}
+
+fn read_vault_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn vault_entries(store: &Path) -> std::io::Result<Option<Map<String, Value>>> {
+    let Some(bytes) = read_vault_file(store)? else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let Ok(Value::Object(mut document)) = serde_json::from_str::<Value>(text) else {
+        return Ok(None);
+    };
+    Ok(match document.remove("entries") {
+        Some(Value::Object(entries)) => Some(entries),
+        _ => None,
+    })
+}
+
+fn open_vault_entry(key: &[u8], row: &Value) -> Option<String> {
+    let token = row.get("ct")?.as_str()?.trim();
+    String::from_utf8(fernet_decrypt(key, token)?).ok()
+}
+
+/// Failure source for a read-only lookup. Error messages contain no credential value.
+#[derive(Debug)]
+pub enum VaultReadError {
+    Store(std::io::Error),
+    Key(std::io::Error),
 }
 
 /// Where the owner-independent known set lives (`lib/config_dir.config_path`).
@@ -498,6 +514,25 @@ impl CredentialFiles {
             vault_key: directory.join(".credentials_vault.key"),
             server_config: directory.join("server_config.json"),
         }
+    }
+
+    /// Open one exact stored name. The owner of the operation must already
+    /// authorize that name. This read never creates a missing key or vault,
+    /// caches plaintext, or decrypts any unrelated entry.
+    pub fn read_vault_entry(&self, name: &str) -> Result<Option<String>, VaultReadError> {
+        let Some(entries) = vault_entries(&self.vault_store).map_err(VaultReadError::Store)? else {
+            return Ok(None);
+        };
+        let Some(row) = entries.get(name) else {
+            return Ok(None);
+        };
+        let Some(key) = read_vault_file(&self.vault_key).map_err(VaultReadError::Key)? else {
+            return Ok(None);
+        };
+        let Ok(key) = std::str::from_utf8(&key) else {
+            return Ok(None);
+        };
+        Ok(open_vault_entry(key.trim().as_bytes(), row))
     }
 
     /// `lib/model_routing/change_notifications.model_routing_secrets_stamp_path`:

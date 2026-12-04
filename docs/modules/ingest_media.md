@@ -129,6 +129,9 @@ response carries a matching native Responses final-answer item with no tool
 calls, and the original request, usage and workspace revision are verified.
 Retained reasoning items before the final answer are permitted and stay out
 of the recovered result.
+Recovery verifies the visible root answer against the concatenated native text
+parts in their original order. Incomplete answers and non-text output still
+require the resident continuation owner.
 The workspace update and normal action terminal result share one transaction.
 The original accounting is retained without a further model call. Actions
 with unfinished model calls, tool effects or later rounds require their

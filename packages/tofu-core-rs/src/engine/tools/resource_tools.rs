@@ -10,10 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_resource_fabric::changes::{
     change_key, ChangeIntent, ChangeRecord, Settlement, NAMESPACE,
 };
-use tofu_resource_fabric::{inventory::NativeNodeProjection, registered, NodeId};
+use tofu_resource_fabric::{inventory::NativeNodeProjection, placement_advice, registered, NodeId};
 
 const DESCRIPTION: &str =
-    "Find a registered Tofu resource by name or stable ID. Returns registration facts.";
+    "Find a registered Tofu resource by name or stable ID, or plan where granted resources can be used.";
 
 fn execution_schema() -> Value {
     json!({
@@ -44,7 +44,10 @@ fn execution_schema() -> Value {
 fn query_schema() -> Value {
     json!({
         "type": "object",
-        "properties": {"query": {"type": "string", "description": "Part of a resource ID, name, type, or node name."}},
+        "properties": {
+            "query": {"type": "string", "description": "Part of a resource ID, name, type, or node name."},
+            "placement": placement_advice::schema(),
+        },
         "additionalProperties": false
     })
 }
@@ -205,6 +208,13 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         Ok(inventory) => inventory,
         Err(_) => return invalid_registration(),
     };
+    if let Some(request) = args.get("placement") {
+        let (output, is_error) = match placement_advice::report(&inventory, request, now) {
+            Ok(decision) => (decision, false),
+            Err(error) => (json!(error), true),
+        };
+        return ToolRun::Finished { output: output.to_string(), is_error };
+    }
     let needle = args
         .get("query")
         .and_then(Value::as_str)

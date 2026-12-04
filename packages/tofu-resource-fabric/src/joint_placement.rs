@@ -16,7 +16,7 @@ use crate::error::{codes, FabricError, Result};
 use crate::ids::{NodeId, ServiceId};
 use crate::network::placement::{place_network, NetworkPlacementDecision, NetworkPlacementRequest};
 use crate::network::service_exports::DataClassification;
-use crate::placement::{place, PlacementDecision, PlacementRequest};
+use crate::placement::{place, place_where, PlacementDecision, PlacementRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -89,33 +89,34 @@ pub fn place_joint(
         None => None,
     };
 
-    let execution = match &request.execution {
-        Some(req) => {
-            let decision = place(inventory, req, now)?;
-            if !request.required_runtimes.is_empty() {
-                let manifest = inventory.manifest(&decision.node_id);
-                let missing: Vec<String> = request
+    let execution = request
+        .execution
+        .as_ref()
+        .map(|req| {
+            place_where(inventory, req, now, |node| {
+                let manifest = inventory
+                    .manifest(&node.id)
+                    .filter(|manifest| !manifest.is_expired(now));
+                let missing: Vec<_> = request
                     .required_runtimes
                     .iter()
-                    .filter(|rt| !manifest.is_some_and(|m| m.has_toolchain(rt)))
-                    .cloned()
+                    .filter(|runtime| {
+                        !manifest.is_some_and(|manifest| manifest.has_toolchain(runtime))
+                    })
+                    .map(String::as_str)
                     .collect();
-                if !missing.is_empty() {
-                    return Err(FabricError::new(
-                        codes::CAPABILITY_MISSING,
-                        format!(
-                            "execution node {} lacks required runtimes: {}",
-                            decision.node_id,
-                            missing.join(", ")
-                        ),
-                    )
-                    .with_reasons(missing));
+                if missing.is_empty() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "node {} lacks required runtime evidence: {}",
+                        node.id,
+                        missing.join(", ")
+                    ))
                 }
-            }
-            Some(decision)
-        }
-        None => None,
-    };
+            })
+        })
+        .transpose()?;
 
     let model = match &request.model {
         Some(req) => {

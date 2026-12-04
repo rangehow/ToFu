@@ -1668,13 +1668,13 @@ fn resident_serve_manager_supervision_state_file_lease_and_pipe_eof_drain() {
         None,
     )
     .unwrap();
-    assert_eq!(outbox_state["channels"], json!([]));
+    assert_eq!(outbox_state["channels"], json!(["github"]));
 
     let outbox_wake = CommandControlClient::call(
         &endpoint,
         "channel_outbox_wake",
         "",
-        OWNER_ID,
+        OWNER_ID + 1,
         json!({}),
         None,
     )

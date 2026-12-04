@@ -777,7 +777,8 @@ pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload
     let Some(row) = row else { return Ok(Value::Null) };
     let status = col_str(&row, "status")?;
     let job_kind = col_str(&row, "task_kind")?;
-    let chain_role = job_kind == tofu_contracts::orchestration_role_chain::JOB_KIND
+    let chain_role = matches!(job_kind.as_str(), tofu_contracts::orchestration_role_chain::JOB_KIND
+        | tofu_contracts::orchestration_role_chain::FIRST_EDGE_JOB_KIND)
         && tofu_contracts::orchestration_role_chain::task_identity(&task_id).is_some();
     let role = job_kind == crate::ops::workflows::text_role::TASK_KIND
         && crate::ops::workflows::text_role::is_task_id(&task_id);

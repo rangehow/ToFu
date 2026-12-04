@@ -587,7 +587,7 @@ impl NativeExecution {
 }
 
 impl NativeExecution {
-    fn supports_orchestration_jobs(&self, owner: i64, chain: bool) -> bool {
+    fn supports_orchestration_jobs(&self, owner: i64, expected: &str, capability: Option<&str>) -> bool {
         let (Some((client, _)), Some(path), Ok(owner)) = (
             &self.compaction_storage, &self.resident_control, u64::try_from(owner),
         ) else {
@@ -597,9 +597,9 @@ impl NativeExecution {
             return false;
         }
         use tofu_storage_client::StorageBackend;
-        let authority_supports_roles = if chain {
+        let authority_supports_roles = if let Some(capability) = capability {
             matches!(client.backend(), StorageBackend::TofuDb | StorageBackend::Sqlite)
-                && client.health(None)["ownerScopedOrchestrationRoleChain"] == 1
+                && client.health(None)[capability] == 1
         } else { match client.backend() {
             StorageBackend::TofuDb => true,
             StorageBackend::Sqlite => client.health(None)["ownerScopedOrchestrationRoleExecution"] == 1,
@@ -611,7 +611,6 @@ impl NativeExecution {
         let Ok(endpoint) = ControlEndpoint::from_current_service_state(path) else {
             return false;
         };
-        let expected = if chain { "orchestration-text-role-chain" } else { "orchestration-text-role" };
         CommandControlClient::call(&endpoint, "health", "", owner, json!({}), None)
             .is_ok_and(|report| {
                 let (host, port) = client.endpoint();
@@ -628,11 +627,17 @@ impl NativeExecution {
 
 impl TaskExecutionPort for NativeExecution {
     fn supports_durable_orchestration_role(&self, owner: i64) -> bool {
-        self.supports_orchestration_jobs(owner, false)
+        self.supports_orchestration_jobs(owner, "orchestration-text-role", None)
     }
 
     fn supports_durable_orchestration_role_chain(&self, owner: i64) -> bool {
-        self.supports_orchestration_jobs(owner, true)
+        self.supports_orchestration_jobs(owner, "orchestration-text-role-chain", Some("ownerScopedOrchestrationRoleChain"))
+    }
+
+    fn supports_durable_orchestration_first_edge_branch(&self, owner: i64) -> bool {
+        self.supports_orchestration_jobs(
+            owner, "orchestration-first-edge-role-chain", Some("ownerScopedOrchestrationFirstEdgeBranch"),
+        )
     }
 
     fn compact_idle_conversation(

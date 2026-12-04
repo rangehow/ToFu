@@ -13,7 +13,7 @@ use crate::events::{
     event_preview, human_gate_notify_event, human_gate_request_event, human_gate_resolved_event,
     trace_activity_snapshot,
 };
-use crate::graph::GraphNavigator;
+use crate::graph::{expand_subflows, GraphNavigator};
 use crate::journal::fingerprint;
 use crate::lifecycle::{classify_terminal_outcome, outcome_from_result};
 use crate::runtime_state::{append_role_context, subflow_deliverable};
@@ -500,8 +500,9 @@ pub struct ControlFlowRun {
     pub events: [Value; 2],
 }
 
-/// Execute a graph with one explicit start and stop and optional barriers
-/// between them. The entire graph must be consumed before reporting success.
+/// Execute a linear graph with one explicit start and stop, including inline
+/// children that expand to the same control nodes. Keep the original canonical
+/// definition for durable replay.
 pub fn execute_control_flow(
     definition: &Value,
     input: &str,
@@ -512,15 +513,21 @@ pub fn execute_control_flow(
     let Some(definition) = canonical else {
         return Err(ControlFlowRunError::InvalidDefinition(inspection));
     };
-    let nodes = definition["nodes"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let expanded = expand_subflows(&definition, &Map::new(), 0)
+        .map_err(|_| RequiresResidentExecutor)?;
+    let expanded_nodes = expanded["nodes"].as_array().ok_or(RequiresResidentExecutor)?;
+    let nodes: Map<String, Value> = expanded_nodes.iter()
         .filter_map(|node| Some((node["id"].as_str()?.to_owned(), node.clone())))
         .collect();
-    let edges = definition["edges"]
+    if nodes.len() != expanded_nodes.len() {
+        return Err(RequiresResidentExecutor);
+    }
+    let edges = expanded["edges"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
+    if edges.len() != nodes.len().saturating_sub(1) {
+        return Err(RequiresResidentExecutor);
+    }
     let graph = GraphNavigator::from_edges(nodes, edges);
     let start_id = graph.find_start().map_err(|_| RequiresResidentExecutor)?;
     let started = Instant::now();

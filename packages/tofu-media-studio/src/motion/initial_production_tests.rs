@@ -440,3 +440,131 @@ fn durable_publication_recovers_without_rendering_again() {
     assert!(!scene_publication::is_pending(&job.workdir).unwrap());
     assert_eq!(job_manifest(&job.workdir, 11, 23).unwrap()["state"], "done");
 }
+
+#[test]
+fn completed_motion_artifacts_are_scoped_and_snapshotted_before_render() {
+    let root = Scratch::new();
+    let source = accept_initial_video(&root.0, 11, 23, &spec()).unwrap();
+    render_initial_video(&render(&source), &mut mock_codec, || false, || true).unwrap();
+    let mut options = spec();
+    options.srt.clear();
+    let relative = Path::new("motion_video/jobs")
+        .join(&source.task_id)
+        .join("final.srt");
+    let from_srt = |tenant, owner, path: &Path| {
+        accept_initial_video_from_artifact(
+            &root.0,
+            tenant,
+            owner,
+            &options,
+            false,
+            InitialVideoArtifact::Subtitles(path),
+        )
+    };
+    let saved_subtitles = from_srt(11, 23, &relative).unwrap();
+    let source_srt = source.workdir.join("final.srt");
+    assert_eq!(
+        from_srt(11, 23, &source_srt).unwrap().task_id,
+        saved_subtitles.task_id
+    );
+    for (tenant, owner) in [(10, 23), (11, 22)] {
+        assert_eq!(
+            from_srt(tenant, owner, &relative).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+    for rejected in [
+        source
+            .workdir
+            .join("../")
+            .join(&source.task_id)
+            .join("final.srt"),
+        source.workdir.join("transcription.srt"),
+        root.0.join("outside.srt"),
+    ] {
+        assert_eq!(
+            from_srt(11, 23, &rejected).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    let source_scenes = source.workdir.join("scenes.json");
+    let mut storyboard: Value = serde_json::from_slice(&fs::read(&source_scenes).unwrap()).unwrap();
+    storyboard[0]["id"] = json!("chosen-opening");
+    storyboard[0]["on_screen"] = json!("Stored opening caption");
+    storyboard[0]["assets"] = json!([{"path":"/outside/unowned.jpg"}]);
+    fs::write(&source_scenes, serde_json::to_vec(&storyboard).unwrap()).unwrap();
+    let from_storyboard = |tenant, owner| {
+        accept_initial_video_from_artifact(
+            &root.0,
+            tenant,
+            owner,
+            &options,
+            false,
+            InitialVideoArtifact::Storyboard(&source_scenes),
+        )
+    };
+    assert_eq!(
+        from_storyboard(11, 24).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        from_storyboard(22, 23).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    let saved_storyboard = from_storyboard(11, 23).unwrap();
+    assert_ne!(saved_storyboard.task_id, saved_subtitles.task_id);
+    storyboard[0]["id"] = json!("../escape");
+    fs::write(&source_scenes, serde_json::to_vec(&storyboard).unwrap()).unwrap();
+    assert_eq!(
+        from_storyboard(11, 23).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    fs::write(&source_srt, SRT.replace("First <card>", "Modified caption")).unwrap();
+    assert_ne!(
+        from_srt(11, 23, &source_srt).unwrap().task_id,
+        saved_subtitles.task_id
+    );
+
+    let redirect = root.0.join("linked-source.srt");
+    fs::rename(&source_srt, &redirect).unwrap();
+    std::os::unix::fs::symlink(redirect, &source_srt).unwrap();
+    assert_eq!(
+        from_srt(11, 23, &source_srt).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    let moved_job = root.0.join("linked-job");
+    fs::rename(&source.workdir, &moved_job).unwrap();
+    std::os::unix::fs::symlink(&moved_job, &source.workdir).unwrap();
+    assert_eq!(
+        from_storyboard(11, 23).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+
+    render_initial_video(
+        &render(&saved_subtitles),
+        &mut mock_codec,
+        || false,
+        || true,
+    )
+    .unwrap();
+    let srt = fs::read_to_string(saved_subtitles.workdir.join("final.srt")).unwrap();
+    assert!(srt.contains("First <card>"));
+    assert!(!srt.contains("Modified caption"));
+    render_initial_video(
+        &render(&saved_storyboard),
+        &mut mock_codec,
+        || false,
+        || true,
+    )
+    .unwrap();
+    let html = fs::read_to_string(
+        saved_storyboard
+            .workdir
+            .join("scenes/chosen-opening/index.html"),
+    )
+    .unwrap();
+    assert!(html.contains("Stored opening caption"));
+    let scenes = fs::read_to_string(saved_storyboard.workdir.join("scenes.json")).unwrap();
+    assert!(!scenes.contains("unowned.jpg"));
+}

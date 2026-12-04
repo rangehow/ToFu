@@ -208,7 +208,7 @@ fn store_archive_blocking(
     }
 }
 
-fn knowledge_source_root(routes: &NativeRoutes, owner_id: i64) -> PathBuf {
+pub(super) fn knowledge_source_root(routes: &NativeRoutes, owner_id: i64) -> PathBuf {
     routes
         .data_dir()
         .join("knowledge-files")
@@ -224,7 +224,7 @@ fn knowledge_asset_root(routes: &NativeRoutes, owner_id: i64) -> PathBuf {
         .join("assets")
 }
 
-fn is_safe_basename(name: &str) -> bool {
+pub(super) fn is_safe_basename(name: &str) -> bool {
     !name.is_empty()
         && Path::new(name)
             .file_name()

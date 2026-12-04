@@ -194,6 +194,8 @@ fn supported_kind(
         "system.schema_version"
         | "credential.exists"
         | "credential.validate"
+        | "knowledge.document.find_digest"
+        | "knowledge.document.metadata"
         | "conversation.count"
         | "conversation.get"
         | "conversation.list"
@@ -209,6 +211,8 @@ fn supported_kind(
         | "project.dispatch.projects"
         | "record.get" => Some("query"),
         "conversation.create"
+        | "knowledge.document.create"
+        | "knowledge.document.delete"
         | "credential.touch"
         | "compaction_archive.create"
         | "compaction_archive.update_summary"

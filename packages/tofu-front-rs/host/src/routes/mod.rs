@@ -57,6 +57,7 @@ pub mod logs;
 pub mod mcp;
 pub mod mcp_media_ext;
 pub mod media;
+mod media_document_upload;
 pub mod memory;
 pub mod meta;
 pub mod mobile;

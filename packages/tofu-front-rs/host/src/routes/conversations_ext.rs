@@ -4,7 +4,6 @@
 //! - `GET` / `HEAD` `/api/v4/conversations/pending-resume`
 //! - `POST` `/api/v4/conversations/pending-resume/dismiss`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conv_id}/debug-messages`
-//! - `GET` / `HEAD` `/api/v4/conversations/{conv_id}/export` (`format=text` + validation)
 //! - `POST` `/api/v4/conversations/{conv_id}/generate-title`
 //! - `POST` `/api/v4/conversations/{conversation_id}/turns`
 //! - `POST` `/api/v4/conversations/{conversation_id}/turns/{turn_id}/attempts`
@@ -17,8 +16,8 @@
 use super::conversations::{native_turn_command_error, raw_v3_ok};
 use crate::auth::AuthContext;
 use crate::routes::{
-    now_millis, parse_json_body, percent_decode_segment, query_param,
-    require_owner_id, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
+    now_millis, parse_json_body, percent_decode_segment, require_owner_id, update_json_file_atomic,
+    v4_bad_request, v4_conditional_read_response,
     v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_problem,
     v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
 };
@@ -37,7 +36,6 @@ enum ConvExtRoute {
     PendingResumeGet,
     PendingResumeDismiss,
     DebugMessages(String),
-    ExportText(String),
     GenerateTitle(String),
     TurnCreate(String),
     AttemptCreate { conv_id: String, turn_id: String },
@@ -90,7 +88,6 @@ fn match_route(method: &Method, path: &str) -> Option<ConvExtRoute> {
         (&Method::GET | &Method::HEAD, [_, "debug-messages"]) => {
             Some(ConvExtRoute::DebugMessages(conv_id))
         }
-        (&Method::GET | &Method::HEAD, [_, "export"]) => Some(ConvExtRoute::ExportText(conv_id)),
         (&Method::POST, [_, "generate-title"]) => Some(ConvExtRoute::GenerateTitle(conv_id)),
         (&Method::POST, [_, "turns"]) => Some(ConvExtRoute::TurnCreate(conv_id)),
         (&Method::POST, [_, "turns", raw_tid, "attempts"]) if !raw_tid.is_empty() => {
@@ -168,7 +165,7 @@ pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
-    query: Option<&str>,
+    _query: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
     principal: Option<&AuthContext>,
@@ -408,62 +405,6 @@ pub(crate) async fn handle(
                 Ok(value) => v4_conditional_read_response(method, headers, &value, request_id),
                 Err(_) => v4_internal_error(method, "Diagnostic snapshot failed", path, request_id),
             })
-        }
-        ConvExtRoute::ExportText(conv_id) => {
-            let owner =
-                match require_scope_opt(method, path, principal, "conversations", request_id) {
-                    Ok(o) => o,
-                    Err(r) => return Some(r),
-                };
-            let fmt = query_param(query, "format")
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "text".to_owned());
-            if !matches!(fmt.as_str(), "text" | "markdown") {
-                return Some(v4_bad_request(
-                    method,
-                    "format must be one of text, markdown",
-                    path,
-                    request_id,
-                ));
-            }
-            let doc = match load_conversation_meta(routes, owner, &conv_id, true).await {
-                Ok(Some(d)) => d,
-                Ok(None) => {
-                    return Some(v4_not_found(
-                        method,
-                        "Conversation not found",
-                        path,
-                        request_id,
-                    ));
-                }
-                Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-            };
-            if fmt == "markdown" {
-                return None;
-            }
-            let title = doc
-                .get("metadata")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get("title"))
-                .and_then(Value::as_str)
-                .unwrap_or("Untitled");
-            let mut buf = format!("# {title}\n");
-            if let Some(msgs) = doc.get("messages").and_then(Value::as_array) {
-                for m in msgs {
-                    let role = m.get("role").and_then(Value::as_str).unwrap_or("unknown");
-                    let content = m.get("content").and_then(Value::as_str).unwrap_or("");
-                    if !content.is_empty() {
-                        buf.push_str(&format!("\n[{role}]\n{content}\n"));
-                    }
-                }
-            }
-            Some(v4_conditional_read_response(
-                method,
-                headers,
-                &json!({ "text": buf }),
-                request_id,
-            ))
         }
         ConvExtRoute::GenerateTitle(conv_id) => {
             let owner =

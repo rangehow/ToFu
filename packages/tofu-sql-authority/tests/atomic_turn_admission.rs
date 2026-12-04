@@ -528,8 +528,15 @@ fn attended_sql_checkpoint_resume_rewinds_atomically_with_worker_dispatch() {
     verify_attended_sql_resume("checkpoint_resume");
 }
 
+#[test]
+fn attended_sql_late_guidance_commits_the_answer_and_job_together() {
+    verify_attended_sql_resume("answer_guidance");
+}
+
 fn verify_attended_sql_resume(operation: &str) {
+    use tofu_contracts::pending_guidance::PendingGuidanceWitness;
     let rewind = operation == "checkpoint_resume";
+    let late = operation == "answer_guidance";
     let draft = "Abandoned draft";
     let directory = tempfile::tempdir().unwrap();
     let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();
@@ -557,14 +564,40 @@ fn verify_attended_sql_resume(operation: &str) {
         "user_id":11,"attempt_id":attempt,"task_id":task,"worker_claim":claim,
     })).unwrap();
     assert_eq!(started["status"],"running");
+    let witness = PendingGuidanceWitness {
+        guidance_id: "hg_operation".into(), tool_call_id: "question-call".into(),
+        operation_id: "operation".into(), arguments: r#"{"question":"Which target?"}"#.into(),
+        assistant_content: String::new(), question: "Which target?".into(),
+    };
+    let question = json!({"roundNum":1,"toolCallId":witness.tool_call_id,"toolName":"ask_human",
+        "status":"awaiting_human","guidanceId":witness.guidance_id,"guidanceType":"free_text",
+        "guidanceQuestion":witness.question});
+    let projection = json!({"content":if rewind { draft } else { "" },
+        "toolRounds":if late {json!([question])} else {json!([{"toolCallId":"retained","toolName":"read_file",
+            "toolContent":"saved","status":"completed"}])},"usage":{"rounds":1,"inputTokens":90}});
+    let anchor = if late { witness.anchor(&projection).unwrap() } else { json!({}) };
+    let append_fact = |sequence, event| {
+        let result = invoke(&backend, "event.append", &format!("proof-{sequence}"), json!({
+            "user_id":11, "task_id":task, "worker_claim":claim, "sequence":sequence,"event":event,
+        })).unwrap();
+        assert_eq!(result["inserted"], true, "{result}");
+    };
+    if late {
+        append_fact(1, json!({"type":"round_start","roundNum":1}));
+        append_fact(2, json!({"type":"tool_start","roundNum":1,"toolName":"ask_human","query":witness.arguments}));
+        append_fact(3, json!({"type":"round_usage","roundNum":1,"tag":"R1","model":"fixture",
+            "tokensIn":90,"tokensOut":4,"usage":{"prompt_tokens":90,"completion_tokens":4,"estimated_cost_usd":0.001}}));
+        append_fact(4, json!({"type":"tool_effect","roundNum":1,"toolCallId":witness.tool_call_id,
+            "toolName":"ask_human","executionEffect":{"state":"entered","operationId":witness.operation_id}}));
+        append_fact(5, json!({"type":"human_guidance_request","roundNum":1,"toolCallId":witness.tool_call_id,
+            "guidanceId":witness.guidance_id,"question":witness.question,"responseType":"free_text","options":[]}));
+    }
     invoke(&backend, "turn.event.record", "retire-source", json!({
         "user_id":11,"attempt_id":attempt,"task_id":task,"worker_claim":claim,
         "event_type":"terminal_settlement","terminal":true,"status":"interrupted",
-        "projection":{"content":if rewind { draft } else { "" },
-            "toolRounds":[{"toolCallId":"retained","toolName":"read_file",
-                "toolContent":"saved","status":"completed"}],"usage":{"rounds":1,"inputTokens":90}},
+        "projection":projection,
         "settlement":{"outcome":"interrupted","cause":"server_restart",
-            "resumeOptions":[{"operation":operation,"anchor":{}}]},
+            "resumeOptions":[{"operation":operation,"anchor":anchor}]},
     })).unwrap();
     let tail = invoke(&backend, "turn.append_settled", "preserved-tail", json!({
         "user_id":11,"conversation_id":conversation,"command_id":"tail","turn_id":"tail",
@@ -576,13 +609,16 @@ fn verify_attended_sql_resume(operation: &str) {
         }).as_object().unwrap())
     }, Instant::now() + Duration::from_secs(10)).unwrap();
     let before = read(turn.as_str().unwrap());
-    let payload = json!({
+    let mut payload = json!({
         "user_id":11,"conversation_id":conversation,"turn_id":turn,"command_id":"browser-continue",
         "expected_conversation_revision":tail["conversationRevision"],
         "expected_projection_revision":before["projectionRevision"],"operation":operation,
         "dispatch_mode":"conversation_executor","dispatch_principal":principal,"config":config,
-        "resume_anchor":{},
+        "resume_anchor":anchor,
     });
+    if late {
+        payload["config"]["_humanGuidanceAnswer"] = json!({"response":" Keep my exact response "});
+    }
     let resume = |id| invoke(&backend, "turn.attempt.create", id, payload.clone());
     assert_eq!(resume("missing-checkpoint").unwrap_err().code, "database_conflict");
     let archive = format!("ckpt-{}", attempt.as_str().unwrap());
@@ -591,10 +627,12 @@ fn verify_attended_sql_resume(operation: &str) {
         "messages":[],"summary":"","trigger":"checkpoint","task_id":task,
     })).unwrap();
     assert_eq!(resume("pending-checkpoint").unwrap_err().code, "database_conflict");
+    let mut resume_witness = json!({"version":1,"turnId":turn,"toolRoundCount":if late {0} else {1}});
+    if late { resume_witness["pendingHumanGuidance"] = json!(witness); }
     invoke(&backend, "compaction_archive.update_summary", "archive-complete", json!({
         "user_id":11,"archive_id":archive,"archive_scope":"","summary":"","tokens_after":0,"msgs_after":1,
         "receipt":{"status":"completed","implementation":"suspended_working_context","trigger":"checkpoint",
-            "attemptId":attempt,"turnId":turn,"resumeWitness":{"version":1,"turnId":turn,"toolRoundCount":1}},
+            "attemptId":attempt,"turnId":turn,"resumeWitness":resume_witness},
         "post_messages":[{"role":"user","content":"Keep the original question"}],
     })).unwrap();
     let mut foreign = payload.clone();
@@ -620,6 +658,17 @@ fn verify_attended_sql_resume(operation: &str) {
         assert_eq!(accepted["turn"]["projection"]["rolledBack"][0]["content"], draft);
         assert_eq!(accepted["turn"]["projection"]["usage"]["inputTokens"], 90);
         assert_eq!(accepted["turn"]["projection"]["toolRounds"][0]["toolCallId"], "retained");
+    }
+    if late {
+        let round = &accepted["turn"]["projection"]["toolRounds"][0];
+        assert_eq!(round["toolCallId"], witness.tool_call_id);
+        assert_eq!(round["guidanceAnswerAttemptId"], accepted["attempt"]["attemptId"]);
+        assert_eq!(round["guidanceResponse"], " Keep my exact response ");
+        assert_eq!(accepted["turn"]["projection"]["usage"]["inputTokens"], 90);
+        let mut changed = payload.clone();
+        changed["config"]["_humanGuidanceAnswer"]["response"] = json!("different");
+        assert_eq!(invoke(&backend, "turn.attempt.create", "changed-guidance", changed)
+            .unwrap_err().code, "database_conflict");
     }
     assert_eq!(resume("replay").unwrap()["attempt"], accepted["attempt"]);
     let execution = backend.query(|session| {

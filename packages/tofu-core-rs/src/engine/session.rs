@@ -863,6 +863,27 @@ impl Loop<'_> {
                     let guidance_id = format!("hg_{}", effect.operation_id);
                     match tools.prepare_human_guidance(call, &guidance_id, cancel) {
                         Ok(Some(prompt)) => {
+                            if round == 1 && call.name == "ask_human"
+                                && prompt.response_type == "free_text"
+                                && self.config.resumed_accepted_model.is_none()
+                            {
+                                if let Some(assistant) = self.trace.messages.last().filter(|message| {
+                                    message.role == Role::Assistant
+                                        && matches!(message.tool_calls.as_slice(), [original] if original == call)
+                                }) {
+                                    let witness = tofu_contracts::pending_guidance::PendingGuidanceWitness {
+                                        guidance_id: guidance_id.clone(),
+                                        tool_call_id: call.id.clone(),
+                                        operation_id: effect.operation_id.clone(),
+                                        arguments: call.arguments.clone(),
+                                        assistant_content: assistant.content.clone(),
+                                        question: prompt.question.clone(),
+                                    };
+                                    if witness.is_valid() {
+                                        self.checkpoint_with_guidance(None, Some(witness));
+                                    }
+                                }
+                            }
                             self.emit("human_guidance_request", json!({
                                 "roundNum": round,
                                 "toolCallId": call.id,
@@ -1138,6 +1159,14 @@ impl Loop<'_> {
     }
 
     fn checkpoint(&mut self, abort_reason: Option<&str>) {
+        self.checkpoint_with_guidance(abort_reason, None);
+    }
+
+    fn checkpoint_with_guidance(
+        &mut self,
+        abort_reason: Option<&str>,
+        pending_guidance: Option<tofu_contracts::pending_guidance::PendingGuidanceWitness>,
+    ) {
         let input = CheckpointInput {
             turn_id: &self.config.turn_id,
             attempt_id: &self.config.attempt_id,
@@ -1148,7 +1177,19 @@ impl Loop<'_> {
             content: &self.trace.content,
             thinking: "",
         };
-        if let Ok(checkpoint) = build_checkpoint(&input, abort_reason) {
+        if let Ok(mut checkpoint) = build_checkpoint(&input, abort_reason) {
+            if let Some(witness) = pending_guidance {
+                if checkpoint["resumeWitness"]["toolRoundCount"] != 0 {
+                    return;
+                }
+                checkpoint["resumeWitness"][tofu_contracts::pending_guidance::PENDING_GUIDANCE_KEY] =
+                    json!(witness);
+                if serde_json::to_vec(&checkpoint).map_or(true, |bytes| {
+                    bytes.len() > super::checkpoint::MAX_CHECKPOINT_VIEW_BYTES
+                }) {
+                    return;
+                }
+            }
             // A checkpoint is recovery evidence, not the Turn's result: a
             // failed save keeps the previous one and the round continues.
             let _ = self.retry_transient(|store| store.save_checkpoint(&checkpoint));

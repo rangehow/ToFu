@@ -1147,6 +1147,15 @@ An identical command replays the durable acceptance. A stale revision, a
 changed answer or a mismatched question cannot wake the tool. The scoped
 form requires a running question.
 
+After a resident restart, an owner may answer an offered first-round
+free-text question by omitting `guidanceId` and supplying `humanResponse`.
+The retired Attempt must have a scoped checkpoint, exact pending question
+and confirmed usage for its only model round. The answer updates that
+original tool call and queues the successor in one storage transaction.
+The resident rechecks the evidence before replaying the original call and
+owner answer into the model context. It carries the source usage forward
+and preserves later Turns. Requests without that recovery evidence conflict.
+
 ### 2.16 Content-addressed Paper report start
 
 `POST /api/v4/paper/report/start` accepts either an ingest-minted

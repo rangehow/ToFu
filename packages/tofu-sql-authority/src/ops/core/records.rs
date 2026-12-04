@@ -649,6 +649,11 @@ pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         return crate::ops::desktop_pairing::replace(session, payload);
     }
     if payload.get("namespace").and_then(Value::as_str) == Some(tofu_contracts::desktop_pairing::RECORDS)
+        && payload.contains_key(tofu_contracts::desktop_pairing::DETACH)
+    {
+        return crate::ops::desktop_pairing::detach(session, payload);
+    }
+    if payload.get("namespace").and_then(Value::as_str) == Some(tofu_contracts::desktop_pairing::RECORDS)
         && payload.contains_key(tofu_contracts::desktop_pairing::REDEEM)
     {
         return crate::ops::desktop_pairing::redeem(session, payload);

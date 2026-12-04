@@ -337,7 +337,7 @@ impl NativeEnginePortsFactory {
                 if !specs.is_empty() { tools = Some(specs); }
             }
         }
-        if advertise_resource_query && self.router_project.get().and_then(|factory| factory(task)).is_some() {
+        if advertise_resource_tools && self.router_project.get().and_then(|factory| factory(task)).is_some() {
             let specs = tools.get_or_insert_with(Vec::new);
             specs.retain(|spec| spec["function"]["name"] != "router_project");
             specs.push(json!({"type": "function", "function": {

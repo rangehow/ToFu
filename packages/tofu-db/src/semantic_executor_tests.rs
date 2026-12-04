@@ -567,7 +567,7 @@
             "queue.enqueue",
             11,
             json!({
-                "conv_id":"native-wait-conversation","queue_id":"queued-goal","kind":"goal_continuation",
+                "conv_id":"native-wait-conversation","user_id":11,"queue_id":"queued-goal","kind":"goal_continuation",
                 "message":{"content":"Goal continuation"},"config":{},"created_at_ms":2_152,
             }),
             Some("enqueue-goal-before-device-wake"),

@@ -1048,6 +1048,8 @@ written, and editable, by many people.
   The pass accepts the established outbound policy and credential resolver
   through `GitHubOutbound`; the resident composition must bind that port and
   schedule startup/wake/retry passes before enabling actual delivery.
+  The Rust integration test uses TofuDB and a loopback GitHub mock and runs
+  with `cargo test --locked --offline --manifest-path packages/tofu-channels-router/Cargo.toml --features native-outbox --test github_sender`.
 - **Rate limits.** `retry-after`, else `x-ratelimit-remaining: 0` until
   `x-ratelimit-reset` (measured against the response's `Date`, so local clock
   skew cannot shorten the wait), else (`429` or a secondary-limit message) at

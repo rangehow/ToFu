@@ -39,6 +39,13 @@ timeout, write failure and ambiguous disconnect never replay the request.
 Each route is attempted once in that request's route plan; existing domain
 retry contracts remain outside this layer.
 
+The front host's curl-based HTTPS adapter passes request headers through a
+private file for both buffered and streaming requests. On Linux the file is
+anonymous and memory-backed. Curl receives a reference to that file, while
+the payload continues through standard input. The adapter disables curl's
+automatic user configuration load so local curl settings cannot enable
+credential-bearing traces or change redirect behavior.
+
 The Rust route specification owner is
 `tofu_core_lib::network_auth::route_specs`. It reads the Settings-owned
 `server_config.json`, takes a process environment snapshot and the registered

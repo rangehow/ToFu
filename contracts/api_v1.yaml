@@ -39206,6 +39206,214 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
         handler: get
+  /api/v4/resources/colab:
+    get:
+      operationId: resources_colab_list
+      tags: [capabilities]
+      summary: List the owner’s Colab runtimes and available specifications
+      description: Uses the owner’s Google authorization. Runtime connection URLs and credentials stay on the server.
+      parameters: []
+      responses:
+        '200':
+          description: List the owner’s Colab runtimes and available specifications
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [configured, connected]
+                    properties:
+                      configured: {type: boolean}
+                      connected: {type: boolean}
+                      reconnect: {type: boolean}
+                      runtimes:
+                        type: array
+                        items:
+                          type: object
+                          required: [name, runtimeSpec, version]
+                          properties:
+                            name: {type: string}
+                            version: {type: string}
+                            runtimeSpec:
+                              type: object
+                              required: [variant, accelerator, shape]
+                              properties:
+                                variant: {type: string}
+                                accelerator: {type: string}
+                                shape: {type: string}
+                      runtime_specs:
+                        type: array
+                        items:
+                          type: object
+                          required: [key, eligible]
+                          properties:
+                            eligible: {type: boolean}
+                            key:
+                              type: object
+                              required: [variant, accelerator, shape]
+                              properties:
+                                variant: {type: string}
+                                accelerator: {type: string}
+                                shape: {type: string}
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/colab
+        transport: http
+        responseContract: tofu.api/v4
+        summary: List the owner’s Colab runtimes and available specifications
+        tags: [capabilities]
+        scope: admin
+        requiredScopes: [admin]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/colab.rs
+        handler: serve
+    delete:
+      operationId: resources_colab_disconnect
+      tags: [capabilities]
+      summary: Remove the owner’s Colab authorization from Tofu
+      description: Clears the saved credential and any open authorization attempt for this Tofu owner.
+      parameters: []
+      responses:
+        '200':
+          description: Remove the owner’s Colab authorization from Tofu
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [connected]
+                    properties:
+                      connected: {type: boolean}
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/colab
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Remove the owner’s Colab authorization from Tofu
+        tags: [capabilities]
+        scope: admin
+        requiredScopes: [admin]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/colab.rs
+        handler: serve
+  /api/v4/resources/colab/oauth/authorize:
+    post:
+      operationId: resources_colab_authorize
+      tags: [capabilities]
+      summary: Begin Google authorization for Colab
+      description: Returns an authorization URL bound to the authenticated owner and a one-time PKCE verifier.
+      parameters: []
+      responses:
+        '200':
+          description: Begin Google authorization for Colab
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [authorization_url]
+                    properties:
+                      authorization_url: {type: string, format: uri}
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/colab/oauth/authorize
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Begin Google authorization for Colab
+        tags: [capabilities]
+        scope: admin
+        requiredScopes: [admin]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/colab.rs
+        handler: serve
+  /api/v4/resources/colab/oauth/callback:
+    get:
+      operationId: resources_colab_authorize_callback
+      tags: [capabilities]
+      summary: Return from Google authorization for Colab
+      description: Requires the same authenticated owner who began authorization.
+      parameters:
+      - name: state
+        in: query
+        required: true
+        schema: {type: string, pattern: '^[a-f0-9]{64}$'}
+      - name: code
+        in: query
+        description: One-time Google authorization code on a successful callback
+        schema: {type: string}
+      - name: error
+        in: query
+        description: Provider result when the user denies or interrupts consent
+        schema: {type: string}
+      responses:
+        '303':
+          description: Return from Google authorization for Colab
+          headers:
+            Location:
+              schema: {type: string}
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/colab/oauth/callback
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Return from Google authorization for Colab
+        tags: [capabilities]
+        scope: admin
+        requiredScopes: [admin]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/colab.rs
+        handler: serve
   /api/v4/resources/changes:
     post:
       operationId: resources_create_change

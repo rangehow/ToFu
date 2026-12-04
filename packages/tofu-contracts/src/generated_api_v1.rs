@@ -10826,6 +10826,70 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "confirm",
     },
     Operation {
+        method: "DELETE",
+        path: Some("/api/v4/resources/colab"),
+        rule: "/api/v4/resources/colab",
+        operation_id: Some("resources_colab_disconnect"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
+        handler: "serve",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/resources/colab"),
+        rule: "/api/v4/resources/colab",
+        operation_id: Some("resources_colab_list"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
+        handler: "serve",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/resources/colab/oauth/authorize"),
+        rule: "/api/v4/resources/colab/oauth/authorize",
+        operation_id: Some("resources_colab_authorize"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
+        handler: "serve",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/resources/colab/oauth/callback"),
+        rule: "/api/v4/resources/colab/oauth/callback",
+        operation_id: Some("resources_colab_authorize_callback"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
+        handler: "serve",
+    },
+    Operation {
         method: "GET",
         path: Some("/api/v4/router"),
         rule: "/api/v4/router",
@@ -41656,6 +41720,155 @@ pub struct ResourcesListResponseN200 {
 
 /// `503` JSON response of `GET /api/v4/resources`.
 pub type ResourcesListResponseN503 = Problem;
+
+/// `200` JSON response of `GET /api/v4/resources/colab`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesColabListResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ResourcesColabListResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesColabListResponseN200Data {
+    #[serde(rename = "configured")]
+    pub configured: bool,
+    #[serde(rename = "connected")]
+    pub connected: bool,
+    #[serde(rename = "reconnect", default, skip_serializing_if = "Option::is_none")]
+    pub reconnect: Option<bool>,
+    #[serde(rename = "runtimes", default, skip_serializing_if = "Option::is_none")]
+    pub runtimes: Option<Vec<ResourcesColabListResponseN200DataRuntimesItem>>,
+    #[serde(
+        rename = "runtime_specs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub runtime_specs: Option<Vec<ResourcesColabListResponseN200DataRuntimeSpecsItem>>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesColabListResponseN200DataRuntimesItem {
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "version")]
+    pub version: String,
+    #[serde(rename = "runtimeSpec")]
+    pub runtime_spec: ResourcesColabListResponseN200DataRuntimesItemRuntimeSpec,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesColabListResponseN200DataRuntimesItemRuntimeSpec {
+    #[serde(rename = "variant")]
+    pub variant: String,
+    #[serde(rename = "accelerator")]
+    pub accelerator: String,
+    #[serde(rename = "shape")]
+    pub shape: String,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesColabListResponseN200DataRuntimeSpecsItem {
+    #[serde(rename = "eligible")]
+    pub eligible: bool,
+    #[serde(rename = "key")]
+    pub key: ResourcesColabListResponseN200DataRuntimeSpecsItemKey,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesColabListResponseN200DataRuntimeSpecsItemKey {
+    #[serde(rename = "variant")]
+    pub variant: String,
+    #[serde(rename = "accelerator")]
+    pub accelerator: String,
+    #[serde(rename = "shape")]
+    pub shape: String,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `403` JSON response of `GET /api/v4/resources/colab`.
+pub type ResourcesColabListResponseN403 = Problem;
+
+/// `200` JSON response of `DELETE /api/v4/resources/colab`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesColabDisconnectResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ResourcesColabDisconnectResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesColabDisconnectResponseN200Data {
+    #[serde(rename = "connected")]
+    pub connected: bool,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `403` JSON response of `DELETE /api/v4/resources/colab`.
+pub type ResourcesColabDisconnectResponseN403 = Problem;
+
+/// `200` JSON response of `POST /api/v4/resources/colab/oauth/authorize`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesColabAuthorizeResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ResourcesColabAuthorizeResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesColabAuthorizeResponseN200Data {
+    #[serde(rename = "authorization_url")]
+    pub authorization_url: String,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `403` JSON response of `POST /api/v4/resources/colab/oauth/authorize`.
+pub type ResourcesColabAuthorizeResponseN403 = Problem;
+
+/// Path and query parameters of `GET /api/v4/resources/colab/oauth/callback`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourcesColabAuthorizeCallbackParams {
+    #[serde(rename = "state")]
+    pub state: String,
+    #[serde(rename = "code", default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(rename = "error", default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `403` JSON response of `GET /api/v4/resources/colab/oauth/callback`.
+pub type ResourcesColabAuthorizeCallbackResponseN403 = Problem;
 
 /// JSON request body of `POST /api/v4/resources/changes`.
 pub type ResourcesCreateChangeRequest = serde_json::Value;

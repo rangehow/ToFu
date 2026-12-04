@@ -460,7 +460,7 @@ pub(crate) async fn handle(
                     routes, method, path, request_id, principal, owner, &conv_id, &turn_id, parsed,
                 ).await);
             }
-            if matches!(parsed.get("operation").and_then(Value::as_str), Some("regenerate" | "continue" | "checkpoint_resume")) {
+            if matches!(parsed.get("operation").and_then(Value::as_str), Some("regenerate" | "continue" | "checkpoint_resume" | "answer_guidance")) {
                 let Some(principal) = principal else {
                     return Some(v4_unauthorized(method, path, request_id));
                 };

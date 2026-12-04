@@ -40,3 +40,6 @@ debug = 1
 
 [dev-dependencies]
 tofu-sql-authority = { path = "../tofu-sql-authority" }
+tofu-server = { path = "../tofu-server" }
+tofu-front-host = { path = "../tofu-front-rs/host" }
+tokio = { version = "1.54", features = ["net", "rt", "sync"] }

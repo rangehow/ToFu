@@ -84,6 +84,7 @@ impl SessionConnector for SqlConnector {
             reusable: false,
             worker_owner_scope: false,
             turn_event_owner_scope: false,
+            consultation_dispatch: false,
         };
         session.set_timeout(timeout)?;
         let _binding = cancellation
@@ -114,6 +115,9 @@ impl SessionConnector for SqlConnector {
         session.worker_owner_scope = health["ownerScopedWorkerClaims"] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
+        session.consultation_dispatch = self.backend == "sqlite"
+            && session.turn_event_owner_scope
+            && health["ownerScopedProjectConsultationDispatch"] == 1;
         Ok(Box::new(session))
     }
 }
@@ -125,6 +129,7 @@ struct SqlSession {
     reusable: bool,
     worker_owner_scope: bool,
     turn_event_owner_scope: bool,
+    consultation_dispatch: bool,
 }
 
 fn refusal(code: &str, message: &'static str) -> WireResponse {
@@ -351,11 +356,19 @@ impl SessionTransport for SqlSession {
                 payload: Vec::new(),
                 payload_value: Some({
                     let mut value = response["result"].clone();
-                    // The SQL authority can stage these consultations. Public
-                    // admission also needs a verified resident worker path.
+                    // The existing schema marker only describes durable
+                    // staging. Advertise dispatch after the authenticated
+                    // SQLite handshake also verifies the resident path.
                     if operation == "system.schema_version" {
                         if let Some(schema) = value.as_object_mut() {
-                            schema.remove("projectConsultationDispatch");
+                            schema.remove("projectConsultationOwnerOnly");
+                            if self.consultation_dispatch
+                                && schema.get("projectConsultationDispatch") == Some(&json!(1))
+                            {
+                                schema.insert("projectConsultationOwnerOnly".into(), Value::Bool(true));
+                            } else {
+                                schema.remove("projectConsultationDispatch");
+                            }
                         }
                     }
                     if operation == "credential.validate"
@@ -423,6 +436,70 @@ impl SessionTransport for SqlSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_marker_alone_does_not_enable_sql_consultation_dispatch() {
+        use std::{net::TcpListener, thread};
+
+        for (backend, advertise, events) in [
+            ("sqlite", false, 1),
+            ("sqlite", true, 0),
+            ("postgres", true, 1),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let responder = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut health = json!({
+                    "backend":backend,"protocol":protocol(),"ownerScopedWorkerClaims":1,
+                    "ownerScopedTurnEvents":events,
+                });
+                if advertise {
+                    health["ownerScopedProjectConsultationDispatch"] = json!(1);
+                }
+                for (operation, result) in [
+                    ("system.health", health),
+                    (
+                        "system.schema_version",
+                        json!({"version":43,"projectConsultationDispatch":1}),
+                    ),
+                ] {
+                    let request = read_frame(&mut stream).unwrap();
+                    assert_eq!(request["auth"], "test-sidecar-token");
+                    assert_eq!(request["operation"], operation);
+                    let response = json!({
+                        "protocol":protocol(),"request_id":request["request_id"],"ok":true,"result":result,
+                        "keep_alive":{},
+                    }).to_string();
+                    stream
+                        .write_all(&(response.len() as u32).to_be_bytes())
+                        .unwrap();
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+            });
+            let connector = SqlConnector {
+                host: "127.0.0.1".to_owned(),
+                port,
+                token: Arc::from("test-sidecar-token"),
+                owner: 7,
+                backend,
+            };
+            let mut session = connector.open(Duration::from_secs(10), None).unwrap();
+            let response = session
+                .request(
+                    "system.schema_version",
+                    &Map::new(),
+                    None,
+                    unix_ms_after(Duration::from_secs(10)),
+                )
+                .unwrap();
+            assert_eq!(response.payload_value, Some(json!({"version":43})));
+            responder.join().unwrap();
+        }
+    }
 
     #[test]
     fn older_sql_sidecars_do_not_receive_owner_dependent_claims() {

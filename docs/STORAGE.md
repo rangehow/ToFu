@@ -3213,5 +3213,12 @@ event, including preceding progress events, to the same task journal. An
 owner-only connection refuses tenant-labeled jobs at event publication.
 The Sidecar persists one command receipt per scoped event request, including
 nonterminal batches. A failed entry rolls back the batch's Turn revision and
-journal changes together. Public SQL project consultation dispatch still
-requires a verified resident model run and usage settlement.
+journal changes together.
+
+Public consultation dispatch also requires
+`ownerScopedProjectConsultationDispatch: 1` in the authenticated SQLite
+health response. With all three capabilities, the typed SQL client forwards
+the schema's consultation marker and identifies its owner-only scope.
+Without that handshake the schema's staging marker cannot enable public
+dispatch. The public path through the resident model run and usage
+settlement is covered in the project coordination integration test.

@@ -593,6 +593,52 @@ pub struct TextRoleFlow {
     pub start_event: Value,
 }
 
+impl TextRoleFlow {
+    /// Assemble the ordinary fresh child invocation from the exact graph input.
+    pub fn messages(&self) -> Vec<Value> {
+        use tofu_tasks_core::runtime_and_workspace::{
+            build_child_objective_content, build_child_worker_policy_text,
+        };
+
+        let roles = tofu_swarm::registry::agent_roles("");
+        let role = self.node["role"].as_str().unwrap_or("general");
+        let suffix = roles
+            .get(role)
+            .or_else(|| roles.get("general"))
+            .and_then(|role| role["system_prompt_suffix"].as_str())
+            .unwrap_or_default();
+        vec![
+            json!({"role":"system","content":build_child_worker_policy_text(suffix, "")}),
+            json!({"role":"user","content":build_child_objective_content(
+                &self.objective, &self.input_context, "",
+            )}),
+        ]
+    }
+}
+
+/// Build the bounded role trace with a stable timestamp for cursor replay.
+#[allow(clippy::too_many_arguments)]
+pub fn text_role_trace(
+    node: &Value,
+    brief: &str,
+    input_context: &str,
+    output: &str,
+    status: &str,
+    error: &str,
+    elapsed: f64,
+    finished_ms: i64,
+) -> Value {
+    use crate::events::{build_trace_entry, TRACE_ERROR_CHARS, TRACE_INPUT_CHARS, TRACE_OUTPUT_CHARS};
+    let timestamp = chrono::DateTime::from_timestamp_millis(finished_ms)
+        .map(|time| time.format("%Y-%m-%dT%H:%M:%S").to_string())
+        .unwrap_or_default();
+    build_trace_entry(
+        0, node, 0, brief, input_context, output, status, error, elapsed, "assistant", "fresh",
+        &json!(0), &json!(0), &json!([]), false, "", TRACE_INPUT_CHARS, TRACE_OUTPUT_CHARS,
+        TRACE_ERROR_CHARS, Some(&timestamp),
+    )
+}
+
 pub fn plan_text_role_flow(
     definition: &Value,
     input: &str,

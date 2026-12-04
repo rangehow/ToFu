@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 use crate::routes::tasks::wake_task_stream;
 use crate::routes::{now_millis, ApiStoragePort, RouteStorageError};
 
-pub(super) struct TaskJournal {
+pub(crate) struct TaskJournal {
     store: Arc<dyn ApiStoragePort>,
     task_id: String,
     user_id: i64,
@@ -39,7 +39,11 @@ impl TaskJournal {
         }
     }
 
-    pub(super) fn checkpoint_receipt(&self) -> Value {
+    pub(crate) fn set_metadata(&mut self, key: &str, value: Value) {
+        self.record["metadata"][key] = value;
+    }
+
+    pub(crate) fn checkpoint_receipt(&self) -> Value {
         json!({"record": self.record, "version": self.version})
     }
 

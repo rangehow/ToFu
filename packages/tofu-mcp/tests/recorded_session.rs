@@ -1,9 +1,4 @@
-//! Differential against the Python bridge on a recorded MCP session: the Rust
-//! client, over real rmcp stdio, connects to
-//! `tests/fixtures/mcp_sessions/replay_server.py` and must reproduce every
-//! outcome and catalog row the Python bridge recorded in
-//! `tests/fixtures/hope_like.golden.json` (`scripts/gen_session_golden.py`).
-//! Needs `python3` (or `REPLAY_PYTHON`) for the replay server only.
+//! Golden MCP wire outcomes verified through the real Rust stdio client.
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -24,7 +19,7 @@ impl Hooks for PolicyHooks {
 }
 
 #[tokio::test]
-async fn rust_client_reproduces_the_python_bridge_on_the_recorded_session() {
+async fn rust_client_replays_the_recorded_session() {
     let golden: Value = serde_json::from_str(
         &std::fs::read_to_string(
             repo().join("packages/tofu-mcp/tests/fixtures/hope_like.golden.json"),
@@ -35,16 +30,7 @@ async fn rust_client_reproduces_the_python_bridge_on_the_recorded_session() {
     let scratch = tempfile::tempdir().unwrap();
     let sessions = repo().join("tests/fixtures/mcp_sessions");
     let shim = scratch.path().join("hope-mcp");
-    std::fs::write(
-        &shim,
-        format!(
-            "#!/bin/sh\nexec \"${{REPLAY_PYTHON:-python3}}\" {} {} '' {}\n",
-            sessions.join("replay_server.py").display(),
-            sessions.join("hope_like.json").display(),
-            scratch.path().join("state").display()
-        ),
-    )
-    .unwrap();
+    std::fs::write(&shim, "#!/bin/sh\nexec node \"$@\"\n").unwrap();
     std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 
     let mut process_env: tofu_mcp::stdio_env::Env = std::env::vars().collect();
@@ -70,7 +56,15 @@ async fn rust_client_reproduces_the_python_bridge_on_the_recorded_session() {
     });
     let bridge = Bridge::new(Some(1), connector, Arc::new(PolicyHooks));
     bridge
-        .connect_server("hope", json!({"command": shim.to_string_lossy()}))
+        .connect_server("hope", json!({
+            "command": shim,
+            "args": [
+                sessions.join("replay_server.mjs").to_string_lossy(),
+                sessions.join("hope_like.json").to_string_lossy(),
+                "",
+                scratch.path().join("state").to_string_lossy()
+            ],
+        }))
         .await
         .unwrap();
 

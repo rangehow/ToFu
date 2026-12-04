@@ -1015,18 +1015,6 @@ fn repo() -> PathBuf {
 fn replay_bridge(dir: &std::path::Path, handshake: Duration) -> (Bridge, Value) {
     use tofu_mcp::rmcp_session::{OwnedEnvContext, RmcpConnector};
     let sessions = repo().join("tests/fixtures/mcp_sessions");
-    let shim = dir.join("replay");
-    std::fs::write(
-        &shim,
-        format!(
-            "#!/bin/sh\nexec \"${{REPLAY_PYTHON:-python3}}\" {} {}\n",
-            sessions.join("replay_server.py").display(),
-            sessions.join("lifecycle_like.json").display()
-        ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
     let base = dir.join("runtime");
     let context = Arc::new(move || {
         struct NoVault;
@@ -1053,7 +1041,10 @@ fn replay_bridge(dir: &std::path::Path, handshake: Duration) -> (Bridge, Value) 
     let hooks = Arc::new(RecordingHooks::default());
     (
         Bridge::new(None, connector, hooks),
-        json!({"command": shim.to_string_lossy()}),
+        json!({
+            "command": "node",
+            "args": [sessions.join("replay_server.mjs"), sessions.join("lifecycle_like.json")]
+        }),
     )
 }
 

@@ -10,7 +10,7 @@ use tofu_contracts::research_discovery_birth::{
     self as birth, BirthRequest, HARVEST_JOB, INDEX, PLAN,
 };
 
-fn papers(
+pub(super) fn papers(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     request: &BirthRequest,
@@ -55,7 +55,7 @@ fn papers(
     Ok(Value::Array(rows))
 }
 
-fn put(
+pub(super) fn put(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     namespace: &str,

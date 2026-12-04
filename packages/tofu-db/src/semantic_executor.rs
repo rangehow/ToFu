@@ -4230,6 +4230,32 @@ fn compile_record(
             )
         }
         "record.put" if payload.get("expected_version").and_then(Value::as_str)
+            == Some(tofu_contracts::research_survey_map::PROTOCOL) =>
+        {
+            let logical_key = required_text(&payload, "key", 512)?;
+            let task = tofu_contracts::research_review_dispatch::scoped_task(owner_user_id, logical_key)
+                .filter(|task| task.starts_with("research-"))
+                .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
+            if namespace != tofu_contracts::research_discovery::RUNS
+                || payload.get("user_id").is_some_and(|user| user.as_u64() != Some(owner_user_id))
+            {
+                return Err(SemanticExecutionError::AuthorityScopeMismatch);
+            }
+            let command = serde_json::from_value(
+                payload.get("research_survey_map").cloned().ok_or(SemanticExecutionError::InvalidPayload)?,
+            )
+                .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            let claim = crate::worker_job::PublicationClaim::parse(payload.get("worker_claim"))
+                .map_err(map_storage_error)?
+                .ok_or(SemanticExecutionError::InvalidPayload)?;
+            (
+                vec![TransactionIrStep::ResearchSurveyMap {
+                    task: task.to_owned(), claim, command, updated_at_ms: now_unix_ms, slot: 0,
+                }],
+                TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
+            )
+        }
+        "record.put" if payload.get("expected_version").and_then(Value::as_str)
             == Some(tofu_contracts::research_review_dispatch::protocol()) =>
         {
             use tofu_contracts::research_review_dispatch::{scoped_task, DispatchCommand};

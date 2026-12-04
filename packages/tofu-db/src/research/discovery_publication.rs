@@ -83,7 +83,7 @@ fn check_exited(claim: &Value) -> io::Result<()> {
     Ok(())
 }
 
-fn read_journal(
+pub(super) fn read_journal(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     key_prefix: &str,

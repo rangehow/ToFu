@@ -108,20 +108,61 @@ impl DesktopCommands {
         let binding = CommandBinding::new(owner, tenant, node_id, credential);
         let nonce = random_hex(16).ok()?;
         let id = format!("codex-login:{nonce}");
-        let deadline = Instant::now() + CODEX_LOGIN_DEADLINE;
-        self.engine
-            .enqueue_command(NewCommand {
+        self.run_command(
+            NewCommand {
                 cmd_type: "codex_login_read".to_owned(),
                 params: json!({"account_id":account}),
                 target_agent_id: Some(binding.agent_key),
                 user_id: binding.owner_scope,
-                cmd_id: id.clone(),
+                cmd_id: id,
                 ttl: Some(CODEX_LOGIN_DEADLINE.as_secs_f64()),
                 stream_limits: None,
                 fire_and_forget: false,
                 now: now_seconds(),
-            })
-            .ok()?;
+            },
+            CODEX_LOGIN_DEADLINE,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    pub(in crate::routes) async fn workspace_command(
+        &self,
+        link: &super::super::desktop_workspace::Link,
+        command: &'static str,
+        id: String,
+        params: Value,
+    ) -> Option<Value> {
+        let binding = CommandBinding::new(link.owner, &link.tenant, &link.node, &link.credential);
+        let feature = tofu_resource_fabric::native_workspace::FEATURE;
+        if !self.engine.agent_snapshot(&binding.agent_key)["protocol_features"][feature]
+            .as_u64()
+            .is_some_and(|version| version >= 1)
+        {
+            return None;
+        }
+        let ttl = Duration::from_secs_f64(tofu_desktop::config::command_ttl_s());
+        self.run_command(
+            NewCommand {
+                cmd_type: command.into(),
+                params,
+                target_agent_id: Some(binding.agent_key),
+                user_id: binding.owner_scope,
+                cmd_id: id,
+                ttl: None,
+                stream_limits: None,
+                fire_and_forget: false,
+                now: now_seconds(),
+            },
+            ttl,
+        )
+        .await
+    }
+
+    async fn run_command(&self, command: NewCommand, ttl: Duration) -> Option<Value> {
+        let deadline = Instant::now() + ttl;
+        let id = command.cmd_id.clone();
+        self.engine.enqueue_command(command).ok()?;
         let pending = PendingCommand {
             engine: &self.engine,
             id,

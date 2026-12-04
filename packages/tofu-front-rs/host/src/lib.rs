@@ -497,6 +497,16 @@ impl FrontHost {
             }
         }
         if let Some(routes) = &self.native_routes {
+            #[cfg(unix)]
+            if let Some(id) = request.uri().path()
+                .strip_prefix(tofu_resource_fabric::native_workspace::STREAM_PREFIX)
+                .map(str::to_owned)
+            {
+                let response = routes::desktop_workspace::stream(
+                    routes, request, &id, principal.as_ref(),
+                ).await;
+                return Ok(with_request_id(response, &request_id));
+            }
             // True streaming video upload: stream chunks straight from `Incoming`
             // directly to disk with bounded memory — NEVER buffered via `collect_bounded_body`.
             if routes::video_upload::is_video_upload_path(request.method(), request.uri().path()) {
@@ -1667,3 +1677,4 @@ mod tests {
 
 /// The Research review job kind advertised by the resident execution owner.
 pub use tofu_contracts::research_review_dispatch::JOB_KIND as RESEARCH_REVIEW_JOB_KIND;
+pub use tofu_contracts::research_survey_map::JOB_KIND as RESEARCH_SURVEY_MAP_JOB_KIND;

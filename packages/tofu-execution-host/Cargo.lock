@@ -1311,6 +1311,7 @@ dependencies = [
  "tofu-contracts",
  "tofu-db",
  "tofu-orchestration",
+ "tofu-paper",
  "tofu-project",
  "tofu-research",
  "tofu-resource-fabric",
@@ -1377,6 +1378,22 @@ dependencies = [
  "sha2",
  "tofu-swarm",
  "tofu-tasks-core",
+]
+
+[[package]]
+name = "tofu-paper"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "unicode-general-category",
+ "unicode-normalization",
+ "url",
 ]
 
 [[package]]

@@ -46,6 +46,8 @@ pub mod daily_report;
 pub mod database_panel;
 pub(crate) mod deflate;
 pub mod devices;
+#[cfg(unix)]
+pub(crate) mod desktop_workspace;
 pub mod dispatch;
 pub mod execution;
 pub(crate) mod fernet;
@@ -288,6 +290,8 @@ pub struct NativeRoutes {
     last_desktop_poll_ms: AtomicU64,
     desktop_pairing_attempts: devices::pairing_redeem::Attempts,
     resource_presence: devices::ResourcePresence,
+    #[cfg(unix)]
+    pub(crate) workspace_bridge: desktop_workspace::WorkspaceBridge,
     desktop_commands: Arc<devices::DesktopCommands>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
@@ -396,6 +400,8 @@ impl NativeRoutes {
             last_desktop_poll_ms: AtomicU64::new(0),
             resource_presence: devices::ResourcePresence::default(),
             desktop_pairing_attempts: devices::pairing_redeem::Attempts::default(),
+            #[cfg(unix)]
+            workspace_bridge: Default::default(),
             desktop_commands: Arc::new(devices::DesktopCommands::default()),
             colab_transport: None,
             resource_endpoint_probe: None,

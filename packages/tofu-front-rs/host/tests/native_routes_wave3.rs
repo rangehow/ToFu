@@ -2278,10 +2278,10 @@ async fn automations_all_nine_read_endpoints_and_scope_enforcement() {
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
-// ── Test 6: Orchestrations (Strong ETag, If-Match, Raw Error Envelopes, Fallthrough)
+// ── Test 6: Orchestrations (Strong ETag, If-Match, Raw Error Envelopes, Paused Runs)
 
 #[tokio::test]
-async fn orchestrations_defs_tasks_strong_etag_if_match_and_fallthrough() {
+async fn orchestrations_defs_tasks_strong_etag_if_match_and_paused_reads() {
     let store = Wave3MockStore::new();
     store.orch_defs.lock().unwrap().insert(
         (1, String::new(), "orch1".to_owned()),
@@ -2457,7 +2457,7 @@ async fn orchestrations_defs_tasks_strong_etag_if_match_and_fallthrough() {
     assert_eq!(del_done.json()["data"]["mutation"]["reason"], "accepted");
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Paused run dynamically falls through to Python (`expire_wait`).
+    // A paused run with no expiry evidence remains paused in native detail.
     let paused = send_req(
         server.addr,
         "GET",
@@ -2467,10 +2467,11 @@ async fn orchestrations_defs_tasks_strong_etag_if_match_and_fallthrough() {
     )
     .await;
     assert_eq!(paused.status, 200);
-    assert_eq!(
-        paused.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    let paused_run = paused.json()["data"]["run"].clone();
+    assert_eq!(paused_run["id"], "run_paused");
+    assert_eq!(paused_run["status"], "paused");
+    assert_eq!(paused_run["terminal"], false);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 7: Router State, Instructions CRUD, Watchdog, Portfolio, Delegation

@@ -129,6 +129,23 @@ Every node manifest separates five layers across seven resource dimensions
 5. **Authorization**: stays external (Home ceilings, grants, exports) and is
    never trusted from node self-reports.
 
+### Registered SSH storage and native reachability
+
+Refreshing an SSH node collects OS, compute and toolchain facts and checks
+its registered workspace directories in the same pinned SSH session.
+Storage evidence reports the roots that answered and filesystem capacity
+when they share one reported filesystem. Disk measurements are observational.
+The SSH probe stores one latest observation per owner and node. Its digest
+binds the observation to the registered connection and roots. Discovery
+refreshes leave the reviewed configuration revision available for approval.
+The loopback SSH fixture recorded 1,109 JSON bytes for one observation.
+
+Native network discovery requests HTTP status for each configured endpoint
+through the node’s existing route authority. Declarations referring to the
+same URL reuse its result for that refresh. Probe bodies and transport error
+text stay outside the manifest. Fetching page contents was rejected because
+directed reachability requires only status, latency, and the observed route.
+
 ### Secret redaction guard
 
 Manifests and deltas strictly forbid secret material (keys such as `api_key`,
@@ -337,8 +354,9 @@ requirements, model service, dependency service, and an observed network
 target using the owner’s inventory and existing placement authorities. The
 response is compact and contains the selected resource and transport IDs.
 Runtime requirements need fresh toolchain evidence before ranking. Network
-placement starts from the selected execution or storage node, with Home as
-the default. The query never starts probes or launches work.
+placement uses fresh, credential-bound observations from paired nodes and
+starts from the selected execution or storage node, with Home as the default.
+The query never starts probes or launches work.
 
 Sending every observed node, capability, and relationship to the model was
 rejected in favor of returning the requested plan from a single tool call.
@@ -372,7 +390,7 @@ no durable writes. External-service registration starts with unknown
 health and no invocation grant. An SSH workspace starts read-only unless
 the owner explicitly approves write access to its registered root.
 
-### Registering a Home workspace in chat
+### Registering a workspace in chat
 
 Specify the workspace name and its existing Home directory in the
 conversation. `register_workspace` returns a review with the directory and
@@ -380,6 +398,13 @@ the requested access. Approval checks the canonical directory and saves its
 resource, root grant, and primary logical binding together. The default is
 read-only. An explicit write request appears in the review. The Home server’s
 own storage is excluded.
+
+For a paired node, the same change can name one of that node’s advertised
+workspace shares. `resource_query` with `shared_roots_on` returns the
+share and filesystem identities from its current credential-bound manifest.
+The registration review displays the node and directory. Confirmation checks
+the share’s ID, exact path, filesystem and access against the current manifest
+and Home policy.
 
 An automatically registered current directory was rejected because a
 conversation may use an unintended working directory. The saved logical ID
@@ -519,7 +544,7 @@ side contains newer work, the copies remain available and the receipt
 reports the conflict. Existing conversation project paths that name an
 absolute filesystem folder continue to refer to that folder. Linux Home can
 move a mounted workspace or stream the same files between owner-registered
-SSH roots, with Home relaying the stream for an SSH-to-SSH move. Place the
+SSH roots and paired POSIX nodes. Home relays cross-node streams. Place the
 target beneath a directory that permits atomic sibling publication.
 
 An SSH workspace uses its registered account and exact pinned host key.
@@ -529,8 +554,20 @@ that account’s PATH for
 `workspace-transport-v1`. SSH discovery remains available without the binary.
 The source and destination use descriptor-relative I/O and verify the same
 content version on both ends. Only the data stream traverses Home. The
-approved move retains the SSH access ID and a digest of its settings. Native
-client bridge transfers require their own transport.
+approved move retains the SSH access ID and a digest of its settings. A paired POSIX node can use its locally declared share once the owner adds
+the advertised resource ID and exact path through the workspace review and
+grants access.
+The node must advertise `workspace_transfer`. The Home device policy and
+the node’s own write switch must both allow a target write. The Home sends
+the request through the existing authenticated desktop command queue. The
+paired credential and one-time transfer ID bind a separate binary stream
+to the active move. Registration and verification results contain only
+content stamps. The native route can reuse the original copy procedure
+after an interrupted transfer.
+
+Putting files in desktop poll results was rejected because the poll has
+bounded JSON messages. The native path reuses the descriptor-based tree
+format and atomic installation used by mounted and SSH workspaces.
 
 Writing the destination tree in place was rejected because interruption could
 make a partially populated tree available under a switched binding. The
@@ -644,8 +681,9 @@ The HTTP tests exercise scoped projections and version conflicts plus a bound
 node's manifest, stale delta, and a different credential's poll. The
 `workspace_ssh` integration test uses a loopback SSH server with an ephemeral
 key and verifies Home↔SSH and SSH↔SSH copy, replay, and target preservation.
-Native bridge command delivery and authentic Google Colab execution are
-separate runtime exercises. The
+The native route fixture launches a real paired POSIX client and moves a
+3 MiB file in both directions, including a rollback. Authentic Google Colab
+execution is a separate runtime exercise. The
 workspace migration fixture copies binary files on disk and tests lost-reply
 recovery, conflicting rollback, and a successful rollback.
 

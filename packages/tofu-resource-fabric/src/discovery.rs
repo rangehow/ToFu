@@ -40,6 +40,8 @@ pub struct ProtocolFeatures {
     pub service_export: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_receipt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_transfer: Option<u32>,
 }
 
 impl ProtocolFeatures {
@@ -51,6 +53,7 @@ impl ProtocolFeatures {
             "workspace_binding" => self.workspace_binding.is_some_and(|v| v >= 1),
             "service_export" => self.service_export.is_some_and(|v| v >= 1),
             "execution_receipt" => self.execution_receipt.is_some_and(|v| v >= 1),
+            "workspace_transfer" => self.workspace_transfer.is_some_and(|v| v >= 1),
             _ => false,
         }
     }
@@ -63,6 +66,7 @@ impl ProtocolFeatures {
             workspace_binding: Some(1),
             service_export: Some(1),
             execution_receipt: Some(1),
+            workspace_transfer: None,
         }
     }
 }

@@ -13,6 +13,7 @@ use super::{TransportError, WorkspaceTransport, WriteResult};
 use crate::access::{AccessKind, SshAccess};
 use crate::error::{codes, FabricError, Result};
 use crate::ids::{NodeId, ResourceId};
+use crate::inventory::{resource_id_for, RootProjection, SshHostProjection};
 use crate::path::RootPath;
 use crate::versioning::{FileVersion, VersionAuthority};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -96,6 +97,20 @@ for tool in python3 python uv node npm git cargo rustc java docker nvidia-smi; d
   if command -v "$tool" >/dev/null 2>&1; then
     printf "tool=%s\n" "$tool"
   fi
+done
+index=0
+for encoded in "$@"; do
+  root=$(printf %s "$encoded" | base64 -d) || exit 90
+  if [ -d "$root" ]; then
+    device=$(stat -c %d -- "$root" 2>/dev/null || stat -f %d -- "$root" 2>/dev/null || true)
+    [ -n "$device" ] || device=unknown
+    capacity=$(df -Pk -- "$root" 2>/dev/null | {
+      read -r header
+      read -r origin total used free remainder && printf "%s %s" "$total" "$free"
+    })
+    printf "storage=%s %s %s\n" "$index" "$device" "$capacity"
+  fi
+  index=$((index+1))
 done"#;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -128,6 +143,9 @@ pub enum RemoteOp {
         command: String,
     },
     Discover {},
+    DiscoverStorage {
+        roots: Vec<String>,
+    },
 }
 
 impl RemoteOp {
@@ -184,6 +202,14 @@ impl RemoteOp {
                 None,
             ),
             Self::Discover {} => (DISCOVER_SCRIPT.to_string(), Vec::new(), None),
+            Self::DiscoverStorage { roots } => (
+                DISCOVER_SCRIPT.to_string(),
+                roots
+                    .iter()
+                    .map(|root| BASE64.encode(root.as_bytes()))
+                    .collect(),
+                None,
+            ),
         }
     }
 }
@@ -260,6 +286,21 @@ pub fn discover_host(
     node_id: NodeId,
     name: &str,
 ) -> std::result::Result<crate::discovery::NodeManifest, TransportError> {
+    discover_registered(access, node_id, name, &[])
+}
+
+pub fn discover_configured_host(
+    host: SshHostProjection,
+) -> std::result::Result<crate::NodeManifest, TransportError> {
+    discover_registered(host.ssh, host.node_id, &host.name, &host.roots)
+}
+
+fn discover_registered(
+    access: SshAccess,
+    node_id: NodeId,
+    name: &str,
+    roots: &[RootProjection],
+) -> std::result::Result<crate::NodeManifest, TransportError> {
     let required_root = RootPath::parse("/").expect("valid discovery root");
     let discovery_id = ResourceId::parse("ssh.discovery").expect("valid discovery resource ID");
     let transport = SshTransport::new(access, required_root, node_id, discovery_id, "discovery")
@@ -271,10 +312,11 @@ pub fn discover_host(
         .map_err(|_| TransportError::Refused {
             detail: "System time unavailable".into(),
         })?;
-    transport.discover(
+    transport.discover_with_roots(
         name,
         time.as_secs_f64(),
         crate::discovery::MANIFEST_TTL_SECONDS,
+        roots,
     )
 }
 
@@ -835,14 +877,101 @@ impl SshTransport {
         collected_at: f64,
         ttl_seconds: f64,
     ) -> std::result::Result<crate::discovery::NodeManifest, TransportError> {
-        let (code, stdout, stderr) = self.run(&RemoteOp::Discover {}, None)?;
+        self.discover_with_roots(name, collected_at, ttl_seconds, &[])
+    }
+
+    fn discover_with_roots(
+        &self,
+        name: &str,
+        collected_at: f64,
+        ttl_seconds: f64,
+        roots: &[RootProjection],
+    ) -> std::result::Result<crate::NodeManifest, TransportError> {
+        let refused = |error: FabricError| TransportError::Refused {
+            detail: error.message,
+        };
+        let operation = if roots.is_empty() {
+            RemoteOp::Discover {}
+        } else {
+            let roots = roots
+                .iter()
+                .map(|root| {
+                    let path = RootPath::parse(&root.path)?;
+                    checked_path(&self.root, &path.path)?;
+                    Ok(path.path)
+                })
+                .collect::<Result<_>>()
+                .map_err(refused)?;
+            RemoteOp::DiscoverStorage { roots }
+        };
+        let (code, stdout, stderr) = self.run(&operation, None)?;
         map_exit(code, &stderr, false)?;
         let text = String::from_utf8_lossy(&stdout);
-        parse_discovery_output(self.node_id.clone(), name, &text, collected_at, ttl_seconds)
-            .map_err(|error| TransportError::Refused {
-                detail: error.message,
-            })
+        let mut manifest =
+            parse_discovery_output(self.node_id.clone(), name, &text, collected_at, ttl_seconds)
+                .map_err(refused)?;
+        if !roots.is_empty() {
+            manifest.storage =
+                Some(observed_storage(&self.node_id, roots, &text).map_err(refused)?);
+            manifest.validate().map_err(refused)?;
+        }
+        Ok(manifest)
     }
+}
+
+fn observed_storage(
+    node: &NodeId,
+    roots: &[RootProjection],
+    output: &str,
+) -> Result<crate::discovery::StorageFacts> {
+    use crate::discovery::{DiscoveredRoot, RootAccess, StorageFacts};
+    let mut storage = StorageFacts::default();
+    let mut capacities = std::collections::BTreeMap::new();
+    for line in output
+        .lines()
+        .filter_map(|line| line.strip_prefix("storage="))
+    {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(index) = fields.next().and_then(|index| index.parse::<usize>().ok()) else {
+            continue;
+        };
+        let Some(root) = roots.get(index) else {
+            continue;
+        };
+        let id = resource_id_for(node, &root.name, root.resource_id.as_ref())?;
+        if storage.roots.iter().any(|found| found.id == id) {
+            continue;
+        }
+        let device = fields.next().and_then(|device| device.parse::<u64>().ok());
+        let filesystem_id = root.filesystem_id.clone().unwrap_or_else(|| match device {
+            Some(device) => format!("{node}:dev-{device}"),
+            None => format!("{node}:{id}"),
+        });
+        let total = fields.next().and_then(|value| value.parse::<u64>().ok());
+        let free = fields.next().and_then(|value| value.parse::<u64>().ok());
+        capacities.insert(filesystem_id.clone(), total.zip(free));
+        storage.roots.push(DiscoveredRoot {
+            id,
+            name: Some(root.name.clone()),
+            path: root.path.clone(),
+            filesystem_id,
+            access: if root.read_only {
+                RootAccess::ReadOnly
+            } else {
+                RootAccess::ReadWrite
+            },
+            git_workspace: false,
+            project_types: Vec::new(),
+        });
+    }
+    if capacities.len() == 1 {
+        if let Some((total, free)) = capacities.into_values().next().flatten() {
+            const KIB_PER_GIB: f64 = (1024 * 1024) as f64;
+            storage.disk_total_gib = Some(total as f64 / KIB_PER_GIB);
+            storage.disk_free_gib = Some(free as f64 / KIB_PER_GIB);
+        }
+    }
+    Ok(storage)
 }
 
 #[cfg(test)]

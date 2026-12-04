@@ -96,6 +96,7 @@ const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_una
 mod orchestration_text_role;
 mod research_review;
 mod research_harvest;
+mod research_survey_map;
 #[path = "serve/project_consultation.rs"]
 mod project_consultation;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
@@ -2236,6 +2237,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         research_harvest::execute(ctx, &job, task_id, &claim);
         return;
     }
+    if job["taskKind"] == tofu_contracts::research_survey_map::JOB_KIND {
+        research_survey_map::execute(ctx, &job, task_id, &claim);
+        return;
+    }
     if job["taskKind"] == tofu_contracts::research_review_dispatch::JOB_KIND {
         research_review::execute(ctx, &job, task_id, &claim);
         return;
@@ -3333,6 +3338,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     if research_harvest_available {
         kinds.push(tofu_contracts::research_review_dispatch::JOB_KIND);
         kinds.push(tofu_contracts::research_discovery_birth::HARVEST_JOB);
+        kinds.push(tofu_contracts::research_survey_map::JOB_KIND);
     }
     if can_execute_roles { kinds.push(orchestration_text_role::KIND); }
     if can_execute_chains {

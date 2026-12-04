@@ -516,6 +516,13 @@ impl SessionTransport for SqlSession {
             )
             && payload.get("tenant_id").is_none_or(|value| value == "")
             && research_keyed_record(self.owner, payload);
+        let survey_map = operation == "record.put" && self.worker_owner_scope
+            && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
+            && payload.get("expected_version") == Some(&crate::contract::research_budget()["x-tofu-survey-map"])
+            && payload.get("research_survey_map").is_some_and(Value::is_object)
+            && payload.get("worker_claim").is_some_and(Value::is_object)
+            && payload.get("tenant_id").is_none_or(|value| value == "")
+            && research_keyed_record(self.owner, payload);
         use tofu_db::desktop_pairing_contract as desktop;
         let desktop_record = self.desktop_pairing && desktop::sqlite_record(self.owner, operation, payload);
         let kind = if desktop_record {
@@ -524,7 +531,7 @@ impl SessionTransport for SqlSession {
             Some(if operation == "record.put" { "command" } else { "query" })
         } else if research_index {
             Some("query")
-        } else if role_admission || discovery_publication || discovery_review || cached_discovery {
+        } else if role_admission || discovery_publication || discovery_review || cached_discovery || survey_map {
             Some("command")
         } else if self.turn_event_owner_scope && operation == "turn.attempt.create"
             && payload.get("operation").and_then(Value::as_str) == Some("regenerate")
@@ -600,7 +607,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && !manual_record && !desktop_record && !myday_record && !discovery_publication && !discovery_review && !cached_discovery)
+            || (operation == "record.put" && !manual_record && !desktop_record && !myday_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {

@@ -109,8 +109,8 @@ function renderNodeDetail(
   head.append(actions);
   panel.append(head);
 
+  const hw = el('div', 'devices-fabric__hw');
   if (node.compute) {
-    const hw = el('div', 'devices-fabric__hw');
     if (node.compute.cpu_cores !== undefined) {
       hw.append(metricCard(t('devicesPage.fabric.cpu'), `${node.compute.cpu_cores}`));
     }
@@ -125,8 +125,14 @@ function renderNodeDetail(
       }).join(', ');
       hw.append(metricCard(t('devicesPage.fabric.gpu'), text));
     }
-    if (hw.childElementCount) panel.append(hw);
   }
+  if (node.storage) {
+    const format = new Intl.NumberFormat();
+    hw.append(metricCard(t('devicesPage.fabric.storageAvailable', {
+      total: format.format(node.storage.disk_total_gib),
+    }), `${format.format(node.storage.disk_free_gib)} GiB`));
+  }
+  if (hw.childElementCount) panel.append(hw);
 
   const runtimes = node.runtimes || [];
   if (runtimes.length) {

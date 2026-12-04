@@ -534,6 +534,7 @@ fn record_approve_channel_item(session: &Session<'_>, payload: &Payload) -> OpRe
 
 mod discovery_publication;
 mod discovery_birth;
+mod survey_map;
 
 fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let owner = crate::payload::integer(payload, "user_id", None, Some(1), None)?;
@@ -652,6 +653,11 @@ pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
             | tofu_contracts::research_discovery_birth::HARVEST_PROTOCOL))
     {
         return discovery_birth::transition(session, payload);
+    }
+    if payload.get("expected_version").and_then(Value::as_str)
+        == Some(tofu_contracts::research_survey_map::PROTOCOL)
+    {
+        return survey_map::transition(session, payload);
     }
     use tofu_contracts::research_review_dispatch::{protocol as review_protocol, scoped_task, DispatchCommand};
     if payload.get("expected_version").and_then(Value::as_str) == Some(review_protocol()) {

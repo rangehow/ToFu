@@ -149,8 +149,8 @@ impl Task {
         {
             let mut phase = lock(&self.phase);
             let (status, result, error) = match result {
+                _ if matches!(*phase, Phase::Stopping) => ("aborted", None, None),
                 Ok(result) => ("done", Some(result), None),
-                Err(_) if matches!(*phase, Phase::Stopping) => ("aborted", None, None),
                 Err(error) => {
                     let (kind, message) = match (self.initial_phase, error.kind()) {
                         ("regen", io::ErrorKind::AlreadyExists) => ("motion_scene_source_changed",
@@ -428,7 +428,7 @@ impl SubtitleTaskPort for MotionSubtitles {
                 || worker_task.cancel.is_cancelled(),
                 || worker_task.begin_publication(),
             )?;
-            let mut result = json!({"applied":true, "scene_id":scene, "op":op,
+            let mut result = json!({"applied":published.applied, "scene_id":scene, "op":op,
                 "final_path":"final.mp4", "duration":published.duration});
             result[parent_field] = json!(parent);
             if let Some(version) = published.version {
@@ -605,5 +605,15 @@ mod tests {
         assert!(publishes.begin_publication());
         assert!(!publishes.stop());
         assert!(!publishes.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn a_stopped_attempt_cannot_settle_as_an_unchanged_success() {
+        let attempt = attempt();
+        assert!(attempt.stop());
+        attempt.settle(Ok(json!({"applied": false})), &PushHub::new());
+        let replay = attempt.replay();
+        assert_eq!(replay.status, "aborted");
+        assert!(replay.result.is_none());
     }
 }

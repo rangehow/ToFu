@@ -23,9 +23,39 @@ use tofu_db::semantic_executor::execute_admitted_request;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
+struct PausedStorageCommand {
+    operation: &'static str,
+    kind: Option<&'static str>,
+    arrived: mpsc::Sender<Option<String>>,
+    release: mpsc::Receiver<()>,
+}
+
 struct FakeAuthority {
     port: u16,
     seen: Arc<Mutex<Vec<(String, Value)>>>,
+    pause: Arc<Mutex<Option<PausedStorageCommand>>>,
+}
+
+#[path = "support/manual_compaction_sql.rs"]
+mod manual_compaction_sql;
+
+fn pause_before_command(
+    pause: &Mutex<Option<PausedStorageCommand>>,
+    operation: &str,
+    payload: &Value,
+    command_id: Option<String>,
+) -> bool {
+    let mut pending = pause.lock().unwrap();
+    let current = pending.as_ref().is_some_and(|fault| {
+        operation == fault.operation && fault.kind.is_none_or(|kind| payload["kind"] == kind)
+    }).then(|| pending.take()).flatten();
+    drop(pending);
+    if let Some(fault) = current {
+        let _ = fault.arrived.send(command_id);
+        let _ = fault.release.recv_timeout(Duration::from_secs(20));
+        return true;
+    }
+    false
 }
 
 fn fake_authority() -> FakeAuthority {
@@ -46,18 +76,21 @@ fn authority_with_owner(database: Option<Arc<Mutex<AuthorityDatabase>>>, owner: 
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::clone(&seen);
+    let pause = Arc::new(Mutex::new(None));
+    let paused_commands = pause.clone();
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
             let shared = Arc::clone(&shared);
             let database = database.clone();
-            thread::spawn(move || serve(stream, shared, database.as_deref(), owner));
+            let pause = paused_commands.clone();
+            thread::spawn(move || serve(stream, shared, database.as_deref(), owner, &pause));
         }
     });
-    FakeAuthority { port, seen }
+    FakeAuthority { port, seen, pause }
 }
 
-fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Option<&Mutex<AuthorityDatabase>>, owner: u64) {
+fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Option<&Mutex<AuthorityDatabase>>, owner: u64, pause: &Mutex<Option<PausedStorageCommand>>) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
     let Ok(Message::Hello(hello)) = read_frame(&mut reader) else {
@@ -84,6 +117,9 @@ fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Op
         seen.lock()
             .unwrap()
             .push((request.operation.clone(), payload.clone()));
+        if pause_before_command(pause, &request.operation, &payload, request.command_id.clone()) {
+            return;
+        }
         if let Some(database) = database {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .unwrap().as_millis() as u64;
@@ -190,12 +226,18 @@ fn start_server_in(
     authority_port: u16,
     configure: impl FnOnce(&std::path::Path, &mut Command),
 ) -> RunningServer {
+    start_server_at_connection(root, json!({
+        "host":"127.0.0.1","port":authority_port,"token":TOKEN,"tenantId":1,
+    }), configure)
+}
+
+fn start_server_at_connection(
+    root: PathBuf,
+    storage_connection: Value,
+    configure: impl FnOnce(&Path, &mut Command),
+) -> RunningServer {
     let connection = root.join("storage-connection.json");
-    std::fs::write(
-        &connection,
-        format!(r#"{{"host":"127.0.0.1","port":{authority_port},"token":"{TOKEN}","tenantId":1}}"#),
-    )
-    .expect("write connection document");
+    std::fs::write(&connection, storage_connection.to_string()).expect("write connection document");
     let data_dir = root.join("data");
     let mut command = Command::new(binary());
     command
@@ -1845,55 +1887,114 @@ fn compact_honors_current_and_historical_project_bindings_from_real_storage() {
 
 #[test]
 fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_http() {
-    manual_compaction_over_http(false, true);
+    manual_compaction_over_http(false, true, None, false);
 }
 
 #[test]
 fn paid_manual_compaction_reserves_settles_and_commits_over_http() {
-    manual_compaction_over_http(true, true);
+    manual_compaction_over_http(true, true, None, false);
 }
 
 #[test]
 fn paid_manual_compaction_holds_unknown_usage_and_refuses_duplicate_over_http() {
-    manual_compaction_over_http(true, false);
+    manual_compaction_over_http(true, false, None, false);
 }
 
-fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
+#[derive(Clone, Copy)]
+enum CompactionCrash {
+    BeforeInvoice,
+    BeforePublish,
+}
+
+#[test]
+fn paid_manual_compaction_recovers_a_frozen_response_before_invoice() {
+    manual_compaction_over_http(true, true, Some(CompactionCrash::BeforeInvoice), false);
+}
+
+#[test]
+fn paid_manual_compaction_recovers_an_already_settled_response_before_publish() {
+    manual_compaction_over_http(true, true, Some(CompactionCrash::BeforePublish), false);
+}
+
+#[test]
+fn sqlite_paid_compaction_reserves_settles_and_commits_over_http() {
+    manual_compaction_over_http(true, true, None, true);
+}
+
+#[test]
+fn sqlite_paid_compaction_recovers_settled_response_before_publish_over_http() {
+    manual_compaction_over_http(true, true, Some(CompactionCrash::BeforePublish), true);
+}
+
+#[test]
+fn sqlite_paid_compaction_keeps_unknown_usage_pending_over_http() {
+    manual_compaction_over_http(true, false, None, true);
+}
+
+fn manual_compaction_over_http(
+    paid: bool,
+    complete_usage: bool,
+    crash: Option<CompactionCrash>,
+    sqlite: bool,
+) {
     use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
-    let directory = scratch(match (paid, complete_usage) {
-        (false, _) => "manual-compaction-free-http",
-        (true, true) => "manual-compaction-paid-http",
-        (true, false) => "manual-compaction-pending-http",
+    let directory = scratch(match (paid, complete_usage, crash, sqlite) {
+        (_, _, Some(_), true) => "sqlite-manual-compaction-crash",
+        (_, false, None, true) => "sqlite-manual-compaction-pending",
+        (_, true, None, true) => "sqlite-manual-compaction-paid",
+        (_, _, Some(CompactionCrash::BeforeInvoice), false) => "manual-compaction-crash-invoice",
+        (_, _, Some(CompactionCrash::BeforePublish), false) => "manual-compaction-crash-publish",
+        (false, _, None, false) => "manual-compaction-free-http",
+        (true, true, None, false) => "manual-compaction-paid-http",
+        (true, false, None, false) => "manual-compaction-pending-http",
     });
-    let database = Arc::new(Mutex::new(
-        AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
-    ));
     let owner = if paid { 2 } else { 1 };
-    let authority = authority_with_owner(Some(database), owner);
-    let client = StorageV2Client::new(ClientConfig::new(
-        "127.0.0.1",
-        authority.port,
-        TOKEN.as_bytes(),
-        owner,
-        Some(1),
-    ))
-    .unwrap();
+    let sqlite_sidecar = sqlite.then(|| manual_compaction_sql::Sidecar::start(&directory));
+    let tofu_authority = (!sqlite).then(|| {
+        let database = Arc::new(Mutex::new(
+            AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
+        ));
+        authority_with_owner(Some(database), owner)
+    });
+    let authority = sqlite_sidecar.as_ref().map(|sidecar| &sidecar.authority)
+        .or(tofu_authority.as_ref()).unwrap();
+    let connection = if sqlite {
+        json!({"backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1",
+            "port":authority.port,"token":TOKEN,"ownerId":owner})
+    } else {
+        json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"tenantId":1})
+    };
+    let config = if sqlite {
+        let path = directory.join("test-client-connection.json");
+        std::fs::write(&path, connection.to_string()).unwrap();
+        tofu_storage_client::read_connection_file(&path).unwrap()
+    } else {
+        ClientConfig::new("127.0.0.1", authority.port, TOKEN.as_bytes(), owner, Some(1))
+    };
+    let client = StorageV2Client::new(config).unwrap();
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let seed = |operation: &str, payload: Value, command: &str| {
+        if let Some(sidecar) = &sqlite_sidecar {
+            sidecar.seed(operation, payload, command)
+        } else {
+            client.command(operation, payload.as_object(), Some(command), None).unwrap()
+        }
+    };
     let wallet = "manual-compact-wallet";
     let key = "tofu_live_manual_compact_fixture";
     if paid {
         use sha2::{Digest, Sha256};
-        let account = client.command("tenant.user.create", json!({
+        let account = seed("tenant.user.create", json!({
             "user_id":wallet, "email":"manual-compact@example.test", "password_hash":"fixture",
             "display_name":"Paid Compaction", "role":"user", "created_at":100,
-        }).as_object(), Some("manual-wallet-owner"), None).unwrap();
+        }), "manual-wallet-owner");
         assert_eq!(account["owner_user_id"], owner);
-        client.command("credential.create", json!({
+        seed("credential.create", json!({
             "owner_user_id":owner,"tenant_id":"","credential_id":"compact-test-key","account_user_id":wallet,
             "name":"Compaction fixture","prefix":"tofu_live_","secret_hash":format!("{:x}",Sha256::digest(key)),
             "scopes":["conversations"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
-        }).as_object(),Some("manual-wallet-key"),None).unwrap();
+        }), "manual-wallet-key");
     }
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = provider.local_addr().unwrap();
@@ -1917,14 +2018,7 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
         let payload = json!({
             "owner_user_id":owner,"tenant_id":"","expected_revision":expected,"document":document,"updated_at":11.0
         });
-        client
-            .command(
-                "model_routing.commit",
-                payload.as_object(),
-                Some(&format!("manual-route-{expected}")),
-                None,
-            )
-            .unwrap();
+        seed("model_routing.commit", payload, &format!("manual-route-{expected}"));
     };
     put_routing(&routing, 0);
     let source = format!(
@@ -1945,11 +2039,22 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
             .command("turn.append_settled", payload.as_object(), Some(id), None)
             .unwrap();
     }
+    if sqlite {
+        let health = client.health(None);
+        assert_eq!(health["backend"], "sqlite");
+        assert_eq!(health["ownerScopedManualCompaction"], 1);
+        let mut foreign = tofu_storage_client::read_connection_file(&directory.join("test-client-connection.json")).unwrap();
+        foreign.owner_id = owner + 1;
+        let other = StorageV2Client::new(foreign).unwrap();
+        let refused = other.query("billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None)
+            .unwrap_err();
+        assert_eq!(refused.code, "database_forbidden");
+    }
     let before = json!({"conv_id":conversation,"user_id":owner,"derive_messages":true});
     let original = client
         .query("conversation.get", before.as_object(), None, None)
         .unwrap();
-    let server = start_server_in(directory, authority.port, |root, command| {
+    let configure = |root: &Path, command: &mut Command| {
         command.env("TOFU_PROCESS_ROLE", "api");
         let config = root.join("data/config");
         std::fs::create_dir_all(&config).unwrap();
@@ -1959,10 +2064,11 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
                 .env("TOFU_RELAY_BILLING", "true");
             std::fs::write(config.join("pricing.json"), r#"{"default_margin":0.2}"#).unwrap();
         }
-    });
-    let compact = || {
+    };
+    let mut server = start_server_at_connection(directory.clone(), connection.clone(), configure);
+    let compact = |address| {
         let response = request_with_body(
-            server.address,
+            address,
             "POST",
             &format!("/api/v4/conversations/{conversation}/compact"),
             paid.then_some(key),
@@ -1972,7 +2078,7 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
         (response, body)
     };
     provider.set_nonblocking(true).unwrap();
-    let (response, rejection) = compact();
+    let (response, rejection) = compact(server.address);
     if paid {
         assert!(response.starts_with("HTTP/1.1 402 "), "{response}");
         assert_eq!(rejection["code"], "insufficient_funds");
@@ -1995,10 +2101,10 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
     );
 
     if paid {
-        client.command("billing.wallet.apply", json!({
+        seed("billing.wallet.apply", json!({
             "user_id":wallet,"kind":"topup","amount_micro":50000,"ref_type":"deposit",
             "ref_id":"paid-compaction-funds","ledger_id":"paid-compaction-funds"
-        }).as_object(),Some("paid-compaction-funds"),None).unwrap();
+        }), "paid-compaction-funds");
     } else {
         routing["revision"] = json!(2);
         routing["offerings"][0]["actual_pricing"]["input"] = json!(0);
@@ -2052,7 +2158,7 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
     });
 
     if !paid {
-        let (response, rejection) = compact();
+        let (response, rejection) = compact(server.address);
         assert!(response.starts_with("HTTP/1.1 502 "), "{response}");
         assert_eq!(rejection["code"], "compaction_summary_failed");
         assert_eq!(
@@ -2070,13 +2176,18 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
     }
 
     if !complete_usage {
-        let (response, pending) = compact();
+        let (response, pending) = compact(server.address);
         assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
         assert_eq!(pending["code"], "billing_pending_usage");
         let (line, _) = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(line.starts_with("POST /v1/chat/completions "));
         serving.join().unwrap();
-        let (response, duplicate) = compact();
+        // A newly free route cannot replay an admitted paid revision that
+        // has no recoverable response.
+        routing["revision"] = json!(2);
+        routing["offerings"][0]["actual_pricing"]["input"] = json!(0);
+        put_routing(&routing, 1);
+        let (response, duplicate) = compact(server.address);
         assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
         assert_eq!(duplicate["code"], "compaction_already_admitted");
         assert_eq!(client.query("conversation.get", before.as_object(), None, None).unwrap(), original);
@@ -2090,7 +2201,55 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
         return;
     }
 
-    let (response, success) = compact();
+    if let Some(crash) = crash {
+        let (operation, kind) = match crash {
+            CompactionCrash::BeforeInvoice => ("billing.wallet.apply", Some("request_invoice")),
+            CompactionCrash::BeforePublish => ("turn.compact", None),
+        };
+        let (arrived, reached) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
+            operation, kind, arrived, release: released,
+        });
+        let mut interrupted = TcpStream::connect(server.address).unwrap();
+        write!(interrupted,
+            "POST /api/v4/conversations/{conversation}/compact HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {key}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ).unwrap();
+        let command_id = reached.recv_timeout(Duration::from_secs(10))
+            .expect("API reached the selected pre-commit window").unwrap();
+        assert!(!command_id.is_empty());
+        if matches!(crash, CompactionCrash::BeforePublish) {
+            use sha2::{Digest, Sha256};
+            let key = json!([owner, "", conversation, original["metadata"]["rev"]]);
+            let id = format!("manual-compaction:manual-compact-{:x}", Sha256::digest(key.to_string()));
+            let expected = if sqlite {
+                format!("native-sql:{owner}:{:x}", Sha256::digest(id.as_bytes()))
+            } else {
+                id
+            };
+            assert_eq!(command_id, expected);
+        }
+        assert_eq!(client.query("conversation.get", before.as_object(), None, None).unwrap(), original);
+
+        let balance_query = json!({"user_id":wallet});
+        let before_restart = client.query("billing.wallet.get", balance_query.as_object(), None, None).unwrap();
+        assert_eq!(before_restart["balance_micro"], match crash {
+            CompactionCrash::BeforeInvoice => 50000 - 19661,
+            CompactionCrash::BeforePublish => 50000 - 6840,
+        });
+        drop(server);
+        drop(interrupted);
+        release.send(()).unwrap();
+
+        // An already frozen attempt stays recoverable after the provider's
+        // offering is removed. The retry must never resolve or call it anew.
+        routing["revision"] = json!(2);
+        routing["offerings"][0]["enabled"] = json!(false);
+        put_routing(&routing, 1);
+        server = start_server_at_connection(directory, connection, configure);
+    }
+
+    let (response, success) = compact(server.address);
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     let success = &success["data"];
     assert_eq!(success["ok"], true);
@@ -2131,14 +2290,44 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
             matches!(op.as_str(),"billing.wallet.apply" | "billing.wallet.settle" | "turn.compact")
               && (op != "billing.wallet.apply" || payload["kind"] != "topup")
         }).map(|(op,body)| (op.as_str(),body["kind"].as_str())).collect();
-        assert_eq!(steps, [
-            ("billing.wallet.apply",Some("reserve")), // Denied before the top-up.
-            ("billing.wallet.apply",Some("reserve")),
-            ("billing.wallet.apply",Some("request_admission")),
-            ("billing.wallet.apply",Some("request_invoice")),
-            ("billing.wallet.settle",None),
-            ("turn.compact",None),
-        ]);
+        let mut expected = vec![
+            ("billing.wallet.apply", Some("reserve")), // Earlier insufficient funds.
+            ("billing.wallet.apply", Some("reserve")),
+            ("billing.wallet.apply", Some("request_admission")),
+            ("billing.wallet.apply", Some("request_invoice")),
+            ("billing.wallet.settle", None),
+            ("turn.compact", None),
+        ];
+        match crash {
+            Some(CompactionCrash::BeforeInvoice) => {
+                expected.insert(4, ("billing.wallet.apply", Some("request_invoice")));
+            }
+            Some(CompactionCrash::BeforePublish) => {
+                expected.extend([("billing.wallet.settle", None), ("turn.compact", None)]);
+            }
+            None => {}
+        }
+        assert_eq!(steps, expected);
+        if matches!(crash, Some(CompactionCrash::BeforePublish)) {
+            let turns: Vec<_> = captured.iter().filter(|(operation, _)| operation == "turn.compact")
+                .map(|(_, payload)| payload).collect();
+            assert_eq!(turns[0], turns[1], "retried Turn payload must match the original");
+        }
+    }
+    if sqlite {
+        use sha2::{Digest, Sha256};
+        let key = json!([owner, "", conversation, original["metadata"]["rev"]]);
+        let request_id = format!("manual-compact-{:x}", Sha256::digest(key.to_string()));
+        let altered = json!({
+            "user_id":wallet, "ref_id":request_id, "reserved_micro":19661, "actual_micro":1,
+            "release_id":"altered-compaction-release", "debit_id":"altered-compaction-debit",
+        });
+        let refused = client.command("billing.wallet.settle", altered.as_object(),
+            Some("wrong-compaction-settlement"), None).unwrap_err();
+        assert_eq!(refused.code, "database_conflict");
+        let balance = client.query("billing.wallet.get",
+            json!({"user_id":wallet}).as_object(), None, None).unwrap();
+        assert_eq!(balance["balance_micro"], 50000 - 6840);
     }
     let current = client
         .query("conversation.get", before.as_object(), None, None)

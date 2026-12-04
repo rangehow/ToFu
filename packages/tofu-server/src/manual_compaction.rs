@@ -8,6 +8,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::direct_model_price::DirectModelPrice;
 use http::{StatusCode, Uri};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_compaction::{
@@ -40,6 +41,7 @@ use tofu_tasks_core::runtime_and_workspace::build_turn_compaction_payload;
 
 const MANUAL_COMPACT_MIN_TOKENS: usize = 4_000;
 const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 4_096;
+const PAID_RESPONSE_NAMESPACE: &str = "conversation.manual_compaction.response.v1";
 
 fn refused(status: StatusCode, code: &str, detail: &str) -> TaskExecutionFailure {
     TaskExecutionFailure::new(status, code, "Manual compaction", detail)
@@ -358,6 +360,97 @@ fn pending_billing(request_id: &str, pending_usage: bool) -> TaskExecutionFailur
     )
 }
 
+#[derive(Deserialize, Serialize)]
+struct CompactionResponse {
+    summary: Option<String>,
+    quote: Value,
+    route: Value,
+    observed_at_ms: u64,
+    duration_ms: u64,
+    retained_prefix: Vec<usize>,
+    boundary: usize,
+    source_count: usize,
+    tokens_before: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PaidCompactionRecord {
+    wallet: String,
+    held_micro: i64,
+    source_digest: String,
+    response: Option<CompactionResponse>,
+}
+
+fn already_admitted() -> TaskExecutionFailure {
+    refused(
+        StatusCode::CONFLICT,
+        "compaction_already_admitted",
+        "This conversation revision already has a paid compaction admission.",
+    )
+}
+
+fn read_paid_record(
+    client: &StorageV2Client,
+    request_id: &str,
+) -> Result<Option<(u64, PaidCompactionRecord)>, TaskExecutionFailure> {
+    let payload = json!({"namespace": PAID_RESPONSE_NAMESPACE, "key": request_id});
+    let row = client
+        .query("record.get", payload.as_object(), None, None)
+        .map_err(storage_failure)?;
+    if row.is_null() {
+        return Ok(None);
+    }
+    let version = row["version"].as_u64().ok_or_else(already_admitted)?;
+    let record = serde_json::from_value(row["value"].clone()).map_err(|_| already_admitted())?;
+    Ok(Some((version, record)))
+}
+
+fn save_paid_record(
+    client: &StorageV2Client,
+    request_id: &str,
+    version: u64,
+    record: &PaidCompactionRecord,
+) -> Result<u64, TaskExecutionFailure> {
+    let payload = json!({
+        "namespace": PAID_RESPONSE_NAMESPACE, "key": request_id,
+        "expected_version": version, "value": record,
+    });
+    let receipt = client
+        .command("record.put", payload.as_object(), None, None)
+        .map_err(storage_failure)?;
+    receipt["version"]
+        .as_u64()
+        .filter(|next| *next > version)
+        .ok_or_else(stale)
+}
+
+fn settle_paid_response(
+    billing: &DirectRequestBilling<'_>,
+    owner: u64,
+    request_id: &str,
+    record: &PaidCompactionRecord,
+) -> Result<i64, TaskExecutionFailure> {
+    let quote = record.response.as_ref().map(|response| &response.quote);
+    let actual = match quote {
+        Some(quote) => quote["cost_micro"]
+            .as_i64()
+            .ok_or_else(|| pending_billing(request_id, true))?,
+        None => 0,
+    };
+    let result = billing
+        .persist_and_settle(&json!({
+            "version":1, "wallet_user_id":record.wallet, "owner_user_id":owner,
+            "request_id":request_id, "reserved_micro":record.held_micro,
+            "prepared_attempt_count":1, "quotes":quote.into_iter().collect::<Vec<_>>(),
+            "cost_micro":actual,
+        }))
+        .map_err(|_| pending_billing(request_id, false))?;
+    match result {
+        DirectRequestRecovery::Settled { cost_micro } if cost_micro == actual => Ok(cost_micro),
+        _ => Err(pending_billing(request_id, false)),
+    }
+}
+
 pub(crate) fn compact(
     storage: Option<&(Arc<StorageV2Client>, PathBuf)>,
     owner: i64,
@@ -408,6 +501,45 @@ pub(crate) fn compact(
             "The conversation has an active worker job.",
         ));
     }
+    let key = json!([owner_scope, tenant, conversation, revision]);
+    let paid_request_id = format!("manual-compact-{:x}", Sha256::digest(key.to_string()));
+    let source_digest = || {
+        serde_json::to_vec(messages)
+            .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+            .map_err(|_| stale())
+    };
+    if let Some((version, mut record)) = read_paid_record(client, &paid_request_id)? {
+        let account = account
+            .filter(|account| account.wallet == record.wallet)
+            .ok_or_else(settlement_unavailable)?;
+        if record.source_digest != source_digest()? {
+            return Err(stale());
+        }
+        let response = record.response.as_ref().ok_or_else(already_admitted)?;
+        let billing = DirectRequestBilling::new(
+            client,
+            owner_scope,
+            &account.wallet,
+            &paid_request_id,
+            record.held_micro,
+        );
+        let billable = settle_paid_response(&billing, owner_scope, &paid_request_id, &record)?;
+        let result = publish_response(
+            client,
+            owner,
+            conversation,
+            revision,
+            messages,
+            &paid_request_id,
+            response,
+            billable,
+        );
+        if result.is_ok() {
+            record.response = None;
+            let _ = save_paid_record(client, &paid_request_id, version, &record);
+        }
+        return result;
+    }
     let model = document
         .get("settings")
         .or_else(|| document["metadata"].get("settings"))
@@ -432,8 +564,7 @@ pub(crate) fn compact(
         tokens_before,
     } = plan(messages, context_window, output)?;
     let request_id = if account.is_some() {
-        let key = json!([owner_scope, tenant, conversation, revision]);
-        format!("manual-compact-{:x}", Sha256::digest(key.to_string()))
+        paid_request_id
     } else {
         uuid::Uuid::new_v4().to_string()
     };
@@ -457,14 +588,17 @@ pub(crate) fn compact(
             .admit(&model, &provider_id)
             .map_err(storage_failure)?
         {
-            DirectRequestAdmission::Granted => Some((billing, held)),
-            DirectRequestAdmission::AlreadyAdmitted => {
-                return Err(refused(
-                    StatusCode::CONFLICT,
-                    "compaction_already_admitted",
-                    "This conversation revision already has a paid compaction admission.",
-                ))
+            DirectRequestAdmission::Granted => {
+                let record = PaidCompactionRecord {
+                    wallet: account.wallet.clone(),
+                    held_micro: held,
+                    source_digest: source_digest()?,
+                    response: None,
+                };
+                let version = save_paid_record(client, &request_id, 0, &record)?;
+                Some((billing, record, version))
             }
+            DirectRequestAdmission::AlreadyAdmitted => return Err(already_admitted()),
             DirectRequestAdmission::InsufficientFunds => {
                 return Err(refused(
                     StatusCode::PAYMENT_REQUIRED,
@@ -475,27 +609,6 @@ pub(crate) fn compact(
         }
     } else {
         None
-    };
-    let settle = |quote: Option<&Value>| -> Result<i64, TaskExecutionFailure> {
-        let Some((billing, held)) = &billing else {
-            return Ok(0);
-        };
-        let actual = match quote {
-            Some(quote) => quote["cost_micro"]
-                .as_i64()
-                .ok_or_else(|| pending_billing(&request_id, true))?,
-            None => 0,
-        };
-        let quotes: Vec<_> = quote.into_iter().collect();
-        let result = billing.persist_and_settle(&json!({
-            "version":1,"wallet_user_id":account.map(|account| &account.wallet),
-            "owner_user_id":owner_scope,"request_id":request_id,
-            "reserved_micro":held,"prepared_attempt_count":1,"quotes":quotes,"cost_micro":actual,
-        })).map_err(|_| pending_billing(&request_id, false))?;
-        match result {
-            DirectRequestRecovery::Settled { cost_micro } if cost_micro == actual => Ok(cost_micro),
-            _ => Err(pending_billing(&request_id, false)),
-        }
     };
     let capture = json!({
         "archive_id": archive_id, "conversation_id": conversation, "user_id": owner,
@@ -508,13 +621,17 @@ pub(crate) fn compact(
         Some(&archive_id),
         None,
     ) {
-        settle(None)?;
+        if let Some((billing, record, _)) = &billing {
+            settle_paid_response(billing, owner_scope, &request_id, record)?;
+        }
         return Err(storage_failure(error));
     }
     let started = Instant::now();
     let (outcome, attempts) = summarize_once(&provider, model.clone(), prompt);
     if attempts == 0 {
-        settle(None)?;
+        if let Some((billing, record, _)) = &billing {
+            settle_paid_response(billing, owner_scope, &request_id, record)?;
+        }
         return Err(summary_failed());
     }
     let unknown_usage = || {
@@ -539,19 +656,94 @@ pub(crate) fn compact(
             dialect,
         )
         .ok_or_else(unknown_usage)?;
-    let billable = settle(Some(&quote))?;
-    let summary = redactor.redact(&summary_verdict(&outcome).map_err(|_| summary_failed())?);
-    let route_evidence = json!({
-        "offeringId":offering_id, "deploymentId":deployment_id,
-        "modelRoutingRevision":route_revision, "billableMicro":billable, "providerAttempts":attempts,
-    });
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+    let response = CompactionResponse {
+        summary: summary_verdict(&outcome)
+            .ok()
+            .map(|summary| redactor.redact(&summary)),
+        quote,
+        route: json!({
+            "offeringId":offering_id, "deploymentId":deployment_id,
+            "modelRoutingRevision":route_revision, "providerAttempts":attempts,
+        }),
+        duration_ms: started.elapsed().as_millis() as u64,
+        observed_at_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+        retained_prefix,
+        boundary,
+        source_count,
+        tokens_before,
+    };
+    if let Some((billing, mut record, version)) = billing {
+        record.response = Some(response);
+        // Freeze the accepted response before any invoice or debit. A
+        // resumed request never consults the provider for this revision.
+        let version = save_paid_record(client, &request_id, version, &record)?;
+        // Use the stored representation on both paths, including any
+        // normalization performed by the command's write redactor.
+        let (stored_version, mut record) = read_paid_record(client, &request_id)?
+            .ok_or_else(|| pending_billing(&request_id, false))?;
+        if stored_version != version || record.response.is_none() {
+            return Err(already_admitted());
+        }
+        let billable = settle_paid_response(&billing, owner_scope, &request_id, &record)?;
+        let result = publish_response(
+            client,
+            owner,
+            conversation,
+            revision,
+            messages,
+            &request_id,
+            record.response.as_ref().expect("response was stored"),
+            billable,
+        );
+        if result.is_ok() {
+            record.response = None;
+            let _ = save_paid_record(client, &request_id, version, &record);
+        }
+        return result;
+    }
+    publish_response(
+        client,
+        owner,
+        conversation,
+        revision,
+        messages,
+        &request_id,
+        &response,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_response(
+    client: &StorageV2Client,
+    owner: i64,
+    conversation: &str,
+    revision: i64,
+    messages: &[Value],
+    request_id: &str,
+    response: &CompactionResponse,
+    billable: i64,
+) -> Result<Value, TaskExecutionFailure> {
+    let summary = response.summary.as_deref().ok_or_else(summary_failed)?;
+    let archive_id = format!("manual-{request_id}");
+    let boundary = response.boundary;
+    let retained_prefix = &response.retained_prefix;
+    if boundary > messages.len() || retained_prefix.iter().any(|index| *index >= boundary) {
+        return Err(stale());
+    }
+    let tokens_before = response.tokens_before;
+    let mut route_evidence = response.route.clone();
+    route_evidence
+        .as_object_mut()
+        .ok_or_else(stale)?
+        .insert("billableMicro".into(), json!(billable));
     let after = manual_apply_plan(&json!({
         "summary_text": summary, "archive_id": archive_id, "raw_messages": messages,
         "reserve_raw": &messages[boundary..], "retained_prefix_indices": retained_prefix,
-        "ts_sec": now.as_secs(), "ts_ms": now.as_millis() as u64
+        "ts_sec": response.observed_at_ms / 1000, "ts_ms": response.observed_at_ms
     }));
     let post = after["messages"].as_array().ok_or_else(stale)?;
     let tokens_after = estimate_total_tokens(post);
@@ -567,7 +759,7 @@ pub(crate) fn compact(
         0,
     );
     let post = stamped["messages"].as_array().ok_or_else(stale)?;
-    let mut summary_projection = post[retained_prefix.len()].clone();
+    let mut summary_projection = post.get(retained_prefix.len()).cloned().ok_or_else(stale)?;
     summary_projection
         .as_object_mut()
         .ok_or_else(stale)?
@@ -580,13 +772,13 @@ pub(crate) fn compact(
     let mut receipt = build_compaction_receipt(&json!({
         "trigger": "manual", "status": "completed", "strategy": "turns",
         "implementation": "native", "mode": "turns",
-        "summary_generated": true, "summary_text": summary, "summary_usage": usage,
-        "summary_duration_ms": started.elapsed().as_millis() as u64,
-        "summarized_messages": source_count,
+        "summary_generated": true, "summary_text": summary, "summary_usage": response.quote["usage"],
+        "summary_duration_ms": response.duration_ms,
+        "summarized_messages": response.source_count,
     }));
     receipt["summary"]["complete"] = Value::Bool(true);
     receipt["summary"]["accepted"] = Value::Bool(true);
-    receipt["summary"]["providerUsage"] = quote["usage"].clone();
+    receipt["summary"]["providerUsage"] = response.quote["usage"].clone();
     receipt["summary"]["route"] = route_evidence;
     let command_id = format!("manual-compaction:{request_id}");
     let mut commit = build_turn_compaction_payload(

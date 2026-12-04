@@ -2190,6 +2190,7 @@ dependencies = [
  "tofu-project",
  "tofu-resource-fabric",
  "tofu-storage-client",
+ "tofu-tasks-handlers",
  "tofu-tools",
  "url",
  "webpki-roots",
@@ -2379,6 +2380,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-process-identity"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "tofu-project"
 version = "0.1.0"
 dependencies = [
@@ -2420,6 +2429,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "url",
 ]
 
 [[package]]
@@ -2428,6 +2438,7 @@ version = "0.1.0"
 dependencies = [
  "fs2",
  "http",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tofu-browser",
@@ -2442,6 +2453,7 @@ dependencies = [
  "tofu-mcp",
  "tofu-media-studio",
  "tofu-project",
+ "tofu-sql-authority",
  "tofu-storage-client",
  "tofu-tasks-core",
  "tokio",
@@ -2465,6 +2477,26 @@ dependencies = [
  "sha2 0.10.9",
  "toml 0.9.12+spec-1.1.0",
  "url",
+]
+
+[[package]]
+name = "tofu-sql-authority"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "base64 0.22.1",
+ "flate2",
+ "hex",
+ "hmac",
+ "libc",
+ "regex",
+ "rusqlite",
+ "rustls",
+ "serde_json",
+ "sha2 0.10.9",
+ "tofu-process-identity",
+ "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

@@ -3205,6 +3205,16 @@ outside the verified project namespaces, tenant-bound SQL sessions, and worker
 operations that cannot enforce the configured owner. The public consultation
 capability requires an owner-scoped worker execution path.
 
+A SQLite Sidecar advertising `ownerScopedManualCompaction: 1` also serves
+the Rust manual compaction route. The bridge maps its recovery records to
+owner-prefixed keys and allows compare-and-set writes in that namespace.
+The Sidecar verifies that the wallet's account belongs to the connection
+owner before accessing the manual compaction reservation, admission and
+invoice. Settlement checks the amounts against the original hold and the
+frozen invoice in the SQLite transaction. The existing atomic
+`turn.compact` handler publishes the Turn and archive together. Older
+Sidecars and PostgreSQL do not advertise this capability.
+
 An authenticated Sidecar that publishes `ownerScopedWorkerClaims: 1` also
 accepts the configured owner on worker claim, horizon, heartbeat, defer,
 cancellation, and completion. Claim selection filters queued jobs and both

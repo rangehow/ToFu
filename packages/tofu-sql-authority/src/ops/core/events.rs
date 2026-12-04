@@ -81,8 +81,11 @@ fn event_string_field(event: &Value, field: &str) -> String {
 }
 
 /// `_append_event_row`.
-fn append_event_row(session: &Session<'_>, payload: &Payload, advance_read_guard: bool) -> OpResult<Value> {
+fn append_event_row(session: &Session<'_>, payload: &Payload, advance_read_guard: bool, role_fenced: bool) -> OpResult<Value> {
     let task_id = required_text_512(payload, "task_id")?;
+    if crate::ops::workflows::text_role::is_task_id(&task_id) && !role_fenced {
+        return protocol("Orchestration role events require their durable authority");
+    }
     let sequence = match payload.get("sequence").and_then(json::as_strict_int) {
         Some(sequence) if sequence >= 0 => sequence,
         _ => return protocol("Invalid event sequence"),
@@ -191,7 +194,11 @@ fn append_event_row(session: &Session<'_>, payload: &Payload, advance_read_guard
 }
 
 pub fn event_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    append_event_row(session, payload, true)
+    append_event_row(session, payload, true, false)
+}
+
+pub(super) fn append_orchestration_role_event(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    append_event_row(session, payload, true, true)
 }
 
 pub fn event_append_batch(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -203,7 +210,7 @@ pub fn event_append_batch(session: &Session<'_>, payload: &Payload) -> OpResult<
     let mut appended_by_task: Vec<(String, i64)> = Vec::new();
     for event in events {
         let Value::Object(item) = event else { return protocol("Invalid event batch item") };
-        let result = append_event_row(session, item, false)?;
+        let result = append_event_row(session, item, false, false)?;
         if result["inserted"] == Value::Bool(true) {
             let task = result["task_id"].as_str().expect("task id").to_owned();
             match appended_by_task.iter_mut().find(|(known, _)| *known == task) {

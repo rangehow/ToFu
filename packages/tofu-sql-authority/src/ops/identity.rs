@@ -181,6 +181,15 @@ fn tenant_user_by_id(session: &Session<'_>, user_id: &str) -> OpResult<Option<Ro
     session.fetch_one(&format!("SELECT {TENANT_USER_COLUMNS} FROM tenant_users WHERE id = ?"), &params![user_id])
 }
 
+pub(crate) fn require_wallet_owner(session: &Session<'_>, wallet: &str, owner: i64) -> OpResult<()> {
+    if tenant_user_by_id(session, wallet)?
+        .is_some_and(|row| row.opt_int("owner_user_id") == Some(owner))
+    {
+        return Ok(());
+    }
+    fail("database_forbidden", "Wallet is outside the configured SQL owner scope")
+}
+
 fn tenant_user_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = required_text(payload, "user_id", 256)?;
     let email = py_strip(&required_text(payload, "email", 320)?).to_lowercase();

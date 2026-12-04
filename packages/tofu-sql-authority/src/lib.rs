@@ -20,6 +20,7 @@ mod maintenance_inspect;
 pub mod maintenance_sqlite_cutover;
 pub mod mount;
 pub mod native_checkpoint;
+mod native_manual_compaction;
 pub mod ops;
 pub mod payload;
 pub mod pg_backend;

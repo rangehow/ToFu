@@ -1,13 +1,15 @@
 //! Per-socket dispatcher for the allowlisted control-RPC methods in
 //! contracts/control_rpc_v1.yaml. The host creates it after authentication.
 
-use crate::routes::projects::{browse_directory, parse_browse_request};
+use crate::routes::projects::{parse_browse_request, start_browse_directory};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tofu_front_push::rpc::{RpcLane, SocketHandle};
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 const CONTRACT_REQUEST_BYTES: usize = 16_384;
 const CONTRACT_RESPONSE_BYTES: usize = 2_097_152;
@@ -15,6 +17,7 @@ const CONTRACT_METHOD_TIMEOUT: Duration = Duration::from_millis(10_000);
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
+const INTERNAL_ERROR: i32 = -32603;
 const INVALID_PARAMS: i32 = -32602;
 const TIMED_OUT: i32 = -32002;
 const RESPONSE_TOO_LARGE: i32 = -32003;
@@ -53,6 +56,39 @@ fn send(socket: &SocketHandle, id: &Value, response: Value) {
         text = error(id, RESPONSE_TOO_LARGE, "Response is too large").to_string();
     }
     socket.enqueue_rpc(Arc::from(text));
+}
+
+/// Keep the worker handle available when the client waiter ends first.
+async fn wait_for_browse(
+    id: &Value,
+    browse: &mut JoinHandle<Result<Value, String>>,
+    cancelled: oneshot::Receiver<()>,
+    deadline: Instant,
+) -> (Value, bool) {
+    let (response, interrupted) = tokio::select! {
+        biased;
+        _ = cancelled => (error(id, CANCELLED, "Request cancelled"), true),
+        result = &mut *browse => {
+            let response = match result {
+                Ok(Ok(mut result)) => {
+                    result["ok"] = json!(true);
+                    json!({"jsonrpc": "2.0", "id": id, "result": result})
+                }
+                Ok(Err(detail)) => error(id, DOMAIN_ERROR, &detail),
+                Err(_) => error(id, INTERNAL_ERROR, "Unable to browse directory"),
+            };
+            (response, false)
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            (error(id, TIMED_OUT, "Method timed out"), true)
+        }
+    };
+    if interrupted {
+        // Tokio skips a blocking job that has not entered. If it already
+        // entered, the caller still joins the real filesystem operation.
+        browse.abort();
+    }
+    (response, interrupted)
 }
 
 impl RpcLane for ControlRpc {
@@ -137,25 +173,11 @@ impl RpcLane for ControlRpc {
         let state = Arc::clone(&self.state);
         let socket = socket.clone();
         let id = id.clone();
+        let deadline = Instant::now() + CONTRACT_METHOD_TIMEOUT;
+        let mut browse = start_browse_directory(path, show_hidden);
         tokio::spawn(async move {
-            let browse = browse_directory(path, show_hidden);
-            tokio::pin!(browse);
-            let (response, wait_for_worker) = tokio::select! {
-                result = &mut browse => {
-                    let response = match result {
-                        Ok(mut result) => {
-                            result["ok"] = json!(true);
-                            json!({"jsonrpc": "2.0", "id": id, "result": result})
-                        }
-                        Err(detail) => error(&id, DOMAIN_ERROR, &detail),
-                    };
-                    (response, false)
-                }
-                _ = tokio::time::sleep(CONTRACT_METHOD_TIMEOUT) => {
-                    (error(&id, TIMED_OUT, "Method timed out"), true)
-                }
-                _ = cancelled => (error(&id, CANCELLED, "Request cancelled"), true),
-            };
+            let (response, wait_for_worker) =
+                wait_for_browse(&id, &mut browse, cancelled, deadline).await;
             {
                 let mut state = state.lock().expect("control RPC state");
                 state.requests.remove(&key);
@@ -176,5 +198,81 @@ impl RpcLane for ControlRpc {
         state.closed = true;
         // Dropping the senders wakes the clients' waiters; they join any work.
         state.requests.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_or_timing_out_queued_browse_prevents_filesystem_work() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started, busy) = oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let running = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = blocked.recv();
+            });
+            busy.await.unwrap();
+
+            let mut interrupted = Vec::new();
+            for expected in [CANCELLED, TIMED_OUT] {
+                let mut queued = tokio::task::spawn_blocking(|| Ok(json!({"entered": true})));
+                let (cancel, cancelled) = oneshot::channel();
+                let mut deadline = Instant::now();
+                if expected == CANCELLED {
+                    deadline += CONTRACT_METHOD_TIMEOUT;
+                    cancel.send(()).unwrap();
+                }
+                let (response, await_worker) =
+                    wait_for_browse(&json!("browse"), &mut queued, cancelled, deadline).await;
+                assert_eq!(response["error"]["code"], expected);
+                assert!(await_worker);
+                interrupted.push(queued);
+            }
+
+            release.send(()).unwrap();
+            running.await.unwrap();
+            for queued in interrupted {
+                let refusal = queued
+                    .await
+                    .expect_err("a cancelled queued request must not enter");
+                assert!(refusal.is_cancelled());
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn cancelling_running_browse_releases_the_waiter_and_retains_the_worker() {
+        let (started, busy) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut running = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = blocked.recv();
+            Ok(json!({"entered": true}))
+        });
+        busy.await.unwrap();
+        let (cancel, cancelled) = oneshot::channel();
+        cancel.send(()).unwrap();
+
+        let (response, await_worker) = wait_for_browse(
+            &json!("running"),
+            &mut running,
+            cancelled,
+            Instant::now() + CONTRACT_METHOD_TIMEOUT,
+        )
+        .await;
+        assert_eq!(response["error"]["code"], CANCELLED);
+        assert!(await_worker);
+        assert!(!running.is_finished());
+
+        release.send(()).unwrap();
+        assert_eq!(running.await.unwrap().unwrap(), json!({"entered": true}));
     }
 }

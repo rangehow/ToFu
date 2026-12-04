@@ -182,6 +182,9 @@ the native task port for chat aborts. The connection's control-RPC session
 serves the allowlisted `project.browse` method through the same directory
 reader as HTTP. The session applies the request, response and deadline
 limits in [the control-RPC contract](../contracts/control_rpc_v1.yaml).
+Cancellation, disconnect and deadline expiry release the client waiter and
+cancel filesystem work that is still queued. A read that has already started
+is joined before the server releases its worker handle.
 Restart/rollback remains with the external `tofu-manager`
 supervisor; the process reports `restartSupported: false` instead of acquiring
 manager duties it does not implement.

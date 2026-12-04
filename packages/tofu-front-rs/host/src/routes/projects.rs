@@ -3658,10 +3658,16 @@ pub(crate) fn parse_browse_request(
     Ok((path, show_hidden))
 }
 
-pub(crate) async fn browse_directory(
+async fn browse_directory(req_path: Option<String>, show_hidden: bool) -> Result<Value, String> {
+    start_browse_directory(req_path, show_hidden)
+        .await
+        .unwrap_or_else(|_| Err("Unable to browse directory".to_owned()))
+}
+
+pub(crate) fn start_browse_directory(
     req_path: Option<String>,
     show_hidden: bool,
-) -> Result<Value, String> {
+) -> tokio::task::JoinHandle<Result<Value, String>> {
     tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let raw_target = match req_path.as_deref() {
             None | Some("~") => std::env::var("HOME").unwrap_or_else(|_| "/".to_owned()),
@@ -3745,8 +3751,6 @@ pub(crate) async fn browse_directory(
             "countsExact": !truncated,
         }))
     })
-    .await
-    .unwrap_or_else(|_| Err("Unable to browse directory".to_owned()))
 }
 
 // ── Wave 5.2: POST /api/v4/project/mkdir ─────────────────────────────

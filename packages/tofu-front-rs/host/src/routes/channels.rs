@@ -685,11 +685,18 @@ async fn store_put(
     let receipt = routes
         .command("record.put", payload, Some(format!("channels:{suffix}")))
         .await?;
-    Ok(receipt
-        .as_object()
-        .and_then(|o| o.get("version"))
-        .and_then(Value::as_i64)
-        .unwrap_or(expected_version + 1))
+    receipt["version"]
+        .as_i64()
+        .filter(|version| Some(*version) == expected_version.checked_add(1))
+        .ok_or_else(|| {
+            RouteStorageError::new(
+                "database_integrity",
+                "Channel update returned an invalid version receipt",
+                false,
+                None,
+                None,
+            )
+        })
 }
 
 async fn store_list(
@@ -2347,8 +2354,13 @@ async fn handle_bot_account_update(
     }
 
     let enabled_opt = parsed.get("enabled").and_then(Value::as_bool);
-    let pair_opt = parsed.get("pair").and_then(Value::as_bool);
     let login_opt = parsed.get("login").and_then(Value::as_bool);
+    // These settings withdraw persisted authority or cancel setup. They
+    // do not call a remote platform or change account credentials.
+    let stop_only = !parsed.is_empty()
+        && parsed.iter().all(|(field, value)| {
+            matches!(field.as_str(), "enabled" | "pair" | "login") && *value == false
+        });
 
     let key = format!("u{owner_id}/account/{channel}");
     let (account_opt, _) = match store_get(routes, &key).await {
@@ -2495,18 +2507,31 @@ async fn handle_bot_account_update(
         }
     }
 
-    // Dynamic fallthroughs for live probes, QR login, or active/enabling supervisor sessions.
+    let unavailable = match channel {
+        "qq" => "qq_unavailable",
+        "wechat" => "wechat_unavailable",
+        _ => "channel_runtime_unavailable",
+    };
     if channel == "qq" && resolved_secret.is_some() && app_id.is_some() {
-        return None;
+        return Some(channel_error(
+            method, unavailable, "Live QQ probing requires the native channel runtime",
+            path, request_id,
+        ));
     }
     if login_opt == Some(true) {
-        return None;
+        return Some(channel_error(
+            method, unavailable, "QR login requires the native channel runtime",
+            path, request_id,
+        ));
     }
-    if was_enabled || enabled_opt == Some(true) {
-        return None;
+    if !stop_only && (was_enabled || enabled_opt == Some(true)) {
+        return Some(channel_error(
+            method, unavailable, "Enabling this channel requires the native channel runtime",
+            path, request_id,
+        ));
     }
 
-    // Safe disabled -> disabled update (supervisor notify_account_changed is a guaranteed no-op).
+    // Changes requiring a platform session were already refused above.
     let config_dir = routes.config_dir();
     if let Some(sec) = pasted_secret {
         let cfg = config_dir.clone();
@@ -2517,86 +2542,76 @@ async fn handle_bot_account_update(
         })
         .await;
         if !matches!(save_res, Ok(Ok(_))) {
-            return None;
+            return Some(crate::routes::v4_internal_error(
+                method, "Failed to store the channel secret", path, request_id,
+            ));
         }
     }
 
     let moment = now_millis();
-    let mut saved_account = Map::new();
+    let credential = cred_update
+        .as_ref()
+        .and_then(Option::as_ref)
+        .map(|(name, managed)| json!({"name":name,"managed":managed}));
+    let pairing_code = if parsed.get("pair").and_then(Value::as_bool) == Some(true)
+        || resolved_secret.is_some()
+    {
+        new_pairing_code()
+    } else {
+        String::new()
+    };
+    let mut saved_account = None;
     for _ in 0..4 {
         let (cur_opt, version) = match store_get(routes, &key).await {
             Ok(pair) => pair,
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         };
-        let mut next = cur_opt.unwrap_or_default();
-        if next
+        let current = cur_opt.unwrap_or_default();
+        if !stop_only && current
             .get("enabled")
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            return None;
+            return Some(channel_error(
+                method, unavailable, "The active account requires the native channel runtime",
+                path, request_id,
+            ));
         }
-        if parsed.contains_key("appId") {
-            if let Some(ref aid) = app_id {
-                next.insert("appId".to_owned(), Value::String(aid.clone()));
-            }
-        }
-        if let Some(ref cu) = cred_update {
-            match cu {
-                None => {
-                    next.insert("credential".to_owned(), Value::Null);
-                }
-                Some((name, managed)) => {
-                    next.insert(
-                        "credential".to_owned(),
-                        json!({"name": name, "managed": managed}),
-                    );
-                }
-            }
-        }
-        if pair_opt == Some(false) {
-            next.insert("pairing".to_owned(), Value::Null);
-        } else if channel != "wechat"
-            && (pair_opt == Some(true)
-                || (next.get("identity").is_none_or(Value::is_null)
-                    && next.get("pairing").is_none_or(Value::is_null)
-                    && resolved_secret.is_some()))
-        {
-            next.insert(
-                "pairing".to_owned(),
-                json!({"code": new_pairing_code(), "createdAtMs": moment}),
-            );
-        }
-        if login_opt == Some(false) {
-            next.insert("login".to_owned(), Value::Null);
-        }
-        let has_cred_after = next
-            .get("credential")
-            .and_then(Value::as_object)
-            .and_then(|c| c.get("name"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        if enabled_opt == Some(false) || (login_opt == Some(false) && !has_cred_after) {
-            next.insert("enabled".to_owned(), Value::Bool(false));
-            next.insert(
-                "status".to_owned(),
-                json!({
-                    "state": "disabled",
-                    "detail": "",
-                    "updatedAtMs": moment,
-                    "connectedAtMs": Value::Null,
-                }),
-            );
-        }
+        let plan = tofu_channels_router::channels::platforms::bots_apply_update(&json!({
+            "current": current,
+            "channel": channel,
+            "update": parsed,
+            "app_id": app_id,
+            "has_credential": cred_update.is_some(),
+            "credential": credential,
+            "has_secret": resolved_secret.is_some(),
+            "pairing_code": pairing_code,
+            "moment_ms": moment,
+        }));
+        let Some(next) = plan.ok().and_then(|plan| plan["account"].as_object().cloned()) else {
+            return Some(crate::routes::v4_internal_error(
+                method, "Invalid bot account update", path, request_id,
+            ));
+        };
         match store_put(routes, &key, next.clone(), version).await {
             Ok(_) => {
-                saved_account = next;
+                saved_account = Some(next);
                 break;
             }
             Err(err) if err.code == "database_conflict" => continue,
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         }
     }
+    let Some(saved_account) = saved_account else {
+        let error = RouteStorageError::new(
+            "database_conflict",
+            "The channel account changed during this update",
+            false,
+            None,
+            None,
+        );
+        return Some(v4_storage_problem(method, &error, path, request_id, false));
+    };
 
     if let (Some(cu), Some(prev)) = (&cred_update, current_cred) {
         let prev_managed = prev

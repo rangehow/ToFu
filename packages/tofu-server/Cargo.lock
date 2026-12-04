@@ -1456,6 +1456,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-channels-router"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "hex",
+ "regex",
+ "serde_json",
+ "sha2",
+ "url",
+]
+
+[[package]]
 name = "tofu-contracts"
 version = "0.1.0"
 dependencies = [
@@ -1551,6 +1564,7 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "tofu-browser",
+ "tofu-channels-router",
  "tofu-contracts",
  "tofu-conversation-sync",
  "tofu-front-push",

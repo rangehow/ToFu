@@ -775,6 +775,7 @@ struct ProjectionAccumulator {
     content: String,
     thinking: String,
     tool_rounds: Vec<Value>,
+    rolled_back: Vec<Value>,
     usage: TurnUsageTotals,
 }
 
@@ -793,6 +794,7 @@ impl LiveProjection {
                 content: initial_content,
                 thinking: initial_thinking,
                 tool_rounds: initial_tool_rounds,
+                rolled_back: Vec::new(),
                 usage: TurnUsageTotals::default(),
             }),
         }
@@ -800,8 +802,12 @@ impl LiveProjection {
 }
 
 impl LiveProjection {
-    fn with_restored_usage(self, usage: TurnUsageTotals) -> Self {
-        self.state.lock().unwrap_or_else(|err| err.into_inner()).usage = usage;
+    fn with_recovery_history(self, usage: TurnUsageTotals, rolled_back: Vec<Value>) -> Self {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.usage = usage;
+            state.rolled_back = rolled_back;
+        }
         self
     }
 }
@@ -901,7 +907,7 @@ impl StorageProjection for LiveProjection {
         let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
         let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
         let usage_json = guard.usage.to_projection_json();
-        let projection = json!({
+        let mut projection = json!({
             "content": guard.content,
             "thinking": guard.thinking,
             "toolRounds": guard.tool_rounds,
@@ -910,6 +916,9 @@ impl StorageProjection for LiveProjection {
         .as_object()
         .unwrap()
         .clone();
+        if !guard.rolled_back.is_empty() {
+            projection.insert("rolledBack".into(), json!(guard.rolled_back));
+        }
         let (status, event_type, settlement) = if let Some(summary) = terminal {
             let status = match summary.get("status").and_then(Value::as_str) {
                 Some("aborted" | "interrupted") => "interrupted",
@@ -1493,6 +1502,15 @@ fn load_adopted_checkpoint(
     .map_err(|err| (err.code.as_str().to_owned(), err.detail))
 }
 
+fn is_attended_checkpoint_recovery(attempt: &Value, config: &Map<String, Value>) -> bool {
+    let marker = match attempt["operation"].as_str() {
+        Some("continue") => "_attendedCheckpointContinue",
+        Some("checkpoint_resume") => "_attendedCheckpointRewind",
+        _ => return false,
+    };
+    config.get(marker) == Some(&Value::Bool(true))
+}
+
 /// Match every durable model entry to an explicit, paid result receipt. A
 /// crash between entry and receipt stands down even with an older checkpoint.
 fn attended_checkpoint_usage(events: &[Value]) -> Option<TurnUsageTotals> {
@@ -1994,7 +2012,7 @@ fn recover_crashed_running_attempt(
     // A second recovery of an explicit checkpoint Continue would need the
     // paid lineage of more than one source Attempt, so retain its interrupted head.
     if project_dispatch
-        || config_map.get("_attendedCheckpointContinue") == Some(&Value::Bool(true))
+        || is_attended_checkpoint_recovery(attempt, &config_map)
         || worker_cancellation_requested(&closed)
         || ctx.shutdown.load(Ordering::SeqCst)
     {
@@ -2371,8 +2389,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         turn_id: turn_id.to_owned(),
         attempt_id: attempt_id.to_owned(),
     };
-    let attended_checkpoint = attempt["operation"] == "continue"
-        && attempt_config.get("_attendedCheckpointContinue") == Some(&Value::Bool(true));
+    let attended_checkpoint = is_attended_checkpoint_recovery(&attempt, &attempt_config);
     let has_resume_source = attempt_config.get("_resumeSource").is_some_and(Value::is_object);
     let prepared_checkpoint = (attended_checkpoint && has_resume_source)
         .then(|| load_adopted_checkpoint(&ctx.client, &identity, &claim, &attempt_config));
@@ -2658,7 +2675,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                         adopted.committed_content.clone(),
                         if attended_checkpoint { String::new() } else { adopted.committed_thinking.clone() },
                         initial_rounds,
-                    ).with_restored_usage(resumed_usage));
+                    ).with_recovery_history(resumed_usage, adopted.rolled_back));
                     match StorageV2DurableStore::new(
                         Arc::clone(&ctx.client),
                         identity,
@@ -3509,4 +3526,28 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
 
     authority.client.close();
     Ok(())
+}
+
+#[cfg(test)]
+mod checkpoint_projection_tests {
+    use super::*;
+
+    #[test]
+    fn rewound_projection_keeps_the_draft_out_of_the_live_reply() {
+        let source = json!([{"attemptId":"source","content":"Abandoned draft"}]);
+        let projection = LiveProjection::new(5, 1, String::new(), String::new(), Vec::new())
+            .with_recovery_history(TurnUsageTotals { input_tokens: 90, ..Default::default() }, source.as_array().unwrap().clone());
+        let identity = StorageIdentity {
+            owner_user_id: 1, conversation_id: "conv".into(), task_id: "task".into(),
+            turn_id: "turn".into(), attempt_id: "successor".into(),
+        };
+        let delta = projection.prepare(&identity, &json!({"type":"delta","content":"New answer"}), None).unwrap();
+        assert_eq!(delta.projection["content"], "New answer");
+        assert_eq!(delta.projection["usage"]["inputTokens"], 90);
+        assert_eq!(delta.projection["rolledBack"], source);
+        let completed = projection.prepare(&identity, &json!({"type":"done","finishReason":"stop"}),
+            Some(&json!({"status":"completed"}))).unwrap();
+        assert_eq!(completed.projection["content"], "New answer");
+        assert_eq!(completed.projection["rolledBack"], source);
+    }
 }

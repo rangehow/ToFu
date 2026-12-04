@@ -87,6 +87,8 @@ struct Host {
     bound_owner: Option<u64>,
     #[cfg(feature = "native-network")]
     github: Option<Arc<crate::network::github_outbox::GitHubMount>>,
+    #[cfg(feature = "native-network")]
+    search: Option<crate::managed_search::ManagedSearch>,
     settings: Arc<RwLock<Settings>>,
     bridges: Mutex<BTreeMap<Option<u64>, Arc<Bridge>>>,
     calls: Mutex<BTreeMap<String, CancellationToken>>,
@@ -178,6 +180,27 @@ impl Host {
             self.owner(params)?;
         }
         match method {
+            #[cfg(feature = "native-network")]
+            "native_web_search" => {
+                let search = self.search.as_ref().ok_or_else(|| {
+                    CallError::Invalid("Web search requires an owner-bound host".into())
+                })?;
+                let cancel = CancellationToken::new();
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(id.to_owned(), cancel.clone());
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(CallError::Cancelled("Web search cancelled".into())),
+                    result = search.run(params) => result,
+                };
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(id);
+                result
+            }
             #[cfg(feature = "native-network")]
             "channel_github_account_probe" => {
                 if self.bound_owner.is_none() {
@@ -688,6 +711,8 @@ pub async fn run() -> std::io::Result<()> {
             close: None,
             #[cfg(feature = "native-network")]
             github: None,
+            #[cfg(feature = "native-network")]
+            search: None,
         })
     })
     .await
@@ -698,6 +723,8 @@ struct HostCallbacks {
     close: Option<Box<dyn FnOnce()>>,
     #[cfg(feature = "native-network")]
     github: Option<Arc<crate::network::github_outbox::GitHubMount>>,
+    #[cfg(feature = "native-network")]
+    search: Option<crate::managed_search::ManagedSearch>,
 }
 
 /// Run the child bound to the resident's authenticated owner and Settings root.
@@ -720,15 +747,20 @@ pub async fn run_native(
             Arc::new(crate::network::github_outbox::GitHubMount::new(
                 owner_id,
                 path,
-                config_dir,
+                config_dir.clone(),
                 native.clone(),
             ))
         });
+        let search = crate::managed_search::ManagedSearch::new(
+            config_dir,
+            native.exact_client(Some("global".into())),
+        );
         let close = native.clone();
         Ok(HostCallbacks {
             binding: native,
             close: Some(Box::new(move || close.close())),
             github,
+            search: Some(search),
         })
     })
     .await
@@ -759,6 +791,8 @@ async fn run_with_binding(
         bound_owner: owner,
         #[cfg(feature = "native-network")]
         github: callbacks.github,
+        #[cfg(feature = "native-network")]
+        search: callbacks.search,
         settings: Arc::new(RwLock::new(Settings::default())),
         bridges: Mutex::new(BTreeMap::new()),
         calls: Mutex::new(BTreeMap::new()),

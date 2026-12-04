@@ -23,6 +23,8 @@ pub mod generated_pyunicode;
 pub mod health_probe;
 pub mod host;
 pub mod launcher;
+#[cfg(feature = "native-network")]
+mod managed_search;
 pub mod names;
 pub mod network;
 pub mod progressive;

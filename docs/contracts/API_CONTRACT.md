@@ -1133,6 +1133,15 @@ Later Turns and their saved branches stay available. The resumed request
 starts from the verified checkpoint messages. The rollback history remains
 visible after the successor settles.
 
+With `operation: "answer_guidance"` and `guidanceId`, the Turn Attempt route
+answers the currently waiting `ask_human` question in its original Attempt.
+The resident matches the authenticated tenant and owner with the exact
+conversation, Turn, Attempt and question it registered. Storage checks the
+submitted projection revision and commits the answer before the tool wakes.
+An identical command replays the durable acceptance. A stale revision, a
+changed answer or a mismatched question cannot wake the tool. The scoped
+form requires a running question.
+
 ### 2.16 Content-addressed Paper report start
 
 `POST /api/v4/paper/report/start` accepts either an ingest-minted

@@ -426,26 +426,43 @@ pub(crate) fn commit_human_guidance_answer(
     turn_id: &str,
     guidance_id: &str,
     response: &str,
-) -> Result<(), StoreError> {
+    command: Option<&tofu_contracts::live_guidance::LiveGuidanceCommand>,
+) -> Result<Value, StoreError> {
     if client.owner_id() != owner_user_id || conversation_id.is_empty() || turn_id.is_empty() {
         return Err(refused("Invalid human guidance Turn identity"));
     }
-    let receipt = Sha256::digest(format!("{guidance_id}\0{response}").as_bytes());
-    let command_id = format!("guidance-answer:{receipt:x}");
-    let payload = json!({
-        "user_id": owner_user_id,
-        "conversation_id": conversation_id,
-        "turn_id": turn_id,
-        "expected_projection_revision": 0,
-        "human_guidance_answer": {
-            "guidanceId": guidance_id,
-            "response": response,
-            "commandId": command_id,
+    let mut answer = json!({"guidanceId": guidance_id, "response": response});
+    let (command_id, receipt_id, revision) = if let Some(command) = command {
+        let target = &command.target;
+        if !command.is_valid() || client.tenant_id() != Some(target.tenant_id)
+            || target.conversation_id != conversation_id || target.turn_id != turn_id
+        {
+            return Err(refused("Invalid live guidance Turn scope"));
         }
+        answer["expectedAttemptId"] = json!(target.attempt_id);
+        answer["expectedProjectionRevision"] = json!(command.expected_projection_revision);
+        let receipt = Sha256::digest(format!("{conversation_id} {turn_id} {} {}",
+            target.attempt_id, command.command_id).as_bytes());
+        (command.command_id.clone(), format!("live-guidance:{receipt:x}"), command.expected_projection_revision)
+    } else {
+        let receipt = Sha256::digest(format!("{guidance_id} {response}").as_bytes());
+        let command_id = format!("guidance-answer:{receipt:x}");
+        (command_id.clone(), command_id, 0)
+    };
+    answer["commandId"] = json!(command_id);
+    let payload = json!({
+        "user_id": owner_user_id, "conversation_id": conversation_id, "turn_id": turn_id,
+        "expected_projection_revision": revision, "human_guidance_answer": answer,
     });
-    client.command("turn.projection.update", payload.as_object(), Some(&command_id), None)
+    let result = client.command("turn.projection.update", payload.as_object(), Some(&receipt_id), None)
         .map_err(storage_error)?;
-    Ok(())
+    if let Some(command) = command {
+        let revision = result["conversationRevision"].as_u64()
+            .filter(|_| result["turn"]["currentAttemptId"] == command.target.attempt_id)
+            .ok_or_else(|| acknowledgement("Storage did not acknowledge the scoped guidance answer"))?;
+        return Ok(json!({"conversationRevision":revision,"idempotentReplay":result["idempotentReplay"] == true}));
+    }
+    Ok(Value::Null)
 }
 
 /// Dispatch an accepted Attempt onto the durable worker queue (`turn.attempt.dispatch_worker`).

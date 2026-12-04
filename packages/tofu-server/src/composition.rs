@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
+use tofu_core_rs::engine::tools::McpHostClient;
 use tofu_front_host::conversation_sse::ConversationSse;
 use tofu_front_host::routes::NativeRoutes;
 use tofu_front_host::storage_auth::{default_owner_id, AuthGate};
@@ -89,8 +90,17 @@ fn native_execution(
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty()),
     };
+    let search_host = resident_control
+        .is_none()
+        .then(|| McpHostClient::discover_binary(None, Some(&engine_config.data_root)))
+        .flatten();
     let mut factory = NativeEnginePortsFactory::new(engine_config);
-    if let Some(browser) = browser { factory = factory.with_browser(browser); }
+    if let Some(binary) = search_host {
+        factory = factory.with_web_search_host(binary, config.data_dir.join("config"));
+    }
+    if let Some(browser) = browser {
+        factory = factory.with_browser(browser);
+    }
     let factory = Arc::new(factory);
     let commands = factory.command_registry().cloned().expect("native factory owns live commands");
     let human_gates = Arc::clone(factory.human_gates());

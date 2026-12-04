@@ -23,7 +23,7 @@ fn resident_child() {
         provider_base_url: Some(std::env::var("TOFU_CHECKPOINT_MOCK").unwrap()),
         worker_id: Some("checkpoint-fixture-resident".into()),
         control_file: None,
-        state_file: None,
+        state_file: std::env::var_os("TOFU_TEST_GUIDANCE_STATE").map(PathBuf::from),
         proxy_url: None,
         mcp_host_bin: None,
         search_cli_bin: None,
@@ -473,5 +473,218 @@ fn verify_attended_resume(operation: &str) {
             later["projection"]["_branchLanes"][0]["title"],
             "Retain this saved branch"
         );
+    }
+}
+
+#[test]
+fn scoped_live_guidance_answers_the_running_attempt_over_http() {
+    use tofu_core_rs::engine::resident::{CommandControlClient, ControlEndpoint};
+
+    let root = scratch("scoped-live-guidance");
+    let authority = authority_with_database(Some(Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ))));
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        authority.port,
+        TOKEN.as_bytes(),
+        1,
+        Some(1),
+    ))
+    .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let server = start_server_in(root.clone(), authority.port, |_, command| {
+        command
+            .env("TOFU_PROCESS_ROLE", "api")
+            .env_remove("TOFU_PROJECT_PATH");
+    });
+    let conversation = "guide-actual-resident";
+    let create = json!({"user_id":1,"conv_id":conversation,"settings":{"model":"gpt-4.1"}});
+    client
+        .command(
+            "conversation.create",
+            create.as_object(),
+            Some(conversation),
+            None,
+        )
+        .unwrap();
+    let started = post(
+        &server,
+        &format!("/api/v4/conversations/{conversation}/turns"),
+        &json!({"commandId":"original","message":"Ask about a target","config":{"model":"gpt-4.1"}}),
+        200,
+    );
+    let turn_id = started["data"]["turn"]["turnId"].as_str().unwrap();
+    let attempt_id = started["data"]["attempt"]["attemptId"].as_str().unwrap();
+
+    let mock = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = mock.local_addr().unwrap();
+    let (sent, received) = mpsc::channel();
+    let serving = thread::spawn(move || {
+        for reply_to_tool in [false, true] {
+            let (client, _) = mock.accept().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(client);
+            let mut size = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let mut bytes = vec![0; size];
+            reader.read_exact(&mut bytes).unwrap();
+            let payload: Value = serde_json::from_slice(&bytes).unwrap();
+            let frames = if reply_to_tool {
+                sent.send(payload).unwrap();
+                vec![
+                    json!({"choices":[{"index":0,"delta":{"content":"Answered the live question"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":10,"completion_tokens":5}}),
+                ]
+            } else {
+                vec![
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"ask-live","type":"function",
+                    "function":{"name":"ask_human","arguments":"{\"question\":\"Which target?\"}"}}]},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
+                        "usage":{"prompt_tokens":12,"completion_tokens":7}}),
+                ]
+            };
+            let mut stream = String::new();
+            for frame in frames {
+                stream.push_str(&format!("data: {frame}\n\n"));
+            }
+            stream.push_str("data: [DONE]\n\n");
+            write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}",stream.len()).unwrap();
+        }
+    });
+
+    std::fs::write(
+        root.join("resident-storage.json"),
+        json!({
+            "host":"127.0.0.1","port":authority.port,"token":TOKEN,"tenantId":1,"ownerId":1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let state = root.join("data/execution-service.json");
+    let log = std::fs::File::create(root.join("resident.stderr")).unwrap();
+    let mut worker = RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "checkpoint_continue::resident_child",
+                "--nocapture",
+            ])
+            .env("TOFU_CHECKPOINT_FIXTURE", &root)
+            .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
+            .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+        address,
+        data_dir: root.clone(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    };
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let (current_turn, guidance_id) = loop {
+        let current = read_turn_record(&client, 1, conversation, turn_id).unwrap();
+        let guidance = current["projection"]["toolRounds"]
+            .as_array()
+            .and_then(|rounds| {
+                rounds
+                    .iter()
+                    .find(|round| round["status"] == "awaiting_human")
+                    .and_then(|round| round["guidanceId"].as_str())
+                    .map(str::to_owned)
+            });
+        if let Some(guidance) = guidance {
+            break (current, guidance);
+        }
+        assert!(
+            Instant::now() < deadline && worker.child.try_wait().unwrap().is_none(),
+            "{current}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    let endpoint = ControlEndpoint::from_current_service_state(&state).unwrap();
+    let revision = current_turn["projectionRevision"].as_u64().unwrap();
+    for (owner, tenant, conv, target, attempt) in [
+        (2, 1, conversation, turn_id, attempt_id),
+        (1, 2, conversation, turn_id, attempt_id),
+        (1, 1, "different-conversation", turn_id, attempt_id),
+        (1, 1, conversation, "different-turn", attempt_id),
+        (1, 1, conversation, turn_id, "different-attempt"),
+    ] {
+        let response = CommandControlClient::call(&endpoint,"guidance_answer",&guidance_id,owner,json!({
+            "response":"forged","liveCommand":{"target":{"tenantId":tenant,"conversationId":conv,
+                "turnId":target,"attemptId":attempt},"commandId":"forged","expectedProjectionRevision":revision},
+        }),None).unwrap();
+        assert!(response.is_null());
+    }
+    let stale = CommandControlClient::call(&endpoint, "guidance_answer", &guidance_id, 1, json!({
+        "response":"stale worker frame","liveCommand":{"target":{"tenantId":1,"conversationId":conversation,
+            "turnId":turn_id,"attemptId":attempt_id},"commandId":"stale-frame","expectedProjectionRevision":revision - 1},
+    }),None).unwrap_err();
+    assert_eq!(stale.code, "turn_projection_stale");
+    let route = format!("/api/v4/conversations/{conversation}/turns/{turn_id}/attempts");
+    let mut request = json!({"commandId":"answer-live","operation":"answer_guidance","config":{},
+        "guidanceId":guidance_id,"humanResponse":" Keep my exact answer ","expectedProjectionRevision":revision});
+    let mut wrong_question = request.clone();
+    wrong_question["guidanceId"] = json!("another-question");
+    post(&server, &route, &wrong_question, 404);
+    request["expectedProjectionRevision"] = json!(revision - 1);
+    assert_eq!(
+        post(&server, &route, &request, 409)["code"],
+        "turn_projection_stale"
+    );
+    request["expectedProjectionRevision"] = json!(revision);
+    let accepted = post(&server, &route, &request, 200);
+    assert_eq!(accepted["data"]["attempt"]["attemptId"], attempt_id);
+    assert_eq!(accepted["data"]["idempotentReplay"], false);
+    let replay = post(&server, &route, &request, 200);
+    assert_eq!(replay["data"]["attempt"]["attemptId"], attempt_id);
+    assert_eq!(replay["data"]["idempotentReplay"], true);
+    let mut different = request.clone();
+    different["humanResponse"] = json!("Different answer");
+    post(&server, &route, &different, 409);
+    different = request;
+    different["commandId"] = json!("different-command");
+    post(&server, &route, &different, 409);
+    let wire = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    let tool = wire["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap();
+    let answer: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+    assert_eq!(answer["response"], " Keep my exact answer ");
+    serving.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
+        if turn["status"] == "completed" {
+            assert_eq!(turn["projection"]["content"], "Answered the live question");
+            let receipts: Vec<_> = turn["projection"]["toolRounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|round| round["guidanceId"] == guidance_id)
+                .collect();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0]["guidanceAnswerAttemptId"], attempt_id);
+            assert_eq!(receipts[0]["guidanceAnswerCommandId"], "answer-live");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{turn}");
+        thread::sleep(Duration::from_millis(25));
     }
 }

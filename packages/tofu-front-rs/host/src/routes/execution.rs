@@ -11,6 +11,7 @@ use std::time::SystemTime;
 
 use http::StatusCode;
 use serde_json::Value;
+pub use tofu_contracts::live_guidance::{LiveGuidanceCommand, LiveGuidanceTarget};
 
 /// A typed refusal from the composed execution owner.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -140,6 +141,18 @@ pub trait TaskExecutionPort: Send + Sync {
             "Execution operation unsupported",
             "The execution owner cannot accept human guidance.",
         ))
+    }
+
+    fn answer_attended_guidance(
+        &self,
+        _owner: i64,
+        _guidance_id: &str,
+        _response: &str,
+        _command: &LiveGuidanceCommand,
+    ) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(StatusCode::SERVICE_UNAVAILABLE,
+            "execution_host_unavailable", "Execution host unavailable",
+            "The execution owner cannot confirm a scoped guidance answer."))
     }
 
     /// Stop the current command while keeping the Turn active.

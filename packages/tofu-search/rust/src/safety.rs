@@ -679,6 +679,7 @@ pub fn check_host_safe_sync<S: AsRef<str>>(host: &str, allow_private_hosts: &[S]
 }
 
 /// Async SSRF check matching `fetch/utils.py:_host_is_safe`.
+#[cfg(feature = "http-runtime")]
 pub async fn check_host_safe_async<S: AsRef<str>>(host: &str, allow_private_hosts: &[S]) -> bool {
     let h = host.trim().trim_matches(['[', ']']);
     if h.is_empty() {
@@ -1164,6 +1165,7 @@ pub struct FetchRefusal {
     pub detail: String,
 }
 
+#[cfg(feature = "http-runtime")]
 pub async fn check_url_fetchable_async(
     url: &str,
     policy: &SafetyPolicy,

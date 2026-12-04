@@ -446,6 +446,13 @@ exclusive control. HyperFrames renders the scenes, FFmpeg assembles
 the film and FFprobe checks the scene and final video before the existing
 media publication receipt installs the artifacts and marks the job finished.
 
+The owner also accepts the saved `final.srt` or `scenes.json` from a
+completed native Motion job belonging to the same tenant and user. It reads
+the fixed artifact under the film publication lock and snapshots its contents
+at admission. Saved storyboards supply text, timing and transitions for the
+local template renderer. Each source uses the same 2 MiB text budget as
+inline Motion submissions.
+
 **Media toolchain — Problem:** rendering and frame extraction need FFmpeg with libx264 and libass, but a mandatory dependency taxes every chat-only install and adds a failure surface unrelated to chat. **Decision:** development and isolated verification resolve the declared persistent `ffmpeg` project toolchain, which tracks the current conda-forge release; released builds bootstrap a pinned `imageio-ffmpeg` wheel (`PINNED_IMAGEIO_FFMPEG`, bundled FFmpeg recorded beside it) on first use, so a future FFmpeg release cannot change shipped behavior by removing an option the code still passes. **Alternatives considered:** a mandatory `install.sh` dependency (larger install, new failure surface) and an unpinned `pip install imageio-ffmpeg` (the wheel already drifted to an FFmpeg release that removed `-vsync`, breaking real extraction until the code used `-fps_mode`).
 
 Motion polling reconstructs the standard terminal replay page for owned jobs

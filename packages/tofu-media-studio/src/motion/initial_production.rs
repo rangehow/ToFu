@@ -18,6 +18,10 @@ use super::{
     concat, engine_helpers, gates, runtime_assets, srt, storyboard, subtitle, template, timeline,
 };
 
+#[path = "initial_sources.rs"]
+mod initial_sources;
+pub use initial_sources::{accept_initial_video_from_artifact, InitialVideoArtifact};
+
 pub const INITIAL_TASK_PREFIX: &str = "motion-initial-";
 /// Use this boundary before entering the native initial-motion job namespace.
 pub fn is_initial_task_id(task: &str) -> bool {
@@ -56,6 +60,8 @@ struct StoredRequest {
     burn_in: bool,
     #[serde(default, skip_serializing_if = "is_first_attempt")]
     attempt: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    storyboard: Option<Vec<Value>>,
 }
 
 fn is_first_attempt(attempt: &u64) -> bool {
@@ -105,12 +111,22 @@ pub fn accept_initial_video_with_subtitles(
     spec: &InitialVideoSpec,
     burn_in: bool,
 ) -> io::Result<InitialVideoAcceptance> {
+    admit_initial_video(data_dir, tenant_id, owner_user_id, spec, burn_in, None)
+}
+
+fn admit_initial_video(
+    data_dir: &Path,
+    tenant_id: u64,
+    owner_user_id: u64,
+    spec: &InitialVideoSpec,
+    burn_in: bool,
+    storyboard: Option<Vec<Value>>,
+) -> io::Result<InitialVideoAcceptance> {
     if tenant_id == 0 || owner_user_id == 0 {
         return Err(invalid(
             "motion production requires an owning tenant and user",
         ));
     }
-    storyboard_for(spec)?;
     let mut request = StoredRequest {
         version: 1,
         tenant_id,
@@ -118,7 +134,9 @@ pub fn accept_initial_video_with_subtitles(
         spec: spec.clone(),
         burn_in,
         attempt: 0,
+        storyboard,
     };
+    let (scenes, _) = storyboard_for(&request)?;
     let mut encoded = serde_json::to_vec(&request)?;
     let first_task_id = task_id_for(&encoded);
     let jobs = directory(
@@ -164,7 +182,17 @@ pub fn accept_initial_video_with_subtitles(
     let staging = directory(&jobs, &staging_name)?;
     let result = (|| {
         write_new(&staging.join(REQUEST), &encoded)?;
-        write_new(&staging.join("transcription.srt"), spec.srt.as_bytes())?;
+        let storyboard_subtitles;
+        let source_subtitles = if request.storyboard.is_some() {
+            storyboard_subtitles = engine_helpers::build_sidecar_srt(&scenes);
+            &storyboard_subtitles
+        } else {
+            &spec.srt
+        };
+        write_new(
+            &staging.join("transcription.srt"),
+            source_subtitles.as_bytes(),
+        )?;
         let mut manifest = json!({
             "schema_version":1, "task_id":task_id, "user_id":owner_user_id, "tenant_id":tenant_id,
             "source_kind":"scenes", "width":spec.width, "height":spec.height, "quality":spec.quality,
@@ -238,7 +266,7 @@ pub fn render_initial_video(
         request,
         &job,
         &stage,
-        &stored.spec,
+        &stored,
         &manifest,
         &mut |command| {
             if is_cancelled() {
@@ -269,13 +297,17 @@ pub fn render_initial_video(
     result
 }
 
-fn storyboard_for(spec: &InitialVideoSpec) -> io::Result<(Vec<Value>, Value)> {
+fn storyboard_for(request: &StoredRequest) -> io::Result<(Vec<Value>, Value)> {
+    let spec = &request.spec;
     if !matches!(
         (spec.width, spec.height),
         (1080, 1440 | 1920 | 1080) | (1920, 1080)
     ) || !matches!(spec.quality.as_str(), "draft" | "standard" | "high")
     {
         return Err(invalid("invalid motion production aspect or quality"));
+    }
+    if let Some(saved) = &request.storyboard {
+        return Ok(with_timeline(saved.clone()));
     }
     let (entries, skipped) = srt::parse_srt(&spec.srt);
     if entries.is_empty() || skipped != 0 {
@@ -291,29 +323,34 @@ fn storyboard_for(spec: &InitialVideoSpec) -> io::Result<(Vec<Value>, Value)> {
     }
     let span = srt::total_span(&entries);
     // Original fallback storyboard defaults and template duration floor.
-    let mut scenes = storyboard::build_storyboard(&entries, 2.0, 6.0, 12.0);
+    let scenes = storyboard::build_storyboard(&entries, 2.0, 6.0, 12.0);
     let findings = gates::check_storyboard(&json!(scenes), [span.0, span.1], 0.1);
     if !findings.is_empty() {
         return Err(invalid(findings.join(" | ")));
     }
+    Ok(with_timeline(scenes))
+}
+
+fn with_timeline(mut scenes: Vec<Value>) -> (Vec<Value>, Value) {
     for scene in &mut scenes {
         let duration =
             scene["end"].as_f64().unwrap_or_default() - scene["start"].as_f64().unwrap_or_default();
         scene["content_duration_s"] = json!(duration.max(0.5));
     }
-    Ok(timeline::normalise_timeline_contract(&scenes, None, FPS))
+    timeline::normalise_timeline_contract(&scenes, None, FPS)
 }
 
 fn render_and_publish(
     request: &InitialVideoRender<'_>,
     job: &Path,
     stage: &Path,
-    spec: &InitialVideoSpec,
+    stored: &StoredRequest,
     manifest: &Value,
     run: &mut dyn FnMut(&mut Command) -> io::Result<Output>,
     begin_publication: impl FnOnce() -> bool,
 ) -> io::Result<InitialVideoResult> {
-    let (scenes, timeline) = storyboard_for(spec)?;
+    let spec = &stored.spec;
+    let (scenes, timeline) = storyboard_for(stored)?;
     if format!("{:x}", Sha256::digest(GSAP)) != runtime_assets::GSAP_SHA256 {
         return Err(invalid(
             "embedded GSAP does not match the verified runtime asset",

@@ -952,6 +952,20 @@ fn ordinary_browser_send_persists_a_worker_job_through_native_storage() {
         "{snapshot}"
     );
     assert_eq!(snapshot["turns"][0]["projection"]["content"], "Run this native Turn");
+    let page = get(
+        server.address,
+        &format!(
+            "/api/v4/conversations/{conversation}/turns/history?segmentPayload=refs&toolPayload=lazy&providerReplayPayload=none&laneId=main&beforeOrdinal=1&limit=1&syncSeq={}&cursor={}",
+            snapshot["syncSeq"].as_i64().unwrap(),
+            snapshot["cursor"].as_str().unwrap(),
+        ),
+    );
+    assert!(page.starts_with("HTTP/1.1 200 "), "{page}");
+    let page: Value = serde_json::from_str(page.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(page["contract"], "tofu.conversation-sync.turn-page/v1");
+    assert_eq!(page["cursor"], snapshot["cursor"]);
+    assert_eq!(page["turns"][0]["turnId"], snapshot["turns"][0]["turnId"]);
+    assert_eq!(page["turns"].as_array().unwrap().len(), 1);
 }
 
 #[test]

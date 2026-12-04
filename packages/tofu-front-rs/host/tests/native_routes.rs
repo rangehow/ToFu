@@ -1494,31 +1494,29 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
             "entries": [{"turnId": "turn-1", "actor": "human", "ordinal": 0, "roundNumber": 1}]
         })),
     );
-    // Turn history page.
-    store.push_turn_page(
-        1,
-        "conv-1",
-        Ok(json!({
-            "conversationRevision": 3,
-            "syncSequence": 6,
-            "authorityEpoch": EPOCH_A,
-            "headDigest": DIGEST_6,
-            "anchorDigest": DIGEST_5,
-            "laneId": "main",
-            "beforeOrdinal": 1,
-            "nextBeforeOrdinal": null,
-            "hasMore": false,
-            "totalTurns": 1,
-            "turns": [{
-                "turnId": "turn-1",
-                "actor": "human",
-                "status": "completed",
-                "projectionRevision": 1,
-                "projection": {"content": "hello world"}
-            }],
-            "attempts": []
-        })),
-    );
+    // Both representations must agree on the authority's page and lineage.
+    let page = json!({
+        "conversationRevision": 3,
+        "syncSequence": 6,
+        "authorityEpoch": EPOCH_A,
+        "headDigest": DIGEST_6,
+        "anchorDigest": DIGEST_5,
+        "laneId": "main",
+        "beforeOrdinal": 1,
+        "nextBeforeOrdinal": null,
+        "hasMore": false,
+        "totalTurns": 1,
+        "turns": [{
+            "turnId": "turn-1",
+            "actor": "human",
+            "status": "completed",
+            "projectionRevision": 1,
+            "projection": {"content": "hello world"}
+        }],
+        "attempts": []
+    });
+    store.push_turn_page(1, "conv-1", Ok(page.clone()));
+    store.push_turn_page(1, "conv-1", Ok(page));
 
     let mut tokens = HashMap::new();
     tokens.insert(
@@ -1620,6 +1618,21 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
         "text:terminal"
     );
     assert!(hb["cursor"].as_str().unwrap().starts_with("c2."));
+    let reference_history = send(
+        server.addr,
+        "GET",
+        &format!(
+            "/api/v4/conversations/conv-1/turns/history?laneId=main&syncSeq=5&cursor={cursor}&segmentPayload=refs&toolPayload=lazy&providerReplayPayload=none"
+        ),
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(reference_history.status, 200);
+    assert_eq!(reference_history.json()["cursor"], hb["cursor"]);
+    assert_eq!(
+        reference_history.json()["turns"][0]["projection"]["content"],
+        hb["turns"][0]["projection"]["content"]
+    );
 
     // 4. GET /api/v4/conversations/conv-1/turns is 405 (only POST exists in contract).
     let method_405 = send(
@@ -1635,29 +1648,20 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
     // Zero upstream hits before testing explicit proxy fall-throughs!
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 5. Dynamic proxy fall-throughs (refs and legacy turn) proxy cleanly!
-    for (method, path) in [
-        (
-            "GET",
-            "/api/v4/conversations/conv-1/turns/history?laneId=main&syncSeq=5&segmentPayload=refs",
-        ),
-        ("GET", "/api/v4/conversations/conv-1/turns/turn-legacy"),
-    ] {
-        let resp = send(
-            server.addr,
-            method,
-            path,
-            &[("Authorization", "Bearer tofu_live_owner1")],
-        )
-        .await;
-        assert_eq!(resp.status, 200, "{method} {path}");
-        assert_eq!(
-            resp.headers.get("x-proxied-by").map(String::as_str),
-            Some("upstream"),
-            "{method} {path} should have proxied"
-        );
-    }
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 2);
+    // 5. Legacy single-Turn projection still uses the existing compatibility path.
+    let legacy = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-1/turns/turn-legacy",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(legacy.status, 200);
+    assert_eq!(
+        legacy.headers.get("x-proxied-by").map(String::as_str),
+        Some("upstream")
+    );
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
 
     // Verify every storage query carried an explicit owner_user_id.
     let queries = store.recorded_queries();

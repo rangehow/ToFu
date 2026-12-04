@@ -107,7 +107,9 @@ before settlement is projected from the committed task replay into the
 step completion event.
 
 The SQL authority also accepts the prepared role command in one Session.
-The run, its journal opening, the initial task checkpoint and replay event,
+The authenticated SQLite Sidecar advertises this owner-only command with
+`ownerScopedOrchestrationRoleAdmission` in its health response. The run, its
+journal opening, the initial task checkpoint and replay event,
 and the worker job share the run creation receipt. The boot recovery scans
 leave those accepted records for the eventual resident. The SQLite resident
 currently advertises conversation attempts. Durable model starts over the SQL

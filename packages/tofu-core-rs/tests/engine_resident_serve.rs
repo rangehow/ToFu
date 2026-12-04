@@ -3746,6 +3746,19 @@ fn sql_orchestration_role_is_durable_but_resident_does_not_advertise_execution()
             "events":[{"type":"execution_journal_start"},{"type":"execution_journal_ready"}],
         }
     });
+    assert_eq!(client.health(None)["ownerScopedOrchestrationRoleAdmission"], 1);
+    let mut foreign = input.clone();
+    foreign["user_id"] = json!(OWNER_ID + 1);
+    let error = client.command(
+        "orchestration.run.create", foreign.as_object(), Some("foreign-role"), None,
+    ).unwrap_err();
+    assert_eq!(error.code, "database_forbidden");
+    let mut labeled = input.clone();
+    labeled["tenant_id"] = json!("other-tenant");
+    let error = client.command(
+        "orchestration.run.create", labeled.as_object(), Some("labeled-role"), None,
+    ).unwrap_err();
+    assert_eq!(error.code, "database_forbidden");
     let accept = || {
         client.command(
             "orchestration.run.create",
@@ -3781,11 +3794,11 @@ fn sql_orchestration_role_is_durable_but_resident_does_not_advertise_execution()
     assert_eq!(read_worker_job(&client, task_id)["status"], "queued");
 
     let token = "tofu_live_sql_orchestration_role_scope";
-    client.command("credential.create", json!({
+    sqlite_fixture_command(&sidecar.backend, "credential.create", "orch-role-wire-key", json!({
         "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"orch-role-wire-key","name":"scope",
         "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
         "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
-    }).as_object(), Some("orch-role-wire-key"), None).unwrap();
+    }));
     let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
     let refusal = app.request(
         "POST",

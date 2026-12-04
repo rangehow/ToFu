@@ -25,7 +25,9 @@ cutover status and verification evidence.
   self-heal, install jobs, vendored argv, pre-warm markers, npx reconciliation.
 - `network.rs`: outbound HTTP through the shared network authority (plan and
   health from the binding, connect-only failover); `RoutedHttpClient` is
-  rmcp's Streamable HTTP client. `updates.rs`: upstream version checks.
+  rmcp's Streamable HTTP client. `network/native.rs` binds the shared Rust
+  route service, proxy vault and exact transport under `native-network`.
+  `updates.rs`: upstream version checks.
 - `health_probe.rs`, `browser_credentials.rs`: the credential probe contract
   and browser-held credentials.
 - `tool_search.rs`, `progressive.rs`, `connector_guidance.rs`, `registry.rs`:
@@ -60,6 +62,8 @@ from this crate. The integration suite launches
 through the production Rust stdio client. The recorded session checks the
 committed golden results and catalog. The deadline tests check handshake and
 call budgets against separate recorded delays.
+
+Verify the opt-in native binding with `cargo test --locked --offline --features native-network`.
 
 Use `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`
 for additional local checks.

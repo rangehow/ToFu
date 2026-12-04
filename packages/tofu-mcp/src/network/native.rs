@@ -1,0 +1,247 @@
+//! Native binding of the shared outbound route authority to the existing reqwest transport.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use tofu_core_lib::network_auth::route_health::ProbeMethod;
+use tofu_core_lib::network_auth::route_service::{
+    OutboundRouteService, ProbeRequest, ProxyVault, RouteProbe,
+};
+use tofu_core_lib::network_auth::route_specs::ProxyEnvironment;
+use tofu_storage_client::CredentialFiles;
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
+
+use crate::callback::BindingCalls;
+use crate::errors::CallError;
+
+use super::{client_builder, NetworkClient};
+
+struct NativeProxyVault(CredentialFiles);
+
+impl ProxyVault for NativeProxyVault {
+    fn resolve(&self, name: &str) -> Option<String> {
+        // Channel and skill credentials have separate use authorities. A proxy
+        // entry can select a normal vault entry or the Settings-managed proxy key.
+        let name = name.trim().to_ascii_lowercase();
+        if name.starts_with("channel.") || name.starts_with("skill.") {
+            return None;
+        }
+        self.0.read_vault_entry(&name).ok().flatten()
+    }
+}
+
+struct HttpRouteProbe(Handle);
+
+impl RouteProbe for HttpRouteProbe {
+    fn probe(&self, request: ProbeRequest) -> Option<u16> {
+        if request.cancelled() {
+            return None;
+        }
+        // The authority's worker is a plain OS thread. Use the owning
+        // runtime for network I/O without a second runtime or a blocking pool.
+        let status = self.0.block_on(probe_once(
+            request.url.as_str(),
+            request.proxy_url.as_ref().map(|url| url.as_str()),
+            request.method,
+            request.connect_timeout,
+            request.read_timeout,
+        ));
+        status.filter(|_| !request.cancelled())
+    }
+}
+
+async fn probe_once(
+    url: &str,
+    proxy: Option<&str>,
+    method: ProbeMethod,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Option<u16> {
+    let client = client_builder(proxy)
+        .ok()?
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .timeout(connect_timeout + read_timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .ok()?;
+    let builder = match method {
+        ProbeMethod::Head => client.head(url),
+        ProbeMethod::SubscriptionPost => client.post(url).json(&serde_json::json!({})),
+    };
+    Some(builder.send().await.ok()?.status().as_u16())
+}
+
+/// A trusted host supplies its authenticated owner, configuration directory,
+/// runtime and a process-unique report key. No per-call JSON can change these.
+pub struct NativeNetworkOptions {
+    pub owner_id: u64,
+    pub config_dir: PathBuf,
+    pub environment: ProxyEnvironment,
+    pub direct_hosts: Vec<String>,
+    pub report_key: [u8; 32],
+    pub backoff_jitter: fn(Duration) -> Duration,
+}
+
+pub struct NativeNetworkBinding {
+    owner_id: u64,
+    service: Arc<OutboundRouteService>,
+    other_callbacks: Option<Arc<dyn BindingCalls>>,
+}
+
+impl NativeNetworkBinding {
+    pub fn new(
+        options: NativeNetworkOptions,
+        runtime: Handle,
+        other_callbacks: Option<Arc<dyn BindingCalls>>,
+    ) -> Arc<Self> {
+        let owner_id = options.owner_id;
+        let vault = NativeProxyVault(CredentialFiles::in_config_dir(&options.config_dir));
+        let service = OutboundRouteService::new(
+            owner_id,
+            options.config_dir,
+            options.environment,
+            options.direct_hosts,
+            Arc::new(vault),
+            Arc::new(HttpRouteProbe(runtime)),
+            options.report_key,
+            options.backoff_jitter,
+        );
+        Arc::new(Self {
+            owner_id,
+            service,
+            other_callbacks,
+        })
+    }
+
+    pub fn exact_client(self: &Arc<Self>, scope: Option<String>) -> NetworkClient {
+        NetworkClient::exact(self.clone(), scope)
+    }
+
+    pub fn close(&self) {
+        self.service.close();
+    }
+}
+
+impl Drop for NativeNetworkBinding {
+    fn drop(&mut self) {
+        self.service.close();
+    }
+}
+
+#[async_trait]
+impl BindingCalls for NativeNetworkBinding {
+    async fn ask(&self, method: &str, params: Value) -> Result<Value, CallError> {
+        if !matches!(method, "network.route_candidates" | "network.report") {
+            return match &self.other_callbacks {
+                Some(binding) => binding.ask(method, params).await,
+                None => Err(CallError::Unavailable(
+                    "callback handler is not bound".into(),
+                )),
+            };
+        }
+        let owner = self.owner_id;
+        let service = self.service.clone();
+        let method = method.to_owned();
+        let (reply, result) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("tofu-outbound-binding".into())
+            .spawn(move || {
+                let _ = reply.send(service.dispatch(owner, &method, &params));
+            })
+            .map_err(|_| CallError::Error("Network route authority could not dispatch".into()))?;
+        result
+            .await
+            .map_err(|_| CallError::Error("Network route callback terminated".into()))?
+            .map_err(|error| {
+                let reply = error.binding_error();
+                CallError::from_kind(
+                    reply["kind"].as_str().expect("callback error kind"),
+                    reply["message"].as_str().expect("callback error message"),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_proxy_vault_opens_only_non_reserved_exact_entries() {
+        // Fixed synthetic Fernet vector for "fixture:mock-secret".
+        const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        const FIXTURE: &str = "gAAAAABlU_EAAAECAwQFBgcICQoLDA0ODx6vuqqkaj_x9I2IATGWIzSDM3VvDaN4Z8rFvk1e88035RYleWoXsEvswbFsVzysnumE17sWPT1r6e0WOXLGIjc=";
+        let dir = tempfile::tempdir().unwrap();
+        let files = CredentialFiles::in_config_dir(dir.path());
+        std::fs::write(&files.vault_key, KEY).unwrap();
+        std::fs::write(
+            &files.vault_store,
+            serde_json::json!({"entries": {
+                "proxy_local_auth": {"ct": FIXTURE},
+                "channel.u7.github.token": {"ct": FIXTURE},
+                "skill.private": {"ct": FIXTURE},
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let vault = NativeProxyVault(files);
+        assert_eq!(
+            vault.resolve("proxy_local_auth").as_deref(),
+            Some("fixture:mock-secret")
+        );
+        assert_eq!(vault.resolve(" CHANNEL.U7.GITHUB.TOKEN "), None);
+        assert_eq!(vault.resolve("skill.private"), None);
+        assert_eq!(vault.resolve("missing"), None);
+    }
+
+    #[tokio::test]
+    async fn exact_http_probe_sends_only_head_and_does_not_follow_redirects() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let fixture = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            write!(
+                socket.get_mut(),
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:9/changed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ).unwrap();
+            headers
+        });
+        let status = probe_once(
+            "http://destination.test/",
+            Some(&format!("http://fixture:mock-secret@{address}")),
+            ProbeMethod::Head,
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+        )
+        .await;
+        let headers = fixture.join().unwrap();
+        assert_eq!(status, Some(307));
+        assert!(headers.starts_with("HEAD http://destination.test/ HTTP/1.1"));
+        assert!(headers
+            .to_ascii_lowercase()
+            .contains("proxy-authorization: basic "));
+        assert!(!headers.to_ascii_lowercase().contains("\r\nauthorization:"));
+    }
+}

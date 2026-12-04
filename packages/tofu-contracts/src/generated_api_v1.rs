@@ -298,6 +298,38 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "desktop_poll",
     },
     Operation {
+        method: "GET",
+        path: Some("/api/desktop/workspace-stream/{transfer_id}"),
+        rule: "/api/desktop/workspace-stream/<transfer_id>",
+        operation_id: Some("desktop_receive_workspace_stream"),
+        transport: Transport::Http,
+        response_contract: None,
+        raw_success: false,
+        scope: None,
+        public: Some(false),
+        required_scopes: Some(&["agents:bridge"]),
+        bridge: true,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs",
+        handler: "stream",
+    },
+    Operation {
+        method: "PUT",
+        path: Some("/api/desktop/workspace-stream/{transfer_id}"),
+        rule: "/api/desktop/workspace-stream/<transfer_id>",
+        operation_id: Some("desktop_send_workspace_stream"),
+        transport: Transport::Http,
+        response_contract: None,
+        raw_success: false,
+        scope: None,
+        public: Some(false),
+        required_scopes: Some(&["agents:bridge"]),
+        bridge: true,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs",
+        handler: "stream",
+    },
+    Operation {
         method: "POST",
         path: Some("/api/doc/parse"),
         rule: "/api/doc/parse",
@@ -20242,6 +20274,22 @@ pub type DesktopDesktopPollPostResponseN429 = ErrorEnvelope;
 
 /// `500` JSON response of `POST /api/desktop/poll`.
 pub type DesktopDesktopPollPostResponseN500 = ErrorEnvelope;
+
+/// Path and query parameters of `GET /api/desktop/workspace-stream/{transfer_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopReceiveWorkspaceStreamParams {
+    #[serde(rename = "transfer_id")]
+    pub transfer_id: String,
+}
+
+/// Path and query parameters of `PUT /api/desktop/workspace-stream/{transfer_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopSendWorkspaceStreamParams {
+    #[serde(rename = "transfer_id")]
+    pub transfer_id: String,
+}
 
 /// `200` JSON response of `GET /api/oauth/login`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

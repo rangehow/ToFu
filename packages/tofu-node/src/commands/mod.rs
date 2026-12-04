@@ -15,6 +15,7 @@ pub mod gui;
 pub mod paper;
 pub mod project;
 pub mod system;
+pub(crate) mod workspace_transfer;
 
 use crate::util::Stop;
 use serde_json::{json, Value};
@@ -60,7 +61,12 @@ const STREAMED_COMMANDS: &[&str] = &[
 ];
 
 /// Commands the link runs itself: the paper build worker and cancellations.
-const LINK_COMMANDS: &[&str] = &["paper_build", "paper_build_cancel", "egress_cancel"];
+const LINK_COMMANDS: &[&str] = &[
+    "paper_build", "paper_build_cancel", "egress_cancel",
+    tofu_resource_fabric::native_workspace::VERSION,
+    tofu_resource_fabric::native_workspace::EXPORT,
+    tofu_resource_fabric::native_workspace::IMPORT,
+];
 
 pub fn is_streamed(cmd_type: &str) -> bool {
     STREAMED_COMMANDS.contains(&cmd_type)

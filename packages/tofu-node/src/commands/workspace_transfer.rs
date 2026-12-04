@@ -1,0 +1,143 @@
+//! Verified workspace access on this node's paired link. The local share and
+//! the node's own permission switch must both authorize the offered root.
+use serde_json::{json, Value};
+use tofu_resource_fabric::native_workspace::{NativeWorkspaceCommand, IMPORT};
+
+pub(crate) fn run(
+    kind: &str,
+    id: &str,
+    node: &str,
+    base: &str,
+    credential: &str,
+    params: Value,
+) -> Value {
+    let result = execute(kind, id, node, base, credential, params);
+    match result {
+        Ok(result) => result,
+        Err(error) => json!({"error": error}),
+    }
+}
+
+fn approved_root(
+    node: &str,
+    command: &NativeWorkspaceCommand,
+    shares: &[Value],
+    write: bool,
+) -> Result<(), String> {
+    let permitted = shares.iter().any(|share| {
+        let Some(path) = share["path"].as_str() else {
+            return false;
+        };
+        let name = share["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(path);
+        crate::inventory::resources::share_id(node, name) == command.root_id.as_str()
+            && path == command.root_path
+            && (!write || share["read_only"].as_bool() != Some(true))
+    });
+    if permitted {
+        Ok(())
+    } else {
+        Err("The workspace root is outside this node's approved shares.".into())
+    }
+}
+
+#[cfg(unix)]
+fn execute(
+    kind: &str,
+    id: &str,
+    node: &str,
+    base: &str,
+    credential: &str,
+    params: Value,
+) -> Result<Value, String> {
+    use std::{
+        io::{BufReader, BufWriter},
+        os::unix::net::UnixStream,
+        path::Path,
+    };
+    use tofu_resource_fabric::{
+        migration::{export_tree, import_tree, transport_tree_version},
+        native_workspace::{valid_transfer_id, EXPORT, STREAM_PREFIX, VERSION},
+    };
+
+    let command: NativeWorkspaceCommand =
+        serde_json::from_value(params).map_err(|_| "Invalid native workspace command.")?;
+    approved_root(
+        node,
+        &command,
+        &crate::config::share_roots(),
+        kind == IMPORT,
+    )?;
+    let root = Path::new(&command.root_path);
+    let version = if kind == VERSION {
+        match transport_tree_version(root) {
+            Ok(version) => version,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(json!({"missing": true}));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    } else {
+        let expected = command
+            .expected
+            .ok_or("The workspace version is required.")?;
+        if !valid_transfer_id(id) || credential.is_empty() {
+            return Err("The paired link could not authorize the workspace stream.".into());
+        }
+        let url = format!("{base}{STREAM_PREFIX}{id}");
+        match kind {
+            EXPORT => {
+                let (reader, writer) = UnixStream::pair().map_err(|error| error.to_string())?;
+                std::thread::scope(|scope| {
+                    let producing =
+                        scope.spawn(|| export_tree(root, &expected, BufWriter::new(writer)));
+                    let sent = crate::http::put_workspace_stream(&url, credential, reader);
+                    producing
+                        .join()
+                        .map_err(|_| "The workspace producer stopped.")?
+                        .map_err(|error| error.to_string())?;
+                    sent
+                })?;
+                expected
+            }
+            IMPORT => {
+                let response = crate::http::get_workspace_stream(&url, credential)?;
+                import_tree(root, &expected, BufReader::new(response.into_reader()))
+                    .map_err(|error| error.to_string())?
+            }
+            _ => return Err("Unknown native workspace operation.".into()),
+        }
+    };
+    Ok(json!({"version": version}))
+}
+
+#[cfg(not(unix))]
+fn execute(_: &str, _: &str, _: &str, _: &str, _: &str, _: Value) -> Result<Value, String> {
+    Err("Native workspace transfer requires a POSIX node.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tofu_resource_fabric::ResourceId;
+
+    #[test]
+    fn native_transfer_checks_exact_share_path_and_local_write_permission() {
+        let command = NativeWorkspaceCommand {
+            root_id: ResourceId::parse("test.docs").unwrap(),
+            root_path: "/srv/docs".into(),
+            expected: None,
+        };
+        let shares = [json!({"name":"docs", "path":"/srv/docs", "read_only":true})];
+        assert!(approved_root("test", &command, &shares, false).is_ok());
+        assert!(approved_root("test", &command, &shares, true).is_err());
+        assert!(approved_root("other", &command, &shares, false).is_err());
+        let outside = NativeWorkspaceCommand {
+            root_path: "/srv/other".into(),
+            ..command
+        };
+        assert!(approved_root("test", &outside, &shares, false).is_err());
+    }
+}

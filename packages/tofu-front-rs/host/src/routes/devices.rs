@@ -3001,6 +3001,49 @@ async fn handle_desktop_status(
     ))
 }
 
+#[cfg(unix)]
+pub(crate) async fn resource_node_link(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    node: &str,
+) -> Result<Option<(super::desktop_workspace::Link, Value)>, RouteStorageError> {
+    let Some(owner) = require_owner_id(Some(principal)) else {
+        return Ok(None);
+    };
+    if !principal.scopes.contains(BRIDGE_SCOPE) {
+        return Ok(None);
+    }
+    let Some(link) = registered_resource_node_link(routes, owner, &tenant_id_str(Some(principal)), node).await? else {
+        return Ok(None);
+    };
+    if link.credential != principal.key_id {
+        return Ok(None);
+    }
+    let (policy, _) = read_device_policy(routes, owner).await?;
+    Ok(Some((link, ceiling_tiers(&policy, node))))
+}
+
+#[cfg(unix)]
+pub(crate) async fn registered_resource_node_link(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+    node: &str,
+) -> Result<Option<super::desktop_workspace::Link>, RouteStorageError> {
+    let Some((record, _)) = read_node_row(routes, owner, node).await? else {
+        return Ok(None);
+    };
+    let Some(credential) = record["credentialId"].as_str().filter(|_| record["state"] == "active") else {
+        return Ok(None);
+    };
+    Ok(Some(super::desktop_workspace::Link {
+        owner,
+        tenant: tenant.into(),
+        node: node.into(),
+        credential: credential.into(),
+    }))
+}
+
 async fn read_node_row(
     routes: &NativeRoutes,
     owner: i64,

@@ -24,7 +24,8 @@ pub use local::{copy_verified, export_tree, import_tree, transport_tree_version,
 mod transfer;
 #[cfg(unix)]
 pub use transfer::{
-    endpoint_version, run_workspace_transport, transfer_verified, WORKSPACE_TRANSPORT,
+    endpoint_version, run_workspace_transport, stream_workspace_from, stream_workspace_to,
+    transfer_verified, WORKSPACE_TRANSPORT,
 };
 
 use crate::{
@@ -49,6 +50,8 @@ pub struct WorkspaceEndpoint {
     pub filesystem: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ssh: Option<SshEndpoint>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    native: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -58,9 +61,17 @@ struct SshEndpoint {
     settings_sha256: String,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl WorkspaceEndpoint {
     pub fn is_home_path(&self) -> bool {
-        self.ssh.is_none()
+        self.ssh.is_none() && !self.native
+    }
+
+    pub fn uses_native_bridge(&self) -> bool {
+        self.native
     }
 
     pub fn ssh_access<'a>(
@@ -226,11 +237,19 @@ fn endpoint(
         now,
     )
     .map_err(|error| error.message)?;
-    let ssh = if path
+    let local = path
         .access
         .iter()
-        .any(|access| access.kind == AccessKind::Local)
-    {
+        .any(|access| access.kind == AccessKind::Local);
+    let native = !local
+        && path
+            .access
+            .iter()
+            .any(|access| access.kind == AccessKind::Native)
+        && inventory.manifest(&node.id).is_some_and(|manifest| {
+            !manifest.is_expired(now) && manifest.supports_feature(crate::native_workspace::FEATURE)
+        });
+    let ssh = if local || native {
         None
     } else {
         let route = path
@@ -243,7 +262,7 @@ fn endpoint(
                     .find(|path| path.id == access.id)
             })
             .ok_or(
-                "Choose a Home directory or a registered SSH workspace with tofu-fabric installed.",
+                "Choose a mounted, native, or registered SSH workspace with file transport available.",
             )?;
         let settings = route
             .ssh
@@ -268,5 +287,6 @@ fn endpoint(
         root: path.absolute,
         filesystem: path.filesystem_id,
         ssh,
+        native,
     })
 }

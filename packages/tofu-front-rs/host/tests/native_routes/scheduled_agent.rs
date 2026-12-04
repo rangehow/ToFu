@@ -33,12 +33,13 @@ async fn manual_scheduled_agent_dispatch_uses_the_native_storage_receipt() {
         .with_task_execution(Arc::new(ConfiguredExecution));
     let owner = auth_ctx(1, &["admin"]);
     let foreign = auth_ctx(2, &["admin"]);
+    let headers = HeaderMap::new();
     let trigger = |principal| {
         routes.handle(
             &Method::POST,
             "/api/v4/scheduler/tasks/watcher/trigger",
             None,
-            &HeaderMap::new(),
+            &headers,
             Default::default(),
             Some(principal),
             "manual-delivery",

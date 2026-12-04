@@ -36,7 +36,10 @@ pub(super) fn deliver(
         if let Some(raw) = crate::worker_job::get(database, tx, previous, owner)? {
             let job: Value = serde_json::from_slice(&raw)
                 .map_err(|_| invalid_data("scheduler worker state is malformed"))?;
-            if matches!(job["status"].as_str(), Some("queued" | "suspended" | "running")) {
+            if matches!(
+                job["status"].as_str(),
+                Some("queued" | "suspended" | "running")
+            ) {
                 return Ok(json!({"outcome":"busy"}));
             }
         } else if let Some(raw) =

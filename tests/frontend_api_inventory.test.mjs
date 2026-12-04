@@ -6,6 +6,43 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { collectApiSources, scanApiSources } from '../scripts/frontend_api_inventory.mjs';
 
+function matchesRoute(template, concrete) {
+  const segments = template.split('/');
+  const actual = concrete.replace(/<[^>]+>/g, '1').split('/');
+  const pathTail = /^<path:[^>]+>$/.test(segments.at(-1));
+  if (pathTail ? actual.length < segments.length : segments.length !== actual.length) return false;
+  return segments.every((segment, index) => {
+    if (!segment.includes('<')) return segment === actual[index];
+    const pattern = segment.split(/(<[^>]+>)/).map(part => {
+      if (part.startsWith('<int:')) return '[0-9]+';
+      if (part.startsWith('<')) return '.+';
+      return part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }).join('');
+    return new RegExp(`^${pattern}$`).test(actual[index]);
+  });
+}
+
+test('browser HTTP calls resolve to published operations in the native route contract', () => {
+  const root = path.resolve(import.meta.dirname, '..');
+  const inventory = scanApiSources(collectApiSources(root));
+  const contract = JSON.parse(fs.readFileSync(path.join(root, 'contracts/api_endpoint_index_v1.json'), 'utf8'));
+  assert.deepEqual(inventory.errors, []);
+  assert.ok(inventory.endpoints.length > 0);
+  const failures = [];
+  for (const { method, path, file, line } of inventory.endpoints) {
+    // The separately installed trading plugin owns this URL namespace.
+    if (path === '/api/v4/trading' || path.startsWith('/api/v4/trading/')) continue;
+    const resolved = contract.endpoints.some(endpoint => {
+      const rightMethod = method == null || method === '<dynamic>' || endpoint.method === method
+        || (method === 'HEAD' && endpoint.method === 'GET');
+      return rightMethod && (method == null || endpoint.transport === 'http')
+        && matchesRoute(endpoint.path, path);
+    });
+    if (!resolved) failures.push(`${file}:${line} ${method ?? 'URL'} ${path}`);
+  }
+  assert.deepEqual(failures, []);
+});
+
 test('typed request aliases, path functions, concatenation and option overrides', () => {
   const inventory = scanApiSources({
     'frontend/src/api/sample.ts': [

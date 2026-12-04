@@ -8,9 +8,10 @@ chat, `resource_query` reads registered resource identities and
 execution and transfers through `resource_execute`. Workspace bindings whose
 source and target are registered directories mounted on Home can be moved
 through the same resource review. A registered external HTTP service can
-switch to a prepared endpoint and roll back under this review. Native-node
-transfer, OCI deployment, and model registry cutover have separate runtime
-owners.
+switch to a prepared endpoint and roll back under this review. The same
+review can move an existing model deployment between authorized
+OpenAI-compatible connections through its model-routing authority. Native-node
+transfer and OCI deployment still require their runtime adapters.
 
 The multi-device design ([one Home, equal nodes](../MULTI_DEVICE_NETWORK_DESIGN.md),
 [remote execution](remote_execution.md)) answers *which device executes a
@@ -530,6 +531,37 @@ authority. The persisted record contains the approved source and destination
 and the cutover revision. The route fixture measured 677 JSON bytes for its
 settled cutover. The exact candidate config is retained while the cutover
 awaits settlement, and a replay recovers its receipt by command ID.
+
+### Switching a model deployment to a prepared connection
+
+Ask in chat to move a model to the registered target connection. When a model
+has several deployments, choose the deployment ID for the source connection. The `move_model_endpoint` draft opens in Resources. Preparation
+resolves the original and target addresses in the authenticated tenant's
+routing revision and shows the model's exact request name. The target must
+have an enabled direct OpenAI-compatible connection with the same protocol
+and provider access. The routing compiler checks an existing model grant on
+the destination. This path supports API-key and local-identity grants.
+
+Approval checks the target connection's OpenAI-compatible model catalog at
+its `/models` URL. An explicit `catalog_endpoint` may specify another
+catalog URL on the connection's origin. The exact outbound transport sends
+the destination connection's existing authorized headers. The probe reads
+the catalog without making an inference request. Home requires the exact
+wire model ID before updating the deployment. It keeps the model, offering,
+deployment, connection, and credential identities and the granted scopes.
+The routing authority publishes the update using its native
+`model_routing.commit` CAS. A saved command ID recovers a lost reply.
+
+Request `rollback_model_endpoint` with the applied change ID. Preparation
+rechecks the original connection's current eligibility in the same tenant.
+Approval reads that connection's catalog before restoring the original
+binding. A changed routing revision requires a new review.
+
+Creating a second model registry was rejected because the current model
+routing document already owns deployment and credential bindings. The
+finished resource record keeps the reviewed connection IDs and addresses and
+the committed revision. Only the pending cutover keeps the candidate
+document. Provider credential bytes stay in the existing secret authority.
 
 ## Verification and limits
 

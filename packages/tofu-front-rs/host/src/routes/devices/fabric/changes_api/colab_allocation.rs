@@ -1,13 +1,12 @@
 //! Resolve Colab requirements and settle approved creation through Google's REST authority.
 
 use super::{read_change, response, write_change, NativeRoutes, ReviewRequest};
-use crate::auth::AuthContext;
 use crate::routes::{
     colab::{access, Access, AccessError},
-    random_hex, v4_forbidden, v4_not_found, v4_storage_problem, v4_unauthorized,
+    random_hex, v4_not_found,
 };
 use crate::BoxBody;
-use http::{Method, Response, StatusCode};
+use http::{Response, StatusCode};
 use tofu_resource_fabric::{
     changes::{ChangeIntent, ChangeRecord, ColabAllocation, ColabOutcome, Settlement},
     colab::{self, Operation, Runtime},
@@ -62,35 +61,13 @@ fn provider_problem(status: StatusCode, code: &'static str, message: &'static st
     AccessError::Provider(status, code, message)
 }
 
-pub(in crate::routes::devices) async fn prepare(
+pub(super) async fn prepare(
     routes: &NativeRoutes,
-    method: &Method,
-    path: &str,
-    id: &str,
-    principal: Option<&AuthContext>,
-    request_id: &str,
+    request: &ReviewRequest<'_>,
+    owner: i64,
+    mut record: ChangeRecord,
+    revision: i64,
 ) -> Response<BoxBody> {
-    let request = ReviewRequest {
-        method,
-        path,
-        request_id,
-    };
-    let Some(principal) = principal else {
-        return v4_unauthorized(method, path, request_id);
-    };
-    let Some(owner) = super::owner(Some(principal)) else {
-        return v4_forbidden(
-            method,
-            "Preparing Colab compute requires administrator access.",
-            path,
-            request_id,
-        );
-    };
-    let (mut record, revision) = match read_change(routes, owner as u64, id).await {
-        Ok(Some(pair)) => pair,
-        Ok(None) => return request.missing(),
-        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-    };
     let ChangeIntent::PrepareColab { requirements } = &record.intent else {
         return request.missing();
     };

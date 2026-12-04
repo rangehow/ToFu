@@ -518,6 +518,17 @@ fn timer_delivery_is_atomic_and_preserves_the_live_turn() {
 
 #[test]
 fn attended_sql_continue_pins_the_source_checkpoint_and_rolls_back_dispatch_failure() {
+    verify_attended_sql_resume("continue");
+}
+
+#[test]
+fn attended_sql_checkpoint_resume_rewinds_atomically_with_worker_dispatch() {
+    verify_attended_sql_resume("checkpoint_resume");
+}
+
+fn verify_attended_sql_resume(operation: &str) {
+    let rewind = operation == "checkpoint_resume";
+    let draft = "Abandoned draft";
     let directory = tempfile::tempdir().unwrap();
     let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
@@ -547,9 +558,11 @@ fn attended_sql_continue_pins_the_source_checkpoint_and_rolls_back_dispatch_fail
     invoke(&backend, "turn.event.record", "retire-source", json!({
         "user_id":11,"attempt_id":attempt,"task_id":task,"worker_claim":claim,
         "event_type":"terminal_settlement","terminal":true,"status":"interrupted",
-        "projection":{"content":"","usage":{"rounds":1,"inputTokens":90}},
+        "projection":{"content":if rewind { draft } else { "" },
+            "toolRounds":[{"toolCallId":"retained","toolName":"read_file",
+                "toolContent":"saved","status":"completed"}],"usage":{"rounds":1,"inputTokens":90}},
         "settlement":{"outcome":"interrupted","cause":"server_restart",
-            "resumeOptions":[{"operation":"continue","anchor":{}}]},
+            "resumeOptions":[{"operation":operation,"anchor":{}}]},
     })).unwrap();
     let tail = invoke(&backend, "turn.append_settled", "preserved-tail", json!({
         "user_id":11,"conversation_id":conversation,"command_id":"tail","turn_id":"tail",
@@ -564,7 +577,7 @@ fn attended_sql_continue_pins_the_source_checkpoint_and_rolls_back_dispatch_fail
     let payload = json!({
         "user_id":11,"conversation_id":conversation,"turn_id":turn,"command_id":"browser-continue",
         "expected_conversation_revision":tail["conversationRevision"],
-        "expected_projection_revision":before["projectionRevision"],"operation":"continue",
+        "expected_projection_revision":before["projectionRevision"],"operation":operation,
         "dispatch_mode":"conversation_executor","dispatch_principal":principal,"config":config,
         "resume_anchor":{},
     });
@@ -579,7 +592,7 @@ fn attended_sql_continue_pins_the_source_checkpoint_and_rolls_back_dispatch_fail
     invoke(&backend, "compaction_archive.update_summary", "archive-complete", json!({
         "user_id":11,"archive_id":archive,"archive_scope":"","summary":"","tokens_after":0,"msgs_after":1,
         "receipt":{"status":"completed","implementation":"suspended_working_context","trigger":"checkpoint",
-            "attemptId":attempt,"turnId":turn,"resumeWitness":{"version":1,"turnId":turn}},
+            "attemptId":attempt,"turnId":turn,"resumeWitness":{"version":1,"turnId":turn,"toolRoundCount":1}},
         "post_messages":[{"role":"user","content":"Keep the original question"}],
     })).unwrap();
     let mut foreign = payload.clone();
@@ -597,8 +610,15 @@ fn attended_sql_continue_pins_the_source_checkpoint_and_rolls_back_dispatch_fail
     assert_eq!(read("tail"), tail["turn"]);
     fixture("DROP TRIGGER reject_continue_enqueue");
     let accepted = resume("accepted").unwrap();
-    assert_eq!(accepted["attempt"]["operation"], "continue");
+    assert_eq!(accepted["attempt"]["operation"], operation);
     assert_eq!(accepted["deletedTurnIds"], json!([]));
+    if rewind {
+        assert_eq!(accepted["attempt"]["resumeAnchor"]["keptToolRounds"], 1);
+        assert_eq!(accepted["turn"]["projection"]["content"], "");
+        assert_eq!(accepted["turn"]["projection"]["rolledBack"][0]["content"], draft);
+        assert_eq!(accepted["turn"]["projection"]["usage"]["inputTokens"], 90);
+        assert_eq!(accepted["turn"]["projection"]["toolRounds"][0]["toolCallId"], "retained");
+    }
     assert_eq!(resume("replay").unwrap()["attempt"], accepted["attempt"]);
     let execution = backend.query(|session| {
         (registry()["turn.attempt.get"].handler)(session, json!({

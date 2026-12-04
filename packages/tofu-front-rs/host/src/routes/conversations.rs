@@ -8891,7 +8891,7 @@ async fn handle_compact_conversation(
     let mut conv_payload = Map::new();
     conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    conv_payload.insert("include_messages".to_owned(), Value::Bool(false));
+    conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
     let conv_val = match routes.query("conversation.get", conv_payload).await {
         Ok(v) => v,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
@@ -9062,11 +9062,16 @@ async fn handle_compact_conversation(
         return None;
     }
     let msg_count = conv_obj
-        .get("msgCount")
-        .or_else(|| conv_obj.get("msg_count"))
+        .get("metadata")
+        .and_then(|metadata| metadata.get("msg_count"))
         .and_then(Value::as_i64)
-        .unwrap_or(-1);
-    if msg_count == 0 {
+        .or_else(|| {
+            conv_obj
+                .get("msgCount")
+                .or_else(|| conv_obj.get("msg_count"))
+                .and_then(Value::as_i64)
+        });
+    if msg_count == Some(0) {
         return Some(v4_problem_with_code(
             method,
             StatusCode::UNPROCESSABLE_ENTITY,

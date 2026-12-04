@@ -1147,3 +1147,60 @@ esac
     assert!(get(restarted.address, &poll(burned_id)).starts_with("HTTP/1.1 404 "));
     assert!(get(restarted.address, &file(burned_id)).starts_with("HTTP/1.1 404 "));
 }
+
+#[test]
+fn compact_detects_empty_conversation_from_real_storage_metadata() {
+    use tofu_storage_client::{ClientConfig, StorageV2Client};
+
+    let directory = scratch("empty-compaction");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        authority.port,
+        TOKEN.as_bytes(),
+        1,
+        Some(1),
+    ))
+    .unwrap();
+    let conversation = "empty-compact-conversation";
+    let create = json!({"conv_id":conversation, "title":"Empty compaction fixture"});
+    client
+        .command(
+            "conversation.create",
+            create.as_object(),
+            Some("empty-compaction"),
+            None,
+        )
+        .unwrap();
+
+    let server = start_server_in(directory, authority.port, |_, command| {
+        command.env_remove("TOFU_PROCESS_ROLE");
+    });
+    let response = request_with_body(
+        server.address,
+        "POST",
+        &format!("/api/v4/conversations/{conversation}/compact"),
+        None,
+        "{}",
+    );
+    assert!(response.starts_with("HTTP/1.1 422 "), "{response}");
+    let body: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["code"], "nothing_to_compact");
+
+    let seen = authority.seen.lock().unwrap();
+    let (_, lookup) = seen
+        .iter()
+        .find(|(operation, payload)| {
+            operation == "conversation.get" && payload["conv_id"] == conversation
+        })
+        .expect("compaction must inspect the actual stored conversation");
+    assert_eq!(lookup["derive_messages"], false);
+    assert!(lookup.get("include_messages").is_none());
+    assert!(!seen
+        .iter()
+        .any(|(operation, _)| operation == "turn.compact"
+            || operation == "compaction_archive.create"));
+}

@@ -7,7 +7,10 @@ use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 
-use super::{audio_cues::sha256_file, gates, srt, subtitle, subtitle_publication::SourceState};
+use super::subtitle_publication::{
+    publish_subtitle_revision, recover_subtitle_publication, PublishedSubtitleRevision, SourceState,
+};
+use super::{audio_cues::sha256_file, gates, srt, subtitle};
 
 const FILM_DURATION_TOLERANCE_S: f64 = 0.15;
 
@@ -30,6 +33,37 @@ pub struct SubtitleRevisionRequest<'a> {
     pub font_name: &'a str,
     pub ffmpeg: &'a Path,
     pub ffprobe: &'a Path,
+}
+
+/// Run one admitted revision through recovery, codec verification, and publication.
+/// The resident caller supplies its owned subprocess port and cancellation token.
+pub fn revise_subtitles(
+    request: &SubtitleRevisionRequest<'_>,
+    run: &mut dyn FnMut(&mut Command) -> io::Result<Output>,
+    is_cancelled: impl Fn() -> bool,
+) -> io::Result<PublishedSubtitleRevision> {
+    recover_subtitle_publication(request.workdir, request.owner_user_id)?;
+    if is_cancelled() {
+        return Err(cancelled());
+    }
+    let revision = prepare_subtitle_revision(request, &mut |command| {
+        if is_cancelled() {
+            return Err(cancelled());
+        }
+        run(command)
+    })?;
+    let result = publish_subtitle_revision(&revision, is_cancelled);
+    // The durable receipt owns files once publication starts. The supplied
+    // staging path is unique to this attempt and may already have moved.
+    let _ = fs::remove_dir_all(request.candidate_dir);
+    result
+}
+
+fn cancelled() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "subtitle revision was cancelled",
+    )
 }
 
 /// The caller supplies the media job's subprocess and cancellation port.

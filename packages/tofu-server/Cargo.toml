@@ -42,6 +42,7 @@ tofu-project = { path = "../tofu-project" }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+tofu-research = { path = "../tofu-research" }
 tofu-sql-authority = { path = "../tofu-sql-authority" }
 # The black-box storage-backed route test speaks the same storage.v2 framing
 # as the real authority. Test-only: the server never links the engine.

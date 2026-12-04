@@ -38,11 +38,21 @@ pub(crate) fn verify(
     else {
         return Err(rejected());
     };
+    check_exited(&claim)?;
+    if evidence.has_review_transition() {
+        let mut review = evidence
+            .review_journal(owner, task, key, &run, &budget, &claim, hash)
+            .ok_or_else(rejected)?;
+        let prefix = review.key_prefix().to_owned();
+        read_journal(database, transaction, &prefix, |row| review.observe(row))?;
+        if !review.fully_settled(evidence.total_tokens) {
+            return Err(rejected());
+        }
+        return Ok(());
+    }
     let mut journal = evidence
         .journal(owner, task, key, &run, &budget, &claim, hash)
         .ok_or_else(rejected)?;
-
-    check_exited(&claim)?;
     let prefix = journal.key_prefix().to_owned();
     read_journal(database, transaction, &prefix, |row| journal.observe(row))?;
     if journal.finish(evidence) {

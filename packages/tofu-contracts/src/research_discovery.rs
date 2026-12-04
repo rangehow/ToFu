@@ -4,6 +4,8 @@
 use serde_json::{Map, Value};
 use std::sync::OnceLock;
 
+use crate::research_review_dispatch::{ReviewState, ReviewedRun, STATE};
+
 pub const RUNS: &str = "research.runs.v1";
 pub const BUDGETS: &str = "research.model_budget_bindings.v1";
 pub const OWNERS: &str = "research.discovery_execution_owners.v1";
@@ -53,6 +55,14 @@ pub struct PublicationEvidence {
     pub stages_digest: String,
     pub total_tokens: u64,
     completed_stages: usize,
+    review: Option<ReviewPublication>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ReviewPublication {
+    prefix_digest: String,
+    state_digest: String,
+    producer_id: String,
 }
 
 fn exact_fields(value: &Value, fields: &[&str]) -> bool {
@@ -120,11 +130,33 @@ impl PublicationEvidence {
         {
             return None;
         }
+        let total_tokens = value["result"]["usage"]["total"]["total_tokens"].as_u64()?;
+        let review = if let Some(state) = value["checkpoint"].get(STATE) {
+            let review: ReviewState = serde_json::from_value(state.clone()).ok()?;
+            let review_tokens = value["checkpoint"]["stages"]["evaluate"]["artifact"]
+                ["review_usage"]["total_tokens"]
+                .as_u64()?;
+            if review.pending.is_some()
+                || review.settled.is_empty()
+                || total_tokens != review.consumed_tokens
+                || review.consumed_tokens.checked_sub(review.original_tokens) != Some(review_tokens)
+            {
+                return None;
+            }
+            Some(ReviewPublication {
+                prefix_digest: stages_digest(value, STAGES.len() - 1, &hash)?,
+                state_digest: hash(&sorted_bytes(state.clone())?),
+                producer_id: review.producer_id,
+            })
+        } else {
+            None
+        };
         Some(Self {
             request_digest: request_digest(value, &hash)?,
             stages_digest: stages_digest(value, STAGES.len(), hash)?,
             completed_stages: STAGES.len(),
-            total_tokens: value["result"]["usage"]["total"]["total_tokens"].as_u64()?,
+            total_tokens,
+            review,
         })
     }
 
@@ -152,7 +184,41 @@ impl PublicationEvidence {
             stages_digest: stages_digest(run, completed_stages, hash)?,
             total_tokens,
             completed_stages,
+            review: None,
         })
+    }
+
+    pub fn has_review_transition(&self) -> bool {
+        self.review.is_some()
+    }
+
+    pub fn review_journal(
+        &self,
+        user: u64,
+        task: &str,
+        key: String,
+        run: &Value,
+        budget: &Value,
+        owner: &Value,
+        hash: impl Fn(&[u8]) -> String,
+    ) -> Option<ReviewedRun> {
+        let proof = self.review.as_ref()?;
+        if request_digest(run, &hash)? != self.request_digest
+            || stages_digest(run, STAGES.len() - 1, &hash)? != proof.prefix_digest
+            || hash(&sorted_bytes(run["checkpoint"].get(STATE)?.clone())?) != proof.state_digest
+        {
+            return None;
+        }
+        ReviewedRun::load(
+            user,
+            task,
+            key,
+            run,
+            budget,
+            owner,
+            &proof.producer_id,
+            hash,
+        )
     }
 
     pub fn journal(
@@ -165,7 +231,8 @@ impl PublicationEvidence {
         owner: &Value,
         hash: impl Fn(&[u8]) -> String,
     ) -> Option<ModelJournal> {
-        if run["schema_version"] != 1
+        if self.has_review_transition()
+            || run["schema_version"] != 1
             || run["task_id"] != task
             || !matches!(run["status"].as_str(), Some("pending" | "running"))
             || !run["checkpoint"]["stages"]["publish"].is_null()

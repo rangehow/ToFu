@@ -444,6 +444,7 @@ impl Server {
                 health["ownerScopedWorkerClaims"] = json!(1);
                 if self.backend.backend_name() == "sqlite" {
                     health["ownerScopedTurnEvents"] = json!(1);
+                    health["ownerScopedManualCompaction"] = json!(1);
                     health["ownerScopedProjectConsultationDispatch"] = json!(1);
                     if !self.read_only_preview {
                         health["ownerScopedOrchestrationRoleAdmission"] = json!(1);
@@ -502,11 +503,22 @@ impl Server {
         let Value::Object(payload) = &payload_value else {
             return Err(StorageError::protocol("Storage payload must be an object"));
         };
+        let compaction = payload.get("_nativeManualCompaction") == Some(&Value::Bool(true));
+        let private_compaction_record = payload.get("namespace").and_then(Value::as_str)
+            == Some(crate::native_manual_compaction::RECORD_NAMESPACE);
+        if (compaction && self.backend.backend_name() != "sqlite")
+            || (private_compaction_record && !compaction)
+        {
+            return Err(StorageError::new("database_forbidden", "Invalid native manual compaction scope"));
+        }
         let spec = self.resolve(&operation, &kind)?;
         let receipt_required = spec.requires_receipt(payload) ||
             (matches!(operation.as_str(), "turn.event.record" | "turn.event.record_batch")
                 && payload.get("_nativeOwnerScope") == Some(&Value::Bool(true)));
         let execute = |session: &crate::session::Session<'_>| {
+            if compaction {
+                crate::native_manual_compaction::authorize(session, &operation, payload)?;
+            }
             let result = (spec.handler)(session, payload)?;
             match spec.after {
                 Some(after) => after(session, &operation, payload, result),

@@ -1138,6 +1138,11 @@ pub enum TransactionIrStep {
         key: EntityKey,
         condition: EntityWriteCondition,
     },
+    DesktopPairingReplacement {
+        request: Box<tofu_contracts::desktop_pairing::Replacement>,
+        now_unix_ms: u64,
+        slot: usize,
+    },
     DesktopPairingRedemption {
         request: Box<tofu_contracts::desktop_pairing::Redemption>,
         now_unix_ms: u64,
@@ -1835,6 +1840,11 @@ impl TransactionIr {
                 {
                     return Err(invalid_input("invalid tenant user login step"));
                 }
+                TransactionIrStep::DesktopPairingReplacement { request, now_unix_ms, .. }
+                    if !request.valid() || *now_unix_ms == 0 =>
+                {
+                    return Err(invalid_input("invalid desktop pairing replacement step"));
+                }
                 TransactionIrStep::DesktopPairingRedemption { request, now_unix_ms, .. }
                     if !request.valid() || *now_unix_ms == 0 =>
                 {
@@ -2011,6 +2021,7 @@ impl TransactionIr {
                 | TransactionIrStep::CompactionArchiveDeleteConversation { slot, .. }
                 | TransactionIrStep::CompactionArchivePrune { slot, .. }
                 | TransactionIrStep::EntityRead { slot, .. }
+                | TransactionIrStep::DesktopPairingReplacement { slot, .. }
                 | TransactionIrStep::DesktopPairingRedemption { slot, .. }
                 | TransactionIrStep::DeviceNodeWitness { slot, .. }
                 | TransactionIrStep::VersionedDocumentGet { slot, .. }
@@ -5974,6 +5985,7 @@ impl TransactionIr {
                             | TransactionIrStep::TenantUserSetStatus { .. }
                             | TransactionIrStep::TenantUserSetRole { .. }
                             | TransactionIrStep::TenantUserRecordLogin { .. }
+                            | TransactionIrStep::DesktopPairingReplacement { .. }
                             | TransactionIrStep::DesktopPairingRedemption { .. }
                             | TransactionIrStep::CredentialCreate { .. }
                             | TransactionIrStep::CredentialCreateIfOwnerEmpty { .. }
@@ -6572,6 +6584,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::TenantUserSetRole { .. }
                 | TransactionIrStep::TenantUserAuthentication { .. }
                 | TransactionIrStep::TenantUserRecordLogin { .. }
+                | TransactionIrStep::DesktopPairingReplacement { .. }
                 | TransactionIrStep::DesktopPairingRedemption { .. }
                 | TransactionIrStep::CredentialCreate { .. }
                 | TransactionIrStep::CredentialCreateIfOwnerEmpty { .. }
@@ -8667,6 +8680,11 @@ fn prepare_transaction_ir_mode(
                 if condition_matches(*condition, &slots)? {
                     database.entity_delete(&mut transaction, key.clone())?;
                 }
+            }
+            TransactionIrStep::DesktopPairingReplacement { request, now_unix_ms, slot } => {
+                slots[*slot] = Some(Some(crate::desktop_pairing::replace(
+                    database, &mut transaction, request, *now_unix_ms,
+                )?));
             }
             TransactionIrStep::DesktopPairingRedemption { request, now_unix_ms, slot } => {
                 slots[*slot] = Some(Some(crate::desktop_pairing::redeem(

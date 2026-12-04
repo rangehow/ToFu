@@ -4304,6 +4304,27 @@ fn compile_record(
                 TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
             )
         }
+        "record.put" if namespace == tofu_contracts::desktop_pairing::RECORDS
+            && payload.contains_key(tofu_contracts::desktop_pairing::REPLACE) =>
+        {
+            use tofu_contracts::desktop_pairing::{Replacement, REPLACE};
+            if payload.keys().any(|key| !matches!(key.as_str(), "namespace" | "user_id" | REPLACE))
+                || payload.get("user_id").is_some_and(|id| id.as_u64() != Some(owner_user_id))
+            {
+                return Err(SemanticExecutionError::AuthorityScopeMismatch);
+            }
+            let request: Replacement = serde_json::from_value(payload[REPLACE].clone())
+                .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            if !request.valid() {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            (
+                vec![TransactionIrStep::DesktopPairingReplacement {
+                    request: Box::new(request), now_unix_ms, slot: 0,
+                }],
+                TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
+            )
+        }
         "record.put" => {
             let logical_key = required_text(&payload, "key", 512)?.to_owned();
             let key = record_key(tenant_id, owner_user_id, &namespace, &logical_key)?;

@@ -91,6 +91,7 @@ impl SessionConnector for SqlConnector {
             manual_compaction: false,
             desktop_pairing: false,
             desktop_confirmation: false,
+            desktop_replacement: false,
             orchestration_role_admission: false,
             orchestration_role_execution: false,
             orchestration_role_chain: false,
@@ -137,6 +138,7 @@ impl SessionConnector for SqlConnector {
             self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
         session.desktop_pairing = self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
         session.desktop_confirmation = session.desktop_pairing && health["ownerScopedDesktopConfirmation"] == 1;
+        session.desktop_replacement = session.desktop_confirmation && health["ownerScopedDesktopReplacement"] == 1;
         session.orchestration_role_admission = self.backend == "sqlite"
             && session.worker_owner_scope
             && health["ownerScopedOrchestrationRoleAdmission"] == 1;
@@ -172,6 +174,7 @@ struct SqlSession {
     manual_compaction: bool,
     desktop_pairing: bool,
     desktop_confirmation: bool,
+    desktop_replacement: bool,
     orchestration_role_admission: bool,
     orchestration_role_execution: bool,
     orchestration_role_chain: bool,
@@ -642,9 +645,11 @@ impl SessionTransport for SqlSession {
             && desktop::sqlite_record(self.owner, operation, payload);
         let desktop_confirmation = operation == "record.device_policy_commit"
             && self.desktop_confirmation && desktop::sqlite_confirmation(self.owner, payload).is_some();
+        let desktop_replacement = self.desktop_replacement && operation == "record.put"
+            && desktop::sqlite_replacement(payload, self.owner);
         let kind = if resource_kind.is_some() {
             resource_kind
-        } else if desktop_confirmation {
+        } else if desktop_confirmation || desktop_replacement {
             Some("command")
         } else if desktop_record {
             Some(if matches!(operation, "record.get" | "record.list") { "query" } else { "command" })
@@ -730,7 +735,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && resource_kind.is_none() && !manual_record && !desktop_record && !myday_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
+            || (operation == "record.put" && resource_kind.is_none() && !manual_record && !desktop_record && !desktop_replacement && !myday_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -788,7 +793,7 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
-        if desktop_confirmation || desktop_record || desktop_read == Some(true) {
+        if desktop_confirmation || desktop_replacement || desktop_record || desktop_read == Some(true) {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
         if role_operation.is_some() && operation == "task_results.checkpoint" {

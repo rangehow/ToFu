@@ -688,12 +688,24 @@ fn resident_serve_end_to_end_turn_live_controls_steer_abort_and_sigterm_drain() 
     let recorded_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded_clone = Arc::clone(&recorded_requests);
 
+    let finish_with_usage = |reason: &str, input: u64, output: u64| {
+        format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices": [{"delta": {}, "finish_reason": reason}],
+                "usage": {"prompt_tokens": input, "completion_tokens": output}
+            }),
+        )
+    };
+
     let provider = MockHttpServer::start(move |mut socket| {
         let body = read_http_post_json(&mut socket);
         recorded_clone.lock().unwrap().push(body.clone());
         let messages = body["messages"].as_array().unwrap();
         let first_user = messages[0]["content"].as_str().unwrap_or("");
-        let has_tool_result = messages.iter().any(|m| m["role"] == "tool");
+        let has_tool_result = |call_id: &str| {
+            messages.iter().any(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
+        };
 
         write!(
             socket,
@@ -714,7 +726,7 @@ fn resident_serve_end_to_end_turn_live_controls_steer_abort_and_sigterm_drain() 
             return;
         }
 
-        if !has_tool_result {
+        if !has_tool_result("call-write-1") {
             // Round 1: emit partial text, wait while test inspects `active_turns` + sends `steer`,
             // then emit a write_file tool call so Round 2 observes the live steer!
             let _ = sse_chunk(&mut socket, &sse_text("Planning "));
@@ -732,16 +744,20 @@ fn resident_serve_end_to_end_turn_live_controls_steer_abort_and_sigterm_drain() 
             );
             let _ = sse_chunk(
                 &mut socket,
-                &(call + &sse_finish("tool_calls") + "data: [DONE]\n\n"),
+                &(call + &finish_with_usage("tool_calls", 120, 45)),
             );
             let _ = socket.write_all(b"0\r\n\r\n");
             let _ = socket.flush();
+        } else if !has_tool_result("call-read-1") {
+            let call = sse_tool_call("call-read-1", "read_file", r#"{"path":"note.txt"}"#);
+            let _ = sse_chunk(&mut socket, &(call + &finish_with_usage("tool_calls", 220, 35)));
+            let _ = socket.write_all(b"0\r\n\r\n");
+            let _ = socket.flush();
         } else {
-            // Round 2: stream final answer in two incremental chunks.
             let _ = sse_chunk(&mut socket, &sse_text("Steered "));
             let _ = sse_chunk(
                 &mut socket,
-                &(sse_text("answer.") + &sse_finish("stop") + "data: [DONE]\n\n"),
+                &(sse_text("answer.") + &finish_with_usage("stop", 310, 25)),
             );
             let _ = socket.write_all(b"0\r\n\r\n");
             let _ = socket.flush();
@@ -829,6 +845,10 @@ fn resident_serve_end_to_end_turn_live_controls_steer_abort_and_sigterm_drain() 
         (turn["status"] == "completed").then_some(turn)
     });
     assert_eq!(settled_turn1["projection"]["content"], "Steered answer.");
+    assert_eq!(settled_turn1["projection"]["usage"]["rounds"], 3);
+    assert_eq!(settled_turn1["projection"]["usage"]["inputTokens"], 650);
+    assert_eq!(settled_turn1["projection"]["usage"]["outputTokens"], 105);
+    assert_eq!(settled_turn1["settlement"]["usage"]["totalTokens"], 755);
     assert_eq!(
         fs::read_to_string(data_root.join("note.txt")).unwrap(),
         "hello from tool"
@@ -843,7 +863,7 @@ fn resident_serve_end_to_end_turn_live_controls_steer_abort_and_sigterm_drain() 
     // Verify Round 2's provider request actually carried the steered message!
     {
         let reqs = recorded_requests.lock().unwrap();
-        assert!(reqs.len() >= 2);
+        assert_eq!(reqs.len(), 3);
         let round2_msgs = reqs[1]["messages"].as_array().unwrap();
         assert!(
             round2_msgs.iter().any(|m| {
@@ -854,6 +874,12 @@ fn resident_serve_end_to_end_turn_live_controls_steer_abort_and_sigterm_drain() 
             }),
             "Round 2 request must include live steered message: {round2_msgs:?}"
         );
+        let round3_msgs = reqs[2]["messages"].as_array().unwrap();
+        assert!(round3_msgs.iter().any(|m| {
+            m["role"] == "tool"
+                && m["tool_call_id"] == "call-read-1"
+                && m["content"].as_str().is_some_and(|text| text.contains("hello from tool"))
+        }));
     }
 
     let events1 = read_all_task_events(&client, &task1_id).unwrap();
@@ -864,7 +890,18 @@ fn resident_serve_end_to_end_turn_live_controls_steer_abort_and_sigterm_drain() 
     assert!(event_types.contains(&"delta"));
     assert!(event_types.contains(&"tool_effect"));
     assert!(event_types.contains(&"tool_complete"));
+    assert!(event_types.contains(&"round_usage"));
     assert_eq!(event_types.last().copied(), Some("done"));
+
+    wait_until("terminal conversation wake", || {
+        let record = client.query(
+            "record.get",
+            json!({"namespace": "conversation_wake_v1", "key": "conv-e2e-1"}).as_object(),
+            None,
+            None,
+        ).ok()?;
+        (record["value"]["event_type"] == "done").then_some(())
+    });
 
     // 3. Enqueue Turn 2, stall mid-stream, and abort via live `command_control_v1` `abort` RPC.
     let (turn2_id, _att2_id, task2_id) = enqueue_turn(

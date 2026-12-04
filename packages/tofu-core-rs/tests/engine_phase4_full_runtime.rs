@@ -1,4 +1,4 @@
-//! Comprehensive Phase 4 full production execution runtime & `tofu-pyhost`
+//! Comprehensive Phase 4 full production execution runtime coverage.
 //! integration test suite (`packages/tofu-core-rs`).
 //!
 //! Covers:
@@ -24,8 +24,9 @@
 //! 9. Native filesystem patch/move/delete/multi_edit, git read-only tools,
 //!    interactive `todo_write`/`todo_list`, and persistent `DomainCliPool` dispatch
 //!    with automatic crash recovery.
+//! Live process integration tests run in `engine_resident_serve.rs`.
 //! 10. Live `tofu-engine serve` + real `tofu-db` + real out-of-process
-//!     `tofu-pyhost` end-to-end multi-turn session exercising `pptx_create` /
+//!     a multi-turn session exercising tool calls and steers.
 //!     `pptx_read`, `apply_patch`, mid-turn `steer`, `round_usage` accounting,
 //!     and `conversation_wake_v1` notifications.
 
@@ -39,9 +40,8 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -68,24 +68,25 @@ use tofu_core_rs::engine::provider_wire::{
 };
 use tofu_core_rs::engine::redaction::SettlementRedactor;
 use tofu_core_rs::engine::resident::{
-    ActiveTurnRegistration, ActiveTurnRegistry, CommandControlClient, ControlEndpoint,
-    PendingHumanGateRegistry,
+    ActiveTurnRegistration, ActiveTurnRegistry, PendingHumanGateRegistry,
 };
 use tofu_core_rs::engine::session::{
     run_with_runtime, Ports, RuntimeOptions, SessionConfig, AUTO_TURN_RETRY_MAX,
 };
 use tofu_core_rs::engine::settlement::TerminalKind;
 use tofu_core_rs::engine::storage_v2::{
-    claim_next_worker_job, dispatch_attempt_worker, list_compaction_archives, read_all_task_events,
-    read_turn_record, start_attempt, CheckpointArchive, PreparedTurnEvent, SteerRequeue,
-    StorageIdentity, StorageProjection, StorageV2DurableStore, WorkerClaim,
+    PreparedTurnEvent, SteerRequeue, StorageIdentity, StorageProjection,
 };
 use tofu_core_rs::engine::tools::{
-    builtin_tool_schemas, DomainCliPool, DomainKind, ProductionToolPort, PyHostClient,
-    PyHostClientConfig, ARTIFACT_NAMESPACE,
+    builtin_tool_schemas, DomainCliPool, DomainKind, ProductionToolPort,
 };
 use tofu_core_rs::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
 use tofu_core_rs::wire::Protocol;
+use tofu_core_rs::engine::storage_v2::{
+    claim_next_worker_job, dispatch_attempt_worker, list_compaction_archives, read_turn_record,
+    start_attempt, CheckpointArchive, StorageV2DurableStore, WorkerClaim,
+};
+use tofu_core_rs::engine::tools::ARTIFACT_NAMESPACE;
 use tofu_db::daemon::{serve_supervised, DaemonConfig};
 use tofu_db::engine::Engine;
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
@@ -1940,323 +1941,5 @@ done
     }
 
     pool.close();
-    let _ = fs::remove_dir_all(&dir);
-}
-
-// ── 10. Live `tofu-engine serve` + real `tofu-db` + real `tofu-pyhost` ───────
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
-fn ensure_pyhost_binary(out_target: &Path) -> PathBuf {
-    let pyhost_dir = repo_root().join("packages").join("tofu-pyhost");
-    let status = Command::new("cargo")
-        .args(["build", "--locked", "--offline", "--bin", "tofu-pyhost"])
-        .current_dir(&pyhost_dir)
-        .env("CARGO_TARGET_DIR", out_target)
-        .status()
-        .expect("failed invoking cargo build for tofu-pyhost");
-    assert!(status.success(), "cargo build tofu-pyhost failed");
-    out_target.join("debug").join("tofu-pyhost")
-}
-
-#[test]
-fn live_tofu_engine_serve_end_to_end_with_tofudb_pyhost_documents_and_steer() {
-    let dir = unique_test_dir("live-serve-p4");
-    let db = IsolatedTofuDb::start(&dir.join("db"));
-    let client = db.client();
-    let storage_cfg = dir.join("storage.json");
-    db.write_storage_config(&storage_cfg);
-    let data_root = dir.join("data");
-    fs::create_dir_all(&data_root).unwrap();
-    let control_file = dir.join("control.json");
-
-    // Build real `tofu-pyhost` binary into isolated temp target dir (cleaned on test exit).
-    let pyhost_target = dir.join("pyhost-target");
-    let pyhost_bin = ensure_pyhost_binary(&pyhost_target);
-    let pyhost_worker = repo_root().join("packages/tofu-pyhost/worker.py");
-    let venv_python = repo_root().join(".venv/bin/python3");
-    let python_bin = if venv_python.is_file() {
-        venv_python
-    } else {
-        PathBuf::from("python3")
-    };
-
-    // Quick direct smoke of `PyHostClient` verifying out-of-process `plugins.list`.
-    let py_client = PyHostClient::new(PyHostClientConfig {
-        pyhost_bin: pyhost_bin.clone(),
-        python_bin: Some(python_bin.clone()),
-        worker_script: Some(pyhost_worker.clone()),
-        workspace: Some(data_root.clone()),
-        allow_plugins: Vec::new(),
-        plugin_dirs: Vec::new(),
-        plugin_modules: Vec::new(),
-        request_timeout_ms: 20_000,
-    });
-    let smoke_res = py_client
-        .invoke_plugins(OWNER_ID, "plugins.list", &json!({}), &CancelToken::new())
-        .unwrap();
-    assert!(smoke_res["tools"].is_array());
-    py_client.close();
-
-    // Scripted loopback OpenAI SSE server driving a 3-round Turn inside live `tofu-engine serve`:
-    // Round 1: calls `pptx_create` via out-of-process `tofu-pyhost`!
-    // Round 2: calls `pptx_read` via out-of-process `tofu-pyhost` (and receives our live steer!).
-    // Round 3: returns final answer echoing both PPTX slide content and steer notice.
-    let (r1_tx, r1_rx) = mpsc::channel::<()>();
-    let (steer_tx, steer_rx) = mpsc::channel::<()>();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let provider_addr = listener.local_addr().unwrap();
-    let captured_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
-    let captured_bg = Arc::clone(&captured_bodies);
-
-    let server_thread = thread::spawn(move || {
-        // Round 1: pptx_create
-        let (mut s1, _) = listener.accept().unwrap();
-        if let Some(req) = read_http_request(&mut s1) {
-            captured_bg.lock().unwrap().push(req.body);
-        }
-        let r1 = sse_response(&[
-            &json!({
-                "choices": [{
-                    "delta": {
-                        "tool_calls": [{
-                            "index": 0,
-                            "id": "call-pptx-create",
-                            "type": "function",
-                            "function": {
-                                "name": "pptx_create",
-                                "arguments": json!({
-                                    "path": "deck.pptx",
-                                    "slides": [{"title": "Phase 4 Rust Runtime", "body": "Zero libpython"}]
-                                }).to_string()
-                            }
-                        }]
-                    },
-                    "finish_reason": "tool_calls"
-                }],
-                "usage": {"prompt_tokens": 120, "completion_tokens": 45}
-            })
-            .to_string(),
-            "[DONE]",
-        ]);
-        s1.write_all(r1.as_bytes()).unwrap();
-        drop(s1);
-        let _ = r1_tx.send(());
-        // Wait for live `steer` RPC to land before delivering Round 2!
-        let _ = steer_rx.recv_timeout(Duration::from_secs(10));
-
-        // Round 2: pptx_read
-        let (mut s2, _) = listener.accept().unwrap();
-        if let Some(req) = read_http_request(&mut s2) {
-            captured_bg.lock().unwrap().push(req.body);
-        }
-        let r2 = sse_response(&[
-            &json!({
-                "choices": [{
-                    "delta": {
-                        "tool_calls": [{
-                            "index": 0,
-                            "id": "call-pptx-read",
-                            "type": "function",
-                            "function": {
-                                "name": "pptx_read",
-                                "arguments": json!({"path": "deck.pptx"}).to_string()
-                            }
-                        }]
-                    },
-                    "finish_reason": "tool_calls"
-                }],
-                "usage": {"prompt_tokens": 220, "completion_tokens": 35}
-            })
-            .to_string(),
-            "[DONE]",
-        ]);
-        s2.write_all(r2.as_bytes()).unwrap();
-        drop(s2);
-
-        // Round 3: final answer
-        let (mut s3, _) = listener.accept().unwrap();
-        if let Some(req) = read_http_request(&mut s3) {
-            captured_bg.lock().unwrap().push(req.body);
-        }
-        let r3 = sse_response(&[
-            &json!({
-                "choices": [{
-                    "delta": {"content": "PPTX created, verified via tofu-pyhost, and steered."},
-                    "finish_reason": "stop"
-                }],
-                "usage": {"prompt_tokens": 310, "completion_tokens": 25}
-            })
-            .to_string(),
-            "[DONE]",
-        ]);
-        s3.write_all(r3.as_bytes()).unwrap();
-    });
-
-    // Spawn real `tofu-engine serve` wired with `--pyhost-bin`, `--pyhost-worker`, `--pyhost-python`!
-    let engine_bin = PathBuf::from(env!("CARGO_BIN_EXE_tofu-engine"));
-    let mut engine: Child = Command::new(&engine_bin)
-        .args([
-            "serve",
-            "--storage-config",
-            storage_cfg.to_str().unwrap(),
-            "--data-root",
-            data_root.to_str().unwrap(),
-            "--control-file",
-            control_file.to_str().unwrap(),
-            "--provider-base-url",
-            &format!("http://127.0.0.1:{}/v1", provider_addr.port()),
-            "--pyhost-bin",
-            pyhost_bin.to_str().unwrap(),
-            "--pyhost-worker",
-            pyhost_worker.to_str().unwrap(),
-            "--pyhost-python",
-            python_bin.to_str().unwrap(),
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-
-    let mut stdout_reader = BufReader::new(engine.stdout.take().unwrap());
-    let mut ready_line = String::new();
-    stdout_reader.read_line(&mut ready_line).unwrap();
-    let ready_json: Value = serde_json::from_str(ready_line.trim()).unwrap();
-    assert_eq!(ready_json["event"], "execution.ready");
-    let endpoint = ControlEndpoint::from_file(&control_file).unwrap();
-
-    // Seed Conversation + Turn + pending Attempt + worker job in real tofu-db.
-    let conv_id = "conv-p4-live";
-    let (turn_id, attempt_id) = create_turn_pair(
-        &client,
-        conv_id,
-        "Create deck.pptx and verify its contents.",
-        json!({
-            "model": "gpt-4.1",
-            "protocol": "openai",
-            "apiKey": "sk-live-test",
-        }),
-        "live-pair-p4",
-    );
-    let task_id = format!("conversation-attempt:{attempt_id}");
-    dispatch_attempt_worker(
-        &client,
-        OWNER_ID,
-        &attempt_id,
-        now_unix_ms(),
-        "live-dispatch",
-    )
-    .unwrap();
-
-    // Wake engine immediately and wait for Round 1 to hit provider.
-    let _ = CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None);
-    r1_rx
-        .recv_timeout(Duration::from_secs(15))
-        .expect("timed out waiting for round 1");
-
-    // Enqueue a mid-turn live steer over authenticated `command_control_v1`!
-    let steer_res = CommandControlClient::call(
-        &endpoint,
-        "steer",
-        &task_id,
-        OWNER_ID,
-        json!({"commandId": "steer-live-1", "text": "Also mention Phase 4 steer!"}),
-        None,
-    )
-    .unwrap();
-    assert_eq!(steer_res["steered"], true);
-    let _ = steer_tx.send(());
-
-    // Poll `tofu-db` until the Turn settles `completed`.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let final_turn = loop {
-        let rec = read_turn_record(&client, OWNER_ID, conv_id, &turn_id).unwrap();
-        if rec["status"] == "completed" {
-            break rec;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for turn completion, last state: {rec}"
-        );
-        thread::sleep(Duration::from_millis(50));
-    };
-
-    server_thread.join().unwrap();
-
-    // Verify deck.pptx was actually created on disk by real python-pptx via tofu-pyhost!
-    assert!(data_root.join("deck.pptx").is_file());
-    assert_eq!(
-        final_turn["projection"]["content"],
-        "PPTX created, verified via tofu-pyhost, and steered."
-    );
-    // Verify usage accounting landed in BOTH live projection and terminal settlement!
-    assert_eq!(final_turn["projection"]["usage"]["rounds"], 3);
-    assert_eq!(final_turn["projection"]["usage"]["inputTokens"], 650);
-    assert_eq!(final_turn["projection"]["usage"]["outputTokens"], 105);
-    assert_eq!(final_turn["settlement"]["usage"]["totalTokens"], 755);
-
-    // Verify Round 3 saw the `pptx_read` slide text AND our mid-turn steer text!
-    let bodies = captured_bodies.lock().unwrap();
-    assert_eq!(bodies.len(), 3);
-    assert!(
-        bodies[2].contains("Phase 4 Rust Runtime"),
-        "Round 3 should contain pptx_read output: {}",
-        bodies[2]
-    );
-    assert!(
-        bodies[1].contains("Also mention Phase 4 steer!")
-            || bodies[2].contains("Also mention Phase 4 steer!"),
-        "Mid-turn steer should be injected into model prompt"
-    );
-
-    // Verify durable events include `tool_effect`, `round_usage`, and terminal `done`!
-    let events = read_all_task_events(&client, &task_id).unwrap();
-    assert!(
-        events.iter().any(|e| e["event"]["type"] == "tool_effect"),
-        "expected durable tool_effect event in {events:?}"
-    );
-    assert!(
-        events.iter().any(|e| e["event"]["type"] == "round_usage"),
-        "expected durable round_usage event in {events:?}"
-    );
-    assert!(
-        events.iter().any(|e| e["event"]["type"] == "done"),
-        "expected durable terminal done event in {events:?}"
-    );
-
-    // Verify `conversation_wake_v1` wake record was published in tofu-db (it is
-    // published immediately after `settle_terminal` commits, so wait briefly).
-    let wake_deadline = Instant::now() + Duration::from_secs(5);
-    let wake_row = loop {
-        let row = client
-            .query(
-                "record.get",
-                json!({"namespace": "conversation_wake_v1", "key": conv_id}).as_object(),
-                None,
-                None,
-            )
-            .unwrap();
-        if row["value"]["event_type"] == "done" || Instant::now() >= wake_deadline {
-            break row;
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
-    assert_eq!(wake_row["value"]["conversation_id"], conv_id);
-    assert_eq!(wake_row["value"]["event_type"], "done");
-
-    // Clean shutdown over `command_control_v1` `shutdown` RPC -> exit 0!
-    let shutdown_res =
-        CommandControlClient::call(&endpoint, "shutdown", "", OWNER_ID, json!({}), None).unwrap();
-    assert_eq!(shutdown_res["draining"], true);
-    let status = engine.wait().unwrap();
-    assert!(status.success(), "tofu-engine exited with {status}");
-
     let _ = fs::remove_dir_all(&dir);
 }

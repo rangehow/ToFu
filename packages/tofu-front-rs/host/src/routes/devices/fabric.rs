@@ -206,6 +206,7 @@ pub(in crate::routes) async fn observe_manifest(
     routes: &NativeRoutes,
     principal: &AuthContext,
     frame: &Map<String, Value>,
+    command_poll: bool,
 ) -> Result<Option<bool>, RouteStorageError> {
     if !principal.scopes.contains(BRIDGE_SCOPE) {
         return Ok(None);
@@ -216,7 +217,8 @@ pub(in crate::routes) async fn observe_manifest(
     let Some(id) = frame.get("agent_id").and_then(Value::as_str) else {
         return Ok(None);
     };
-    if NodeId::parse(id).is_err() || !frame.contains_key("protocol_features") {
+    let supports_inventory = frame.contains_key("protocol_features");
+    if NodeId::parse(id).is_err() || !(supports_inventory || command_poll) {
         return Ok(None);
     }
     let Some((node, _)) = read_node_row(routes, owner, id).await? else {
@@ -224,6 +226,9 @@ pub(in crate::routes) async fn observe_manifest(
     };
     if node["state"] != "active" || node["credentialId"].as_str() != Some(&principal.key_id) {
         return Ok(None);
+    }
+    if !supports_inventory {
+        return Ok(Some(false));
     }
     let now = now_millis();
     if routes

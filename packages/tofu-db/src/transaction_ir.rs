@@ -1855,6 +1855,9 @@ impl TransactionIr {
                 {
                     return Err(invalid_input("invalid desktop pairing replacement step"));
                 }
+                TransactionIrStep::DesktopWaitRegistration { now_unix_ms, .. } if *now_unix_ms == 0 => {
+                    return Err(invalid_input("invalid desktop wait registration time"));
+                }
                 TransactionIrStep::DesktopTokenDetach { request, now_unix_ms, .. }
                     if !request.valid() || *now_unix_ms == 0 =>
                 {
@@ -6546,7 +6549,6 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::TurnEventRecord { .. }
                 | TransactionIrStep::TurnAttemptClaim { .. }
                 | TransactionIrStep::TurnAttemptBind { .. }
-                | TransactionIrStep::DesktopWaitRegistration { .. }
                 | TransactionIrStep::TurnAttemptStart { .. }
                 | TransactionIrStep::TurnEventsList { .. }
                 | TransactionIrStep::TurnEventsPrune { .. }

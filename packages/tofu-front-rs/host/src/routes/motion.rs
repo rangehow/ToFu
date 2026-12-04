@@ -279,7 +279,8 @@ fn check_disk_revision_parent(
     owner_id: i64,
     tenant: &str,
 ) -> RevisionParentCheck {
-    if !(task_id.starts_with(INITIAL_TASK_PREFIX) || task_id.starts_with(FILM_TASK_PREFIX))
+    if routes.motion_subtitle_tasks.is_some()
+        && !(task_id.starts_with(INITIAL_TASK_PREFIX) || task_id.starts_with(FILM_TASK_PREFIX))
         && routes.has_recent_motion_start()
     {
         return RevisionParentCheck::ReadyFallthrough;
@@ -566,7 +567,22 @@ pub(crate) async fn handle(
         return Some(v4_unauthorized(method, path, request_id));
     };
 
-    let scene_revision = |parent, scene, operation| {
+    let scene_revision = |parent: String, scene, operation| async move {
+        let tenant = tenant_id_str(principal);
+        match check_disk_revision_parent(routes, &parent, owner_id, &tenant) {
+            RevisionParentCheck::NotFound => {
+                return Some(v4_not_found(method, "not_found", path, request_id));
+            }
+            RevisionParentCheck::NotDone => {
+                return Some(v4_bad_request(
+                    method,
+                    "job must be done before revising a scene",
+                    path,
+                    request_id,
+                ));
+            }
+            RevisionParentCheck::ReadyFallthrough => {}
+        }
         let fallback_model = if matches!(operation, SceneOperation::Rewrite(_)) {
             super::server_config::default_conversation_model(routes)
         } else {
@@ -574,14 +590,14 @@ pub(crate) async fn handle(
         };
         let request = StartSceneRevision {
             owner: owner_id,
-            tenant: tenant_id_str(principal),
+            tenant,
             parent,
             scene,
             operation,
             fallback_model,
             request_id: request_id.to_owned(),
         };
-        subtitle_task::start_scene(routes, method, path, request)
+        subtitle_task::start_scene(routes, method, path, request).await
     };
 
     if let Some(response) =

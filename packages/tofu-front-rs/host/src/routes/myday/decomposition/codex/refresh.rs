@@ -1,6 +1,6 @@
 //! Refresh a service-owned Codex login through the existing file and network authorities.
 
-use super::{personal_owner, Route};
+use super::{bearer_digest, personal_owner, Route};
 use crate::routes::execution::{SharedTaskExecutionPort, CODEX_CLIENT_ID};
 use crate::routes::{now_seconds, RouteStore};
 use http::StatusCode;
@@ -96,7 +96,6 @@ pub(super) async fn refresh(
             invalidate_refresh_token_record(record.as_object(), refresh_token, &error, now);
         (invalidation["stored"].take(), None)
     };
-    let written = token_store_prepare_save(Some(&next), now);
     let config = config.to_owned();
     let tenant = route.tenant.clone();
     tokio::task::spawn_blocking(move || {
@@ -107,17 +106,52 @@ pub(super) async fn refresh(
         if current != record {
             return None;
         }
-        let file = tempfile::NamedTempFile::new_in(&directory).ok()?;
-        serde_json::to_writer(file.as_file(), written["payload"].as_object()?).ok()?;
-        file.as_file().sync_all().ok()?;
-        file.persist(directory.join("codex.json")).ok()?;
-        #[cfg(unix)]
-        File::open(&directory).ok()?.sync_all().ok()?;
-        Some(())
+        write_record(&directory, &next, now)
     })
     .await
     .ok()??;
     snapshot
+}
+
+pub(super) async fn invalidate_bearer(
+    config: &Path,
+    owner: i64,
+    tenant: &str,
+    issued_digest: &str,
+) -> Option<()> {
+    let config = config.to_owned();
+    let tenant = tenant.to_owned();
+    let issued_digest = issued_digest.to_owned();
+    tokio::task::spawn_blocking(move || {
+        read_owned_codex_record(&config, owner, &tenant, personal_owner(owner))?;
+        let directory = config.join("oauth");
+        // Refresh, login, and logout obtain the refresh lock before the record lock.
+        let _refresh_lock = lock_file(&directory.join("codex.json.refresh.lock"))?;
+        let _file_lock = lock_file(&directory.join("codex.json.lock"))?;
+        let (mut record, snapshot) =
+            read_owned_codex_record(&config, owner, &tenant, personal_owner(owner))?;
+        if bearer_digest(&snapshot)? != issued_digest || !record["access_invalidated_at"].is_null()
+        {
+            return Some(());
+        }
+        let now = now_seconds();
+        record["access_invalidated_at"] = Value::from(now);
+        write_record(&directory, &record, now)
+    })
+    .await
+    .ok()?
+}
+
+/// Replace the record while its write lock is held.
+fn write_record(directory: &Path, record: &Value, now: f64) -> Option<()> {
+    let written = token_store_prepare_save(Some(record), now);
+    let file = tempfile::NamedTempFile::new_in(directory).ok()?;
+    serde_json::to_writer(file.as_file(), written["payload"].as_object()?).ok()?;
+    file.as_file().sync_all().ok()?;
+    file.persist(directory.join("codex.json")).ok()?;
+    #[cfg(unix)]
+    File::open(directory).ok()?.sync_all().ok()?;
+    Some(())
 }
 
 fn refresh_token(record: &Value) -> Option<&str> {

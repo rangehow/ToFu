@@ -1804,6 +1804,7 @@ name = "tofu-resource-fabric"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

@@ -1817,3 +1817,79 @@ async fn colab_authorization_is_owner_bound_and_refreshes_after_api_restart() {
     );
     assert_eq!(provider.lists.load(Ordering::SeqCst), 1);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_migration_copies_replays_a_lost_cutover_and_checks_rollback() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("source");
+    let target = scratch.path().join("target");
+    let data = scratch.path().join("data");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(source.join("payload.bin"), [0, 0x80, 0xff]).unwrap();
+    let store = Wave7MockStore::new();
+    let config_key = ("resource_fabric_config".to_owned(), "1".to_owned());
+    store.records.lock().unwrap().insert(config_key.clone(), (json!({
+        "home_roots":[
+            {"resource_id":"source","name":"Source","path":source,"filesystem_id":"one"},
+            {"resource_id":"target","name":"Target","path":target,"filesystem_id":"two"}
+        ],
+        "grants":[
+            {"id":"source-rw","node_id":"home","resource_id":"source","capabilities":["workspace.read","workspace.write"]},
+            {"id":"target-rw","node_id":"home","resource_id":"target","capabilities":["workspace.read","workspace.write"]}
+        ],
+        "workspaces":[{"id":"project","name":"Sample project","bindings":[
+            {"alias":"files","node_id":"home","resource_id":"source","mode":"read_write","primary":true}
+        ]}]
+    }), 1));
+    let admin = make_principal(1, "admin", &["admin"], false);
+    let reader = make_principal(1, "chat", &["capabilities"], false);
+    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data);
+    let collection = "/api/v4/resources/changes";
+    let (status, draft) = resource_change_request(&routes, Method::POST, collection, &reader, json!({
+        "operation":"move_workspace","workspace_id":"project","target_resource_id":"target"
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    let id = draft["data"]["id"].as_str().unwrap();
+    let confirm = format!("{collection}/{id}/confirm");
+    assert!(!target.join("payload.bin").exists());
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &reader, json!({})).await.0, StatusCode::FORBIDDEN);
+    store.lose_resource_receipt.store(true, Ordering::SeqCst);
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(std::fs::read(target.join("payload.bin")).unwrap(), [0, 0x80, 0xff]);
+    assert_eq!(std::fs::read(source.join("payload.bin")).unwrap(), [0, 0x80, 0xff]);
+    drop(routes);
+    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data);
+    let (status, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["data"]["state"], "applied", "{applied}");
+    assert_eq!(applied["data"]["workspace_migration"]["version"]["bytes"], 3);
+    let size = store.records.lock().unwrap()[&("resource_fabric.change.v1".into(), format!("1:{id}"))].0.to_string().len();
+    eprintln!("Settled workspace migration record: {size} JSON bytes");
+    let lease = std::fs::read_dir(data.join("resource-workspace-leases")).unwrap().next().unwrap().unwrap();
+    assert_eq!(lease.metadata().unwrap().len(), 0);
+
+    assert_eq!(store.records.lock().unwrap()[&config_key].0["workspaces"][0]["bindings"][0]["resource_id"], "target");
+    assert_eq!(store.records.lock().unwrap()[&config_key].1, 2);
+
+    let (_, draft) = resource_change_request(&routes, Method::POST, collection, &reader,
+        json!({"operation":"rollback_workspace","change_id":id})).await;
+    let rollback = format!("{collection}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+    std::fs::write(target.join("later"), b"newer work").unwrap();
+    let (_, conflict) = resource_change_request(&routes, Method::POST, &rollback, &admin, json!({})).await;
+    assert_eq!(conflict["data"]["state"], "needs_reconciliation", "{conflict}");
+    assert_eq!(store.records.lock().unwrap()[&config_key].1, 2);
+    assert_eq!(std::fs::read(target.join("later")).unwrap(), b"newer work");
+
+    std::fs::remove_file(target.join("later")).unwrap();
+    let (_, draft) = resource_change_request(&routes, Method::POST, collection, &reader,
+        json!({"operation":"rollback_workspace","change_id":id})).await;
+    let rollback = format!("{collection}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+    let (_, rolled_back) = resource_change_request(&routes, Method::POST, &rollback, &admin, json!({})).await;
+    assert_eq!(rolled_back["data"]["state"], "applied", "{rolled_back}");
+    assert_eq!(store.records.lock().unwrap()[&config_key].0["workspaces"][0]["bindings"][0]["resource_id"], "source");
+    assert_eq!(store.records.lock().unwrap()[&config_key].1, 3);
+    assert_eq!(std::fs::read(target.join("payload.bin")).unwrap(), [0, 0x80, 0xff]);
+}

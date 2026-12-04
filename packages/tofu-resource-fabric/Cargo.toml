@@ -23,6 +23,9 @@ url = "2"
 
 tempfile = "=3.27.0"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 regex = "1"
 

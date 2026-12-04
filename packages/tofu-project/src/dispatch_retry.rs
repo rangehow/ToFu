@@ -121,6 +121,32 @@ impl AdmissionDraft {
                 .expect("validated assignment ID")
         )
     }
+
+    /// Request an atomic, non-dispatched Attempt for a tool-free consultation.
+    /// The selected storage authority rechecks the live evidence before birth.
+    pub fn consultation_birth_payload(&self) -> Option<Value> {
+        let request = &self.assignment["request"];
+        if ["profile", "delegation", "coordinatorWake"].iter().any(|field| !request[*field].is_null())
+            || ["dependencies", "attachments", "acceptance"].iter().any(|field| {
+                request.get(*field).is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+            })
+        {
+            return None;
+        }
+        Some(json!({
+            "user_id":self.admission["owner"],
+            "conversation_id":self.admission["recipientId"],
+            "command_id":self.command_id(),
+            "dispatch_mode":"project_dispatch_birth_v1",
+            "expected_conversation_revision":self.recipient_revision,
+            "project_birth":{
+                "project_path":self.admission["projectPath"],
+                "tenant":self.admission["tenant"],
+                "assignment_id":self.admission["assignmentId"],
+                "assignment_version":self.record_version,
+            }
+        }))
+    }
 }
 
 fn require_owner(principal: RetryPrincipal<'_>, grant: &Value) -> Result<(), RetryRefusal> {
@@ -498,6 +524,11 @@ mod tests {
             panic!("ready grant should return an admission draft");
         };
         assert_eq!(admission.command_id(), "project-dispatch:job");
+        assert_eq!(admission.consultation_birth_payload(), Some(json!({
+            "user_id":4,"conversation_id":"worker","command_id":"project-dispatch:job",
+            "dispatch_mode":"project_dispatch_birth_v1","expected_conversation_revision":12,
+            "project_birth":{"project_path":PROJECT,"tenant":"tenant-1","assignment_id":"job","assignment_version":23}
+        })));
         assert_eq!(admission.assignment_record_version(), 23);
         assert_eq!(admission.recipient_revision(), 12);
         assert_eq!(admission.admission()["revision"], 2);

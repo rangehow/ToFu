@@ -2440,7 +2440,15 @@ fn compile_turn(
                 Some(Value::String(value)) if value.chars().count() <= maximum => Ok(value.clone()),
                 _ => Err(SemanticExecutionError::InvalidPayload),
             };
-            let dispatch_mode = defaulted_text("dispatch_mode", "", 64)?;
+            let mut dispatch_mode = defaulted_text("dispatch_mode", "", 64)?;
+            let project_birth = if dispatch_mode == crate::turn::project_birth::MODE {
+                let birth = crate::turn::project_birth::Request::parse(&payload)
+                    .ok_or(SemanticExecutionError::InvalidPayload)?;
+                dispatch_mode.clear();
+                Some(birth)
+            } else {
+                None
+            };
             if !matches!(dispatch_mode.as_str(), "" | "conversation_executor") {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
@@ -2602,6 +2610,7 @@ fn compile_turn(
                 vec![TransactionIrStep::TurnCreatePair {
                     request: Box::new(crate::turn::CreatePairRequest {
                         dispatch_worker,
+                        project_birth,
                         conversation_id,
                         command_id,
                         dispatch_mode,

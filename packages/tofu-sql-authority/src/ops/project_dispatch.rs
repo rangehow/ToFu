@@ -122,7 +122,7 @@ fn document_size(value: &Value, maximum: usize) -> OpResult<usize> {
 }
 
 // private port of lib/storage_authority_sql/operations_pkg/_records.py::_record_get_owned; shared owner: core
-fn record_get(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
+pub(super) fn record_get(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
     check_record_key(key)?;
     let row = session.fetch_one(
         "SELECT value_json, version, updated_at_ms FROM storage_records WHERE namespace = ? AND record_key = ?",
@@ -145,7 +145,7 @@ fn check_record_key(key: &str) -> OpResult<()> {
 }
 
 // private port of lib/storage_authority_sql/operations_pkg/_records.py::_record_put_owned; shared owner: core
-fn record_put(session: &Session<'_>, namespace: &str, key: &str, expected: i64, value: &Value) -> OpResult<Value> {
+pub(super) fn record_put(session: &Session<'_>, namespace: &str, key: &str, expected: i64, value: &Value) -> OpResult<Value> {
     check_record_key(key)?;
     let encoded = codec::dump_param(value)?;
     let now = now_ms();

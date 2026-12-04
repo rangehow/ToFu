@@ -134,6 +134,18 @@ route helpers for request validation and v4 envelopes.
 Queries are bounded to 512 characters/32 terms and ordinary pages to 50 hits. Opaque cursors bind query/owner; empty pages with cursors are not exhausted searches. Storage failures remain errors, not empty successes. Timing logs contain length/count/elapsed time, never search text.
 `GET /api/v4/conversations/<conv_id>/diagnostic` is owner-scoped; [conversation diagnostics](CONVERSATION_DIAGNOSTICS.md) owns bounded reads, source fences, typed absence, upgrade errors and guards.
 
+### Artifact library and details
+
+`GET /api/v4/artifacts` lists the authenticated owner's artifacts. It accepts
+`conv` to select a conversation and applies the library `limit` after checking
+ownership. `GET /api/v4/artifacts/<id>` returns metadata for an artifact in an
+active conversation that belongs to the authenticated owner.
+
+SQLite stores the authenticated owner on new artifacts created by the
+conversation scanner. Older rows can be read when their source is an exact
+stored Turn of the same conversation and owner. Rows without that ownership
+evidence stay unavailable.
+
 ### Database path settings
 
 

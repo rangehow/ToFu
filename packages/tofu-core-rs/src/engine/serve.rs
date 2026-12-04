@@ -94,6 +94,7 @@ const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_una
 
 #[path = "serve/orchestration_text_role.rs"]
 mod orchestration_text_role;
+mod research_review;
 #[path = "serve/project_consultation.rs"]
 mod project_consultation;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
@@ -2229,6 +2230,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         orchestration_text_role::execute(ctx, &job, task_id, &claim);
         return;
     }
+    if job["taskKind"] == tofu_contracts::research_review_dispatch::JOB_KIND {
+        research_review::execute(ctx, &job, task_id, &claim);
+        return;
+    }
     let payload = match job.get("payload").and_then(Value::as_object) {
         Some(p) => p,
         None => {
@@ -3310,6 +3315,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
     let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
     let mut kinds = vec![CONVERSATION_ATTEMPT_KIND];
+    if authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedWorkerClaims"] == 1 {
+        kinds.push(tofu_contracts::research_review_dispatch::JOB_KIND);
+    }
     if can_execute_roles { kinds.push(orchestration_text_role::KIND); }
     if can_execute_chains {
         kinds.push(orchestration_text_role::CHAIN_KIND);

@@ -1353,6 +1353,8 @@ async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence()
     let mut frame = json!({
         "agent_id": "gpu-01",
         "protocol_version": 3,
+        "execution_slots": 1,
+        "active_command_ids": [],
         "protocol_features": { "resource_manifest": 1 },
         "manifest": {
             "schema": "tofu.node-manifest/v1",
@@ -1369,7 +1371,8 @@ async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence()
         &Method::POST, "/api/desktop/poll", None, &headers,
         bytes::Bytes::from(serde_json::to_vec(&frame).unwrap()), Some(principal), "resource-poll",
     );
-    assert_eq!(poll(&unrelated, frame.clone()).await.unwrap().status(), StatusCode::OK);
+    let envelope = |agent: Value| json!({"agent":agent,"results":[],"streams":[]});
+    assert_eq!(poll(&unrelated, envelope(frame.clone())).await.unwrap().status(), StatusCode::OK);
     let view = || routes.handle(
         &Method::GET, "/api/v4/resources", None, &headers, bytes::Bytes::new(),
         Some(&admin), "resource-read",
@@ -1381,13 +1384,30 @@ async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence()
     assert_eq!(gpu["online"], false);
     assert!(gpu["compute"].is_null());
 
-    assert_eq!(poll(&attached, frame.clone()).await.unwrap().status(), StatusCode::OK);
+    let mut invalid = frame.clone();
+    invalid["protocol_version"] = json!(999);
+    assert_eq!(poll(&attached, envelope(invalid)).await.unwrap().status(), StatusCode::UPGRADE_REQUIRED);
+    let mut invalid = frame.clone();
+    invalid["execution_slots"] = json!(-1);
+    assert_eq!(poll(&attached, envelope(invalid)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let mut invalid = frame.clone();
+    invalid["active_command_ids"] = json!([null]);
+    assert_eq!(poll(&attached, envelope(invalid)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(poll(&attached, envelope(Value::Null)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let response = poll(&attached, envelope(frame.clone())).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(response["protocol_version"], 3);
+    assert_eq!(response.as_object().unwrap().len(), 4);
+    assert!(response["server_time"].as_f64().unwrap() >= now);
+    assert_eq!(response["commands"], json!([]));
+    assert_eq!(response["manifest_resync_required"], false);
     frame.as_object_mut().unwrap().remove("manifest");
     frame["manifest_delta"] = json!({
         "schema": "tofu.node-manifest-delta/v1", "node_id": "gpu-01", "boot_id": "boot-1",
         "base_generation": 3, "generation": 4, "ttl_seconds": 300, "collected_at": now,
     });
-    let result = poll(&attached, frame).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+    let result = poll(&attached, envelope(frame)).await.unwrap().into_body().collect().await.unwrap().to_bytes();
     let result: Value = serde_json::from_slice(&result).unwrap();
     assert_eq!(result["manifest_resync_required"], true);
     let response = view().await.unwrap().into_body().collect().await.unwrap().to_bytes();
@@ -1626,6 +1646,23 @@ async fn resource_change_refuses_a_stale_review_and_keeps_observation_separate()
     assert_eq!(config["ssh_hosts"][0]["roots"][0]["read_only"], true);
     assert_eq!(config["grants"][0]["capabilities"], json!(["workspace.read", "workspace.search"]));
     assert_eq!(config["ssh_manifests"], json!([]));
+    let mut writable = draft["data"]["preview"]["intent"].clone();
+    writable["host"] = json!("storage.example.test");
+    writable["workspace_write"] = json!(true);
+    let (status, writable) = resource_change_request(
+        &routes, Method::POST, "/api/v4/resources/changes", &admin, writable,
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{writable}");
+    assert_eq!(writable["data"]["preview"]["intent"]["workspace_write"], true);
+    assert_eq!(store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())].0["grants"].as_array().unwrap().len(), 1);
+    let writable_id = writable["data"]["id"].as_str().unwrap();
+    let (_, approved) = resource_change_request(
+        &routes, Method::POST, &format!("/api/v4/resources/changes/{writable_id}/confirm"), &admin, json!({}),
+    ).await;
+    assert_eq!(approved["data"]["state"], "applied");
+    let config = &store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())].0.clone();
+    assert_eq!(config["ssh_hosts"][1]["roots"][0]["read_only"], false);
+    assert_eq!(config["grants"][1]["capabilities"], json!(["workspace.read", "workspace.search", "workspace.write"]));
     let (status, error) = resource_change_request(
         &routes, Method::POST, "/api/v4/resources/changes", &admin,
         json!({"operation":"register_service","name":"Unauthorized credential",
@@ -1850,6 +1887,20 @@ async fn colab_authorization_is_owner_bound_and_refreshes_after_api_restart() {
 #[cfg(unix)]
 #[tokio::test]
 async fn workspace_migration_copies_replays_a_lost_cutover_and_checks_rollback() {
+    exercise_workspace_migration(None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires the loopback fixture and TOFU_TEST_WORKSPACE_SSH_ACCESS"]
+async fn workspace_migration_over_ssh_confirms_replays_and_rolls_back() {
+    let access = std::env::var_os("TOFU_TEST_WORKSPACE_SSH_ACCESS").unwrap();
+    let access = serde_json::from_slice(&std::fs::read(access).unwrap()).unwrap();
+    exercise_workspace_migration(Some(access)).await;
+}
+
+#[cfg(unix)]
+async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::SshAccess>) {
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("source");
     let target = scratch.path().join("target");
@@ -1860,7 +1911,7 @@ async fn workspace_migration_copies_replays_a_lost_cutover_and_checks_rollback()
     std::fs::write(source.join("payload.bin"), [0, 0x80, 0xff]).unwrap();
     let store = Wave7MockStore::new();
     let config_key = ("resource_fabric_config".to_owned(), "1".to_owned());
-    store.records.lock().unwrap().insert(config_key.clone(), (json!({
+    let mut config = json!({
         "home_roots":[
             {"resource_id":"source","name":"Source","path":source,"filesystem_id":"one"},
             {"resource_id":"target","name":"Target","path":target,"filesystem_id":"two"}
@@ -1872,7 +1923,22 @@ async fn workspace_migration_copies_replays_a_lost_cutover_and_checks_rollback()
         "workspaces":[{"id":"project","name":"Sample project","bindings":[
             {"alias":"files","node_id":"home","resource_id":"source","mode":"read_write","primary":true}
         ]}]
-    }), 1));
+    });
+    if let Some(access) = ssh {
+        assert_eq!(access.host, "127.0.0.1");
+        let node = tofu_resource_fabric::NodeId::parse("ssh-fixture").unwrap();
+        let manifest = tofu_resource_fabric::adapters::ssh::discover_host(
+            access.clone(), node.clone(), "SSH fixture",
+        ).unwrap();
+        let target_root = config["home_roots"].as_array_mut().unwrap().pop().unwrap();
+        config["grants"][1]["node_id"] = json!(node);
+        config["ssh_manifests"] = json!([manifest]);
+        config["ssh_hosts"] = json!([{
+            "node_id": node, "name": "SSH fixture", "ssh": access, "online": false,
+            "roots": [target_root], "read_write": true
+        }]);
+    }
+    store.records.lock().unwrap().insert(config_key.clone(), (config, 1));
     let admin = make_principal(1, "admin", &["admin"], false);
     let reader = make_principal(1, "chat", &["capabilities"], false);
     let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data);
@@ -1886,7 +1952,8 @@ async fn workspace_migration_copies_replays_a_lost_cutover_and_checks_rollback()
     assert!(!target.join("payload.bin").exists());
     assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &reader, json!({})).await.0, StatusCode::FORBIDDEN);
     store.lose_resource_receipt.store(true, Ordering::SeqCst);
-    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, receipt) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{receipt}");
     assert_eq!(std::fs::read(target.join("payload.bin")).unwrap(), [0, 0x80, 0xff]);
     assert_eq!(std::fs::read(source.join("payload.bin")).unwrap(), [0, 0x80, 0xff]);
     drop(routes);

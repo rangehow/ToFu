@@ -1026,6 +1026,7 @@ pub fn codex_apply_refresh_success(
     out.insert("expire".to_owned(), json!(now + expires_in_f));
     out.insert("expires_in".to_owned(), expires_in_val);
     out.insert("last_refresh".to_owned(), Value::String(utc_iso_z(now)));
+    out.remove("access_invalidated_at");
     out.remove("refresh_invalidated_at");
     out.remove("refresh_invalidated_reason");
     json!({

@@ -1862,6 +1862,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         &self,
         request: &ProviderRequest,
         target: &WireEndpointTarget,
+        require_metered_chat: bool,
     ) -> Result<PreparedRequest, String> {
         let wire_request = ProviderRequest {
             model: target.wire_model_id.clone(),
@@ -1895,6 +1896,15 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             None,
         );
         merge_extra_headers(&mut prepared.sealed, &target.extra_headers);
+        if require_metered_chat {
+            if target.protocol != Protocol::OpenAi {
+                return Err("Metered Chat Completions requires the OpenAI Chat protocol".into());
+            }
+            let mut body: Value =
+                serde_json::from_slice(&prepared.sealed.payload).map_err(|error| error.to_string())?;
+            body["stream_options"] = json!({"include_usage":true});
+            prepared.sealed.payload = serde_json::to_vec(&body).map_err(|error| error.to_string())?;
+        }
         Ok(prepared)
     }
 
@@ -1907,6 +1917,25 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         on_item: &mut dyn FnMut(StreamItem),
         cancel: &CancelToken,
     ) -> (ProviderOutcome, u32) {
+        self.stream_with_policy(request, on_item, cancel, false)
+    }
+
+    /// A durable physical intent permits exactly one metered chat request.
+    pub(super) fn stream_metered_chat_once(
+        &self,
+        request: &ProviderRequest,
+        cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        self.stream_with_policy(request, &mut |_| {}, cancel, true).0
+    }
+
+    fn stream_with_policy(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+        require_metered_chat: bool,
+    ) -> (ProviderOutcome, u32) {
         let Some(targets) = self.routes.get(&request.model).filter(|v| !v.is_empty()) else {
             return (
                 ProviderOutcome::Internal {
@@ -1918,8 +1947,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 0,
             );
         };
-        let max_total = self.retry.max_total_attempts.max(1);
-        let max_passes = self.retry.max_retries_per_endpoint;
+        let (max_total, max_passes) = if require_metered_chat {
+            (1, 0)
+        } else {
+            (self.retry.max_total_attempts.max(1), self.retry.max_retries_per_endpoint)
+        };
         let mut total_attempts: u32 = 0;
         let mut last_outcome: Option<ProviderOutcome> = None;
 
@@ -1945,7 +1977,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 }
                 total_attempts += 1;
 
-                let prepared = match self.prepare_for_target(request, target) {
+                let prepared = match self.prepare_for_target(request, target, require_metered_chat) {
                     Ok(p) => p,
                     Err(detail) => return (ProviderOutcome::Internal { detail }, total_attempts),
                 };

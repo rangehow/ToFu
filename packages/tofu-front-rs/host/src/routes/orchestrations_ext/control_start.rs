@@ -174,6 +174,7 @@ pub(super) async fn handle(
     start_response(method, &run_id, &source, &run.inspection, true, request_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_human_gate(
     routes: &NativeRoutes,
     method: &Method,

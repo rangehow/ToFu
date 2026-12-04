@@ -500,13 +500,20 @@ pub struct ControlFlowRun {
     pub events: [Value; 2],
 }
 
-/// Execute a linear graph with one explicit start and stop, including inline
-/// children that expand to the same control nodes. Keep the original canonical
-/// definition for durable replay.
-pub fn execute_control_flow(
+struct LinearFlow {
+    started: Instant,
+    definition: Value,
+    inspection: Value,
+    context: String,
+    start_event: Value,
+    role_node: Option<Value>,
+}
+
+fn prepare_linear_flow(
     definition: &Value,
     input: &str,
-) -> Result<ControlFlowRun, ControlFlowRunError> {
+    admit_role: bool,
+) -> Result<LinearFlow, ControlFlowRunError> {
     use ControlFlowRunError::RequiresResidentExecutor;
 
     let (canonical, inspection) = prepare_definition(definition, false);
@@ -534,6 +541,7 @@ pub fn execute_control_flow(
     let start = execution_start_plan(&definition, &graph.nodes, &start_id, input);
     let mut node_id = start_id.as_str();
     let mut visited = 0;
+    let mut role_node = None;
     loop {
         let step = walk_step(
             &graph.nodes,
@@ -550,6 +558,9 @@ pub fn execute_control_flow(
             (Some("control"), Some("start"), 1) if visited == 1 => {}
             (Some("control"), Some("barrier"), 1) if visited > 1 => {}
             (Some("control"), Some("stop"), 0) if visited == graph.nodes.len() => break,
+            (Some("role"), Some(""), 1) if admit_role && role_node.is_none() => {
+                role_node = graph.nodes.get(node_id).cloned();
+            }
             _ => return Err(RequiresResidentExecutor),
         }
         node_id = step["next"]
@@ -559,12 +570,98 @@ pub fn execute_control_flow(
             .ok_or(RequiresResidentExecutor)?;
     }
 
+    Ok(LinearFlow {
+        started,
+        definition,
+        inspection,
+        context: start["context"].as_str().unwrap_or_default().to_owned(),
+        start_event: start["flow_start_event"].clone(),
+        role_node,
+    })
+}
+
+/// Execution inputs for one owner-routed, tool-free model role. The caller
+/// supplies the shared invocation owner and publishes its actual outcome.
+#[derive(Debug)]
+pub struct TextRoleFlow {
+    pub definition: Value,
+    pub inspection: Value,
+    pub node: Value,
+    pub model_route: Value,
+    pub objective: String,
+    pub input_context: String,
+    pub start_event: Value,
+}
+
+pub fn plan_text_role_flow(
+    definition: &Value,
+    input: &str,
+) -> Result<TextRoleFlow, ControlFlowRunError> {
+    use crate::io_plane::compose_inputs;
+    use crate::runner_policy::{plan_model_route, validate_allowed_tools};
+    use crate::specs::KNOWN_ROLES;
+    use crate::validation::render_role_brief;
+    use ControlFlowRunError::RequiresResidentExecutor;
+
+    let plan = prepare_linear_flow(definition, input, true)?;
+    let has_subflow = plan.definition["nodes"]
+        .as_array()
+        .is_some_and(|nodes| nodes.iter().any(|node| node["type"] == "subflow"));
+    if has_subflow {
+        return Err(RequiresResidentExecutor);
+    }
+    let node = plan.role_node.ok_or(RequiresResidentExecutor)?;
+    let role = node["role"].as_str().ok_or(RequiresResidentExecutor)?;
+    let role_start = role_step_start(&node);
+    if !KNOWN_ROLES.contains(&role)
+        || role_start["verifier"] == true
+        || role_start["shared"] == true
+        || role_start["emits"] == "user"
+        || !validate_allowed_tools(&node).is_ok_and(|tools| tools == json!([]))
+    {
+        return Err(RequiresResidentExecutor);
+    }
+    // The exact model must be authored. Unresolved tier selection needs the
+    // owner-bound resolver used by the multi-role executor.
+    let planned_route = plan_model_route(&node, "", "role_tier", "", None, None, None, None)
+        .map_err(|_| RequiresResidentExecutor)?;
+    let model_route = planned_route["route"].clone();
+    if planned_route["resolved"] != true || model_route["resolved_model"].as_str().is_none() {
+        return Err(RequiresResidentExecutor);
+    }
+    let brief = render_role_brief(&node);
+    let objective = if brief.is_empty() {
+        node["name"].as_str().filter(|name| !name.is_empty()).unwrap_or("Execute this step.").to_owned()
+    } else {
+        brief
+    };
+    let input_context = compose_inputs(&node, &Map::new(), &plan.context)
+        .unwrap_or(plan.context);
+    Ok(TextRoleFlow {
+        definition: plan.definition,
+        inspection: plan.inspection,
+        node,
+        model_route,
+        objective,
+        input_context,
+        start_event: plan.start_event,
+    })
+}
+
+/// Execute a linear graph with one explicit start and stop, including inline
+/// children that expand to the same control nodes. Keep the original canonical
+/// definition for durable replay.
+pub fn execute_control_flow(
+    definition: &Value,
+    input: &str,
+) -> Result<ControlFlowRun, ControlFlowRunError> {
+    let plan = prepare_linear_flow(definition, input, false)?;
     let outcome = classify_terminal_outcome("completed", "", "", "", None, &[], &[]);
     let finish = execution_finish_plan(
         &outcome.as_dict(),
         0,
-        started.elapsed().as_secs_f64(),
-        start["context"].as_str().unwrap_or_default(),
+        plan.started.elapsed().as_secs_f64(),
+        &plan.context,
         &Value::Null,
     );
     let mut result = finish["result_base"].clone();
@@ -572,11 +669,11 @@ pub fn execute_control_flow(
         result[field] = json!([]);
     }
     Ok(ControlFlowRun {
-        definition,
-        inspection,
+        definition: plan.definition,
+        inspection: plan.inspection,
         result,
         events: [
-            start["flow_start_event"].clone(),
+            plan.start_event,
             finish["flow_complete_event"].clone(),
         ],
     })

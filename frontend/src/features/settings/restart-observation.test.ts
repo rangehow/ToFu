@@ -43,6 +43,10 @@ describe('restart health authority', () => {
   });
   it('keeps older health endpoints usable', () => {
     expect(projectRestartHealth({ok:true}, null)).toMatchObject({kind:'ready'});
+    expect(projectRestartHealth({ok:true}, 'old')).toEqual({kind:'unavailable'});
+    const native = {ok: true, bootId: 'old', boot: {ready: true, phase: 'ready'}};
+    expect(projectRestartHealth(native, null)).toEqual({kind: 'ready', info: native});
+    expect(projectRestartHealth(native, 'old')).toEqual({kind: 'old'});
   });
   it('reports an outage only after nothing has answered for the slow window', () => {
     expect(restartWaitNotice(60, 60, 180)).toBeNull();

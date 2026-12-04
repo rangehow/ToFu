@@ -464,9 +464,12 @@ pub(crate) fn valid_resume_input_update(update: &Map<String, Value>) -> bool {
 }
 
 pub(crate) fn valid_attended_input_edit(update: &Map<String, Value>) -> bool {
-    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes"))
+    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs"))
         && update.get("replyQuotes").is_none_or(valid_reply_quotes)
-        && update.get("content").and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty())
+        && update.get("convRefs").is_none_or(valid_conversation_references)
+        && update.get("content").and_then(Value::as_str).is_some_and(|text| {
+            !text.trim().is_empty() || update.get("convRefs").is_some_and(has_conversation_references)
+        })
         && update.get("contextSnapshot").is_none_or(|context| {
             valid_resume_input_update(&Map::from_iter([("contextSnapshot".into(), context.clone())]))
         })
@@ -474,6 +477,17 @@ pub(crate) fn valid_attended_input_edit(update: &Map<String, Value>) -> bool {
 
 fn valid_reply_quotes(value: &Value) -> bool {
     value.as_array().is_some_and(|quotes| quotes.iter().all(Value::is_string))
+}
+
+fn valid_conversation_references(value: &Value) -> bool {
+    value.as_array().is_some_and(|refs| refs.iter().all(|reference| {
+        reference["id"].as_str().is_some_and(|id| !id.is_empty())
+            && reference["title"].is_string()
+    }))
+}
+
+fn has_conversation_references(value: &Value) -> bool {
+    value.as_array().is_some_and(|refs| !refs.is_empty())
 }
 
 fn apply_attended_input_edit(
@@ -495,6 +509,9 @@ fn apply_attended_input_edit(
     }
     if let Some(quotes) = update.get("replyQuotes") {
         projection.insert("replyQuotes".into(), quotes.clone());
+    }
+    if let Some(references) = update.get("convRefs") {
+        projection.insert("convRefs".into(), references.clone());
     }
     if !changed_text {
         return Ok(projection);
@@ -13958,9 +13975,14 @@ pub(crate) fn attempt_create(
             .map_err(|_| invalid_data("Submitted regenerate Turn cannot be decoded"))?;
         if public["actor"] != "assistant" || public["kind"] != "reply" || parent["actor"] != "human"
             || json_truthy(&public["runId"]) || json_truthy(&parent["runId"])
-            || !parent["projection"]["content"].as_str().is_some_and(|text| !text.trim().is_empty())
-            || ["images", "attachments", "videos", "pdfTexts", "convRefs"].iter()
+            || !parent["projection"]["content"].as_str().is_some_and(|text| {
+                !text.trim().is_empty() || has_conversation_references(&parent["projection"]["convRefs"])
+            })
+            || ["images", "attachments", "videos", "pdfTexts"].iter()
                 .any(|key| json_truthy(&parent["projection"][*key]))
+            || parent["projection"].get("convRefs").is_some_and(|refs| {
+                json_truthy(refs) && (request.operation != "regenerate" || !valid_conversation_references(refs))
+            })
             || parent["projection"].get("replyQuotes").is_some_and(|quotes| {
                 json_truthy(quotes) && (request.operation != "regenerate" || !valid_reply_quotes(quotes))
             })

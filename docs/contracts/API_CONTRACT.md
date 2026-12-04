@@ -1082,6 +1082,16 @@ The resident worker renders the excerpts as quote blocks in the model prompt,
 including when replaying earlier Turns. Regeneration reads the saved excerpts,
 and its revision-bound `inputUpdate.replyQuotes` can replace or clear them.
 
+The composer can attach an owned conversation by ID in `convRefs`, including
+submissions that contain only references. This requires conversation scope.
+Admission records the stored title and ID on the input Turn. The resident worker
+reads each referenced transcript through the same owner-scoped head and tail
+projection as text export. A changed projection during the read aborts the model
+invocation. A missing reference on the submitted Turn requires a new submission
+or an edit. Older inaccessible references appear as unavailable text in later
+model context. Regeneration can replace or clear references through the same
+revision-bound input edit.
+
 The browser can regenerate an ordinary text reply at the end of its lane
 through `POST /api/v4/conversations/{id}/turns/{turnId}/attempts`. The
 existing Turn keeps its identity. The storage authority checks both the

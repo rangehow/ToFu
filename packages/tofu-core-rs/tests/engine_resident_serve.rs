@@ -3064,15 +3064,14 @@ test "$1" = "--native-network-owner" && test "$2" = "7" || exit 2
 test "$3" = "--native-network-config" && test -d "$4" || exit 3
 test "$5" = "--channel-storage-config" && test -r "$6" || exit 4
 while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
     case "$line" in
       *'"method":"channel_outbox_wake"'*'"owner_user_id":7'*)
         printf x >> "$4/wake-requests"
-        id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
         printf '{"id":%s,"result":{"woken":true}}\n' "$id"
         ;;
       *'"method":"channel_github_account_probe"'*'"owner_user_id":7'*'"token":"fixture-account-token"'*)
         printf x >> "$4/account-probe-requests"
-        id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*//p')
         printf '{"id":%s,"result":{"account":{"identity":{"uid":"19"}}}}\n' "$id"
         ;;
       *) exit 5 ;;

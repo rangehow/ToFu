@@ -1974,13 +1974,15 @@ async fn ssh_resource_refresh_preserves_the_approved_configuration_revision() {
     let (status, response) = resource_change_request(&routes, Method::POST,
         "/api/v4/devices/fabric/ssh-hosts/ssh-fixture/discover", &admin, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response["rev"], 5);
-    assert_eq!(response["manifest"]["storage"]["roots"][0]["id"], "ssh-root");
+    assert_eq!(response["data"]["rev"], 5);
+    assert_eq!(response["data"]["manifest"]["storage"]["roots"][0]["id"], "ssh-root");
     assert_eq!(store.records.lock().unwrap()[&key].1, 5);
+    let size = store.records.lock().unwrap()[&("resource_fabric.ssh_observation.v1".into(), "1:ssh-fixture".into())].0.to_string().len();
+    eprintln!("Settled SSH observation: {size} JSON bytes");
 
     let (status, snapshot) = resource_change_request(&routes, Method::GET, "/api/v4/resources", &admin, json!(null)).await;
     assert_eq!(status, StatusCode::OK, "{snapshot}");
-    let node = snapshot["resource_center"]["nodes"].as_array().unwrap().iter()
+    let node = snapshot["data"]["resource_center"]["nodes"].as_array().unwrap().iter()
         .find(|node| node["id"] == "ssh-fixture").unwrap();
     assert_eq!(node["online"], true);
     assert!(node["storage"]["disk_total_gib"].as_f64().is_some());

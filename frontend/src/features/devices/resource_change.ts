@@ -55,6 +55,10 @@ export function openResourceChange(
       renderServiceEndpoint(current);
       return;
     }
+    if (intent.operation === 'deploy_oci_service') {
+      renderOciService(current);
+      return;
+    }
     body.append(el('h3', '', intent.operation === 'register_ssh'
       ? t('devicesPage.fabric.addSshTitle') : t('devicesPage.change.registerService')));
     const facts = el('dl', 'devices-drawer__facts');
@@ -173,6 +177,23 @@ export function openResourceChange(
     renderApproval(change, t('devicesPage.change.modelMoveReview'));
   }
 
+  function renderOciService(change: ResourceChange): void {
+    const intent = change.preview.intent;
+    if (intent.operation !== 'deploy_oci_service') return;
+    body.append(el('h3', '', t('devicesPage.change.deployOciService')));
+    const rows: [string, string][] = [
+      [t('devicesPage.wizard.name'), intent.spec.name],
+      [t('devicesPage.change.ociImage'), intent.spec.image],
+      [t('devicesPage.change.ociPort'), String(intent.spec.container_port)],
+      [t('devicesPage.change.serviceReadiness'), intent.spec.readiness_path || '/'],
+    ];
+    const runtime = change.oci_service;
+    if (runtime?.endpoint) rows.push([t('devicesPage.change.serviceUrl'), runtime.endpoint]);
+    renderFacts(rows);
+    if (runtime?.reason) body.append(createAlert({ variant: 'warning', title: runtime.reason }).el);
+    renderApproval(change, t('devicesPage.change.ociReview'));
+  }
+
   function renderFacts(rows: readonly [string, string][]): void {
     const facts = el('dl', 'devices-drawer__facts');
     for (const [label, value] of rows) {
@@ -245,6 +266,9 @@ export function openResourceChange(
         } else if (current.state === 'applying') {
           await confirm();
         }
+      } else if (current.preview.intent.operation === 'deploy_oci_service'
+          && current.state === 'applying' && current.can_confirm) {
+        await confirm();
       }
     } catch (failure) {
       if (disposed) return;

@@ -2129,3 +2129,81 @@ async fn model_endpoint_review_pins_grants_and_revision_then_recovers_cutover_an
     assert!(problem["detail"].as_str().unwrap().contains("existing model grant"));
     assert_eq!(catalog.urls.lock().unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn oci_service_starts_after_confirmation_and_registers_only_when_ready() {
+    use tofu_front_host::routes::{
+        resource_endpoint_probe::{ResourceEndpointNetworkError, ResourceEndpointProbe},
+        resource_oci_runtime::{OciRuntime, OciRuntimeFailure},
+    };
+    use tofu_resource_fabric::oci_service::{OciService, OciServiceSpec};
+
+    struct Runtime { calls: Mutex<Vec<String>>, ready: AtomicBool }
+    impl OciRuntime for Runtime {
+        fn ensure<'a>(
+            &'a self, owner: u64, change: &'a str, spec: &'a OciServiceSpec,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output=Result<OciService, OciRuntimeFailure>> + Send + 'a>> {
+            Box::pin(async move {
+                assert_eq!(owner, 1);
+                assert_eq!(spec.readiness_path, "/health");
+                assert_eq!(spec.container_port, 8080);
+                assert!(spec.image.ends_with(&"b".repeat(64)));
+                self.calls.lock().unwrap().push(change.into());
+                Ok(OciService { container_id: "a".repeat(64), host_port: 41001 })
+            })
+        }
+    }
+    impl ResourceEndpointProbe for Runtime {
+        fn status<'a>(
+            &'a self, owner: u64, url: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output=Result<StatusCode, ResourceEndpointNetworkError>> + Send + 'a>> {
+            Box::pin(async move {
+                assert_eq!(owner, 1);
+                assert_eq!(url, "http://127.0.0.1:41001/health");
+                Ok(if self.ready.load(Ordering::SeqCst) { StatusCode::NO_CONTENT } else { StatusCode::SERVICE_UNAVAILABLE })
+            })
+        }
+    }
+
+    let store = Wave7MockStore::new();
+    let runtime = Arc::new(Runtime { calls: Mutex::new(Vec::new()), ready: AtomicBool::new(false) });
+    let routes = NativeRoutes::with_store(store.clone())
+        .with_resource_oci_runtime(runtime.clone()).with_resource_endpoint_probe(runtime.clone());
+    let admin = make_principal(1, "admin", &["admin"], false);
+    let reader = make_principal(1, "chat", &["capabilities"], false);
+    let collection = "/api/v4/resources/changes";
+    let make = |image: String| json!({"operation":"deploy_oci_service","spec":{
+        "name":"Metrics","image":image,"container_port":8080,"readiness_path":"/health",
+    }});
+    let (status, _) = resource_change_request(&routes, Method::POST, collection, &reader,
+        make("registry.example.test/metrics:latest".into())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, draft) = resource_change_request(&routes, Method::POST, collection, &reader,
+        make(format!("registry.example.test/metrics@sha256:{}", "b".repeat(64)))).await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    let id = draft["data"]["id"].as_str().unwrap();
+    let confirm = format!("{collection}/{id}/confirm");
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &reader, json!({})).await.0, StatusCode::FORBIDDEN);
+    assert!(runtime.calls.lock().unwrap().is_empty());
+
+    let (_, running) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(running["data"]["state"], "applying", "{running}");
+    let key = ("resource_fabric_config".into(), "1".into());
+    assert!(!store.records.lock().unwrap().contains_key(&key));
+    runtime.ready.store(true, Ordering::SeqCst);
+    store.lose_resource_receipt.store(true, Ordering::SeqCst);
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    drop(routes);
+    let routes = NativeRoutes::with_store(store.clone())
+        .with_resource_oci_runtime(runtime.clone()).with_resource_endpoint_probe(runtime.clone());
+    let (status, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["data"]["state"], "applied");
+    assert_eq!(applied["data"]["oci_service"]["endpoint"], "http://127.0.0.1:41001");
+    assert_eq!(runtime.calls.lock().unwrap().as_slice(), &[id.to_owned(), id.to_owned()]);
+    let stored = store.records.lock().unwrap()[&key].clone();
+    assert_eq!(stored.1, 1);
+    assert_eq!(stored.0["service_nodes"][0]["services"][0]["health"], "healthy");
+    let bytes = store.records.lock().unwrap()[&("resource_fabric.change.v1".into(), format!("1:{id}"))].0.to_string().len();
+    eprintln!("Settled OCI service record: {bytes} JSON bytes");
+}

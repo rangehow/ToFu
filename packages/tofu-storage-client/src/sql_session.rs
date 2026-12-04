@@ -97,6 +97,7 @@ impl SessionConnector for SqlConnector {
             orchestration_first_edge_checklist: false,
             orchestration_control_recovery: false,
             orchestration_human_gate: false,
+            orchestration_human_gate_open: false,
         };
         session.set_timeout(timeout)?;
         let _binding = cancellation
@@ -150,6 +151,8 @@ impl SessionConnector for SqlConnector {
             && health["ownerScopedOrchestrationControlRecovery"] == 1;
         session.orchestration_human_gate = session.orchestration_role_execution
             && health["ownerScopedOrchestrationHumanGate"] == 1;
+        session.orchestration_human_gate_open = session.orchestration_human_gate
+            && health["ownerScopedOrchestrationHumanGateOpen"] == 1;
         Ok(Box::new(session))
     }
 }
@@ -171,6 +174,7 @@ struct SqlSession {
     orchestration_first_edge_checklist: bool,
     orchestration_control_recovery: bool,
     orchestration_human_gate: bool,
+    orchestration_human_gate_open: bool,
 }
 
 fn refusal(code: &str, message: &'static str) -> WireResponse {
@@ -429,6 +433,11 @@ impl SessionTransport for SqlSession {
         if human_decision && !self.orchestration_human_gate {
             return Ok(refusal("database_unsupported", "SQL Sidecar durable human decisions are unavailable"));
         }
+        let human_opening = operation == "orchestration.run.create"
+            && payload.contains_key("native_human_gate_open");
+        if human_opening && !self.orchestration_human_gate_open {
+            return Ok(refusal("database_unsupported", "SQL Sidecar durable human gate admission is unavailable"));
+        }
         let role_admission = self.orchestration_role_admission
             && operation == "orchestration.run.create"
             && payload.contains_key("native_text_role");
@@ -442,6 +451,7 @@ impl SessionTransport for SqlSession {
             && role_key("key");
         let role_operation = self.orchestration_role_execution.then(|| match operation {
             "orchestration.run.get" | "orchestration.run.list" | "orchestration.event.page" => Some("query"),
+            "orchestration.run.create" if human_opening => Some("command"),
             "record.get" if role_record => Some("query"),
             "task_results.replay_get" if role_key("key") => Some("query"),
             "event.bounds" | "event.list" if role_key("task_id") => Some("query"),

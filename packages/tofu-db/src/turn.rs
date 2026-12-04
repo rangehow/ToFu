@@ -13689,22 +13689,24 @@ fn attempt_resume_anchor(
     Ok(anchor)
 }
 
-fn attended_continue_checkpoint(
+fn attended_recovery_checkpoint(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     request: &AttemptCreateRequest,
     turn: &Value,
-    anchor: &Map<String, Value>,
+    anchor: &mut Map<String, Value>,
     source: Option<&Value>,
 ) -> io::Result<String> {
-    let unavailable = || conflict("The interrupted Turn has no eligible checkpoint for Continue");
+    let unavailable = || conflict("The interrupted Turn has no eligible checkpoint for the requested resume");
+    let rewind = request.operation == "checkpoint_resume";
+    let anchor_type = if rewind { "tool_checkpoint" } else { "replay_only" };
     let source = source.ok_or_else(unavailable)?;
     let source_id = source["attemptId"].as_str().ok_or_else(unavailable)?;
     let task_id = format!("conversation-attempt:{source_id}");
     if turn["status"] != "interrupted" || source["status"] != "interrupted"
         || source["taskId"] != task_id || source["operation"] != "generate"
-        || !(anchor.is_empty() || anchor.get("type") == Some(&json!("replay_only")))
-        || json_truthy(&turn["projection"]["content"])
+        || !(anchor.is_empty() || anchor.get("type").and_then(Value::as_str) == Some(anchor_type))
+        || json_truthy(&turn["projection"]["content"]) != rewind
         || turn["projection"]["usageComplete"] == false
         || json_truthy(&turn["settlement"]["error"]["unknownEffects"])
         || json_truthy(&turn["projection"]["error"]["unknownEffects"])
@@ -13742,6 +13744,31 @@ fn attended_continue_checkpoint(
         || !archive["msgsAfter"].as_u64().is_some_and(|count| count > 0)
     {
         return Err(unavailable());
+    }
+    if rewind {
+        let rounds = turn["projection"]["toolRounds"].as_array().ok_or_else(unavailable)?;
+        let count = rounds.len();
+        if count == 0 || receipt["resumeWitness"]["toolRoundCount"] != count
+            || rounds.iter().any(|round| {
+                !round["toolCallId"].as_str().is_some_and(|id| !id.is_empty())
+                    || !round["toolName"].as_str().is_some_and(|name| !name.is_empty())
+                    || !round["toolContent"].is_string()
+                    || !matches!(round["status"].as_str(), Some("done" | "completed" | "error"))
+            })
+        {
+            return Err(unavailable());
+        }
+        // An empty advertised legacy anchor did not carry the retained
+        // prefix. Fill it only from the owned archive and exact current rows.
+        let canonical = json!({
+            "type":"tool_checkpoint","keptToolRounds":count,"replayableToolRounds":count,
+            "retainedToolRoundPositions":(0..count).collect::<Vec<_>>(),
+            "content":"","thinking":"","segments":[],
+        });
+        if !anchor.is_empty() && Value::Object(anchor.clone()) != canonical {
+            return Err(unavailable());
+        }
+        *anchor = canonical.as_object().expect("checkpoint anchor object").clone();
     }
     Ok(archive_id)
 }
@@ -13887,7 +13914,7 @@ pub(crate) fn attempt_create(
         }
         response.insert(
             "deletedTurnIds".to_owned(),
-            if request.attended_dispatch.is_some() && request.operation == "continue" {
+            if request.attended_dispatch.is_some() && request.operation != "regenerate" {
                 Value::Array(Vec::new())
             } else {
                 Value::Array(
@@ -13952,11 +13979,11 @@ pub(crate) fn attempt_create(
     let current_revision = request.expected_projection_revision;
     let (current_attempt_id, current_attempt) =
         attempt_source(database, transaction, &public, current_revision)?;
-    let anchor =
+    let mut anchor =
         attempt_resume_anchor(&public, &request.operation, request.resume_anchor.as_ref())?;
-    let checkpoint = if request.attended_dispatch.is_some() && request.operation == "continue" {
-        Some(attended_continue_checkpoint(
-            database, transaction, request, &public, &anchor, current_attempt.as_ref(),
+    let checkpoint = if request.attended_dispatch.is_some() && request.operation != "regenerate" {
+        Some(attended_recovery_checkpoint(
+            database, transaction, request, &public, &mut anchor, current_attempt.as_ref(),
         )?)
     } else {
         None
@@ -14295,8 +14322,14 @@ pub(crate) fn attempt_create(
         }));
     }
     accepted_config.remove("_attendedCheckpointContinue");
+    accepted_config.remove("_attendedCheckpointRewind");
     if let Some(archive_id) = checkpoint {
-        accepted_config.insert("_attendedCheckpointContinue".to_owned(), Value::Bool(true));
+        let marker = if request.operation == "checkpoint_resume" {
+            "_attendedCheckpointRewind"
+        } else {
+            "_attendedCheckpointContinue"
+        };
+        accepted_config.insert(marker.to_owned(), Value::Bool(true));
         accepted_config.remove("checkpointArchiveId");
         accepted_config.insert("_checkpointArchiveId".to_owned(), Value::String(archive_id));
     }

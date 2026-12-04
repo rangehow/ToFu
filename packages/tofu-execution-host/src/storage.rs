@@ -141,7 +141,7 @@ impl NativeEnginePortsFactory {
         &self,
         task: &StartRequest,
         owner_route: Option<&serde_json::Map<String, Value>>,
-        advertise_resource_query: bool,
+        advertise_resource_tools: bool,
     ) -> Result<Arc<dyn tofu_core_rs::engine::ports::ProviderPort>, HostError> {
         let provider = task
             .context
@@ -250,10 +250,13 @@ impl NativeEnginePortsFactory {
             }
         })?);
         let mut tools = provider.get("tools").and_then(Value::as_array).cloned();
-        if advertise_resource_query && self.permits_resource_query(task) {
+        if advertise_resource_tools && self.permits_resource_tools(task) {
             let specs = tools.get_or_insert_with(Vec::new);
-            if !specs.iter().any(|spec| spec["function"]["name"] == "resource_query" || spec["name"] == "resource_query") {
-                specs.push(ProductionToolPort::resource_query_spec());
+            for spec in ProductionToolPort::resource_specs() {
+                let name = &spec["function"]["name"];
+                if !specs.iter().any(|existing| existing["function"]["name"] == *name || existing["name"] == *name) {
+                    specs.push(spec);
+                }
             }
         }
         if task.context.get("headlessCheckpoint").is_none() {
@@ -278,7 +281,7 @@ impl NativeEnginePortsFactory {
         }))
     }
 
-    fn permits_resource_query(&self, task: &StartRequest) -> bool {
+    fn permits_resource_tools(&self, task: &StartRequest) -> bool {
         self.config.storage_client.is_some()
             && task.context.get("headlessCheckpoint").is_none()
             && !task.identity.conversation_id.is_empty()
@@ -400,8 +403,8 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 );
             }
         }
-        if self.permits_resource_query(task) {
-            tools = tools.with_resource_query();
+        if self.permits_resource_tools(task) {
+            tools = tools.with_resource_tools();
         }
         if let Some(client) = &self.config.storage_client {
             tools = tools.with_storage(

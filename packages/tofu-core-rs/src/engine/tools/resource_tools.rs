@@ -1,10 +1,13 @@
-//! Read-only lookup of an owner's registered resources from ordinary chat.
+//! Resource lookup and unapproved registration drafts for ordinary chat.
 
 use super::storage_tools::{storage_err_run, StorageToolContext};
 use super::ProductionToolPort;
 use crate::engine::types::ToolRun;
 use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tofu_resource_fabric::changes::{
+    change_key, ChangeIntent, ChangeRecord, Settlement, NAMESPACE,
+};
 use tofu_resource_fabric::{inventory::NativeNodeProjection, registered, NodeId};
 
 const DESCRIPTION: &str =
@@ -19,16 +22,25 @@ fn query_schema() -> Value {
 }
 
 impl ProductionToolPort {
-    pub fn with_resource_query(mut self) -> Self {
+    pub fn with_resource_tools(mut self) -> Self {
         self.tool_schemas
             .insert("resource_query".into(), query_schema());
+        self.tool_schemas
+            .insert("resource_change".into(), change_schema());
         self
     }
 
-    pub fn resource_query_spec() -> Value {
-        json!({"type": "function", "function": {
-            "name": "resource_query", "description": DESCRIPTION, "parameters": query_schema()
-        }})
+    pub fn resource_specs() -> [Value; 2] {
+        [
+            json!({"type": "function", "function": {
+                "name": "resource_query", "description": DESCRIPTION, "parameters": query_schema()
+            }}),
+            json!({"type": "function", "function": {
+                "name": "resource_change",
+                "description": "Prepare a resource registration for the owner to review in Tofu. Ask for missing trust facts. Return the review action without claiming the resource has been registered. Credentials are entered outside chat.",
+                "parameters": change_schema()
+            }}),
+        ]
     }
 }
 
@@ -160,5 +172,115 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     ToolRun::Finished {
         output: json!({"evidence": "registered_resources", "resources": rows}).to_string(),
         is_error: false,
+    }
+}
+
+fn change_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "operation": {"type": "string", "enum": ["register_ssh", "register_service"]},
+            "name": {"type": "string", "description": "Required for a service, optional for SSH."},
+            "endpoint": {"type": "string", "description": "For register_service, an HTTP(S) endpoint without credentials or query parameters."},
+            "host": {"type": "string", "description": "For register_ssh, the authorized host."},
+            "user": {"type": "string", "description": "For register_ssh, the account name."},
+            "port": {"type": "integer", "description": "SSH port, defaults to 22."},
+            "host_key_sha256": {"type": "string", "description": "For register_ssh, the verified OpenSSH SHA-256 fingerprint."},
+            "known_hosts": {"type": "string", "description": "Optional absolute trust file on Home; omit to use its default."},
+            "workspace_root": {"type": "string", "description": "Optional absolute POSIX path to register as read-only."}
+        },
+        "required": ["operation"],
+        "additionalProperties": false
+    })
+}
+
+fn draft_error(message: &str) -> ToolRun {
+    ToolRun::Finished {
+        output: message.to_owned(),
+        is_error: true,
+    }
+}
+
+fn draft_result(record: &ChangeRecord) -> ToolRun {
+    match record.view(false) {
+        Ok(mut view) => {
+            view["review_url"] = json!(format!("#/devices/changes/{}", record.id));
+            ToolRun::Finished {
+                output: view.to_string(),
+                is_error: false,
+            }
+        }
+        Err(_) => invalid_registration(),
+    }
+}
+
+pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
+    if let Err(error) = ctx.verify_owner() {
+        return error;
+    }
+    let Ok(intent) = serde_json::from_value::<ChangeIntent>(args.clone()) else {
+        return draft_error(
+            "Use the resource_change fields for the selected registration operation.",
+        );
+    };
+    if let Err(message) = intent.preview() {
+        return draft_error(&message);
+    }
+    let command = ctx.cmd_id("resource-change-draft");
+    let Some((_, suffix)) = command.split_once(':') else {
+        return invalid_registration();
+    };
+    let id = format!("rch-{suffix}");
+    let key = change_key(ctx.owner_user_id, &id);
+    let read = json!({"namespace": NAMESPACE, "key": key, "user_id": ctx.owner_user_id});
+    let existing = match ctx.client.query("record.get", read.as_object(), None, None) {
+        Ok(value) => value,
+        Err(error) => return storage_err_run("resource_change", error),
+    };
+    if !existing.is_null() {
+        let Ok(record) = serde_json::from_value::<ChangeRecord>(existing["value"].clone()) else {
+            return invalid_registration();
+        };
+        if record.owner != ctx.owner_user_id || record.intent != intent || record.id != id {
+            return draft_error("The recorded draft belongs to a different resource change.");
+        }
+        return draft_result(&record);
+    }
+    let config_key = json!({
+        "namespace": registered::CONFIG_NAMESPACE, "key": ctx.owner_user_id.to_string(),
+        "user_id": ctx.owner_user_id
+    });
+    let config = match ctx
+        .client
+        .query("record.get", config_key.as_object(), None, None)
+    {
+        Ok(config) => config,
+        Err(error) => return storage_err_run("resource_change", error),
+    };
+    let base_revision = if config.is_null() {
+        0
+    } else if let Some(revision) = config["version"].as_i64().filter(|version| *version > 0) {
+        revision
+    } else {
+        return invalid_registration();
+    };
+    let record = ChangeRecord {
+        owner: ctx.owner_user_id,
+        id,
+        base_revision,
+        conversation_id: Some(ctx.conversation_id.to_owned()),
+        intent,
+        settlement: Settlement::AwaitingConfirmation,
+    };
+    let write = json!({
+        "namespace": NAMESPACE, "key": key, "user_id": ctx.owner_user_id,
+        "expected_version": 0, "value": record,
+    });
+    match ctx
+        .client
+        .command("record.put", write.as_object(), Some(&command), None)
+    {
+        Ok(_) => draft_result(&record),
+        Err(error) => storage_err_run("resource_change", error),
     }
 }

@@ -224,6 +224,7 @@ export interface FabricOwnerConfig {
 export interface FabricSnapshot {
   available: boolean;
   can_manage?: boolean;
+  change_drafts?: boolean;
   rev: number;
   config: FabricOwnerConfig;
   resource_center: FabricResourceCenter | null;
@@ -468,3 +469,17 @@ export const PRESETS = {
   full: { read: true, write: true, exec: true, gui: true, egress: true, codex_login: false },
 } as const satisfies Record<string, Tiers>;
 export type PresetName = keyof typeof PRESETS;
+
+export type ResourceChangeIntent =
+  | { operation: 'register_ssh'; host: string; user: string; host_key_sha256: string;
+      port?: number; name?: string; known_hosts?: string; workspace_root?: string }
+  | { operation: 'register_service'; name: string; endpoint: string };
+
+export interface ResourceChange {
+  id: string;
+  state: 'awaiting_confirmation' | 'applying' | 'applied' | 'revision_changed' | 'needs_reconciliation';
+  base_revision: number;
+  revision: number | null;
+  preview: { resource_id: string; intent: ResourceChangeIntent };
+  can_confirm: boolean;
+}

@@ -44,7 +44,8 @@ pub(super) async fn submit(
         .as_str()
         .expect("validated operation");
     let regenerate = operation == "regenerate";
-    if !regenerate && !parsed.get("resumeAnchor").is_some_and(Value::is_object) {
+    let late_guidance = operation == "answer_guidance";
+    if !regenerate && !late_guidance && !parsed.get("resumeAnchor").is_some_and(Value::is_object) {
         return bad_request("Resume requires the advertised resumeAnchor");
     }
     let Some(command) = normalized["commandId"]
@@ -184,6 +185,7 @@ pub(super) async fn submit(
                 | "discardLaterTurnIds"
                 | "inputUpdate"
                 | "expectedInputProjectionRevision"
+                | "humanResponse"
         )
     }) || protected(conversation_id, config)
         || [
@@ -238,6 +240,9 @@ pub(super) async fn submit(
         ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY.into(),
         json!(request_started_at_ms),
     );
+    if late_guidance {
+        config.insert("_humanGuidanceAnswer".into(), json!({"response": normalized["humanResponse"]}));
+    }
     let payload = json!({
         "conversation_id":conversation_id, "turn_id":turn_id, "user_id":owner, "command_id":command,
         "expected_conversation_revision":conversation_revision,

@@ -1506,6 +1506,7 @@ fn is_attended_checkpoint_recovery(attempt: &Value, config: &Map<String, Value>)
     let marker = match attempt["operation"].as_str() {
         Some("continue") => "_attendedCheckpointContinue",
         Some("checkpoint_resume") => "_attendedCheckpointRewind",
+        Some("answer_guidance") => "_attendedLateGuidance",
         _ => return false,
     };
     config.get(marker) == Some(&Value::Bool(true))
@@ -1550,6 +1551,17 @@ fn attended_checkpoint_usage(events: &[Value]) -> Option<TurnUsageTotals> {
         }
     }
     (pending.is_none() && usage.rounds > 0).then_some(usage)
+}
+
+fn attended_recovery_usage(checkpoint: &AdoptedRecoveryView) -> Option<TurnUsageTotals> {
+    let Some(guidance) = &checkpoint.guidance else {
+        return attended_checkpoint_usage(&checkpoint.source_events);
+    };
+    let event = &guidance.paid_usage;
+    let mut usage = TurnUsageTotals::default();
+    usage.record_round(1, event["model"].as_str()?, "R1", &event["usage"]);
+    usage.estimated_cost_usd = event["usage"]["estimated_cost_usd"].as_f64()?;
+    Some(usage)
 }
 
 fn load_owned_reference(
@@ -2144,6 +2156,15 @@ fn recover_crashed_running_attempt(
         return;
     }
 
+    // The settled owner may have selected a required human answer. A resident
+    // takeover cannot synthesize the owner action or reissue its model call.
+    if !read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
+        .is_ok_and(|turn| turn["settlement"]["resumeOptions"].as_array().is_some_and(|options| {
+            options.iter().any(|option| option["operation"] == "continue")
+        }))
+    {
+        return;
+    }
     let successor_cmd = format!("restart-resume:{attempt_id}");
     let successor_cfg = sanitize_successor_config(&config_map);
     let created = match create_successor_attempt(
@@ -2532,7 +2553,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                     "The source Attempt has a tool call without a confirmed result.");
                 return;
             }
-            Some(Ok(checkpoint)) => match attended_checkpoint_usage(&checkpoint.source_events) {
+            Some(Ok(checkpoint)) => match attended_recovery_usage(checkpoint) {
                 Some(usage) => usage,
                 None => {
                     settle_checkpoint_refusal(ctx, &identity, &claim, "checkpoint_usage_unconfirmed",
@@ -2807,7 +2828,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         match adopted {
             Err(err) => Err(err),
                 Ok(adopted) => {
-                    let initial_rounds: Vec<Value> = adopted
+                    let mut initial_rounds: Vec<Value> = adopted
                         .settled_tools
                         .iter()
                         .map(|t| {
@@ -2819,6 +2840,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                             })
                         })
                         .collect();
+                    initial_rounds.extend(adopted.guidance.into_iter().map(|guidance| guidance.round));
                     let projection = Arc::new(LiveProjection::new(
                         adopted.projection_revision,
                         1,

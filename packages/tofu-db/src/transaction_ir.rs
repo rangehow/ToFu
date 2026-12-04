@@ -4807,17 +4807,9 @@ impl TransactionIr {
                         .as_object()
                         .and_then(|config| config.get("_humanGuidanceAnswer"));
                     let valid_answer = if request.operation == "answer_guidance" {
-                        answer.and_then(Value::as_object).is_some_and(|answer| {
-                            answer
-                                .get("guidanceId")
-                                .and_then(Value::as_str)
-                                .is_some_and(|value| {
-                                    !value.is_empty() && value.chars().count() <= 128
-                                })
-                                && answer.get("response").and_then(Value::as_str).is_some_and(
-                                    |value| !value.is_empty() && value.chars().count() <= 32_768,
-                                )
-                        })
+                        answer.and_then(|answer| tofu_contracts::pending_guidance::requested_answer(
+                            answer, request.attended_dispatch.is_some(),
+                        )).is_some()
                     } else {
                         answer.is_none()
                     };

@@ -5,7 +5,7 @@
   "sourceSchemaVersion": 71,
   "sourceRegistryVersion": 60,
   "operationCount": 392,
-  "operationsSha256": "c26f0119e2b152b6181455c1885f3f051c5fb5725807cefb5f50a575b5cd6c29",
+  "operationsSha256": "b57fb44afcce374629092de1f7664ed07c13a58e0050b3ecf64ee9390f154c1a",
   "operations": [
     {
       "name": "artifact.create",
@@ -2484,6 +2484,7 @@
       "domain": "core",
       "kind": "command",
       "receiptRequired": false,
+      "receiptWhenTrue": "_nativeRoleCheckpoint",
       "transactionTimeoutSeconds": null,
       "ownerScope": "handler-enforced"
     },

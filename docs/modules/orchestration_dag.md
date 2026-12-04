@@ -123,6 +123,11 @@ live progress and provider usage, drains a requested stop, and settles a
 request interrupted after entry without sending it again. PostgreSQL model
 role starts still return 501.
 
+The storage operations catalog requires a receipt when the authenticated SQL
+transport marks the terminal role checkpoint with `_nativeRoleCheckpoint`.
+The sidecar still verifies the owner, lease and accepted checkpoint version
+before it publishes the checkpoint and replay event.
+
 The public durable task route also runs a linear chain of fresh, tool-free
 roles with explicit models on TofuDB and the writable SQLite Sidecar. Both the
 selected authority and the resident advertise the chain capability. The shared

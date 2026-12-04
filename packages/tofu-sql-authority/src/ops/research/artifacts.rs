@@ -28,6 +28,14 @@ pub(super) fn research_artifact_upsert(
     let Some(pair) = payload.get("publication_pair") else {
         return put_artifact(session, user_id, payload, false);
     };
+    publish_artifact_pair(session, user_id, pair)
+}
+
+pub(crate) fn publish_artifact_pair(
+    session: &Session<'_>,
+    user_id: i64,
+    pair: &Value,
+) -> OpResult<Value> {
     let Some([Value::Object(survey), Value::Object(ideas)]) = pair.as_array().map(Vec::as_slice)
     else {
         return fail(

@@ -4,6 +4,7 @@
 //! handlers of `_artifacts.py`).
 
 mod artifacts;
+pub(crate) use artifacts::publish_artifact_pair;
 mod library;
 mod notes_costs_podcasts;
 mod reports;

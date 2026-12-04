@@ -843,6 +843,17 @@ Set `"async": true` or send `Prefer: respond-async` to receive HTTP 202 with
 SDK streaming uses that handle and reconnects to the existing task stream; it
 does not resubmit the agent request after a transport loss.
 
+Requests with a top-level catalog of explicit `custom__` client tools require
+streaming or asynchronous admission. Streaming returns `X-Tofu-Task-Id` and
+the task's canonical SSE events. Asynchronous admission returns the task
+location and the same events via its `/stream` endpoint. Send the
+`custom_tool_call` event's `callId` to
+`POST /api/v4/tasks/{id}/tool_result` as `call_id`, together with `content`.
+The session resumes the provider using the result and writes the terminal
+record and event together. The current client-tool path accepts a configured
+string model ID or the owner's default. Structured routing and replaying a
+pending client interaction after a process restart remain pending.
+
 | `trajectory` value | `trajectory` field shape                     |
 |--------------------|----------------------------------------------|
 | `sharegpt`         | `[{from:"human"\|"gpt"\|"tool", value:"…"}]` |

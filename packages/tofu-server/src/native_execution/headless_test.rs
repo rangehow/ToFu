@@ -9,7 +9,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tofu_db::daemon::{serve_supervised, DaemonConfig};
 use tofu_db::engine::Engine;
-use tofu_execution_host::{CoreSessionLauncher, NativeEngineConfig, NativeEnginePortsFactory};
+use tofu_execution_host::{
+    CoreSessionLauncher, EnginePortsFactory, EventSink, NativeEngineConfig,
+    NativeEnginePortsFactory,
+};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
 use tofu_storage_client::{ClientConfig, StorageV2Client};
@@ -28,10 +31,9 @@ impl ApiStoragePort for TestStore {
         if name == "model_routing.get" {
             return Ok(self.route.clone());
         }
-        Ok(self
-            .storage
+        self.storage
             .query(name, Some(body), None, None)
-            .map_err(RouteStorageError::from_storage_error)?)
+            .map_err(RouteStorageError::from_storage_error)
     }
 
     fn command(
@@ -66,7 +68,7 @@ fn principal(owner: u64) -> AuthContext {
         via_open_mode: false,
         owner_user_id: Some(owner as i64),
         account_user_id: String::new(),
-        tenant_id: Some(1),
+        tenant_id: Some("1".into()),
     }
     .validate()
     .unwrap()

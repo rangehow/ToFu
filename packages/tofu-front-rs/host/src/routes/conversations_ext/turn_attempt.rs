@@ -5,7 +5,7 @@ use tofu_conversation_sync::command_policy::{
 };
 
 use super::turn_references::owned_references;
-use super::turn_submit::{meaningful, ordinary_config, protected, scoped_tenant, valid_reply_quotes, AdmissionError};
+use super::turn_submit::{meaningful, ordinary_config, protected, attended_tenant, valid_reply_quotes, AdmissionError};
 use super::*;
 use crate::routes::{raw_json_response, sha256_hex, v4_json_response, v4_problem_with_code};
 
@@ -182,7 +182,7 @@ pub(super) async fn submit(
     {
         return unsupported();
     }
-    let tenant = match scoped_tenant(routes, principal) {
+    let tenant = match attended_tenant(routes, principal, owner) {
         Ok(tenant) => tenant,
         Err(error) => return error.response(method, path, request_id),
     };
@@ -211,7 +211,7 @@ pub(super) async fn submit(
         principal,
         owner,
         conversation_id,
-        &tenant,
+        tenant.as_deref(),
         config,
         settings,
     ) {

@@ -1579,7 +1579,7 @@ fn load_owned_document(
     id: &str,
     digest: &str,
 ) -> Result<Option<String>, String> {
-    use tofu_conversation_sync::document_attachments::document_projection;
+    use tofu_contracts::document_attachments::document_projection;
 
     let invalid = || "Could not read a consistent owned document attachment".to_owned();
     let mut offset = 0;
@@ -1691,7 +1691,7 @@ fn load_initial_messages(
             }
             if let Some(attachments) = projection.get("attachments").and_then(Value::as_array) {
                 use std::collections::hash_map::Entry;
-                use tofu_conversation_sync::document_attachments::retained_document_digest;
+                use tofu_contracts::document_attachments::retained_document_digest;
                 for entry in attachments.iter().filter(|entry| entry["kind"] == "document") {
                     let Some(digest) = retained_document_digest(entry) else {
                         continue;

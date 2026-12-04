@@ -1743,9 +1743,9 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
             })
             || ["images", "videos", "pdfTexts"].iter()
                 .any(|key| truthy(get(&projection, key)))
-            || (!get(&projection, "attachments").is_null()
+            || (truthy(get(&projection, "attachments"))
                 && (operation != "regenerate"
-                    || !tofu_conversation_sync::document_attachments::valid_retained_documents(get(&projection, "attachments"))))
+                    || !tofu_contracts::document_attachments::valid_retained_documents(get(&projection, "attachments"))))
             || projection.get("convRefs").is_some_and(|refs| {
                 truthy(refs) && (operation != "regenerate" || !valid_conversation_references(refs))
             })

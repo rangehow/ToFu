@@ -2560,7 +2560,7 @@ pub(crate) fn retain_turn_documents(
     attachments: &Value,
     now_unix_ms: u64,
 ) -> io::Result<Vec<Value>> {
-    use tofu_conversation_sync::document_attachments::{document_projection, submitted_document_ids};
+    use tofu_contracts::document_attachments::{document_projection, submitted_document_ids};
 
     let ids = submitted_document_ids(attachments).map_err(invalid_input)?;
     let unavailable = || crate::semantic_executor::conflict_fence(

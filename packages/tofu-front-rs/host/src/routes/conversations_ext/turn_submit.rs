@@ -8,7 +8,7 @@ use tofu_conversation_sync::command_policy::{
     plan_create_turn_phase2, validate_create_turn_input,
     ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
 };
-use tofu_conversation_sync::document_attachments::submitted_document_ids;
+use tofu_contracts::document_attachments::submitted_document_ids;
 use tofu_conversation_sync::execution_identity::{capture_execution_identity, IdentityContract};
 use tofu_conversation_sync::workspace::resolve_workspace_config;
 
@@ -191,12 +191,27 @@ pub(super) fn scoped_tenant(
         .ok_or(AdmissionError::Unavailable)
 }
 
+/// The SQLite transport binds the owner and cannot assert a tenant.
+pub(super) fn attended_tenant(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    owner: i64,
+) -> Result<Option<String>, AdmissionError> {
+    if let Some(bound_owner) = routes.store.bound_sqlite_owner() {
+        if u64::try_from(owner).ok() != Some(bound_owner) || principal.tenant_id.is_some() {
+            return Err(AdmissionError::TenantMismatch);
+        }
+        return Ok(None);
+    }
+    scoped_tenant(routes, principal).map(Some)
+}
+
 pub(super) fn ordinary_config(
     routes: &NativeRoutes,
     principal: &AuthContext,
     owner: i64,
     conversation_id: &str,
-    tenant: &str,
+    tenant: Option<&str>,
     config: &Map<String, Value>,
     stored_settings: Option<&Map<String, Value>>,
 ) -> Result<Map<String, Value>, AdmissionError> {
@@ -269,7 +284,7 @@ pub(super) fn ordinary_config(
         owner,
         "user",
         &subject_id,
-        Some(tenant),
+        tenant,
         &[],
         false,
     ) {
@@ -390,7 +405,7 @@ pub(super) async fn submit(
         Ok(ids) => ids,
         Err(message) => return bad_request(message),
     };
-    let tenant = match scoped_tenant(routes, principal) {
+    let tenant = match attended_tenant(routes, principal, owner) {
         Ok(tenant) => tenant,
         Err(error) => return error.response(method, path, request_id),
     };
@@ -467,7 +482,7 @@ pub(super) async fn submit(
         principal,
         owner,
         conversation_id,
-        &tenant,
+        tenant.as_deref(),
         config,
         stored_settings,
     ) {

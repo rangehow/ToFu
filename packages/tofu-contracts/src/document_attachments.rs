@@ -1,5 +1,5 @@
 //! Canonical document reference projection shared by Turn admission and the resident.
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 /// Extract checked opaque identities from the browser's attachment entries.
 /// Every other browser-supplied field is discarded by admission.
@@ -7,32 +7,49 @@ pub fn submitted_document_ids(attachments: &Value) -> Result<Vec<&str>, &'static
     if attachments.is_null() {
         return Ok(Vec::new());
     }
-    let entries = attachments.as_array().ok_or("attachments must be an array")?;
+    let entries = attachments
+        .as_array()
+        .ok_or("attachments must be an array")?;
     let mut seen = std::collections::BTreeSet::new();
-    entries.iter().map(|entry| {
-        let id = entry["attachmentId"].as_str().filter(|id| {
-            !id.is_empty() && id.len() <= 128
-                && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        }).ok_or("Invalid document attachment identity")?;
-        if entry["kind"] != "document" || !seen.insert(id) {
-            return Err("Only distinct indexed document attachments are supported");
-        }
-        Ok(id)
-    }).collect()
+    entries
+        .iter()
+        .map(|entry| {
+            let id = entry["attachmentId"]
+                .as_str()
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= 128
+                        && id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                })
+                .ok_or("Invalid document attachment identity")?;
+            if entry["kind"] != "document" || !seen.insert(id) {
+                return Err("Only distinct indexed document attachments are supported");
+            }
+            Ok(id)
+        })
+        .collect()
 }
 
 pub fn retained_document_digest(entry: &Value) -> Option<&str> {
-    entry["documentDigest"].as_str().filter(|digest| {
-        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-    })
+    entry["documentDigest"]
+        .as_str()
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 /// Make the only attachment metadata the Turn stores from the authority's own row.
 pub fn document_projection(id: &str, document: &Value) -> Option<Value> {
     let media: Value = serde_json::from_str(document["media_metadata_json"].as_str()?).ok()?;
-    if document["id"] != id || media["media_kind"] != "document" || media["status"] != "ready"
-        || document["chunk_count"].as_u64()? == 0 || document["text_chars"].as_u64()? == 0
-        || !matches!(document["scope"].as_str()?, "draft" | "attachment" | "library" | "shared")
+    if document["id"] != id
+        || media["media_kind"] != "document"
+        || media["status"] != "ready"
+        || document["chunk_count"].as_u64()? == 0
+        || document["text_chars"].as_u64()? == 0
+        || !matches!(
+            document["scope"].as_str()?,
+            "draft" | "attachment" | "library" | "shared"
+        )
     {
         return None;
     }
@@ -53,6 +70,8 @@ pub fn document_projection(id: &str, document: &Value) -> Option<Value> {
 pub fn valid_retained_documents(attachments: &Value) -> bool {
     submitted_document_ids(attachments).is_ok()
         && attachments.as_array().is_none_or(|entries| {
-            entries.iter().all(|entry| retained_document_digest(entry).is_some())
+            entries
+                .iter()
+                .all(|entry| retained_document_digest(entry).is_some())
         })
 }

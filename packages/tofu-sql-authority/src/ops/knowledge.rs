@@ -967,7 +967,7 @@ pub(super) fn retain_turn_documents(
     user_id: i64,
     attachments: &Value,
 ) -> OpResult<Vec<Value>> {
-    use tofu_conversation_sync::document_attachments::{document_projection, submitted_document_ids};
+    use tofu_contracts::document_attachments::{document_projection, submitted_document_ids};
 
     let ids = submitted_document_ids(attachments).map_err(protocol_error)?;
     let mut lock_order = ids.clone();

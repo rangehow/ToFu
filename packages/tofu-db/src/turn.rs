@@ -13990,9 +13990,9 @@ pub(crate) fn attempt_create(
             })
             || ["images", "videos", "pdfTexts"].iter()
                 .any(|key| json_truthy(&parent["projection"][*key]))
-            || (!(&parent["projection"]["attachments"]).is_null()
+            || (json_truthy(&parent["projection"]["attachments"])
                 && (request.operation != "regenerate"
-                    || !tofu_conversation_sync::document_attachments::valid_retained_documents(&parent["projection"]["attachments"])))
+                    || !tofu_contracts::document_attachments::valid_retained_documents(&parent["projection"]["attachments"])))
             || parent["projection"].get("convRefs").is_some_and(|refs| {
                 json_truthy(refs) && (request.operation != "regenerate" || !valid_conversation_references(refs))
             })

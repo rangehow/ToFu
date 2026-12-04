@@ -13,6 +13,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -530,6 +531,59 @@ fn repeated_epoch_reuses_manifest_without_reporting_new_manifest_bytes() {
     );
     assert_eq!(snapshot_manifests(&backup_dir).len(), generations);
     daemon.stop_gracefully();
+}
+
+#[test]
+fn restarted_daemon_recovers_an_acknowledged_write_and_can_back_it_up() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("authority");
+    let backup = directory.path().join("backup");
+    std::fs::create_dir(&backup).unwrap();
+    drop(AuthorityDatabase::initialize(&source).unwrap());
+
+    let mut daemon = spawn_daemon(&source, &backup);
+    let mut client = WireClient::connect(daemon.port);
+    let payload = json!({
+        "conv_id": "crash-recovery",
+        "user_id": 11,
+        "title": "Committed before process loss",
+        "settings": {},
+        "created_at": 1,
+        "updated_at": 1
+    });
+    let command_id = "create-before-crash";
+    let created = client.call(
+        "conversation.create",
+        payload.clone(),
+        Some(command_id.into()),
+    );
+    assert_eq!(created.status, 0, "{created:?}");
+
+    // Keep the ownership pipe open until SIGKILL so the original process has
+    // no opportunity to flush through its normal shutdown path.
+    let child = daemon.child.as_mut().unwrap();
+    child.kill().unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    daemon.child.take();
+    drop(client);
+
+    let restarted = spawn_daemon(&source, &backup);
+    let mut client = WireClient::connect(restarted.port);
+    let current = client.call(
+        "conversation.get",
+        json!({"conv_id": "crash-recovery", "user_id": 11}),
+        None,
+    );
+    assert_eq!(current.status, 0, "{current:?}");
+    let current: Value = serde_json::from_slice(&current.payload).unwrap();
+    assert_eq!(current["metadata"]["title"], payload["title"]);
+    assert_eq!(current["metadata"]["rev"], 0);
+    let replayed = client.call("conversation.create", payload, Some(command_id.into()));
+    assert_eq!(replayed.status, 0, "{replayed:?}");
+    assert_eq!(replayed.payload, created.payload);
+    assert_backup_receipt(&client.backup(), &backup);
+    drop(client);
+    restarted.stop_gracefully();
 }
 
 #[test]

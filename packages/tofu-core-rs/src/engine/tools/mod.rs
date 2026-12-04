@@ -30,6 +30,7 @@ pub mod search;
 pub mod storage_tools;
 mod resource_tools;
 pub(super) mod research_discovery;
+pub(super) mod response_documents;
 pub mod web;
 
 use std::collections::HashMap;
@@ -83,6 +84,7 @@ pub struct ProductionToolPort {
     pub file_mutex: Arc<FileEditMutex>,
     pub mcp_client: Option<Arc<McpHostClient>>,
     pub storage_client: Option<Arc<StorageV2Client>>,
+    response_publication: Option<response_documents::PublicationRoot>,
     research_discovery_model: Option<String>,
     colab_execution: Option<(PathBuf, Arc<McpHostClient>, resource_tools::colab::HomeWorkspace)>,
     pub web_config: WebToolConfig,
@@ -117,6 +119,7 @@ impl ProductionToolPort {
             file_mutex: Arc::clone(FileEditMutex::global()),
             mcp_client,
             storage_client: None,
+            response_publication: None,
             research_discovery_model: None,
             colab_execution: None,
             web_config: WebToolConfig::default(),
@@ -173,6 +176,15 @@ impl ProductionToolPort {
 
     pub fn with_human_gates(mut self, gates: Arc<PendingHumanGateRegistry>) -> Self {
         self.human_gates = Some(gates);
+        self
+    }
+
+    pub(super) fn with_response_publication(mut self, root: response_documents::PublicationRoot) -> Self {
+        self.tool_schemas.insert(
+            response_documents::NAME.into(),
+            response_documents::specification()["function"]["parameters"].clone(),
+        );
+        self.response_publication = Some(root);
         self
     }
 
@@ -607,6 +619,14 @@ impl ToolPort for ProductionToolPort {
                     self.run_storage_tool(call, |ctx| {
                         storage_tools::tool_manage_agents(ctx, &normalized, cancel)
                     })
+                }
+                response_documents::NAME => {
+                    let Some(root) = &self.response_publication else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "No verified workspace for response file publication".into(),
+                        };
+                    };
+                    self.run_storage_tool(call, |ctx| response_documents::publish(root, ctx, &args, cancel))
                 }
                 "store_artifact" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_store_artifact(ctx, &args, cancel)

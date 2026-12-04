@@ -4590,6 +4590,7 @@ fn public_resume_recovers_one_interrupted_control_run(sqlite: bool) {
     let unknown = "interrupted-with-unresolved-effect";
     let claimed = "interrupted-claimed-without-successor";
     let model = "interrupted-model-run";
+    let human = "interrupted-human-request";
     let definition = json!({
         "name":"Interrupted deterministic graph",
         "nodes":[
@@ -4599,7 +4600,7 @@ fn public_resume_recovers_one_interrupted_control_run(sqlite: bool) {
         ],
         "edges":[{"from":"start","to":"checkpoint"},{"from":"checkpoint","to":"stop"}]
     });
-    for id in [source, invalid, unknown, claimed, model] {
+    for id in [source, invalid, unknown, claimed, model, human] {
         let mut shape = definition.clone();
         if id == model {
             shape["nodes"][1] = json!({"id":"checkpoint","type":"role","role":"general",
@@ -4634,6 +4635,10 @@ fn public_resume_recovers_one_interrupted_control_run(sqlite: bool) {
             events.push(
                 json!({"type":"execution_recovery_claim","successor_run_id":recovery_run_id(id)}),
             );
+        } else if id == human {
+            events.push(json!({
+                "type":"human_request","node_id":"checkpoint","mode":"approve","request_id":"dg.fixture"
+            }));
         }
         for (offset, event) in events.into_iter().enumerate() {
             issue(
@@ -4696,10 +4701,20 @@ fn public_resume_recovers_one_interrupted_control_run(sqlite: bool) {
         assert_eq!(recovered["data"]["run"]["id"], successor);
         assert_eq!(recovered["data"]["run"]["final"], "Recovered seed");
         assert_eq!(recovered["data"]["run"]["status"], "done");
-        assert_eq!(recovered["data"]["run"]["definition"], interrupted["data"]["run"]["definition"]);
+        assert_eq!(
+            recovered["data"]["run"]["definition"],
+            interrupted["data"]["run"]["definition"]
+        );
     }
-    for denied in [invalid, unknown, claimed, model] {
-        app.request("POST", &format!("{path}/{denied}/resume"), token, None, 409);
+    for (denied, code) in [
+        (invalid, "conflict"),
+        (unknown, "conflict"),
+        (claimed, "conflict"),
+        (human, "conflict"),
+        (model, "orchestration_runtime_unavailable"),
+    ] {
+        let problem = app.request("POST", &format!("{path}/{denied}/resume"), token, None, 409);
+        assert_eq!(problem["code"], code);
         app.request(
             "GET",
             &format!("{path}/{}", recovery_run_id(denied)),

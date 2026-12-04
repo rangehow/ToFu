@@ -1478,9 +1478,11 @@ async fn handle_resume_task(
         crate::routes::v4_storage_problem(method, error, path, request_id, false)
     };
     let unsupported = || {
-        v4_conflict(
+        crate::routes::v4_problem_with_code(
             method,
-            "This run requires an unsupported recovery path",
+            StatusCode::CONFLICT,
+            "orchestration_runtime_unavailable",
+            "This run requires a different orchestration recovery authority",
             path,
             request_id,
         )

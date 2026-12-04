@@ -798,7 +798,9 @@ pub(crate) fn checkpoint(
             task_id,
             worker_claim,
             if terminal {
-                crate::worker_job::RolePublication::TerminalCheckpoint
+                crate::worker_job::RolePublication::TerminalCheckpoint {
+                    aborted: status == "aborted",
+                }
             } else {
                 crate::worker_job::RolePublication::Progress
             },

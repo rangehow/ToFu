@@ -3180,6 +3180,218 @@ fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
     fs::remove_dir_all(root).unwrap();
 }
 
+fn seed_orchestration_role_model_route(
+    client: &StorageV2Client,
+    config: &Path,
+    provider_url: &str,
+) {
+    let fernet_key = URL_SAFE.encode([0x67u8; 32]).into_bytes();
+    fs::write(config.join(".secret_encryption.key"), &fernet_key).unwrap();
+    let secret_reference = "sec-orch-route";
+    let envelope =
+        json!({"format":"tofu.credential-secret/v1","api_key":"orchestration-loopback-test-key"})
+            .to_string();
+    let encrypted = seal_secret(
+        &envelope,
+        OWNER_ID,
+        secret_reference,
+        &fernet_key,
+        [0x12; 16],
+        1_700_000_000,
+    )
+    .unwrap();
+    client.command("model_routing.secret.put", json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","secret_reference":secret_reference,"ciphertext":encrypted,"updated_at":10.0,
+    }).as_object(), Some("test-orch-route-key"), None).unwrap();
+    client
+        .command(
+            "model_routing.commit",
+            json!({
+                "owner_user_id":OWNER_ID,"tenant_id":"","expected_revision":0,
+                "document":fixture_model_routing(provider_url, secret_reference),"updated_at":11.0,
+            })
+            .as_object(),
+            Some("test-orch-route"),
+            None,
+        )
+        .unwrap();
+}
+
+#[test]
+fn orchestration_role_resident_uses_owner_model_and_recovers_without_reissuing() {
+    let root = unique_test_dir("durable-orchestration-role-worker");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let control = root.join("control.json");
+
+    let (calls, observed) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        let interrupted = request["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("Interrupted draft");
+        let _ = calls.send(request);
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        if interrupted {
+            let _ = released.lock().unwrap().recv_timeout(WATCHDOG);
+            return;
+        }
+        sse_chunk(&mut socket, &sse_text("Durable summary.")).unwrap();
+        sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
+        sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    seed_orchestration_role_model_route(&client, &data, &provider.base_url());
+    let definition = json!({
+        "name":"Summarize a draft",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"summarize","type":"role","role":"general",
+             "params":{"objective":"Summarize the draft","model_override":"gpt-4.1","tools":[]}},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[{"from":"start","to":"summarize"},{"from":"summarize","to":"stop"}]
+    });
+    let admit = |client: &StorageV2Client, id: &str, input: &str| {
+        let plan =
+            tofu_orchestration::engine_runtime::plan_text_role_flow(&definition, input).unwrap();
+        let messages = plan.messages();
+        let sut = json!({
+            "run_id":id,"user_id":OWNER_ID,"tenant_id":"","name":"Summarize","input":input,
+            "native_text_role":{
+                "version":1,"definition":plan.definition,"node_id":plan.node["id"],
+                "model":plan.model_route["resolved_model"],"messages":messages,
+                "events":[{"type":"execution_journal_start"},{"type":"execution_journal_ready"}],
+            },
+        });
+        assert_eq!(
+            client
+                .command("orchestration.run.create", sut.as_object(), Some(id), None)
+                .unwrap()["created"],
+            true
+        );
+    };
+    let cancel = |client: &StorageV2Client, id: &str| {
+        client.command("worker_job.request_cancel",json!({
+            "task_id":format!("orchestration-role:{id}"),"user_id":OWNER_ID,"reason":"test_stop","now_ms":now_unix_ms(),
+        }).as_object(),Some(&format!("stop:{id}")),None).unwrap()
+    };
+    let read_run = |client: &StorageV2Client, id: &str| {
+        client
+            .query(
+                "orchestration.run.get",
+                json!({
+                    "run_id":id,"user_id":OWNER_ID,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    let done = "finished-role";
+    let stopped = "queued-abort";
+    let interrupted = "interrupted-role";
+    admit(&client, done, "Owner draft");
+    admit(&client, stopped, "Cancelled draft");
+    assert_eq!(cancel(&client, stopped)["job"]["status"], "queued");
+    client.close();
+    drop(client);
+    let db = IsolatedTofuDb::open_or_init(db.shutdown());
+    db.write_storage_config(&storage);
+    let client = db.client();
+    let child = ResidentChild::spawn(
+        &storage,
+        &data,
+        &control,
+        "",
+        "orchestration-first",
+        root.join("engine.stderr"),
+    );
+
+    let wire = observed.recv_timeout(WATCHDOG).unwrap();
+    assert_eq!(wire["model"], "gpt-4.1-wire-routed");
+    assert!(wire["tools"].is_null() || wire["tools"] == json!([]));
+    assert_eq!(
+        wire["messages"][1]["content"],
+        "Summarize the draft\n\n## Context\nOwner draft"
+    );
+    let wait_job = |client: &StorageV2Client, id: &str, status: &str| {
+        wait_until(&format!("role {id} -> {status}"), || {
+            let job = read_worker_job(client, &format!("orchestration-role:{id}"));
+            (job["status"] == status).then_some(job)
+        })
+    };
+    wait_job(&client, done, "succeeded");
+    assert_eq!(read_run(&client, done)["status"], "done");
+    assert!(read_run(&client, done)["final"]
+        .as_str()
+        .unwrap()
+        .contains("Durable summary."));
+    assert_eq!(cancel(&client, done)["alreadyTerminal"], true);
+    let events = client
+        .query(
+            "orchestration.event.page",
+            json!({
+                "run_id":done,"user_id":OWNER_ID,"cursor":0,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(events["events"][4]["type"], "step_complete");
+    assert_eq!(
+        events["events"][4]["outputProjection"]["usage"]["total_tokens"],
+        16
+    );
+    assert_eq!(events["events"][5]["type"], "flow_complete");
+    wait_job(&client, stopped, "cancelled");
+    assert_eq!(read_run(&client, stopped)["status"], "aborted");
+    assert!(observed.try_recv().is_err());
+
+    admit(&client, interrupted, "Interrupted draft");
+    let crash_wire = observed.recv_timeout(WATCHDOG).unwrap();
+    assert!(crash_wire["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .ends_with("Interrupted draft"));
+    assert_eq!(read_run(&client, interrupted)["status"], "running");
+    child.sigkill_and_reap();
+    release.send(()).unwrap();
+    client.close();
+    drop(client);
+    let db = IsolatedTofuDb::open_or_init(db.shutdown());
+    db.write_storage_config(&storage);
+    let client = db.client();
+    let replacement = ResidentChild::spawn(
+        &storage,
+        &data,
+        &control,
+        "",
+        "orchestration-replacement",
+        root.join("replacement.stderr"),
+    );
+    wait_job(&client, interrupted, "failed");
+    assert_eq!(read_run(&client, interrupted)["status"], "error");
+    assert_eq!(
+        read_run(&client, interrupted)["error"],
+        "The worker stopped after entering the model invocation."
+    );
+    replacement.terminate_and_expect_clean_exit();
+    assert!(observed.try_recv().is_err());
+    drop(provider);
+    db.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn resident_regenerates_an_owned_reply_from_its_original_input_without_a_checkpoint() {
     let root = unique_test_dir("owned-regenerate");
@@ -3710,28 +3922,7 @@ fn public_ephemeral_orchestration_uses_owned_headless_execution_and_replays_usag
         sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
     });
-    let fernet_key = URL_SAFE.encode([0x67u8; 32]).into_bytes();
-    fs::write(root.join(".secret_encryption.key"), &fernet_key).unwrap();
-    let secret_reference = "sec-orch-route";
-    let envelope =
-        json!({"format":"tofu.credential-secret/v1","api_key":"orchestration-loopback-test-key"})
-            .to_string();
-    let encrypted = seal_secret(
-        &envelope,
-        OWNER_ID,
-        secret_reference,
-        &fernet_key,
-        [0x12; 16],
-        1_700_000_000,
-    )
-    .unwrap();
-    client.command("model_routing.secret.put", json!({
-        "owner_user_id":OWNER_ID,"tenant_id":"","secret_reference":secret_reference,"ciphertext":encrypted,"updated_at":10.0,
-    }).as_object(), Some("test-orch-route-key"), None).unwrap();
-    client.command("model_routing.commit", json!({
-        "owner_user_id":OWNER_ID,"tenant_id":"","expected_revision":0,
-        "document":fixture_model_routing(&provider.base_url(), secret_reference),"updated_at":11.0,
-    }).as_object(), Some("test-orch-route"), None).unwrap();
+    seed_orchestration_role_model_route(&client, &root, &provider.base_url());
 
     let server = ComposedHttp::start(&root, &storage);
     let definition = json!({

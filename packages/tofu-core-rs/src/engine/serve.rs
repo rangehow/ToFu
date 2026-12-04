@@ -31,7 +31,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tofu_storage_client::{Cancellation, StorageV2Client};
+use tofu_storage_client::{Cancellation, StorageBackend, StorageV2Client};
 
 use crate::wire::Protocol;
 
@@ -92,6 +92,8 @@ const CONVERSATION_JOB_CONTRACT: &str = "tofu.conversation-attempt-job/v1";
 const PROJECT_DISPATCH_ADMISSION_KEY: &str = "_projectDispatchAdmission";
 const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_unavailable";
 
+#[path = "serve/orchestration_text_role.rs"]
+mod orchestration_text_role;
 #[path = "serve/project_consultation.rs"]
 mod project_consultation;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
@@ -153,6 +155,7 @@ fn random_hex(byte_len: usize) -> String {
 }
 
 struct StorageAuthority {
+    backend: StorageBackend,
     client: Arc<StorageV2Client>,
     owner_user_id: u64,
 }
@@ -160,11 +163,13 @@ struct StorageAuthority {
 fn load_storage_config(path: &Path) -> Result<StorageAuthority, String> {
     let config = tofu_storage_client::read_connection_file(path)?;
     let owner_user_id = config.owner_id;
+    let backend = config.backend;
     let client = Arc::new(
         StorageV2Client::new(config)
             .map_err(|err| format!("StorageV2Client init failed: {}", err.message))?,
     );
     Ok(StorageAuthority {
+        backend,
         client,
         owner_user_id,
     })
@@ -1955,6 +1960,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
+    if job["taskKind"] == orchestration_text_role::KIND {
+        orchestration_text_role::execute(ctx, &job, task_id, &claim);
+        return;
+    }
     let payload = match job.get("payload").and_then(Value::as_object) {
         Some(p) => p,
         None => {
@@ -3150,6 +3159,11 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     // Demand-driven claim loop: read-only `claim_horizon`, exclusive `claim_next`
     // only when `claimableInMs == 0`, thread-per-claimed-job (`std::thread::spawn`
     // with zero concurrency caps), and event-driven `worker_watch` sleep when idle.
+    let kinds: &[_] = if authority.backend == StorageBackend::TofuDb {
+        &[CONVERSATION_ATTEMPT_KIND, orchestration_text_role::KIND]
+    } else {
+        &[CONVERSATION_ATTEMPT_KIND]
+    };
     while !shutdown.load(Ordering::SeqCst) {
         watch_wake.reset_sleep_flag();
         // Opportunistically reap finished worker threads.
@@ -3163,7 +3177,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         }
         worker_threads = still_running;
 
-        match claim_horizon(&authority.client, &[CONVERSATION_ATTEMPT_KIND]) {
+        match claim_horizon(&authority.client, kinds) {
             Ok(Some(0)) => {
                 if shutdown.load(Ordering::SeqCst) {
                     break;
@@ -3173,7 +3187,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 match claim_next_worker_job(
                     &authority.client,
                     &worker_id,
-                    &[CONVERSATION_ATTEMPT_KIND],
+                    kinds,
                     now_unix_ms(),
                     WORKER_LEASE_MS,
                     &cmd_id,

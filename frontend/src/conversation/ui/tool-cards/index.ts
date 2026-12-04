@@ -19,12 +19,25 @@ import { COORDINATION_TOOL_PRESENTERS } from './coordination';
 import { createToolCardEnrichment, type ToolCardEnrichment } from './enrichment';
 import { genericFieldsHtml } from './generic';
 import { chipHtml, debugHtml, escape } from './markup';
-import { readToolView, record, type ToolView } from './values';
+import { readToolView, record, text, type ToolView } from './values';
 
 export type { ToolCardChrome, ToolPresentationPorts } from './contracts';
 
 const SETTLED = new Set(['done', 'completed']);
 const FAILED = new Set(['error', 'failed']);
+
+const RESOURCE_CHANGE: ToolPresenter = {
+  applies: view => /^rch-[a-f0-9]{32}$/.test(text(view.result?.id)),
+  title: (_view, { t }) => t('devicesPage.change.review'),
+  summary: (view, { t }) => ({
+    text: view.result?.state === 'applied' ? t('devicesPage.change.applied') : '',
+  }),
+  body: (view, { t }) => {
+    const id = text(view.result?.id);
+    if (!/^rch-[a-f0-9]{32}$/.test(id)) return '';
+    return `<a href="#/devices/changes/${id}">${escape(t('devicesPage.change.review'))}</a>`;
+  },
+};
 
 export interface ToolCardPresentation {
   /** Escaped header markup (title, summary, chips), or '' when no presenter applies. */
@@ -129,6 +142,7 @@ export function createToolCardPresentation(ports: ToolPresentationPorts): ToolCa
   };
 
   function presenter(view: ToolView): ToolPresenter | null {
+    if (view.name === "resource_change") return RESOURCE_CHANGE.applies?.(view, context) ? RESOURCE_CHANGE : null;
     const found = Object.prototype.hasOwnProperty.call(COORDINATION_TOOL_PRESENTERS, view.name)
       ? COORDINATION_TOOL_PRESENTERS[view.name] : null;
     return found && (!found.applies || found.applies(view, context)) ? found : null;

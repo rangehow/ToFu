@@ -2306,7 +2306,6 @@ fn compile_turn(
                 || input_update.as_ref().is_some_and(|update| {
                     expected_input_projection_revision.is_none() || !crate::turn::valid_attended_input_edit(update)
                 })
-                || discard_later_turn_ids.as_ref().is_some_and(|ids| !ids.is_empty())
                 || !config["_dispatchRequestStartedAtMs"].as_u64().is_some_and(|clock| clock > 0)
             {
                 return Err(SemanticExecutionError::InvalidPayload);
@@ -2316,8 +2315,12 @@ fn compile_turn(
             )?;
             let conversation_revision = payload.get("expected_conversation_revision")
                 .and_then(Value::as_u64).ok_or(SemanticExecutionError::InvalidPayload)?;
+            let reviewed_conversation_revision = payload.get("reviewed_conversation_revision")
+                .filter(|revision| !revision.is_null())
+                .map(|revision| revision.as_u64().ok_or(SemanticExecutionError::InvalidPayload))
+                .transpose()?;
             Ok(crate::turn::AttendedRegenerateDispatch {
-                principal: principal.clone(), tenant_label, conversation_revision,
+                principal: principal.clone(), tenant_label, conversation_revision, reviewed_conversation_revision,
             })
         }).transpose()?;
         return Ok(TransactionIr {

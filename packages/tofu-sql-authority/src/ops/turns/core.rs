@@ -821,6 +821,7 @@ pub fn turn_change_capture(
             || map.get("applied") == Some(&Value::Bool(false))
             || (matches!(operation, "turn.create_pair" | "turn.attempt.create")
                 && map.get("aborted") == Some(&Value::Bool(true)))
+            || (operation == "turn.attempt.create" && map.get("laterTurns").is_some_and(Value::is_object))
         {
             return Ok(Value::Object(map));
         }

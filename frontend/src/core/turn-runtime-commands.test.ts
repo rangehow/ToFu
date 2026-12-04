@@ -382,3 +382,21 @@ it('does not allocate a new runtime for late failure cleanup or an ownerless abo
   expect(f.runtime.readRuntimeState('conv')).toBeNull();
   expect(f.api.abortAttempt).not.toHaveBeenCalled();
 });
+
+it('sends the confirmed suffix and revision without changing the conversation config', async () => {
+  const f = fixture();
+  await f.runtime.hydrateConversation(f.conversation);
+  f.api.createAttempt.mockResolvedValue(acknowledgement(true));
+  const config = { model: 'fixture' };
+
+  await f.runtime.operateConversation(f.conversation, 'turn', 'regenerate', config, {
+    discardLaterTurnIds: ['later'],
+    discardLaterTurnsReviewRevision: 2,
+  });
+
+  expect(f.api.createAttempt).toHaveBeenCalledWith('conv', 'turn', expect.objectContaining({
+    discardLaterTurnIds: ['later'],
+    config: { model: 'fixture', discardLaterTurnsReviewRevision: 2 },
+  }));
+  expect(config).toEqual({ model: 'fixture' });
+});

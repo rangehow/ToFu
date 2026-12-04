@@ -340,6 +340,7 @@ pub struct AttendedRegenerateDispatch {
     pub principal: Value,
     pub tenant_label: String,
     pub conversation_revision: u64,
+    pub reviewed_conversation_revision: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -388,6 +389,60 @@ fn require_acknowledged_later_turn_discard(
         }
         Some(_) => Err(typed_conflict(TurnConflictKind::LaterTurnsChanged)),
     }
+}
+
+fn attended_discard_review(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &AttemptCreateRequest,
+    target: &Value,
+    rows: &BTreeMap<String, DeleteTurnRow>,
+    dispatch: &AttendedRegenerateDispatch,
+) -> io::Result<Option<Value>> {
+    let acknowledged = request.discard_later_turn_ids.as_ref();
+    if rows.is_empty() && acknowledged.is_none_or(BTreeSet::is_empty) {
+        return Ok(None);
+    }
+    if json_truthy(&target["projection"]["_branchLanes"])
+        || rows.values().any(|row| target["laneId"].as_str() != Some(row.lane_id.as_str()))
+    {
+        return Err(typed_conflict(TurnConflictKind::LaneAdvanced));
+    }
+    let mut later = Vec::with_capacity(rows.len());
+    for (id, row) in rows {
+        let bytes = get(database, transaction, &request.conversation_id, id)?
+            .ok_or_else(|| invalid_data("Later Turn for regeneration is missing"))?;
+        let turn: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| invalid_data("Later Turn for regeneration cannot be decoded"))?;
+        if json_truthy(&turn["projection"]["_branchLanes"]) {
+            return Err(typed_conflict(TurnConflictKind::LaneAdvanced));
+        }
+        let content = turn["projection"]["content"].as_str().unwrap_or_default();
+        let preview: String = content.lines().map(str::trim)
+            .find(|line| !line.is_empty()).unwrap_or_default().chars().take(160).collect();
+        later.push((row.ordinal, json!({
+            "turnId":id,"laneId":row.lane_id,"actor":turn["actor"],"kind":turn["kind"],
+            "status":turn["status"],"createdAt":turn["createdAt"],"preview":preview,
+        })));
+    }
+    if acknowledged.is_some_and(|ids| ids.len() == rows.len() && ids.iter().all(|id| rows.contains_key(id)))
+        && dispatch.reviewed_conversation_revision == Some(dispatch.conversation_revision)
+    {
+        return Ok(None);
+    }
+    later.sort_by_key(|(ordinal, _)| *ordinal);
+    let turns: Vec<Value> = later.into_iter().map(|(_, turn)| turn).collect();
+    let turn_ids: Vec<&Value> = turns.iter().map(|turn| &turn["turnId"]).collect();
+    let (kind, message) = if acknowledged.is_none() {
+        ("later_turns_unacknowledged", "Review the later Turns before discarding them.")
+    } else {
+        ("later_turns_changed", "The conversation changed since those Turns were reviewed.")
+    };
+    Ok(Some(json!({
+        "ok":false,"error":{"kind":kind,"message":message},
+        "laterTurns":{"count":turn_ids.len(),"turnIds":turn_ids,"turns":turns},
+        "laterTurnsReviewRevision":dispatch.conversation_revision,
+    })))
 }
 
 /// Resume may refresh only bounded display context, never submitted content.
@@ -13840,10 +13895,18 @@ pub(crate) fn attempt_create(
     } else {
         BTreeMap::new()
     };
-    require_acknowledged_later_turn_discard(
-        request.discard_later_turn_ids.as_ref(),
-        &discarded_rows,
-    )?;
+    if let Some(dispatch) = &request.attended_dispatch {
+        if let Some(review) = attended_discard_review(
+            database, transaction, request, &public, &discarded_rows, dispatch,
+        )? {
+            return encode_response(&review);
+        }
+    } else {
+        require_acknowledged_later_turn_discard(
+            request.discard_later_turn_ids.as_ref(),
+            &discarded_rows,
+        )?;
+    }
 
     let (mut projection, attempt_count, count_key) = attempt_resume_projection(
         database,

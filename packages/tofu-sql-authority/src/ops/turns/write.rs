@@ -13,7 +13,7 @@ use super::core::{
     turn_identity, turn_public, upsert_turn_search_row, value_in, Obj,
 };
 use super::head::{advance_unchanged_revision, delete_checkpoint, projection_map};
-use super::lifecycle::{delete_turn_row_set, turn_deletion_closure, RowSet};
+use super::lifecycle::{delete_turn_row_set, turn_deletion_closure, turn_row_is_live, RowSet};
 use super::normalize::{background_command_completion, normalize_projection_document};
 use super::patch::build_projection_patch;
 use super::read::{conversation_revision, prune_turn_tombstones};
@@ -1353,6 +1353,77 @@ pub(super) fn attempt_later_turns(session: &Session<'_>, turn: &Row) -> OpResult
     turn_deletion_closure(session, &conv_id, user_id, &tail_ids)
 }
 
+fn attended_discard_review(
+    session: &Session<'_>,
+    target: &Row,
+    public: &Value,
+    rows: &RowSet,
+    acknowledged: Option<&[String]>,
+    reviewed_revision: Option<i64>,
+    current_revision: i64,
+) -> OpResult<Option<Value>> {
+    if rows.is_empty() && acknowledged.is_none_or(|ids| ids.is_empty()) {
+        return Ok(None);
+    }
+    if truthy(&public["projection"]["_branchLanes"])
+        || rows.values().any(|row| row.get("lane_id") != target.get("lane_id"))
+    {
+        return fail("turn_lane_advanced", "Saved branch views cannot be discarded by regeneration.");
+    }
+    let mut later = Vec::with_capacity(rows.len());
+    for row in rows.values() {
+        let projection = projection_map(session, row)?;
+        if truthy(get(&projection, "_branchLanes")) {
+            return fail("turn_lane_advanced", "Saved branch views cannot be discarded by regeneration.");
+        }
+        let content = get(&projection, "content").as_str().unwrap_or_default();
+        let preview: String = content.lines().map(str::trim)
+            .find(|line| !line.is_empty()).unwrap_or_default().chars().take(160).collect();
+        later.push((row.int("ordinal")?, json!({
+            "turnId":row.text("turn_id"),"laneId":row.text("lane_id"),
+            "actor":row.text("actor"),"kind":row.text("kind"),
+            "status":row.text("status"),"createdAt":row.int("created_at")?,"preview":preview,
+        })));
+    }
+    if acknowledged.is_some_and(|ids| ids.len() == rows.len() && ids.iter().all(|id| rows.contains_key(id)))
+        && reviewed_revision == Some(current_revision)
+    {
+        // The metadata row fences committed history changes. Lock the exact
+        // suffix too so a producer already touching a Turn must settle first.
+        for (id, reviewed) in rows {
+            let current = session.fetch_one_for_update(
+                "SELECT * FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND turn_id=?",
+                &params![target.text("conversation_id"), target.int("user_id")?, id.clone()],
+            )?;
+            let Some(current) = current else {
+                return fail("turn_later_turns_changed", "A reviewed Turn was removed during regeneration.");
+            };
+            if current.get("projection_revision") != reviewed.get("projection_revision")
+                || current.get("lane_id") != reviewed.get("lane_id")
+                || current.get("ordinal") != reviewed.get("ordinal")
+                || current.get("current_attempt_id") != reviewed.get("current_attempt_id")
+                || turn_row_is_live(session, &current)?
+            {
+                return fail("turn_later_turns_changed", "A reviewed Turn changed during regeneration.");
+            }
+        }
+        return Ok(None);
+    }
+    later.sort_by_key(|(ordinal, _)| *ordinal);
+    let turns: Vec<Value> = later.into_iter().map(|(_, turn)| turn).collect();
+    let turn_ids: Vec<&Value> = turns.iter().map(|turn| &turn["turnId"]).collect();
+    let (kind, message) = if acknowledged.is_none() {
+        ("later_turns_unacknowledged", "Review the later Turns before discarding them.")
+    } else {
+        ("later_turns_changed", "The conversation changed since those Turns were reviewed.")
+    };
+    Ok(Some(json!({
+        "ok":false,"error":{"kind":kind,"message":message},
+        "laterTurns":{"count":turn_ids.len(),"turnIds":turn_ids,"turns":turns},
+        "laterTurnsReviewRevision":current_revision,
+    })))
+}
+
 pub(super) fn attempt_resume_projection(
     session: &Session<'_>,
     turn: &Row,
@@ -1401,7 +1472,6 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
             || get(payload, "target_actor") != "assistant" || get(payload, "target_kind") != "reply"
             || principal["kind"] != "user" || identity["version"] != 1 || identity["attended"] != true
             || identity["principal"] != *principal
-            || acknowledged.as_ref().is_some_and(|ids| !ids.is_empty())
             || !raw_config["_dispatchRequestStartedAtMs"].as_u64().is_some_and(|clock| clock > 0)
         {
             return fail("database_protocol_error", "Invalid attended regenerate admission");
@@ -1560,7 +1630,22 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     let anchor = attempt_resume_anchor(&public, &operation, get(payload, "resume_anchor"))?;
     let later_rows = attempt_later_turns(session, &turn)?;
     let discarded = if operation == "regenerate" { later_rows } else { RowSet::new() };
-    match &acknowledged {
+    if let Some((_, _, current_revision)) = attended_admission {
+        let reviewed_revision = match get(payload, "reviewed_conversation_revision") {
+            Value::Null => None,
+            value => match value.as_i64().filter(|revision| *revision >= 0) {
+                Some(revision) => Some(revision),
+                None => return fail("database_protocol_error", "Invalid discard review revision"),
+            },
+        };
+        if let Some(review) = attended_discard_review(
+            session, &turn, &public, &discarded, acknowledged.as_deref(), reviewed_revision,
+            current_revision,
+        )? {
+            return Ok(review);
+        }
+    } else {
+      match &acknowledged {
         None if !discarded.is_empty() => {
             return fail(
                 "turn_later_turns_unacknowledged",
@@ -1579,6 +1664,7 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
             }
         }
         None => {}
+      }
     }
     let now = now_ms();
     let mut projection = if operation == "regenerate" {

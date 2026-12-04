@@ -55,6 +55,27 @@ const TOOL_RESULT_TTL_MAX_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const ARTIFACT_COLUMNS: &str = "id, conv_id, task_id, msg_id, source, source_ref, format, title, \
 content, content_sha256, size_bytes, version, parent_id, pinned, meta, created_at";
 
+const ARTIFACT_OWNER_META_KEY: &str = "_tofu_sql_artifact_owner_v1";
+const ARTIFACT_OWNER_META: &str = "json_extract(chat_artifacts.meta, '$._tofu_sql_artifact_owner_v1')";
+
+// A conversation ID alone is not a SQLite ownership witness. Different owners
+// can store the same conversation ID. Legacy rows can prove their origin with
+// the globally unique persisted Turn that produced the artifact.
+fn artifact_owner_filter() -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM storage_conversations c \
+                WHERE c.id=chat_artifacts.conv_id AND c.user_id=?) \
+         AND ({ARTIFACT_OWNER_META}=? OR ({ARTIFACT_OWNER_META} IS NULL AND \
+              EXISTS(SELECT 1 FROM storage_conversation_turns t \
+                     WHERE t.turn_id=chat_artifacts.msg_id AND t.conversation_id=chat_artifacts.conv_id \
+                     AND t.user_id=?)))"
+    )
+}
+
+fn artifact_owner_marker(owner: i64) -> String {
+    format!("owner:{owner}")
+}
+
 /// `tool_result_query_contract.retention_limits`:
 /// `runtime_guards.resolve_resource_budget('TOFU_BROWSER_STAGING_MAX_MIB')`.
 /// The launcher materializes the adaptive value in the environment; without
@@ -326,10 +347,13 @@ fn int_or(row: &Row, column: &str, default: i64) -> OpResult<i64> {
 /// `_artifact_document`.
 fn artifact_document(row: &Row, content: bool) -> OpResult<Value> {
     let source_ref = codec::load(row.require("source_ref")?)?;
-    let meta = codec::load(row.require("meta")?)?;
-    if !source_ref.is_object() || !meta.is_object() {
+    let Value::Object(mut meta) = codec::load(row.require("meta")?)? else {
+        return fail("database_integrity", "Artifact JSON is invalid");
+    };
+    if !source_ref.is_object() {
         return fail("database_integrity", "Artifact JSON is invalid");
     }
+    meta.remove(ARTIFACT_OWNER_META_KEY);
     let mut result = Map::new();
     result.insert("id".into(), row.require("id")?.to_json()?);
     result.insert("conv_id".into(), row.require("conv_id")?.to_json()?);
@@ -344,7 +368,7 @@ fn artifact_document(row: &Row, content: bool) -> OpResult<Value> {
     result.insert("version".into(), Value::from(int_or(row, "version", 1)?));
     result.insert("parent_id".into(), or_empty(row.require("parent_id")?)?);
     result.insert("pinned".into(), Value::Bool(row.require("pinned")?.truthy()));
-    result.insert("meta".into(), meta);
+    result.insert("meta".into(), Value::Object(meta));
     result.insert("created_at".into(), Value::from(int_or(row, "created_at", 0)?));
     if content {
         result.insert("content".into(), or_empty(row.require("content")?)?);
@@ -354,6 +378,7 @@ fn artifact_document(row: &Row, content: bool) -> OpResult<Value> {
 
 /// `_artifact_create`.
 fn artifact_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
     let artifact_id = required_text(payload, "artifact_id", 256)?;
     let conv_id = required_text(payload, "conv_id", 512)?;
     let source = required_text(payload, "source", 256)?;
@@ -368,31 +393,51 @@ fn artifact_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
     };
     let size = content.len() as i64;
     let source_ref = payload.get("source_ref").cloned().unwrap_or_else(|| json!({}));
-    let meta = payload.get("meta").cloned().unwrap_or_else(|| json!({}));
-    if !source_ref.is_object() || !meta.is_object() {
+    let Value::Object(mut meta) = payload.get("meta").cloned().unwrap_or_else(|| json!({})) else {
+        return fail("database_protocol_error", "Invalid artifact metadata");
+    };
+    if !source_ref.is_object() || meta.contains_key(ARTIFACT_OWNER_META_KEY) {
         return fail("database_protocol_error", "Invalid artifact metadata");
     }
-    let sha = hex::encode(Sha256::digest(content.as_bytes()));
+    let owner_marker = artifact_owner_marker(owner);
+    meta.insert(ARTIFACT_OWNER_META_KEY.into(), Value::String(owner_marker.clone()));
+
+    session.lock_key("conversation", &format!("{owner}:{conv_id}"));
     session.lock_key("artifact.conv", &conv_id);
+    if session.fetch_one(
+        "SELECT 1 AS present FROM storage_conversations WHERE id=? AND user_id=?",
+        &params![&conv_id, owner],
+    )?.is_none() {
+        return fail("database_not_found", "Conversation not found");
+    }
+    let owner_filter = artifact_owner_filter();
+    let sha = hex::encode(Sha256::digest(content.as_bytes()));
     let existing = session.fetch_one(
         &format!(
-            "SELECT {ARTIFACT_COLUMNS} FROM chat_artifacts WHERE conv_id = ? AND content_sha256 = ? AND deleted_at = 0 \
+            "SELECT {ARTIFACT_COLUMNS} FROM chat_artifacts \
+             WHERE conv_id=? AND content_sha256=? AND deleted_at=0 AND {owner_filter} \
              ORDER BY created_at DESC LIMIT 1"
         ),
-        &params![&conv_id, &sha],
+        &params![&conv_id, &sha, owner, &owner_marker, owner],
     )?;
     if let Some(existing) = existing {
         return Ok(json!({"created": false, "artifact": artifact_document(&existing, false)?}));
     }
     let mut parent_id = optional_text(payload, "parent_id", 256, "artifact")?;
+    if !parent_id.is_empty() && session.fetch_one(
+        &format!("SELECT id FROM chat_artifacts WHERE id=? AND conv_id=? AND deleted_at=0 AND {owner_filter}"),
+        &params![&parent_id, &conv_id, owner, &owner_marker, owner],
+    )?.is_none() {
+        return fail("database_not_found", "Artifact parent not found");
+    }
     let mut version = 1i64;
     if let Some(Value::String(path)) = source_ref.get("path") {
         if parent_id.is_empty() && !path.is_empty() {
             let candidate = session.fetch_one(
-                "SELECT id, version FROM chat_artifacts \
-                 WHERE conv_id = ? AND deleted_at = 0 AND json_extract(source_ref, '$.path') = ? \
-                 ORDER BY version DESC, created_at DESC LIMIT 1",
-                &params![&conv_id, path],
+                &format!("SELECT id, version FROM chat_artifacts \
+                      WHERE conv_id=? AND deleted_at=0 AND json_extract(source_ref, '$.path')=? \
+                      AND {owner_filter} ORDER BY version DESC, created_at DESC LIMIT 1"),
+                &params![&conv_id, path, owner, &owner_marker, owner],
             )?;
             if let Some(candidate) = candidate {
                 parent_id = candidate.text("id");
@@ -404,7 +449,7 @@ fn artifact_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
     let msg_id = optional_text(payload, "msg_id", 512, "artifact")?;
     let source_ref_text = json_text(&source_ref)?;
     let title = py_strip(&optional_text(payload, "title", 300, "artifact")?).to_owned();
-    let meta_text = json_text(&meta)?;
+    let meta_text = json_text(&Value::Object(meta))?;
     let created_at = integer(payload, "created_at", None, Some(0), None)?;
     session.execute(
         "INSERT INTO chat_artifacts(\
@@ -447,13 +492,19 @@ fn select_live_by_id(session: &Session<'_>, id: &SqlValue) -> OpResult<Option<Ro
 
 /// `_artifact_get`.
 fn artifact_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
     let artifact_id = required_text(payload, "artifact_id", 256)?;
     let include_content = match payload.get("include_content") {
         None => false,
         Some(Value::Bool(flag)) => *flag,
         Some(_) => return fail("database_protocol_error", "Invalid artifact content selector"),
     };
-    match select_live_by_id(session, &SqlValue::Text(artifact_id))? {
+    let owner_filter = artifact_owner_filter();
+    let row = session.fetch_one(
+        &format!("SELECT {ARTIFACT_COLUMNS} FROM chat_artifacts WHERE id=? AND deleted_at=0 AND {owner_filter}"),
+        &params![artifact_id, owner, artifact_owner_marker(owner), owner],
+    )?;
+    match row {
         Some(row) => artifact_document(&row, include_content),
         None => Ok(Value::Null),
     }
@@ -465,16 +516,19 @@ fn documents(rows: &[Row]) -> OpResult<Value> {
 
 /// `_artifact_list`.
 fn artifact_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
     let conv_id = required_text(payload, "conv_id", 512)?;
     let include_deleted = match payload.get("include_deleted") {
         None => false,
         Some(Value::Bool(flag)) => *flag,
         Some(_) => return fail("database_protocol_error", "Invalid artifact deleted selector"),
     };
-    let where_clause = if include_deleted { "WHERE conv_id = ?" } else { "WHERE conv_id = ? AND deleted_at = 0" };
+    let visibility = if include_deleted { "" } else { " AND deleted_at=0" };
+    let owner_filter = artifact_owner_filter();
     let rows = session.fetch_all(
-        &format!("SELECT {ARTIFACT_COLUMNS} FROM chat_artifacts {where_clause} ORDER BY created_at DESC"),
-        &params![conv_id],
+        &format!("SELECT {ARTIFACT_COLUMNS} FROM chat_artifacts WHERE conv_id=?{visibility} \
+                  AND {owner_filter} ORDER BY created_at DESC"),
+        &params![conv_id, owner, artifact_owner_marker(owner), owner],
     )?;
     documents(&rows)
 }
@@ -533,10 +587,13 @@ fn artifact_versions(session: &Session<'_>, payload: &Payload) -> OpResult<Value
 
 /// `_artifact_library`.
 fn artifact_library(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
     let limit = integer(payload, "limit", Some(50), Some(1), Some(200))?;
+    let owner_filter = artifact_owner_filter();
     let rows = session.fetch_all(
-        &format!("SELECT {ARTIFACT_COLUMNS} FROM chat_artifacts WHERE deleted_at = 0 ORDER BY pinned DESC, created_at DESC LIMIT ?"),
-        &params![limit],
+        &format!("SELECT {ARTIFACT_COLUMNS} FROM chat_artifacts WHERE deleted_at=0 AND {owner_filter} \
+                  ORDER BY pinned DESC, created_at DESC LIMIT ?"),
+        &params![owner, artifact_owner_marker(owner), owner, limit],
     )?;
     documents(&rows)
 }

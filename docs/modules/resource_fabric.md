@@ -466,7 +466,7 @@ before user code, and a new Turn can start a fresh run after the input is fixed.
 and [Colab runtime file access](https://developers.google.com/colab/api/reference/mcp/tools_list/get_runtime)
 define the provider boundary.
 
-### Moving a Home-mounted workspace
+### Moving a registered workspace
 
 From chat, ask to move a registered workspace to a registered destination.
 `resource_change` drafts the move using `workspace_id`, the `alias` when the
@@ -491,16 +491,26 @@ second review. Rollback checks the original and current copies against the
 move receipt and restores the original binding when both match. If either
 side contains newer work, the copies remain available and the receipt
 reports the conflict. Existing conversation project paths that name an
-absolute filesystem folder continue to refer to that folder. Linux Home
-currently drives the data plane for registered locally mounted directories.
-Remote-native and SSH staging require their own adapters. Mount a volume
-above the target directory so the copy can be published by a sibling rename.
+absolute filesystem folder continue to refer to that folder. Linux Home can
+move a mounted workspace or stream the same files between owner-registered
+SSH roots, with Home relaying the stream for an SSH-to-SSH move. Place the
+target beneath a directory that permits atomic sibling publication.
+
+An SSH workspace uses its registered account and exact pinned host key.
+To receive a copy, grant write access to the exact destination root in the
+SSH registration review. Install the matching Rust `tofu-fabric` binary on
+that account’s PATH for
+`workspace-transport-v1`. SSH discovery remains available without the binary.
+The source and destination use descriptor-relative I/O and verify the same
+content version on both ends. Only the data stream traverses Home. The
+approved move retains the SSH access ID and a digest of its settings. Native
+client bridge transfers require their own transport.
 
 Writing the destination tree in place was rejected because interruption could
 make a partially populated tree available under a switched binding. The
 persistent layout is one resource-change record per review, one zero-byte
 lease inode per migrated binding, and the files the operator chose to copy.
-The route fixture measured 845 JSON bytes for its settled move. The version
+The settled route fixtures measured 845 JSON bytes for Home and 982 for SSH. The version
 stores counts and one SHA-256 digest for the tree. Only an
 unsettled cutover keeps the exact candidate config. The process cleans up
 its staging directory on ordinary failures. A host terminated mid-copy may
@@ -605,9 +615,11 @@ npm run typecheck:modules
 ```
 
 The HTTP tests exercise scoped projections and version conflicts plus a bound
-node's manifest, stale delta, and a different credential's poll. Live SSH,
-native bridge command delivery, authentic Google Colab execution, and cross-node
-cutover over native or SSH transport are separate runtime exercises. The
+node's manifest, stale delta, and a different credential's poll. The
+`workspace_ssh` integration test uses a loopback SSH server with an ephemeral
+key and verifies Home↔SSH and SSH↔SSH copy, replay, and target preservation.
+Native bridge command delivery and authentic Google Colab execution are
+separate runtime exercises. The
 workspace migration fixture copies binary files on disk and tests lost-reply
 recovery, conflicting rollback, and a successful rollback.
 

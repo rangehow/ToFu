@@ -7150,6 +7150,7 @@
   "devicesPage.change.reconcile": "Le résultat doit être vérifié. Consultez d’abord la configuration des ressources.",
   "devicesPage.change.defaultTrust": "Fichier de confiance par défaut du serveur",
   "devicesPage.change.readOnly": "L’espace de travail sera enregistré en lecture seule.",
+  "devicesPage.change.readWrite": "L’espace de travail sera enregistré avec des droits de lecture et d’écriture.",
   "devicesPage.change.registrationOnly": "L’enregistrement n’accorde aucune nouvelle permission de service ou de terminal.",
   "devicesPage.change.adminOnly": "Un administrateur peut confirmer cette modification.",
   "devicesPage.resources.inventory": "Inventaire",

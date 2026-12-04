@@ -80,7 +80,8 @@ export function openResourceChange(
     fact(t('devicesPage.wizard.name'), intent.name || (intent.operation === 'register_ssh' ? intent.host : ''));
     body.append(facts);
     renderApproval(current, t(intent.operation === 'register_ssh' && intent.workspace_root
-      ? 'devicesPage.change.readOnly' : 'devicesPage.change.registrationOnly'));
+      ? (intent.workspace_write ? 'devicesPage.change.readWrite' : 'devicesPage.change.readOnly')
+      : 'devicesPage.change.registrationOnly'));
   }
 
   function renderWorkspaceMigration(change: ResourceChange): void {

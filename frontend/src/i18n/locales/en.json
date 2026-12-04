@@ -7150,6 +7150,7 @@
   "devicesPage.change.reconcile": "The result needs reconciliation. Check the resource configuration before trying again.",
   "devicesPage.change.defaultTrust": "Home’s default trust file",
   "devicesPage.change.readOnly": "The workspace will be registered with read-only access.",
+  "devicesPage.change.readWrite": "The workspace will be registered with read and write access.",
   "devicesPage.change.registrationOnly": "This creates a registration. It grants no new service or shell permissions.",
   "devicesPage.change.adminOnly": "An administrator can confirm this change.",
   "devicesPage.resources.inventory": "Resources",

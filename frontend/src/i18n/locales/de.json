@@ -7150,6 +7150,7 @@
   "devicesPage.change.reconcile": "Das Ergebnis muss abgeglichen werden. Prüfe zuerst die Ressourcenkonfiguration.",
   "devicesPage.change.defaultTrust": "Standard-Vertrauensdatei des Home-Servers",
   "devicesPage.change.readOnly": "Der Arbeitsbereich wird schreibgeschützt registriert.",
+  "devicesPage.change.readWrite": "Der Arbeitsbereich wird mit Lese- und Schreibzugriff registriert.",
   "devicesPage.change.registrationOnly": "Dies registriert die Ressource ohne neue Dienst- oder Shell-Berechtigungen.",
   "devicesPage.change.adminOnly": "Ein Administrator kann diese Änderung bestätigen.",
   "devicesPage.resources.inventory": "Ressourcenliste",

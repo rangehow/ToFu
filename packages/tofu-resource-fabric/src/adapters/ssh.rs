@@ -188,13 +188,14 @@ impl RemoteOp {
     }
 }
 
+pub(crate) struct PinnedHost {
+    pub(crate) access: SshAccess,
+    _trust: tempfile::NamedTempFile,
+}
+
 // Use a file containing only the exact registered key. Strict host checking
 // against the original file alone would also accept its other trusted keys.
-pub fn discover_host(
-    mut access: SshAccess,
-    node_id: NodeId,
-    name: &str,
-) -> std::result::Result<crate::discovery::NodeManifest, TransportError> {
+pub(crate) fn pin_host(mut access: SshAccess) -> std::result::Result<PinnedHost, TransportError> {
     use base64::engine::general_purpose::STANDARD_NO_PAD;
     use sha2::{Digest, Sha256};
     access.validate().map_err(|error| TransportError::Refused {
@@ -248,6 +249,17 @@ pub fn discover_host(
         }
     })?;
     access.known_hosts = pinned.path().to_string_lossy().into_owned();
+    Ok(PinnedHost {
+        access,
+        _trust: pinned,
+    })
+}
+
+pub fn discover_host(
+    access: SshAccess,
+    node_id: NodeId,
+    name: &str,
+) -> std::result::Result<crate::discovery::NodeManifest, TransportError> {
     let required_root = RootPath::parse("/").expect("valid discovery root");
     let discovery_id = ResourceId::parse("ssh.discovery").expect("valid discovery resource ID");
     let transport = SshTransport::new(access, required_root, node_id, discovery_id, "discovery")
@@ -405,13 +417,21 @@ pub struct SshCommand {
 pub fn build_command(access: &SshAccess, op: &RemoteOp) -> Result<SshCommand> {
     access.validate()?;
     let (script, args, _) = op.script_and_args();
+    fixed_command(access, &script, &args)
+}
+
+pub(crate) fn fixed_command(
+    access: &SshAccess,
+    script: &str,
+    args: &[String],
+) -> Result<SshCommand> {
     if script.contains('\'') {
         return Err(FabricError::new(
             codes::INVALID,
             "remote script must not contain a single quote",
         ));
     }
-    for arg in &args {
+    for arg in args {
         if !arg
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
@@ -529,9 +549,10 @@ impl SshTransport {
         op: &RemoteOp,
         stdin: Option<&[u8]>,
     ) -> std::result::Result<(i32, Vec<u8>, String), TransportError> {
+        let pinned = pin_host(self.access.clone())?;
         let command = match stdin {
-            Some(body) => write_command(&self.access, op, body),
-            None => build_command(&self.access, op),
+            Some(body) => write_command(&pinned.access, op, body),
+            None => build_command(&pinned.access, op),
         }
         .map_err(|error| TransportError::Refused {
             detail: error.message,
@@ -868,7 +889,25 @@ mod tests {
         ).unwrap();
         let mut access = access();
         access.known_hosts = trust.path().to_str().unwrap().into();
-        let result = discover_host(access, NodeId::parse("gpu").unwrap(), "GPU");
+        let node = NodeId::parse("gpu").unwrap();
+        let transport = SshTransport::new(
+            access.clone(),
+            RootPath::parse("/registered").unwrap(),
+            node.clone(),
+            ResourceId::parse("workspace").unwrap(),
+            "gpu:workspace",
+        )
+        .unwrap();
+        let read = transport.run(
+            &RemoteOp::ReadFile {
+                path: "/registered/data".into(),
+            },
+            None,
+        );
+        assert!(
+            matches!(read, Err(TransportError::Refused { detail }) if detail.contains("registered SSH fingerprint"))
+        );
+        let result = discover_host(access, node, "GPU");
         assert!(
             matches!(result, Err(TransportError::Refused { detail }) if detail.contains("registered SSH fingerprint"))
         );

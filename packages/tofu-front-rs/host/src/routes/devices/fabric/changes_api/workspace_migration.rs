@@ -13,8 +13,9 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{io, os::fd::OwnedFd, path::Path, sync::Arc};
 use tofu_resource_fabric::{
+    access::SshAccess,
     changes::{ChangeIntent, ChangeRecord, Settlement, WorkspaceMigration},
-    migration::{copy_verified, tree_version, TreeVersion, WorkspaceMove},
+    migration::{endpoint_version, transfer_verified, TreeVersion, WorkspaceMove},
     Inventory,
 };
 
@@ -226,19 +227,25 @@ async fn settle(
             write_change(routes, &record, row_version).await?;
             return Ok(record);
         }
+        let current = inventory(routes, owner, &config).await?;
         placement
-            .revalidate(&inventory(routes, owner, &config).await?, copy, now())
+            .revalidate(&current, copy, now())
             .map_err(Failure::Refused)?;
         let version = if let Some(version) = rollback_version {
             version
         } else {
             let pinned = placement.clone();
+            let source = placement
+                .source
+                .ssh_access(&current)
+                .map_err(Failure::Refused)?
+                .cloned();
             let data = routes.data_dir();
             let held = Arc::clone(&lease);
             tokio::task::spawn_blocking(move || {
                 let _lease = held;
                 workspace_paths(&data, &pinned)?;
-                tree_version(Path::new(&pinned.source.root))
+                endpoint_version(Path::new(&pinned.source.root), source.as_ref())
             })
             .await
             .map_err(|_| integrity_err("The workspace version worker stopped."))?
@@ -270,11 +277,12 @@ async fn settle(
             placement
                 .revalidate(&inventory, copy, now())
                 .and_then(|()| placement.apply(&mut config))
+                .and_then(|()| MoveAccess::resolve(&placement, &inventory))
         } else {
             Err("The resource configuration changed. Review a new move.".into())
         };
         let result = match preparation {
-            Ok(()) => {
+            Ok(access) => {
                 let pinned = placement.clone();
                 let expected = version.clone();
                 let data = routes.data_dir();
@@ -282,7 +290,18 @@ async fn settle(
                 tokio::task::spawn_blocking(move || {
                     let _lease = held;
                     workspace_paths(&data, &pinned)?;
-                    verify_files(&pinned, &expected, copy)
+                    if copy {
+                        transfer_verified(
+                            Path::new(&pinned.source.root),
+                            access.source.as_ref(),
+                            Path::new(&pinned.target.root),
+                            access.target.as_ref(),
+                            &expected,
+                        )?;
+                        Ok(())
+                    } else {
+                        copies_match(&pinned, &access, &expected)
+                    }
                 })
                 .await
                 .map_err(|_| integrity_err("The workspace transfer worker stopped."))?
@@ -335,9 +354,11 @@ async fn settle(
             // repeat command below can recover its receipt, but its CAS
             // cannot newly apply at that revision.
             if revision == record.base_revision {
+                let current = inventory(routes, owner, &current).await?;
                 placement
-                    .revalidate(&inventory(routes, owner, &current).await?, copy, now())
+                    .revalidate(&current, copy, now())
                     .map_err(Failure::Refused)?;
+                let access = MoveAccess::resolve(&placement, &current).map_err(Failure::Refused)?;
                 let pinned = placement.clone();
                 let expected = version.clone();
                 let data = routes.data_dir();
@@ -345,7 +366,7 @@ async fn settle(
                 let verified = tokio::task::spawn_blocking(move || {
                     let _lease = held;
                     workspace_paths(&data, &pinned)?;
-                    copies_match(&pinned, &expected)
+                    copies_match(&pinned, &access, &expected)
                 })
                 .await
                 .map_err(|_| integrity_err("The workspace verification worker stopped."))?;
@@ -402,8 +423,11 @@ async fn settle(
 
 fn workspace_paths(data: &Path, placement: &WorkspaceMove) -> io::Result<()> {
     let data = data.canonicalize()?;
-    for root in [&placement.source.root, &placement.target.root] {
-        let path = Path::new(root);
+    for endpoint in [&placement.source, &placement.target] {
+        if !endpoint.is_home_path() {
+            continue;
+        }
+        let path = Path::new(&endpoint.root);
         let resolved = match path.canonicalize() {
             Ok(path) => path,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -425,22 +449,27 @@ fn workspace_paths(data: &Path, placement: &WorkspaceMove) -> io::Result<()> {
     Ok(())
 }
 
-fn verify_files(placement: &WorkspaceMove, version: &TreeVersion, copy: bool) -> io::Result<()> {
-    if copy {
-        copy_verified(
-            Path::new(&placement.source.root),
-            Path::new(&placement.target.root),
-            version,
-        )?;
-    } else {
-        copies_match(placement, version)?;
-    }
-    Ok(())
+struct MoveAccess {
+    source: Option<SshAccess>,
+    target: Option<SshAccess>,
 }
 
-fn copies_match(placement: &WorkspaceMove, version: &TreeVersion) -> io::Result<()> {
-    if tree_version(Path::new(&placement.source.root))? != *version
-        || tree_version(Path::new(&placement.target.root))? != *version
+impl MoveAccess {
+    fn resolve(placement: &WorkspaceMove, inventory: &Inventory) -> Result<Self, String> {
+        Ok(Self {
+            source: placement.source.ssh_access(inventory)?.cloned(),
+            target: placement.target.ssh_access(inventory)?.cloned(),
+        })
+    }
+}
+
+fn copies_match(
+    placement: &WorkspaceMove,
+    access: &MoveAccess,
+    version: &TreeVersion,
+) -> io::Result<()> {
+    if endpoint_version(Path::new(&placement.source.root), access.source.as_ref())? != *version
+        || endpoint_version(Path::new(&placement.target.root), access.target.as_ref())? != *version
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

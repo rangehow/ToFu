@@ -7150,6 +7150,7 @@
   "devicesPage.change.reconcile": "결과를 확인해야 합니다. 먼저 현재 리소스 구성을 확인하세요.",
   "devicesPage.change.defaultTrust": "홈 서버의 기본 신뢰 파일",
   "devicesPage.change.readOnly": "작업공간은 읽기 전용으로 등록됩니다.",
+  "devicesPage.change.readWrite": "작업 공간에 읽기 및 쓰기 권한을 부여합니다.",
   "devicesPage.change.registrationOnly": "리소스를 등록합니다. 서비스나 셸 권한은 새로 부여되지 않습니다.",
   "devicesPage.change.adminOnly": "관리자가 이 변경을 확인할 수 있습니다.",
   "devicesPage.resources.inventory": "리소스 목록",

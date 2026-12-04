@@ -1432,6 +1432,7 @@ struct ServeContext {
     search_cli: Option<Arc<SearchCliClient>>,
     domain_cli: Arc<DomainCliPool>,
     pyhost: Option<Arc<PyHostClient>>,
+    browser: Arc<tofu_browser::bridge::BrowserBridge>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -2294,6 +2295,15 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
+    let browser = super::tools::browser::BrowserTools::for_turn(&ctx.browser, &Value::Object(attempt_config.clone()));
+    if let Some(browser) = &browser {
+        let mut specs = attempt_config.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
+        browser.advertise(ctx.owner_user_id, &mut specs);
+        if !specs.is_empty() {
+            attempt_config.insert("tools".into(), Value::Array(specs));
+        }
+    }
+
     let provider = match build_provider_from_config(
         ctx,
         &attempt_config,
@@ -2368,6 +2378,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_pyhost(ctx.pyhost.clone());
     tools.client_tools = client_tools;
+    tools.browser = browser;
     if conversation_input_allowed && !conversation_id.is_empty() {
         tools = tools.with_command_stdin()
             .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
@@ -2865,6 +2876,8 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         None => ResidentControlHandler::new(Arc::clone(&registry)),
     };
     handler.bind_storage_client(Arc::clone(&authority.client));
+    let browser = tofu_browser::bridge::BrowserBridge::new(config.data_root.join("config"));
+    handler.bind_browser(Arc::clone(&browser));
     if let Some(ref mcp) = mcp_client {
         let mcp_bg = Arc::clone(mcp);
         handler.set_mcp_reconcile_hook(Arc::new(move |owner, server, action| {
@@ -2891,11 +2904,13 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         let stop_watch = Arc::clone(&watch_wake);
         let stop_registry = Arc::clone(&registry);
         let stop_swarms = Arc::clone(&handler.swarms);
+        let stop_browser = Arc::clone(&browser);
         Arc::new(move |reason: &str| {
             stop_flag.store(true, Ordering::SeqCst);
             stop_watch.wake();
             stop_registry.cancel_all(reason);
             stop_swarms.cancel_all(reason);
+            stop_browser.close();
         })
     };
 
@@ -3059,6 +3074,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         search_cli: search_cli.clone(),
         domain_cli: Arc::clone(&domain_cli),
         pyhost: pyhost.clone(),
+        browser,
         shutdown: Arc::clone(&shutdown),
     });
 

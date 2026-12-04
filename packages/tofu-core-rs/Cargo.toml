@@ -28,6 +28,8 @@ tofu-contracts = { path = "../tofu-contracts" }
 # The single storage.v2 client (Phase 3a); the engine binds its redactor.
 tofu-storage-client = { path = "../tofu-storage-client" }
 tofu-tools = { path = "../tofu-tools" }
+tofu-browser = { path = "../tofu-browser" }
+url = "2"
 
 [profile.release]
 lto = false

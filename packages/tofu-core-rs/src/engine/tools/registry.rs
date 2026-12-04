@@ -29,6 +29,7 @@ use crate::engine::types::EffectClass;
 /// Execution target for a registered tool name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolRoute {
+    Browser,
     /// Built-in workspace filesystem, search, shell, or git adapter.
     Native,
     /// Built-in owner-scoped storage.v2 tool (`memory`, `schedule`, `swarm`, `artifact`).
@@ -88,6 +89,8 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "browser_get_text"
         | "browser_screenshot"
         | "browser_tabs"
+        | "browser_list_tabs"
+        | "browser_read_page"
         // Storage read-only
         | "search_memories"
         | "recall_memory"
@@ -182,43 +185,11 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             op: "worktree_remove",
         }),
 
-        // ── Browser automation (`tofu-browser-cli`) ───────────────────────────
-        "browser_navigate" | "browser_open" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Browser,
-            op: "navigate",
-        }),
-        "browser_click" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Browser,
-            op: "click",
-        }),
-        "browser_type" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Browser,
-            op: "type",
-        }),
-        "browser_snapshot" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Browser,
-            op: "snapshot",
-        }),
-        "browser_get_text" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Browser,
-            op: "get_text",
-        }),
-        "browser_screenshot" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Browser,
-            op: "screenshot",
-        }),
-        "browser_tabs" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Browser,
-            op: "tabs",
-        }),
-        "browser_eval" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Browser,
-            op: "eval",
-        }),
-        "browser_close" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Browser,
-            op: "close",
-        }),
+        // Browser automation requires the live extension owner in this process.
+        "browser_navigate" | "browser_open" | "browser_click" | "browser_type"
+        | "browser_snapshot" | "browser_get_text" | "browser_read_page"
+        | "browser_tabs" | "browser_list_tabs" | "browser_eval" | "browser_execute_js"
+        | "browser_close" => Some(ToolRoute::Browser),
 
         // ── Channels & router (`tofu-channels-router-cli`) ────────────────────
         "channels_list" => Some(ToolRoute::DomainCli {
@@ -429,6 +400,9 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
 /// to coerce types and reject missing required parameters before effect entry.
 pub fn builtin_tool_schemas() -> HashMap<String, Value> {
     let mut map = HashMap::new();
+    for (name, spec) in super::browser::specifications() {
+        map.insert(name.to_owned(), spec["function"]["parameters"].clone());
+    }
     map.insert(
         "read_file".into(),
         json!({
@@ -652,10 +626,7 @@ mod tests {
 
         assert_eq!(
             route_for_tool("browser_navigate"),
-            Some(ToolRoute::DomainCli {
-                domain: DomainKind::Browser,
-                op: "navigate"
-            })
+            Some(ToolRoute::Browser)
         );
         assert_eq!(
             route_for_tool("pdf_to_markdown"),

@@ -1125,10 +1125,10 @@ async fn handle_brain_checkers(
 
 // ── 9. GET /api/v4/project/coordination ──────────────────────────────
 
-pub(super) struct CoordinationBinding {
+struct CoordinationBinding {
     project_path: String,
-    pub(super) conversation_id: String,
-    pub(super) revision: i64,
+    conversation_id: String,
+    revision: i64,
     availability: &'static str,
 }
 
@@ -1195,7 +1195,7 @@ async fn conversation_settings(
     Ok(Some(settings))
 }
 
-pub(super) async fn read_coordination_binding(
+async fn read_coordination_binding(
     routes: &NativeRoutes,
     owner: i64,
     raw_path: &str,
@@ -1271,6 +1271,26 @@ pub(super) async fn read_coordination_binding(
         revision,
         availability,
     })
+}
+
+/// Return the compaction scheduling reason and public protection label.
+pub(super) async fn project_compaction_protection(
+    routes: &NativeRoutes,
+    owner: i64,
+    project_path: &str,
+    conversation_id: &str,
+) -> Result<Option<(&'static str, &'static str)>, ProjectRouteError> {
+    let binding = read_coordination_binding(routes, owner, project_path).await?;
+    if binding.conversation_id == conversation_id {
+        Ok(Some((
+            "coordinator_context_compaction_unsupported",
+            "coordinator",
+        )))
+    } else if binding.revision > 0 {
+        Ok(Some(("project_context_compaction_unsupported", "project")))
+    } else {
+        Ok(None)
+    }
 }
 
 async fn handle_coordination(

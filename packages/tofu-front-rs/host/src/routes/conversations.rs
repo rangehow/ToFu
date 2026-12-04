@@ -8917,21 +8917,21 @@ async fn handle_compact_conversation(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        let binding = match super::projects::read_coordination_binding(routes, owner_id, project_path)
-            .await
+        protection = match super::projects::project_compaction_protection(
+            routes,
+            owner_id,
+            project_path,
+            conv_id,
+        )
+        .await
         {
-            Ok(binding) => binding,
+            Ok(protection) => protection,
             Err(error) => {
                 return Some(super::projects::project_error_response(
                     method, path, request_id, error,
                 ));
             }
         };
-        if binding.conversation_id == conv_id {
-            protection = Some(("coordinator_context_compaction_unsupported", "coordinator"));
-        } else if binding.revision > 0 {
-            protection = Some(("project_context_compaction_unsupported", "project"));
-        }
     }
 
     // The owned metadata count is available even without the execution host.

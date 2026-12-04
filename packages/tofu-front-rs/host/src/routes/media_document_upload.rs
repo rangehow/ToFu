@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Value};
-use tofu_knowledge_studio::knowledge::{chunking::chunk_document, ingest};
+use tofu_knowledge_studio::knowledge::{chunking::chunk_document, ingest, tokenize::index_text};
 
 use super::media::{attachment_ref, is_safe_basename, knowledge_source_root};
 use super::multipart::parse_multipart;
@@ -57,9 +57,14 @@ fn prepare_document(
         _ => return Err(UploadError::Unsupported),
     };
     let text = parsed["text"].as_str().ok_or(UploadError::Invalid)?;
-    let chunks = chunk_document(text);
+    let mut chunks = chunk_document(text);
     if chunks.is_empty() {
         return Err(UploadError::Invalid);
+    }
+    for chunk in &mut chunks {
+        let section = chunk["section"].as_str().ok_or(UploadError::Invalid)?;
+        let content = chunk["content"].as_str().ok_or(UploadError::Invalid)?;
+        chunk["search_text"] = Value::String(index_text(name, section, content, None));
     }
     let stored_name = format!("{id}.source");
     let source = root.join(&stored_name);

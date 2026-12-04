@@ -517,12 +517,6 @@ impl Dispatch<'_> {
         if !supported(&row, true) {
             return Err(Error::Unsupported);
         }
-        let execution = self.execution(&row, true).await?;
-        if !row["execution"].is_null() && !execution.as_ref().is_some_and(|(attempt, _)| {
-            attempt["config"]["_projectConsultationV1"].is_string()
-        }) {
-            return Err(Error::Unsupported);
-        }
         let next_revision = expected_revision.checked_add(1).ok_or(Error::InvalidInput)?;
         let grant = &row["grant"];
         match (grant["revision"].as_i64(), grant["revoked"].as_bool()) {
@@ -536,7 +530,10 @@ impl Dispatch<'_> {
         }
         if let Some((attempt, turn)) = self.execution(&row, true).await? {
             let task_id = format!("conversation-attempt:{}", attempt["attemptId"].as_str().ok_or(Error::Refused(RetryRefusal::InvalidRecord))?);
-            if attempt["taskId"] == task_id && matches!(attempt["status"].as_str(), Some("pending" | "running")) {
+            if attempt["config"]["_projectConsultationV1"].is_string()
+                && attempt["taskId"] == task_id
+                && matches!(attempt["status"].as_str(), Some("pending" | "running"))
+            {
                 let now = now_millis();
                 let cancellation = self.routes.command("worker_job.request_cancel", object(json!({
                     "task_id":task_id,"user_id":self.principal.owner,"now_ms":now,

@@ -584,7 +584,7 @@ impl ChangeIntent {
                 "id": format!("{}-{mode}", registration.id),
                 "node_id": registration.id,
                 "resource_id": resource_id,
-                "capabilities": [WORKSPACE_READ, WORKSPACE_SEARCH],
+                "capabilities": capabilities,
             }));
         }
         Ok(config)

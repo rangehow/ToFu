@@ -1914,7 +1914,7 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
         config["grants"][1]["node_id"] = json!(node);
         config["ssh_manifests"] = json!([manifest]);
         config["ssh_hosts"] = json!([{
-            "node_id": node, "name": "SSH fixture", "ssh": access,
+            "node_id": node, "name": "SSH fixture", "ssh": access, "online": false,
             "roots": [target_root], "read_write": true
         }]);
     }
@@ -1932,7 +1932,8 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
     assert!(!target.join("payload.bin").exists());
     assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &reader, json!({})).await.0, StatusCode::FORBIDDEN);
     store.lose_resource_receipt.store(true, Ordering::SeqCst);
-    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, receipt) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{receipt}");
     assert_eq!(std::fs::read(target.join("payload.bin")).unwrap(), [0, 0x80, 0xff]);
     assert_eq!(std::fs::read(source.join("payload.bin")).unwrap(), [0, 0x80, 0xff]);
     drop(routes);

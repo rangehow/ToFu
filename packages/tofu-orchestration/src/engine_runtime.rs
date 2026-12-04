@@ -659,6 +659,20 @@ impl TextRoleChain {
             .map(|role| role.node["id"].as_str().expect("prepared role node ID"))
     }
 
+    pub fn context_after(&self, settled: &[(&str, &str)]) -> Option<String> {
+        if settled.len() > self.roles.len() {
+            return None;
+        }
+        let mut context = self.context.clone();
+        for (role, (id, output)) in self.roles.iter().zip(settled) {
+            if role.node["id"] != *id {
+                return None;
+            }
+            context = append_role_context(&context, role.node["role"].as_str()?, output);
+        }
+        Some(context)
+    }
+
     /// Role outputs must be the exact settled prefix. A replacement can
     /// reconstruct the same next input from the persisted graph journal.
     pub fn next_step(&self, settled: &[(&str, &str)]) -> Option<TextRoleStep<'_>> {
@@ -666,14 +680,10 @@ impl TextRoleChain {
 
         let next = self.roles.get(settled.len())?;
         let mut outputs = Map::new();
-        let mut context = self.context.clone();
-        for (role, (id, output)) in self.roles.iter().zip(settled) {
-            if role.node["id"] != *id {
-                return None;
-            }
+        let context = self.context_after(settled)?;
+        for (role, (_, output)) in self.roles.iter().zip(settled) {
             let (node_id, values) = publish_outputs_map(&role.node, output, &[], 0)?;
             outputs.insert(node_id, Value::Object(values));
-            context = append_role_context(&context, role.node["role"].as_str()?, output);
         }
         let input_context = compose_inputs(&next.node, &outputs, &self.context).unwrap_or(context);
         Some(TextRoleStep {

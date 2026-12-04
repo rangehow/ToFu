@@ -19,7 +19,7 @@ use tofu_execution_host::engine::{
     ActiveTurnRegistry, CommandControlClient, ControlEndpoint, PendingHumanGateRegistry,
 };
 use tofu_execution_host::{
-    AbortRequest, ExecutionHostPort, HostError, Message, NativeExecutionHost, ReasoningBlock, Role,
+    AbortRequest, ExecutionHostPort, HostError, Message, NativeExecutionHost, Role,
     StartRequest, TaskIdentity, ToolCall,
 };
 use tofu_front_host::routes::execution::{
@@ -801,57 +801,11 @@ fn parse_messages(body: &Value) -> Result<Vec<Message>, TaskExecutionFailure> {
             .get("tool_call_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let reasoning_blocks = match object.get("reasoning_blocks") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(blocks)) => blocks
-                .iter()
-                .map(|block| {
-                    let block = block.as_object().ok_or_else(|| {
-                        invalid(
-                            "messages",
-                            &format!("message {index} reasoning block must be an object"),
-                        )
-                    })?;
-                    Ok(ReasoningBlock {
-                        text: block.get("text").and_then(Value::as_str).map(str::to_owned),
-                        signature: block
-                            .get("signature")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        redacted_data: block
-                            .get("redacted_data")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        provider_hint: block
-                            .get("provider_hint")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    })
-                })
-                .collect::<Result<Vec<_>, TaskExecutionFailure>>()?,
-            Some(_) => {
-                return Err(invalid(
-                    "messages",
-                    &format!("message {index} reasoning_blocks must be an array"),
-                ))
-            }
-        };
-        let cache_breakpoint = object
-            .get("cache_breakpoint")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let is_meta = object
-            .get("is_meta")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         messages.push(Message {
             role,
             content,
             tool_calls,
             tool_call_id,
-            reasoning_blocks,
-            cache_breakpoint,
-            is_meta,
         });
     }
     Ok(messages)

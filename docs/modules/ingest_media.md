@@ -118,6 +118,14 @@ identity with a deduplication receipt. Incomplete workflows, budgeted
 discovery and action continuations still require their respective native
 execution owners.
 
+The Rust publication stage validates the harvest, survey, ideation and
+evaluation checkpoints before sending the survey and evaluated ideas to the
+existing artifact repository. Both storage authorities commit the two rows in
+one transaction. Rows with identical content can be acknowledged again, and a
+conflict with an existing row rolls back the pair. The stage emits its
+checkpoint after storage confirms both writes. The HTTP continuation still
+needs to mount the stage.
+
 A completed auto-research direction opens an owner-scoped Research Foundry program. `contracts/research_program_v1.schema.json` is the authority for its falsification protocol, capability bindings, run/claim caps, LaTeX source tree, and compile/publication receipts. `PUT` uses compare-and-swap (409 on stale); submission readiness is derived, never a stored percentage. `research-action` jobs (`experiment`/`analyze`/`manuscript`/`compile`/`publish`) reuse the guarded Paper Agent loop with a narrower least-authority epoch: an MCP tool runs only when its exact namespaced name + schema hash are saved under a capability, and deterministic settlement requires a successful call receipt (model prose cannot assert a passing run/compile/publish). Report/Q&A/Deepen loops freeze one `PaperToolEpochV2` (provider wire projection + server-owned executable catalog); `tools.schemaBudgetTokens` applies the optional-tool cost target, and the fixed `search_tools`/`execute_tools` pair routes through the shared permission/validation/approval/settlement pipeline. These stages share one finite-progress policy: three identical call+world rounds halt before a fourth duplicate execution, and an aborted Q&A loop stays `aborted`.
 
 **Paper search batches — Problem:** the research-only and full-catalog adapters share the `web_search` array schema, but a Paper-local slice discarded accepted occurrences. **Decision:** send every valid occurrence through the shared ordered runner. Preserve per-item freshness and vertical (including an explicitly forced vertical), input order for model feedback, and `_q` plus zero-based `_queryIndex` for repeated-query attribution. The executable contract rejects invalid calls before any provider entry; the legacy no-contract path reports invalid entries while running valid siblings.

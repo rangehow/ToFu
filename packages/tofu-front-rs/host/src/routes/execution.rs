@@ -111,6 +111,10 @@ pub trait TaskExecutionPort: Send + Sync {
         false
     }
 
+    fn supports_durable_research_survey_map_batch(&self, _owner: i64) -> bool {
+        false
+    }
+
     fn supports_durable_research_survey_synthesis(&self, _owner: i64) -> bool {
         false
     }

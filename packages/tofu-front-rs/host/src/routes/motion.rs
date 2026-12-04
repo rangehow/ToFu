@@ -17,9 +17,12 @@
 //! `_motion_runtime` answers authoritatively.
 
 mod finished_poll;
+mod speech;
 mod subtitle_task;
 
-pub use subtitle_task::{SceneOperation, StartSceneRevision, SubtitleTaskPort, SubtitleTaskReplay, SCENE_TASK_PREFIX, SUBTITLE_TASK_PREFIX};
+pub use speech::synthesize_motion_speech;
+
+pub use subtitle_task::{SceneOperation, StartMotionFilm, StartSceneRevision, SubtitleTaskPort, SubtitleTaskReplay, FILM_TASK_PREFIX, SCENE_TASK_PREFIX, SUBTITLE_TASK_PREFIX};
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -835,8 +838,20 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            // Valid render launch falls through to Python's background motion runtime.
-            None
+            if ([srt_path_in.as_str(), scenes_path.as_str(), audio_plan_path.as_str(), audio_base_dir.as_str(),
+                 parsed.get("burn_in_fontsdir").and_then(Value::as_str).unwrap_or_default()]
+                .into_iter().any(|entry| !entry.is_empty()) || has_ap)
+                && !principal.is_some_and(|principal| principal.has_scope("admin"))
+            {
+                return Some(crate::routes::v4_forbidden(method, "admin", path, request_id));
+            }
+            subtitle_task::start_film(routes, method, path, StartMotionFilm {
+                owner: owner_id,
+                tenant: tenant_id_str(principal),
+                payload: parsed,
+                fallback_model: super::server_config::default_conversation_model(routes),
+                request_id: request_id.to_owned(),
+            }).await
         }
         MotionRoute::ShotRecipes => Some(v4_conditional_read_response(
             method,

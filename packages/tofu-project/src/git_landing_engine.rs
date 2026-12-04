@@ -1124,6 +1124,8 @@ fn cl_smudged_rust(
     }
 }
 
+const LOCAL_TEXT_OVERLAP: &str = "the branch and uncommitted edits in the checkout change the same lines";
+
 #[allow(clippy::too_many_arguments)]
 fn cl_merge_file_rust(
     top: &Path,
@@ -1172,7 +1174,7 @@ fn cl_merge_file_rust(
     } else if merged.code > 0 && merged.code < 128 {
         Ok((
             None,
-            "the branch and uncommitted edits in the checkout change the same lines".to_owned(),
+            LOCAL_TEXT_OVERLAP.to_owned(),
         ))
     } else {
         Ok((

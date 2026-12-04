@@ -24,6 +24,7 @@ struct Wave7MockStore {
     records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
     resource_receipts: Mutex<HashMap<String, (Map<String, Value>, Value)>>,
     lose_resource_receipt: AtomicBool,
+    model_routing: Mutex<BTreeMap<(i64, String), Value>>,
     conversations: Mutex<HashMap<(i64, String), Value>>,
     orch_defs: Mutex<HashMap<(i64, String), Value>>,
     orch_clock: AtomicUsize,
@@ -86,7 +87,10 @@ impl ApiStoragePort for Wave7MockStore {
                 }
                 Ok(json!({ "items": items, "next_cursor": null }))
             }
-            "model_routing.get" | "model_routing.secret.get" | "tenant_user.get" => Ok(Value::Null),
+            "model_routing.get" => Ok(self.model_routing.lock().unwrap()
+                .get(&(owner, payload["tenant_id"].as_str().unwrap_or_default().into()))
+                .cloned().unwrap_or(Value::Null)),
+            "model_routing.secret.get" | "tenant_user.get" => Ok(Value::Null),
             "tenant_user.list" => Ok(json!({ "users": [] })),
             "billing.wallet.get" => {
                 Ok(json!({ "wallet": { "balance_cents": 5000, "currency": "USD" } }))
@@ -149,6 +153,31 @@ impl ApiStoragePort for Wave7MockStore {
             .and_then(Value::as_i64)
             .unwrap_or(0);
         match operation {
+            "model_routing.commit" => {
+                let command = command_id.expect("model cutover command receipt");
+                let mut receipts = self.resource_receipts.lock().unwrap();
+                if let Some((prior, reply)) = receipts.get(command) {
+                    assert_eq!(prior, payload, "model route replay uses the same reviewed payload");
+                    return Ok(reply.clone());
+                }
+                let key = (owner, payload["tenant_id"].as_str().unwrap().into());
+                let mut authority = self.model_routing.lock().unwrap();
+                let current = authority.get(&key).expect("tested routing exists");
+                let revision = current["revision"].as_i64().unwrap();
+                if payload["expected_revision"] != revision {
+                    return Err(RouteStorageError::new("database_conflict",
+                        "model routing revision changed", false, None, None));
+                }
+                assert_eq!(payload["document"]["revision"], revision + 1);
+                let reply = json!({"revision":revision + 1});
+                authority.insert(key, json!({"revision":revision + 1,"document":payload["document"]}));
+                receipts.insert(command.into(), (payload.clone(), reply.clone()));
+                if self.lose_resource_receipt.swap(false, Ordering::SeqCst) {
+                    return Err(RouteStorageError::new("database_timeout",
+                        "Simulated lost model cutover reply", true, None, None));
+                }
+                Ok(reply)
+            }
             "record.put" => {
                 let ns = payload
                     .get("namespace")
@@ -1977,4 +2006,126 @@ async fn service_endpoint_cutover_checks_readiness_preserves_identity_and_rolls_
     assert_eq!(store.records.lock().unwrap()[&key].1, 3);
     let size = store.records.lock().unwrap()[&("resource_fabric.change.v1".into(), format!("1:{move_id}"))].0.to_string().len();
     eprintln!("Settled service cutover record: {size} JSON bytes");
+}
+
+#[tokio::test]
+async fn model_endpoint_review_pins_grants_and_revision_then_recovers_cutover_and_rollback() {
+    use tofu_front_host::routes::resource_endpoint_probe::{
+        ModelCatalogProbe, ResourceEndpointNetworkError, ResourceEndpointProbe,
+    };
+    struct Catalog {
+        ready: AtomicBool,
+        urls: Mutex<Vec<String>>,
+    }
+    impl ResourceEndpointProbe for Catalog {
+        fn status<'a>(&'a self, _: u64, _: &'a str) -> std::pin::Pin<Box<
+            dyn std::future::Future<Output=Result<StatusCode, ResourceEndpointNetworkError>> + Send + 'a,
+        >> {
+            Box::pin(async { panic!("a model needs catalog identity evidence") })
+        }
+
+        fn has_model<'a>(&'a self, request: ModelCatalogProbe<'a>) -> std::pin::Pin<Box<
+            dyn std::future::Future<Output=Result<bool, ResourceEndpointNetworkError>> + Send + 'a,
+        >> {
+            Box::pin(async move {
+                assert_eq!(request.owner, 1);
+                assert_eq!(request.wire_model, "local-model-wire");
+                assert!(request.bearer.is_none());
+                self.urls.lock().unwrap().push(request.url.into());
+                Ok(self.ready.load(Ordering::SeqCst))
+            })
+        }
+    }
+    let doc = json!({
+        "contract_version":"tofu.model-routing/v2", "revision":1,
+        "creators":[{"creator_id":"fixture","name":"Fixture"}],
+        "models":[{"creator_id":"fixture","model_id":"local-model","display_name":"Local Model",
+            "capabilities":["text"], "context_window":4096, "quality_rank":1,"lifecycle":"stable"}],
+        "providers":[{"provider_id":"fixture-provider","name":"Fixture","scope":"owner"}],
+        "provider_accesses":[{"provider_access_id":"local-access","provider_id":"fixture-provider","enabled":true,"quota_policy":{}}],
+        "connections":[
+            {"connection_id":"old","provider_access_id":"local-access","base_url":"http://127.0.0.1:8010/v1",
+                "protocol":"local","enabled":true,"priority":0,"extra_headers":{}},
+            {"connection_id":"new","provider_access_id":"local-access","base_url":"http://127.0.0.1:8011/v1",
+                "protocol":"local","enabled":true,"priority":0,"extra_headers":{}}
+        ],
+        "credentials":[{"credential_id":"local-credential","provider_access_id":"local-access","kind":"local_identity",
+            "secret_reference":"","key_hint":"","enabled":true,"authorization":{
+                "connection_ids":["old","new"],"models":[{"creator_id":"fixture","model_id":"local-model"}]
+            },"quota_policy":{}}],
+        "offerings":[{"offering_id":"local-offering","provider_access_id":"local-access","identity_state":"confirmed",
+            "model":{"creator_id":"fixture","model_id":"local-model"},"enabled":true,"capabilities":["text"],"context_window":4096,"stale":false,"priority":0}],
+        "deployments":[{"deployment_id":"local-deployment","offering_id":"local-offering","connection_id":"old",
+            "wire_model_id":"local-model-wire","identity_confidence":"high","probe_status":"passed","priority":0}]
+    });
+    let store = Wave7MockStore::new();
+    let key = (1, "default".to_owned());
+    store.model_routing.lock().unwrap().insert(key.clone(), json!({"revision":1,"document":doc}));
+    let catalog = Arc::new(Catalog { ready: AtomicBool::new(false), urls: Mutex::new(Vec::new()) });
+    let routes = NativeRoutes::with_store(store.clone()).with_resource_endpoint_probe(catalog.clone());
+    let reader = make_principal(1, "chat", &["capabilities"], false);
+    let admin = make_principal(1, "admin", &["admin"], false);
+    let mut other_tenant = make_principal(1, "same-owner-other-tenant", &["admin"], false);
+    other_tenant.tenant_id = Some("different-scope".into());
+    let collection = "/api/v4/resources/changes";
+    let (status, draft) = resource_change_request(&routes, Method::POST, collection, &reader, json!({
+        "operation":"move_model_endpoint","deployment_id":"local-model","target_connection_id":"new"
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    let id = draft["data"]["id"].as_str().unwrap();
+    let review = format!("{collection}/{id}");
+    let confirm = format!("{review}/confirm");
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::CONFLICT);
+    assert!(catalog.urls.lock().unwrap().is_empty());
+    let (status, prepared) = resource_change_request(&routes, Method::POST, &format!("{review}/prepare"), &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    assert_eq!(prepared["data"]["state"], "model_endpoint_reviewed");
+    assert_eq!(prepared["data"]["model_endpoint"]["after"]["target"]["endpoint"], "http://127.0.0.1:8011/v1");
+    assert_eq!(resource_change_request(&routes, Method::GET, &review, &other_tenant, json!(null)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::CONFLICT);
+    assert_eq!(store.model_routing.lock().unwrap()[&key]["revision"], 1);
+
+    catalog.ready.store(true, Ordering::SeqCst);
+    store.lose_resource_receipt.store(true, Ordering::SeqCst);
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    drop(routes);
+    let routes = NativeRoutes::with_store(store.clone()).with_resource_endpoint_probe(catalog.clone());
+    let (status, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["data"]["state"], "applied", "{applied}");
+    assert_eq!(catalog.urls.lock().unwrap().len(), 2);
+    let bytes = store.records.lock().unwrap()[&("resource_fabric.change.v1".into(), format!("1:{id}"))].0.to_string().len();
+    eprintln!("Settled model endpoint record: {bytes} JSON bytes");
+    let changed = store.model_routing.lock().unwrap()[&key].clone();
+    assert_eq!(changed["document"]["deployments"][0]["connection_id"], "new");
+    assert_eq!(changed["document"]["deployments"][0]["deployment_id"], "local-deployment");
+    assert_eq!(changed["document"]["credentials"], doc["credentials"]);
+    assert_eq!(changed["document"]["models"], doc["models"]);
+    assert_eq!(changed["revision"], 2);
+
+    let (_, rollback) = resource_change_request(&routes, Method::POST, collection, &reader, json!({
+        "operation":"rollback_model_endpoint","change_id":id
+    })).await;
+    let rollback = format!("{collection}/{}", rollback["data"]["id"].as_str().unwrap());
+    let (status, prepared) = resource_change_request(&routes, Method::POST, &format!("{rollback}/prepare"), &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    let (_, restored) = resource_change_request(&routes, Method::POST, &format!("{rollback}/confirm"), &admin, json!({})).await;
+    assert_eq!(restored["data"]["state"], "applied", "{restored}");
+    assert_eq!(catalog.urls.lock().unwrap().last().map(String::as_str), Some("http://127.0.0.1:8010/v1/models"));
+    let restored = store.model_routing.lock().unwrap()[&key].clone();
+    assert_eq!(restored["document"]["deployments"][0]["connection_id"], "old");
+    assert_eq!(restored["revision"], 3);
+    let mut no_grant = restored;
+    no_grant["revision"] = json!(4);
+    no_grant["document"]["revision"] = json!(4);
+    no_grant["document"]["credentials"][0]["authorization"]["connection_ids"] = json!(["old"]);
+    store.model_routing.lock().unwrap().insert(key, no_grant);
+    let (_, missing_grant) = resource_change_request(&routes, Method::POST, collection, &reader, json!({
+        "operation":"move_model_endpoint","deployment_id":"local-deployment","target_connection_id":"new"
+    })).await;
+    let denied = format!("{collection}/{}/prepare", missing_grant["data"]["id"].as_str().unwrap());
+    let (status, problem) = resource_change_request(&routes, Method::POST, &denied, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert!(problem["detail"].as_str().unwrap().contains("existing model grant"));
+    assert_eq!(catalog.urls.lock().unwrap().len(), 3);
 }

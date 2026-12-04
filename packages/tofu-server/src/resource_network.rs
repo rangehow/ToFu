@@ -11,7 +11,7 @@ use tofu_front_host::routes::colab::{
     ColabBody, ColabNetworkError, ColabReply, ColabRequest, ColabTransport,
 };
 use tofu_front_host::routes::resource_endpoint_probe::{
-    ResourceEndpointNetworkError, ResourceEndpointProbe,
+    ModelCatalogProbe, ResourceEndpointNetworkError, ResourceEndpointProbe,
 };
 use tofu_mcp::network::{native::NativeNetworkBinding, NetworkClient};
 use tokio::runtime::Handle;
@@ -100,6 +100,42 @@ impl ResourceEndpointProbe for ResourceNetwork {
                 .await
                 .map(|reply| reply.status())
                 .map_err(|_| ResourceEndpointNetworkError)
+        })
+    }
+
+    fn has_model<'a>(
+        &'a self,
+        probe: ModelCatalogProbe<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, ResourceEndpointNetworkError>> + Send + 'a>> {
+        Box::pin(async move {
+            let client = self
+                .client(probe.owner)
+                .ok_or(ResourceEndpointNetworkError)?;
+            let response = client
+                .send(probe.url, |client| {
+                    let mut request = client.get(probe.url);
+                    for (name, value) in probe.headers {
+                        request = request.header(name, value);
+                    }
+                    if let Some(key) = probe.bearer {
+                        request = request.bearer_auth(key);
+                    }
+                    request
+                })
+                .await
+                .map_err(|_| ResourceEndpointNetworkError)?;
+            if !response.status().is_success() {
+                return Ok(false);
+            }
+            let catalog: serde_json::Value = response
+                .json()
+                .await
+                .map_err(|_| ResourceEndpointNetworkError)?;
+            Ok(catalog["data"].as_array().is_some_and(|models| {
+                models
+                    .iter()
+                    .any(|model| model["id"].as_str() == Some(probe.wire_model))
+            }))
         })
     }
 }

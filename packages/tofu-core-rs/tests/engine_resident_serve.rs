@@ -2972,6 +2972,33 @@ fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
     .unwrap();
     assert!(next.is_null(), "{next}");
     let stale = json!({"worker_id":"role-worker","fencing_token":claimed["fencingToken"]});
+    let enter = |client: &StorageV2Client, command: &str, claim: &Value| {
+        client.command("orchestration.run.update_status", json!({
+            "user_id":OWNER_ID,"run_id":run_id,"status":"running",
+            "native_text_role_entry":{"task_id":task_id,"worker_claim":claim,"events":[
+                {"type":"flow_start","name":"Summarize","nodes":3},
+                {"type":"step_start","node_id":"role","role":"general","emits":"assistant","isolation":"fresh"},
+            ]},
+        }).as_object(), Some(command), None)
+    };
+    let entry = enter(&client, "role-enter", &stale).unwrap();
+    assert_eq!(entry["entered"], true);
+    assert_eq!(enter(&client, "role-enter", &stale).unwrap(), entry);
+    assert_eq!(
+        enter(&client, "role-reenter", &stale).unwrap()["entered"],
+        false
+    );
+    assert!(client
+        .command(
+            "orchestration.run.update_status",
+            json!({
+                "user_id":OWNER_ID,"run_id":run_id,"status":"pending",
+            })
+            .as_object(),
+            Some("cannot-rewind-running-role"),
+            None
+        )
+        .is_err());
     client.close();
     drop(client);
     let db = IsolatedTofuDb::open_or_init(db.shutdown());
@@ -2989,6 +3016,25 @@ fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
     assert!(taken_over["fencingToken"].as_u64() > stale["fencing_token"].as_u64());
     let active =
         json!({"worker_id":"replacement-worker","fencing_token":taken_over["fencingToken"]});
+    assert!(enter(&client, "retired-role-enter", &stale).is_err());
+    let resumed = enter(&client, "replacement-enter", &active).unwrap();
+    assert_eq!(resumed["entered"], false);
+    assert_eq!(resumed["status"], "running");
+    let journal = client
+        .query(
+            "orchestration.event.page",
+            json!({
+                "user_id":OWNER_ID,"run_id":run_id,"cursor":0,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let events = journal["events"].as_array().unwrap();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[2]["type"], "flow_start");
+    assert_eq!(events[3]["type"], "step_start");
     assert_eq!(
         append(&client, 2, "phase", Some(&stale))["rejected"],
         "worker_claim_stale"
@@ -3041,12 +3087,82 @@ fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
     let rolled_back = read_checkpoint();
     assert_eq!(rolled_back["version"], 1);
     assert_eq!(rolled_back["status"], "running");
+    let finish = |id, proof: &Value, version, output| {
+        client.command(
+            "orchestration.run.update_status",
+            json!({
+                "user_id":OWNER_ID,"run_id":run_id,"status":"done","final":output,
+                "native_text_role_finish":{
+                    "task_id":task_id,"worker_claim":proof,"checkpoint_version":version,
+                    "events":[
+                        {"type":"step_complete","node_id":"role","output":output},
+                        {"type":"flow_complete","lifecycle_status":"done","ok":true},
+                    ],
+                },
+            })
+            .as_object(),
+            Some(id),
+            None,
+        )
+    };
+    assert!(finish("unsettled-role-flow", &active, 1, "Not saved").is_err());
     let terminal = settle("terminal-settlement", 3, &active).unwrap();
     assert_eq!(terminal["version"], 2);
     assert_eq!(settle("terminal-settlement", 3, &active).unwrap(), terminal);
     assert!(settle("terminal-settlement", 4, &active).is_err());
     assert_eq!(read_checkpoint()["status"], "done");
     assert_eq!(read_checkpoint()["content"], "Settled role");
+    let retired = client
+        .command(
+            "orchestration.run.retire_interrupted",
+            json!({"user_id":OWNER_ID}).as_object(),
+            Some("boot-between-role-and-flow"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(retired["retired"], 0);
+    assert!(finish("retired-role-finish", &stale, 2, "Settled role").is_err());
+    assert!(finish("wrong-terminal-version", &active, 1, "Settled role").is_err());
+    assert!(finish("wrong-terminal-output", &active, 2, "Unverified output").is_err());
+    let flow = finish("role-flow-finish", &active, 2, "Settled role").unwrap();
+    assert_eq!(flow["settled"], true);
+    assert_eq!(flow["changed"], true);
+    assert_eq!(
+        finish("role-flow-finish", &active, 2, "Settled role").unwrap(),
+        flow
+    );
+    assert_eq!(
+        finish("repeat-role-flow-finish", &active, 2, "Settled role").unwrap()["changed"],
+        false
+    );
+    let run = client
+        .query(
+            "orchestration.run.get",
+            json!({
+                "user_id":OWNER_ID,"run_id":run_id,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(run["status"], "done");
+    assert_eq!(run["final"], "Settled role");
+    let graph = client
+        .query(
+            "orchestration.event.page",
+            json!({
+                "user_id":OWNER_ID,"run_id":run_id,"cursor":0,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let graph = graph["events"].as_array().unwrap();
+    assert_eq!(graph.len(), 6);
+    assert_eq!(graph[4]["type"], "step_complete");
+    assert_eq!(graph[5]["type"], "flow_complete");
     let replay = client
         .query(
             "event.list",

@@ -797,7 +797,11 @@ pub(crate) fn checkpoint(
             transaction,
             task_id,
             worker_claim,
-            terminal,
+            if terminal {
+                crate::worker_job::RolePublication::TerminalCheckpoint
+            } else {
+                crate::worker_job::RolePublication::Progress
+            },
         )?;
         if incoming["metadata"]["model"] != metadata["model"]
             || incoming["metadata"]["orchestrationTextRole"] != metadata["orchestrationTextRole"]
@@ -863,17 +867,17 @@ pub(crate) fn orchestration_role_metadata(
     tx: &mut AuthorityTransaction,
     task_id: &str,
     owner: u64,
-) -> io::Result<Option<Value>> {
+) -> io::Result<Option<(String, Value)>> {
     let Some(header) = read_header(database, tx, task_id)? else {
         return Ok(None);
     };
-    if header.owner_user_id != owner || header.status != "running" {
+    if header.owner_user_id != owner {
         return Ok(None);
     }
     let metadata = read_replay_projection(database, tx, task_id)?.metadata;
     Ok(metadata["orchestrationTextRole"]
         .is_object()
-        .then_some(metadata))
+        .then_some((header.status, metadata)))
 }
 
 /// Initial headless result owned by the same transaction that admits its run and job.

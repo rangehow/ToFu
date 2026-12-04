@@ -984,6 +984,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "tofu-db"
 version = "0.2.0"
 dependencies = [
@@ -1007,6 +1015,7 @@ dependencies = [
  "sha2",
  "subtle",
  "tempfile",
+ "tofu-contracts",
  "toml",
  "uuid",
  "zeroize",
@@ -1036,6 +1045,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2",
+ "tofu-contracts",
  "tofu-process-identity",
  "uuid",
  "webpki-roots",

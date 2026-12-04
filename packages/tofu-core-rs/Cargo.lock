@@ -2245,6 +2245,7 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tempfile",
+ "tofu-contracts",
  "toml 1.1.6+spec-1.1.0",
  "uuid",
  "zeroize",
@@ -2403,6 +2404,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tofu-contracts",
  "url",
 ]
 
@@ -2496,6 +2498,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2 0.10.9",
+ "tofu-contracts",
  "tofu-process-identity",
  "uuid",
  "webpki-roots",

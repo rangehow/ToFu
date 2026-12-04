@@ -1275,6 +1275,7 @@ dependencies = [
  "sha2",
  "subtle",
  "tempfile",
+ "tofu-contracts",
  "toml",
  "uuid",
  "zeroize",
@@ -1318,6 +1319,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tofu-contracts",
  "url",
 ]
 

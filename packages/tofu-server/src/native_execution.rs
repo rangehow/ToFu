@@ -568,7 +568,7 @@ impl NativeExecution {
 
 impl TaskExecutionPort for NativeExecution {
     fn supports_durable_orchestration_role(&self, owner: i64) -> bool {
-        let (Some(client), Some(path), Ok(owner)) = (
+        let (Some((client, _)), Some(path), Ok(owner)) = (
             &self.compaction_storage, &self.resident_control, u64::try_from(owner),
         ) else {
             return false;

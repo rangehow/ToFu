@@ -4,6 +4,9 @@ use super::*;
 use crate::routes::RouteStorageError;
 use sha2::{Digest, Sha256};
 use tofu_project::dispatch_continuation_delegation::cont_execution_status;
+use tofu_contracts::project_dispatch::{
+    result_revision, text_references, DependencyScope, TextDependency, TextDependencyGraph,
+};
 use tofu_project::dispatch_repo_core::{
     svc_build_view, svc_project_result, svc_validate_bound_exec,
 };
@@ -34,7 +37,7 @@ impl Error {
             Self::Unsupported | Self::Refused(RetryRefusal::RequiresSpecializedAdmission) => (
                 StatusCode::NOT_IMPLEMENTED,
                 "project_dispatch_scope_unavailable",
-                "This authority can only queue an existing single-request tool-free project consultation.",
+                "This assignment requires execution or dependency evidence outside the native consultation capability.",
             ),
             Self::Refused(RetryRefusal::Forbidden) => (StatusCode::FORBIDDEN, "forbidden", "The dispatch grant is outside this owner or tenant."),
             Self::Refused(_) => (StatusCode::CONFLICT, "project_dispatch_refused", "The project dispatch grant or its live evidence changed."),
@@ -84,6 +87,7 @@ struct Candidate {
     coordinator: Conversation,
     recipient: Conversation,
     source_turn: Value,
+    dependencies: Vec<Value>,
 }
 
 impl Candidate {
@@ -98,7 +102,7 @@ impl Candidate {
                 recipient: self.recipient.witness(context.principal.owner),
                 source_turn: &self.source_turn,
                 source_owner: context.principal.owner,
-                dependencies: &[],
+                dependencies: &self.dependencies,
                 now_seconds: context.now,
             },
         }
@@ -110,6 +114,7 @@ struct Dispatch<'a> {
     project: String,
     principal: RetryPrincipal<'a>,
     now: f64,
+    text_dependencies: bool,
 }
 
 fn object(value: Value) -> Map<String, Value> {
@@ -119,12 +124,15 @@ fn object(value: Value) -> Map<String, Value> {
     }
 }
 
-fn supported(request: &Value) -> bool {
-    request["budget"]["maxModelRequests"].as_u64() == Some(1)
+fn supported(row: &Value, text_dependencies: bool) -> bool {
+    let request = &row["request"];
+    text_references(request, row["id"].as_str().unwrap_or_default())
+        .is_some_and(|references| text_dependencies || references.is_empty())
+        && request["budget"]["maxModelRequests"].as_u64() == Some(1)
         && ["profile", "delegation", "coordinatorWake"]
             .iter()
             .all(|field| request[*field].is_null())
-        && ["dependencies", "attachments", "acceptance"]
+        && ["attachments", "acceptance"]
             .iter()
             .all(|field| {
                 request
@@ -226,7 +234,58 @@ impl Dispatch<'_> {
         Ok(())
     }
 
-    async fn candidate(&self, id: &str, record: Value) -> Result<Candidate, Error> {
+    async fn dependency_states(&self, row: &Value, binding: &Value) -> Result<Vec<Value>, Error> {
+        let Some(mut graph) = TextDependencyGraph::new(row) else {
+            return Ok(Vec::new());
+        };
+        let scope = DependencyScope {
+            owner: self.principal.owner as u64,
+            tenant: &row["grant"]["tenant"],
+            project: &self.project,
+        };
+        while let Some(id) = graph.next_assignment() {
+            let assignment = match self.document("assignments", &id).await {
+                Ok(row) => row["value"].clone(),
+                Err(Error::Missing) => continue,
+                Err(error) => return Err(error),
+            };
+            let mut node = TextDependency { assignment, ..Default::default() };
+            let prior = &node.assignment;
+            if self.require_owner(prior).is_ok() {
+                if let Some((recipient, coordinator)) = prior["request"]["recipientId"].as_str()
+                    .zip(prior["request"]["coordinatorId"].as_str())
+                {
+                    let (recipient, coordinator) =
+                        tokio::try_join!(self.conversation(recipient), self.conversation(coordinator))?;
+                    node.participants_valid = [&recipient, &coordinator].iter().all(|participant| {
+                        let meta = &participant.metadata;
+                        meta["settings"]["projectPath"] == self.project
+                            && [meta, &meta["settings"]].iter().all(|row| row["archived"] != true && row["readOnly"] != true)
+                    });
+                    node.stopped = prior["grant"]["createdAt"].as_f64().is_some_and(|created| {
+                        [recipient.stop, coordinator.stop].into_iter().flatten().any(|stop| stop >= created)
+                    });
+                    if let Some((attempt, turn)) = prior["execution"]["attemptId"].as_str()
+                        .zip(prior["execution"]["turnId"].as_str())
+                    {
+                        (node.attempt, node.turn) = tokio::try_join!(
+                            self.routes.query("turn.attempt.get", object(json!({
+                                "user_id":self.principal.owner,"attempt_id":attempt,"include_execution_config":true,
+                            }))),
+                            self.routes.query("turn.get", object(json!({
+                                "user_id":self.principal.owner,"conversation_id":recipient.id,
+                                "turn_id":turn,"include_projection":false,
+                            }))),
+                        )?;
+                    }
+                }
+            }
+            graph.add(id, node, &scope);
+        }
+        Ok(graph.states(&scope, binding))
+    }
+
+    async fn candidate(&self, id: &str, record: Value, binding: &Value) -> Result<Candidate, Error> {
         let row = &record["value"];
         self.require_owner(row)?;
         let request = &row["request"];
@@ -251,6 +310,11 @@ impl Dispatch<'_> {
         let version = record["version"]
             .as_u64()
             .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
+        let dependencies = if supported(row, self.text_dependencies) {
+            self.dependency_states(row, binding).await?
+        } else {
+            Vec::new()
+        };
         Ok(Candidate {
             id: id.into(),
             row: row.clone(),
@@ -258,6 +322,7 @@ impl Dispatch<'_> {
             coordinator,
             recipient,
             source_turn,
+            dependencies,
         })
     }
 
@@ -374,11 +439,7 @@ impl Dispatch<'_> {
         }
         svc_validate_bound_exec(&turn, &attempt, association, recipient)
             .map_err(|_| Error::Refused(RetryRefusal::InvalidRecord))?;
-        let revision = turn["modelContextRevision"].as_u64().or_else(|| {
-            turn["projectionRevision"]
-                .as_u64()?
-                .checked_sub(turn["_modelContextDisplayOffset"].as_u64().unwrap_or(0))
-        });
+        let revision = result_revision(&turn);
         let execution = json!({
             "turnId":association["turnId"],"attemptId":association["attemptId"],
             "taskId":attempt["taskId"].as_str().unwrap_or(""),
@@ -391,13 +452,13 @@ impl Dispatch<'_> {
     async fn assignment(&self, id: &str) -> Result<Value, Error> {
         let row = self.document("assignments", id).await?;
         self.require_owner(&row["value"])?;
-        if !supported(&row["value"]["request"]) {
+        if !supported(&row["value"], self.text_dependencies) {
             return Err(Error::Unsupported);
         }
-        let candidate = self.candidate(id, row).await?;
         let binding = self
             .record("project.coordination.binding.v1", &self.project)
             .await?;
+        let candidate = self.candidate(id, row, &binding).await?;
         let plan = plan_assignment_retry(
             self.principal,
             &self.project,
@@ -407,6 +468,9 @@ impl Dispatch<'_> {
         let (status, row) = self.apply(&candidate.row, plan).await?;
         let mut result = self.assignment_view(&row).await?;
         result["dispatch"] = json!(status);
+        if !candidate.dependencies.is_empty() {
+            result["dependencyStates"] = json!(candidate.dependencies);
+        }
         Ok(result)
     }
 
@@ -419,15 +483,15 @@ impl Dispatch<'_> {
                 (1..=tofu_project::dispatch_retry::MAX_BATCH_ASSIGNMENTS).contains(&members.len())
             })
             .ok_or(Error::Refused(RetryRefusal::ManifestChanged))?;
+        let binding = self
+            .record("project.coordination.binding.v1", &self.project)
+            .await?;
         let mut candidates = Vec::with_capacity(members.len());
         for member in members {
             let id = identity(member).map_err(|_| Error::Refused(RetryRefusal::ManifestChanged))?;
             let row = self.document("assignments", id).await?;
-            candidates.push(self.candidate(id, row).await?);
+            candidates.push(self.candidate(id, row, &binding).await?);
         }
-        let binding = self
-            .record("project.coordination.binding.v1", &self.project)
-            .await?;
         let witnesses = candidates
             .iter()
             .map(|row| row.witness(self, &binding))
@@ -436,14 +500,14 @@ impl Dispatch<'_> {
             .map_err(Error::Refused)?;
         if candidates
             .iter()
-            .all(|child| !supported(&child.row["request"]))
+            .all(|child| !supported(&child.row, self.text_dependencies))
         {
             return Err(Error::Unsupported);
         }
         let mut assignments = Vec::with_capacity(members.len());
         let mut dispatches = Vec::with_capacity(members.len());
         for (child, plan) in candidates.iter().zip(plans) {
-            let outcome = if supported(&child.row["request"]) {
+            let outcome = if supported(&child.row, self.text_dependencies) {
                 match plan {
                     Ok(plan) => self.apply(&child.row, plan).await,
                     Err(refusal) => Err(Error::Refused(refusal)),
@@ -459,7 +523,10 @@ impl Dispatch<'_> {
                 }
             };
             match self.assignment_view(&row).await {
-                Ok(view) => {
+                Ok(mut view) => {
+                    if !child.dependencies.is_empty() {
+                        view["dependencyStates"] = json!(child.dependencies);
+                    }
                     assignments.push(view);
                     dispatches
                         .push(json!({"assignmentId":child.id,"status":status,"reason":reason}));
@@ -515,6 +582,7 @@ pub(super) async fn dispatch(
                 chat_scope: auth.has_scope("chat"),
             },
             now: now_seconds(),
+            text_dependencies: capability["projectConsultationTextDependencies"] == 1,
         };
         if batch {
             context.batch(id).await

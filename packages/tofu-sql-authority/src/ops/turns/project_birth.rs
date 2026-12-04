@@ -2,6 +2,7 @@
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::project_dispatch::{dependency_states_permit, DependencyScope, TextDependency, TextDependencyGraph};
 
 use super::core::{now_ms, turn_identity};
 use crate::codec::load;
@@ -21,6 +22,58 @@ const STOP_RECORDS: [&str; 2] = ["project.dispatch.stop.v1", "conversation.pendi
 fn record(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
     session.lock_key("record", &format!("{namespace}:{key}"));
     record_get(session, namespace, key)
+}
+
+fn check_dependencies(
+    session: &Session<'_>,
+    owner: i64,
+    row: &Value,
+    project_key: &str,
+    born: bool,
+) -> OpResult<()> {
+    let request = &row["request"];
+    let Some(project) = request["projectPath"].as_str() else {
+        return fail("database_conflict", "Missing project consultation dependency identity");
+    };
+    let Some(mut graph) = TextDependencyGraph::new(row) else {
+        return fail("database_conflict", "Invalid project consultation prerequisites");
+    };
+    if request["dependencies"].is_null() || request["dependencies"].as_array().is_some_and(Vec::is_empty) {
+        return Ok(());
+    }
+    let binding = record(session, BINDINGS, project_key)?;
+    let scope = DependencyScope { owner: owner as u64, tenant: &row["grant"]["tenant"], project };
+    while let Some(id) = graph.next_assignment() {
+        let row = record(session, DOCUMENTS, &format!("{project_key}:assignments:{id}"))?;
+        let mut node = TextDependency { assignment: row["value"].clone(), ..Default::default() };
+        let assignment = &node.assignment;
+        if let (Some(recipient), Some(coordinator), Some(created)) = (
+            assignment["request"]["recipientId"].as_str(), assignment["request"]["coordinatorId"].as_str(),
+            assignment["grant"]["createdAt"].as_f64().filter(|date| *date >= 0.0),
+        ) {
+            (node.participants_valid, node.stopped) =
+                participant_evidence(session, owner, project, [coordinator, recipient], created)?;
+            if !born && node.participants_valid && !node.stopped {
+                if let (Some(attempt_id), Some(turn_id)) = (
+                    assignment["execution"]["attemptId"].as_str(), assignment["execution"]["turnId"].as_str(),
+                ) {
+                    let attempt = json!({
+                        "user_id":owner,"attempt_id":attempt_id,"include_execution_config":true,
+                    });
+                    node.attempt = super::read::attempt_get(session, attempt.as_object().unwrap())?;
+                    let turn = json!({
+                        "user_id":owner,"conv_id":recipient,"turn_id":turn_id,"include_projection":false,
+                    });
+                    node.turn = super::read::turn_get(session, turn.as_object().unwrap())?;
+                }
+            }
+        }
+        graph.add(id, node, &scope);
+    }
+    if !dependency_states_permit(&graph.states(&scope, &binding["value"]), born) {
+        return fail("database_conflict", "Project consultation prerequisite is no longer ready");
+    }
+    Ok(())
 }
 
 pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -126,13 +179,14 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         || source["conversationId"] != coordinator
         || !source.as_object().is_some_and(|source| source.len() == 3)
         || ["profile", "delegation", "coordinatorWake"].iter().any(|field| !frozen[*field].is_null())
-        || ["dependencies", "attachments", "acceptance"]
+        || ["attachments", "acceptance"]
             .iter()
             .any(|field| frozen.get(*field).is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty)))
     {
         return fail("database_conflict", "Project grant does not admit a new tool-free consultation");
     }
     validate_live(session, owner, recipient.as_str(), project, coordinator, grant, source, created, &project_key)?;
+    check_dependencies(session, owner, &row, &project_key, false)?;
     let pair = json!({
         "user_id":owner,"conversation_id":recipient,"command_id":command,
         "expected_conversation_revision":conversation_revision,"input_actor":"virtual_user",
@@ -195,33 +249,7 @@ fn validate_live(
     {
         return fail("database_conflict", "Project coordination binding changed");
     }
-    let mut participants = [coordinator, recipient];
-    participants.sort_unstable();
-    for participant in participants {
-        let Some(conversation) = session.fetch_one_for_update(
-            "SELECT settings_json FROM storage_conversations WHERE id=? AND user_id=?",
-            &params![participant, owner],
-        )?
-        else {
-            return fail("database_conflict", "Project participant conversation disappeared");
-        };
-        let settings = load(conversation.get("settings_json"))?;
-        if settings["projectPath"] != project || settings["archived"] == true || settings["readOnly"] == true {
-            return fail("database_conflict", "Project participant conversation changed");
-        }
-        let key = format!("{owner}:{:x}", Sha256::digest(participant.as_bytes()));
-        for namespace in STOP_RECORDS {
-            let stop = record(session, namespace, &key)?;
-            let stop = &stop["value"];
-            if !stop.is_null()
-                && (stop["owner"] != owner
-                    || stop["conversationId"] != participant
-                    || stop["occurredAt"].as_f64().is_none_or(|time| time >= created || time < 0.0))
-            {
-                return fail("database_conflict", "Project participant stopped after grant");
-            }
-        }
-    }
+    validate_participants(session, owner, project, [coordinator, recipient], created)?;
     let (Some(source_id), Some(source_rev)) = (
         source["turnId"].as_str().filter(|id| !id.is_empty()),
         source["projectionRevision"].as_i64().filter(|rev| *rev > 0),
@@ -238,6 +266,57 @@ fn validate_live(
         return fail("database_conflict", "Project human source Turn changed");
     }
     Ok(())
+}
+
+fn validate_participants(
+    session: &Session<'_>,
+    owner: i64,
+    project: &str,
+    participants: [&str; 2],
+    created: f64,
+) -> OpResult<()> {
+    match participant_evidence(session, owner, project, participants, created)? {
+        (_, true) => fail("database_conflict", "Project participant stopped after grant"),
+        (false, false) => fail("database_conflict", "Project participant conversation changed"),
+        (true, false) => Ok(()),
+    }
+}
+
+fn participant_evidence(
+    session: &Session<'_>,
+    owner: i64,
+    project: &str,
+    mut participants: [&str; 2],
+    created: f64,
+) -> OpResult<(bool, bool)> {
+    participants.sort_unstable();
+    let mut valid = true;
+    let mut stopped = false;
+    for participant in participants {
+        let conversation = session.fetch_one_for_update(
+            "SELECT settings_json FROM storage_conversations WHERE id=? AND user_id=?",
+            &params![participant, owner],
+        )?;
+        if let Some(conversation) = conversation {
+            let settings = load(conversation.get("settings_json"))?;
+            valid &= settings["projectPath"] == project && settings["archived"] != true && settings["readOnly"] != true;
+        } else {
+            valid = false;
+        }
+        let key = format!("{owner}:{:x}", Sha256::digest(participant.as_bytes()));
+        for namespace in STOP_RECORDS {
+            let stop = record(session, namespace, &key)?;
+            let stop = &stop["value"];
+            if !stop.is_null()
+                && (stop["owner"] != owner
+                    || stop["conversationId"] != participant
+                    || stop["occurredAt"].as_f64().is_none_or(|time| time >= created || time < 0.0))
+            {
+                stopped = true;
+            }
+        }
+    }
+    Ok((valid, stopped))
 }
 
 fn request_fingerprint(request: &Value) -> String {
@@ -298,6 +377,7 @@ fn associated_grant(
     let Some(version) = assignment["version"].as_i64() else {
         return fail("database_integrity", "Project consultation version is unavailable");
     };
+    check_dependencies(session, owner, row, &project_key, true)?;
     Ok(AssociatedGrant { key, project_key, version, row: row.clone() })
 }
 

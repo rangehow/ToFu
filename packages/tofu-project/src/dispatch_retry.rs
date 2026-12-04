@@ -127,9 +127,12 @@ impl AdmissionDraft {
     pub fn consultation_birth_payload(&self) -> Option<Value> {
         let request = &self.assignment["request"];
         if ["profile", "delegation", "coordinatorWake"].iter().any(|field| !request[*field].is_null())
-            || ["dependencies", "attachments", "acceptance"].iter().any(|field| {
+            || ["attachments", "acceptance"].iter().any(|field| {
                 request.get(*field).is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
             })
+            || tofu_contracts::project_dispatch::text_references(
+                request, self.assignment["id"].as_str()?,
+            ).is_none()
         {
             return None;
         }
@@ -343,6 +346,7 @@ pub fn plan_assignment_retry(
             .ok_or(RetryRefusal::InvalidRecord)?
             .as_slice(),
     };
+    let born = row.get("execution").is_some_and(|execution| !execution.is_null());
     let mut prerequisites = HashSet::new();
     let mut ready = true;
     for reference in dependencies {
@@ -364,6 +368,16 @@ pub fn plan_assignment_retry(
             .dependencies
             .iter()
             .filter(|state| state.get("reference") == Some(reference));
+        if born {
+            for state in states {
+                match state["reason"].as_str() {
+                    Some("revoked") => return Err(RetryRefusal::Revoked),
+                    Some("stopped") => return Err(RetryRefusal::Stopped),
+                    _ => {}
+                }
+            }
+            continue;
+        }
         let matching = states.next().filter(|state| state["status"] == "ready");
         ready &= matching.is_some() && states.next().is_none();
     }

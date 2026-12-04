@@ -368,6 +368,7 @@ impl SessionTransport for SqlSession {
                                 schema.insert("projectConsultationOwnerOnly".into(), Value::Bool(true));
                             } else {
                                 schema.remove("projectConsultationDispatch");
+                                schema.remove("projectConsultationTextDependencies");
                             }
                         }
                     }

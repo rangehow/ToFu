@@ -98,7 +98,12 @@ fn schema_version(session: &Session<'_>, _payload: &Payload) -> OpResult<Value> 
         },
         None => 0,
     };
-    Ok(json!({"version": version, "projectConsultationDispatch": u8::from(version > 0)}))
+    let consultations = u8::from(version > 0);
+    Ok(json!({
+        "version": version,
+        "projectConsultationDispatch": consultations,
+        "projectConsultationTextDependencies": consultations
+    }))
 }
 
 /// `_tofusql_query`: served only by the Tofu-DB engine.

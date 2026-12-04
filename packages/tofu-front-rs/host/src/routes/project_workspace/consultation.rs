@@ -451,10 +451,8 @@ impl Dispatch<'_> {
     }
 
     async fn review(&self, id: &str, input: &Map<String, Value>) -> Result<Value, Error> {
-        let positive = |field| input[field].as_i64().filter(|revision| *revision > 0)
-            .ok_or(Error::InvalidInput);
-        let expected_revision = positive("expectedRevision")?;
-        let result_revision = positive("resultRevision")?;
+        let expected_revision = positive_revision(&input["expectedRevision"])?;
+        let result_revision = positive_revision(&input["resultRevision"])?;
         let decision = input["decision"].as_str()
             .filter(|decision| matches!(*decision, "accept" | "reject" | "rework"))
             .ok_or(Error::InvalidInput)?;
@@ -485,26 +483,74 @@ impl Dispatch<'_> {
         let updated = repo_record_review_apply(row, decision, note, result_revision, expected_revision)
             .map_err(|_| Error::Refused(RetryRefusal::InvalidRecord))?;
         if &updated != row {
-            let version = envelope["version"].as_u64()
-                .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
-            let payload = json!({
-                "user_id":self.principal.owner,"project_path":self.project,
-                "turn_witnesses":[{
-                    "conversation_id":turn["conversationId"],"turn_id":turn["turnId"],
-                    "attempt_id":turn["currentAttemptId"],"projection_revision":turn["projectionRevision"],
-                    "status":turn["status"],
-                }],
-                "changes":[{"collection":"assignments","id":id,"expected_version":version,"value":updated}],
+            let witness = json!({
+                "conversation_id":turn["conversationId"],"turn_id":turn["turnId"],
+                "attempt_id":turn["currentAttemptId"],"projection_revision":turn["projectionRevision"],
+                "status":turn["status"],
             });
-            let digest = Sha256::digest(payload.to_string().as_bytes());
-            let receipt = self.routes.command(
-                "project.dispatch.commit", object(payload), Some(format!("project-review:{digest:x}")),
-            ).await?;
-            if receipt["version"].as_u64() != version.checked_add(1) {
-                return Err(Error::Refused(RetryRefusal::InvalidRecord));
-            }
+            self.commit_assignment(id, &envelope, &updated, &[witness]).await?;
         }
         Ok(assignment_view(&updated, &execution))
+    }
+
+    async fn commit_assignment(&self, id: &str, envelope: &Value, updated: &Value, witnesses: &[Value]) -> Result<(), Error> {
+        let version = envelope["version"].as_u64()
+            .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
+        let payload = json!({
+            "user_id":self.principal.owner,"project_path":self.project,"turn_witnesses":witnesses,
+            "changes":[{"collection":"assignments","id":id,"expected_version":version,"value":updated}],
+        });
+        let digest = Sha256::digest(payload.to_string().as_bytes());
+        let receipt = self.routes.command(
+            "project.dispatch.commit", object(payload), Some(format!("project-assignment-update:{digest:x}")),
+        ).await?;
+        if receipt["version"].as_u64() != version.checked_add(1) {
+            return Err(Error::Refused(RetryRefusal::InvalidRecord));
+        }
+        Ok(())
+    }
+
+    async fn revoke(&self, id: &str, expected_revision: i64) -> Result<Value, Error> {
+        let envelope = self.document("assignments", id).await?;
+        let mut row = envelope["value"].clone();
+        self.require_owner(&row)?;
+        if !supported(&row, true) {
+            return Err(Error::Unsupported);
+        }
+        let execution = self.execution(&row, true).await?;
+        if !row["execution"].is_null() && !execution.as_ref().is_some_and(|(attempt, _)| {
+            attempt["config"]["_projectConsultationV1"].is_string()
+        }) {
+            return Err(Error::Unsupported);
+        }
+        let next_revision = expected_revision.checked_add(1).ok_or(Error::InvalidInput)?;
+        let grant = &row["grant"];
+        match (grant["revision"].as_i64(), grant["revoked"].as_bool()) {
+            (Some(revision), Some(true)) if revision == next_revision => {}
+            (Some(revision), Some(false)) if revision == expected_revision => {
+                row["grant"]["revision"] = json!(next_revision);
+                row["grant"]["revoked"] = json!(true);
+                self.commit_assignment(id, &envelope, &row, &[]).await?;
+            }
+            _ => return Err(Error::Refused(RetryRefusal::InvalidRecord)),
+        }
+        if let Some((attempt, turn)) = self.execution(&row, true).await? {
+            let task_id = format!("conversation-attempt:{}", attempt["attemptId"].as_str().ok_or(Error::Refused(RetryRefusal::InvalidRecord))?);
+            if attempt["taskId"] == task_id && matches!(attempt["status"].as_str(), Some("pending" | "running")) {
+                let now = now_millis();
+                let cancellation = self.routes.command("worker_job.request_cancel", object(json!({
+                    "task_id":task_id,"user_id":self.principal.owner,"now_ms":now,
+                    "reason":"project_assignment_revoked",
+                })), Some(format!("project-assignment-revoke:{id}:{next_revision}:{now}"))).await;
+                if let Err(error) = cancellation {
+                    if error.http_status() != StatusCode::NOT_FOUND {
+                        return Err(error.into());
+                    }
+                }
+            }
+            return Ok(assignment_view(&row, &execution_view(&attempt, &turn)));
+        }
+        Ok(assignment_view(&row, &Value::Null))
     }
 
     async fn assignment(&self, id: &str) -> Result<Value, Error> {
@@ -636,6 +682,10 @@ fn context<'a>(
     })
 }
 
+fn positive_revision(value: &Value) -> Result<i64, Error> {
+    value.as_i64().filter(|revision| *revision > 0).ok_or(Error::InvalidInput)
+}
+
 pub(super) async fn review(
     routes: &NativeRoutes,
     method: &Method,
@@ -647,6 +697,25 @@ pub(super) async fn review(
     let result = async {
         let id = identity(&input["assignmentId"])?;
         context(routes, auth, input)?.review(id, input).await
+    }.await;
+    match result {
+        Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
+        Err(error) => error.problem(method, path, request_id),
+    }
+}
+
+pub(super) async fn revoke(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    auth: &AuthContext,
+    input: &Map<String, Value>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let result = async {
+        let id = identity(&input["assignmentId"])?;
+        let expected = positive_revision(&input["expectedRevision"])?;
+        context(routes, auth, input)?.revoke(id, expected).await
     }.await;
     match result {
         Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),

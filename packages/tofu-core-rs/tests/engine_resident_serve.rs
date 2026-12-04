@@ -4862,14 +4862,25 @@ fn exercise_fenced_project_consultation(
     let queued = birth("queued-before-withdrawal", "birth-queued-before-withdrawal").unwrap();
     let queued_attempt = &queued["projectExecution"]["attemptId"];
     enqueue("queued-before-withdrawal", queued_attempt, "enqueue-before-withdrawal").unwrap();
-    let current = read_assignment(&client, "consult");
-    let mut withdrawn = current["value"].clone();
-    withdrawn["grant"]["revoked"] = json!(true);
-    client.command("project.dispatch.commit", json!({
-        "user_id":OWNER_ID,"project_path":project,"changes":[{
-            "collection":"assignments","id":"consult","expected_version":current["version"],"value":withdrawn
-        }]
-    }).as_object(), Some("withdraw-review-prerequisite"), None).unwrap();
+    if let Some(http) = &http {
+        let endpoint = "/api/v4/project/coordination/assignments/revoke";
+        let request = json!({"projectPath":project,"assignmentId":"consult","expectedRevision":2});
+        http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(request.clone()), 200);
+        let revoked = read_assignment(&client, "consult");
+        assert_eq!(revoked["value"]["grant"]["revoked"], true);
+        assert_eq!(revoked["value"]["grant"]["revision"], 3);
+        http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(request), 200);
+        assert_eq!(revoked["version"], read_assignment(&client, "consult")["version"]);
+    } else {
+        let current = read_assignment(&client, "consult");
+        let mut withdrawn = current["value"].clone();
+        withdrawn["grant"]["revoked"] = json!(true);
+        client.command("project.dispatch.commit", json!({
+            "user_id":OWNER_ID,"project_path":project,"changes":[{
+                "collection":"assignments","id":"consult","expected_version":current["version"],"value":withdrawn
+            }]
+        }).as_object(), Some("withdraw-review-prerequisite"), None).unwrap();
+    }
     assert!(enqueue("after-withdrawal", &to_queue["projectExecution"]["attemptId"], "enqueue-after-withdrawal").is_err());
     let child = ResidentChild::spawn(
         storage_cfg, &root.join("data"), &root.join("control.json"), provider_override,

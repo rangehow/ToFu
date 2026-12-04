@@ -21,6 +21,7 @@ use crate::service::Environment;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub const MANIFEST_TTL_SECONDS: f64 = 300.0;
 pub const MANIFEST_SCHEMA: &str = "tofu.node-manifest/v1";
 pub const MANIFEST_DELTA_SCHEMA: &str = "tofu.node-manifest-delta/v1";
 

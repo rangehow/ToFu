@@ -1338,7 +1338,7 @@ pub(crate) fn settle_current_execution(
             || document
                 .get("last_execution_task_id")
                 .and_then(Value::as_str)
-                != Some(execution_id.as_str())
+                != Some(execution_id)
             || execution_key(transaction, &document)? != Some(key)
         {
             return Err(invalid_data("scheduler execution index witness differs"));

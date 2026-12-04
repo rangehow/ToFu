@@ -2,9 +2,106 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
+use std::path::Path;
 
+use crate::codex_native::{
+    codex_read_file_login, codex_shared_validate_reference, read_private_file,
+    validate_codex_account_snapshot, validate_native_codex_source,
+};
 use crate::error::OAuthError;
 use crate::json_util::{safe_expiry_f64, sha256_hex};
+use crate::jwt::{account_fingerprint, decode_jwt_exp};
+
+pub struct LocalCodexFiles<'a> {
+    pub codex_home: Option<&'a str>,
+    pub home_dir: &'a str,
+    pub expected_uid: Option<u32>,
+}
+
+/// Read an active legacy Codex login from the existing token store.
+/// A shared reference is only readable with a permitted local CLI location.
+pub fn read_legacy_codex_login(
+    config: &Path,
+    owner: i64,
+    tenant: &str,
+    personal_owner: Option<i64>,
+    now: f64,
+    local_files: Option<LocalCodexFiles<'_>>,
+) -> Option<Value> {
+    let directory = config.join("oauth");
+    if !std::fs::symlink_metadata(&directory).ok()?.is_dir() {
+        return None;
+    }
+    let file = directory.join("codex.json");
+    let read = || -> Option<Value> {
+        serde_json::from_slice(&read_private_file(&file, None, cfg!(windows)).ok()?).ok()
+    };
+    let stored = read()?;
+    if let Some(reference) = stored
+        .get("codex_shared_reference")
+        .filter(|value| !value.is_null())
+    {
+        let files = local_files?;
+        if personal_owner != Some(owner) {
+            return None;
+        }
+        let marker = directory.join("codex.json.shared-disabled");
+        let shared_enabled = || {
+            std::fs::symlink_metadata(&marker)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        };
+        if !shared_enabled() {
+            return None;
+        }
+        let checked = codex_shared_validate_reference(reference, personal_owner);
+        if checked["ok"] != true || checked["kind"] != "local" {
+            return None;
+        }
+        let source = validate_native_codex_source(Some(&stored), owner, tenant, None, true).ok()?;
+        let snapshot = codex_read_file_login(
+            source["account"].as_str()?,
+            files.codex_home,
+            files.home_dir,
+            None,
+            false,
+            files.expected_uid,
+            cfg!(windows),
+            now,
+        );
+        if snapshot["shared_login_issue"] != ""
+            || read()?.get("codex_shared_reference") != Some(reference)
+            || !shared_enabled()
+        {
+            return None;
+        }
+        return bound_snapshot(&snapshot, &source);
+    }
+    if matches!(
+        stored["credential_source"].as_str(),
+        Some("local_codex" | "desktop_codex")
+    ) {
+        return None;
+    }
+    let source =
+        validate_native_codex_source(Some(&stored), owner, tenant, personal_owner, false).ok()?;
+    let token = bound_snapshot(&stored, &source)?;
+    let jwt_expiry = decode_jwt_exp(token["access_token"].as_str()?);
+    let stored_expiry = safe_expiry_f64(stored.get("expire").or_else(|| stored.get("expires_at")));
+    let expires_at = match (stored_expiry > 0.0, jwt_expiry) {
+        (true, Some(jwt)) => stored_expiry.min(jwt),
+        (true, None) => stored_expiry,
+        (false, Some(jwt)) => jwt,
+        (false, None) => return None,
+    };
+    (expires_at > now).then_some(token)
+}
+
+fn bound_snapshot(stored: &Value, source: &Value) -> Option<Value> {
+    let subject = account_fingerprint(source["account"].as_str()?);
+    let mut token = validate_codex_account_snapshot(stored.as_object(), &subject).ok()?;
+    token["source_binding"] = source["identity"].clone();
+    Some(token)
+}
 
 /// Validate an OAuth provider name for token-store path construction.
 pub fn token_store_validate_provider(provider: Option<&str>) -> Result<String, OAuthError> {

@@ -1,0 +1,113 @@
+//! Evidence for settling one durable human effect on its original Run.
+
+use crate::orchestration_control_recovery::{original_control_history, ControlSourceHistory};
+use serde::Deserialize;
+use serde_json::Value;
+
+pub const FIELD: &str = "native_human_gate_decision";
+
+/// A run that has entered exactly one human effect and no other effects.
+pub fn pause(events: &[Value]) -> Option<&Value> {
+    let [start, ready, flow, entered, request] = events else {
+        return None;
+    };
+    if !matches!(
+        original_control_history(&events[..3]),
+        Some(ControlSourceHistory::Ready)
+    ) || start["type"] != "execution_journal_start"
+        || ready["type"] != "execution_journal_ready"
+        || flow["type"] != "flow_start"
+        || entered["type"] != "execution_effect_started"
+        || entered["kind"] != "human"
+        || entered.get("invocation_id").is_some()
+        || entered.get("invocation_completion").is_some()
+        || request["type"] != "human_request"
+        || !matches!(request["mode"].as_str(), Some("approve" | "input"))
+        || !entered["key"].as_str().is_some_and(|key| !key.is_empty())
+        || !entered["input_hash"]
+            .as_str()
+            .is_some_and(|hash| !hash.is_empty())
+        || entered["key"] != request["continuation"]["key"]
+        || entered["input_hash"] != request["continuation"]["input_hash"]
+    {
+        return None;
+    }
+    Some(request)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanGateDecision {
+    pub source_created_at: u64,
+    pub source_cursor: u64,
+    pub request_id: String,
+    pub mode: String,
+    pub answer: Value,
+    pub events: [Value; 3],
+}
+
+impl HumanGateDecision {
+    pub fn final_text(&self) -> Option<&str> {
+        self.events[0]["result"]["context"].as_str()
+    }
+
+    pub fn terminal_status(&self, page: &Value, now_seconds: f64) -> Option<&'static str> {
+        if page["caught_up"] != true
+            || page["cursor_reset"] != false
+            || page["next_cursor"].as_u64() != Some(self.source_cursor)
+        {
+            return None;
+        }
+        let request = pause(page["events"].as_array()?)?;
+        if request["request_id"] != self.request_id || request["mode"] != self.mode {
+            return None;
+        }
+        let deadline = request["continuation"]["expires_at"].as_f64()?;
+        let resolution = match self.mode.as_str() {
+            "approve" if deadline > 0.0 && self.answer.is_boolean() => {
+                if now_seconds >= deadline {
+                    "cancelled"
+                } else if self.answer == true {
+                    "approved"
+                } else {
+                    "rejected"
+                }
+            }
+            "input"
+                if deadline == 0.0
+                    && self
+                        .answer
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty()) =>
+            {
+                "answered"
+            }
+            _ => return None,
+        };
+        let aborted = matches!(resolution, "cancelled" | "rejected");
+        let terminal = if aborted { "aborted" } else { "done" };
+        let [claim, resolved, complete] = &self.events;
+        if claim["type"] != "execution_effect_completed"
+            || claim["kind"] != "human"
+            || claim["key"] != request["continuation"]["key"]
+            || claim["input_hash"] != request["continuation"]["input_hash"]
+            || claim["decision_request_id"] != self.request_id
+            || claim["decision_answer"] != self.answer
+            || claim["result"]["aborted"] != aborted
+            || claim["continuation_claim"]
+                .as_str()
+                .is_none_or(str::is_empty)
+            || resolved["type"] != "human_resolved"
+            || resolved["request_id"] != self.request_id
+            || resolved["node_id"] != request["node_id"]
+            || resolved["mode"] != self.mode
+            || resolved["resolution"] != resolution
+            || complete["type"] != "flow_complete"
+            || complete["lifecycle_status"] != terminal
+            || complete["ok"].as_bool() != Some(!aborted)
+        {
+            return None;
+        }
+        self.final_text().map(|_| terminal)
+    }
+}

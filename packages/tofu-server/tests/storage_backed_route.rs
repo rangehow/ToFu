@@ -55,6 +55,10 @@ mod knowledge_batch_upload;
 mod knowledge_library_delete;
 #[path = "support/knowledge_asset.rs"]
 mod knowledge_asset;
+#[path = "support/daily_report_activity.rs"]
+mod daily_report_activity;
+#[path = "support/conversation_search.rs"]
+mod conversation_search;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,
@@ -208,6 +212,51 @@ impl Drop for RunningServer {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[cfg(target_os = "linux")]
+fn start_native_authority(root: &Path, enable_search_projection: bool) -> RunningServer {
+    let binary = PathBuf::from(
+        std::env::var_os("TOFUDB_CERTIFICATION_BIN")
+            .expect("absolute path to a standalone tofu-db built with its default features"),
+    );
+    assert!(binary.is_absolute() && binary.is_file());
+    let data = root.join("authority");
+    drop(AuthorityDatabase::initialize(&data).unwrap());
+    let mut command = Command::new(binary);
+    command
+        .args(["serve", "--data-dir"])
+        .arg(data)
+        .args(["--owner-id", "1", "--tenant-id", "1"])
+        .env("TOFU_STORAGE_TOKEN", TOKEN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    if enable_search_projection {
+        command.arg("--search-projection-dir").arg(root.join("search-projection"));
+    }
+    let mut child = command.spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (send, received) = mpsc::channel();
+    thread::spawn(move || {
+        let mut readiness = String::new();
+        let _ = BufReader::new(stdout).read_line(&mut readiness);
+        let _ = send.send(serde_json::from_str::<Value>(&readiness));
+    });
+    let mut authority = RunningServer {
+        child,
+        address: "127.0.0.1:0".parse().unwrap(),
+        data_dir: root.to_path_buf(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    };
+    let readiness = received
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap()
+        .unwrap();
+    assert_eq!(readiness["type"], "storage.ready", "{readiness}");
+    authority
+        .address
+        .set_port(readiness["port"].as_u64().unwrap().try_into().unwrap());
+    authority
 }
 
 fn binary() -> &'static str {

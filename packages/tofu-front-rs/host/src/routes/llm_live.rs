@@ -508,6 +508,30 @@ fn translate_sse_line_to_openai_chunk(
     Some((delta_text, format!("data: {data_str}\n\n")))
 }
 
+/// Run one JSON completion through the shared provider request and response codecs.
+pub(super) async fn auxiliary_chat_text(
+    target: &ResolvedProviderTarget,
+    endpoint: &str,
+    messages: &[Value],
+    max_tokens: u64,
+) -> Result<String, StatusCode> {
+    let (_, headers, body) = build_upstream_chat_request(
+        target, messages, None, false, Some(0.0), Some(max_tokens), None,
+    );
+    let response = request_bytes("POST", endpoint, &headers, Some(body), DEFAULT_LLM_TIMEOUT_SECS,
+        false, MAX_UPSTREAM_JSON_BYTES).await.map_err(|error| {
+            if error.timed_out { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY }
+        })?;
+    match response.status {
+        200..=299 => {}
+        402 => return Err(StatusCode::PAYMENT_REQUIRED),
+        429 => return Err(StatusCode::TOO_MANY_REQUESTS),
+        _ => return Err(StatusCode::BAD_GATEWAY),
+    }
+    let body: Value = serde_json::from_slice(&response.body).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    Ok(extract_completion_parts(&target.protocol, &body, &target.model_id).0)
+}
+
 async fn handle_chat_completions(
     routes: &NativeRoutes,
     method: &Method,

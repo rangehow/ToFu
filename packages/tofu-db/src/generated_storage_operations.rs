@@ -4,7 +4,7 @@ pub const STORAGE_SCHEMA_VERSION: u32 = 71;
 pub const STORAGE_REGISTRY_VERSION: u32 = 60;
 pub const STORAGE_OPERATION_COUNT: usize = 392;
 pub const STORAGE_OPERATIONS_SHA256: &str =
-    "c26f0119e2b152b6181455c1885f3f051c5fb5725807cefb5f50a575b5cd6c29";
+    "b57fb44afcce374629092de1f7664ed07c13a58e0050b3ecf64ee9390f154c1a";
 
 pub const EVENT_READ_GUARD_CONTRACT: &str = "event-read-guard/v1";
 pub const EVENT_READ_GUARD_SCOPED_CONTRACT: &str = "event-read-guard/v2";
@@ -2826,7 +2826,7 @@ pub static STORAGE_OPERATIONS: &[StorageOperationMetadata] = &[
         domain: "core",
         kind: StorageOperationKind::Command,
         receipt_required: false,
-        receipt_when_true: None,
+        receipt_when_true: Some("_nativeRoleCheckpoint"),
         transaction_timeout_millis: None,
         owner_scope: StorageOwnerScope::HandlerEnforced,
     },

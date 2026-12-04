@@ -241,3 +241,187 @@ fn verify_removal(root: PathBuf, connection: Value, foreign_connection: Value) {
         assert_eq!(downloaded.split_once("\r\n\r\n").unwrap().1, text);
     }
 }
+
+#[test]
+fn media_delete_fences_scope_changes_through_sqlite() {
+    let root = scratch("media-delete-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    verify_media_delete_scopes(
+        root,
+        json!({
+            "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+        }),
+        &sidecar.authority,
+    );
+}
+
+#[test]
+fn media_delete_fences_scope_changes_through_tofu_db() {
+    let root = scratch("media-delete-tofudb");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    verify_media_delete_scopes(
+        root,
+        json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1}),
+        &authority,
+    );
+}
+
+fn verify_media_delete_scopes(root: PathBuf, connection: Value, authority: &FakeAuthority) {
+    let server = start_server_at_connection(root, connection, |_, _| {});
+    let composer = |text: &str| {
+        json_response(
+            &multipart(&server, COMPOSER, &[("file", "note.txt", text.as_bytes())]),
+            200,
+        )["data"]["attachment"]
+            .clone()
+    };
+    let publish = |text: &str| {
+        json_response(
+            &multipart(&server, LIBRARY, &[("files", "note.txt", text.as_bytes())]),
+            200,
+        )["data"]["indexed"][0]
+            .clone()
+    };
+    let share = |conv: &str, text: &str| {
+        let doc = composer(text);
+        let id = doc["attachmentId"].as_str().unwrap();
+        let submit = request_with_body(
+            server.address, "POST", &format!("/api/v4/conversations/{conv}/turns"), None,
+            &json!({
+                "commandId":conv,"message":{"text":"","attachments":[{"kind":"document","attachmentId":id}]},
+                "conversation":{"allowCreate":true},"config":{"model":"gpt-4.1"},
+            }).to_string());
+        json_response(&submit, 200);
+        assert_eq!(publish(text)["scope"], "shared");
+        doc
+    };
+    let block_delete = |path: &str, operation: &'static str, concurrent: &dyn Fn()| {
+        let (arrived, reached) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
+            operation,
+            kind: None,
+            disconnect: false,
+            arrived,
+            release: released,
+        });
+        thread::scope(|scope| {
+            let address = server.address;
+            let pending = scope.spawn(move || request(address, "DELETE", path));
+            assert!(reached
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .is_some());
+            concurrent();
+            release.send(()).unwrap();
+            pending.join().unwrap()
+        })
+    };
+
+    let text = "Publishing during explicit draft removal keeps the library source.";
+    let draft = composer(text);
+    let id = draft["attachmentId"].as_str().unwrap();
+    let stale_draft = block_delete(
+        &format!("{COMPOSER}/{id}"),
+        "knowledge.document.delete",
+        &|| {
+            let library = publish(text);
+            assert_eq!(library["id"], id);
+            assert_eq!(library["scope"], "library");
+        },
+    );
+
+    let shared = share(
+        "shared-before-media-delete",
+        "The shared file loses library membership first.",
+    );
+    let shared_id = shared["attachmentId"].as_str().unwrap();
+    let stale_shared = block_delete(
+        &format!("{COMPOSER}/{shared_id}"),
+        "knowledge.document.patch",
+        &|| {
+            json_response(
+                &request(server.address, "DELETE", &format!("{LIBRARY}/{shared_id}")),
+                200,
+            );
+        },
+    );
+
+    let text = "Publishing during composer cancellation keeps the library source.";
+    let draft = composer(text);
+    let cancel_id = draft["attachmentId"].as_str().unwrap();
+    let stale_cancel = block_delete(
+        &format!("{COMPOSER}/{cancel_id}?draft=1"),
+        "knowledge.document.delete",
+        &|| {
+            assert_eq!(publish(text)["id"], cancel_id);
+        },
+    );
+    assert!(
+        [&stale_draft, &stale_shared, &stale_cancel].into_iter().all(|r| r.starts_with("HTTP/1.1 409 ")),
+        "stale explicit draft: {stale_draft}\nstale shared: {stale_shared}\nstale cancel: {stale_cancel}"
+    );
+    for library_id in [id, cancel_id] {
+        json_response(
+            &get(server.address, &format!("{LIBRARY}/{library_id}/content")),
+            200,
+        );
+        json_response(
+            &request(
+                server.address,
+                "DELETE",
+                &format!("{COMPOSER}/{library_id}"),
+            ),
+            404,
+        );
+    }
+    json_response(
+        &get(server.address, &format!("{COMPOSER}/{shared_id}")),
+        200,
+    );
+    assert_eq!(
+        json_response(
+            &get(server.address, &format!("{LIBRARY}/{shared_id}/content")),
+            200
+        )["data"]["document"]["scope"],
+        "attachment"
+    );
+    json_response(
+        &request(server.address, "DELETE", &format!("{COMPOSER}/{shared_id}")),
+        200,
+    );
+    json_response(
+        &get(server.address, &format!("{COMPOSER}/{shared_id}")),
+        404,
+    );
+
+    let doc = share(
+        "shared-explicit-media-delete",
+        "Explicit removal of shared attachment preserves library content.",
+    );
+    let shared_id = doc["attachmentId"].as_str().unwrap();
+    json_response(
+        &request(
+            server.address,
+            "DELETE",
+            &format!("{COMPOSER}/{shared_id}?draft=1"),
+        ),
+        409,
+    );
+    json_response(
+        &request(server.address, "DELETE", &format!("{COMPOSER}/{shared_id}")),
+        200,
+    );
+    json_response(
+        &get(server.address, &format!("{LIBRARY}/{shared_id}/content")),
+        200,
+    );
+    json_response(
+        &request(server.address, "DELETE", &format!("{COMPOSER}/{shared_id}")),
+        404,
+    );
+}

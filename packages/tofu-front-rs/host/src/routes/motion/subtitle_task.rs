@@ -98,7 +98,7 @@ pub(super) fn control(
     method: &Method,
     path: &str,
     query: Option<&str>,
-    principal: Option<&AuthContext>,
+    tenant: &str,
     owner: i64,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
@@ -120,13 +120,12 @@ pub(super) fn control(
         return None;
     }
     let runtime = routes.motion_subtitle_tasks.as_ref()?;
-    let tenant = tenant_id_str(principal);
     let result = if poll {
         runtime
-            .poll(owner, &tenant, &task)
+            .poll(owner, tenant, &task)
             .map(|replay| project(&task, safe_replay_cursor(query), replay))
     } else {
-        runtime.abort(owner, &tenant, &task)
+        runtime.abort(owner, tenant, &task)
     };
     // A native initial job can have a durable receipt after the live worker
     // has gone away. The disk reader verifies its own owner and tenant.

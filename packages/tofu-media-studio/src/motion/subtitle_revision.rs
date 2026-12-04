@@ -42,6 +42,17 @@ pub fn revise_subtitles(
     run: &mut dyn FnMut(&mut Command) -> io::Result<Output>,
     is_cancelled: impl Fn() -> bool,
 ) -> io::Result<PublishedSubtitleRevision> {
+    revise_subtitles_controlled(request, run, &is_cancelled, || !is_cancelled())
+}
+
+/// The task owner grants publication once. Abort must refuse once this callback
+/// grants publication, so a successful abort and a committed film cannot race.
+pub fn revise_subtitles_controlled(
+    request: &SubtitleRevisionRequest<'_>,
+    run: &mut dyn FnMut(&mut Command) -> io::Result<Output>,
+    is_cancelled: impl Fn() -> bool,
+    begin_publication: impl FnOnce() -> bool,
+) -> io::Result<PublishedSubtitleRevision> {
     recover_subtitle_publication(request.workdir, request.owner_user_id)?;
     if is_cancelled() {
         return Err(cancelled());
@@ -52,7 +63,7 @@ pub fn revise_subtitles(
         }
         run(command)
     })?;
-    let result = publish_subtitle_revision(&revision, is_cancelled);
+    let result = publish_subtitle_revision(&revision, || !begin_publication());
     // The durable receipt owns files once publication starts. The supplied
     // staging path is unique to this attempt and may already have moved.
     let _ = fs::remove_dir_all(request.candidate_dir);
@@ -84,37 +95,12 @@ pub fn prepare_subtitle_revision(
     }
     let manifest = owned_manifest(&job, request.owner_user_id)?;
     let source = SourceState::capture(&job)?;
-    if !matches!(manifest["state"].as_str(), Some("done" | "degraded"))
-        || manifest["burn_in"] != true
-    {
-        return Err(invalid(
-            "subtitle revision requires a completed job with burned captions",
-        ));
-    }
-    let width = manifest["width"]
-        .as_i64()
-        .filter(|v| *v > 0)
-        .ok_or_else(|| invalid("invalid frame width"))?;
-    let height = manifest["height"]
-        .as_i64()
-        .filter(|v| *v > 0)
-        .ok_or_else(|| invalid("invalid frame height"))?;
+    let (width, height, style) = checked_style(&manifest, request.font_name, request.overrides)?;
     let published = owned_input(&job, "final.mp4")?;
     let master = owned_input(&job, "final_silent.mp4")?;
     let (entries, skipped) = srt::parse_srt(&fs::read_to_string(owned_input(&job, "final.srt")?)?);
     if entries.is_empty() || skipped != 0 {
         return Err(invalid("the film has no valid timed subtitle sidecar"));
-    }
-    let style = subtitle::apply_style_overrides(
-        &subtitle::style_geometry(width, height, request.font_name, ""),
-        request.overrides,
-    )
-    .map_err(|error| invalid(error.message))?;
-    if style["font_name"]
-        .as_str()
-        .is_some_and(|font| font.contains([',', '\r', '\n', '\0']))
-    {
-        return Err(invalid("invalid ASS font name"));
     }
     let cues: Vec<_> = entries.iter().map(srt::SrtEntry::to_value).collect();
     let subtitles = subtitle::build_ass_from_cues(&cues, &style);
@@ -234,6 +220,56 @@ fn stage_subtitle_filter(stage: &Path, manifest: &Value) -> io::Result<&'static 
         io::ErrorKind::Unsupported,
         "subtitle font directory requires symbolic links",
     ))
+}
+
+/// Validate the owner and the prerequisites before accepting a restyle task.
+pub fn admit_subtitle_revision(workdir: &Path, owner_id: u64, overrides: &Value) -> io::Result<()> {
+    if !fs::symlink_metadata(workdir)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "motion job not found",
+        ));
+    }
+    let manifest = owned_manifest(workdir, owner_id)?;
+    checked_style(&manifest, "", overrides)?;
+    for name in ["final.mp4", "final_silent.mp4", "final.srt"] {
+        owned_input(workdir, name)?;
+    }
+    Ok(())
+}
+
+fn checked_style(
+    manifest: &Value,
+    font_name: &str,
+    overrides: &Value,
+) -> io::Result<(i64, i64, Value)> {
+    if !matches!(manifest["state"].as_str(), Some("done" | "degraded"))
+        || manifest["burn_in"] != true
+    {
+        return Err(invalid(
+            "subtitle revision requires a completed job with burned captions",
+        ));
+    }
+    let width = manifest["width"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| invalid("invalid frame width"))?;
+    let height = manifest["height"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| invalid("invalid frame height"))?;
+    let style = subtitle::apply_style_overrides(
+        &subtitle::style_geometry(width, height, font_name, ""),
+        overrides,
+    )
+    .map_err(|error| invalid(error.message))?;
+    if style["font_name"]
+        .as_str()
+        .is_some_and(|font| font.contains([',', '\r', '\n', '\0']))
+    {
+        return Err(invalid("invalid ASS font name"));
+    }
+    Ok((width, height, style))
 }
 
 pub(super) fn owned_manifest(job: &Path, owner_id: u64) -> io::Result<Value> {

@@ -332,6 +332,75 @@ fn reap_process_group(
 /// process-group reaping, orthogonal outcome reporting, and optional live
 /// `command_control_v1` handoff support.
 pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutcome {
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(&spec.command);
+    execute_prepared_command(&mut command, spec, cancel)
+}
+
+/// Execute an owner-selected binary with literal arguments and the same
+/// cancellation, process-group reaping and scrubbed environment as shell tools.
+/// This internal entry point creates no Turn command or handoff.
+pub fn execute_native_program(
+    command: &mut Command,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> std::io::Result<std::process::Output> {
+    if !std::path::Path::new(command.get_program()).is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the native program path must be absolute",
+        ));
+    }
+    let cwd = match command.get_current_dir() {
+        Some(path) => path.to_owned(),
+        None => std::env::current_dir()?,
+    };
+    let spec = CommandSpec {
+        command: String::new(),
+        cwd,
+        timeout: Some(timeout),
+        extra_env: BTreeMap::new(),
+        owner_user_id: 0,
+        task_id: String::new(),
+        tool_call_id: String::new(),
+        registry: None,
+    };
+    let outcome = execute_prepared_command(command, &spec, cancel);
+    let failure = if outcome.cancelled {
+        Some(std::io::ErrorKind::Interrupted)
+    } else if outcome.timed_out {
+        Some(std::io::ErrorKind::TimedOut)
+    } else if outcome.exit_code.is_none() && outcome.signal.is_none() {
+        Some(std::io::ErrorKind::Other)
+    } else {
+        None
+    };
+    if let Some(kind) = failure {
+        return Err(std::io::Error::new(kind, "native program did not complete"));
+    }
+    #[cfg(unix)]
+    let status = {
+        use std::os::unix::process::ExitStatusExt;
+        let raw = outcome.signal.unwrap_or_else(|| outcome.exit_code.unwrap_or(1) << 8);
+        std::process::ExitStatus::from_raw(raw)
+    };
+    #[cfg(windows)]
+    let status = {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(outcome.exit_code.unwrap_or(1) as u32)
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: outcome.stdout.into_bytes(),
+        stderr: outcome.stderr.into_bytes(),
+    })
+}
+
+fn execute_prepared_command(
+    cmd: &mut Command,
+    spec: &CommandSpec,
+    cancel: &CancelToken,
+) -> CommandOutcome {
     if cancel.is_cancelled() {
         return CommandOutcome {
             exit_code: None,
@@ -374,10 +443,7 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
     }).filter(|_| cfg!(target_os = "linux"));
     let stdout_prompt = events.as_ref().map(|_| Arc::new(Mutex::new(String::new())));
     let stderr_prompt = stdout_prompt.as_ref().map(|_| Arc::new(Mutex::new(String::new())));
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(&spec.command)
-        .current_dir(&spec.cwd)
+    cmd.current_dir(&spec.cwd)
         .env_clear()
         .envs(&env)
         .stdin(if events.is_some() { Stdio::piped() } else { Stdio::null() })

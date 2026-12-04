@@ -54,6 +54,11 @@ The command stream inspector reassembles received frames from the Home
 buffer. A stream keeps its owner and tenant binding through replay expiry,
 including after the command caller has collected the result.
 
+The owner-only SQLite connection admits device node, permission policy, and
+credential reads for the configured owner. Node list prefixes and pagination
+cursors stay in that owner's registry partition. The HTTP device list projects
+bridge credential metadata from the selected storage authority.
+
 Remote nodes authenticate with an owner-scoped credential carrying `agents:bridge`, obtained by pairing. The packaged desktop app may
 use the non-persisted process capability from `lib/bridge_auth.py`; it is accepted only by the desktop poll boundary. IP
 address, loopback appearance, and a global shared secret grant no authority. Every poll must include a stable `agent_id`

@@ -337,6 +337,43 @@ fn myday_goal_record(owner: u64, operation: &str, payload: &Map<String, Value>) 
             }))
 }
 
+fn desktop_read_scope(
+    owner: u64,
+    operation: &str,
+    payload: &Map<String, Value>,
+) -> Option<bool> {
+    if !matches!(operation, "record.get" | "record.list" | "credential.list") {
+        return None;
+    }
+    let namespace = payload.get("namespace");
+    let node_registry = namespace == Some(&crate::contract::desktop_registry_namespaces()["nodes"]);
+    let device_policy = namespace == Some(crate::contract::desktop_device_policy_namespace());
+    if operation != "credential.list" && !node_registry && !device_policy {
+        return None;
+    }
+    let owner_key = owner.to_string();
+    let prefix = format!("{owner}:");
+    let owner_node_key = |key: &str| {
+        key.strip_prefix(&prefix).is_some_and(|node| !node.is_empty())
+    };
+    let text = |field| payload.get(field).and_then(Value::as_str);
+    let in_partition = match operation {
+        "credential.list" => payload.get("owner_user_id").and_then(Value::as_u64) == Some(owner),
+        "record.get" if device_policy => text("key") == Some(owner_key.as_str()),
+        "record.get" if node_registry => text("key").is_some_and(owner_node_key),
+        "record.list" if node_registry => {
+            text("prefix") == Some(prefix.as_str())
+                && ["after_key", "before_key"].into_iter().all(|field| {
+                    payload.get(field).is_none_or(|cursor| {
+                        cursor.as_str().is_some_and(|key| key.is_empty() || owner_node_key(key))
+                    })
+                })
+        }
+        _ => return None,
+    };
+    Some(in_partition && payload.get("tenant_id").is_none_or(|tenant| tenant == ""))
+}
+
 fn research_task_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 160
         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
@@ -484,6 +521,10 @@ impl SessionTransport for SqlSession {
         if myday_record && !myday_goal_record(self.owner, operation, payload) {
             return Ok(refusal("database_forbidden", "My Day goal record escaped the configured owner"));
         }
+        let desktop_read = desktop_read_scope(self.owner, operation, payload);
+        if desktop_read == Some(false) {
+            return Ok(refusal("database_forbidden", "Desktop query escaped the configured owner"));
+        }
         let research_index = operation == "record.list"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);
         if research_index && !research_index_list(self.owner, payload) {
@@ -522,7 +563,7 @@ impl SessionTransport for SqlSession {
             && research_keyed_record(self.owner, payload);
         let kind = if myday_record {
             Some(if operation == "record.put" { "command" } else { "query" })
-        } else if research_index {
+        } else if research_index || desktop_read == Some(true) {
             Some("query")
         } else if role_admission || discovery_publication || discovery_review || cached_discovery || survey_map {
             Some("command")
@@ -626,6 +667,7 @@ impl SessionTransport for SqlSession {
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
                 && !myday_record
+                && desktop_read != Some(true)
                 && !manual_record
                 && !(role_record && role_operation.is_some())
                 && !owner_keyed_record(self.owner, payload)

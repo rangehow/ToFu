@@ -2,6 +2,7 @@
 //! steer, settled append, attempt lifecycle and projection edits.
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::automation::{
     enqueue_task_started, execution_witness, start_context_is_valid, TaskStart, WORKER_EXECUTION_CONFIG_KEY,
@@ -296,6 +297,12 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
             result.insert("queueItem".into(), queue_item(&queue_row)?);
         }
         return Ok(Value::Object(result));
+    }
+    if pending_stop_matches(
+        session, user_id, &conv_id,
+        get(payload, "config").get("_dispatchRequestStartedAtMs"), now_ms(),
+    )? {
+        return Ok(json!({"aborted": true}));
     }
     let (conversation_rev, now) = ensure_turn_conversation_header(session, payload)?;
     let parent_turn_id = get(payload, "parent_turn_id").clone();
@@ -2221,6 +2228,24 @@ pub fn turn_attempt_start(session: &Session<'_>, payload: &Payload) -> OpResult<
         return Ok(Value::Null);
     }
     let now = now_ms();
+    if !get(payload, "worker_claim").is_null()
+        && pending_stop_matches(
+            session, user_id, &attempt.text("conversation_id"),
+            config.get("_dispatchRequestStartedAtMs"), now,
+        )?
+    {
+        let cancellation = json!({
+            "task_id": task_id, "user_id": user_id, "now_ms": now,
+            "reason": "attempt_stopped_by_user",
+        });
+        let result = crate::ops::worker_jobs::worker_job_request_cancel(
+            session, cancellation.as_object().expect("cancellation object"),
+        )?;
+        if result["accepted"] != true {
+            return fail("database_conflict", "Pending Stop lost its worker job");
+        }
+        return Ok(json!({"entryRefused": "conversation_stop"}));
+    }
     if let Some(witness) = witness {
         config.insert(WORKER_EXECUTION_CONFIG_KEY.into(), witness);
     }
@@ -2272,4 +2297,72 @@ pub fn turn_attempt_start(session: &Session<'_>, payload: &Payload) -> OpResult<
     }
     result["_conversationSyncAttemptEvents"] = json!([appended["event"].clone()]);
     Ok(result)
+}
+
+fn pending_stop_matches(
+    session: &Session<'_>,
+    owner: i64,
+    conversation: &str,
+    request_started_ms: Option<&Value>,
+    now_ms: i64,
+) -> OpResult<bool> {
+    // Keep the persisted format aligned with tofu-conversation-sync's broker_state.
+    const NAMESPACE: &str = "conversation.pending_abort.v1";
+    const TTL_SECONDS: f64 = 300.0;
+    let Some(request_started_ms) = request_started_ms
+        .and_then(Value::as_f64)
+        .filter(|started| *started > 0.0)
+    else {
+        return Ok(false);
+    };
+    let key = format!("{owner}:{:x}", Sha256::digest(conversation.as_bytes()));
+    // Serialize with record.put even if the row has not been created yet.
+    session.lock_key("record", &format!("{NAMESPACE}:{key}"));
+    let row = crate::ops::core::records::record_get_value(session, NAMESPACE, &key)?;
+    if row.is_null() {
+        return Ok(false);
+    }
+    let value = &row["value"];
+    let Some(stopped_at) = value["occurredAt"]
+        .as_f64()
+        .filter(|_| value["owner"] == owner && value["conversationId"] == conversation)
+    else {
+        return fail("database_integrity", "Conversation Stop fence is malformed");
+    };
+    Ok(stopped_at * 1000.0 >= request_started_ms
+        && now_ms as f64 / 1000.0 - stopped_at <= TTL_SECONDS)
+}
+
+#[cfg(test)]
+mod pending_stop_tests {
+    use super::*;
+
+    #[test]
+    fn pending_stop_uses_the_owned_record_and_exact_request_order() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE storage_records(namespace TEXT, record_key TEXT, value_json TEXT, version INTEGER, updated_at_ms INTEGER)").unwrap();
+        let session = Session::new(&connection, "test", None, true);
+        let namespace = "conversation.pending_abort.v1";
+        let key = format!("7:{:x}", Sha256::digest("conv"));
+        let value = json!({"owner": 7, "conversationId": "conv", "occurredAt": 10.00025});
+        session
+            .execute(
+                "INSERT INTO storage_records VALUES (?, ?, ?, 1, 10000)",
+                &params![namespace, &key, value.to_string()],
+            )
+            .unwrap();
+
+        let fenced = |owner, conversation, started_ms: f64, now| {
+            pending_stop_matches(&session, owner, conversation, Some(&json!(started_ms)), now)
+        };
+        assert!(fenced(7, "conv", 10000.0, 10001).unwrap());
+        assert!(!fenced(7, "conv", 10000.75, 10001).unwrap());
+        assert!(!fenced(7, "conv", 10000.0, 310001).unwrap());
+        assert!(!fenced(8, "conv", 10000.0, 10001).unwrap());
+        assert!(!fenced(7, "other", 10000.0, 10001).unwrap());
+        session
+            .execute("UPDATE storage_records SET value_json = '{}'", &[])
+            .unwrap();
+        assert!(fenced(7, "conv", 10000.0, 10001).is_err());
+    }
 }

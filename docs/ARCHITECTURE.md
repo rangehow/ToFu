@@ -165,6 +165,17 @@ port factory binds:
 - redaction: the storage client's credential redactor, or exact-value
   redaction without storage.
 
+Both storage authorities enforce the conversation startup Stop fence for
+submissions carrying the authenticated front door's request clock. They check
+the owner-scoped record before creating a new Turn pair and again in the
+worker-entry transaction. A Stop accepted between those transactions
+records cancellation on the bound job before entry, and the resident worker
+publishes the interrupted Turn without calling the provider. An accepted
+command replays its receipt before the admission check, and an older Stop
+cannot fence a later request. The atomic checks keep ordering across worker
+restarts and close the gap left by an application-side read followed by an
+independent entry write.
+
 `POST /api/v4/tasks/start` supports `kind: "native-turn"` with an explicit
 task/conversation/turn/attempt identity, model and already-reconstructed
 messages. A duplicate start of the same attempt is an idempotent receipt;

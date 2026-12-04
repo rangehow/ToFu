@@ -15,7 +15,7 @@ use tofu_execution_host::{
 };
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
-use tofu_storage_client::{ClientConfig, StorageV2Client};
+use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
 const OWNER: u64 = 7;
 const TOKEN: &[u8] = b"0123456789abcdef0123456789abcdef";
@@ -111,9 +111,18 @@ async fn headless_client_tool_http_round_trip() {
     let storage_port = serde_json::from_str::<Value>(&line).unwrap()["port"]
         .as_u64()
         .unwrap() as u16;
-    let client = Arc::new(StorageV2Client::new(
-        ClientConfig::new("127.0.0.1", storage_port, TOKEN, OWNER, Some(1)).unwrap(),
-    ));
+    let client = Arc::new(
+        StorageV2Client::new(ClientConfig::new(
+            "127.0.0.1",
+            storage_port,
+            TOKEN,
+            OWNER,
+            Some(1),
+        ))
+        .unwrap(),
+    );
+
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
 
     let provider = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let base = format!("http://{}/v1", provider.local_addr().unwrap());

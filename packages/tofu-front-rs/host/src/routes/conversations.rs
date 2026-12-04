@@ -919,7 +919,7 @@ fn parse_window_args(params: &BTreeMap<String, Vec<String>>) -> (i64, Option<i64
 
 // ── Metadata & document projection (mirrors routes/conversations.py) ──
 
-fn public_settings(settings: Option<&Value>, sidebar: bool) -> Value {
+pub(super) fn public_settings(settings: Option<&Value>, sidebar: bool) -> Value {
     let vocab = settings_vocabulary();
     let mut out = Map::new();
     if let Some(obj) = settings.and_then(Value::as_object) {
@@ -5631,7 +5631,7 @@ fn resolve_conv_config_map(
     normalize_interaction_mode_runtime(out)
 }
 
-fn resolve_conv_settings_map(
+pub(super) fn resolve_conv_settings_map(
     conv: &Map<String, Value>,
     ov: &Map<String, Value>,
 ) -> Map<String, Value> {

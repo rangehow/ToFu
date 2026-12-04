@@ -2269,7 +2269,7 @@ fn lane_live_attempt_key(
     entity_key(transaction, TURN_LANE_LIVE_ATTEMPT_NAMESPACE, &encoded)
 }
 
-fn lane_has_live_attempt(
+pub(crate) fn lane_has_live_attempt(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     conversation_id: &str,

@@ -116,9 +116,13 @@ impl Error {
     pub fn is_write_timeout(&self) -> bool {
         let mut source = self.source();
         while let Some(error) = source {
-            if error.is::<WriteTimedOut>() { return true; }
+            if error.is::<WriteTimedOut>() {
+                return true;
+            }
             if let Some(error) = error.downcast_ref::<io::Error>() {
-                if matches!(error.get_ref(), Some(inner) if inner.is::<WriteTimedOut>()) { return true; }
+                if matches!(error.get_ref(), Some(inner) if inner.is::<WriteTimedOut>()) {
+                    return true;
+                }
             }
             source = error.source();
         }

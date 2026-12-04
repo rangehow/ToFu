@@ -28,8 +28,8 @@ struct Authoring {
 fn load(root: &Path) -> Result<Authoring, String> {
     let path = root.join(INPUTS_RELATIVE);
     let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let document: Value = serde_json::from_str(&text)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let document: Value =
+        serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
     let config_paths = document
         .get("configPaths")
         .and_then(Value::as_array)
@@ -276,8 +276,7 @@ mod tests {
         fs::write(root.join("frontend/src/nested/ignored.css"), "x").unwrap();
         // sha256("tofu-vite-authoring-v1\0" + "frontend/src/main.ts\0export {};\n\0"
         //        + "package.json\0{}\0"), sorted by path.
-        let expected =
-            "e0fdcf6c1b471d72276437f6706c0415d0af22f4bde3693db542850197da25c6";
+        let expected = "e0fdcf6c1b471d72276437f6706c0415d0af22f4bde3693db542850197da25c6";
         assert_eq!(authoring_digest(&root).unwrap(), expected);
         fs::remove_dir_all(&root).unwrap();
     }

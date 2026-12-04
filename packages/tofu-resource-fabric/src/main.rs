@@ -67,6 +67,14 @@ Commands:
 Input is JSON on stdin unless --input FILE is given.";
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    {
+        use tofu_resource_fabric::migration::{run_workspace_transport, WORKSPACE_TRANSPORT};
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some(WORKSPACE_TRANSPORT) {
+            return run_workspace_transport(args.collect());
+        }
+    }
     match run() {
         Ok(value) => {
             println!("{value}");

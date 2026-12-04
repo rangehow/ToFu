@@ -73,6 +73,14 @@ async fn adapter_status_uses_only_the_current_authorized_egress_binding() {
             "adapter-peer".into(),
             make_principal(2, "peer", &["capabilities"], false),
         ),
+        (
+            "adapter-admin".into(),
+            make_principal(1, "admin", &["admin"], true),
+        ),
+        (
+            "adapter-foreign-admin".into(),
+            make_principal(2, "foreign-admin", &["admin"], true),
+        ),
         ("adapter-tenant".into(), other_tenant),
         (
             "adapter-poll".into(),
@@ -194,6 +202,54 @@ async fn adapter_status_uses_only_the_current_authorized_egress_binding() {
     assert_eq!(agent["adapter"]["provider_ready"], true);
     assert_eq!(agent["adapter"]["model_count"], 1);
     assert_eq!(agent["policy"]["desired_version"], "v1");
+
+    let stop = move |token: &'static str| async move {
+        let authorization = format!("Bearer {token}");
+        send_raw(
+            address,
+            "POST",
+            "/api/v4/adapter/stop",
+            &[
+                ("Authorization", &authorization),
+                ("Content-Type", "application/json"),
+            ],
+            br#"{"agent_id":"adapter-node"}"#,
+        )
+        .await
+    };
+    assert_eq!(stop("adapter-reader").await.0, 403);
+    assert_eq!(stop("adapter-foreign-admin").await.0, 400);
+    let stopped = tokio::spawn(stop("adapter-admin"));
+    let command = next_command().await;
+    assert_eq!(command["type"], "adapter_stop");
+    assert_eq!(command["params"], json!({}));
+    poll("adapter-poll", json!([{"id":command["id"],"error":null,"result":{
+        "installed":true,"running":false,"policy":{"active":false,"mgmt_secret":"private-marker"}
+    }}])).await;
+    let (code, _, reply) = stopped.await.unwrap();
+    assert_eq!(code, 200, "{reply}");
+    assert!(!reply.to_string().contains("private-marker"));
+    assert_eq!(reply["data"]["running"], false);
+    {
+        let routing = store.model_routing.lock().unwrap();
+        let after = &routing[&(1, "default".into())];
+        assert_eq!(after["revision"], 2);
+        assert_eq!(
+            after["document"]["provider_accesses"],
+            json!([
+                {"provider_id":"adapter_adapter-","provider_access_id":"neighbor-access","enabled":true}
+            ])
+        );
+        assert_eq!(
+            after["document"]["connections"][0]["adapter"]["agent_id"],
+            "adapter-neighbor"
+        );
+        assert_eq!(
+            after["document"]["offerings"][0]["offering_id"],
+            "neighbor-offering"
+        );
+        assert_eq!(after["document"]["deployments"], json!([]));
+    }
 
     let revoked_call = tokio::spawn(status("adapter-reader"));
     let command = next_command().await;

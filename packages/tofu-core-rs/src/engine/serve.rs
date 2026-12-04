@@ -867,6 +867,32 @@ impl StorageProjection for LiveProjection {
                 guard.content.clear();
                 guard.thinking.clear();
             }
+            Some("stdin_request") => {
+                let round = json!({
+                    "roundNum": event["roundNum"],
+                    "toolCallId": event["toolCallId"],
+                    "toolName": "run_command",
+                    "status": "awaiting_stdin",
+                    "stdinId": event["stdinId"],
+                    "stdinPrompt": event["prompt"],
+                });
+                if let Some(previous) = guard.tool_rounds.iter_mut().rev().find(|previous| {
+                    previous["toolCallId"] == event["toolCallId"]
+                        && previous["roundNum"] == event["roundNum"]
+                        && previous["stdinId"].is_string()
+                }) {
+                    *previous = round;
+                } else {
+                    guard.tool_rounds.push(round);
+                }
+            }
+            Some("stdin_resolved") => {
+                if let Some(waiting) = guard.tool_rounds.iter_mut().find(|round| {
+                    round["stdinId"] == event["stdinId"] && round["status"] == "awaiting_stdin"
+                }) {
+                    waiting["status"] = json!("running");
+                }
+            }
             Some("human_guidance_request") if event["guidanceId"].as_str().is_some_and(|id| id.starts_with("hg_")) => {
                 guard.tool_rounds.push(json!({
                     "roundNum": event["roundNum"],
@@ -890,7 +916,10 @@ impl StorageProjection for LiveProjection {
                         "status": if event["isError"] == true { "error" } else { "done" },
                     });
                     if let Some(prompt) = guard.tool_rounds.iter_mut().rev().find(|round| {
-                        round["toolCallId"] == event["toolCallId"] && round["status"] == "awaiting_human"
+                        round["toolCallId"] == event["toolCallId"] && (
+                            round["status"] == "awaiting_human"
+                            || (round["stdinId"].is_string() && matches!(round["status"].as_str(), Some("awaiting_stdin" | "running")))
+                        )
                     }) {
                         prompt.as_object_mut().expect("guidance round is an object")
                             .extend(finished.as_object().expect("finished round is an object").clone());
@@ -1035,6 +1064,8 @@ impl EventSink for ConversationWakeSink {
             "done"
                 | "aborted"
                 | "error"
+                | "stdin_request"
+                | "stdin_resolved"
                 | "human_guidance_request"
                 | "approval_required"
                 | "compaction_done"
@@ -2280,7 +2311,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         .map(PathBuf::from)
         .unwrap_or_else(|| ctx.data_root.clone());
 
-    let tools = ProductionToolPort::new(
+    let mut tools = ProductionToolPort::new(
         workspace_dir,
         ctx.owner_user_id,
         task_id,
@@ -2290,8 +2321,11 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     .with_storage(Arc::clone(&ctx.client), conversation_id)
     .with_web(turn_web_cfg, ctx.search_cli.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
-    .with_pyhost(ctx.pyhost.clone())
-    .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
+    .with_pyhost(ctx.pyhost.clone());
+    if ProductionToolPort::permits_conversation_input(Some(&attempt_config)) && !conversation_id.is_empty() {
+        tools = tools.with_command_stdin()
+            .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
+    }
 
     let offloader = StorageArtifactOffloader {
         client: Arc::clone(&ctx.client),

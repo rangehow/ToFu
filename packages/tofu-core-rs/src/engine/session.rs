@@ -63,7 +63,7 @@ use crate::pyjson::{dumps_spaced, py_prefix};
 pub use super::fallback::AUTO_TURN_RETRY_MAX;
 
 /// `_execute._argument_preview`: `json.dumps(args)[:300]`.
-const ARGUMENT_PREVIEW_CHARS: usize = 300;
+pub(crate) const ARGUMENT_PREVIEW_CHARS: usize = 300;
 
 pub struct SessionConfig {
     pub task_id: String,
@@ -884,15 +884,25 @@ impl Loop<'_> {
             }
         }
         let runs: Vec<(usize, ExecutionEffect, ToolRun)> = std::thread::scope(|scope| {
+            let (events, live_events) = std::sync::mpsc::channel();
             let handles: Vec<_> = admitted
                 .into_iter()
                 .map(|(index, effect, guidance)| {
                     let call = &effective_calls[index];
+                    let events = events.clone();
                     scope.spawn(move || {
                         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             match guidance {
                                 Some(wait) => wait(),
-                                None => tools.run_in_round(call, round, cancel),
+                                None => {
+                                    let tool_call_id = call.id.clone();
+                                    let publish = std::sync::Arc::new(move |kind, fields: Value| {
+                                        let (complete, ack) = std::sync::mpsc::sync_channel(1);
+                                        events.send((kind, fields, tool_call_id.clone(), complete))
+                                            .ok().map(|()| ack)
+                                    });
+                                    tools.run_with_live_events(call, round, &effect.operation_id, publish, cancel)
+                                }
                             }
                         }))
                         .unwrap_or_else(|_| ToolRun::LostAfterEntry {
@@ -902,6 +912,14 @@ impl Loop<'_> {
                     })
                 })
                 .collect();
+            drop(events);
+            for (kind, fields, tool_call_id, ack) in live_events {
+                let mut fields = self.ports.redactor.redact_value(self.config.owner_user_id, &fields);
+                fields["roundNum"] = json!(round);
+                fields["toolCallId"] = json!(tool_call_id);
+                self.emit(kind, fields);
+                let _ = ack.send(self.commit_pending_events());
+            }
             handles
                 .into_iter()
                 .zip(0..)

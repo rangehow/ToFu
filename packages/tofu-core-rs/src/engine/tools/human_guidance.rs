@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::super::cancel::CancelToken;
 use super::super::ports::PreparedHumanGuidance;
@@ -13,6 +13,34 @@ use super::super::types::{ToolCall, ToolRun};
 use super::ProductionToolPort;
 
 impl ProductionToolPort {
+    /// Delegated actors use the project decision gate for human interaction.
+    pub fn permits_conversation_input(context: Option<&Map<String, Value>>) -> bool {
+        let Some(context) = context else { return true };
+        let delegated = ["dagNodeId", "dag_node_id"].iter().any(|key| {
+            context
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        });
+        let role = context
+            .get("sessionRole")
+            .or_else(|| context.get("session_role"))
+            .and_then(Value::as_str)
+            .map(|role| role.trim().to_ascii_lowercase());
+        !delegated
+            && role.as_deref().is_none_or(|role| {
+                matches!(
+                    role,
+                    "" | "unspecified" | "global_router_l0" | "l0" | "global_router"
+                )
+            })
+    }
+
+    pub fn with_command_stdin(mut self) -> Self {
+        self.command_stdin = true;
+        self
+    }
+
     pub fn with_conversation_human_gates(
         mut self,
         gates: Arc<PendingHumanGateRegistry>,
@@ -127,5 +155,26 @@ impl ProductionToolPort {
                 }
             }),
         }))
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    #[test]
+    fn delegated_actors_cannot_request_conversation_input() {
+        for context in [
+            json!({"sessionRole": "project_coordinator_l1"}),
+            json!({"session_role": "task_worker_l2"}),
+            json!({"dag_node_id": "actual-node", "sessionRole": "l0"}),
+        ] {
+            assert!(!ProductionToolPort::permits_conversation_input(
+                context.as_object()
+            ));
+        }
+        assert!(ProductionToolPort::permits_conversation_input(
+            json!({"sessionRole":"l0"}).as_object()
+        ));
     }
 }

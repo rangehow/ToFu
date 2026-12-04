@@ -219,7 +219,17 @@ pub struct CommandSpec {
     pub registry: Option<Arc<ActiveTurnRegistry>>,
 }
 
-fn spawn_pipe_drainer<R: Read + Send + 'static>(mut reader: R) -> JoinHandle<String> {
+#[cfg(target_os = "linux")]
+pub(super) struct CommandInputEvents<'a> {
+    pub(super) registry: &'a Arc<super::command_stdin::CommandStdinRegistry>,
+    pub(super) owner: u64,
+    pub(super) operation_id: &'a str,
+    pub(super) publish: &'a dyn Fn(&'static str, Value) -> Option<std::sync::mpsc::Receiver<bool>>,
+}
+
+fn spawn_pipe_drainer<R: Read + Send + 'static>(
+    mut reader: R, preview: Option<Arc<Mutex<String>>>,
+) -> JoinHandle<String> {
     thread::spawn(move || {
         let mut captured = Vec::new();
         let mut truncated = false;
@@ -228,6 +238,10 @@ fn spawn_pipe_drainer<R: Read + Send + 'static>(mut reader: R) -> JoinHandle<Str
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    if let Some(preview) = &preview {
+                        *preview.lock().unwrap_or_else(|e| e.into_inner()) =
+                            String::from_utf8_lossy(&buf[..n]).into_owned();
+                    }
                     if captured.len() < MAX_CAPTURE_BYTES {
                         let take = (MAX_CAPTURE_BYTES - captured.len()).min(n);
                         captured.extend_from_slice(&buf[..take]);
@@ -355,13 +369,18 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
         env.insert(k.clone(), v.clone());
     }
 
+    let events = spec.registry.as_ref().and_then(|registry| {
+        registry.command_events(spec.owner_user_id, &spec.task_id, &spec.tool_call_id)
+    }).filter(|_| cfg!(target_os = "linux"));
+    let stdout_prompt = events.as_ref().map(|_| Arc::new(Mutex::new(String::new())));
+    let stderr_prompt = stdout_prompt.as_ref().map(|_| Arc::new(Mutex::new(String::new())));
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
         .arg(&spec.command)
         .current_dir(&spec.cwd)
         .env_clear()
         .envs(&env)
-        .stdin(Stdio::null())
+        .stdin(if events.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -394,8 +413,12 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
     };
 
     let pid = child.id();
-    let stdout_handle = child.stdout.take().map(spawn_pipe_drainer);
-    let stderr_handle = child.stderr.take().map(spawn_pipe_drainer);
+    let stdout_preview = stdout_prompt.clone();
+    let stderr_preview = stderr_prompt.clone();
+    let stdout_handle = child.stdout.take().map(|pipe| spawn_pipe_drainer(pipe, stdout_preview));
+    let stderr_handle = child.stderr.take().map(|pipe| spawn_pipe_drainer(pipe, stderr_preview));
+    #[cfg(target_os = "linux")]
+    let mut input = child.stdin.take().and_then(|pipe| super::command_stdin::CommandInput::start(pipe, pid).ok());
 
     let interrupt = CancelToken::new();
     let handoff = spec.registry.as_ref().map(|registry| {
@@ -449,6 +472,8 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
             }
             Ok(None) => {}
             Err(err) => {
+                #[cfg(target_os = "linux")]
+                drop(input.take());
                 if let Some(handoff) = &handoff { handoff.close(); }
                 if let Some(ref reg) = spec.registry {
                     reg.clear_foreground_command(&spec.task_id, pid);
@@ -504,6 +529,40 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
             }
         }
 
+        #[cfg(target_os = "linux")]
+        if let (Some((operation_id, publish)), Some(registry), Some(command_input)) =
+            (&events, &spec.registry, &mut input)
+        {
+            let send_event = |kind, mut fields: Value| {
+                if kind == "stdin_request" {
+                    let stdout = stdout_prompt.as_ref().expect("stdout preview")
+                        .lock().unwrap_or_else(|e| e.into_inner());
+                    let stderr = stderr_prompt.as_ref().expect("stderr preview")
+                        .lock().unwrap_or_else(|e| e.into_inner());
+                    let preview = format!("{stdout}{stderr}");
+                    let mut lines: Vec<_> = preview.trim_end().lines().rev().take(5).collect();
+                    lines.reverse();
+                    fields["prompt"] = json!(lines.join("\n"));
+                    fields["command"] = json!(crate::pyjson::py_prefix(&spec.command, crate::engine::session::ARGUMENT_PREVIEW_CHARS));
+                }
+                publish(kind, fields)
+            };
+            let mut stream = CommandInputEvents {
+                registry: &registry.command_stdin,
+                owner: spec.owner_user_id,
+                operation_id,
+                publish: &send_event,
+            };
+            if !command_input.tick(&mut stream, cancel, &interrupt) {
+                input = None;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if input.as_ref().is_some_and(|cmd| cmd.is_waiting()) {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+
         if let (Some(registry), Some(handoff)) = (&spec.registry, &handoff) {
             let mut state = handoff.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.is_pending_at(Instant::now()) {
@@ -518,6 +577,8 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
                     #[cfg(unix)]
                     { *foreground = false; }
                     let bg_id = format!("bg-{pid}-{}", spec.tool_call_id);
+                    #[cfg(target_os = "linux")]
+                    drop(input.take());
                     registry.register_background_command(BackgroundCommandHandle::spawn_tracker(
                         spec.owner_user_id,
                         bg_id.clone(),
@@ -542,6 +603,8 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
         thread::sleep(Duration::from_millis(10));
     }
 
+    #[cfg(target_os = "linux")]
+    drop(input.take());
     if let Some(handoff) = &handoff { handoff.close(); }
     if let Some(ref reg) = spec.registry {
         reg.clear_foreground_command(&spec.task_id, pid);
@@ -696,5 +759,93 @@ mod tests {
         assert_eq!(handoff.request(deadline), None);
         let state = handoff.state.lock().unwrap();
         assert!(!state.is_pending_at(Instant::now()));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod stdin_tests {
+    use super::*;
+    use crate::engine::resident::ActiveTurnRegistration;
+    use std::sync::mpsc;
+
+    #[test]
+    fn real_command_takes_owned_input_then_eof() {
+        let registry = ActiveTurnRegistry::new();
+        let cancel = CancelToken::new();
+        let _turn = registry.register(ActiveTurnRegistration {
+            owner_user_id: 7, task_id: "t".into(), conversation_id: "c".into(),
+            turn_id: "turn".into(), attempt_id: "attempt".into(), status: "running".into(),
+            cancel: cancel.clone(), pid: None,
+        }).unwrap();
+        let (prompt, prompts) = mpsc::channel();
+        let spec = CommandSpec {
+            command: "printf 'first prompt: '; IFS= read -r reply; printf 'accepted=<%s>\n' \"$reply\"; printf 'second prompt: '; if ! IFS= read -r more; then printf 'EOF received\n'; fi".into(),
+            cwd: std::env::temp_dir(), timeout: Some(Duration::from_secs(10)),
+            extra_env: Default::default(), owner_user_id: 7, task_id: "t".into(),
+            tool_call_id: "call".into(), registry: Some(Arc::clone(&registry)),
+        };
+        let child = thread::spawn(move || {
+            let _events = spec.registry.as_ref().unwrap().attach_command_events("t", "call", "op", Arc::new(move |kind, fields| {
+                prompt.send((kind, fields)).ok()?;
+                let (confirmed, ack) = mpsc::sync_channel(1);
+                confirmed.send(true).ok()?;
+                Some(ack)
+            })).unwrap();
+            execute_command(&spec, &cancel)
+        });
+        let (kind, first) = prompts.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(kind, "stdin_request");
+        assert!(first["prompt"].as_str().unwrap().contains("first prompt"));
+        let first_id = first["stdinId"].as_str().unwrap();
+        assert!(!registry.respond_to_command_stdin(8, first_id, Some("foreign")));
+        assert!(registry.respond_to_command_stdin(7, first_id, Some("  数据  ")));
+        assert!(!registry.respond_to_command_stdin(7, first_id, None));
+        let (kind, resolved) = prompts.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(kind, "stdin_resolved");
+        assert_eq!(resolved["stdinId"], first_id);
+        let (kind, second) = prompts.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(kind, "stdin_request");
+        let second_id = second["stdinId"].as_str().unwrap();
+        assert_ne!(first_id, second_id);
+        assert!(registry.respond_to_command_stdin(7, second_id, None));
+        let result = child.join().unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.stdout.contains("accepted=<  数据  >"));
+        assert!(result.stdout.contains("EOF received"));
+        assert!(!registry.respond_to_command_stdin(7, second_id, Some("late")));
+    }
+
+    #[test]
+    fn cancelling_a_live_stdin_request_revokes_the_id() {
+        let registry = ActiveTurnRegistry::new();
+        let cancel = CancelToken::new();
+        let _turn = registry.register(ActiveTurnRegistration {
+            owner_user_id: 7, task_id: "t".into(), conversation_id: "c".into(),
+            turn_id: "turn".into(), attempt_id: "attempt".into(), status: "running".into(),
+            cancel: cancel.clone(), pid: None,
+        }).unwrap();
+        let (prompt, prompts) = mpsc::channel();
+        let spec = CommandSpec {
+            command: "IFS= read -r reply".into(), cwd: std::env::temp_dir(),
+            timeout: Some(Duration::from_secs(10)), extra_env: Default::default(),
+            owner_user_id: 7, task_id: "t".into(), tool_call_id: "call".into(),
+            registry: Some(Arc::clone(&registry)),
+        };
+        let child_cancel = cancel.clone();
+        let child = thread::spawn(move || {
+            let _events = spec.registry.as_ref().unwrap().attach_command_events("t", "call", "op", Arc::new(move |kind, fields| {
+                let (confirmed, ack) = mpsc::sync_channel(1);
+                prompt.send((kind, fields, confirmed)).ok()?;
+                Some(ack)
+            })).unwrap();
+            execute_command(&spec, &child_cancel)
+        });
+        let (kind, request, _pending_publication) = prompts.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(kind, "stdin_request");
+        cancel.cancel("user_abort");
+        let id = request["stdinId"].as_str().unwrap();
+        assert!(!registry.respond_to_command_stdin(7, id, Some("too late")));
+        let result = child.join().unwrap();
+        assert!(result.cancelled);
     }
 }

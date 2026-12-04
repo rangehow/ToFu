@@ -213,8 +213,13 @@ operator policy is nonempty. A guard returning false, or raising, is a
 The host `page_preview` kind supplies its existing preview guard, so a pinned
 passive local document remains the only allowed preview under a ban while
 URL/active previews are refused. `pdf_render` remains the self-contained,
-network-aborting built-in. A guard is a code-level host declaration, not a new
-user permission; the pool cannot prove arbitrary handler code follows it.
+network-aborting built-in. In the Rust artifact route the browser owner prints
+through a private DevTools pipe in disposable Linux network and PID namespaces.
+Chromium keeps its own sandbox enabled and disables script execution before
+receiving the document. Startup failure refuses printing, and cancellation or
+the print deadline retires the browser tree and private profile. A guard is a
+code-level host declaration, not a new user permission; the pool cannot prove
+arbitrary handler code follows it.
 
 `search.skip_domains` is deployment-wide, not per-owner. The host mirrors it
 into the package-wide configuration when Settings reloads; the `SearchConfig`

@@ -919,7 +919,7 @@ fn credential_revocation_removes_devices_and_settles_claimed_commands() {
     call(
         &mut engine,
         "desktop.agent.register",
-        json!({"agent_id": "agent-A", "meta": {"name": "mac"}, "user_id": "1", "key_id": "key-1", "now": 100.0}),
+        json!({"agent_id": "agent-A", "meta": {"agent_id":"node-A","name": "mac"}, "user_id": "1", "key_id": "key-1", "now": 100.0}),
     );
     call(
         &mut engine,
@@ -940,6 +940,7 @@ fn credential_revocation_removes_devices_and_settles_claimed_commands() {
         json!({"key_id": "key-1", "user_id": "1"}),
     );
     assert_eq!(plan["removed_agents"], json!(["agent-A"]));
+    assert_eq!(plan["wire_agent_ids"], json!(["node-A"]));
     assert_eq!(plan["settled"][0]["id"], json!("cmd-1"));
     assert_eq!(
         call(

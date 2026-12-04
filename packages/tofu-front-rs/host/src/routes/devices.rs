@@ -2256,23 +2256,6 @@ async fn handle_desktop_token_revoke(
             request_id,
         ));
     }
-    // If bound to a desktop node or a live desktop bridge poll was recently seen,
-    // fall through cleanly to Python for NodeRegistry.forget_credential + live disconnect.
-    if routes.has_recent_desktop_poll() {
-        return None;
-    }
-    let mut idx_payload = Map::new();
-    idx_payload.insert(
-        "namespace".to_owned(),
-        Value::String(NODE_CREDENTIAL_NAMESPACE.to_owned()),
-    );
-    idx_payload.insert("key".to_owned(), Value::String(format!("{owner}:{key_id}")));
-    match routes.query("record.get", idx_payload).await {
-        Ok(Value::Null) => {}
-        Ok(_) => return None,
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-    }
-
     let suffix = match random_hex(8) {
         Ok(h) => h,
         Err(msg) => {
@@ -2287,10 +2270,10 @@ async fn handle_desktop_token_revoke(
     };
     let mut rev_payload = Map::new();
     rev_payload.insert("owner_user_id".to_owned(), Value::from(owner));
-    rev_payload.insert("tenant_id".to_owned(), Value::String(tenant_id));
+    rev_payload.insert("tenant_id".to_owned(), Value::String(tenant_id.clone()));
     rev_payload.insert("credential_id".to_owned(), Value::String(key_id.to_owned()));
     rev_payload.insert("revoked_at".to_owned(), Value::from(now_seconds()));
-    if let Err(err) = routes
+    let receipt = match routes
         .command(
             "credential.revoke",
             rev_payload,
@@ -2298,14 +2281,35 @@ async fn handle_desktop_token_revoke(
         )
         .await
     {
-        return Some(v4_storage_problem(method, &err, path, request_id, false));
+        Ok(receipt) => receipt,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let scope = dispatch::CommandBinding::owner_scope(owner, &tenant_id);
+    routes.resource_presence.forget_credential(owner, key_id);
+    let disconnected = match routes.desktop_commands.engine.disconnect_credential(key_id, &scope) {
+        Ok(mut report) => report["wire_agent_ids"].take(),
+        Err(_) => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "desktop_engine_unavailable",
+                "The desktop command queue is unavailable",
+                path,
+                request_id,
+            ));
+        }
+    };
+    routes.desktop_commands.completed.notify_waiters();
+    routes.notify_devices_changed(owner);
+    if receipt["revoked"] == false {
+        return Some(v4_not_found(method, "bridge token not found", path, request_id));
     }
     Some(v4_json_response(
         method,
         StatusCode::OK,
         &json!({
             "revoked": key_id,
-            "disconnected": [],
+            "disconnected": disconnected,
         }),
         request_id,
     ))

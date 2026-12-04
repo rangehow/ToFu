@@ -324,7 +324,7 @@ fn json_int_default_zero(val: Option<&Value>) -> i64 {
     }
 }
 
-fn row_to_document(row: &Map<String, Value>) -> Value {
+pub(super) fn row_to_document(row: &Map<String, Value>) -> Value {
     let warnings = row
         .get("warnings_json")
         .and_then(Value::as_str)
@@ -751,7 +751,7 @@ async fn handle_asset(
 
 // ── Knowledge writes & lexical search ──────────────────────────────────
 
-async fn fetch_default_status_payload(
+pub(super) async fn fetch_default_status_payload(
     routes: &NativeRoutes,
     owner: i64,
 ) -> Result<Value, RouteStorageError> {

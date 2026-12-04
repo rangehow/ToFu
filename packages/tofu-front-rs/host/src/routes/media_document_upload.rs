@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Value};
-use tofu_knowledge_studio::knowledge::{chunking::chunk_document, ingest, tokenize::index_text};
+use tofu_knowledge_studio::knowledge::indexed_document::{self, ParseError};
 
 use super::media::{attachment_ref, is_safe_basename, knowledge_source_root};
 use super::multipart::parse_multipart;
@@ -43,29 +43,10 @@ fn prepare_document(
     fs::create_dir_all(root)?;
     let mut original = tempfile::NamedTempFile::new_in(root)?;
     original.write_all(bytes)?;
-    let staged = json!({"path":original.path(),"filename":name});
-    let kind = ingest::op_detect_kind(&staged).map_err(|_| UploadError::Unsupported)?;
-    let kind = kind.as_str().ok_or(UploadError::Invalid)?;
-    let payload = json!({"path":original.path(),"kind":kind});
-    let parsed = match kind {
-        ".csv" | ".tsv" => ingest::op_delimited_text(&payload).map_err(|_| UploadError::Invalid)?,
-        ".rtf" => ingest::op_extract_rtf(&payload).map_err(|_| UploadError::Invalid)?,
-        kind if ingest::PLAIN_EXTENSIONS.contains(&kind) => {
-            let (text, warnings) = ingest::decode_plaintext_bytes(bytes, usize::MAX);
-            json!({"text":text,"method":"text-local","warnings":warnings})
-        }
-        _ => return Err(UploadError::Unsupported),
-    };
-    let text = parsed["text"].as_str().ok_or(UploadError::Invalid)?;
-    let mut chunks = chunk_document(text);
-    if chunks.is_empty() {
-        return Err(UploadError::Invalid);
-    }
-    for chunk in &mut chunks {
-        let section = chunk["section"].as_str().ok_or(UploadError::Invalid)?;
-        let content = chunk["content"].as_str().ok_or(UploadError::Invalid)?;
-        chunk["search_text"] = Value::String(index_text(name, section, content, None));
-    }
+    let parsed = indexed_document::parse(name, bytes).map_err(|error| match error {
+        ParseError::Unsupported => UploadError::Unsupported,
+        ParseError::Invalid => UploadError::Invalid,
+    })?;
     let stored_name = format!("{id}.source");
     let source = root.join(&stored_name);
     original.as_file().sync_all()?;
@@ -75,19 +56,16 @@ fn prepare_document(
     File::open(root)?.sync_all()?;
 
     let now = now_seconds();
-    let metadata = json!({
-        "media_kind":"document","status":"ready","mime_type":
-        if kind == ".rtf" { "application/rtf" } else { "text/plain" },
-    });
+    let metadata = json!({"media_kind":"document","status":"ready","mime_type":parsed.mime_type});
     Ok(PreparedDocument {
         source,
         document: json!({
             "id":id,"sha256":digest,"name":name,"stored_name":stored_name,
-            "kind":kind.trim_start_matches('.'),"size_bytes":bytes.len(),"method":parsed["method"],
-            "warnings_json":parsed["warnings"].to_string(),"text_chars":text.chars().count(),
-            "chunk_count":chunks.len(),"pages":parsed["pages"].as_i64().unwrap_or(0),
+            "kind":parsed.kind,"size_bytes":bytes.len(),"method":parsed.method,
+            "warnings_json":parsed.warnings.to_string(),"text_chars":parsed.text_chars,
+            "chunk_count":parsed.chunks.len(),"pages":parsed.pages,
             "scope":"draft","created_at":now,"updated_at":now,
-            "media_metadata_json":metadata.to_string(),"chunks":chunks,"assets":[],
+            "media_metadata_json":metadata.to_string(),"chunks":parsed.chunks,"assets":[],
         }),
     })
 }
@@ -233,5 +211,40 @@ pub(super) async fn upload(
         }
         // A lost response may follow a committed row. Preserve its original file.
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::non_v4::build_stored_zip;
+
+    #[test]
+    fn prepares_a_word_document_source_and_indexes_visible_text() {
+        let body =
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Cost &amp; </w:t></w:r><w:r><w:t>benefit</w:t></w:r></w:p>
+    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Projected revenue</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+    <w:p><w:r><w:instrText>HIDDEN INSTRUCTION</w:instrText></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let source = build_stored_zip(&[("word/document.xml".to_owned(), body.to_vec())]);
+        let directory = tempfile::tempdir().unwrap();
+        let prepared = prepare_document(
+            directory.path(),
+            "budget.docx",
+            &source,
+            "checksum",
+            "draft",
+        )
+        .unwrap_or_else(|_| panic!("Word text must be prepared as a native attachment"));
+        assert_eq!(std::fs::read(&prepared.source).unwrap(), source);
+        assert_eq!(prepared.document["kind"], "docx");
+        assert_eq!(prepared.document["method"], "docx-local");
+        let content = prepared.document["chunks"][0]["content"].as_str().unwrap();
+        assert!(content.contains("Cost & benefit"), "{content}");
+        assert!(content.contains("Projected revenue"), "{content}");
+        assert!(!content.contains("HIDDEN INSTRUCTION"), "{content}");
     }
 }

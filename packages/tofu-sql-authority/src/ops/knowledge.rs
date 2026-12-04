@@ -903,21 +903,38 @@ pub(crate) fn knowledge_document_create(session: &Session<'_>, payload: &Payload
 
 fn knowledge_document_replace(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = owner_id(payload)?;
-    let document = validated_document(payload)?;
+    let mut document = validated_document(payload)?;
     let document_id = document.id.as_str();
     session.lock_key("knowledge.document", &format!("{user_id}:{document_id}"));
     let current = session.fetch_one(
-        "SELECT id FROM storage_knowledge_documents WHERE user_id=? AND id=?",
+        "SELECT * FROM storage_knowledge_documents WHERE user_id=? AND id=?",
         &params![user_id, document_id],
     )?;
-    if current.is_none() {
-        return Ok(Value::Null);
-    }
+    let Some(current) = current else { return Ok(Value::Null) };
     let old_assets = session.fetch_all(
         "SELECT stored_name FROM storage_knowledge_assets \
          WHERE user_id=? AND document_id=? ORDER BY ordinal",
         &params![user_id, document_id],
     )?;
+    if let Some(expected) = payload.get("expected_updated_at") {
+        let expected = expected.as_f64().filter(|value| value.is_finite() && *value >= 0.0)
+            .ok_or_else(|| protocol_error("Invalid knowledge document reindex condition"))?;
+        if col_float(&current, "updated_at")? != expected
+            || col_str(&current, "sha256")? != document.sha256
+            || col_str(&current, "stored_name")? != document.stored_name
+            || col_str_or(&current, "scope", "library") != document.scope
+            || col_float(&current, "created_at")? != document.created_at
+            || col_str(&current, "name")? != document.name
+            || i128::from(current.int("size_bytes")?) != document.size_bytes
+            || col_str_or(&current, "media_metadata_json", "{}") != document.media_metadata_json
+            || !old_assets.is_empty() || !document.assets.is_empty()
+        {
+            return Err(StorageError::new(
+                "database_conflict", "Knowledge document changed before reindex",
+            ).into());
+        }
+        document.updated_at = now_seconds().max(expected.next_up());
+    }
     session.execute(
         "DELETE FROM storage_knowledge_chunk_assets WHERE user_id=? AND document_id=?",
         &params![user_id, document_id],

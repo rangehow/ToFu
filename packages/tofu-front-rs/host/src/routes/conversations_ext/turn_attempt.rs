@@ -4,6 +4,7 @@ use tofu_conversation_sync::command_policy::{
     validate_create_attempt_request, ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
 };
 
+use super::turn_references::owned_references;
 use super::turn_submit::{meaningful, ordinary_config, protected, scoped_tenant, valid_reply_quotes, AdmissionError};
 use super::*;
 use crate::routes::{raw_json_response, sha256_hex, v4_json_response, v4_problem_with_code};
@@ -105,21 +106,26 @@ pub(super) async fn submit(
                 "attachments",
                 "videos",
                 "pdfTexts",
-                "convRefs",
             ]
             .iter()
             .any(|key| input.get(*key).is_some_and(meaningful))
             {
                 return unsupported();
             }
-            let Some(content) = input
-                .get("content")
-                .and_then(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-            else {
-                return bad_request("Edited input must contain text");
+            let references = match owned_references(routes, principal, owner, conversation_id, input.get("convRefs")).await {
+                Ok(references) => references,
+                Err(error) => return error.response(method, path, request_id),
             };
+            let Some(content) = input.get("content").and_then(Value::as_str) else {
+                return bad_request("Edited input must contain text or a conversation reference");
+            };
+            if content.trim().is_empty() && references.as_ref().is_none_or(Vec::is_empty) {
+                return bad_request("Edited input must contain text or a conversation reference");
+            }
             let mut projection = Map::from_iter([("content".into(), json!(content))]);
+            if let Some(references) = references {
+                projection.insert("convRefs".into(), Value::Array(references));
+            }
             if let Some(quotes) = input.get("replyQuotes").filter(|quotes| !quotes.is_null()) {
                 if !valid_reply_quotes(quotes) {
                     return bad_request("replyQuotes must be an array of strings");

@@ -1260,6 +1260,17 @@ fn valid_reply_quotes(value: &Value) -> bool {
     value.as_array().is_some_and(|quotes| quotes.iter().all(Value::is_string))
 }
 
+fn valid_conversation_references(value: &Value) -> bool {
+    value.as_array().is_some_and(|refs| refs.iter().all(|reference| {
+        reference["id"].as_str().is_some_and(|id| !id.is_empty())
+            && reference["title"].is_string()
+    }))
+}
+
+fn has_conversation_references(value: &Value) -> bool {
+    value.as_array().is_some_and(|refs| !refs.is_empty())
+}
+
 fn apply_attended_input_edit(previous: &Obj, input_update: &Value) -> OpResult<Obj> {
     let update = input_update.as_object().expect("validated attended input update");
     let mut next = if let Some(context) = update.get("contextSnapshot") {
@@ -1274,6 +1285,9 @@ fn apply_attended_input_edit(previous: &Obj, input_update: &Value) -> OpResult<O
     };
     if let Some(quotes) = update.get("replyQuotes") {
         next.insert("replyQuotes".into(), quotes.clone());
+    }
+    if let Some(references) = update.get("convRefs") {
+        next.insert("convRefs".into(), references.clone());
     }
     if previous.get("content") == update.get("content") {
         return Ok(next);
@@ -1548,9 +1562,12 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         if !update.is_null() {
             let valid = update.as_object().is_some_and(|fields| {
                 if regenerate {
-                    fields.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes"))
+                    fields.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs"))
                         && fields.get("replyQuotes").is_none_or(valid_reply_quotes)
-                        && update["content"].as_str().is_some_and(|text| !text.trim().is_empty())
+                        && fields.get("convRefs").is_none_or(valid_conversation_references)
+                        && update["content"].as_str().is_some_and(|text| {
+                            !text.trim().is_empty() || has_conversation_references(&update["convRefs"])
+                        })
                         && fields.get("contextSnapshot").is_none_or(|context| {
                             context.is_null() || context.get("snapshot").is_some_and(Value::is_object)
                         })
@@ -1689,9 +1706,14 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         let projection = projection_map(session, &parent)?;
         if public["actor"] != "assistant" || public["kind"] != "reply" || parent.text("actor") != "human"
             || truthy(&public["runId"]) || !parent.text("run_id").is_empty()
-            || !get(&projection, "content").as_str().is_some_and(|text| !text.trim().is_empty())
-            || ["images", "attachments", "videos", "pdfTexts", "convRefs"].iter()
+            || !get(&projection, "content").as_str().is_some_and(|text| {
+                !text.trim().is_empty() || has_conversation_references(get(&projection, "convRefs"))
+            })
+            || ["images", "attachments", "videos", "pdfTexts"].iter()
                 .any(|key| truthy(get(&projection, key)))
+            || projection.get("convRefs").is_some_and(|refs| {
+                truthy(refs) && (operation != "regenerate" || !valid_conversation_references(refs))
+            })
             || projection.get("replyQuotes").is_some_and(|quotes| {
                 truthy(quotes) && (operation != "regenerate" || !valid_reply_quotes(quotes))
             })

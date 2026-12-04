@@ -11,6 +11,7 @@ use tofu_conversation_sync::command_policy::{
 use tofu_conversation_sync::execution_identity::{capture_execution_identity, IdentityContract};
 use tofu_conversation_sync::workspace::resolve_workspace_config;
 
+use super::turn_references::owned_references;
 use super::*;
 use crate::routes::{sha256_hex, v4_json_response, v4_problem_with_code};
 
@@ -71,7 +72,13 @@ pub(super) fn protected(conversation_id: &str, settings: &Map<String, Value>) ->
         })
 }
 
-fn text_input(parsed: &Map<String, Value>) -> Option<(&str, Option<&Value>)> {
+struct TextInput<'a> {
+    text: &'a str,
+    quotes: Option<&'a Value>,
+    references: Option<&'a Value>,
+}
+
+fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
     let input = parsed.get("inputTurn").filter(|input| !input.is_null());
     let message = parsed.get("message").filter(|message| !message.is_null());
     let (input, content_key) = match (input, message) {
@@ -79,28 +86,28 @@ fn text_input(parsed: &Map<String, Value>) -> Option<(&str, Option<&Value>)> {
         (None, Some(message)) => (message, "text"),
         _ => return None,
     };
-    let (text, quotes) = if let Some(text) = input.as_str() {
-        (text, None)
+    if let Some(text) = input.as_str() {
+        return Some(TextInput { text, quotes: None, references: None });
     } else {
         let input = input.as_object()?;
         if input.iter().any(|(key, value)| match key.as_str() {
             "content" | "text" | "timestamp" | "createdAt" | "_msgId" | "ctx" | "_ctx"
-            | "replyQuotes" => false,
+            | "replyQuotes" | "convRefs" => false,
             "role" => value != "user",
             "type" => value != "text" && value != "message",
-            "images" | "attachments" | "pdfTexts" | "videos" | "convRefs" => {
+            "images" | "attachments" | "pdfTexts" | "videos" => {
                 meaningful(value)
             }
             _ => true,
         }) {
             return None;
         }
-        (
-            input.get(content_key).and_then(Value::as_str)?,
-            input.get("replyQuotes").filter(|quotes| !quotes.is_null()),
-        )
-    };
-    (!text.trim().is_empty()).then_some((text, quotes))
+        Some(TextInput {
+            text: input.get(content_key).and_then(Value::as_str)?,
+            quotes: input.get("replyQuotes").filter(|quotes| !quotes.is_null()),
+            references: input.get("convRefs").filter(|refs| !refs.is_null()),
+        })
+    }
 }
 
 pub(super) fn valid_reply_quotes(value: &Value) -> bool {
@@ -293,6 +300,10 @@ pub(super) fn ordinary_config(
     if ensure_managed_directory(&root, Path::new(workspace)).is_err() {
         return Err(AdmissionError::Unavailable);
     }
+    let mut config = config;
+    if principal.has_scope("conversations") {
+        config.insert("_loadOwnedConversationReferences".into(), Value::Bool(true));
+    }
     Ok(config)
 }
 
@@ -361,7 +372,7 @@ pub(super) async fn submit(
     }) {
         return bad_request("Invalid Turn lane or parent");
     }
-    let Some((text, quotes)) = text_input(&parsed) else {
+    let Some(TextInput { text, quotes, references }) = text_input(&parsed) else {
         return unsupported("Only ordinary text Turns are available here");
     };
     if quotes.is_some_and(|quotes| !valid_reply_quotes(quotes)) {
@@ -430,6 +441,13 @@ pub(super) async fn submit(
     if document.is_some() && expected_revision.is_none() {
         return unavailable();
     }
+    let references = match owned_references(routes, principal, owner, conversation_id, references).await {
+        Ok(references) => references,
+        Err(error) => return error.response(method, path, request_id),
+    };
+    if text.trim().is_empty() && references.as_ref().is_none_or(Vec::is_empty) {
+        return bad_request("A message or conversation reference is required");
+    }
     let mut config = match ordinary_config(
         routes,
         principal,
@@ -488,6 +506,9 @@ pub(super) async fn submit(
     });
     if let Some(quotes) = quotes.filter(|quotes| meaningful(quotes)) {
         input_projection["replyQuotes"] = quotes.clone();
+    }
+    if let Some(references) = references.filter(|references| !references.is_empty()) {
+        input_projection["convRefs"] = Value::Array(references);
     }
     let mut payload = plan["pairKwargs"].as_object().cloned().unwrap_or_default();
     payload.extend(Map::from_iter([

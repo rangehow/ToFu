@@ -511,13 +511,14 @@ fn translate_sse_line_to_openai_chunk(
 /// Run one JSON completion through the shared provider request and response codecs.
 pub(super) async fn auxiliary_chat_text(
     target: &ResolvedProviderTarget,
+    endpoint: &str,
     messages: &[Value],
     max_tokens: u64,
 ) -> Result<String, StatusCode> {
-    let (url, headers, body) = build_upstream_chat_request(
+    let (_, headers, body) = build_upstream_chat_request(
         target, messages, None, false, Some(0.0), Some(max_tokens), None,
     );
-    let response = request_bytes("POST", &url, &headers, Some(body), DEFAULT_LLM_TIMEOUT_SECS,
+    let response = request_bytes("POST", endpoint, &headers, Some(body), DEFAULT_LLM_TIMEOUT_SECS,
         false, MAX_UPSTREAM_JSON_BYTES).await.map_err(|error| {
             if error.timed_out { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY }
         })?;

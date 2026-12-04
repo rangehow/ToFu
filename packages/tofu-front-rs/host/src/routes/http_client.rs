@@ -641,7 +641,6 @@ pub(crate) struct ResolvedProviderTarget {
     pub(crate) base_url: String,
     pub(crate) protocol: String,
     pub(crate) api_key: String,
-    pub(crate) credential_id: Option<String>,
     pub(crate) extra_headers: Vec<(String, String)>,
 }
 
@@ -652,7 +651,7 @@ fn str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> &'a str {
         .unwrap_or("")
 }
 
-async fn resolve_secret_plaintext(
+pub(super) async fn resolve_secret_plaintext(
     routes: &NativeRoutes,
     owner_user_id: i64,
     tenant_id: &str,
@@ -902,7 +901,6 @@ pub(crate) async fn resolve_owner_provider_target(
         base_url,
         protocol,
         api_key,
-        credential_id: cred_obj.map(|credential| str_field(credential, "credential_id").to_owned()),
         extra_headers,
     })
 }

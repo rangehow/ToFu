@@ -4,11 +4,11 @@ use super::{
     cas_update_goal, get_goal_row, load_newest_dispatch_rows, project_unlinked_goal_view, GoalError,
 };
 use crate::auth::AuthContext;
-use crate::routes::http_client::{resolve_owner_provider_target, ResolvedProviderTarget};
+use crate::routes::http_client::{resolve_secret_plaintext, ResolvedProviderTarget};
 use crate::routes::llm_live::auxiliary_chat_text;
 use crate::routes::{
-    now_millis, require_owner_id, tenant_id_str, v4_json_response, v4_problem_with_code,
-    v4_unauthorized, NativeRoutes,
+    now_millis, now_seconds, require_owner_id, tenant_id_str, v4_json_response,
+    v4_problem_with_code, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{Method, Response, StatusCode};
@@ -142,16 +142,14 @@ async fn run(routes: &NativeRoutes, (owner, tenant, goal_id): &Key) -> Completio
         "myday_decompose_build_messages",
         &json!({"goal": goal, "workers": workers}),
     )?;
-    let target = resolve_owner_provider_target(routes, *owner, tenant, None, None, "chat")
-        .await
-        .map_err(|_| Failure::Model(StatusCode::SERVICE_UNAVAILABLE))?;
-    check_key_health(routes, *owner, &target).await?;
+    let (target, endpoint, outputs) = authorized_text_target(routes, *owner, tenant).await?;
     let content = auxiliary_chat_text(
         &target,
+        &endpoint,
         messages
             .as_array()
             .ok_or(Failure::Model(StatusCode::INTERNAL_SERVER_ERROR))?,
-        DISPATCH_CHAT_MAX_OUTPUT_TOKENS,
+        outputs,
     )
     .await
     .map_err(Failure::Model)?;
@@ -188,38 +186,168 @@ fn call(operation: &str, payload: &Value) -> Result<Value, Failure> {
         .map_err(|_| Failure::Model(StatusCode::INTERNAL_SERVER_ERROR))
 }
 
-async fn check_key_health(
+async fn authorized_text_target(
     routes: &NativeRoutes,
     owner: i64,
-    target: &ResolvedProviderTarget,
-) -> Result<(), Failure> {
-    // Public providers without stored credentials have no key-health identity.
-    let Some(credential) = target.credential_id.as_deref() else {
-        return Ok(());
+    tenant: &str,
+) -> Result<(ResolvedProviderTarget, String, u64), Failure> {
+    use tofu_model_routing::domain::parse_native_model_selection;
+    use tofu_model_routing::native_route::{
+        capability_routes_for_authority, native_route_finalize, native_route_prepare,
     };
+    use tofu_model_routing::selection::CompiledAuthority;
+    use tofu_model_routing::traversal::{compile_candidates, CompileOptions};
+
     let unavailable = Failure::Model(StatusCode::SERVICE_UNAVAILABLE);
-    if credential.is_empty() {
-        return Err(unavailable);
-    }
-    let path = routes.config_dir().join("key_stats.json");
-    let snapshot: Value = match tokio::fs::read(path).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| unavailable.clone())?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(unavailable),
+    let query = json!({"owner_user_id": owner, "tenant_id": tenant});
+    let mut row = routes
+        .query("model_routing.get", query.as_object().unwrap().clone())
+        .await
+        .map_err(|error| Failure::Goal(GoalError::Storage(error)))?;
+    let revision = row["revision"]
+        .as_i64()
+        .ok_or_else(|| unavailable.clone())?;
+    let authority = CompiledAuthority::from_normalized(row["document"].take())
+        .map_err(|_| unavailable.clone())?;
+    let options = CompileOptions {
+        required_capabilities: vec!["text".into()],
+        required_protocols: vec!["openai".into(), "anthropic".into(), "local".into()],
+        required_context: 1,
+        price_currency: "USD".into(),
+        now: now_seconds() as f64,
+        ..CompileOptions::default()
     };
-    let key = format!("owner:{owner}:{}::{credential}", target.provider_id);
-    let verdict = tofu_core_utils::key_stats::dispatch(
-        &mut tofu_core_utils::rpc::RpcState::new(),
-        "ks_is_key_enabled",
-        &json!({
-            "pk": key, "model": target.wire_model, "strict": true,
-            "stats": snapshot["keys"], "overrides": snapshot["overrides"],
-        }),
+    let supported = capability_routes_for_authority(
+        &authority,
+        "text",
+        &options.required_protocols,
+        options.now,
     )
-    .map_err(|_| unavailable)?;
-    if verdict["enabled"] == true {
-        Ok(())
-    } else {
-        Err(Failure::Model(StatusCode::PAYMENT_REQUIRED))
+    .map_err(|_| unavailable.clone())?;
+    let mut stopped = false;
+    let snapshot = read_key_health(routes).await?;
+    for choice in supported {
+        let selection =
+            parse_native_model_selection(&choice["selection"]).map_err(|_| unavailable.clone())?;
+        let compiled = compile_candidates(&authority, &selection, &options, None)
+            .map_err(|_| unavailable.clone())?;
+        for candidate in compiled
+            .candidates
+            .into_iter()
+            .filter(|candidate| candidate.offering["offering_id"] == choice["offering_id"])
+        {
+            let candidate = candidate.to_json();
+            let Some(credential) = candidate["credential"]["credential_id"].as_str() else {
+                continue;
+            };
+            let key = format!(
+                "owner:{owner}:{}::{credential}",
+                choice["provider_id"].as_str().unwrap_or_default()
+            );
+            if !key_is_enabled(
+                &snapshot,
+                &key,
+                candidate["deployment"]["wire_model_id"]
+                    .as_str()
+                    .unwrap_or_default(),
+            )? {
+                stopped = true;
+                continue;
+            }
+            let Ok(prepared) = native_route_prepare(
+                std::slice::from_ref(&candidate),
+                owner,
+                tenant,
+                revision,
+                false,
+                None,
+            ) else {
+                continue;
+            };
+            let reference = prepared["secret_reference"].as_str().unwrap_or_default();
+            let secret = if reference.is_empty() {
+                None
+            } else {
+                let Some(secret) = resolve_secret_plaintext(routes, owner, tenant, reference).await
+                else {
+                    continue;
+                };
+                Some(secret)
+            };
+            let Ok(binding) = native_route_finalize(
+                &candidate,
+                prepared["base_url"].as_str().unwrap_or_default(),
+                prepared["headers"]
+                    .as_object()
+                    .ok_or_else(|| unavailable.clone())?,
+                prepared["metadata"]
+                    .as_object()
+                    .ok_or_else(|| unavailable.clone())?,
+                secret.as_deref(),
+                owner,
+                tenant,
+                revision,
+                &[],
+                false,
+                None,
+            ) else {
+                continue;
+            };
+            let info = &binding["metadata"];
+            let private = &binding["private"];
+            let Some(endpoint) = private["endpoint"].as_str() else {
+                continue;
+            };
+            if !endpoint.starts_with("https://") && info["local_inference"] != true {
+                continue;
+            }
+            let target = ResolvedProviderTarget {
+                model_id: info["logical_model"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                wire_model: info["wire_model"].as_str().unwrap_or_default().to_owned(),
+                provider_id: info["provider_id"].as_str().unwrap_or_default().to_owned(),
+                base_url: info["base_url"].as_str().unwrap_or_default().to_owned(),
+                protocol: info["protocol"].as_str().unwrap_or_default().to_owned(),
+                api_key: String::new(),
+                extra_headers: private["headers"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+                    .collect(),
+            };
+            let outputs = info["max_output_tokens"]
+                .as_u64()
+                .filter(|&limit| limit > 0)
+                .map_or(DISPATCH_CHAT_MAX_OUTPUT_TOKENS, |limit| {
+                    limit.min(DISPATCH_CHAT_MAX_OUTPUT_TOKENS)
+                });
+            return Ok((target, endpoint.to_owned(), outputs));
+        }
     }
+    Err(if stopped {
+        Failure::Model(StatusCode::PAYMENT_REQUIRED)
+    } else {
+        unavailable
+    })
+}
+
+async fn read_key_health(routes: &NativeRoutes) -> Result<Value, Failure> {
+    let unavailable = Failure::Model(StatusCode::SERVICE_UNAVAILABLE);
+    match tokio::fs::read(routes.config_dir().join("key_stats.json")).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| unavailable),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(_) => Err(unavailable),
+    }
+}
+
+fn key_is_enabled(snapshot: &Value, key: &str, model: &str) -> Result<bool, Failure> {
+    let verdict = tofu_core_utils::key_stats::dispatch(
+        &mut tofu_core_utils::rpc::RpcState::new(), "ks_is_key_enabled",
+        &json!({"pk": key, "model": model, "strict": true,
+            "stats": snapshot.get("stats").unwrap_or(&snapshot["keys"]), "overrides": snapshot["overrides"]}),
+    ).map_err(|_| Failure::Model(StatusCode::SERVICE_UNAVAILABLE))?;
+    Ok(verdict["enabled"] == true)
 }

@@ -996,7 +996,21 @@ async fn myday_decomposition_persists_pending_suggestions_for_the_owned_goal() {
         r#"{"items":[{"text":"Draft the release checklist"}]}"#, Some(Arc::clone(&exchange)),
     ).await;
     let store = Wave8MockStore::new();
-    store.set_mock_provider(&format!("http://{mock_provider}"));
+    let set_myday_provider = |address| {
+        *store.model_routing_doc.lock().unwrap() = Some(json!({
+            "contract_version":"tofu.model-routing/v2", "revision":1,
+            "creators":[{"creator_id":"local","name":"Local"}],
+            "models":[{"creator_id":"local","model_id":"mock-gpt","display_name":"Mock","capabilities":["text"],"context_window":8192}],
+            "providers":[{"provider_id":"mock-openai","name":"Mock","scope":"local"}],
+            "provider_accesses":[{"provider_access_id":"myday-local","provider_id":"mock-openai","enabled":true,"quota_policy":{}}],
+            "connections":[{"connection_id":"myday-local","provider_access_id":"myday-local","base_url":format!("http://{address}"),"protocol":"local","priority":1,"enabled":true}],
+            "credentials":[{"credential_id":"myday-key","provider_access_id":"myday-local","kind":"local_identity","enabled":true,"secret_reference":"","authorization":{"connection_ids":["myday-local"],"models":[{"creator_id":"local","model_id":"mock-gpt"}]},"quota_policy":{}}],
+            "offerings":[{"offering_id":"myday-local","provider_access_id":"myday-local","identity_state":"confirmed","model":{"creator_id":"local","model_id":"mock-gpt"},"capabilities":["text"],"context_window":8192,"enabled":true,"stale":false,"priority":1}],
+            "deployments":[{"deployment_id":"myday-local","offering_id":"myday-local","connection_id":"myday-local","wire_model_id":"mock-gpt","priority":1,"max_output_tokens":2048,"identity_confidence":"high","probe_status":"passed"}],
+            "revocation_history":[]
+        }));
+    };
+    set_myday_provider(mock_provider);
     let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
         .with_data_dir(tmp.0.join("data"));
     let owner = make_principal(1, "myday-owner", &["admin"]);
@@ -1057,13 +1071,10 @@ async fn myday_decomposition_persists_pending_suggestions_for_the_owned_goal() {
     assert!(before.0["items"].as_array().unwrap().iter().any(|stored| stored["id"] == item["id"]));
     assert!(before.0["decomposedAt"].is_number());
 
-    store.model_routing_doc.lock().unwrap().as_mut().unwrap()["credentials"] = json!([
-        {"provider_id":"mock-openai", "credential_id":"myday-key", "enabled":true}
-    ]);
     let config = tmp.0.join("data/config");
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(config.join("key_stats.json"), json!({
-        "keys":{"owner:1:mock-openai::myday-key":{"exhausted_models":{"mock-gpt":"credit exhausted"}}},
+        "stats":{"owner:1:mock-openai::myday-key":{"exhausted_models":{"mock-gpt":"credit exhausted"}}},
         "overrides":{"owner:1:mock-openai::myday-key":true}
     }).to_string()).unwrap();
     let stopped = routes.handle(&Method::POST, &route, None, &headers, Bytes::new(), Some(&owner), "billing-stop").await.unwrap();
@@ -1072,7 +1083,8 @@ async fn myday_decomposition_persists_pending_suggestions_for_the_owned_goal() {
     assert_eq!(store.records.lock().unwrap()[&key], before);
 
     let invalid_provider = spawn_mock_external_http_server("No structured suggestions", None).await;
-    store.set_mock_provider(&format!("http://{invalid_provider}"));
+    std::fs::remove_file(config.join("key_stats.json")).unwrap();
+    set_myday_provider(invalid_provider);
     let failed = routes.handle(&Method::POST, &route, None, &headers, Bytes::new(), Some(&owner), "invalid-suggestions").await.unwrap();
     assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(store.records.lock().unwrap()[&key], before);

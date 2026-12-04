@@ -14,7 +14,7 @@ use tofu_oauth::cloaking::{build_codex_headers, CODEX_CLIENT_VERSION, CODEX_USER
 use tofu_oauth::codex_native::validate_codex_account_snapshot;
 use tofu_oauth::flow_manager::{validate_codex_destination, validate_scoped_native_headers};
 use tofu_oauth::jwt::account_fingerprint;
-use tofu_oauth::token_store::read_owned_codex_login;
+use tofu_oauth::token_store::{read_legacy_codex_login, LocalCodexFiles};
 
 #[derive(Clone)]
 enum Credential {
@@ -303,10 +303,11 @@ impl Route {
 
 fn bearer_digest(snapshot: &Value) -> Option<String> {
     let token = snapshot["access_token"].as_str()?;
-    Some(hex::encode(ring::digest::digest(
-        &ring::digest::SHA256,
-        token.as_bytes(),
-    )))
+    let source = serde_json::to_vec(snapshot.get("source_binding")?).ok()?;
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(&source);
+    digest.update(token.as_bytes());
+    Some(hex::encode(digest.finish()))
 }
 
 async fn legacy_snapshot(config: &Path, owner: i64, tenant: &str) -> Option<Value> {
@@ -317,7 +318,26 @@ async fn legacy_snapshot(config: &Path, owner: i64, tenant: &str) -> Option<Valu
     let config = config.to_path_buf();
     let tenant = tenant.to_owned();
     tokio::task::spawn_blocking(move || {
-        read_owned_codex_login(&config, owner, &tenant, fallback, now_seconds())
+        let codex_home = std::env::var("CODEX_HOME").ok();
+        let home_dir =
+            std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
+        #[cfg(unix)]
+        let expected_uid = Some(rustix::process::geteuid().as_raw());
+        #[cfg(not(unix))]
+        let expected_uid = None;
+        let local_files = LocalCodexFiles {
+            codex_home: codex_home.as_deref(),
+            home_dir: &home_dir,
+            expected_uid,
+        };
+        read_legacy_codex_login(
+            &config,
+            owner,
+            &tenant,
+            fallback,
+            now_seconds(),
+            Some(local_files),
+        )
     })
     .await
     .ok()?
@@ -378,6 +398,73 @@ mod tests {
 
     // The fixture token has a synthetic ChatGPT subject and no usable signature.
     const TOKEN: &str = "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZXN0In19.fixture";
+
+    fn write_private_file(path: &Path, document: &Value) {
+        use std::io::Write;
+
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.open(path).unwrap();
+        output.write_all(document.to_string().as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn shared_codex_login_is_bound_to_the_local_reference_and_cli_account() {
+        const CLI_TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0LXRlc3QifX0.fixture";
+        let temp = tempfile::tempdir().unwrap();
+        let oauth_dir = temp.path().join("oauth");
+        let cli_dir = temp.path().join("cli");
+        std::fs::create_dir(&oauth_dir).unwrap();
+        std::fs::create_dir(&cli_dir).unwrap();
+        write_private_file(
+            &cli_dir.join("auth.json"),
+            &json!({
+                "auth_mode":"chatgpt",
+                "tokens":{"account_id":"acct-test","access_token":CLI_TOKEN},
+            }),
+        );
+        let stored = oauth_dir.join("codex.json");
+        let mut reference =
+            json!({"kind":"local","owner_user_id":1,"tenant_id":"","account_id":"acct-test"});
+        let write_reference = |reference: &Value| {
+            write_private_file(&stored, &json!({"codex_shared_reference":reference}));
+        };
+        let read = |owner, tenant, personal_owner, now| {
+            let files = LocalCodexFiles {
+                codex_home: cli_dir.to_str(),
+                home_dir: "",
+                expected_uid: None,
+            };
+            read_legacy_codex_login(temp.path(), owner, tenant, personal_owner, now, Some(files))
+        };
+        write_reference(&reference);
+        let initial = read(1, "", Some(1), 100.0).unwrap();
+        assert_eq!(initial["access_token"], CLI_TOKEN);
+        assert!(read(1, "", None, 100.0).is_none());
+        assert!(read(2, "", Some(1), 100.0).is_none());
+        assert!(read(1, "tenant-two", Some(1), 100.0).is_none());
+        assert!(read(1, "", Some(1), 4_102_444_800.0).is_none());
+        reference["account_id"] = json!("unrelated");
+        write_reference(&reference);
+        assert!(read(1, "", Some(1), 100.0).is_none());
+        reference["account_id"] = json!("acct-test");
+        reference["kind"] = json!("desktop");
+        write_reference(&reference);
+        assert!(read(1, "", Some(1), 100.0).is_none());
+        reference["kind"] = json!("local");
+        reference["recorded_at"] = json!(200);
+        write_reference(&reference);
+        let updated = read(1, "", Some(1), 100.0).unwrap();
+        assert_eq!(updated["access_token"], initial["access_token"]);
+        assert_ne!(bearer_digest(&updated), bearer_digest(&initial));
+        write_private_file(&oauth_dir.join("codex.json.shared-disabled"), &json!(true));
+        assert!(read(1, "", Some(1), 100.0).is_none());
+    }
 
     struct Store {
         document: Mutex<Value>,
@@ -640,13 +727,10 @@ mod tests {
             "owner_user_id":7,"tenant_id":"team","account_id":"acct-test",
             "expire":now_seconds() + 1800.0,"access_token":TOKEN,
         });
-        std::fs::write(&local_token, token.to_string()).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&local_token, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        assert!(read_owned_codex_login(config.path(), 7, "team", None, now_seconds()).is_some());
+        write_private_file(&local_token, &token);
+        assert!(
+            read_legacy_codex_login(config.path(), 7, "team", None, now_seconds(), None).is_some()
+        );
         let legacy = match super::super::authorized_text_target(
             &store,
             config.path(),
@@ -692,8 +776,8 @@ mod tests {
         personal_file.remove("tenant_id");
         std::fs::write(&local_token, Value::Object(personal_file).to_string()).unwrap();
         let now = now_seconds();
-        assert!(read_owned_codex_login(config.path(), 1, "", None, now).is_none());
-        assert!(read_owned_codex_login(config.path(), 1, "", Some(1), now).is_some());
-        assert!(read_owned_codex_login(config.path(), 7, "", Some(1), now).is_none());
+        assert!(read_legacy_codex_login(config.path(), 1, "", None, now, None).is_none());
+        assert!(read_legacy_codex_login(config.path(), 1, "", Some(1), now, None).is_some());
+        assert!(read_legacy_codex_login(config.path(), 7, "", Some(1), now, None).is_none());
     }
 }

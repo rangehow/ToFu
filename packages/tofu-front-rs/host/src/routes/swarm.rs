@@ -11,10 +11,8 @@
 //! owner, the status route falls through cleanly to Python so the resident
 //! execution host's live in-memory swarm progress answers without lag.
 //!
-//! Intentionally kept proxied to Python:
-//! - `POST /api/v4/swarm/abort/{task_id}`, `POST /api/v4/agents/swarm/abort/{task_id}`,
-//!   `POST /api/v4/swarm/runs/{swarm_id}/agents/{agent_id}/stop` (send live abort/stop
-//!   signals to the resident execution host via command control).
+//! The composed API sends abort and per-agent stop to the authenticated
+//! resident execution owner through the native command-control port.
 
 mod control;
 

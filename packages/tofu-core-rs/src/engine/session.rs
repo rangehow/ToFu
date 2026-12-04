@@ -297,7 +297,8 @@ impl Loop<'_> {
             }
             if let Some(ref budget_cfg) = self.runtime.context_budget {
                 let active_model = self.fallback.model_for_request(false).to_owned();
-                match enforce_context_before_round(
+                let mut summary_usage = None;
+                let enforcement = enforce_context_before_round(
                     budget_cfg,
                     &active_model,
                     round,
@@ -305,7 +306,21 @@ impl Loop<'_> {
                     self.ports.provider,
                     self.ports.store,
                     self.cancel,
-                ) {
+                    &mut summary_usage,
+                );
+                if let Some(usage) = summary_usage {
+                    let fields = self.trace.usage_totals.record_round(
+                        round,
+                        &active_model,
+                        "SUMMARY",
+                        &usage,
+                    );
+                    self.trace.usage_rounds.push(usage);
+                    if self.runtime.emit_round_usage {
+                        self.emit("round_usage", fields);
+                    }
+                }
+                match enforcement {
                     ContextEnforcement::Admitted { events, .. } => {
                         for (ev_type, fields) in events {
                             self.emit(ev_type, fields);

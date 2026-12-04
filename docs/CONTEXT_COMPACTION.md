@@ -759,6 +759,10 @@ Economic eligibility estimates run only for proactive compaction. Manual and
 hard-window compaction still enforce source preservation, fidelity, capacity and
 durable adoption, but do not scan cold history or restored snapshots for unused
 return-on-cost estimates. Paid summary usage remains accounted on every path.
+The resident Rust engine records provider-reported L2 tokens once in the
+owning attempt's `round_usage` stream with tag `SUMMARY`. The same attempt's
+settlement includes those tokens even when the returned summary is incomplete
+and cannot be archived or applied.
 Keeping those scans on mandatory paths adds history-sized work without changing
 their admission decision; sharing the candidate policy keeps the economic path
 and its conservative restoration reserve intact.

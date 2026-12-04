@@ -442,6 +442,113 @@ fn read_worker_job(client: &StorageV2Client, task_id: &str) -> Value {
 }
 
 #[test]
+fn resident_records_provider_summary_usage_before_reply_or_compaction_failure() {
+    use tofu_core_rs::engine::storage_v2::list_compaction_archives;
+
+    let root = unique_test_dir("summary-usage");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let client = db.client();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&requests);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        let is_summary = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["content"].as_str().is_some_and(|text| {
+                    text.starts_with("Summarize the following conversation segment:")
+                })
+            });
+        let incomplete = request.to_string().contains("INCOMPLETE-SOURCE");
+        observed.lock().unwrap().push((is_summary, request));
+        let (text, reason, input, output) = match (is_summary, incomplete) {
+            (true, false) => ("Stored fixture summary.", "stop", 200, 30),
+            (true, true) => ("Truncated fixture summary.", "length", 210, 31),
+            (false, _) => ("Reply after compaction.", "stop", 90, 10),
+        };
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        .unwrap();
+        let end = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices": [{"delta": {}, "finish_reason": reason}],
+                "usage": {"prompt_tokens": input, "completion_tokens": output}
+            }),
+        );
+        sse_chunk(&mut socket, &(sse_text(text) + &end)).unwrap();
+        write!(socket, "0\r\n\r\n").unwrap();
+    });
+    let child = ResidentChild::spawn(
+        &storage,
+        &root.join("data"),
+        &root.join("control.json"),
+        &provider.base_url(),
+        "summary-usage-worker",
+        root.join("engine.stderr"),
+    );
+
+    for (conversation, input_marker, expected_status, expected_tokens) in [
+        ("summary-accepted", "COMPLETE-SOURCE", "completed", 330),
+        ("summary-declined", "INCOMPLETE-SOURCE", "failed", 241),
+    ] {
+        let (turn_id, _, _) = enqueue_turn(
+            &client,
+            conversation,
+            "Latest question.",
+            json!({
+                "model": "gpt-4.1",
+                "contextWindow": 1800,
+                "maxTokens": 200,
+                "messages": [
+                    {"role": "system", "content": "Task system prompt."},
+                    {"role": "user", "content": format!("{input_marker}: {}", "history ".repeat(1400))},
+                    {"role": "assistant", "content": "Previous answer."},
+                    {"role": "user", "content": "Latest question."}
+                ]
+            }),
+            conversation,
+        );
+        let turn = wait_until(conversation, || {
+            let turn = read_turn_record(&client, OWNER_ID, conversation, &turn_id).ok()?;
+            matches!(turn["status"].as_str(), Some("completed" | "failed")).then_some(turn)
+        });
+        assert_eq!(turn["status"], expected_status, "{turn}");
+        assert_eq!(turn["settlement"]["usage"]["totalTokens"], expected_tokens);
+        let expected_requests = if expected_status == "completed" { 2 } else { 1 };
+        assert_eq!(turn["projection"]["usage"]["rounds"], expected_requests);
+
+        let archives = list_compaction_archives(&client, OWNER_ID, conversation).unwrap();
+        let rows = archives
+            .as_array()
+            .or_else(|| archives["archives"].as_array())
+            .unwrap();
+        let window_archives = rows
+            .iter()
+            .filter(|archive| archive["trigger"] == "window")
+            .count();
+        assert_eq!(window_archives, usize::from(expected_status == "completed"));
+    }
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests.iter().map(|(summary, _)| *summary).collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    assert!(requests[1].1.to_string().contains("Stored fixture summary."));
+    drop(requests);
+    child.terminate_and_expect_clean_exit();
+    drop(provider);
+    db.shutdown();
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn conversation_stop_fences_admission_and_worker_entry_without_stopping_the_next_send() {
     use sha2::{Digest, Sha256};
 

@@ -5812,18 +5812,13 @@ fn compile_research(
         },
         "research.workspace.put" => {
             let invalid = SemanticExecutionError::InvalidPayload;
-            let owner = payload
-                .get("manuscript_settlement")
-                .and_then(Value::as_object);
-            let revision_key = if owner.is_some() {
-                if payload.get("expected_revision").and_then(Value::as_str)
-                    != Some("research-manuscript-resume/v1")
-                {
-                    return Err(invalid);
-                }
-                "manuscript_expected_revision"
-            } else {
-                "expected_revision"
+            let (owner, action, revision_key) = match (payload.get("manuscript_settlement"), payload.get("analysis_settlement")) {
+                (None, None) => (None, "", "expected_revision"),
+                (Some(settlement), None) if payload["expected_revision"] == "research-manuscript-resume/v1" =>
+                    (Some(settlement.as_object().ok_or_else(|| invalid.clone())?), "manuscript", "manuscript_expected_revision"),
+                (None, Some(settlement)) if payload["expected_revision"] == "research-analysis-resume/v1" =>
+                    (Some(settlement.as_object().ok_or_else(|| invalid.clone())?), "analyze", "analysis_expected_revision"),
+                _ => return Err(invalid),
             };
             let expected_revision = payload
                 .get(revision_key)
@@ -5836,7 +5831,7 @@ fn compile_research(
                 .and_then(Value::as_object)
                 .cloned()
                 .ok_or_else(|| invalid.clone())?;
-            let manuscript_settlement = owner
+            let action_settlement = owner
                 .map(|owner| {
                     #[cfg(not(feature = "native-runtime-checkpoints"))]
                     if !cfg!(feature = "native-runtime-checkpoints") {
@@ -5849,7 +5844,7 @@ fn compile_research(
                     let response_digest = required_text(owner, "response_digest", 64)?;
                     if terminal["schema_version"] != 1
                         || terminal["user_id"] != owner_user_id
-                        || terminal["action"] != "manuscript"
+                        || terminal["action"] != action
                         || terminal["status"] != "done"
                         || terminal["replay_allowed"] != false
                         || terminal["direction_hash"] != paper_hash
@@ -5866,14 +5861,37 @@ fn compile_research(
                     {
                         return Err(invalid.clone());
                     }
-                    Ok(crate::research::ManuscriptSettlement {
+                    let analysis = if action == "analyze" {
+                        let evidence = owner.get("evidence").and_then(Value::as_object).ok_or_else(|| invalid.clone())?;
+                        let request_digest = required_text(evidence, "request_digest", 64)?;
+                        let experiment_task = required_text(evidence, "experiment_task", 160)?;
+                        let run_id = required_text(evidence, "run_id", 96)?;
+                        if request_digest.len() != 64 || !request_digest.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+                            || !experiment_task.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+                            || terminal["result"]["action"] != "analyze"
+                            || !terminal["result"]["tool_receipts"].as_array().is_some_and(Vec::is_empty)
+                            || !terminal["result"]["usage_snapshot"].is_object()
+                            || terminal["result"]["usage_snapshot"] != terminal["usage_snapshot"]
+                        {
+                            return Err(invalid.clone());
+                        }
+                        Some(crate::research::AnalysisEvidence {
+                            request_digest:request_digest.to_owned(),
+                            experiment_task:experiment_task.to_owned(),
+                            run_id:run_id.to_owned(),
+                        })
+                    } else {
+                        None
+                    };
+                    Ok(crate::research::ActionSettlement {
                         terminal: terminal.clone(),
                         response_digest: response_digest.to_owned(),
+                        analysis,
                     })
                 })
                 .transpose()?;
             crate::research::ResearchRequest::WorkspacePut {
-                manuscript_settlement,
+                action_settlement,
                 artifact_proof: payload
                     .get("artifact_proof")
                     .filter(|v| !v.is_null())

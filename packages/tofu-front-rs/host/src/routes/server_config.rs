@@ -78,6 +78,21 @@ fn read_saved_server_config(routes: &NativeRoutes) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
+/// The server default for conversations without a model selection.
+pub(super) fn default_conversation_model(routes: &NativeRoutes) -> String {
+    let saved = read_saved_server_config(routes);
+    let model = [
+        saved.get("model_defaults").and_then(|defaults| defaults.get("default_model")),
+        saved.get("models").and_then(|models| models.get("LLM_MODEL")),
+        server_config_static_doc().pointer("/default_model_defaults/default_model"),
+    ]
+    .into_iter()
+    .map(value_as_trimmed_str)
+    .find(|model| !model.is_empty())
+    .unwrap_or_default();
+    model
+}
+
 fn value_as_trimmed_str(v: Option<&Value>) -> String {
     match v {
         Some(Value::String(s)) => s.trim().to_owned(),

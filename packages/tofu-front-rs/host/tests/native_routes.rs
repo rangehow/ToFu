@@ -2610,7 +2610,7 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     store.seed_timer(
         1,
         "tmr_1",
-        json!({"id": "tmr_1", "user_id": 1, "status": "active", "conv_id": "conv-1"}),
+        json!({"id": "tmr_1", "user_id": 1, "status": "active", "conv_id": "conv-1", "tools_config": {"model": "ignored-timer-model"}}),
     );
     store.seed_conversation(1, "conv-1", json!({"metadata": {"rev": 42, "settings": {
         "model": "gpt-4.1", "planMode": true
@@ -2625,7 +2625,15 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
         "tofu_live_owner2".to_owned(),
         auth_ctx(2, &["conversations"]),
     );
-    let server = spawn_host(Arc::clone(&store), AuthMode::Private, tokens).await;
+    let data_dir = unique_scratch_dir("timer-default");
+    std::fs::create_dir(data_dir.join("config")).unwrap();
+    std::fs::write(
+        data_dir.join("config/server_config.json"),
+        r#"{"model_defaults":{"default_model":"configured-default"}}"#,
+    ).unwrap();
+    let server = spawn_host_with_dirs(
+        Arc::clone(&store), AuthMode::Private, tokens, Some(data_dir.clone()), None,
+    ).await;
 
     // 1. List enabled-only vs include_disabled=true.
     let list_en = send(
@@ -2809,6 +2817,9 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
         );
     }
     for (status, task) in [(409, Value::Null), (200, json!("timer-job"))] {
+        if status == 200 {
+            store.seed_conversation(1, "conv-1", json!({"metadata": {"rev": 43, "settings": {}}}));
+        }
         let triggered = send(
             server.addr, "POST", "/api/v4/timer/tmr_1/trigger",
             &[("Authorization", "Bearer tofu_admin_owner1")],
@@ -2827,6 +2838,9 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     assert_eq!(delivery.payload["delivery"]["config"]["model"], "gpt-4.1");
     assert_eq!(delivery.payload["delivery"]["config"]["planMode"], true);
     assert_eq!(delivery.payload["delivery"]["expected_revision"], 42);
+    let fallback = commands.iter().filter(|command| command.operation == "timer.update").nth(1).unwrap();
+    assert_eq!(fallback.payload["delivery"]["config"]["model"], "configured-default");
+    assert_eq!(fallback.payload["delivery"]["expected_revision"], 43);
     let cancelled = send(
         server.addr,
         "POST",
@@ -2837,6 +2851,7 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     assert_eq!(cancelled.status, 200);
     assert_eq!(cancelled.headers.get("x-proxied-by"), None);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 2);
+    std::fs::remove_dir_all(data_dir).unwrap();
 }
 
 #[tokio::test]

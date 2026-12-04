@@ -352,7 +352,9 @@ Turn, worker job, and triggered receipt in one transaction. The stable
 conversation settings used to build the task. Plan mode and occupied lanes
 return `409 timer_delivery_retry` and leave the timer active. This preserves
 the continuation while the resident engine lacks durable transfer of late
-steers to the next Turn. The readiness check has a separate entry point.
+steers to the next Turn. A conversation without a model selection uses the
+configured server default.
+The readiness check has a separate entry point.
 
 Restart resumes durable active timers regardless of creation age, including
 `max_polls=0` watchers. Offline elapsed time does not consume actual poll budget

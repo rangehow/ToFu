@@ -16,6 +16,7 @@ jobs:
           - packages/tofu-server/Cargo.toml
           - packages/tofu-execution-host/Cargo.toml
           - packages/tofu-front-rs/host/Cargo.toml
+          - packages/tofu-project/Cargo.toml
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

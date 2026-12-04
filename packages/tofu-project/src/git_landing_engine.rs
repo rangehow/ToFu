@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +33,9 @@ use crate::landing_ops_core::{
     cl_read_current,
 };
 use crate::workspace_meta::{wt_has_main_checkout, wt_main_worktree, wt_worktree_with_branch};
+
+#[path = "git_landing_publication.rs"]
+pub mod publication;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -65,7 +68,7 @@ impl TempDirGuard {
         for _ in 0..64 {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let candidate = base.join(format!("{prefix}{pid}-{seq}"));
-            match fs::create_dir(&candidate) {
+            match fs::DirBuilder::new().mode(0o700).create(&candidate) {
                 Ok(()) => return Ok(Self(candidate)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
@@ -1725,34 +1728,57 @@ pub fn cl_prepare_index_and_apply_rust(
     pid: u32,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
-    let idx_p = Path::new(index_path);
-    if !idx_p.is_file() {
+    let index = Path::new(index_path);
+    if !index.is_file() {
         return Ok(refused_json(
             &format!("{index_path} is missing; the checkout has no index to update"),
             Vec::new(),
             "",
         ));
     }
-    let parent = idx_p
+    let prepared = prepare_landing_index(index, top, index_steps, oid_length, pid, env)?;
+    if let Err(err) = cl_apply_steps(top, apply_steps, pid) {
+        return Err(landing_err(format!(
+            "writing the merged files failed ({err}); files already written \
+             carry the merge as uncommitted changes, the index and branch are \
+             unchanged"
+        )));
+    }
+    fs::rename(&prepared.0, index).map_err(|e| landing_err(format!("replacing index failed: {e}")))?;
+    Ok(json!({ "status": "ok" }))
+}
+
+struct PreparedLandingIndex(PathBuf);
+
+impl Drop for PreparedLandingIndex {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn prepare_landing_index(
+    index: &Path,
+    top: &str,
+    index_steps: &[Value],
+    oid_length: usize,
+    pid: u32,
+    env: &HashMap<String, String>,
+) -> ProjectResult<PreparedLandingIndex> {
+    let parent = index
         .parent()
         .ok_or_else(|| landing_err("index path has no parent directory"))?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let prepared = parent.join(format!("index.git-land-{pid}-{seq}"));
-    struct FileGuard(Option<PathBuf>);
-    impl Drop for FileGuard {
-        fn drop(&mut self) {
-            if let Some(p) = &self.0 {
-                let _ = fs::remove_file(p);
-            }
-        }
-    }
-    let mut guard = FileGuard(Some(prepared.clone()));
-    fs::copy(idx_p, &prepared).map_err(|e| landing_err(format!("copy index failed: {e}")))?;
-    if let Ok(meta) = fs::metadata(idx_p) {
-        let _ = fs::set_permissions(&prepared, fs::Permissions::from_mode(meta.permissions().mode()));
-    }
+    let prepared_path = parent.join(format!("index.git-land-{pid}-{seq}"));
+    let mut file = fs::File::open(index).map_err(|e| landing_err(format!("open index failed: {e}")))?;
+    let mut target = fs::OpenOptions::new().write(true).create_new(true).open(&prepared_path)
+        .map_err(|e| landing_err(format!("create private index failed: {e}")))?;
+    let prepared = PreparedLandingIndex(prepared_path);
+    std::io::copy(&mut file, &mut target).map_err(|e| landing_err(format!("copy index failed: {e}")))?;
+    let permissions = file.metadata().map_err(|e| landing_err(e.to_string()))?.permissions();
+    target.set_permissions(permissions).map_err(|e| landing_err(e.to_string()))?;
+    drop(target);
     let records = cl_index_records(index_steps, oid_length);
-    let prep_s = prepared.to_string_lossy().into_owned();
+    let prep_s = prepared.0.to_string_lossy().into_owned();
     cl_git(
         Path::new(top),
         &["update-index", "-z", "--index-info"],
@@ -1761,16 +1787,7 @@ pub fn cl_prepare_index_and_apply_rust(
         Some(records.as_bytes()),
         true,
     )?;
-    if let Err(err) = cl_apply_steps(top, apply_steps, pid) {
-        return Err(landing_err(format!(
-            "writing the merged files failed ({err}); files already written \
-             carry the merge as uncommitted changes, the index and branch are \
-             unchanged"
-        )));
-    }
-    fs::rename(&prepared, idx_p).map_err(|e| landing_err(format!("replacing index failed: {e}")))?;
-    guard.0 = None;
-    Ok(json!({ "status": "ok" }))
+    Ok(prepared)
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

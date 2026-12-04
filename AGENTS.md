@@ -5,6 +5,9 @@
 > `debug/inspect_conversation.py` or `make test` with Python selection are
 > historical; use `cargo test`, `cargo run`, `make` (Rust-only) and ordinary
 > Git worktrees. Do not reintroduce a Python backend or Python test oracle.
+> Use `tofu-land preview-landing --branch <branch>` to diagnose blockers.
+> Use `tofu-project-cli land <branch> --into <checkout>` for native publication
+> and `tofu-project-cli recover-landing` to resume an interrupted publication.
 
 # Repository guidance
 

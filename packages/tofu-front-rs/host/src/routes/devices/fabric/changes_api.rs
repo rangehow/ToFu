@@ -1,6 +1,7 @@
 //! Owner review and replayable settlement for resource change drafts.
 
 mod colab_allocation;
+mod service_endpoint;
 #[cfg(unix)]
 mod workspace_migration;
 pub(in crate::routes::devices) use colab_allocation::prepare;
@@ -244,6 +245,11 @@ pub(in crate::routes::devices) async fn confirm(
             path,
             request_id,
         );
+    }
+    if matches!(&record.intent, ChangeIntent::MoveService { .. } | ChangeIntent::RollbackService { .. }) {
+        return service_endpoint::confirm(
+            routes, &ReviewRequest { method, path, request_id }, &principal.key_id, record, version,
+        ).await;
     }
     if record.settlement == Settlement::AwaitingConfirmation {
         let (existing, revision) = match load_config(routes, owner).await {

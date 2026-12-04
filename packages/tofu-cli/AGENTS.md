@@ -31,7 +31,7 @@ replacing `serverctl.py`, `healthcheck.py`, and `bootstrap_pkg/` entry glue
   `src/bootstrap_providers.rs`, `src/bootstrap_install.rs`, `src/bounded_exec.rs`,
   `src/install_tx.rs`, `src/runtime_repair.rs`, `src/python_wheels.rs`)**:
   `tofu bootstrap`, `tofu status-page`, `tofu install <exec|tx|wheels|artifacts|pip|conda-deps|requirements|mypyc>`,
-  and `tofu repair [--check|--repair]` own the pre-boot repair launcher,
+  and `tofu repair [--check|--repair]` own foreground native server supervision,
   loopback SSE status server + API config form, provider template/discovery/staging,
   bounded subprocess watchdog/redaction, transactional environment commit/cleanup,
   portable Python wheelhouse admission, and Wasmtime native runtime verification/repair.
@@ -47,4 +47,3 @@ replacing `serverctl.py`, `healthcheck.py`, and `bootstrap_pkg/` entry glue
   - `cargo fmt -p tofu-cli --check`
   - `cargo clippy --locked --offline -p tofu-cli --all-targets -- -D warnings`
   - `cargo test --locked --offline -p tofu-cli`
-  - `pytest -q tests/meta/test_tofu_cli.py tests/server/test_serverctl.py tests/test_healthcheck.py`

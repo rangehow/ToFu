@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tofu — Starting…</title>
+<title>Tofu startup status</title>
 <style>
   :root {
     --bg: #1a1b26; --surface: #24283b; --border: #414868;
     --text: #c0caf5; --text-dim: #565f89; --accent: #7aa2f7;
-    --green: #9ece6a; --red: #f7768e; --yellow: #e0af68;
+    --green: #9ece6a; --red: #f7768e;
     --font: 'SF Mono', 'Fira Code', 'Cascadia Code', 'Consolas', monospace;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -18,7 +18,6 @@
     align-items: center; padding: 40px 20px;
   }
   h1 { font-size: 1.6rem; margin-bottom: 8px; color: var(--accent); }
-  .subtitle { color: var(--text-dim); font-size: 0.85rem; margin-bottom: 32px; }
 
   /* ── Timeline ── */
   .timeline { width: 100%; max-width: 720px; margin-bottom: 24px; }
@@ -48,7 +47,6 @@
     font-size: 0.76rem; line-height: 1.6;
     white-space: pre-wrap; word-break: break-all;
   }
-  .log-panel .pip  { color: var(--yellow); }
   .log-panel .info { color: var(--text-dim); }
   .log-panel .err  { color: var(--red); }
   .log-panel .ok   { color: var(--green); }
@@ -59,7 +57,6 @@
     font-size: 0.8rem; font-weight: 600; margin-bottom: 16px;
   }
   .badge.running  { background: rgba(122,162,247,0.15); color: var(--accent); }
-  .badge.success  { background: rgba(158,206,106,0.15); color: var(--green); }
   .badge.failed   { background: rgba(247,118,142,0.15); color: var(--red); }
 
   /* ── Spinner ── */
@@ -69,11 +66,6 @@
     border: 2px solid var(--border); border-top-color: var(--accent);
     border-radius: 50%; animation: spin 0.8s linear infinite;
     vertical-align: middle; margin-right: 6px;
-  }
-
-  /* ── Round counter ── */
-  .round-info {
-    font-size: 0.82rem; color: var(--text-dim); margin-bottom: 16px;
   }
 
   /* ── API Config Form (modal overlay) ── */
@@ -113,17 +105,17 @@
   .api-config-panel .btn-row {
     display: flex; gap: 10px; margin-top: 20px;
   }
-  .api-config-panel button {
+  button {
     padding: 8px 20px; border: none; border-radius: 6px;
     font-family: var(--font); font-size: 0.85rem; font-weight: 600;
     cursor: pointer; transition: opacity 0.2s;
   }
-  .api-config-panel button:hover { opacity: 0.85; }
+  button:hover { opacity: 0.85; }
   .api-config-panel .btn-primary {
     background: var(--accent); color: var(--bg);
   }
-  .api-config-panel .btn-secondary {
-    background: var(--border); color: var(--text);
+  .btn-secondary {
+    background: var(--border); color: var(--text); margin-bottom: 16px;
   }
   .api-config-panel .status-msg {
     font-size: 0.8rem; margin-top: 10px; min-height: 1.2em;
@@ -146,23 +138,20 @@
 </style>
 </head>
 <body>
-  <h1>🔧 Tofu — Dependency Repair</h1>
-  <p class="subtitle">Automatically installing missing packages…</p>
-  <div id="badge" class="badge running"><span class="spinner"></span> Working…</div>
-  <div id="round-info" class="round-info"></div>
+  <h1>Tofu startup status</h1>
+  <div id="badge" class="badge running" role="status">Waiting for startup status…</div>
+  <button class="btn-secondary" id="configure" hidden onclick="_showApiConfig()">Configure API access</button>
 
   <div class="timeline" id="timeline"></div>
 
   <div class="log-panel" id="log"></div>
 
-  <!-- API Config Form — modal popup shown on error -->
   <div class="api-config-overlay" id="apiConfigOverlay">
   <div class="api-config-panel">
     <h2>🔑 Configure API Access</h2>
     <p class="hint">
-      Tofu needs an LLM API key to function. Pick a provider, choose a model,
-      and paste your API key — the values will be saved to your
-      <code>.env</code> and the server will restart.
+      Choose a provider and model, then enter your API key.
+      Saving updates the project <code>.env</code> and restarts the server.
     </p>
 
     <label>Provider</label>
@@ -200,7 +189,7 @@
 const timeline = document.getElementById('timeline');
 const log = document.getElementById('log');
 const badge = document.getElementById('badge');
-const roundInfo = document.getElementById('round-info');
+const configure = document.getElementById('configure');
 
 function addStep(id, label, cls) {
   let el = document.getElementById('step-' + id);
@@ -295,8 +284,7 @@ function _selectTemplate(key) {
     opt.textContent = m.model_id + (flags.length ? '  ' + flags.join('') : '');
     sel.appendChild(opt);
   });
-  // Default to a cheap text model when available (users rarely want vision /
-  // image-gen for bootstrap diagnosis; a cheap model keeps diagnosis cost tiny).
+  // Default to an inexpensive text model when available.
   let defaultIdx = 0;
   for (let i = 0; i < models.length; i++) {
     const caps = models[i].capabilities || [];
@@ -351,7 +339,7 @@ function _saveApiConfig() {
       // Poll for server restart
       setTimeout(() => {
         const poll = setInterval(() => {
-          fetch('/', { signal: AbortSignal.timeout(2000) }).then(r => {
+          fetch('/', { cache: 'no-store', signal: AbortSignal.timeout(2000) }).then(r => {
             if (r.ok) { clearInterval(poll); window.location.href = '/?setup=1'; }
           }).catch(() => {});
         }, 2000);
@@ -372,125 +360,29 @@ es.addEventListener('phase', e => {
   const d = JSON.parse(e.data);
   addStep(d.id, d.label, d.status);
   if (d.detail) setStepDetail(d.id, d.detail);
-  // Track handoff state — server.py is about to start
-  if (d.id === 'handoff' || (d.id && d.id.startsWith('handoff-'))) {
-    _handingOff = true;
-  }
-});
-
-es.addEventListener('round', e => {
-  const d = JSON.parse(e.data);
-  roundInfo.textContent = 'Round ' + d.current + ' / ' + d.max;
 });
 
 es.addEventListener('log', e => {
   appendLog(e.data, 'info');
 });
 
-es.addEventListener('pip_output', e => {
-  appendLog(e.data, 'pip');
-});
-
 es.addEventListener('error_text', e => {
   appendLog(e.data, 'err');
 });
 
-es.addEventListener('diagnosis', e => {
-  const d = JSON.parse(e.data);
-  addStep('diag', '🔍 Diagnosis', 'done');
-  setStepDetail('diag', d.diagnosis);
-  if (d.packages && d.packages.length) {
-    setStepDetail('diag', d.diagnosis + '\n📦 Packages: ' + d.packages.join(', '));
-  }
-});
-
-let _finished = false;  // terminal state — stop all reconnect/reload logic
-let _handingOff = false; // true after handoff phase — server.py is starting up
-
 es.addEventListener('done', e => {
   const d = JSON.parse(e.data);
-  _finished = true;
-  if (d.success) {
-    badge.className = 'badge success';
-    badge.textContent = '✅ Server starting — redirecting…';
-    addStep('final', '🚀 Server ready!', 'done');
-    // Wait a moment for the real server to bind the port, then redirect
-    setTimeout(() => { window.location.href = '/'; }, 3000);
-  } else {
-    badge.className = 'badge failed';
-    badge.textContent = '❌ Could not resolve — manual intervention needed';
-    addStep('final', '❌ ' + (d.reason || 'Unresolvable error'), 'error');
-    setStepDetail('final', d.hint
-      ? d.hint
-      : 'Please check the log output above and install dependencies manually.');
-    // Always show API config form on error — user may need to configure credentials
-    _showApiConfig();
-  }
   es.close();
+  badge.className = 'badge failed';
+  badge.textContent = 'Startup failed';
+  if (d.hint) appendLog(d.hint, 'info');
+  configure.hidden = false;
 });
 
 es.onerror = () => {
-  // If we already reached a terminal state (done event), do NOT reconnect.
-  if (_finished) return;
-  // SSE disconnected — status server shut down to free port for server.py.
-  // Poll until *some* server binds the port again: either the bootstrap
-  // status server (next repair round) or the real Tofu server.
-  es.close();
-  badge.className = 'badge running';
-  const _startTime = Date.now();
-  const _elapsedStr = () => {
-    const s = Math.floor((Date.now() - _startTime) / 1000);
-    return s < 60 ? s + 's' : Math.floor(s/60) + 'm ' + (s%60) + 's';
-  };
-  if (_handingOff) {
-    // Dependencies installed — server.py is starting (DB init, migrations, etc.)
-    badge.innerHTML = '<span class="spinner"></span> Server starting up… (0s)';
-    appendLog('Dependencies installed — waiting for server.py to start…', 'info');
-  } else {
-    badge.innerHTML = '<span class="spinner"></span> Reconnecting… (0s)';
+  if (es.readyState !== EventSource.CLOSED) {
+    badge.textContent = 'Reconnecting to startup status…';
   }
-  let _pollCount = 0;
-  const poll = setInterval(() => {
-    _pollCount++;
-    // Update elapsed time in badge
-    if (_handingOff) {
-      badge.innerHTML = '<span class="spinner"></span> Server starting up… (' + _elapsedStr() + ')';
-    } else {
-      badge.innerHTML = '<span class="spinner"></span> Reconnecting… (' + _elapsedStr() + ')';
-    }
-    fetch('/', { signal: AbortSignal.timeout(3000) }).then(async r => {
-      if (!r.ok) return;
-      // VS Code proxy fix: verify this is a real Tofu response, not a
-      // stale proxy page or VS Code error page.  The real Tofu and the
-      // bootstrap status page both return text/html — but we check for a
-      // Tofu-specific marker to avoid reload loops with proxy pages.
-      try {
-        const text = await r.text();
-        const isTofu = text.includes('Tofu') || text.includes('ChatUI')
-                       || text.includes('bootstrap/events');
-        if (isTofu) {
-          clearInterval(poll);
-          // If we were handing off and got the real Tofu, show success briefly
-          if (_handingOff && !text.includes('bootstrap/events')) {
-            badge.className = 'badge success';
-            badge.textContent = '✅ Server ready — redirecting…';
-          }
-          window.location.reload();
-        }
-      } catch (_) {
-        // Body read failed — keep polling
-      }
-    }).catch(() => {});
-    // After 120s (60 polls), show a hint
-    if (_pollCount === 60) {
-      const hint = _handingOff
-        ? ' (server startup is taking longer than expected — database initialization may be in progress)'
-        : ' (if using VS Code port forwarding, try refreshing the page manually)';
-      badge.innerHTML = '<span class="spinner"></span> ' +
-        (_handingOff ? 'Server starting up' : 'Reconnecting') +
-        '… (' + _elapsedStr() + ')' + hint;
-    }
-  }, 2000);
 };
 </script>
 </body>

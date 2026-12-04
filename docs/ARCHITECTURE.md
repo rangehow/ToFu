@@ -147,6 +147,15 @@ front-door-only topology. The Python entrypoints, backend source and test
 oracles were removed on 2026-12-04. The Docker image and supervisord program
 exec the compiled binary directly.
 
+**Bootstrap recovery.** The foreground launcher validates the configured
+endpoint and supervises the native binary. When the native child fails it exposes a
+loopback status page with the exit code, a redacted stderr tail and instructions
+for local diagnosis via `tofu doctor`. Saving the provider configuration restarts
+the server with the updated `.env`. Closing the status page from the terminal
+returns the failed child's exit code. The old automatic dependency repair
+could probe an interpreter or run a package install for a native failure.
+Explicit installs remain available through `tofu install`.
+
 **Resident execution.** `tofu-server` composes one
 `tofu_execution_host::NativeExecutionHost` and installs it as both the
 composition `ExecutionPort` and the task-route port. Each accepted task runs

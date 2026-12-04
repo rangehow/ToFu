@@ -635,3 +635,52 @@ cat "$src" > "$out"
     assert_eq!(std::fs::read_to_string(file("final.mp4")).unwrap(), "archived scene");
     assert_eq!(std::fs::read_to_string(file("scenes/s1/index.html")).unwrap(), "archived scene");
 }
+
+
+#[cfg(unix)]
+#[test]
+fn motion_creation_publishes_and_serves_an_owned_film() {
+    use std::os::unix::fs::PermissionsExt;
+    let authority = fake_authority();
+    let server = start_server_with("motion-create", authority.port, |root, command| {
+        let install = |name: &str, script: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let render = install("motion-render", r#"#!/bin/sh
+for out do :; done
+printf '%s' 'verified fixture film' > "$out"
+"#);
+        let probe = install("motion-probe", r#"#!/bin/sh
+printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"h264","r_frame_rate":"30/1","width":1080,"height":1080,"duration":"1.5"}]}'
+"#);
+        command.env("TOFU_HYPERFRAMES_BIN", render)
+            .env("TOFU_FFPROBE", probe)
+            .env("TOFU_FFMPEG", "/bin/true");
+    });
+    let response = request_with_body(server.address, "POST", "/api/v4/motion/videos", None,
+        r#"{"srt":"1\n00:00:00,000 --> 00:00:01,500\nCaption\n","aspect":"1080x1080","narration":false}"#);
+    let parse = |response: &str| {
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let receipt = parse(&response);
+    let id = receipt["data"]["task_id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let state = parse(&get(server.address, &format!("/api/v4/motion/videos/poll/{id}?cursor=0")));
+        if state["data"]["done"] == true {
+            assert_eq!(state["data"]["status"], "done", "{state}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{state}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let published = get(server.address, &format!("/api/v4/motion/videos/{id}/file"));
+    assert!(published.starts_with("HTTP/1.1 200 "), "{published}");
+    assert!(published.ends_with("verified fixture film"));
+    let scenes = parse(&get(server.address, &format!("/api/v4/motion/videos/{id}/scenes")));
+    assert_eq!(scenes["data"]["scenes"][0]["text"], "Caption");
+}

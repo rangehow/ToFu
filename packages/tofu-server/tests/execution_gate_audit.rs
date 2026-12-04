@@ -55,9 +55,10 @@ fn audit_indexed_resident_execution_routes() {
         eprintln!("  {endpoint}");
     }
     eprintln!("Resident execution gate returned 501 ({}):", refused.len());
-    for endpoint in refused {
+    for endpoint in &refused {
         eprintln!("  {endpoint}");
     }
+    assert!(refused.is_empty(), "production execution routes still refused: {refused:?}");
     for endpoint in [
         "POST /api/v4/tasks/start",
         "POST /api/v4/tasks/<task_id>/tool_result",

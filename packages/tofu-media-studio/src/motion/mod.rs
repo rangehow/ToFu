@@ -9,6 +9,8 @@ pub mod craft;
 pub mod creative_plan;
 pub mod engine_helpers;
 pub mod fill;
+pub mod film;
+mod film_audio;
 pub mod fonts;
 pub mod gates;
 pub mod quality;

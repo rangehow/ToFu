@@ -1080,6 +1080,12 @@ Sharing a filename or similar code shape is not enough to move behavior into the
 - A gate failure reports the stage and actionable findings; partial output is retained for diagnosis/resume but never presented as the finished product.
 - A restart resumes from durable manifests/checkpoints when the capability declares recovery; it never claims process-memory work survived.
 - A finished artifact stays revisable after a restart: scene revision (regen/edit) and page preview/file serving resolve their parent job from the same durable manifest anchor when the live runtime no longer holds it.
+- `POST /api/v4/motion/videos` uses the native motion worker for timed captions,
+  storyboard files and model-authored topics. The media owner verifies clips
+  and the assembled film before publishing `final.mp4` and the terminal
+  manifest. The worker uses the saved audio plan, subtitle style and timing
+  contracts. It records a degraded artifact when requested speech synthesis is
+  unavailable. Explicit file inputs require the authenticated admin scope.
 - The Rust scene revision owner in `tofu-media-studio` renders one scene in a
   private directory, rebuilds the film with the saved transitions, and uses the
   published soundtrack and subtitle settings. It verifies the replacement film

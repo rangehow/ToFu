@@ -416,10 +416,10 @@ pub(crate) async fn handle(
     }
     if let Some(rest) = path.strip_prefix("/api/v4/chat/background-command/") {
         if !rest.is_empty() && !rest.contains('/') && method == Method::POST {
-            let _ = percent_decode_segment(rest)?;
+            let task_id = percent_decode_segment(rest)?;
             return handle_chat_background_command(
-                routes, method, path, headers, body, principal, request_id,
-            );
+                routes, &task_id, method, path, headers, body, principal, request_id,
+            ).await;
         }
         return None;
     }
@@ -8669,8 +8669,9 @@ fn handle_chat_interrupt_command(
     Some(v4_not_found(method, "Not found", path, request_id))
 }
 
-fn handle_chat_background_command(
+async fn handle_chat_background_command(
     routes: &NativeRoutes,
+    task_id: &str,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -8678,9 +8679,9 @@ fn handle_chat_background_command(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
     let parsed = match parse_json_body(
         body,
         headers,
@@ -8728,7 +8729,23 @@ fn handle_chat_background_command(
             ));
         }
     };
-    let _ = tool_call_id;
+    let Ok(round_num) = u32::try_from(round_num) else {
+        return Some(v4_bad_request(method, "'roundNum' exceeds supported range", path, request_id));
+    };
+    if let Some(execution) = routes.task_execution().cloned() {
+        let task_id = task_id.to_owned();
+        let tool_call_id = tool_call_id.to_owned();
+        let result = tokio::task::spawn_blocking(move || {
+            execution.background_task_command(owner_id, &task_id, round_num, &tool_call_id)
+        })
+        .await;
+        return Some(match result {
+            Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
+            Ok(Err(error)) => v4_problem(method, error.status, &error.code, &error.title, &error.detail, path, request_id),
+            Err(_) => v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable", "The execution owner did not confirm the command handoff.", path, request_id),
+        });
+    }
     if is_split_execution() || routes.has_execution_activity() {
         return None;
     }

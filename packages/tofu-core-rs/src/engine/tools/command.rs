@@ -17,7 +17,6 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -162,6 +161,49 @@ impl CommandOutcome {
             out.push_str(&format!("\n[outcome: {meta}]"));
         }
         out
+    }
+}
+
+#[derive(Default)]
+struct HandoffState {
+    requested_until: Option<Instant>,
+    completed: Option<(Instant, String)>,
+    closed: bool,
+}
+
+impl HandoffState {
+    fn is_pending_at(&self, now: Instant) -> bool {
+        !self.closed && self.requested_until.is_some_and(|deadline| now < deadline)
+    }
+}
+
+#[derive(Default)]
+struct CommandHandoff {
+    state: Mutex<HandoffState>,
+    changed: Condvar,
+}
+
+impl CommandHandoff {
+    fn request(&self, deadline: Instant) -> Option<String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || Instant::now() >= deadline {
+            return None;
+        }
+        state.requested_until = Some(state.requested_until.map_or(deadline, |old| old.max(deadline)));
+        loop {
+            if state.completed.is_some() || state.closed || Instant::now() >= deadline {
+                return state.completed.as_ref().filter(|(at, _)| *at <= deadline).map(|(_, id)| id.clone());
+            }
+            (state, _) = self.changed
+                .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        self.changed.notify_all();
     }
 }
 
@@ -356,39 +398,29 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
     let stderr_handle = child.stderr.take().map(spawn_pipe_drainer);
 
     let interrupt = CancelToken::new();
-    let bg_requested = Arc::new(AtomicBool::new(false));
-    let bg_confirmed: Arc<(Mutex<Option<String>>, Condvar)> =
-        Arc::new((Mutex::new(None), Condvar::new()));
-
-    if let Some(ref reg) = spec.registry {
-        let flag = Arc::clone(&bg_requested);
-        let confirm = Arc::clone(&bg_confirmed);
-        reg.register_foreground_command(
+    let handoff = spec.registry.as_ref().map(|registry| {
+        let handoff = Arc::new(CommandHandoff::default());
+        let request = Arc::clone(&handoff);
+        registry.register_foreground_command(
             &spec.task_id,
             &spec.tool_call_id,
             pid,
             interrupt.clone(),
-            Arc::new(move |budget: Duration| {
-                flag.store(true, Ordering::SeqCst);
-                let (lock, cv) = &*confirm;
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(ref bg_id) = *guard {
-                    return Some(bg_id.clone());
-                }
-                let (guard, _) = cv
-                    .wait_timeout(guard, budget)
-                    .unwrap_or_else(|e| e.into_inner());
-                guard.clone()
-            }),
+            Arc::new(move |deadline| request.request(deadline)),
         );
-    }
+        handoff
+    });
 
     #[cfg(unix)]
     let pgid = pid as libc::pid_t;
     #[cfg(unix)]
+    let foreground_signal = Arc::new(Mutex::new(true));
+    #[cfg(unix)]
     let _cancel_guard = {
+        let foreground_signal = Arc::clone(&foreground_signal);
         cancel.on_cancel(move || {
-            if pgid > 0 {
+            let enabled = foreground_signal.lock().unwrap_or_else(|e| e.into_inner());
+            if *enabled && pgid > 0 {
                 // SAFETY: immediate SIGTERM to the isolated process group on cancel.
                 unsafe { libc::kill(-pgid, libc::SIGTERM) };
             }
@@ -401,40 +433,6 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
     let final_status: Option<std::process::ExitStatus>;
 
     loop {
-        if bg_requested.load(Ordering::SeqCst) && !interrupt.is_cancelled() && !cancel.is_cancelled() {
-            if let Some(ref reg) = spec.registry {
-                let bg_id = format!("bg-{pid}-{}", spec.tool_call_id);
-                reg.clear_foreground_command(&spec.task_id, pid);
-                reg.register_background_command(BackgroundCommandHandle::spawn_tracker(
-                    spec.owner_user_id,
-                    bg_id.clone(),
-                    spec.command.clone(),
-                    pid,
-                    child,
-                    stdout_handle,
-                    stderr_handle,
-                ));
-                {
-                    let (lock, cv) = &*bg_confirmed;
-                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = Some(bg_id.clone());
-                    cv.notify_all();
-                }
-                return CommandOutcome {
-                    exit_code: None,
-                    signal: None,
-                    timed_out: false,
-                    cancelled: false,
-                    backgrounded: true,
-                    background_command_id: Some(bg_id),
-                    error_kind: None,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    pid: Some(pid),
-                };
-            }
-        }
-
         match child.try_wait() {
             Ok(Some(status)) => {
                 if cancel.is_cancelled() || interrupt.is_cancelled() {
@@ -451,6 +449,7 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
             }
             Ok(None) => {}
             Err(err) => {
+                if let Some(handoff) = &handoff { handoff.close(); }
                 if let Some(ref reg) = spec.registry {
                     reg.clear_foreground_command(&spec.task_id, pid);
                 }
@@ -505,9 +504,45 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
             }
         }
 
+        if let (Some(registry), Some(handoff)) = (&spec.registry, &handoff) {
+            let mut state = handoff.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.is_pending_at(Instant::now()) {
+                // Serialize detachment with the Turn's process-group signal hook.
+                #[cfg(unix)]
+                let mut foreground = foreground_signal.lock().unwrap_or_else(|e| e.into_inner());
+                let requested_until = state.requested_until.expect("pending handoff deadline");
+                let transfer_deadline = deadline.map_or(requested_until, |limit| limit.min(requested_until));
+                if let Some(claimed_at) = registry.claim_background_command(
+                    spec.owner_user_id, &spec.task_id, pid, transfer_deadline,
+                ) {
+                    #[cfg(unix)]
+                    { *foreground = false; }
+                    let bg_id = format!("bg-{pid}-{}", spec.tool_call_id);
+                    registry.register_background_command(BackgroundCommandHandle::spawn_tracker(
+                        spec.owner_user_id,
+                        bg_id.clone(),
+                        spec.command.clone(),
+                        pid,
+                        child,
+                        stdout_handle,
+                        stderr_handle,
+                    ));
+                    state.completed = Some((claimed_at, bg_id.clone()));
+                    state.closed = true;
+                    handoff.changed.notify_all();
+                    return CommandOutcome {
+                        exit_code: None, signal: None, timed_out: false, cancelled: false,
+                        backgrounded: true, background_command_id: Some(bg_id), error_kind: None,
+                        stdout: String::new(), stderr: String::new(), pid: Some(pid),
+                    };
+                }
+            }
+        }
+
         thread::sleep(Duration::from_millis(10));
     }
 
+    if let Some(handoff) = &handoff { handoff.close(); }
     if let Some(ref reg) = spec.registry {
         reg.clear_foreground_command(&spec.task_id, pid);
     }
@@ -647,5 +682,19 @@ pub fn tool_run_command(
     ToolRun::Finished {
         output,
         is_error: outcome.is_error(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_handoff_wait_cannot_detach_a_command() {
+        let handoff = CommandHandoff::default();
+        let deadline = Instant::now() + Duration::from_millis(20);
+        assert_eq!(handoff.request(deadline), None);
+        let state = handoff.state.lock().unwrap();
+        assert!(!state.is_pending_at(Instant::now()));
     }
 }

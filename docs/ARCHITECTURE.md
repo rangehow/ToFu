@@ -179,7 +179,15 @@ command is present, and a reason when the task has no command to interrupt.
 The command runner reaps that process group, returns partial output, and
 allows the Turn to continue to the next model round.
 
-`ExecutionPort` preflight admits start, abort and command interrupt and returns a typed
+`POST /api/v4/chat/background-command/{task_id}` moves a live `run_command`
+to the owner's background activity list. The owner, task, round and tool
+call identify the foreground process. The worker claims the transfer under
+the same lock as interrupt and confirms it within the command-control
+deadline. An expired request leaves the process in the foreground. A
+confirmed transfer releases the Turn and places the handle in its tool
+result. The background process remains under the server's shutdown supervision.
+
+`ExecutionPort` preflight admits start, abort, command interrupt and handoff and returns a typed
 `501 execution_operation_unsupported` for the other execution routes; it never
 falls back to `503 execution_host_unavailable` once the native owner is
 composed, and no Python child is spawned. The independent server upgrades
@@ -228,7 +236,7 @@ rejected: the binary either runs the native owner or returns a typed gap.
 
 - live steer over HTTP (the internal port is implemented and tested against
   the next provider request; the conversation-sync write path is not wired),
-  background-command handoff, task-scoped `tool_result`/human-response events,
+  task-scoped `tool_result`/human-response events,
   scheduler/timer triggers, channel outbox delivery and multi-owner fan-out;
 - provider route resolution from the owner's storage model-routing document is
   not composed; a native start needs an explicit provider route or the
@@ -239,7 +247,6 @@ rejected: the binary either runs the native owner or returns a typed gap.
 - durable steer commit/requeue through the application projection writer is
   not wired; live steers are process-local and are confirmed/requeued only in
   the host's lane;
-- the WS `/api/push` socket door and its Python publish bridge;
 - manager-owned restart commit points, rollback, known-good retention and
   resident-process replacement (`tofu-manager` still owns them; the server
   reports `restartSupported: false` and does not acquire those duties);
@@ -248,7 +255,7 @@ rejected: the binary either runs the native owner or returns a typed gap.
   store, spawns a sidecar, or starts the TofuDB daemon). The Docker image starts
   `tofu-server` directly, so a container without an externally provided
   connection document serves health/static and fails storage routes closed;
-- scheduler/timer triggers, background-command handoff and external-event
+- scheduler/timer triggers and external-event
   execution; channel outbox delivery; plugin/tool-registry loading that still
   lives in the Python application modules. These Python modules remain in the
   tree as oracles only and are not reachable from the serving entrypoint;

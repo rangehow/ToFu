@@ -70,6 +70,7 @@ fn audit_indexed_resident_execution_routes() {
         "POST /api/v4/tasks/<task_id>/abort",
         "POST /api/v4/chat/abort/<task_id>",
         "POST /api/v4/chat/interrupt-command/<task_id>",
+        "POST /api/v4/chat/background-command/<task_id>",
     ] {
         assert!(admitted.iter().any(|item| item == endpoint), "{endpoint}");
     }

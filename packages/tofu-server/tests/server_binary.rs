@@ -392,43 +392,44 @@ fn named_python_upstream_is_refused() {
     );
 }
 
+#[cfg(unix)]
+fn provider_round(listener: &std::net::TcpListener, delta: serde_json::Value, finish: &str) -> String {
+    let (mut stream, _) = listener.accept().expect("provider connection");
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut request = BufReader::new(&mut stream);
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        assert!(request.read_line(&mut line).unwrap() > 0, "provider request headers");
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+    }
+    let mut request_body = vec![0; length.expect("provider content length")];
+    request.read_exact(&mut request_body).unwrap();
+    let body = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        serde_json::json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}),
+    );
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body,
+    )
+    .unwrap();
+    String::from_utf8(request_body).unwrap()
+}
+
 #[test]
 #[cfg(unix)]
 fn interrupt_stops_the_current_command_and_the_turn_requests_another_round() {
     use std::net::TcpListener;
-
-    fn provider_round(listener: &TcpListener, delta: serde_json::Value, finish: &str) -> String {
-        let (mut stream, _) = listener.accept().expect("provider connection");
-        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let mut request = BufReader::new(&mut stream);
-        let mut length = None;
-        loop {
-            let mut line = String::new();
-            assert!(request.read_line(&mut line).unwrap() > 0, "provider request headers");
-            if line == "\r\n" {
-                break;
-            }
-            if let Some((name, value)) = line.split_once(':') {
-                if name.eq_ignore_ascii_case("content-length") {
-                    length = Some(value.trim().parse::<usize>().unwrap());
-                }
-            }
-        }
-        let mut request_body = vec![0; length.expect("provider content length")];
-        request.read_exact(&mut request_body).unwrap();
-        let body = format!(
-            "data: {}\n\ndata: [DONE]\n\n",
-            serde_json::json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}),
-        );
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body,
-        )
-        .unwrap();
-        String::from_utf8(request_body).unwrap()
-    }
 
     let workspace = scratch("interrupt-workspace");
     let readiness = workspace.join("command-is-ready");
@@ -507,6 +508,93 @@ fn interrupt_stops_the_current_command_and_the_turn_requests_another_round() {
     );
     assert!(idle.starts_with("HTTP/1.1 200"), "{idle}");
     assert!(idle.contains("\"interrupted\":false"), "{idle}");
+}
+
+#[test]
+#[cfg(unix)]
+fn background_moves_only_the_matching_live_round_and_reports_activity() {
+    let workspace = scratch("handoff-workspace");
+    let ready = workspace.join("command-is-ready");
+    let release = workspace.join("finish-command");
+    let finished = workspace.join("command-finished");
+    let _ = std::fs::remove_file(&ready);
+    let _ = std::fs::remove_file(&release);
+    let _ = std::fs::remove_file(&finished);
+    let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let provider_addr = provider.local_addr().unwrap();
+    let (sender, next_request) = mpsc::channel();
+    std::thread::spawn(move || {
+        let arguments = serde_json::json!({
+            "command": "touch command-is-ready; for tick in $(seq 1 100); do if test -f finish-command; then touch command-finished; exit 0; fi; sleep 0.1; done; exit 1"
+        });
+        provider_round(
+            &provider,
+            serde_json::json!({"tool_calls": [{
+                "index": 0, "id": "handoff-call", "type": "function",
+                "function": {"name": "run_command", "arguments": arguments.to_string()},
+            }]}),
+            "tool_calls",
+        );
+        let followup = provider_round(
+            &provider,
+            serde_json::json!({"content": "Turn continued after handing off the command"}),
+            "stop",
+        );
+        sender.send(followup).unwrap();
+    });
+
+    let server = start_server("handoff-server");
+    let start = serde_json::json!({
+        "kind": "native-turn",
+        "taskId": "handoff-task",
+        "conversationId": "handoff-conversation",
+        "turnId": "handoff-turn",
+        "attemptId": "handoff-attempt",
+        "model": "native-model",
+        "prompt": "Run the command",
+        "workspace": workspace,
+        "provider": {"baseUrl": format!("http://{provider_addr}/v1"), "protocol": "openai"}
+    }).to_string();
+    let post = |path: &str, data: &str| {
+        request(server.address, &format!(
+            "POST {path} HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+            data.len(),
+        ))
+    };
+    let started = post("/api/v4/tasks/start", &start);
+    assert!(started.starts_with("HTTP/1.1 200"), "{started}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.is_file() {
+        assert!(Instant::now() < deadline, "foreground command did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let path = "/api/v4/chat/background-command/handoff-task";
+    let wrong_round = post(path, r#"{"roundNum":2,"toolCallId":"handoff-call"}"#);
+    assert!(wrong_round.starts_with("HTTP/1.1 200"), "{wrong_round}");
+    assert!(wrong_round.contains("\"backgrounded\":false"), "{wrong_round}");
+    assert!(wrong_round.contains("no_active_command"), "{wrong_round}");
+    let handed_off = post(path, r#"{"roundNum":1,"toolCallId":"handoff-call"}"#);
+    assert!(handed_off.starts_with("HTTP/1.1 200"), "{handed_off}");
+    assert!(handed_off.contains("\"backgrounded\":true"), "{handed_off}");
+
+    let followup = next_request.recv_timeout(Duration::from_secs(5)).unwrap();
+    let request: serde_json::Value = serde_json::from_str(&followup).unwrap();
+    let result = request["messages"].as_array().unwrap().iter()
+        .find(|message| message["role"] == "tool").unwrap();
+    let output = result["content"].as_str().unwrap();
+    let command_id = output.split_once("[backgrounded: command_id=")
+        .and_then(|(_, value)| value.split_whitespace().next()).expect("tool result carries the handoff handle");
+    assert!(!finished.is_file(), "the Turn continued while the command was still running");
+    let activity = get(server.address, "/api/v4/activity/background");
+    assert!(activity.starts_with("HTTP/1.1 200"), "{activity}");
+    assert!(activity.contains(command_id), "{activity}");
+    std::fs::write(&release, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !finished.is_file() {
+        assert!(Instant::now() < deadline, "the detached command did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

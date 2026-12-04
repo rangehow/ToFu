@@ -867,7 +867,7 @@ impl Loop<'_> {
                     let call = &effective_calls[index];
                     scope.spawn(move || {
                         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            tools.run(call, cancel)
+                            tools.run_in_round(call, round, cancel)
                         }))
                         .unwrap_or_else(|_| ToolRun::LostAfterEntry {
                             detail: "tool executor panicked after entry".into(),

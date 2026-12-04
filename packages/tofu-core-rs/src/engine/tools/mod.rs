@@ -290,6 +290,15 @@ impl ProductionToolPort {
 }
 
 impl ToolPort for ProductionToolPort {
+    fn run_in_round(&self, call: &ToolCall, round: u32, cancel: &CancelToken) -> ToolRun {
+        let _round = self.registry.as_ref().and_then(|registry| {
+            (call.name == "run_command")
+                .then(|| registry.bind_command_round(&self.task_id, &call.id, round))
+                .flatten()
+        });
+        self.run(call, cancel)
+    }
+
     fn effect_class(&self, name: &str) -> EffectClass {
         if name.starts_with("mcp__") {
             return if self

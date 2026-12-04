@@ -69,6 +69,22 @@ pub trait TaskExecutionPort: Send + Sync {
         ))
     }
 
+    /// Request an exact foreground command handoff and wait for its receipt.
+    fn background_task_command(&self, _owner: i64, _task_id: &str, _round: u32, _call: &str)
+        -> Result<Value, TaskExecutionFailure>
+    {
+        Err(TaskExecutionFailure::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "execution_operation_unsupported",
+            "Execution operation unsupported",
+            "the execution owner has no native command handoff",
+        ))
+    }
+
+    fn list_background_commands(&self, _owner: i64) -> Vec<Value> {
+        Vec::new()
+    }
+
     /// Start one task from the parsed `/api/v4/tasks/start` body. The port
     /// returns the v4 `data` payload.
     fn start_task(&self, owner_user_id: i64, body: &Value) -> Result<Value, TaskExecutionFailure>;

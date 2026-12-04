@@ -21,14 +21,32 @@ use http::{HeaderMap, Method, Response};
 use serde_json::{json, Map, Value};
 
 pub(crate) async fn handle(
-    routes: &NativeRoutes,
+    _routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if path != "/api/v4/activity/background" || !matches!(*method, Method::GET | Method::HEAD) {
+    let routes = _routes;
+    let activity_read = path == "/api/v4/activity/background"
+        && matches!(*method, Method::GET | Method::HEAD);
+    if activity_read {
+        if let (Some(execution), Some(owner_user_id)) =
+            (routes.task_execution(), require_owner_id(principal))
+        {
+            return Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({
+                    "swarms": [],
+                    "backgroundCommands": execution.list_background_commands(owner_user_id),
+                }),
+                request_id,
+            ));
+        }
+    }
+    if !activity_read {
         return None;
     }
     let Some(owner_user_id) = require_owner_id(principal) else {

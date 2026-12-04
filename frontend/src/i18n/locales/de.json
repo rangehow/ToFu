@@ -7206,6 +7206,7 @@
   "devicesPage.fabric.tab.network": "Netzwerk und Dienste",
   "devicesPage.fabric.cpu": "CPU-Kerne",
   "devicesPage.fabric.ram": "Arbeitsspeicher",
+  "devicesPage.fabric.storageAvailable": "Freier Speicher von {total} GiB",
   "devicesPage.fabric.gpu": "Beschleuniger",
   "devicesPage.fabric.discovered": "Erkannte Ressourcen",
   "devicesPage.fabric.runtimes": "Laufzeitumgebungen und Toolchains",

@@ -1,0 +1,273 @@
+//! Map the first verified Survey batch with one durable model intent. The raw
+//! response is settled even when it cannot support a scientific result.
+
+use super::*;
+use crate::engine::context::estimate_messages_tokens;
+use crate::engine::ports::ProviderRequest;
+use crate::engine::types::{ProviderOutcome, Role};
+use tofu_contracts::research_discovery::{BUDGETS, RUNS};
+use tofu_contracts::research_discovery_birth::{sorted_bytes, PLAN};
+use tofu_contracts::research_survey_map::{
+    self as map, Command, Intent, Settlement, State, Transition,
+};
+use tofu_paper::research_pipeline::{survey_working_set, PAPER_SURVEY_CONTEXT_CHARS};
+use tofu_research::json_util::{decode_strict_json, StrictJsonOptions};
+use tofu_research::research::survey;
+
+// Retained Survey transport policy: a single physical request, with 4,000
+// output tokens and temperature 0.1 for the bounded hierarchy prompts.
+const SURVEY_PHASE_MAX_OUTPUT_TOKENS: u64 = 4_000;
+
+pub(super) fn execute(ctx: &ServeContext, job: &Value, job_id: &str, claim: &WorkerClaim) {
+    let cancel = CancelToken::new();
+    let _heartbeat = HeartbeatGuard::start(
+        Arc::clone(&ctx.client),
+        job_id.to_owned(),
+        claim.clone(),
+        cancel.clone(),
+    );
+    let (status, error) = match run(ctx, job, job_id, claim, &cancel) {
+        Ok(()) => ("succeeded", json!({})),
+        Err(code) => ("failed", json!({"code":code})),
+    };
+    finish_worker_job(&ctx.client, job_id, claim, status, error);
+}
+
+fn run(
+    ctx: &ServeContext,
+    job: &Value,
+    job_id: &str,
+    claim: &WorkerClaim,
+    cancel: &CancelToken,
+) -> Result<(), String> {
+    let owner = ctx.owner_user_id;
+    let task = job["payload"]["researchTaskId"]
+        .as_str()
+        .ok_or("research_survey_invalid_job")?;
+    if job["userId"] != owner || map::job_id(owner, task) != job_id {
+        return Err("research_survey_invalid_job".into());
+    }
+    let current_claim = || -> Result<(), String> {
+        if !cancel.is_cancelled()
+            && verify_worker_claim_state(&ctx.client, job_id, claim, now_unix_ms())
+                .is_ok_and(|state| state["ok"] == true && !worker_cancellation_requested(&state))
+        {
+            Ok(())
+        } else {
+            Err("research_survey_lost_claim".into())
+        }
+    };
+    current_claim()?;
+    let lookup = |namespace, key: &str| {
+        let request = json!({"namespace":namespace,"key":key,"user_id":owner});
+        ctx.client
+            .query("record.get", request.as_object(), None, None)
+            .map_err(|error| error.code)
+    };
+    let key = format!("{owner}:{task}");
+    let row = lookup(RUNS, &key)?;
+    let version = row["version"]
+        .as_u64()
+        .ok_or("research_survey_missing_run")?;
+    let run = &row["value"];
+    let request = map::admission(task, run).ok_or("research_survey_unverified_harvest")?;
+    if !run["checkpoint"][map::STATE].is_null() {
+        let state: State = serde_json::from_value(run["checkpoint"][map::STATE].clone())
+            .map_err(|_| "research_survey_unverified_map")?;
+        return match state.settlement {
+            Some(settlement) if settlement.response["map_summary"].is_object() => Ok(()),
+            Some(_) => Err("research_survey_unusable_response".into()),
+            None => Err("research_survey_usage_unconfirmed".into()),
+        };
+    }
+    let plan = &run["checkpoint"][PLAN];
+    let pins = plan["inputs"]
+        .as_array()
+        .ok_or("research_survey_unverified_harvest")?;
+    let mut prepared = Vec::with_capacity(pins.len());
+    for pin in pins {
+        current_claim()?;
+        let lookup = json!({"user_id":owner,"id":pin["paperId"]});
+        let row = ctx
+            .client
+            .query("paper.library.reader", lookup.as_object(), None, None)
+            .map_err(|error| error.code)?;
+        let text = row["parsedText"]
+            .as_str()
+            .ok_or("research_survey_source_changed")?;
+        if row["id"] != pin["paperId"]
+            || row["arxivId"] != pin["arxivId"]
+            || row["paperHash"] != pin["paperHash"]
+            || row["parserVersion"] != pin["parserVersion"]
+            || row["updatedAt"] != pin["updatedAt"]
+            || pin["parsedTextSha256"] != format!("{:x}", Sha256::digest(text.as_bytes()))
+        {
+            return Err("research_survey_source_changed".into());
+        }
+        let shaped = json!({"arxiv_id":pin["arxivId"],"paper_hash":pin["paperHash"],
+            "source_version":pin["arxivId"],"parser_version":pin["parserVersion"],
+            "source_total_chars":pin["parsedTextLength"],"title":row["title"],
+            "source":"parsed_text","content":text});
+        prepared.extend(survey_working_set(&[shaped], &request.direction));
+    }
+    if prepared.len() != request.seed_arxiv_ids.len() {
+        return Err("research_survey_missing_evidence".into());
+    }
+    let batch = survey::plan_batches(&prepared)
+        .into_iter()
+        .next()
+        .ok_or("research_survey_missing_evidence")?;
+    let papers = batch["papers"]
+        .as_array()
+        .ok_or("research_survey_unverified_map")?;
+    let paper_ids = papers
+        .iter()
+        .map(|paper| paper["arxiv_id"].as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("research_survey_unverified_map")?;
+    let identity = json!([
+        survey::SURVEY_VERSION,
+        owner,
+        task,
+        &request.model,
+        &request.lang,
+        plan["inputs_sha256"]
+    ]);
+    let prompt = survey::request(&identity, "map", &json!({
+        "direction":request.direction,"cards":batch["cards"],
+        "instruction":"Return summary (<=1600 chars), support, counterevidence (each <=1600 chars), and method_matrix rows. Explicitly retain competing solutions and limitations."
+    }), PAPER_SURVEY_CONTEXT_CHARS).map_err(|_| "research_survey_prompt_too_large")?;
+    let messages = vec![
+        Message::text(
+            Role::System,
+            prompt["system"]
+                .as_str()
+                .ok_or("research_survey_unverified_map")?,
+        ),
+        Message::text(
+            Role::User,
+            prompt["body"]
+                .as_str()
+                .ok_or("research_survey_unverified_map")?,
+        ),
+    ];
+    let config = json!({"temperature":0.1,"max_tokens":SURVEY_PHASE_MAX_OUTPUT_TOKENS,"reasoning":{"thinking_enabled":false}});
+    let mut provider = build_provider_from_config(
+        ctx,
+        config.as_object().expect("Survey model configuration"),
+        &request.model,
+        None,
+        job_id,
+        job_id,
+    )
+    .map_err(|_| "research_survey_provider_unavailable")?;
+    let target = provider
+        .routes
+        .get_mut(&request.model)
+        .ok_or("research_survey_provider_unavailable")?;
+    if !target
+        .first()
+        .is_some_and(|route| route.protocol == Protocol::OpenAi)
+    {
+        return Err("research_survey_unverified_provider_usage".into());
+    }
+    target.truncate(1);
+    let deadline = lookup(
+        BUDGETS,
+        &format!("{owner}:{:x}", Sha256::digest(task.as_bytes())),
+    )?["value"]["execution_limits"]["deadline"]
+        .as_f64();
+    let command = |version, transition, phase| {
+        let body = json!({"namespace":RUNS,"key":key,"user_id":owner,
+            "expected_version":map::PROTOCOL,"worker_claim":claim.to_json(),
+            "research_survey_map":Command { version, transition }});
+        let identity = format!(
+            "research-survey-map:{job_id}:{phase}:{}",
+            claim.fencing_token
+        );
+        ctx.client
+            .command("record.put", body.as_object(), Some(&identity), None)
+            .map_err(|error| error.code)
+    };
+    let intent = Intent {
+        request_sha256: prompt["key"]
+            .as_str()
+            .ok_or("research_survey_unverified_map")?
+            .to_owned(),
+        paper_ids,
+        evidence_sha256: format!("{:x}", Sha256::digest(sorted_bytes(batch["cards"].clone()))),
+        nonce: random_hex(16),
+        reserved_tokens: estimate_messages_tokens(&messages)
+            .checked_add(SURVEY_PHASE_MAX_OUTPUT_TOKENS)
+            .ok_or("research_survey_invalid_reservation")?,
+    };
+    current_claim()?;
+    let receipt = command(version, Transition::Reserve(intent.clone()), "reserve")?;
+    let expected_version = version
+        .checked_add(1)
+        .ok_or("research_survey_unacknowledged_intent")?;
+    if receipt["version"] != expected_version
+        || receipt["attempt_ordinal"] != 1
+        || receipt["changed"] != true
+    {
+        return Err("research_survey_unacknowledged_intent".into());
+    }
+    current_claim()?;
+    if deadline.is_some_and(|deadline| now_unix_ms() as f64 / 1000.0 >= deadline) {
+        return Err("research_survey_deadline_elapsed".into());
+    }
+    let outcome = provider.stream_metered_chat_once(
+        &ProviderRequest {
+            model: request.model.clone(),
+            messages,
+            round: 1,
+        },
+        cancel,
+    );
+    let ProviderOutcome::Completed {
+        text,
+        mut usage,
+        finish_reason,
+        tool_calls,
+        ..
+    } = outcome
+    else {
+        return Err("research_survey_usage_unconfirmed".into());
+    };
+    let metered = usage["prompt_tokens"]
+        .as_u64()
+        .zip(usage["completion_tokens"].as_u64())
+        .and_then(|(input, output)| input.checked_add(output))
+        .is_some_and(|total| usage["total_tokens"] == total);
+    if !metered {
+        return Err("research_survey_usage_unconfirmed".into());
+    }
+    usage["calls"] = json!(1);
+    let summary = if finish_reason == "stop" && tool_calls.is_empty() {
+        decode_strict_json(text.trim(), StrictJsonOptions::default())
+            .ok()
+            .filter(|parsed| {
+                ["summary", "support", "counterevidence"].iter().all(|field| {
+                    parsed[*field].as_str().is_some_and(|value| !value.trim().is_empty())
+                }) && parsed["method_matrix"].is_array()
+            })
+            .and_then(|parsed| survey::map_summary(papers, &parsed).ok())
+    } else {
+        None
+    };
+    let usable = summary.is_some();
+    let settlement = Settlement {
+        request_sha256: intent.request_sha256,
+        nonce: intent.nonce,
+        model: request.model,
+        usage,
+        response: json!({"map_summary":summary,"text":text,"finish_reason":finish_reason}),
+    };
+    let receipt = command(expected_version, Transition::Settle(settlement), "settle")?;
+    if receipt["attempt_ordinal"] != 1 || receipt["changed"] != true {
+        return Err("research_survey_unacknowledged_settlement".into());
+    }
+    usable
+        .then_some(())
+        .ok_or_else(|| "research_survey_unusable_response".into())
+}

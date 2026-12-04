@@ -11,6 +11,7 @@ use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::research_review_dispatch::{review_job_id, JOB_KIND};
+use tofu_contracts::research_survey_map as survey_map;
 use tofu_research::research::evaluation_resume::{retained_review_progress, ReviewProgress};
 use tofu_research::research::published_resume::{
     prepare_atomic_publication, publication_write, published_discovery_result, PublishedResumeError,
@@ -91,6 +92,9 @@ pub(super) async fn resume(
     let mut record = row["value"].clone();
     if record["schema_version"] != 1 || record["task_id"] != task {
         return conflict(method, path, request_id, "Research record identity changed");
+    }
+    if survey_map::admission(task, &record).is_some() {
+        return resume_survey_map(routes, method, path, request_id, owner, task, &record).await;
     }
     match record["status"].as_str() {
         Some("error" | "aborted" | "interrupted" | "pending" | "running") => {}
@@ -359,6 +363,70 @@ pub(super) async fn resume(
                 ),
             }
         }
+    }
+}
+
+async fn resume_survey_map(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    owner: i64,
+    task: &str,
+    record: &Value,
+) -> Response<BoxBody> {
+    let state = &record["checkpoint"][survey_map::STATE];
+    let map_recorded = |state: &Value| state["settlement"]["response"]["map_summary"].is_object();
+    let recorded = || {
+        v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"task_id":task,"stage":"survey","survey_map":"recorded","deduped":true}),
+            request_id,
+        )
+    };
+    if map_recorded(state) {
+        return recorded();
+    }
+    let record_key = format!("{owner}:{task}");
+    let reread_recorded = || async {
+        routes.query("record.get", lookup(RUNS_NAMESPACE, &record_key)).await
+            .is_ok_and(|row| map_recorded(&row["value"]["checkpoint"][survey_map::STATE]))
+    };
+    let job_id = survey_map::job_id(owner as u64, task);
+    let queued = |deduped| v4_json_response(
+        method, StatusCode::ACCEPTED,
+        &json!({"task_id":task,"stage":"survey","survey_map":"queued","queued":true,"deduped":deduped}),
+        request_id,
+    );
+    if !state.is_null() {
+        let payload = json!({"user_id":owner,"task_id":job_id});
+        let active = routes.query("worker_job.get", payload.as_object().cloned().expect("job lookup")).await;
+        return match active {
+            Ok(job) if matches!(job["status"].as_str(), Some("queued" | "running")) => queued(true),
+            Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+            Ok(_) if reread_recorded().await => recorded(),
+            _ => conflict(method, path, request_id, "The Survey map cannot be retried from its retained model evidence"),
+        };
+    }
+    if !routes.task_execution().is_some_and(|port| port.supports_durable_research_survey_map(owner)) {
+        return unsupported(method, path, request_id);
+    }
+    let payload = json!({"task_id":job_id,"user_id":owner,"task_kind":survey_map::JOB_KIND,
+        "idempotency_key":job_id,"now_ms":now_millis(),"payload":{"researchTaskId":task}});
+    let command = match random_hex(16) {
+        Ok(nonce) => format!("research-survey-map-enqueue:{nonce}"),
+        Err(_) => return v4_internal_error(method, "Cannot identify Research Survey dispatch", path, request_id),
+    };
+    match routes.command("worker_job.enqueue", payload.as_object().cloned().expect("job payload"), Some(command)).await {
+        Ok(receipt) if receipt["job"]["taskId"] == job_id
+            && matches!(receipt["job"]["status"].as_str(), Some("queued" | "running")) =>
+        {
+            queued(receipt["created"] == false)
+        }
+        Ok(_) if reread_recorded().await => recorded(),
+        Ok(_) => conflict(method, path, request_id, "The resident Survey map has no active job"),
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
 }
 

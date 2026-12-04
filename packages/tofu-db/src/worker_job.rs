@@ -1205,15 +1205,28 @@ pub(crate) fn require_research_harvest_claim(
 ) -> io::Result<()> {
     use tofu_contracts::research_discovery_birth as birth;
 
+    let owner = transaction.owner_user_id();
+    require_research_claim(database, transaction, task, &birth::job_id(owner, task), birth::HARVEST_JOB, proof, false)
+}
+
+pub(crate) fn require_research_claim(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task: &str,
+    job_id: &str,
+    kind: &str,
+    proof: &PublicationClaim,
+    settling: bool,
+) -> io::Result<()> {
     let refused = || {
-        crate::semantic_executor::conflict_fence("Worker claim cannot publish this Research harvest")
+        crate::semantic_executor::conflict_fence("Worker claim cannot publish this Research stage")
     };
     let owner = transaction.owner_user_id();
-    let job = read_job(database, transaction, &birth::job_id(owner, task))?.ok_or_else(refused)?;
+    let job = read_job(database, transaction, job_id)?.ok_or_else(refused)?;
     if job.user_id != owner
-        || job.task_kind != birth::HARVEST_JOB
+        || job.task_kind != kind
         || job.payload["researchTaskId"] != task
-        || job.cancel_requested_at_ms > 0
+        || (!settling && job.cancel_requested_at_ms > 0)
         || !live_claim_matches(
             database,
             &job,

@@ -432,6 +432,72 @@ async fn openapi_documents() -> Result<&'static OpenApiDocuments, ()> {
         .map_err(|_| ())
 }
 
+async fn owned_inline_artifact(
+    routes: &NativeRoutes,
+    method: &Method,
+    owner_id: i64,
+    artifact_id: &str,
+    expected_origin: Option<&str>,
+    include_content: bool,
+) -> Result<Map<String, Value>, Response<BoxBody>> {
+    let missing = || plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
+    if artifact_id.is_empty() {
+        return Err(missing());
+    }
+    let payload = Map::from_iter([
+        ("user_id".into(), json!(owner_id)),
+        ("artifact_id".into(), json!(artifact_id)),
+        ("include_content".into(), Value::Bool(include_content)),
+    ]);
+    let row = match routes.query("artifact.get", payload).await {
+        Ok(Value::Object(row)) => row,
+        Ok(_) => return Err(missing()),
+        Err(error) => {
+            return Err(plain_json_error(
+                method,
+                error.http_status(),
+                &error.message,
+            ))
+        }
+    };
+    if matches!(
+        row.get("source").and_then(Value::as_str),
+        Some("response_file" | "response_asset")
+    ) || !matches!(
+        row.get("format").and_then(Value::as_str),
+        Some("markdown" | "html" | "svg")
+    ) {
+        return Err(missing());
+    }
+    let Some(conversation_id) = row
+        .get("conv_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return Err(missing());
+    };
+    if expected_origin.is_some_and(|expected| expected != conversation_id) {
+        return Err(missing());
+    }
+    let payload = Map::from_iter([
+        ("user_id".into(), json!(owner_id)),
+        ("conv_id".into(), json!(conversation_id)),
+        ("include_messages".into(), Value::Bool(false)),
+    ]);
+    match routes.query("conversation.get", payload).await {
+        Ok(Value::Object(_)) => {}
+        Ok(_) => return Err(missing()),
+        Err(error) => {
+            return Err(plain_json_error(
+                method,
+                error.http_status(),
+                &error.message,
+            ))
+        }
+    }
+    Ok(row)
+}
+
 async fn handle_inline_artifact(
     routes: &NativeRoutes,
     method: &Method,
@@ -457,53 +523,18 @@ async fn handle_inline_artifact(
             );
         }
     }
-    let missing = || plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
-    if artifact_id.is_empty() {
-        return missing();
-    }
-    let payload = Map::from_iter([
-        ("user_id".into(), json!(owner_id)),
-        ("artifact_id".into(), json!(artifact_id)),
-        ("include_content".into(), Value::Bool(!pdf_export)),
-    ]);
-    let mut row = match routes.query("artifact.get", payload).await {
-        Ok(Value::Object(row)) => row,
-        Ok(_) => return missing(),
-        Err(error) => return plain_json_error(method, error.http_status(), &error.message),
-    };
-    if matches!(
-        row.get("source").and_then(Value::as_str),
-        Some("response_file" | "response_asset")
-    ) {
-        return missing();
-    }
-    let Some(format @ ("markdown" | "html" | "svg")) = row.get("format").and_then(Value::as_str)
-    else {
-        return missing();
-    };
-    let Some(conversation_id) = row
-        .get("conv_id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-    else {
-        return missing();
-    };
-    let payload = Map::from_iter([
-        ("user_id".into(), json!(owner_id)),
-        ("conv_id".into(), json!(conversation_id)),
-        ("include_messages".into(), Value::Bool(false)),
-    ]);
-    match routes.query("conversation.get", payload).await {
-        Ok(Value::Object(_)) => {}
-        Ok(_) => return missing(),
-        Err(error) => return plain_json_error(method, error.http_status(), &error.message),
-    }
+    let mut row =
+        match owned_inline_artifact(routes, method, owner_id, artifact_id, None, !pdf_export).await
+        {
+            Ok(row) => row,
+            Err(response) => return response,
+        };
     if pdf_export {
         return plain_json_error(method, StatusCode::SERVICE_UNAVAILABLE, "pdf_render_failed");
     }
-    let format = format.to_owned();
+    let format = row["format"].clone();
     let Some(Value::String(mut content)) = row.remove("content") else {
-        return missing();
+        return plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
     };
     if action == "download" {
         return inline_artifact_download(
@@ -636,41 +667,62 @@ fn inline_artifact_download(
     response
 }
 
-async fn handle_legacy_response_artifact(
+async fn handle_response_artifact(
     routes: &NativeRoutes,
     method: &Method,
     artifact_id: &str,
+    query: Option<&str>,
     principal: Option<&AuthContext>,
 ) -> Response<BoxBody> {
     let Some(owner_id) = require_owner_id(principal) else {
         return plain_json_error(method, StatusCode::UNAUTHORIZED, "Authentication required");
     };
-    let mut q = Map::new();
-    q.insert("user_id".to_owned(), Value::from(owner_id));
-    q.insert(
-        "artifact_id".to_owned(),
-        Value::String(artifact_id.to_owned()),
-    );
-    let row = match routes.query("artifact.get", q).await {
-        Ok(Value::Object(m)) => m,
-        Ok(_) => return plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found"),
-        Err(e) => return plain_json_error(method, e.http_status(), &e.message),
+    let missing = || plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
+    let Some(origin) = query_param(query, "conversationId").filter(|id| !id.is_empty()) else {
+        return missing();
     };
-    let content = row
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let mut resp = text_body_response(
+    let download = query_param(query, "download").is_some();
+    let mut row = match owned_inline_artifact(
+        routes,
         method,
-        StatusCode::OK,
-        "text/plain; charset=utf-8",
-        "private, no-store",
-        content.into_bytes(),
+        owner_id,
+        artifact_id,
+        Some(&origin),
+        download,
+    )
+    .await
+    {
+        Ok(row) => row,
+        Err(response) => return response,
+    };
+    if download {
+        let Some(Value::String(content)) = row.remove("content") else {
+            return missing();
+        };
+        return inline_artifact_download(
+            method,
+            artifact_id,
+            &row,
+            content,
+            query_param(query, "interactive").as_deref() == Some("1"),
+        );
+    }
+    let Some(id) = row["id"].as_str() else {
+        return missing();
+    };
+    let mut response = raw_json_response(method, StatusCode::OK, &json!({"artifactId":id}));
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
     );
-    resp.headers_mut()
-        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    resp
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1921,7 +1973,7 @@ pub(crate) async fn handle(
             if !raw_art_id.is_empty() && !raw_art_id.contains('/') {
                 let id = percent_decode_segment(raw_art_id).unwrap_or_default();
                 return Some(
-                    handle_legacy_response_artifact(routes, method, &id, principal).await,
+                    handle_response_artifact(routes, method, &id, query, principal).await,
                 );
             }
         }

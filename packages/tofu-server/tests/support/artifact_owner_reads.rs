@@ -118,6 +118,20 @@ fn seed_turn(
 }
 
 fn seed_conversations(owner: &StorageV2Client, foreign: &StorageV2Client) -> [String; 2] {
+    seed_turn(
+        owner,
+        1,
+        "owner-unrelated-conversation",
+        "unrelated-owner-turn",
+        "Unrelated history",
+    );
+    seed_turn(
+        foreign,
+        2,
+        "foreign-unrelated-conversation",
+        "unrelated-foreign-turn",
+        "Unrelated history",
+    );
     [
         seed_turn(
             owner,
@@ -261,6 +275,51 @@ fn verify_reads(root: PathBuf, owner: Value, foreign: Value) {
             )),
             404,
         );
+
+        let alias = format!("/api/response-assets/artifacts/{artifact}");
+        let origin = format!(
+            "{alias}?conversationId={}",
+            conversation.replace('-', "%2D")
+        );
+        let approval = read(&origin);
+        let (headers, _) = approval.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("cache-control: private, no-store"));
+        assert!(headers.contains("x-content-type-options: nosniff"));
+        assert_eq!(
+            json_response(&approval, 200),
+            json!({"artifactId":artifact})
+        );
+        let prior = request_with_token(address, "HEAD", &origin, token);
+        let (headers, body) = prior.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{prior}");
+        assert!(body.is_empty());
+
+        let wrong_origin = conversation.replace("-conversation", "-unrelated-conversation");
+        for path in [
+            alias.clone(),
+            format!("{alias}?conversationId="),
+            format!("{alias}?conversation_id={conversation}"),
+            format!("{alias}?conversationId={wrong_origin}"),
+            format!("{alias}?conversationId={wrong_origin}&download=1"),
+            format!("/api/response-assets/artifacts/{foreign_artifact}?conversationId={foreign_conversation}"),
+        ] {
+            json_response(&read(&path), 404);
+        }
+
+        let delivered = read(&format!("{origin}&download=1"));
+        let (headers, bytes) = delivered.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{delivered}");
+        assert!(headers.contains("content-disposition: attachment"));
+        assert!(headers.contains("cache-control: private, no-store"));
+        assert_eq!(bytes, expected);
+        if fixture_format(artifact) == "html" {
+            assert!(headers.contains("content-type: text/plain"));
+            let original = read(&format!("{origin}&download=&interactive=1"));
+            let (headers, bytes) = original.split_once("\r\n\r\n").unwrap();
+            assert!(headers.contains("content-type: text/html"));
+            assert!(headers.contains("warning: 299 tofu "));
+            assert_eq!(bytes, expected);
+        }
 
         let download_path = format!("/api/artifacts/{artifact}/download");
         let download = read(&download_path);
@@ -414,6 +473,19 @@ fn sqlite_artifact_claim_survives_turn_removal_and_rejects_reused_conversations(
             404,
         );
     }
+    for mode in ["", "&download=1"] {
+        let old = format!(
+            "/api/response-assets/artifacts/{original}?conversationId={conversation}{mode}"
+        );
+        json_response(&read_foreign(&old), 404);
+        json_response(&get(server.address, &old), 404);
+    }
+    let replacement_alias =
+        format!("/api/response-assets/artifacts/{replacement}?conversationId={conversation}");
+    assert_eq!(
+        json_response(&read_foreign(&replacement_alias), 200),
+        json!({"artifactId":replacement})
+    );
     json_response(&read_foreign(&replacement_uri), 200);
     json_response(&get(server.address, &replacement_uri), 404);
     let hidden_content = foreign_storage
@@ -495,6 +567,15 @@ fn artifact_text_delivery_requires_an_active_conversation_and_inline_text() {
         "published-file-artifact",
         "published-asset-artifact",
     ] {
+        let origin = if id == "orphan-artifact" {
+            "unavailable-parent"
+        } else {
+            "valid-parent"
+        };
+        for mode in ["", "&download=1"] {
+            let path = format!("/api/response-assets/artifacts/{id}?conversationId={origin}{mode}");
+            json_response(&get(server.address, &path), 404);
+        }
         for action in ["raw", "view", "download", "export"] {
             json_response(
                 &get(server.address, &format!("/api/artifacts/{id}/{action}")),

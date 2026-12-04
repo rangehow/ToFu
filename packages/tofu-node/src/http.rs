@@ -156,18 +156,22 @@ fn agent_for(url: &str) -> Result<ureq::Agent, HttpError> {
     Ok(agent)
 }
 
-fn finish(result: Result<ureq::Response, ureq::Error>) -> Result<Response, HttpError> {
-    let response = match result {
-        Ok(response) => response,
-        Err(ureq::Error::Status(_, response)) => response,
+fn response(result: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response, HttpError> {
+    match result {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => Ok(response),
         Err(ureq::Error::Transport(transport)) => {
             let text = transport.to_string();
             if text.contains("timed out") || text.contains("Timeout") {
-                return Err(HttpError::Timeout);
+                Err(HttpError::Timeout)
+            } else {
+                Err(HttpError::Unreachable(text))
             }
-            return Err(HttpError::Unreachable(text));
         }
-    };
+    }
+}
+
+fn finish(result: Result<ureq::Response, ureq::Error>) -> Result<Response, HttpError> {
+    let response = response(result)?;
     let status = response.status();
     let mut body = Vec::new();
     response.into_reader().read_to_end(&mut body).map_err(|e| {
@@ -196,6 +200,10 @@ pub fn post_json(
         request = request.set(name, value);
     }
     finish(request.send_bytes(&bytes))
+}
+
+pub fn probe_status(url: &str, timeout: Duration) -> Result<u16, HttpError> {
+    response(agent_for(url)?.head(url).timeout(timeout).call()).map(|reply| reply.status())
 }
 
 pub fn get(url: &str, timeout: Duration) -> Result<Response, HttpError> {

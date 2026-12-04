@@ -4704,8 +4704,8 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "routes/api_v1/devices.py",
-      "handler": "device_fabric"
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+      "handler": "get"
     },
     {
       "method": "PUT",
@@ -4720,8 +4720,8 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "routes/api_v1/devices.py",
-      "handler": "update_device_fabric_config"
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+      "handler": "put"
     },
     {
       "method": "POST",
@@ -4736,7 +4736,7 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "routes/api_v1/devices.py",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
       "handler": "discover_ssh_host"
     },
     {
@@ -10972,6 +10972,24 @@
       "documented": true,
       "owner": "routes/api_v1/research.py",
       "handler": "research_workspace_draft_protocol"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/resources",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces, services, graph)",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+      "handler": "get"
     },
     {
       "method": "GET",

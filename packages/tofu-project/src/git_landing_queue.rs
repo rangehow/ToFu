@@ -6,9 +6,11 @@ use super::*;
 use crate::git_ops_w14e::mq_repair_command_id;
 use crate::landing_ops_core::{mq_atomic_write, mq_build_submit_record, mq_read_doc};
 use crate::radar_queue_core::{mq_fingerprint, mq_repair_accepted};
+use crate::workspace_meta::wt_main_worktree;
 use fs2::FileExt;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const IDLE_RECONCILE: Duration = Duration::from_secs(1);
@@ -43,6 +45,17 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 impl LandingQueue {
+    pub fn open_service(checkout: &Path, env: HashMap<String, String>) -> ProjectResult<Self> {
+        let checkout = checkout.canonicalize()?;
+        let common = bl_common_dir(&checkout, &env)?;
+        if checkout == Path::new(&wt_main_worktree(&common.to_string_lossy())).canonicalize()? {
+            return Err(landing_err(
+                "the integration service requires a dedicated linked checkout",
+            ));
+        }
+        Self::open(&checkout, env)
+    }
+
     pub fn open(checkout: &Path, env: HashMap<String, String>) -> ProjectResult<Self> {
         let checkout = checkout.canonicalize()?;
         let (top, index) = publication::checkout(&checkout, &env)?;
@@ -139,7 +152,129 @@ impl LandingQueue {
         self.read()
     }
 
+    /// Submit the committed checkpoint of the caller's existing writer
+    /// worktree. The configured repository binding selects the receiver.
+    pub fn checkpoint(
+        writer: &Path,
+        owner: &str,
+        user_id: i64,
+        env: HashMap<String, String>,
+    ) -> ProjectResult<Value> {
+        if owner.is_empty() || user_id <= 0 {
+            return Err(landing_err(
+                "a checkpoint requires an owning conversation and user",
+            ));
+        }
+        let writer = writer.canonicalize()?;
+        let (top, _) = publication::checkout(&writer, &env)?;
+        let common = bl_common_dir(&writer, &env)?;
+        let common = common.to_string_lossy();
+        if Path::new(&top).canonicalize()? != writer
+            || Path::new(&wt_main_worktree(&common)).canonicalize()? == writer
+        {
+            return Err(landing_err(
+                "checkpoint submission requires a dedicated writer worktree",
+            ));
+        }
+        let path = Path::new(common.as_ref()).join("tofu-merge-queue.json");
+        let configured = mq_read_doc(&path.to_string_lossy())?;
+        let target = field(&configured, "targetCheckout");
+        if target.is_empty() {
+            return Err(landing_err(
+                "the repository has no configured integration checkout",
+            ));
+        }
+        let queue = Self::open(Path::new(target), env)?;
+        if queue.common.canonicalize()? != Path::new(common.as_ref()).canonicalize()?
+            || queue.checkout == writer
+        {
+            return Err(landing_err(
+                "the writer is outside the integration checkout's repository",
+            ));
+        }
+        if !cl_operations_in_progress(&writer, &queue.env)?.is_empty()
+            || !cl_git(
+                &writer,
+                &["status", "--porcelain", "-z"],
+                &queue.env,
+                &[],
+                None,
+                true,
+            )?
+            .stdout
+            .is_empty()
+        {
+            return Err(landing_err(
+                "commit the verified writer changes before submitting the checkpoint",
+            ));
+        }
+        let source = cl_rev(&writer, "HEAD", &queue.env)?;
+        let branch_ref = queue.checkpoint_branch(&writer, owner, user_id, &source)?;
+        let branch = branch_ref
+            .strip_prefix("refs/heads/")
+            .expect("checked-out branch");
+        queue.submit_revision(branch, owner, user_id, Some((&writer, &source)))
+    }
+
+    fn checkpoint_branch(
+        &self,
+        writer: &Path,
+        owner: &str,
+        user_id: i64,
+        source: &str,
+    ) -> ProjectResult<String> {
+        let branch = cl_git(
+            writer,
+            &["symbolic-ref", "-q", "HEAD"],
+            &self.env,
+            &[],
+            None,
+            false,
+        )?;
+        if branch.code == 0 {
+            return Self::current_branch(writer, &self.env);
+        }
+        let key = mq_fingerprint(&format!("{user_id}:{owner}"), "", &writer.to_string_lossy());
+        let name = format!("tofu/checkpoints/{key}");
+        let reference = format!("refs/heads/{name}");
+        let existing = cl_rev(writer, &reference, &self.env)?;
+        if existing.is_empty() {
+            cl_git(
+                writer,
+                &["switch", "--quiet", "-c", &name, source],
+                &self.env,
+                &[],
+                None,
+                true,
+            )?;
+        } else if existing == source {
+            cl_git(
+                writer,
+                &["switch", "--quiet", "--no-guess", &name],
+                &self.env,
+                &[],
+                None,
+                true,
+            )?;
+        } else {
+            return Err(landing_err(
+                "the writer checkpoint branch already contains different work",
+            ));
+        }
+        Ok(reference)
+    }
+
     pub fn submit(&self, branch: &str, owner: &str, user_id: i64) -> ProjectResult<Value> {
+        self.submit_revision(branch, owner, user_id, None)
+    }
+
+    fn submit_revision(
+        &self,
+        branch: &str,
+        owner: &str,
+        user_id: i64,
+        writer: Option<(&Path, &str)>,
+    ) -> ProjectResult<Value> {
         if owner.is_empty() || user_id <= 0 {
             return Err(landing_err(
                 "a landing requires an owning conversation and user",
@@ -165,6 +300,13 @@ impl LandingQueue {
         if source.is_empty() {
             return Err(landing_err("the branch does not name a commit"));
         }
+        if let Some((path, expected)) = writer {
+            if source != expected || Self::current_branch(path, &self.env)? != branch_ref {
+                return Err(landing_err(
+                    "the writer checkpoint changed during submission",
+                ));
+            }
+        }
         let old = &doc["records"][branch];
         if !field(old, "owner").is_empty()
             && (old["owner"] != owner || old["ownerUserId"] != user_id)
@@ -186,7 +328,9 @@ impl LandingQueue {
         let record = mq_build_submit_record(
             old,
             branch,
-            "",
+            writer
+                .and_then(|(path, _)| path.to_str())
+                .unwrap_or_default(),
             owner,
             user_id,
             &source,
@@ -364,7 +508,33 @@ impl LandingQueue {
         }
     }
 
-    fn repairs(&self, dispatcher: &Path) -> ProjectResult<()> {
+    pub fn repair_checkout(&self, branch: &str, source: &str) -> ProjectResult<Option<PathBuf>> {
+        let branch_ref = format!("refs/heads/{branch}");
+        let Some(path) = wt_worktree_with_branch(&self.common.to_string_lossy(), &branch_ref)?
+        else {
+            return Ok(None);
+        };
+        let path = PathBuf::from(path).canonicalize()?;
+        if path == self.checkout
+            || path
+                == Path::new(&wt_main_worktree(&self.common.to_string_lossy())).canonicalize()?
+            || Self::current_branch(&path, &self.env)? != branch_ref
+            || bl_common_dir(&path, &self.env)?.canonicalize()? != self.common.canonicalize()?
+            || cl_rev(&path, "HEAD", &self.env)? != source
+        {
+            return Ok(None);
+        }
+        Ok(Some(path))
+    }
+
+    pub fn project_checkout(&self, path: &Path) -> ProjectResult<bool> {
+        Ok(bl_common_dir(path, &self.env)?.canonicalize()? == self.common.canonicalize()?)
+    }
+
+    fn dispatch_repairs(
+        &self,
+        dispatch: &impl Fn(&Value) -> ProjectResult<Option<Value>>,
+    ) -> ProjectResult<()> {
         for record in self.pending()? {
             let id = field(&record, "repairId");
             let owner = field(&record, "owner");
@@ -387,26 +557,13 @@ impl LandingQueue {
                 "reason": record["repairReason"],
                 "paths": record["paths"],
             });
-            let child = Command::new(dispatcher)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn();
-            let mut child = match child {
-                Ok(child) => child,
+            let receipt = match dispatch(&request) {
+                Ok(Some(receipt)) => receipt,
+                Ok(None) => continue,
                 Err(error) => {
                     eprintln!("dispatch {id}: {error}");
                     continue;
                 }
-            };
-            let mut input = child.stdin.take().expect("dispatcher stdin is piped");
-            let sent = input.write_all(request.to_string().as_bytes());
-            drop(input);
-            let output = child.wait_with_output()?;
-            if sent.is_err() || !output.status.success() {
-                continue;
-            }
-            let Ok(receipt) = serde_json::from_slice::<Value>(&output.stdout) else {
-                continue;
             };
             if receipt["commandId"] != id || !mq_repair_accepted(&json!({"repair": receipt})) {
                 continue;
@@ -422,23 +579,56 @@ impl LandingQueue {
         Ok(())
     }
 
+    fn dispatch_executable(dispatcher: &Path, request: &Value) -> ProjectResult<Option<Value>> {
+        let mut child = Command::new(dispatcher)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().expect("dispatcher stdin is piped");
+        let sent = input.write_all(request.to_string().as_bytes());
+        drop(input);
+        let output = child.wait_with_output()?;
+        if sent.is_err() || !output.status.success() {
+            return Ok(None);
+        }
+        Ok(serde_json::from_slice(&output.stdout).ok())
+    }
+
+    #[cfg(test)]
+    fn repairs(&self, dispatcher: &Path) -> ProjectResult<()> {
+        self.dispatch_repairs(&|request| Self::dispatch_executable(dispatcher, request))
+    }
+
     pub fn serve(&self, dispatcher: &Path) -> ProjectResult<()> {
         let dispatcher = dispatcher.canonicalize()?;
+        self.serve_with_dispatch(&AtomicBool::new(false), &|request| {
+            Self::dispatch_executable(&dispatcher, request)
+        })
+    }
+
+    pub fn serve_with_dispatch(
+        &self,
+        stopping: &AtomicBool,
+        dispatch: &(impl Fn(&Value) -> ProjectResult<Option<Value>> + Sync),
+    ) -> ProjectResult<()> {
         let _driver = self.driver_lock()?;
         std::thread::scope(|scope| {
-            scope.spawn(|| loop {
-                if let Err(error) = self.repairs(&dispatcher) {
-                    eprintln!("{error}");
+            scope.spawn(|| {
+                while !stopping.load(Ordering::Acquire) {
+                    if let Err(error) = self.dispatch_repairs(dispatch) {
+                        eprintln!("{error}");
+                    }
+                    std::thread::sleep(IDLE_RECONCILE);
                 }
-                std::thread::sleep(IDLE_RECONCILE);
             });
-            loop {
+            while !stopping.load(Ordering::Acquire) {
                 if let Err(error) = self.reconcile() {
                     eprintln!("{error}");
                 }
                 std::thread::sleep(IDLE_RECONCILE);
             }
-        })
+        });
+        Ok(())
     }
 }
 

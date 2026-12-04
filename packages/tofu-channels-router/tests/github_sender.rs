@@ -284,7 +284,7 @@ fn unknown_submission_reconciles_after_restart_and_never_reposts_on_insufficient
     store.queue(SECOND, THREAD, 2, "queued");
     executor(&store.client, |request| {
         assert!(request.body.is_some());
-        Err(GitHubRequestError)
+        Err(GitHubRequestError::Ambiguous)
     })
     .run_pass()
     .unwrap();
@@ -473,4 +473,78 @@ fn vault_reads_the_current_credential_only_for_the_enabled_owner_and_origin() {
         }),
     );
     assert!(vault.resolve(&request).unwrap().is_none());
+}
+
+#[test]
+fn a_proven_unsent_request_stays_queued_until_the_shared_recovery_time() {
+    let store = Store::new();
+    store.queue(FIRST, THREAD, 1, "queued");
+    let result = executor(&store.client, |_| {
+        Err(GitHubRequestError::NotSubmitted {
+            retry_after_ms: Some(60_000),
+        })
+    })
+    .run_pass()
+    .unwrap();
+    let mut queued = item(&store.client, FIRST);
+    assert_eq!(queued["state"], "queued");
+    assert_eq!(queued["error"], "not_connected");
+    assert_eq!(queued["notBeforeMs"].as_i64(), result.retry_at_ms);
+    executor(&store.client, |_| {
+        panic!("retry ran ahead of the circuit reopening")
+    })
+    .run_pass()
+    .unwrap();
+
+    queued["notBeforeMs"] = json!(1);
+    put(&store.client, &format!("u7/outbox/{FIRST}"), queued);
+    executor(&store.client, |request| {
+        assert!(request.body.is_some());
+        Ok(response(201, comment(20, 19, FIRST), &[]))
+    })
+    .run_pass()
+    .unwrap();
+    assert_eq!(item(&store.client, FIRST)["state"], "sent");
+}
+
+#[test]
+fn a_rate_limit_refusal_can_retry_only_after_complete_history() {
+    let store = Store::new();
+    store.queue(FIRST, THREAD, 1, "unknown");
+    store.queue(SECOND, "github:foo/bar#13", 1, "sending");
+    let mut interrupted = item(&store.client, SECOND);
+    interrupted["error"] = json!("rate_limited");
+    put(&store.client, &format!("u7/outbox/{SECOND}"), interrupted);
+    let mut paused = item(&store.client, FIRST);
+    paused["error"] = json!("rate_limited");
+    put(&store.client, &format!("u7/outbox/{FIRST}"), paused);
+
+    executor(&store.client, |request| {
+        assert!(request.body.is_none());
+        Ok(response(500, Value::Null, &[]))
+    })
+    .run_pass()
+    .unwrap();
+    assert_eq!(item(&store.client, FIRST)["state"], "unknown");
+
+    let report = executor(&store.client, |request| {
+        assert!(request.body.is_none());
+        Ok(response(200, json!([]), &[]))
+    })
+    .run_pass()
+    .unwrap();
+    assert_eq!(item(&store.client, SECOND)["state"], "sending");
+    assert_eq!(item(&store.client, FIRST)["state"], "queued");
+    assert!(report.retry_at_ms.is_some());
+    executor(&store.client, |request| {
+        if request.url.path().ends_with("/13/comments") {
+            assert!(request.body.is_none());
+            return Ok(response(200, json!([]), &[]));
+        }
+        assert!(request.body.is_some());
+        Ok(response(201, comment(111, 19, FIRST), &[]))
+    })
+    .run_pass()
+    .unwrap();
+    assert_eq!(item(&store.client, FIRST)["state"], "sent");
 }

@@ -97,18 +97,61 @@ impl NativeEnginePortsFactory {
         &self,
         task: &StartRequest,
     ) -> Result<Arc<dyn tofu_core_rs::engine::ports::ProviderPort>, HostError> {
+        let owner_route = task.context.get("headlessCheckpoint")
+            .and_then(|_| task.context["headlessRoute"].as_object());
+        self.provider_with_owner_route(task, owner_route, true)
+    }
+
+    /// Resolve an authenticated domain's model round through the shared provider.
+    /// The caller cannot supply provider credentials, tools, or a base URL.
+    pub fn owner_text_provider(
+        &self,
+        owner: u64,
+        tenant: &str,
+        model: &str,
+        trace_id: &str,
+        max_tokens: u64,
+    ) -> Result<Arc<dyn tofu_core_rs::engine::ports::ProviderPort>, HostError> {
+        let task = StartRequest {
+            identity: crate::TaskIdentity {
+                owner_user_id: owner,
+                task_id: trace_id.to_owned(),
+                conversation_id: trace_id.to_owned(),
+                turn_id: trace_id.to_owned(),
+                attempt_id: trace_id.to_owned(),
+            },
+            model: model.to_owned(),
+            fallback_model: None,
+            auto_turn_retry_max: 0,
+            messages: Vec::new(),
+            content: String::new(),
+            base_revision: 0,
+            context: serde_json::json!({"provider":{"maxTokens":max_tokens}}),
+        };
+        task.identity.validate()?;
+        let selection = serde_json::Map::from_iter([("tenantId".to_owned(), Value::from(tenant))]);
+        self.provider_with_owner_route(
+            &task,
+            self.config.storage_client.is_some().then_some(&selection),
+            false,
+        )
+    }
+
+    fn provider_with_owner_route(
+        &self,
+        task: &StartRequest,
+        owner_route: Option<&serde_json::Map<String, Value>>,
+        advertise_resource_query: bool,
+    ) -> Result<Arc<dyn tofu_core_rs::engine::ports::ProviderPort>, HostError> {
         let provider = task
             .context
             .get("provider")
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let owner_targets = match task.context["headlessRoute"].as_object() {
-            Some(selection) if task.context.get("headlessCheckpoint").is_some() => {
-                Some(self.owner_wire_targets(task, selection, &provider)?)
-            }
-            _ => None,
-        };
+        let owner_targets = owner_route
+            .map(|selection| self.owner_wire_targets(task, selection, &provider))
+            .transpose()?;
         let primary = owner_targets.as_ref().and_then(|targets| targets.first());
         let base_url = provider
             .get("baseUrl")
@@ -207,6 +250,12 @@ impl NativeEnginePortsFactory {
             }
         })?);
         let mut tools = provider.get("tools").and_then(Value::as_array).cloned();
+        if advertise_resource_query && self.permits_resource_query(task) {
+            let specs = tools.get_or_insert_with(Vec::new);
+            if !specs.iter().any(|spec| spec["function"]["name"] == "resource_query" || spec["name"] == "resource_query") {
+                specs.push(ProductionToolPort::resource_query_spec());
+            }
+        }
         if task.context.get("headlessCheckpoint").is_none() {
             if let Some(browser) = self.browser_tools(task) {
                 let mut specs = tools.take().unwrap_or_default();
@@ -227,6 +276,13 @@ impl NativeEnginePortsFactory {
             sleep_fn: None,
             circuit_breaker: None,
         }))
+    }
+
+    fn permits_resource_query(&self, task: &StartRequest) -> bool {
+        self.config.storage_client.is_some()
+            && task.context.get("headlessCheckpoint").is_none()
+            && !task.identity.conversation_id.is_empty()
+            && ProductionToolPort::permits_conversation_input(task.context.as_object())
     }
 
     fn workspace(&self, task: &StartRequest) -> PathBuf {
@@ -343,6 +399,9 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                     task.identity.turn_id.clone(),
                 );
             }
+        }
+        if self.permits_resource_query(task) {
+            tools = tools.with_resource_query();
         }
         if let Some(client) = &self.config.storage_client {
             tools = tools.with_storage(

@@ -64,8 +64,8 @@ binding for outbound callbacks, rejects a different owner on its private
 control pipe, and continues to forward unrelated callbacks over that pipe.
 The resident replies to unbound network callbacks from older binaries with
 a handled error so they cannot silently fall back to direct egress.
-Machine-egress listener registration and GitHub outbox delivery registration
-remain separate lifecycle operations.
+The same child uses the exact transport for the owner's GitHub outbox.
+Machine-egress listener registration remains a separate lifecycle operation.
 The callback and transport tests use only loopback TCP.
 Run the Rust test suite with
 `cargo test --locked --offline --manifest-path packages/tofu-core-lib/Cargo.toml`.

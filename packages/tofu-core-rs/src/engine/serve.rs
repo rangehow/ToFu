@@ -31,7 +31,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tofu_storage_client::{Cancellation, ClientConfig, StorageV2Client};
+use tofu_storage_client::{Cancellation, StorageV2Client};
 
 use crate::wire::Protocol;
 
@@ -43,6 +43,7 @@ use super::context::{
 use super::cost::TurnUsageTotals;
 use super::oauth::{OAuthTokenManager, RustlsOAuthRefreshTransport};
 use super::ports::{ApprovalDecision, ApprovalGatePort, DurableStore, EventSink, StoreError};
+use super::ports::{ProviderPort, ToolPort};
 use super::provider_adapters::ProviderVendor;
 use super::provider_routing::{RouteLookup, SecretKeySource, StorageProviderResolver};
 use super::provider_wire::{
@@ -90,6 +91,9 @@ const CONVERSATION_ATTEMPT_KIND: &str = "conversation-attempt";
 const CONVERSATION_JOB_CONTRACT: &str = "tofu.conversation-attempt-job/v1";
 const PROJECT_DISPATCH_ADMISSION_KEY: &str = "_projectDispatchAdmission";
 const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_unavailable";
+
+#[path = "serve/project_consultation.rs"]
+mod project_consultation;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
 const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
 
@@ -148,75 +152,17 @@ fn random_hex(byte_len: usize) -> String {
     out
 }
 
-fn decode_hex_token(hex: &str) -> Result<Vec<u8>, String> {
-    if !hex.len().is_multiple_of(2) || hex.is_empty() {
-        return Err("token_hex must be non-empty even-length hex".into());
-    }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
-    for pair in pairs {
-        let s = std::str::from_utf8(pair).map_err(|_| "invalid UTF-8 in token_hex")?;
-        let byte = u8::from_str_radix(s, 16).map_err(|_| "invalid hex digit in token_hex")?;
-        out.push(byte);
-    }
-    Ok(out)
-}
-
 struct StorageAuthority {
     client: Arc<StorageV2Client>,
     owner_user_id: u64,
 }
 
 fn load_storage_config(path: &Path) -> Result<StorageAuthority, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|err| format!("failed reading storage config {}: {err}", path.display()))?;
-    let cfg: Value =
-        serde_json::from_str(&raw).map_err(|err| format!("invalid storage config JSON: {err}"))?;
-    let host = cfg
-        .get("host")
-        .and_then(Value::as_str)
-        .unwrap_or("127.0.0.1");
-    if host != "127.0.0.1" && host != "::1" && host != "localhost" {
-        return Err(format!(
-            "storage config host must be loopback, got {host:?}"
-        ));
-    }
-    let port = cfg
-        .get("port")
-        .and_then(Value::as_u64)
-        .and_then(|p| u16::try_from(p).ok())
-        .filter(|&p| p > 0)
-        .ok_or_else(|| "storage config requires positive port".to_owned())?;
-    let owner_user_id = cfg
-        .get("owner_user_id")
-        .or_else(|| cfg.get("ownerId"))
-        .and_then(Value::as_u64)
-        .filter(|&id| id > 0)
-        .ok_or_else(|| "storage config requires positive owner_user_id/ownerId".to_owned())?;
-    let tenant_id = cfg
-        .get("tenant_id")
-        .or_else(|| cfg.get("tenantId"))
-        .and_then(Value::as_u64);
-    let token = if let Some(hex) = cfg.get("token_hex").and_then(Value::as_str) {
-        decode_hex_token(hex)?
-    } else if let Some(raw_token) = cfg
-        .get("token")
-        .or_else(|| cfg.get("authToken"))
-        .and_then(Value::as_str)
-    {
-        raw_token.as_bytes().to_vec()
-    } else {
-        return Err("storage config requires token, authToken, or token_hex".into());
-    };
+    let config = tofu_storage_client::read_connection_file(path)?;
+    let owner_user_id = config.owner_id;
     let client = Arc::new(
-        StorageV2Client::new(ClientConfig::new(
-            host,
-            port,
-            &token,
-            owner_user_id,
-            tenant_id,
-        ))
-        .map_err(|err| format!("StorageV2Client init failed: {}", err.message))?,
+        StorageV2Client::new(config)
+            .map_err(|err| format!("StorageV2Client init failed: {}", err.message))?,
     );
     Ok(StorageAuthority {
         client,
@@ -2157,11 +2103,12 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         return;
     }
 
-    // The generic Turn runner has no bounded project-dispatch execution owner.
-    // Existing grants can already have queued Attempts from the previous runtime.
+    let staged_consultation = attempt["config"][project_consultation::MARKER].is_string();
+    // A legacy grant cannot enter the generic Turn runner.
     if attempt["config"]
         .as_object()
         .is_some_and(|config| config.contains_key(PROJECT_DISPATCH_ADMISSION_KEY))
+        && !staged_consultation
     {
         settle_pending(PROJECT_DISPATCH_RUNTIME_UNAVAILABLE);
         return;
@@ -2185,6 +2132,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                 .is_ok_and(|state| state["ok"] == true && worker_cancellation_requested(&state))
             {
                 settle_pending("user_abort");
+                return;
+            }
+            if staged_consultation {
+                settle_pending(PROJECT_DISPATCH_RUNTIME_UNAVAILABLE);
                 return;
             }
             eprintln!(
@@ -2221,6 +2172,25 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let consultation = if staged_consultation {
+        let Some(admission) = project_consultation::Admission::read(
+            &ctx.client, ctx.owner_user_id, &attempt["config"], &started, task_id, &claim,
+        ) else {
+            finish_worker_job(
+                &ctx.client, task_id, &claim, "failed",
+                json!({"code":"project_model_reservation_missing"}),
+            );
+            return;
+        };
+        attempt_config = json!({
+            "model":attempt["config"]["model"],
+            "maxTokens":admission.output_cap().max(1),
+            "tools":[],"autoTurnRetryMax":0,"streamingToolExec":false,
+        }).as_object().unwrap().clone();
+        Some(admission)
+    } else {
+        None
+    };
     let model = match attempt_config
         .get("model")
         .and_then(Value::as_str)
@@ -2304,7 +2274,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
-    let browser = super::tools::browser::BrowserTools::for_turn(&ctx.browser, &Value::Object(attempt_config.clone()));
+    let browser = consultation.is_none().then(|| {
+        super::tools::browser::BrowserTools::for_turn(&ctx.browser, &Value::Object(attempt_config.clone()))
+    }).flatten();
     if let Some(browser) = &browser {
         let mut specs = attempt_config.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
         browser.advertise(ctx.owner_user_id, &mut specs);
@@ -2313,7 +2285,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
-    let provider = match build_provider_from_config(
+    let mut provider = match build_provider_from_config(
         ctx,
         &attempt_config,
         &model,
@@ -2333,6 +2305,20 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             );
             return;
         }
+    };
+    if consultation.is_some() {
+        provider.retry.max_retries_per_endpoint = 0;
+        provider.retry.max_total_attempts = 1;
+        for targets in provider.routes.values_mut() {
+            targets.retain(|target| target.protocol == Protocol::OpenAi);
+        }
+    }
+    let consultation_provider = consultation.as_ref().map(|admission| {
+        project_consultation::SingleCall::new(&provider, admission)
+    });
+    let provider_port: &dyn ProviderPort = match &consultation_provider {
+        Some(provider) => provider,
+        None => &provider,
     };
     let mut turn_web_cfg = ctx.web_config.clone();
     if let Some(endpoint) = attempt_config
@@ -2392,6 +2378,8 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         tools = tools.with_command_stdin()
             .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
     }
+    let no_tools = project_consultation::NoTools;
+    let tool_port: &dyn ToolPort = if consultation.is_some() { &no_tools } else { &tools };
 
     let offloader = StorageArtifactOffloader {
         client: Arc::clone(&ctx.client),
@@ -2466,7 +2454,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         context_budget,
         artifact_offloader: Some(&offloader),
         enable_tool_input_repair: true,
-        tool_schemas: Some(&tools.tool_schemas),
+        tool_schemas: consultation.is_none().then_some(&tools.tool_schemas),
         enable_streaming_tool_exec,
         emit_round_usage: true,
         approval_gate: approval_gate.as_ref().map(|g| g as &dyn ApprovalGatePort),
@@ -2585,8 +2573,8 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                                 adopted.messages,
                                 adopted.committed_content,
                                 &Ports {
-                                    provider: &provider,
-                                    tools: &tools,
+                                    provider: provider_port,
+                                    tools: tool_port,
                                     store: &store,
                                     sink: &wake_sink,
                                     redactor: ctx.redactor.as_ref(),
@@ -2608,13 +2596,14 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                     .get("projectionRevision")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                match load_initial_messages(
-                    &ctx.client,
-                    ctx.owner_user_id,
-                    conversation_id,
-                    &turn,
-                    &attempt_config,
-                ) {
+                let messages = if let Some(admission) = &consultation {
+                    Ok(vec![Message::text(Role::User, admission.brief)])
+                } else {
+                    load_initial_messages(
+                        &ctx.client, ctx.owner_user_id, conversation_id, &turn, &attempt_config,
+                    )
+                };
+                match messages {
                     Err(detail) => Err(("invalid_turn_input".to_owned(), detail)),
                     Ok(messages) => {
                         let projection = Arc::new(LiveProjection::new(
@@ -2658,8 +2647,8 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                                     messages,
                                     String::new(),
                                     &Ports {
-                                        provider: &provider,
-                                        tools: &tools,
+                                        provider: provider_port,
+                                        tools: tool_port,
                                         store: &store,
                                         sink: &wake_sink,
                                         redactor: ctx.redactor.as_ref(),
@@ -2851,10 +2840,18 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         config.data_root.clone()
     };
     let redactor = install_redactor(&authority.client, &config.data_root);
-    let mcp_client = McpHostClient::discover_binary(config.mcp_host_bin.as_deref(), None)
-        .map(|binary| {
-            McpHostClient::with_native_network(binary, authority.owner_user_id, config_dir.clone())
-        });
+    let mcp_client = McpHostClient::discover_binary(
+        config.mcp_host_bin.as_deref(),
+        config.data_root.parent(),
+    )
+    .map(|binary| {
+        McpHostClient::with_native_channels(
+            binary,
+            authority.owner_user_id,
+            config_dir.clone(),
+            config.storage_config.clone(),
+        )
+    });
     let search_cli_bin = SearchCliClient::discover_binary(config.search_cli_bin.as_deref(), None);
     let search_cli = search_cli_bin.clone().map(SearchCliClient::new);
     let web_config = WebToolConfig {
@@ -2896,6 +2893,28 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         }));
     }
 
+    let channel_stop = CancelToken::new();
+    let first_channel_wake = mcp_client.as_ref().map(|mcp| {
+        let mcp = Arc::clone(mcp);
+        let owner = authority.owner_user_id;
+        let stop = channel_stop.clone();
+        let wake = Arc::new(move || {
+            let mcp = Arc::clone(&mcp);
+            let stop = stop.clone();
+            let _ = thread::Builder::new()
+                .name("tofu-channel-wake".into())
+                .spawn(move || {
+                    let _ = mcp.request(
+                        "channel_outbox_wake",
+                        json!({"owner_user_id": owner}),
+                        Some(&stop),
+                    );
+                });
+        });
+        handler.register_channel_executor(owner, "github", wake.clone());
+        wake
+    });
+
     let control_server = CommandControlServer::start(
         service_id.clone(),
         handler.clone(),
@@ -2916,11 +2935,13 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         let stop_registry = Arc::clone(&registry);
         let stop_swarms = Arc::clone(&handler.swarms);
         let stop_browser = Arc::clone(&browser);
+        let stop_channels = channel_stop.clone();
         Arc::new(move |reason: &str| {
             stop_flag.store(true, Ordering::SeqCst);
             stop_watch.wake();
             stop_registry.cancel_all(reason);
             stop_swarms.cancel_all(reason);
+            stop_channels.cancel(reason);
             stop_browser.close();
         })
     };
@@ -3092,6 +3113,12 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let mut worker_threads: Vec<JoinHandle<()>> = Vec::new();
     let mut claim_seq: u64 = 1;
     let mut watch_cursor = Value::Null;
+
+    if !shutdown.load(Ordering::SeqCst) {
+        if let Some(wake) = first_channel_wake {
+            wake();
+        }
+    }
 
     // Seed initial commit-watch cursor so no enqueue racing our first horizon probe is missed.
     if !shutdown.load(Ordering::SeqCst) {

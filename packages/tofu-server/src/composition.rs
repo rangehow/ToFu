@@ -67,7 +67,7 @@ fn native_execution(
     storage_client: Option<Arc<StorageV2Client>>,
     browser: Option<Arc<tofu_browser::bridge::BrowserBridge>>,
     resident_control: Option<PathBuf>,
-) -> Arc<NativeExecution> {
+) -> (Arc<NativeExecution>, Arc<NativeEnginePortsFactory>) {
     let data_root = config
         .static_root
         .parent()
@@ -94,16 +94,17 @@ fn native_execution(
     let factory = Arc::new(factory);
     let commands = factory.command_registry().cloned().expect("native factory owns live commands");
     let human_gates = Arc::clone(factory.human_gates());
-    let launcher: Arc<dyn SessionLauncher> = Arc::new(CoreSessionLauncher::new(factory));
+    let launcher: Arc<dyn SessionLauncher> = Arc::new(CoreSessionLauncher::new(factory.clone()));
     let host = Arc::new(NativeExecutionHost::with_event_sink(
         launcher,
         Arc::new(NullEventSink),
     ));
     let execution = NativeExecution::new(host).with_command_registry(commands).with_human_gates(human_gates);
-    Arc::new(match resident_control {
+    let execution = Arc::new(match resident_control {
         Some(path) => execution.with_resident_control(path),
         None => execution,
-    })
+    });
+    (execution, factory)
 }
 
 /// Build the composition. Configuration/storage errors are typed and abort
@@ -127,7 +128,7 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
         Some(path) => Arc::new(crate::browser_bridge::ResidentBrowserBridge(path.clone())),
         None => local_browser.clone().expect("standalone browser owner"),
     };
-    let execution = native_execution(&config, storage.client.clone(), local_browser, resident_control);
+    let (execution, model_factory) = native_execution(&config, storage.client.clone(), local_browser, resident_control);
     let execution_port: Arc<dyn ExecutionPort> = execution.clone();
     let task_execution: Arc<dyn TaskExecutionPort> = execution.clone();
     let engine: Arc<dyn EnginePort> = Arc::new(UnavailableEngine);
@@ -151,7 +152,7 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
     };
 
     let motion = Arc::new(crate::motion_subtitles::MotionSubtitles::new(
-        config.data_dir.clone(), Arc::clone(&push_hub),
+        config.data_dir.clone(), Arc::clone(&push_hub), model_factory,
     ));
     let routes = routes.with_data_dir(config.data_dir.clone()).with_browser_bridge(browser).with_motion_subtitle_tasks(motion);
     let front_config = FrontConfig {
@@ -195,6 +196,10 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
 }
 
 impl Composition {
+    pub(crate) fn integration_storage(&self) -> Option<Arc<StorageV2Client>> {
+        self._storage.client.clone()
+    }
+
     /// Current boot report, including the observed lifecycle state.
     pub fn boot_report(&self) -> BootReport {
         BootReport {

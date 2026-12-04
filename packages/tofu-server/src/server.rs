@@ -31,6 +31,9 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let listener = TcpListener::bind(composition.listen)
         .await
         .map_err(ServerError::Bind)?;
+    let _integration = crate::integration_service::IntegrationService::from_environment(
+        &composition, Arc::clone(&logger),
+    )?;
     let local = listener.local_addr().map_err(ServerError::Bind)?;
     let mut composition = composition;
     composition.listen = local;

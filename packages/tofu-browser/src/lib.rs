@@ -29,6 +29,7 @@ pub mod media;
 pub mod network_evidence;
 pub mod page;
 pub mod presentation;
+pub mod pdf_print;
 pub mod preview;
 pub mod protocol;
 pub mod read_pipeline;

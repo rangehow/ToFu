@@ -3,7 +3,7 @@
 use super::knowledge_batch_upload::json_response;
 use super::*;
 use sha2::{Digest, Sha256};
-use tofu_storage_client::{read_connection_file, StorageV2Client};
+use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 
 const BRIDGE_TOKEN: &str = "tofu_live_desktop_registry_read_fixture";
 
@@ -52,6 +52,7 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
     let client =
         StorageV2Client::new(read_connection_file(&root.join("storage-connection.json")).unwrap())
             .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     let list = |path| json_response(&get(server.address, path), 200);
     let nodes = list("/api/v4/desktop/nodes");
     assert_eq!(nodes["data"]["nodes"].as_array().unwrap().len(), 1);
@@ -66,21 +67,8 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
     assert_eq!(list("/api/v4/desktop/status")["data"]["connected"], false);
 
     // A command-only v3 poll exercises the real bridge credential without an inventory update.
-    let mut stream = TcpStream::connect_timeout(&server.address, Duration::from_secs(5)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    let frame = json!({"agent":{"agent_id":"fixture-1","protocol_version":3,
-        "execution_slots":0,"active_command_ids":[]},"results":[],"streams":[]})
-    .to_string();
-    write!(
-        stream,
-        "POST /api/desktop/poll HTTP/1.1\r\nHost: test\r\nX-Bridge-Secret: {BRIDGE_TOKEN}_1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{frame}",
-        frame.len()
-    ).unwrap();
-    let mut poll = String::new();
-    stream.read_to_string(&mut poll).unwrap();
-    assert_eq!(json_response(&poll, 200)["protocol_version"], 3);
+    let poll = || desktop_poll(server.address, &format!("{BRIDGE_TOKEN}_1"), "fixture-1");
+    assert_eq!(json_response(&poll(), 200)["protocol_version"], 3);
     let status = list("/api/v4/desktop/status");
     assert_eq!(status["data"]["connected"], true);
     assert_eq!(status["data"]["agents"][0]["agent_id"], "fixture-1");
@@ -138,10 +126,150 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
             "credential.list",
             json!({"owner_user_id":1,"tenant_id":"elsewhere"}),
         ),
+        (
+            "credential.get",
+            json!({"owner_user_id":1,"tenant_id":"elsewhere","credential_id":"bridge-1"}),
+        ),
     ] {
         assert_eq!(
             query(operation, payload).unwrap_err().code,
             "database_forbidden"
         );
     }
+    for (owner, tenant) in [(2, ""), (1, "elsewhere")] {
+        let forged = json!({
+            "owner_user_id":owner,"tenant_id":tenant,"credential_id":"bridge-1","revoked_at":2,
+        });
+        assert_eq!(
+            client
+                .command(
+                    "credential.revoke",
+                    forged.as_object(),
+                    Some("forged-revocation"),
+                    None
+                )
+                .unwrap_err()
+                .code,
+            "database_forbidden"
+        );
+    }
+
+    for (key, scope, digest) in [
+        ("regular-key", "conversations", "b"),
+        ("unused-bridge", "agents:bridge", "c"),
+    ] {
+        sidecar.seed(
+            "credential.create",
+            json!({
+                "owner_user_id":1,"credential_id":key,"name":key,"prefix":"fixture",
+                "secret_hash":digest.repeat(64),"scopes":[scope],
+                "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":1,
+            }),
+            &format!("seed-{key}"),
+        );
+    }
+    let revoke = |id| {
+        request(
+            server.address,
+            "DELETE",
+            &format!("/api/v4/desktop/token/{id}"),
+        )
+    };
+    json_response(&revoke("bridge-2"), 404);
+    json_response(&revoke("regular-key"), 404);
+    assert_eq!(
+        json_response(&revoke("unused-bridge"), 200)["data"],
+        json!({"revoked":"unused-bridge","disconnected":[]})
+    );
+    assert_eq!(json_response(&poll(), 200)["protocol_version"], 3);
+    assert_eq!(
+        json_response(&revoke("bridge-1"), 200)["data"],
+        json!({"revoked":"bridge-1","disconnected":["fixture-1"]})
+    );
+    json_response(&poll(), 401);
+    json_response(&revoke("bridge-1"), 404);
+    let status = list("/api/v4/desktop/status");
+    assert_eq!(status["data"]["connected"], false);
+    assert_eq!(status["data"]["agents"], json!([]));
+    let remaining = query("credential.list", json!({"owner_user_id":1,"tenant_id":""})).unwrap();
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert_eq!(remaining[0]["id"], "regular-key");
+}
+
+#[test]
+fn desktop_token_revoke_disconnects_a_paired_tofudb_node() {
+    let root = scratch("desktop-revoke-tofudb");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let server = start_server_in(root, authority.port, |_, _| {});
+    let pair_code = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/desktop/pair-code",
+            None,
+            "{}",
+        ),
+        201,
+    );
+    let node = "revoke-fixture";
+    let paired = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            "/api/desktop/pair",
+            None,
+            &json!({"code":pair_code["data"]["code"],"node_id":node,"name":"Revoke fixture"})
+                .to_string(),
+        ),
+        201,
+    );
+    json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            &format!("/api/v4/desktop/nodes/{node}/confirm"),
+            None,
+            "{}",
+        ),
+        200,
+    );
+    let key = paired["data"]["id"].as_str().unwrap();
+    let token = paired["data"]["token"].as_str().unwrap();
+    assert_eq!(
+        json_response(&desktop_poll(server.address, token, node), 200)["protocol_version"],
+        3
+    );
+    assert_eq!(
+        json_response(
+            &request(
+                server.address,
+                "DELETE",
+                &format!("/api/v4/desktop/token/{key}")
+            ),
+            200,
+        )["data"],
+        json!({"revoked":key,"disconnected":[node]}),
+    );
+    json_response(&desktop_poll(server.address, token, node), 401);
+}
+
+fn desktop_poll(address: SocketAddr, token: &str, node: &str) -> String {
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let frame = json!({"agent":{"agent_id":node,"protocol_version":3,
+        "execution_slots":0,"active_command_ids":[]},"results":[],"streams":[]})
+    .to_string();
+    write!(
+        stream,
+        "POST /api/desktop/poll HTTP/1.1\r\nHost: test\r\nX-Bridge-Secret: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{frame}",
+        frame.len()
+    ).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
 }

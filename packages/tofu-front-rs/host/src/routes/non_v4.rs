@@ -48,9 +48,10 @@ use http::header::{
     LOCATION,
 };
 use http::{HeaderMap, Method, Response, StatusCode};
+use ring::digest::{Context, SHA256};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -71,12 +72,21 @@ async fn executable_digest() -> Option<&'static str> {
                 // On Linux this opens the running inode even after the deployment
                 // path has been atomically replaced by a newer executable.
                 #[cfg(target_os = "linux")]
-                let mut file = std::fs::File::open("/proc/self/exe").ok()?;
+                let file = std::fs::File::open("/proc/self/exe").ok()?;
                 #[cfg(not(target_os = "linux"))]
-                let mut file = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
-                let mut digest = Sha256::new();
-                std::io::copy(&mut file, &mut digest).ok()?;
-                Some(hex::encode(digest.finalize()))
+                let file = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
+                let mut source = BufReader::new(file);
+                let mut digest = Context::new(&SHA256);
+                loop {
+                    let bytes = source.fill_buf().ok()?;
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    digest.update(bytes);
+                    let consumed = bytes.len();
+                    source.consume(consumed);
+                }
+                Some(hex::encode(digest.finish().as_ref()))
             })
             .await
             .ok()

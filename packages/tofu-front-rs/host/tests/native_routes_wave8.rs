@@ -770,7 +770,36 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
         .with_data_dir(tmp.0.join("data"))
         .with_logs_dir(tmp.0.join("logs"))
         .with_uploads_dir(tmp.0.join("uploads"))
-        .with_project_root(repo_root);
+        .with_project_root(repo_root.clone());
+
+    let (upstream, upstream_hits) = spawn_spy_upstream().await;
+    let bridge_secret = "workspace-bridge-fixture";
+    let gate = Arc::new(AuthGate::with_policy(
+        Arc::new(MapValidator {
+            tokens: HashMap::from([(
+                bridge_secret.to_owned(),
+                make_principal(1, "workspace-key", &["agents:bridge"]),
+            )]),
+        }),
+        AuthMode::MultiUser,
+        false,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front = listener.local_addr().unwrap();
+    let host = FrontHost::new(Config {
+        listen: front,
+        upstream: format!("http://{upstream}").parse().unwrap(),
+        static_root: repo_root.clone(),
+        index_file: repo_root.join("index.html"),
+        push_secret: None,
+        push_bridge: None,
+        proxy_secret: None,
+    })
+    .unwrap()
+    .with_auth(gate)
+    .with_native_routes(routes.clone());
+    let (shutdown, receiver) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move { serve(listener, host, receiver).await });
 
     let admin = make_principal(1, "audit-key", &["admin", "chat", "agents:run"]);
     let mut headers = HeaderMap::new();
@@ -804,6 +833,27 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
                 || path == "/api/v4/conversations/<conversation_id>/events")
         {
             native_v4 += 1;
+            continue;
+        }
+
+        if path == "/api/desktop/workspace-stream/<transfer_id>" {
+            // Workspace streams own the raw body before JSON dispatch.
+            let transfer = path.replace("<transfer_id>", "00000000000000000000000000000000");
+            let (without_bridge, _, _) = send_http_raw(front, method_str, &transfer, &[], b"").await;
+            assert_eq!(without_bridge, 401);
+            let (status, _, body) = send_http_raw(
+                front,
+                method_str,
+                &transfer,
+                &[("X-Bridge-Secret", bridge_secret)],
+                b"",
+            )
+            .await;
+            assert_eq!(status, 404, "the bridge credential has no active transfer offer");
+            assert!(body.is_empty());
+            assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+            *response_statuses.entry(status).or_insert(0usize) += 1;
+            native_non_v4 += 1;
             continue;
         }
 
@@ -883,6 +933,8 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
     );
     assert_eq!(native_v4, total_v4);
     assert_eq!(native_all, total_all);
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
 }
 
 #[tokio::test]

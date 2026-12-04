@@ -288,7 +288,6 @@ mod tests {
         // change cannot silently turn a capability into a route gate.
         for scope in [
             "files",
-            "agents:bridge",
             "agents:mcp",
             "agents:trading",
             "conversation.execute",
@@ -302,6 +301,22 @@ mod tests {
                 "{scope} unexpectedly became a route scope"
             );
         }
+    }
+
+    #[test]
+    fn explicit_bridge_scope_is_reserved_for_workspace_streams() {
+        let mut scoped_routes = OPERATIONS
+            .iter()
+            .filter(|operation| {
+                operation.required_scopes.is_some_and(|scopes| scopes.contains(&"agents:bridge"))
+            })
+            .map(|operation| (operation.method, operation.rule, operation.bridge))
+            .collect::<Vec<_>>();
+        scoped_routes.sort_unstable();
+        assert_eq!(scoped_routes, [
+            ("GET", "/api/desktop/workspace-stream/<transfer_id>", true),
+            ("PUT", "/api/desktop/workspace-stream/<transfer_id>", true),
+        ]);
     }
 
     #[test]

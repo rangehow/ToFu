@@ -1682,3 +1682,4 @@ pub use tofu_contracts::research_survey_map::MAP_BATCH_JOB as RESEARCH_SURVEY_MA
 pub use tofu_contracts::research_survey_map::REDUCE_JOB as RESEARCH_SURVEY_REDUCE_JOB_KIND;
 pub use tofu_contracts::research_survey_map::REDUCE_GROUP_JOB as RESEARCH_SURVEY_REDUCE_GROUP_JOB_KIND;
 pub use tofu_contracts::research_survey_map::SYNTHESIS_JOB as RESEARCH_SURVEY_SYNTHESIS_JOB_KIND;
+pub use tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB as RESEARCH_SURVEY_MULTI_SYNTHESIS_JOB_KIND;

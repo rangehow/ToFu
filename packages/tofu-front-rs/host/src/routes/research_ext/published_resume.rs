@@ -382,6 +382,11 @@ async fn resume_survey(
     let synthesis_state = &record["checkpoint"][survey_map::SYNTHESIS_STATE];
     let synthesis_available = valid_synthesis_input && synthesis_state.is_null() && routes.task_execution()
         .is_some_and(|port| port.supports_durable_research_survey_synthesis(owner));
+    let multi_synthesis = survey_map::multi_synthesis_input(task, record, |bytes| format!("{:x}", Sha256::digest(bytes)))
+        .filter(|input| tofu_research::research::survey::synthesis_fits(&input.summaries, input.reduced_from.as_deref()))
+        .map(|input| SurveyPhase::MultiSynthesis(input.ordinal));
+    let multi_synthesis_available = multi_synthesis.is_some_and(|phase| phase.retained(record).is_null())
+        && routes.task_execution().is_some_and(|port| port.supports_durable_research_survey_multi_synthesis(owner));
     let next_map = survey_map::map_frontier(task, record);
     let map_batch_available = next_map.is_some_and(|phase| phase.retained(record).is_null())
         && routes.task_execution().is_some_and(|port| port.supports_durable_research_survey_map_batch(owner));
@@ -392,6 +397,8 @@ async fn resume_survey(
         && (synthesis_available || !synthesis_state.is_null())
     {
         SurveyPhase::Synthesis
+    } else if let Some(multi) = multi_synthesis.filter(|phase| multi_synthesis_available || !phase.retained(record).is_null()) {
+        multi
     } else if let Some(reduce) = reduction {
         reduce
     } else if let Some(next) = next_map.filter(|phase| map_batch_available || !phase.retained(record).is_null()) {
@@ -402,7 +409,7 @@ async fn resume_survey(
     let field = match phase {
         SurveyPhase::Map | SurveyPhase::MapBatch(_) => "survey_map",
         SurveyPhase::Reduce(_) | SurveyPhase::ReduceGroup { .. } => "survey_reduce",
-        SurveyPhase::Synthesis => "survey_synthesis",
+        SurveyPhase::Synthesis | SurveyPhase::MultiSynthesis(_) => "survey_synthesis",
     };
     let state = phase.retained(record);
     let is_recorded = |state: &Value| state["settlement"]["response"][phase.response_key()].is_object();
@@ -443,6 +450,7 @@ async fn resume_survey(
             .is_some_and(|port| port.supports_durable_research_survey_map(owner)),
         SurveyPhase::Reduce(_) | SurveyPhase::ReduceGroup { .. } => reduce_available,
         SurveyPhase::Synthesis => synthesis_available,
+        SurveyPhase::MultiSynthesis(_) => multi_synthesis_available,
         SurveyPhase::MapBatch(_) => map_batch_available,
     };
     if !available {
@@ -458,6 +466,9 @@ async fn resume_survey(
     if let SurveyPhase::ReduceGroup { ordinal, group } = phase {
         worker_payload["surveyReduceOrdinal"] = json!(ordinal);
         worker_payload["surveyReduceGroup"] = json!(group);
+    }
+    if let SurveyPhase::MultiSynthesis(ordinal) = phase {
+        worker_payload["surveySynthesisOrdinal"] = json!(ordinal);
     }
     let payload = json!({"task_id":job_id,"user_id":owner,"task_kind":phase.kind(),
         "idempotency_key":job_id,"now_ms":now_millis(),"payload":worker_payload});

@@ -759,6 +759,13 @@ impl TaskExecutionPort for NativeExecution {
         self.supports_orchestration_jobs(owner, tofu_front_host::RESEARCH_SURVEY_SYNTHESIS_JOB_KIND, capability)
     }
 
+    fn supports_durable_research_survey_multi_synthesis(&self, owner: i64) -> bool {
+        let capability = self.compaction_storage.as_ref()
+            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
+            .map(|_| "ownerScopedWorkerClaims");
+        self.supports_orchestration_jobs(owner, tofu_front_host::RESEARCH_SURVEY_MULTI_SYNTHESIS_JOB_KIND, capability)
+    }
+
     fn supports_durable_orchestration_role_chain(&self, owner: i64) -> bool {
         self.supports_orchestration_jobs(owner, "orchestration-text-role-chain", Some("ownerScopedOrchestrationRoleChain"))
     }

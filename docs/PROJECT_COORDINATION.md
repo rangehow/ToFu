@@ -8253,6 +8253,6 @@ The SQL Sidecar applies the same staged association check and one-request
 reservation in its record and Attempt transaction. An injected failure at
 worker entry rolls back the reservation together with the Attempt state.
 Settlement reuses the versioned dispatch record and command receipt.
-The HTTP and resident-worker path currently reads storage.v2. SQLite Sidecar
-execution through that path also requires an authenticated storage.v1 client
-integration.
+The typed storage client can connect to an explicitly selected SQL Sidecar.
+Public SQL consultation dispatch requires owner-scoped worker claims and a
+verified path from queue admission through model settlement.

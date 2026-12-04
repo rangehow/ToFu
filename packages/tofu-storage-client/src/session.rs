@@ -212,7 +212,7 @@ fn connect_from_alternate_loopback(target: SocketAddr, timeout: Duration) -> io:
 /// `tofu_db/_loopback.py::create_connection`: connect once; a Linux loopback
 /// tuple exhaustion retries from 127.0.0.2, whose tuple pool is independent.
 /// No Hello or request has been sent when that recovery runs.
-fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+pub(crate) fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, "no address resolved");
     for address in (host, port).to_socket_addrs()? {
         match TcpStream::connect_timeout(&address, timeout) {
@@ -230,6 +230,30 @@ fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
         }
     }
     Err(last_error)
+}
+
+pub(crate) fn idle_socket(stream: &TcpStream) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut descriptor = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for a descriptor this session owns.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, 0) };
+        ready == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let mut byte = [0u8; 1];
+        if stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let idle = matches!(stream.peek(&mut byte), Err(error) if error.kind() == io::ErrorKind::WouldBlock);
+        idle && stream.set_nonblocking(false).is_ok()
+    }
 }
 
 pub struct Session {
@@ -335,27 +359,7 @@ impl Session {
         if !self.reader.buffer().is_empty() {
             return false;
         }
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            let mut descriptor = libc::pollfd {
-                fd: self.stream.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one valid pollfd for a descriptor this session owns.
-            let ready = unsafe { libc::poll(&mut descriptor, 1, 0) };
-            ready == 0
-        }
-        #[cfg(not(unix))]
-        {
-            let mut byte = [0u8; 1];
-            if self.stream.set_nonblocking(true).is_err() {
-                return false;
-            }
-            let idle = matches!(self.stream.peek(&mut byte), Err(error) if error.kind() == io::ErrorKind::WouldBlock);
-            idle && self.stream.set_nonblocking(false).is_ok()
-        }
+        idle_socket(&self.stream)
     }
 
     pub fn close(&self) {

@@ -230,6 +230,9 @@ fn supported_kind(
         | "knowledge.enrichment.activity"
         | "knowledge.search.candidates"
         | "knowledge.catalog"
+        | "artifact.get"
+        | "artifact.library"
+        | "artifact.list"
         | "conversation.activity_dates"
         | "conversation.count"
         | "conversation.get"
@@ -247,6 +250,7 @@ fn supported_kind(
         | "project.dispatch.projects"
         | "record.get" => Some("query"),
         "conversation.create"
+        | "artifact.create"
         | "knowledge.document.create"
         | "knowledge.document.delete"
         | "credential.touch"

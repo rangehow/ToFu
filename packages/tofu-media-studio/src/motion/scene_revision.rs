@@ -19,6 +19,20 @@ pub enum SceneChange<'a> {
     Render,
     Restore(u64),
     Rewrite(&'a str),
+    SwapAsset(&'a SceneAsset),
+}
+
+pub struct SceneAsset {
+    pub reference: String,
+    pub query: String,
+    pub bytes: Vec<u8>,
+    pub suffix: String,
+    pub attribution: Value,
+}
+
+pub struct SceneAssetTarget {
+    pub reference: String,
+    pub video: bool,
 }
 
 pub struct SceneRevisionRequest<'a> {
@@ -80,6 +94,36 @@ pub fn admit_scene_revision(
         .as_str()
         .filter(|value| !value.trim().is_empty())
         .map(str::to_owned))
+}
+
+pub fn scene_asset_target(
+    workdir: &Path,
+    owner: u64,
+    scene_id: &str,
+    desired: Option<&str>,
+) -> io::Result<SceneAssetTarget> {
+    admit_scene_revision(workdir, owner, scene_id, SceneChange::Render)?;
+    let job = workdir.canonicalize()?;
+    let scene = Path::new("scenes").join(scene_id);
+    let html =
+        String::from_utf8(read(&job, &scene.join("index.html"))?).map_err(io::Error::other)?;
+    let references = super::engine_helpers::scene_media_refs(&html);
+    let reference = match (desired, references.as_slice()) {
+        (Some(desired), _) if references.iter().any(|reference| reference == desired) => {
+            desired.to_owned()
+        }
+        (None, [reference]) => reference.clone(),
+        _ => return Err(invalid("choose one local media reference from the scene")),
+    };
+    let file = artifact(&job, &scene.join(&reference))?;
+    if !fs::symlink_metadata(file)?.is_file() {
+        return Err(missing(
+            "scene media reference does not point to an owned file",
+        ));
+    }
+    let suffix = super::assets::ext_of(&reference).map_err(|error| invalid(error.message))?;
+    let video = matches!(suffix.as_str(), ".mp4" | ".webm" | ".gif");
+    Ok(SceneAssetTarget { reference, video })
 }
 
 pub fn revise_scene(
@@ -242,7 +286,66 @@ fn render_and_publish(
                 job,
                 stage,
                 &scene_directory,
+                "edit",
                 instruction,
+                &current,
+                &mut replacements,
+            )?;
+            evicted = obsolete;
+            Some(version)
+        }
+        SceneChange::SwapAsset(asset) => {
+            if !super::engine_helpers::scene_media_refs(&current).contains(&asset.reference)
+                || asset.bytes.is_empty()
+                || !matches!(
+                    asset.suffix.as_str(),
+                    ".mp4" | ".webm" | ".png" | ".jpg" | ".jpeg" | ".webp" | ".avif" | ".gif"
+                )
+            {
+                return Err(invalid(
+                    "the target scene asset changed or its replacement is invalid",
+                ));
+            }
+            let old = scene_directory.join(&asset.reference);
+            sources.push(Source::capture(job, old)?);
+            let relative = Path::new(&asset.reference)
+                .with_file_name(format!("media-{}{}", request.attempt_id, asset.suffix));
+            let candidate = Path::new("composition").join(&relative);
+            fs::write(artifact(stage, &candidate)?, &asset.bytes)?;
+            let new_html = current.replace(
+                &format!("src=\"{}\"", asset.reference),
+                &format!("src=\"{}\"", relative.to_string_lossy()),
+            );
+            if new_html == current {
+                return Err(invalid("the target scene source could not be replaced"));
+            }
+            fs::write(candidate_scene.join("index.html"), new_html)?;
+            replacements.push(Replacement::prepare(
+                Source::capture(job, scene_directory.join(relative))?,
+                stage,
+                candidate,
+            )?);
+            replacements.push(Replacement::prepare(
+                original_composition,
+                stage,
+                "composition/index.html".into(),
+            )?);
+            let attribution = PathBuf::from(format!("media-{}.json", request.attempt_id));
+            fs::write(
+                stage.join(&attribution),
+                serde_json::to_vec(&asset.attribution)?,
+            )?;
+            replacements.push(Replacement::prepare(
+                Source::capture(job, scene_directory.join(&attribution))?,
+                stage,
+                attribution,
+            )?);
+            let (version, obsolete) = stage_snapshot(
+                job,
+                stage,
+                &scene_directory,
+                "swap_asset",
+                &asset.query,
                 &current,
                 &mut replacements,
             )?;
@@ -490,6 +593,7 @@ fn stage_snapshot(
     job: &Path,
     stage: &Path,
     scene: &Path,
+    operation: &str,
     summary: &str,
     previous_html: &str,
     replacements: &mut Vec<Replacement>,
@@ -519,7 +623,7 @@ fn stage_snapshot(
         .unwrap_or_default()
         .as_secs_f64();
     rows.push(json!({
-        "version": version, "op": "edit", "summary": summary.chars().take(400).collect::<String>(),
+        "version": version, "op": operation, "summary": summary.chars().take(400).collect::<String>(),
         "bytes": previous_html.len(), "ts": timestamp,
     }));
     let excess = rows.len().saturating_sub(MAX_SCENE_VERSIONS);

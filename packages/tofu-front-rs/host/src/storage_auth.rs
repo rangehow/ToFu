@@ -23,7 +23,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tofu_storage_client::{ClientConfig, StorageV2Client};
+use tofu_storage_client::StorageV2Client;
 
 const TOKEN_PREFIXES: [&str; 2] = ["tofu_live_", "tofu_admin_"];
 const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
@@ -121,32 +121,8 @@ pub fn open_storage_client(path: &Path, owner_id: u64) -> Result<Arc<StorageV2Cl
             "TOFUDB_OWNER_ID must be positive".to_string(),
         ));
     }
-    let document: Value = serde_json::from_slice(
-        &std::fs::read(path).map_err(|error| AuthError::Connection(error.to_string()))?,
-    )
-    .map_err(|error| AuthError::Connection(error.to_string()))?;
-    let host = document
-        .get("host")
-        .and_then(Value::as_str)
-        .unwrap_or("127.0.0.1");
-    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
-        return Err(AuthError::Connection(
-            "storage endpoint must be loopback-only".to_string(),
-        ));
-    }
-    let port = document
-        .get("port")
-        .and_then(Value::as_u64)
-        .and_then(|port| u16::try_from(port).ok())
-        .ok_or_else(|| AuthError::Connection("missing port".to_string()))?;
-    let token = document
-        .get("token")
-        .and_then(Value::as_str)
-        .filter(|token| (32..=256).contains(&token.len()))
-        .ok_or_else(|| AuthError::Connection("invalid token".to_string()))?;
-    let tenant = document.get("tenantId").and_then(Value::as_u64);
-    let mut config = ClientConfig::new(host, port, token.as_bytes(), owner_id, tenant);
-    config.timeout = Duration::from_secs(5);
+    let config = tofu_storage_client::read_connection_file_for_owner(path, Some(owner_id))
+        .map_err(AuthError::Connection)?;
     let client = Arc::new(
         StorageV2Client::new(config).map_err(|error| AuthError::Storage(error.code.clone()))?,
     );

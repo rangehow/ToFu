@@ -236,7 +236,7 @@ pub fn render_film(
             duration,
             request.ffmpeg,
             request.ffprobe,
-            speak,
+            &mut |scene| speak(scene["text"].as_str().expect("validated scene caption")),
             run,
         )?
     } else {

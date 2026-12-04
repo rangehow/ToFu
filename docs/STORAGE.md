@@ -3180,3 +3180,20 @@ receipt authorities. Tests exercise complete large compressible/incompressible
 receipts, actual commits/replays, changed-request conflicts, corrupt envelopes,
 offline restore and domain/outbox rollback faults. No worker or queue is added;
 receipt growth follows retained command results and existing lifecycle ownership.
+
+### Rust client connections to an existing SQL Sidecar
+
+An owner-bound connection document may select `backend: sqlite` or
+`backend: postgres` with `protocol: storage.v1`. The Rust client verifies
+the authenticated Sidecar's backend and shares the existing request deadlines,
+typed storage errors, redaction, and command retry policy. The connection
+document must name the application owner. Legacy SQL command receipts share a
+store-wide namespace, so the client derives one stable receipt identity from
+the owner and caller's command ID.
+
+The admitted operations cover storage diagnostics, credential checks, owned
+conversation and Turn records, and existing project dispatch records. Before
+sending a request, the client rejects owner mismatches, generic record keys
+outside the verified project namespaces, tenant-bound SQL sessions, and worker
+operations that cannot enforce the configured owner. The public consultation
+capability requires an owner-scoped worker execution path.

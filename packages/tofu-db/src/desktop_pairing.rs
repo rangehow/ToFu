@@ -129,6 +129,29 @@ pub(crate) fn redeem(
     )?;
     if let Some(credential) = pending.superseded {
         credential::revoke(database, transaction, &boundary, &credential, now)?;
+        let key = format!("{owner}:{credential}");
+        let binding = get(transaction, NODE_CREDENTIALS, &key)?;
+        if !binding.is_null() {
+            let version = tofu_contracts::desktop_pairing::binding_version(
+                &binding,
+                owner,
+                &credential,
+                &input.node_id,
+            )
+            .ok_or_else(unavailable)?;
+            let deleted = versioned_document::delete(
+                database,
+                transaction,
+                record_key(tenant_id, owner, NODE_CREDENTIALS, &key)?,
+                NODE_CREDENTIALS,
+                &key,
+                Some(version),
+            )?;
+            let deleted: Value = serde_json::from_slice(&deleted).map_err(io::Error::other)?;
+            if deleted["deleted"] != true {
+                return Err(unavailable());
+            }
+        }
     }
     serde_json::to_vec(&json!({"owner_id": owner, "fingerprint": fingerprint}))
         .map_err(io::Error::other)

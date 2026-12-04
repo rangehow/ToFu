@@ -382,18 +382,23 @@ async fn resume_survey(
     let synthesis_state = &record["checkpoint"][survey_map::SYNTHESIS_STATE];
     let synthesis_available = valid_synthesis_input && synthesis_state.is_null() && routes.task_execution()
         .is_some_and(|port| port.supports_durable_research_survey_synthesis(owner));
+    let next_map = survey_map::map_frontier(task, record);
+    let map_batch_available = next_map.is_some_and(|phase| phase.retained(record).is_null())
+        && routes.task_execution().is_some_and(|port| port.supports_durable_research_survey_map_batch(owner));
     let phase = if valid_synthesis_input
         && (synthesis_available || !synthesis_state.is_null())
     {
         SurveyPhase::Synthesis
-    } else {
+        } else if let Some(next) = next_map.filter(|phase| map_batch_available || !phase.retained(record).is_null()) {
+            next
+        } else {
         SurveyPhase::Map
     };
     let field = match phase {
-        SurveyPhase::Map => "survey_map",
+        SurveyPhase::Map | SurveyPhase::MapBatch(_) => "survey_map",
         SurveyPhase::Synthesis => "survey_synthesis",
     };
-    let state = &record["checkpoint"][phase.state_key()];
+    let state = phase.retained(record);
     let is_recorded = |state: &Value| state["settlement"]["response"][phase.response_key()].is_object();
     let recorded = || {
         v4_json_response(
@@ -409,7 +414,7 @@ async fn resume_survey(
     let record_key = format!("{owner}:{task}");
     let reread_recorded = || async {
         routes.query("record.get", lookup(RUNS_NAMESPACE, &record_key)).await
-            .is_ok_and(|row| is_recorded(&row["value"]["checkpoint"][phase.state_key()]))
+            .is_ok_and(|row| is_recorded(phase.retained(&row["value"])))
     };
     let job_id = phase.job_id(owner as u64, task);
     let queued = |deduped| v4_json_response(
@@ -431,12 +436,17 @@ async fn resume_survey(
         SurveyPhase::Map => routes.task_execution()
             .is_some_and(|port| port.supports_durable_research_survey_map(owner)),
         SurveyPhase::Synthesis => synthesis_available,
+        SurveyPhase::MapBatch(_) => map_batch_available,
     };
     if !available {
         return unsupported(method, path, request_id);
     }
+    let mut worker_payload = json!({"researchTaskId":task});
+    if let SurveyPhase::MapBatch(ordinal) = phase {
+        worker_payload["surveyBatchOrdinal"] = json!(ordinal);
+    }
     let payload = json!({"task_id":job_id,"user_id":owner,"task_kind":phase.kind(),
-        "idempotency_key":job_id,"now_ms":now_millis(),"payload":{"researchTaskId":task}});
+        "idempotency_key":job_id,"now_ms":now_millis(),"payload":worker_payload});
     let command = match random_hex(16) {
         Ok(nonce) => format!("{}-enqueue:{nonce}", phase.kind()),
         Err(_) => return v4_internal_error(method, "Cannot identify Research Survey dispatch", path, request_id),

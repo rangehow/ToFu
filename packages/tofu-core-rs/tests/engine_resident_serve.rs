@@ -4601,7 +4601,7 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
     };
     assert!(read(binding(old_id)).is_null());
     assert_eq!(read(binding(new_id))["value"]["nodeId"], "pairing-fixture-node");
-    let policy = read(policy_identity);
+    let policy = read(policy_identity.clone());
     assert!(policy["value"]["ceilings"].get("pairing-fixture-node").is_none());
     assert_eq!(policy["value"]["ceilings"]["other-node"], ceiling);
     assert_eq!(policy["value"]["defaults"]["computer"], "other-node");
@@ -4612,20 +4612,34 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
         "previous_node_id":"pairing-fixture-node", "kind":"server",
     })), &[201]);
     let twin_token = twin["data"]["token"].as_str().unwrap();
-    let poll_twin = |expected: u16| {
+    let poll_twin = |app: &ComposedHttp, expected: u16| {
         app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {twin_token}"), Some(json!({
             "agent":{"agent_id":"pairing-twin","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
         })), &[expected])
     };
-    assert_eq!(poll_twin(200)["node"]["fingerprint"], twin["data"]["fingerprint"]);
+    assert_eq!(poll_twin(&app, 200)["node"]["fingerprint"], twin["data"]["fingerprint"]);
     let unobserving_ingress = ComposedHttp::start(&root, &storage);
     unobserving_ingress.request("POST", "/api/v4/desktop/nodes/pairing-twin/confirm", owner, Some(json!({})), 404);
     drop(unobserving_ingress);
-    assert_eq!(poll_twin(200)["node"]["fingerprint"], twin["data"]["fingerprint"]);
+    assert_eq!(poll_twin(&app, 200)["node"]["fingerprint"], twin["data"]["fingerprint"]);
+
+    // Losing every process-local observation also leaves the old incarnation and policy intact.
+    drop(app);
+    let app = ComposedHttp::start(&root, &storage);
+    app.request("POST", "/api/v4/desktop/nodes/pairing-twin/confirm", owner, Some(json!({})), 404);
+    let old_registry = read(json!({
+        "namespace":"desktop.node.v1", "key":format!("{OWNER_ID}:pairing-fixture-node"),
+    }));
+    assert_eq!(old_registry["value"]["state"], "active");
+    assert_eq!(old_registry["value"]["credentialId"], new_id);
+    assert_eq!(read(policy_identity), policy);
+    assert_eq!(read(binding(new_id))["value"]["nodeId"], "pairing-fixture-node");
+    assert_eq!(poll_twin(&app, 200)["node"]["fingerprint"], twin["data"]["fingerprint"]);
+    assert!(poll_node(&app, replacement_token, 200).get("node").is_none());
     let confirmed = app.request("POST", "/api/v4/desktop/nodes/pairing-twin/confirm", owner, Some(json!({})), 200);
     assert_eq!(confirmed["data"]["state"], "active");
     assert_eq!(confirmed["data"]["revoked_credentials"], json!([]));
-    assert!(poll_twin(200).get("node").is_none());
+    assert!(poll_twin(&app, 200).get("node").is_none());
     assert!(poll_node(&app, replacement_token, 200).get("node").is_none());
     assert_eq!(read(binding(new_id))["value"]["nodeId"], "pairing-fixture-node");
 

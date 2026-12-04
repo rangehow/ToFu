@@ -1507,8 +1507,9 @@ locations follow [the paper-build contract](../PAPER_BUILDS.md).
 Ordinary attended chat can use `publish_response_file` for a complete UTF-8
 `.txt`, `.md` or `.markdown` file in its verified managed workspace. Rust binds
 publication to the accepted tenant, owner, conversation and task. It reads a
-regular file through pinned descriptors, refuses changed files and symlinks, and
-returns a receipt containing the frozen filename, MIME, byte count and SHA-256. Types, receipt fields and bounds are
+regular file with one hard link through pinned descriptors, refuses changed files
+and symlinks, and returns a receipt containing the frozen filename, MIME, byte
+count and SHA-256. Types, receipt fields and bounds are
 owned by [`response_file_v1.schema.json`](../../contracts/response_file_v1.schema.json).
 Artifact metadata/lifecycle, raw/view/export and downloads recheck the live
 conversation owner for every source, including legacy artifacts. Missing, foreign

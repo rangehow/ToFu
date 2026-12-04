@@ -72,7 +72,7 @@ pub(super) fn transition(session: &Session<'_>, payload: &Payload) -> OpResult<V
         return rejected();
     }
     survey::record_progress(&mut run, task, phase, settling, now);
-    run["checkpoint"][phase.state_key()] = json!(state);
+    if phase.write_state(&mut run, state).is_none() { return rejected(); }
     discovery_birth::put(session, JOURNAL, &write.key(&prefix), write.value, 0)?;
     discovery_birth::put(session, INDEX, &index_key, birth::index(&run), index_version)?;
     discovery_birth::put(session, RUNS, &key, run, version)?;

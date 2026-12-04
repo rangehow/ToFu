@@ -59,6 +59,7 @@ fn verify_publication(root: PathBuf, connection: Value) {
     let elsewhere = root.join("outside.txt");
     std::fs::write(&elsewhere, "Must never be published from outside the root").unwrap();
     std::os::unix::fs::symlink(&elsewhere, workspace.join("outside.txt")).unwrap();
+    std::fs::hard_link(&elsewhere, workspace.join("shared-inode.txt")).unwrap();
 
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = provider.local_addr().unwrap();
@@ -88,10 +89,11 @@ fn verify_publication(root: PathBuf, connection: Value) {
             let delta = if round == 0 {
                 json!({"tool_calls":[
                     {"index":0,"id":"publish-good","type":"function","function":{"name":"publish_response_file","arguments":"{\"path\":\"result.txt\"}"}},
-                    {"index":1,"id":"publish-link","type":"function","function":{"name":"publish_response_file","arguments":"{\"path\":\"outside.txt\"}"}}
+                    {"index":1,"id":"publish-link","type":"function","function":{"name":"publish_response_file","arguments":"{\"path\":\"outside.txt\"}"}},
+                    {"index":2,"id":"publish-shared-inode","type":"function","function":{"name":"publish_response_file","arguments":"{\"path\":\"shared-inode.txt\"}"}}
                 ]})
             } else {
-                json!({"content":"Published result.txt. The symlink was refused.\n[END_TURN: done]"})
+                json!({"content":"Published result.txt. The other files could not be published.\n[END_TURN: done]"})
             };
             let end = if round == 0 { "tool_calls" } else { "stop" };
             let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":end}],
@@ -152,6 +154,11 @@ fn verify_publication(root: PathBuf, connection: Value) {
     assert_eq!(receipt["artifact"]["source"], "response_file");
     assert_eq!(receipt["artifact"]["conv_id"], conversation);
     assert!(tool_result("publish-link").contains("unchanged regular workspace file"));
+    let hard_link_result = tool_result("publish-shared-inode");
+    assert!(
+        hard_link_result.contains("unchanged regular workspace file"),
+        "expected the hard-linked file to be refused: {hard_link_result}"
+    );
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let current = read_attempt(&client, 1, attempt_id, false).unwrap();

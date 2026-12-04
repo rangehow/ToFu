@@ -14,7 +14,8 @@ tofu-project-cli — pure-Rust project shell analysis, workspace/delivery/lanes/
 
 USAGE:
   tofu-project-cli <COMMAND> [--json <PAYLOAD>]
-  tofu-project-cli land <BRANCH> [--into <CHECKOUT>]
+  tofu-project-cli land <BRANCH> [--into <CHECKOUT>] [--resolution-dir <DIRECTORY>]
+  tofu-project-cli prepare-landing <BRANCH> --resolution-dir <NEW_DIRECTORY> [--into <CHECKOUT>]
   tofu-project-cli recover-landing [--into <CHECKOUT>]
   tofu-project-cli jsonl
 
@@ -160,28 +161,53 @@ fn run_jsonl() -> Result<(), String> {
 }
 
 fn run_landing(args: &[String]) -> Result<bool, String> {
-    let (branch, remaining) = match args[0].as_str() {
-        "land" => {
-            let branch = args.get(1).ok_or("land requires a branch")?;
-            (Some(branch.as_str()), &args[2..])
+    let command = args[0].as_str();
+    let (branch, remaining) = if command == "recover-landing" {
+        (None, &args[1..])
+    } else {
+        let branch = args
+            .get(1)
+            .filter(|value| !value.starts_with('-'))
+            .ok_or_else(|| format!("{command} requires a branch"))?;
+        (Some(branch.as_str()), &args[2..])
+    };
+    let mut checkout = None;
+    let mut resolution = None;
+    let mut options = remaining.chunks_exact(2);
+    for pair in &mut options {
+        let slot = match pair[0].as_str() {
+            "--into" => &mut checkout,
+            "--resolution-dir" if command != "recover-landing" => &mut resolution,
+            option => return Err(format!("unexpected landing option: {option}")),
+        };
+        if slot.replace(std::path::PathBuf::from(&pair[1])).is_some() {
+            return Err(format!("duplicate landing option: {}", pair[0]));
         }
-        _ => (None, &args[1..]),
-    };
-    let checkout = match remaining {
-        [] => env::current_dir().map_err(|error| error.to_string())?,
-        [option, path] if option == "--into" => std::path::PathBuf::from(path),
-        _ => return Err("expected --into <checkout>".into()),
-    };
+    }
+    if !options.remainder().is_empty() {
+        return Err("landing option requires a path".into());
+    }
+    let checkout =
+        checkout.map_or_else(|| env::current_dir().map_err(|error| error.to_string()), Ok)?;
     let environment = env::vars().collect();
-    let result = match branch {
-        Some(branch) => publication::land(&checkout, branch, &environment),
-        None => publication::recover(&checkout, &environment),
+    let result = match (command, branch, resolution.as_deref()) {
+        ("prepare-landing", Some(branch), Some(directory)) => {
+            publication::prepare_resolution(&checkout, branch, directory, &environment)
+        }
+        ("prepare-landing", _, _) => {
+            return Err("prepare-landing requires --resolution-dir <new directory>".into())
+        }
+        ("land", Some(branch), Some(directory)) => {
+            publication::land_resolved(&checkout, branch, directory, &environment)
+        }
+        ("land", Some(branch), None) => publication::land(&checkout, branch, &environment),
+        _ => publication::recover(&checkout, &environment),
     }
     .map_err(|error| error.to_json_string())?;
     println!("{result}");
     Ok(matches!(
         result["status"].as_str(),
-        Some("landed" | "already-merged" | "no_pending_landing")
+        Some("landed" | "already-merged" | "no_pending_landing" | "prepared" | "no_conflicts")
     ))
 }
 
@@ -195,7 +221,10 @@ fn main() {
         println!("tofu-project-cli {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if matches!(args[0].as_str(), "land" | "recover-landing") {
+    if matches!(
+        args[0].as_str(),
+        "land" | "prepare-landing" | "recover-landing"
+    ) {
         match run_landing(&args) {
             Ok(true) => return,
             Ok(false) => process::exit(1),

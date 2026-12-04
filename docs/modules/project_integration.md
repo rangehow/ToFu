@@ -1019,6 +1019,25 @@ writing and checks projected bytes again before advancing HEAD. Generated
 outputs that require regeneration and directory/type conflicts retain their
 owning reconciliation workflows.
 
+### Resolve overlapping local edits
+
+Use `tofu-project-cli prepare-landing <branch> --into <checkout> --resolution-dir <new-directory>`
+when a committed merge is clean and its paths overlap concurrent local text
+edits. The command writes a private bundle with the base, checkout and landed
+bytes for each overlapping file. Review the three versions in isolation and
+put the merged working contents under `resolved/`, using the original relative
+paths. The bundle also includes automatically carried local edits on affected
+text files, with their computed results already under `resolved/` for review. Verify the resolved checkout before publishing with
+`tofu-project-cli land <branch> --into <checkout> --resolution-dir <directory>`.
+
+The manifest binds the target branch and tip, source commit, committed merge
+tree and hashes of all three inputs. A changed input requires a fresh bundle.
+The publisher uses the original merge tree for the commit and index. It writes
+the reviewed contents to the working files as unstaged edits through the same
+index lock and recovery transaction. Staged changes and structural conflicts
+still require their normal reconciliation. Keep the bundle in private scratch
+space because it contains working file contents.
+
 ### Retired Python publisher
 
 Problem: repository guidance has agents commit in an isolated worktree and merge the branch into

@@ -1080,8 +1080,11 @@ written, and editable, by many people.
   A successful POST response or a comment in paginated recovery history
   acknowledges delivery only when the author's GitHub user ID and the item's
   exact marker match. An unverified success stays `unknown` and is reconciled
-  through history. A negative read keeps an ambiguous item
-  pending because a delayed or removed comment can be absent from history.
+  through history. When the shared network authority defers a history read,
+  its recovery time is kept on the active item so a wake or restart resumes
+  the read while preserving the unknown POST. A negative read keeps an
+  ambiguous item pending because a delayed or removed comment can be absent
+  from history.
   The resident registers the GitHub wake for its authenticated storage owner.
   Its owner-bound Rust child drains enabled accounts on startup, on wake, and
   at the provider or shared network circuit's retry time. The worker reads the

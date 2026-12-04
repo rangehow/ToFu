@@ -1,8 +1,7 @@
-# Authoritative HTTP and WebSocket contract (OpenAPI 3.1). Edit this file
-# first, then the Python route; scripts/gen_api_v1_contract.py fails on any
-# route, method, record or operation present on one side only. tofu-xtask
-# contracts derives contracts/api_endpoint_index_v1.json and
-# packages/tofu-contracts/src/generated_api_v1.rs from this file.
+# Authoritative HTTP and WebSocket contract (OpenAPI 3.1). Update this file
+# and the owning Rust route together. `make contracts` derives the endpoint
+# index and Rust operation types. The front-host Wave 8 audit checks native
+# route registration against the generated index.
 openapi: 3.1.0
 x-tofu-contract: tofu.api-contract/v1
 x-tofu-api-major: 4

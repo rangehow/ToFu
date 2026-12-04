@@ -6,8 +6,8 @@
 //! - `GET` / `HEAD` `/api/v4/auth/mode` (mirrors `routes/api_v1/auth_mode.py:get_auth_mode`)
 //! - `PUT` `/api/v4/auth/mode` (mirrors `routes/api_v1/auth_mode.py:put_auth_mode`)
 //!
-//! Contract constants (`apiMajor`, `minDesktopBuild`, `minAndroidBuild`) are
-//! derived at compile time from `contracts/api_v4.yaml`; `schemaVersion` comes
+//! The OpenAPI response and minimum client builds use the same embedded
+//! `contracts/api_v4.yaml`. `schemaVersion` comes
 //! directly from `tofu_storage_client::contract().storage_schema_version`
 //! (`contracts/storage_operations_v1.json`). No hand-copied constants.
 
@@ -25,7 +25,6 @@ use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 const API_V4_CONTRACT_YAML: &str = include_str!("../../../../../contracts/api_v4.yaml");
-const API_V4_OPENAPI_JSON: &str = include_str!("api_v4_openapi.json");
 
 const DESC_OPEN: &str =
     "No credential required. Best for local personal installs and frontend-only deployments.";
@@ -39,49 +38,30 @@ struct ApiV4MetaContract {
     api_major: u64,
     min_desktop_build: String,
     min_android_build: u64,
+    openapi_json: Vec<u8>,
 }
 
 fn api_v4_contract() -> &'static ApiV4MetaContract {
     static CONTRACT: OnceLock<ApiV4MetaContract> = OnceLock::new();
-    CONTRACT.get_or_init(parse_api_v4_contract)
-}
-
-fn parse_api_v4_contract() -> ApiV4MetaContract {
-    let mut api_major = None;
-    let mut min_desktop = None;
-    let mut min_android = None;
-    let mut in_min_builds = false;
-
-    for raw_line in API_V4_CONTRACT_YAML.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
+    CONTRACT.get_or_init(|| {
+        let document: Value =
+            serde_yaml::from_str(API_V4_CONTRACT_YAML).expect("valid contracts/api_v4.yaml");
+        let minimum_builds = &document["x-tofu-minimum-builds"];
+        ApiV4MetaContract {
+            api_major: document["x-tofu-api-major"]
+                .as_u64()
+                .expect("contracts/api_v4.yaml must declare x-tofu-api-major"),
+            min_desktop_build: minimum_builds["desktop"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .expect("contracts/api_v4.yaml must declare x-tofu-minimum-builds.desktop")
+                .to_owned(),
+            min_android_build: minimum_builds["android"]
+                .as_u64()
+                .expect("contracts/api_v4.yaml must declare x-tofu-minimum-builds.android"),
+            openapi_json: document.to_string().into_bytes(),
         }
-        let indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
-        if !indented {
-            in_min_builds = trimmed == "x-tofu-minimum-builds:";
-            if let Some(rest) = trimmed.strip_prefix("x-tofu-api-major:") {
-                api_major = rest.trim().parse::<u64>().ok();
-            }
-            continue;
-        }
-        if in_min_builds {
-            if let Some(rest) = trimmed.strip_prefix("desktop:") {
-                min_desktop = Some(rest.trim().trim_matches('"').trim_matches('\'').to_owned());
-            } else if let Some(rest) = trimmed.strip_prefix("android:") {
-                min_android = rest.trim().parse::<u64>().ok();
-            }
-        }
-    }
-
-    ApiV4MetaContract {
-        api_major: api_major.expect("contracts/api_v4.yaml must declare x-tofu-api-major"),
-        min_desktop_build: min_desktop
-            .filter(|value| !value.is_empty())
-            .expect("contracts/api_v4.yaml must declare x-tofu-minimum-builds.desktop"),
-        min_android_build: min_android
-            .expect("contracts/api_v4.yaml must declare x-tofu-minimum-builds.android"),
-    }
+    })
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
@@ -136,7 +116,7 @@ fn handle_openapi(method: &Method) -> Response<BoxBody> {
     json_bytes_response(
         method,
         StatusCode::OK,
-        API_V4_OPENAPI_JSON.as_bytes().to_vec(),
+        api_v4_contract().openapi_json.clone(),
         Some("no-cache"),
         &[],
     )

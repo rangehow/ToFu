@@ -24,6 +24,7 @@ pub mod dispatch_continuation_delegation;
 pub mod dispatch_core;
 pub mod dispatch_repo_core;
 pub mod dispatch_repo_ext;
+pub mod dispatch_retry;
 pub mod download_intent;
 pub mod edit_text;
 pub mod error;

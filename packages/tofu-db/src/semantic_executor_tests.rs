@@ -24958,3 +24958,58 @@ fn record_list_headers_skip_blob_values_and_keep_scope_versions_and_cursors() {
         }
         execute(&mut database, &read(None), 2_000).unwrap();
     }
+
+#[test]
+fn scheduled_agent_manual_delivery_commits_the_turn_and_receipt_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(dir.path()).unwrap();
+    let now = "2026-12-04T09:00:00";
+    let mut authority_ms = 1000;
+    let mut call = |op: &str, owner: u64, payload: Value, command: Option<&str>| {
+        authority_ms += 1;
+        execute(&mut database, &request(op, owner, payload, command), authority_ms)
+    };
+    call("conversation.create", 11, json!({"conv_id":"target", "user_id":11}), Some("create-target")).unwrap();
+    let metadata = call("conversation.get", 11, json!({"conv_id":"target", "user_id":11, "derive_messages":false}), None).unwrap();
+    let revision = metadata["metadata"]["rev"].as_u64().expect("current conversation revision");
+    call("scheduler.task.create", 11, json!({
+        "user_id":11,"task_id":"watcher","name":"Watch points","schedule":"* * * * *",
+        "command":"Summarize points","task_type":"agent","target_conv_id":"target",
+        "tools_config":{},"created_at":now,"updated_at":now,
+    }), Some("create-watcher")).unwrap();
+    let read = json!({"user_id":11, "task_id":"watcher"});
+    let old = call("scheduler.task.get", 11, read.clone(), None).unwrap();
+    let delivery = |owner, tools: Value, plan: bool| json!({
+        "task_id":"watcher","user_id":owner,"manual_delivery":{
+            "target":"target","tools_config":tools,"config":{"model":"gpt-4.1","planMode":plan},
+            "command_id":"manual:watcher","now":now,"expected_revision":revision,
+        }
+    });
+    let mut fire = |owner, payload, id| call("scheduler.task.update", owner, payload, Some(id));
+    assert_eq!(fire(12, delivery(12, json!({}), false), "foreign").unwrap()["outcome"], "missing");
+    assert_eq!(fire(11, delivery(11, json!({"search":false}), false), "changed").unwrap()["outcome"], "changed");
+    assert_eq!(fire(11, delivery(11, json!({}), true), "plan").unwrap()["outcome"], "busy");
+    let accepted = fire(11, delivery(11, json!({}), false), "accepted").unwrap();
+    assert_eq!(accepted["outcome"], "started", "{accepted}");
+    assert_eq!(fire(11, delivery(11, json!({}), false), "accepted").unwrap(), accepted);
+    assert_eq!(fire(11, delivery(11, json!({}), false), "running").unwrap()["outcome"], "busy");
+
+    let task_id = accepted["execution_task_id"].as_str().unwrap();
+    let job = call("worker_job.get", 11, json!({"task_id":task_id,"user_id":11}), None).unwrap();
+    assert_eq!(job["status"], "queued");
+    let row = call("scheduler.task.get", 11, read.clone(), None).unwrap();
+    assert_eq!(row["execution_count"].as_i64().unwrap(), old["execution_count"].as_i64().unwrap() + 1);
+    assert_eq!(row["last_execution_task_id"], task_id);
+    assert_eq!(row["last_execution_status"], "running");
+    let claim = call("worker_job.claim_next", 11, json!({
+        "worker_id":"scheduler-test/worker","task_kinds":["conversation-attempt"],
+        "now_ms":2000,"lease_ms":60000,
+    }), Some("claim-scheduled-delivery")).unwrap();
+    assert_eq!(claim["taskId"], task_id);
+    let settlement = call("worker_job.complete", 11, json!({
+        "task_id":task_id,"worker_id":"scheduler-test/worker","fencing_token":claim["fencingToken"],
+        "terminal_status":"succeeded","now_ms":2001,
+    }), Some("complete-scheduled-delivery")).unwrap();
+    assert_eq!(settlement["ok"], true, "{settlement}");
+    assert_eq!(call("scheduler.task.get", 11, read, None).unwrap()["last_execution_status"], "ok");
+}

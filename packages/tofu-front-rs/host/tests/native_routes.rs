@@ -22,6 +22,9 @@ use tofu_front_host::{serve, Config, FrontHost};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "native_routes/scheduled_agent.rs"]
+mod scheduled_agent;
+
 const EPOCH_A: &str = "0123456789abcdef";
 const DIGEST_5: &str = "0000000000000005";
 const DIGEST_6: &str = "0000000000000006";

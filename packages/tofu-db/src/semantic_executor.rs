@@ -6276,6 +6276,31 @@ fn compile_scheduler(
                 },
             }
         }
+        "scheduler.task.update" if payload.contains_key("manual_delivery") => {
+            if payload.keys().any(|key| !matches!(key.as_str(), "task_id" | "user_id" | "manual_delivery")) {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            let raw = payload["manual_delivery"].as_object().ok_or(SemanticExecutionError::InvalidPayload)?;
+            if raw.len() != 6 {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            let tools = raw.get("tools_config").ok_or(SemanticExecutionError::InvalidPayload)?.clone();
+            let config = raw.get("config").and_then(Value::as_object)
+                .ok_or(SemanticExecutionError::InvalidPayload)?.clone();
+            let conversation_revision = raw.get("expected_revision").and_then(Value::as_u64)
+                .ok_or(SemanticExecutionError::InvalidPayload)?;
+            crate::scheduler::Request::ManualDelivery {
+                task_id: scheduler_task_id(&payload)?,
+                delivery: crate::scheduler::Delivery {
+                    target: required_text(raw, "target", 512)?.to_owned(),
+                    tools, config,
+                    command: required_text(raw, "command_id", 128)?.to_owned(),
+                    now: required_text(raw, "now", 64)?.to_owned(),
+                    conversation_revision,
+                },
+                updated_at_ms: now_unix_ms.max(1),
+            }
+        }
         "scheduler.task.update" => crate::scheduler::Request::Update {
             task_id: scheduler_task_id(&payload)?,
             updates: scheduler_updates(&payload)?,

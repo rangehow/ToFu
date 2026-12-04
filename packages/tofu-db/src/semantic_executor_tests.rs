@@ -25013,3 +25013,132 @@ fn scheduled_agent_manual_delivery_commits_the_turn_and_receipt_together() {
     assert_eq!(settlement["ok"], true, "{settlement}");
     assert_eq!(call("scheduler.task.get", 11, read, None).unwrap()["last_execution_status"], "ok");
 }
+
+#[test]
+fn channel_approval_commits_queue_position_and_active_index_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();
+    let thread = "u11/thread/github:org/repo#1";
+    let item = "u11/outbox/ob123";
+    let old = "u11/outbox-active/github:org/repo#1/00000000000000000000-ob123";
+    let new = "u11/outbox-active/github:org/repo#1/00000000000000000004-ob123";
+    for (id, key, value) in [
+        (
+            "thread",
+            thread,
+            json!({"key":"github:org/repo#1","outboxSeq":3}),
+        ),
+        (
+            "item",
+            item,
+            json!({"id":"ob123","thread":"github:org/repo#1","state":"draft","queueSeq":0}),
+        ),
+        ("old", old, json!({"itemId":"ob123"})),
+        ("new", new, json!({"itemId":"ob123"})),
+    ] {
+        execute(
+            &mut db,
+            &request(
+                "record.put",
+                11,
+                json!({
+                    "namespace":"channels.v1","key":key,"expected_version":0,"value":value,
+                }),
+                Some(id),
+            ),
+            1_000,
+        )
+        .unwrap();
+    }
+    let decision = json!({
+        "namespace":"channels.v1","user_id":11,"channels_approval":{
+            "item_id":"ob123","item_version":1,"previous_queue_seq":0,"thread_version":1,
+            "item":{"id":"ob123","thread":"github:org/repo#1","state":"queued","queueSeq":4},
+            "thread":{"key":"github:org/repo#1","outboxSeq":4},
+        }
+    });
+    let get = |db: &mut AuthorityDatabase, key| {
+        execute(
+            db,
+            &request(
+                "record.get",
+                11,
+                json!({"namespace":"channels.v1","key":key}),
+                None,
+            ),
+            1_010,
+        )
+        .unwrap()
+    };
+    assert!(execute(
+        &mut db,
+        &request("record.put", 12, decision.clone(), Some("foreign")),
+        1_003
+    )
+    .is_err());
+    assert!(execute(
+        &mut db,
+        &request("record.put", 11, decision.clone(), Some("conflict")),
+        1_004
+    )
+    .is_err());
+    assert_eq!(get(&mut db, thread)["value"]["outboxSeq"], 3);
+    assert_eq!(get(&mut db, item)["value"]["state"], "draft");
+    assert_eq!(get(&mut db, old)["value"]["itemId"], "ob123");
+
+    execute(
+        &mut db,
+        &request(
+            "record.delete",
+            11,
+            json!({"namespace":"channels.v1","key":new}),
+            Some("remove-conflict"),
+        ),
+        1_005,
+    )
+    .unwrap();
+    let approve = request("record.put", 11, decision, Some("approve"));
+    let receipt = execute(&mut db, &approve, 1_006).unwrap();
+    assert_eq!(receipt["key"], item);
+    assert_eq!(receipt["version"], 2);
+    assert_eq!(execute(&mut db, &approve, 1_007).unwrap(), receipt);
+    assert_eq!(get(&mut db, thread)["value"]["outboxSeq"], 4);
+    assert_eq!(get(&mut db, item)["value"]["state"], "queued");
+    assert_eq!(get(&mut db, new)["value"]["itemId"], "ob123");
+    assert!(get(&mut db, old).is_null());
+}
+
+#[test]
+fn research_published_resume_cas_updates_run_and_index_together() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let mut call = |operation: &str, owner: u64, payload: Value, id: Option<&str>| {
+        execute(&mut database, &request(operation, owner, payload, id), 1000)
+    };
+    let run = json!({"namespace":"research.runs.v1","key":"11:research_task"});
+    let index = json!({"namespace":"research.run_index.v1","key":"11:9999999999989:research_task"});
+    let mut initial = run.clone();
+    initial["value"] = json!({"task_id":"research_task","status":"aborted","created_at":10});
+    call("record.put", 11, initial, Some("setup-research-run")).unwrap();
+    let recovery = json!({
+        "namespace":"research.runs.v1", "key":"11:research_task", "user_id":11,
+        "expected_version":"research-published-resume/v1",
+        "research_resume_record_version":1, "research_resume_index_version":0,
+        "value":{"schema_version":1,"task_id":"research_task","created_at":10,"updated_at":12,
+            "status":"degraded","direction":"Test","lang":"en","published_resume_v1":true,
+            "checkpoint":{"private":true},"result":{"degraded":true}},
+    });
+    let mut stale = recovery.clone();
+    stale["research_resume_index_version"] = json!(4);
+    assert!(call("record.put", 11, stale, Some("research-stale-index")).is_err());
+    assert_eq!(call("record.get", 11, run.clone(), None).unwrap()["value"]["status"], "aborted");
+    assert_eq!(call("record.get", 11, index.clone(), None).unwrap(), Value::Null);
+    let result = call("record.put", 11, recovery.clone(), Some("research-resume")).unwrap();
+    assert_eq!(result[0]["version"], 2);
+    assert_eq!(result[1]["version"], 1);
+    assert_eq!(call("record.put", 11, recovery, Some("research-resume")).unwrap(), result);
+    assert_eq!(call("record.get", 11, run, None).unwrap()["value"]["status"], "degraded");
+    let summary = call("record.get", 11, index, None).unwrap();
+    assert_eq!(summary["value"]["status"], "degraded");
+    assert!(summary["value"].get("checkpoint").is_none());
+}

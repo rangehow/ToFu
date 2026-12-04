@@ -2793,3 +2793,76 @@ fn atomic_turn_admission_survives_caller_loss_and_replay() {
     drop(db);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn resident_serve_interrupts_a_previously_queued_project_dispatch_before_provider_entry() {
+    let root = unique_test_dir("project-dispatch-fence");
+    let storage_cfg = root.join("storage.json");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    db.write_storage_config(&storage_cfg);
+    let client = db.client();
+    let (guarded_turn, guarded_attempt, guarded_task) = enqueue_turn(
+        &client,
+        "project-consultation",
+        "A bounded project grant must not enter the generic runner.",
+        json!({
+            "model":"gpt-4.1",
+            "_projectDispatchAdmission":{"assignmentId":"old-grant","revision":1},
+            "executionLimits":{"max_tokens":128,"max_model_requests":1,"max_tool_calls":0},
+        }),
+        "queued-project-dispatch",
+    );
+    let (_, _, ordinary_task) = enqueue_turn(
+        &client,
+        "ordinary-chat",
+        "This ordinary request may continue.",
+        json!({"model":"gpt-4.1"}),
+        "ordinary-after-refusal",
+    );
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&calls);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        let prompt = request["messages"][0]["content"].clone();
+        observed.lock().unwrap().push(prompt);
+        socket.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ).unwrap();
+        sse_chunk(&mut socket, &sse_text("ordinary answer")).unwrap();
+        sse_chunk(&mut socket, &sse_finish("stop")).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let child = ResidentChild::spawn(
+        &storage_cfg,
+        &root.join("data"),
+        &root.join("control.json"),
+        &provider.base_url(),
+        "worker-project-dispatch-fence",
+        root.join("engine.stderr"),
+    );
+
+    let guarded = wait_until("project dispatch interruption receipt", || {
+        let job = read_worker_job(&client, &guarded_task);
+        matches!(job["status"].as_str(), Some("cancelled" | "failed" | "succeeded")).then_some(job)
+    });
+    assert_eq!(guarded["status"], "cancelled");
+    assert_eq!(guarded["error"]["code"], "project_dispatch_runtime_unavailable");
+    let attempt = read_attempt(&client, OWNER_ID, &guarded_attempt, false).unwrap();
+    assert_eq!(attempt["status"], "interrupted");
+    let turn = read_turn_record(&client, OWNER_ID, "project-consultation", &guarded_turn).unwrap();
+    assert_eq!(turn["settlement"]["cause"], "project_dispatch_runtime_unavailable");
+    let events = read_all_task_events(&client, &guarded_task).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"]["type"], "aborted");
+    wait_until("ordinary Turn completion", || {
+        let job = read_worker_job(&client, &ordinary_task);
+        (job["status"] == "succeeded").then_some(())
+    });
+    assert_eq!(*calls.lock().unwrap(), vec![json!("This ordinary request may continue.")]);
+
+    child.terminate_and_expect_clean_exit();
+    drop(provider);
+    db.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}

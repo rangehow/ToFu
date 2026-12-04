@@ -149,6 +149,11 @@ pub trait TaskExecutionPort: Send + Sync {
     /// returns the v4 `data` payload.
     fn start_task(&self, owner_user_id: i64, body: &Value) -> Result<Value, TaskExecutionFailure>;
 
+    /// Wake the owner's registered outbox executors. The durable queue owns delivery.
+    fn wake_channel_outbox(&self, _owner: i64) -> bool {
+        false
+    }
+
     /// Abort one task. A `404` lets the route fall back to the durable task
     /// row path; any other error is rendered directly.
     fn abort_task(&self, owner_user_id: i64, task_id: &str) -> Result<Value, TaskExecutionFailure>;

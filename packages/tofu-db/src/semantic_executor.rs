@@ -3760,6 +3760,140 @@ fn compile_device_policy_commit(
     })
 }
 
+fn compile_channel_approval_records(
+    payload: &Map<String, Value>,
+    tenant_id: u64,
+    owner: u64,
+    now_ms: u64,
+) -> Result<(Vec<TransactionIrStep>, TransactionIrResult), SemanticExecutionError> {
+    let invalid = SemanticExecutionError::InvalidPayload;
+    if payload.get("user_id").and_then(Value::as_u64) != Some(owner)
+        || payload
+            .keys()
+            .any(|key| !matches!(key.as_str(), "namespace" | "user_id" | "channels_approval"))
+    {
+        return Err(invalid);
+    }
+    let approval = payload["channels_approval"]
+        .as_object()
+        .ok_or_else(|| invalid.clone())?;
+    let item_id = required_text(approval, "item_id", 512)?;
+    if item_id.contains('/') {
+        return Err(invalid);
+    }
+    let item = approval
+        .get("item")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid.clone())?;
+    let thread = approval
+        .get("thread")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid.clone())?;
+    let thread_id = required_text(item, "thread", 512)?;
+    let number = |key| {
+        approval
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid.clone())
+    };
+    let previous = number("previous_queue_seq")?;
+    let item_version = number("item_version")?;
+    let position = item
+        .get("queueSeq")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > previous)
+        .ok_or_else(|| invalid.clone())?;
+    if item_version == 0
+        || item.get("id").and_then(Value::as_str) != Some(item_id)
+        || item.get("state").and_then(Value::as_str) != Some("queued")
+        || thread.get("key").and_then(Value::as_str) != Some(thread_id)
+        || thread.get("outboxSeq").and_then(Value::as_u64) != Some(position)
+    {
+        return Err(invalid);
+    }
+    let namespace = "channels.v1";
+    let base = format!("u{owner}");
+    let index_key = |sequence| format!("{base}/outbox-active/{thread_id}/{sequence:020}-{item_id}");
+    let put = |logical_key: String, value: Value, version, slot| {
+        let key = record_key(tenant_id, owner, namespace, &logical_key)?;
+        Ok(TransactionIrStep::VersionedDocumentPut {
+            key,
+            namespace: namespace.into(),
+            logical_key,
+            value_json: canonical_json(&value)?,
+            expected_version: Some(version),
+            updated_at_ms: now_ms,
+            slot,
+        })
+    };
+    let old_key = index_key(previous);
+    Ok((
+        vec![
+            put(
+                format!("{base}/thread/{thread_id}"),
+                Value::Object(thread.clone()),
+                number("thread_version")?,
+                0,
+            )?,
+            put(
+                format!("{base}/outbox/{item_id}"),
+                Value::Object(item.clone()),
+                item_version,
+                1,
+            )?,
+            put(index_key(position), json!({"itemId":item_id}), 0, 2)?,
+            TransactionIrStep::VersionedDocumentDelete {
+                key: record_key(tenant_id, owner, namespace, &old_key)?,
+                namespace: namespace.into(),
+                logical_key: old_key,
+                expected_version: None,
+                slot: 3,
+            },
+        ],
+        TransactionIrResult::SlotOrLiteral {
+            slot: 1,
+            missing: Vec::new(),
+        },
+    ))
+}
+
+fn research_resume_index(
+    payload: &Map<String, Value>,
+    namespace: &str,
+    owner: u64,
+) -> Result<Option<(String, Value, u64, u64)>, SemanticExecutionError> {
+    let Some(index_version) = payload.get("research_resume_index_version") else {
+        return Ok(None);
+    };
+    let record = payload.get("value").and_then(Value::as_object).ok_or(SemanticExecutionError::InvalidPayload)?;
+    let task = required_text(record, "task_id", 160)?;
+    let created_at = record.get("created_at").and_then(Value::as_u64)
+        .and_then(|value| 9_999_999_999_999u64.checked_sub(value)).ok_or(SemanticExecutionError::InvalidPayload)?;
+    let key = required_text(payload, "key", 512)?;
+    if namespace != "research.runs.v1"
+        || key != format!("{owner}:{task}")
+        || payload.get("user_id").and_then(Value::as_u64) != Some(owner)
+        || !task.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        || !matches!(record.get("status").and_then(Value::as_str), Some("done" | "degraded"))
+        || record.get("published_resume_v1") != Some(&Value::Bool(true))
+        || payload.get("expected_version").and_then(Value::as_str) != Some("research-published-resume/v1")
+    {
+        return Err(SemanticExecutionError::InvalidPayload);
+    }
+    let mut summary = Map::new();
+    for field in ["schema_version", "task_id", "direction", "lang", "status",
+        "created_at", "updated_at", "research_progress"] {
+        summary.insert(field.to_owned(), record.get(field).cloned().unwrap_or(Value::Null));
+    }
+    let index_version = index_version.as_u64().ok_or(SemanticExecutionError::InvalidPayload)?;
+    let record_version = payload
+        .get("research_resume_record_version")
+        .and_then(Value::as_u64)
+        .filter(|version| *version > 0)
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    Ok(Some((format!("{owner}:{created_at:013}:{task}"), Value::Object(summary), index_version, record_version)))
+}
+
 fn compile_record(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -3901,25 +4035,46 @@ fn compile_record(
                 },
             )
         }
+        "record.put" if namespace == "channels.v1" && payload.contains_key("channels_approval") => {
+            compile_channel_approval_records(&payload, tenant_id, owner_user_id, now_unix_ms)?
+        }
         "record.put" => {
             let logical_key = required_text(&payload, "key", 512)?.to_owned();
             let key = record_key(tenant_id, owner_user_id, &namespace, &logical_key)?;
             let value_json = canonical_json(payload.get("value").unwrap_or(&Value::Null))?;
-            (
-                vec![TransactionIrStep::VersionedDocumentPut {
-                    key,
-                    namespace,
+            let index = research_resume_index(&payload, &namespace, owner_user_id)?;
+            let (expected_version, result) = match &index {
+                Some((_, _, _, version)) => (
+                    Some(*version),
+                    TransactionIrResult::SlotArray { slots: vec![0, 1] },
+                ),
+                None => (
+                    optional_expected_version(&payload)?,
+                    TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
+                ),
+            };
+            let mut steps = vec![TransactionIrStep::VersionedDocumentPut {
+                key,
+                namespace,
+                logical_key,
+                value_json,
+                expected_version,
+                updated_at_ms: now_unix_ms,
+                slot: 0,
+            }];
+            if let Some((logical_key, summary, expected_version, _)) = index {
+                let namespace = "research.run_index.v1";
+                steps.push(TransactionIrStep::VersionedDocumentPut {
+                    key: record_key(tenant_id, owner_user_id, namespace, &logical_key)?,
+                    namespace: namespace.to_owned(),
                     logical_key,
-                    value_json,
-                    expected_version: optional_expected_version(&payload)?,
+                    value_json: canonical_json(&summary)?,
+                    expected_version: Some(expected_version),
                     updated_at_ms: now_unix_ms,
-                    slot: 0,
-                }],
-                TransactionIrResult::SlotOrLiteral {
-                    slot: 0,
-                    missing: Vec::new(),
-                },
-            )
+                    slot: 1,
+                });
+            }
+            (steps, result)
         }
         "record.delete" => {
             let logical_key = required_text(&payload, "key", 512)?.to_owned();

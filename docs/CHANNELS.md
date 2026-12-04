@@ -321,7 +321,14 @@ the private execution control
 so the resident owner wakes its process-local executors at settlement. A
 missing wake only leaves the durable item for the existing supervisor
 reconciliation tick; it never changes reply policy, approvals or user state,
-and introduces no polling interval, batch window or cooldown. A send that
+and introduces no polling interval, batch window or cooldown.
+
+The Rust approval route commits the thread sequence, the draft's approved
+decision and queue state, and the active index replacement in one versioned
+storage transaction. Its response acknowledges queue admission. The resident
+wake is advisory and a sender receipt supplies the delivery outcome.
+
+A send that
 settles `failed` or `unknown` also becomes one Router Watchdog fault signal per
 item and state ([ROUTER.md](ROUTER.md) R7); the outbox's own handling is
 unchanged. Router-generated receipts, content, progress, replies and terminal

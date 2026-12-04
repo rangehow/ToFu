@@ -632,6 +632,17 @@ impl TaskExecutionPort for NativeExecution {
         }))
     }
 
+    fn wake_channel_outbox(&self, owner: i64) -> bool {
+        let Ok(owner) = u64::try_from(owner) else { return false };
+        if owner == 0 {
+            return false;
+        }
+        let Some(path) = &self.resident_control else { return false };
+        let Ok(endpoint) = ControlEndpoint::from_current_service_state(path) else { return false };
+        CommandControlClient::call(&endpoint, "channel_outbox_wake", "", owner, json!({}), None)
+            .is_ok_and(|response| response["woken"] == true)
+    }
+
     fn abort_task(&self, owner_user_id: i64, task_id: &str) -> Result<Value, TaskExecutionFailure> {
         let owner_user_id = u64::try_from(owner_user_id)
             .ok()
@@ -1168,6 +1179,7 @@ mod tests {
         std::fs::write(&state, record.to_string()).unwrap();
         let peer = std::thread::spawn(move || {
             for (method, id, owner, params, result) in [
+                ("channel_outbox_wake", "", 7, json!({}), json!({"woken":true})),
                 ("guidance_answer", "remote-guidance", 7, json!({"response":" answer "}), json!({"resolved":true})),
                 ("stdin_response", "remote-input", 7, json!({"input":" line "}), json!({"resolved":true})),
                 ("stdin_response", "remote-eof", 7, json!({"input":null}), json!({"resolved":true})),
@@ -1205,6 +1217,7 @@ mod tests {
             .with_human_gates(gates).with_resident_control(state.clone());
         assert_eq!(execution.answer_guidance(7,"local-guidance","local").unwrap(), json!({"guidanceId":"local-guidance"}));
         assert_eq!(waiter.wait_timeout(std::time::Duration::ZERO).as_deref(), Some("local"));
+        assert!(execution.wake_channel_outbox(7));
         assert_eq!(execution.answer_guidance(7,"remote-guidance"," answer ").unwrap(), json!({"guidanceId":"remote-guidance"}));
         assert_eq!(execution.send_stdin(7,"remote-input",Some(" line ")).unwrap(), json!({"stdinId":"remote-input"}));
         assert!(execution.send_stdin(7,"remote-eof",None).is_ok());

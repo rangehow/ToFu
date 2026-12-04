@@ -607,6 +607,23 @@ impl SessionTransport for SqlSession {
         {
             return Ok(refusal("database_forbidden", "SQLite credential creation requires a bridge token"));
         }
+        let timer_kind = match operation {
+            "timer.active.count" | "timer.history" | "timer.list" | "timer.get" | "timer.poll.log" => {
+                Some("query")
+            }
+            "timer.cancel" => Some("command"),
+            "timer.update" if payload.get("delivery").is_some_and(Value::is_object) => Some("command"),
+            "timer.update" => {
+                return Ok(refusal("database_forbidden", "SQLite timer updates require owned delivery"));
+            }
+            _ => None,
+        };
+        if timer_kind.is_some()
+            && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
+        {
+            return Ok(refusal("database_forbidden", "Timer request escaped the configured owner"));
+        }
         let resource_storage = crate::contract::resource_fabric_records();
         let resource_kind = if matches!(operation, "record.get" | "record.list" | "record.put")
             && ["config", "native_manifest", "ssh_observation"].iter()
@@ -698,6 +715,8 @@ impl SessionTransport for SqlSession {
             Some(if operation == "record.put" { "command" } else { "query" })
         } else if research_index || desktop_read == Some(true) {
             Some("query")
+        } else if timer_kind.is_some() {
+            timer_kind
         } else if owned_credential_operation.is_some() {
             owned_credential_operation
         } else if role_admission || discovery_publication || discovery_review || cached_discovery || survey_map {

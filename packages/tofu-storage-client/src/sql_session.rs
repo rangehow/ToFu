@@ -257,6 +257,30 @@ fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+const MYDAY_GOAL_NAMESPACE: &str = "myday.goal.v1";
+
+fn myday_goal_record(owner: u64, operation: &str, payload: &Map<String, Value>) -> bool {
+    if payload.get("user_id").and_then(Value::as_u64) != Some(owner) {
+        return false;
+    }
+    let prefix = format!("{owner}:");
+    let goal_id = |key: &'_ str| {
+        key.strip_prefix(&prefix).and_then(|value| value.strip_prefix("g-"))
+            .is_some_and(|suffix| suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    };
+    if operation == "record.list" {
+        return payload.get("prefix").and_then(Value::as_str) == Some(prefix.as_str())
+            && ["after_key", "before_key"].into_iter().all(|cursor| {
+                payload.get(cursor).is_none_or(|value| value.as_str().is_some_and(|key| key.is_empty() || goal_id(key)))
+            });
+    }
+    let Some(key) = payload.get("key").and_then(Value::as_str).filter(|key| goal_id(key)) else { return false; };
+    operation == "record.get" || (operation == "record.put"
+        && payload.get("expected_version").and_then(Value::as_u64).is_some()
+        && payload.get("value").is_some_and(|value| value["owner"].as_u64() == Some(owner)
+            && value["id"].as_str() == key.strip_prefix(&prefix)))
+}
+
 fn read_frame(stream: &mut TcpStream) -> TransportResult<Value> {
     let mut length = [0u8; 4];
     loop {
@@ -339,7 +363,14 @@ impl SessionTransport for SqlSession {
             "task_results.checkpoint" if role_key("key") => Some("command"),
             _ => None,
         }).flatten();
-        let kind = if role_admission {
+        let myday_record = matches!(operation, "record.get" | "record.list" | "record.put")
+            && payload.get("namespace").and_then(Value::as_str) == Some(MYDAY_GOAL_NAMESPACE);
+        if myday_record && !myday_goal_record(self.owner, operation, payload) {
+            return Ok(refusal("database_forbidden", "My Day goal record escaped the configured owner"));
+        }
+        let kind = if myday_record {
+            Some(if operation == "record.put" { "command" } else { "query" })
+        } else if role_admission {
             Some("command")
         } else if self.turn_event_owner_scope && operation == "turn.attempt.create"
             && payload.get("operation").and_then(Value::as_str) == Some("regenerate")
@@ -410,7 +441,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && !manual_record)
+            || (operation == "record.put" && !manual_record && !myday_record)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -433,6 +464,7 @@ impl SessionTransport for SqlSession {
                     .is_some_and(|id| !id.is_empty()))
             || (manual_record && record_digest.is_none())
             || (operation == "record.get"
+                && !myday_record
                 && !manual_record
                 && !(role_record && role_operation.is_some())
                 && !owner_keyed_record(self.owner, payload))

@@ -91,7 +91,7 @@ fn verify_publication(root: PathBuf, connection: Value) {
                     {"index":1,"id":"publish-link","type":"function","function":{"name":"publish_response_file","arguments":"{\"path\":\"outside.txt\"}"}}
                 ]})
             } else {
-                json!({"content":"Published the verified document."})
+                json!({"content":"Published result.txt. The symlink was refused.\n[END_TURN: done]"})
             };
             let end = if round == 0 { "tool_calls" } else { "stop" };
             let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":end}],
@@ -147,6 +147,8 @@ fn verify_publication(root: PathBuf, connection: Value) {
         .unwrap_or_else(|error| panic!("{error}: {}", tool_result("publish-good")));
     assert_eq!(receipt["filename"], "result.txt", "{receipt}");
     assert_eq!(receipt["mime"], "text/plain");
+    use sha2::{Digest, Sha256};
+    assert_eq!(receipt["sha256"], format!("{:x}", Sha256::digest(CONTENT)));
     assert_eq!(receipt["artifact"]["source"], "response_file");
     assert_eq!(receipt["artifact"]["conv_id"], conversation);
     assert!(tool_result("publish-link").contains("unchanged regular workspace file"));
@@ -156,11 +158,20 @@ fn verify_publication(root: PathBuf, connection: Value) {
         if current["status"] == "completed" {
             break;
         }
+        let job = client
+            .query(
+                "worker_job.get",
+                json!({"task_id":current["taskId"]}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
         assert!(
             current["status"] != "failed"
+                && job["status"] != "failed"
                 && Instant::now() < deadline
                 && resident.child.try_wait().unwrap().is_none(),
-            "{current}: {}",
+            "{current}; worker job: {job}; {}",
             std::fs::read_to_string(&log_path).unwrap()
         );
         thread::sleep(Duration::from_millis(25));

@@ -2,7 +2,9 @@
 
 use super::subtitle_publication::sync_directory;
 use super::subtitle_revision::{probe, stage_subtitle_filter, verify_media};
-use super::{audio_cues, concat, gates, srt, storyboard, subtitle, template, timeline};
+use super::{
+    audio_cues, concat, gates, runtime_assets, srt, storyboard, subtitle, template, timeline,
+};
 use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io;
@@ -77,6 +79,7 @@ pub fn render_film(
         let id = scene["id"].as_str().expect("validated scene id");
         let dir = scene_root.join(id);
         fs::create_dir(&dir)?;
+        runtime_assets::stage_vendored_gsap(&dir)?;
         let seconds = scene["render_duration_s"]
             .as_f64()
             .ok_or_else(|| invalid("missing scene duration"))?;
@@ -99,6 +102,10 @@ pub fn render_film(
         } else {
             baseline
         };
+        let composition = runtime_assets::localise_gsap_html_rewrite(
+            &composition,
+            runtime_assets::GSAP_RELATIVE_PATH,
+        );
         write_file(&dir.join("index.html"), composition.as_bytes())?;
         let clip = dir.join(format!("{id}.mp4"));
         execute(

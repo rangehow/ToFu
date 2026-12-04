@@ -768,6 +768,7 @@ fn motion_creation_publishes_and_serves_an_owned_film() {
             path
         };
         let render = install("motion-render", r#"#!/bin/sh
+test -s assets/gsap-3.14.2.min.js || exit 1
 for out do :; done
 printf '%s' 'verified fixture film' > "$out"
 "#);

@@ -1391,6 +1391,24 @@ fn run_update(
     let Some((core, mut state)) = read_run(database, tx, id, tx.owner_user_id(), label)? else {
         return bounded_response(&json!({"changed":false}));
     };
+    if let Some(entry) = p.get("native_text_role_entry") {
+        if status != "running"
+            || p.contains_key("final")
+            || p.contains_key("error")
+            || p.contains_key("native_text_role_finish")
+        {
+            return Err(invalid_input("invalid orchestration role entry transition"));
+        }
+        return text_role::enter(database, tx, &core, state, entry, request.now_ms);
+    }
+    if let Some(finish) = p.get("native_text_role_finish") {
+        return text_role::finish(database, tx, &core, state, request, status, finish);
+    }
+    if text_role::has_resident_role(database, tx, &core, false)? {
+        return Err(invalid_input(
+            "orchestration role lifecycle requires the role authority",
+        ));
+    }
     if is_terminal(&state.status) && state.status != status {
         return bounded_response(&json!({"changed":false}));
     }
@@ -1531,7 +1549,7 @@ fn retire_owner(
         };
         if !is_terminal(&s.status)
             && !durable_human_wait(database, tx, &c, &s)?
-            && !text_role::has_resident_work(database, tx, &c)?
+            && !text_role::has_resident_role(database, tx, &c, true)?
         {
             targets.push((c, s));
             if targets.len() > MAX_ORCHESTRATION_MAINTENANCE_ROWS {
@@ -1589,7 +1607,7 @@ fn retire_all(
             return Err(invalid_data("active run index points to terminal state"));
         }
         if durable_human_wait(database, tx, &c, &s)?
-            || text_role::has_resident_work(database, tx, &c)?
+            || text_role::has_resident_role(database, tx, &c, true)?
         {
             continue;
         }
@@ -1716,6 +1734,11 @@ fn event_write(
             "orchestration run does not exist",
         ));
     };
+    if text_role::has_resident_role(database, tx, &core, false)? {
+        return Err(invalid_input(
+            "orchestration role replay requires the role authority",
+        ));
+    }
     let old = state.status.clone();
     let inserted = append_event(
         database,

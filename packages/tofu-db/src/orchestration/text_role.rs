@@ -23,10 +23,11 @@ pub(crate) fn run_id(task_id: &str) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-pub(super) fn has_resident_work(
+pub(super) fn has_resident_role(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
     run: &super::RunCore,
+    require_open_job: bool,
 ) -> io::Result<bool> {
     if !run.tenant_label.is_empty() {
         return Ok(false);
@@ -39,12 +40,12 @@ pub(super) fn has_resident_work(
     if job["taskKind"] != TASK_KIND
         || job["payload"]["contract"] != CONTRACT
         || job["payload"]["runId"] != run.id
-        || !matches!(job["status"].as_str(), Some("queued" | "running"))
+        || (require_open_job && !matches!(job["status"].as_str(), Some("queued" | "running")))
     {
         return Ok(false);
     }
     let binding = task_result::orchestration_role_metadata(database, tx, &task_id, run.owner)?;
-    Ok(binding.is_some_and(|metadata| {
+    Ok(binding.is_some_and(|(_, metadata)| {
         metadata["orchestrationTextRole"]["runId"] == run.id
             && metadata["orchestrationTextRole"]["nodeId"] == job["payload"]["nodeId"]
     }))
@@ -212,6 +213,182 @@ pub(super) fn stage(
         "created":true,"native_text_role":true,"runId":run_id,"taskId":task_id,
         "checkpointVersion":receipt["version"],
     }))
+}
+
+/// Persist the one model invocation's entry before the worker may use its
+/// provider. A replacement worker can observe the entry and settle it without
+/// submitting a second request.
+pub(super) fn enter(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    run: &super::RunCore,
+    mut state: super::RunState,
+    entry: &Value,
+    now_ms: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    use super::{append_event, bounded_response, write_run_state};
+
+    let entry = entry
+        .as_object()
+        .filter(|entry| entry.len() == 3)
+        .ok_or_else(|| invalid_input("invalid orchestration role entry"))?;
+    let task_id = text(entry, "task_id", 256)?;
+    if run_id(task_id) != Some(run.id.as_str()) || !run.tenant_label.is_empty() {
+        return Err(invalid_input(
+            "orchestration role entry belongs to another run",
+        ));
+    }
+    let claim = worker_job::PublicationClaim::parse(entry.get("worker_claim"))?;
+    let metadata = worker_job::require_orchestration_role_claim(
+        database,
+        tx,
+        task_id,
+        claim.as_ref(),
+        worker_job::RolePublication::Progress,
+    )?;
+    let events = entry
+        .get("events")
+        .and_then(Value::as_array)
+        .filter(|events| {
+            events
+                .iter()
+                .map(|event| event["type"].as_str())
+                .eq([Some("flow_start"), Some("step_start")])
+        })
+        .ok_or_else(|| invalid_input("orchestration role entry requires its graph events"))?;
+    if events[1]["node_id"] != metadata["orchestrationTextRole"]["nodeId"] {
+        return Err(invalid_input("orchestration role entry node differs"));
+    }
+
+    if state.status != "pending" {
+        return bounded_response(&json!({
+            "entered":false,"runId":run.id,"taskId":task_id,"status":state.status,
+        }));
+    }
+    for event in events {
+        let sequence = state.next_event_sequence;
+        append_event(
+            database,
+            tx,
+            run,
+            &mut state,
+            sequence,
+            event.clone(),
+            now_ms,
+        )?;
+    }
+    state.status = "running".into();
+    state.updated_at = now_ms;
+    write_run_state(database, tx, run, "pending", &state, now_ms)?;
+    bounded_response(&json!({
+        "entered":true,"runId":run.id,"taskId":task_id,"status":state.status,
+    }))
+}
+
+/// Publish the Flow outcome only from this role's committed terminal checkpoint.
+pub(super) fn finish(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    run: &super::RunCore,
+    mut state: super::RunState,
+    request: &super::Request,
+    status: &str,
+    finish: &Value,
+) -> io::Result<Option<Vec<u8>>> {
+    use super::{append_event, bounded_response, is_terminal, write_run_state};
+
+    let finish = finish
+        .as_object()
+        .filter(|finish| finish.len() == 4)
+        .ok_or_else(|| invalid_input("invalid orchestration role settlement"))?;
+    let task_id = text(finish, "task_id", 256)?;
+    if run_id(task_id) != Some(run.id.as_str())
+        || !run.tenant_label.is_empty()
+        || !is_terminal(status)
+    {
+        return Err(invalid_input(
+            "orchestration role settlement belongs to another run",
+        ));
+    }
+    let claim = worker_job::PublicationClaim::parse(finish.get("worker_claim"))?;
+    let metadata = worker_job::require_orchestration_role_claim(
+        database,
+        tx,
+        task_id,
+        claim.as_ref(),
+        worker_job::RolePublication::SavedTerminal,
+    )?;
+    let checkpoint = task_result::replay_get(database, tx, task_id, run.owner, true, true)?
+        .ok_or_else(|| invalid_input("orchestration role settlement requires a checkpoint"))?;
+    let checkpoint: Value = serde_json::from_slice(&checkpoint)?;
+    if checkpoint["status"] != status
+        || checkpoint["version"].as_u64().is_none()
+        || checkpoint.get("version") != finish.get("checkpoint_version")
+    {
+        return Err(invalid_input(
+            "orchestration role terminal checkpoint changed",
+        ));
+    }
+    let events = finish
+        .get("events")
+        .and_then(Value::as_array)
+        .filter(|events| {
+            events
+                .iter()
+                .map(|event| event["type"].as_str())
+                .eq([Some("step_complete"), Some("flow_complete")])
+        })
+        .ok_or_else(|| invalid_input("orchestration role settlement requires its graph events"))?;
+    if events[0]["node_id"] != metadata["orchestrationTextRole"]["nodeId"]
+        || events[0]["output"] != checkpoint["content"]
+        || events[1]["lifecycle_status"] != status
+        || events[1]["ok"] != (status == "done")
+    {
+        return Err(invalid_input(
+            "orchestration role settlement differs from its checkpoint",
+        ));
+    }
+    if is_terminal(&state.status) {
+        if state.status != status {
+            return Err(invalid_input(
+                "orchestration role already settled differently",
+            ));
+        }
+        return bounded_response(
+            &json!({"settled":true,"changed":false,"runId":run.id,"status":status}),
+        );
+    }
+    if status == "done" && state.status != "running" {
+        return Err(invalid_input(
+            "successful orchestration role requires a committed entry",
+        ));
+    }
+    let final_text = request
+        .payload
+        .get("final")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            invalid_input("orchestration role settlement requires a final projection")
+        })?;
+    for event in events {
+        let sequence = state.next_event_sequence;
+        append_event(
+            database,
+            tx,
+            run,
+            &mut state,
+            sequence,
+            event.clone(),
+            request.now_ms,
+        )?;
+    }
+    let old = std::mem::replace(&mut state.status, status.to_owned());
+    state.final_text = final_text.to_owned();
+    state.error = checkpoint["error"].clone();
+    state.updated_at = request.now_ms;
+    state.finished_at = request.now_ms;
+    write_run_state(database, tx, run, &old, &state, request.now_ms)?;
+    bounded_response(&json!({"settled":true,"changed":true,"runId":run.id,"status":status}))
 }
 
 #[cfg(test)]

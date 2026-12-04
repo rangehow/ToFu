@@ -1197,13 +1197,20 @@ pub(crate) fn require_conversation_publication_claim(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RolePublication {
+    Progress,
+    TerminalCheckpoint,
+    SavedTerminal,
+}
+
 /// Bind role publication to the current worker epoch, before any result or event changes.
 pub(crate) fn require_orchestration_role_claim(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
     task_id: &str,
     proof: Option<&PublicationClaim>,
-    terminal: bool,
+    publication: RolePublication,
 ) -> io::Result<Value> {
     use crate::orchestration::text_role;
     use crate::semantic_executor::conflict_fence;
@@ -1225,14 +1232,19 @@ pub(crate) fn require_orchestration_role_claim(
             proof.fencing_token,
             database.worker_lease_now_ms()?,
         )
-        || (!terminal && job.cancel_requested_at_ms > 0)
+        || (publication == RolePublication::Progress && job.cancel_requested_at_ms > 0)
     {
         return Err(refused());
     }
-    let metadata =
+    let (status, metadata) =
         crate::task_result::orchestration_role_metadata(database, tx, task_id, job.user_id)?
             .ok_or_else(refused)?;
-    if metadata["orchestrationTextRole"]["runId"] != run_id
+    let compatible_status = match publication {
+        RolePublication::Progress | RolePublication::TerminalCheckpoint => status == "running",
+        RolePublication::SavedTerminal => matches!(status.as_str(), "done" | "error" | "aborted"),
+    };
+    if !compatible_status
+        || metadata["orchestrationTextRole"]["runId"] != run_id
         || metadata["orchestrationTextRole"]["nodeId"] != job.payload["nodeId"]
     {
         return Err(refused());

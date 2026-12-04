@@ -175,15 +175,64 @@ fn authenticates_a_real_sidecar_and_reuses_typed_owner_commands() {
     assert!(statuses[0].as_ref().unwrap().is_object());
     assert!(statuses[1].as_ref().unwrap().is_null());
 
-    let unscoped = owner
-        .command(
-            "worker_job.claim_next",
-            json!({"worker_id":"test"}).as_object(),
-            None,
-            None,
+    assert_eq!(health["ownerScopedWorkerClaims"], 1);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let enqueue = |client, task, priority| {
+        command(
+            client,
+            "worker_job.enqueue",
+            task,
+            json!({
+                "task_id":task,"task_kind":"sql-scope-proof","idempotency_key":task,"payload":{},
+                "now_ms":now,"available_at_ms":now,"priority":priority,
+            }),
         )
-        .unwrap_err();
-    assert_eq!(unscoped.code, "database_unsupported");
+    };
+    enqueue(&other, "earlier-foreign", 0);
+    enqueue(&owner, "first-owned", 1);
+    enqueue(&owner, "second-owned", 2);
+    let claim = json!({
+        "worker_id":"owner-sql-worker","task_kinds":["sql-scope-proof"],"now_ms":now,"lease_ms":60_000,
+    });
+    let acquired = command(
+        &owner,
+        "worker_job.claim_next",
+        "owner-claim",
+        claim.clone(),
+    );
+    assert_eq!(acquired["taskId"], "first-owned");
+    assert_eq!(
+        command(
+            &owner,
+            "worker_job.claim_next",
+            "owner-claim",
+            claim.clone()
+        ),
+        acquired
+    );
+    assert_eq!(
+        query(&owner, "worker_job.get", json!({"task_id":"second-owned"}))["status"],
+        "queued"
+    );
+    let foreign_proof = json!({
+        "task_id":"first-owned","worker_id":"owner-sql-worker","fencing_token":acquired["fencingToken"],
+        "now_ms":now,
+    });
+    assert_eq!(
+        query(&other, "worker_job.claim_state", foreign_proof.clone())["ok"],
+        false
+    );
+    assert_eq!(
+        query(&owner, "worker_job.claim_state", foreign_proof)["ok"],
+        true
+    );
+    assert_eq!(
+        command(&other, "worker_job.claim_next", "owner-claim", claim)["taskId"],
+        "earlier-foreign"
+    );
     let wrong_key = owner.query("record.get", json!({
         "namespace":"project.coordination.binding.v1","key":format!("12:{}", "a".repeat(64)),
     }).as_object(), None, None).unwrap_err();

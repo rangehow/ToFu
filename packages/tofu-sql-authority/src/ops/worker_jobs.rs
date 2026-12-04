@@ -86,6 +86,20 @@ fn job_owner(payload: &Payload) -> OpResult<i64> {
     integer(payload, "user_id", None, Some(1), None)
 }
 
+fn optional_job_owner(payload: &Payload) -> OpResult<Option<i64>> {
+    payload.get("user_id").map(|_| job_owner(payload)).transpose()
+}
+
+/// Add an owner predicate in the same order as its bound parameter.
+fn owner_clause(owner: Option<i64>, parameters: &mut Vec<SqlValue>) -> &'static str {
+    if let Some(owner) = owner {
+        parameters.push(SqlValue::Integer(owner));
+        " AND user_id=? "
+    } else {
+        ""
+    }
+}
+
 fn wall_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
@@ -169,11 +183,17 @@ fn job_row(session: &Session<'_>, task_id: &str) -> OpResult<Option<Row>> {
     )
 }
 
-fn job_row_for_update(session: &Session<'_>, task_id: &str) -> OpResult<Option<Row>> {
-    session.fetch_one_for_update(
-        &format!("SELECT {WORKER_JOB_COLUMNS} FROM storage_worker_jobs WHERE task_id = ?"),
-        &params![task_id],
-    )
+fn scoped_job_row(
+    session: &Session<'_>, task_id: &str, owner: Option<i64>, lock: bool,
+) -> OpResult<Option<Row>> {
+    let mut parameters = vec![SqlValue::from(task_id)];
+    let owner = owner_clause(owner, &mut parameters);
+    let sql = format!("SELECT {WORKER_JOB_COLUMNS} FROM storage_worker_jobs WHERE task_id=?{owner}");
+    if lock {
+        session.fetch_one_for_update(&sql, &parameters)
+    } else {
+        session.fetch_one(&sql, &parameters)
+    }
 }
 
 fn existing_document(row: Option<Row>, missing: &str) -> OpResult<Value> {
@@ -349,22 +369,24 @@ fn current_lease_candidate(
     epoch: &str,
     now_ms: i64,
     lock: bool,
+    owner: Option<i64>,
 ) -> OpResult<(Option<Row>, Option<i64>)> {
     let mut after: Option<Vec<SqlValue>> = None;
     let mut recheck: Option<i64> = None;
     loop {
+        let mut parameters = vec![SqlValue::from(kind), SqlValue::from(epoch)];
+        let owner = owner_clause(owner, &mut parameters);
         let sql = format!(
             "SELECT task_id, claim_owner, lease_authority_epoch, lease_deadline_ms, \
              heartbeat_at_ms, priority, created_at_ms, fencing_token FROM storage_worker_jobs \
              WHERE status='running' AND task_kind=? AND lease_authority_epoch=? \
-             {}ORDER BY lease_deadline_ms, priority, created_at_ms, task_id LIMIT 1",
+             {owner} {}ORDER BY lease_deadline_ms, priority, created_at_ms, task_id LIMIT 1",
             if after.is_some() {
                 "AND (lease_deadline_ms, priority, created_at_ms, task_id) > (?, ?, ?, ?) "
             } else {
                 ""
             }
         );
-        let mut parameters = vec![SqlValue::from(kind), SqlValue::from(epoch)];
         if let Some(after) = &after {
             parameters.extend(after.iter().cloned());
         }
@@ -414,25 +436,28 @@ fn claim_candidate(
     utc_now_ms: i64,
     epoch: &str,
     kinds: &[String],
+    owner: Option<i64>,
 ) -> OpResult<Option<Row>> {
     let mut expired = Vec::new();
     for kind in kinds {
         for relation in ["<", ">"] {
+            let mut parameters = params![kind, epoch].to_vec();
+            let owner = owner_clause(owner, &mut parameters);
             let row = session.fetch_one_for_update_skip_locked(
                 &format!(
                     "SELECT {WORKER_JOB_COLUMNS} FROM storage_worker_jobs \
                      WHERE status='running' AND task_kind=? \
-                     AND lease_authority_epoch {relation} ? \
+                     AND lease_authority_epoch {relation} ? {owner} \
                      ORDER BY lease_authority_epoch, lease_deadline_ms, priority, \
                      created_at_ms, task_id LIMIT 1"
                 ),
-                &params![kind, epoch],
+                &parameters,
             )?;
             if let Some(row) = row {
                 expired.push(row);
             }
         }
-        let (row, _) = current_lease_candidate(session, kind, epoch, now_ms, true)?;
+        let (row, _) = current_lease_candidate(session, kind, epoch, now_ms, true, owner)?;
         if let Some(row) = row {
             if col_int(&row, "lease_deadline_ms")? <= now_ms {
                 expired.push(row);
@@ -441,11 +466,12 @@ fn claim_candidate(
     }
     let mut parameters = vec![SqlValue::Integer(utc_now_ms)];
     parameters.extend(kinds.iter().map(SqlValue::from));
+    let owner = owner_clause(owner, &mut parameters);
     let queued = session.fetch_one_for_update_skip_locked(
         &format!(
             "SELECT {WORKER_JOB_COLUMNS} FROM storage_worker_jobs \
              WHERE status IN ('queued', 'suspended') AND available_at_ms <= ? \
-             AND task_kind IN ({}) \
+             AND task_kind IN ({}) {owner} \
              ORDER BY priority, available_at_ms, created_at_ms, task_id LIMIT 1",
             placeholders(kinds.len())
         ),
@@ -490,7 +516,8 @@ fn worker_job_claim_next(session: &Session<'_>, payload: &Payload) -> OpResult<V
     let lease_ms = integer(payload, "lease_ms", Some(60_000), Some(10_000), Some(WORKER_LEASE_MAX_MS))?;
     let kinds = claim_kinds(payload)?;
     let authority = lease_authority(session)?;
-    let row = claim_candidate(session, authority.lease_now_ms, authority.utc_now_ms, &authority.epoch, &kinds)?;
+    let owner = optional_job_owner(payload)?;
+    let row = claim_candidate(session, authority.lease_now_ms, authority.utc_now_ms, &authority.epoch, &kinds, owner)?;
     let Some(row) = row else { return Ok(Value::Null) };
     // Candidate acquisition may block behind another transaction. Read
     // authority again after the row is owned, so the new lease starts here.
@@ -516,24 +543,27 @@ fn worker_job_claim_next(session: &Session<'_>, payload: &Payload) -> OpResult<V
 
 /// Read-only answer to: when can `worker_job.claim_next` claim these kinds?
 fn worker_job_claim_horizon(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let owner = optional_job_owner(payload)?;
     let kinds = claim_kinds(payload)?;
     let authority = lease_authority(session)?;
     let (epoch, now_ms, utc_now_ms) = (authority.epoch.as_str(), authority.lease_now_ms, authority.utc_now_ms);
     let mut delays: Vec<i64> = Vec::new();
     for kind in &kinds {
         for relation in ["<", ">"] {
+            let mut parameters = params![kind, epoch].to_vec();
+            let owner = owner_clause(owner, &mut parameters);
             let row = session.fetch_one(
                 &format!(
                     "SELECT task_id FROM storage_worker_jobs WHERE status='running' \
-                     AND task_kind=? AND lease_authority_epoch {relation} ? LIMIT 1"
+                     AND task_kind=? AND lease_authority_epoch {relation} ? {owner} LIMIT 1"
                 ),
-                &params![kind, epoch],
+                &parameters,
             )?;
             if row.is_some() {
                 return Ok(json!({"claimableInMs": 0}));
             }
         }
-        let (lease, recheck) = current_lease_candidate(session, kind, epoch, now_ms, false)?;
+        let (lease, recheck) = current_lease_candidate(session, kind, epoch, now_ms, false, owner)?;
         if let Some(recheck) = recheck {
             delays.push(recheck);
         }
@@ -544,10 +574,11 @@ fn worker_job_claim_horizon(session: &Session<'_>, payload: &Payload) -> OpResul
     for status in ["queued", "suspended"] {
         let mut parameters = vec![SqlValue::from(status)];
         parameters.extend(kinds.iter().map(SqlValue::from));
+        let owner = owner_clause(owner, &mut parameters);
         let queued = session.fetch_one(
             &format!(
                 "SELECT available_at_ms FROM storage_worker_jobs WHERE status=? \
-                 AND task_kind IN ({}) \
+                 AND task_kind IN ({}) {owner} \
                  ORDER BY available_at_ms LIMIT 1",
                 placeholders(kinds.len())
             ),
@@ -574,7 +605,7 @@ const DEFER_FIELDS: &[&str] = &[
 /// lost-ACK replay performs no write.
 fn worker_job_defer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let fields: BTreeSet<&str> =
-        payload.keys().map(String::as_str).filter(|key| *key != "observed_wake_sequence").collect();
+        payload.keys().map(String::as_str).filter(|key| !matches!(*key, "observed_wake_sequence" | "user_id")).collect();
     if fields != DEFER_FIELDS.iter().copied().collect::<BTreeSet<&str>>() {
         return fail("database_protocol_error", "Invalid worker defer fields");
     }
@@ -588,7 +619,7 @@ fn worker_job_defer(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         return fail("database_protocol_error", "Worker defer exceeds its scheduling bound");
     }
     session.lock_key("worker_job", &task_id);
-    let Some(row) = job_row_for_update(session, &task_id)? else {
+    let Some(row) = scoped_job_row(session, &task_id, optional_job_owner(payload)?, true)? else {
         return Ok(json!({"ok": false, "error": "stale_fence"}));
     };
     let observed_cancel = integer(payload, "observed_cancel_sequence", None, Some(0), None)?;
@@ -650,7 +681,7 @@ fn worker_job_heartbeat(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     let lease_ms = integer(payload, "lease_ms", Some(60_000), Some(10_000), Some(WORKER_LEASE_MAX_MS))?;
     let replay_cursor = integer(payload, "replay_cursor", Some(0), Some(0), None)?;
     session.lock_key("worker_job", &task_id);
-    let row = job_row_for_update(session, &task_id)?;
+    let row = scoped_job_row(session, &task_id, optional_job_owner(payload)?, true)?;
     let authority = lease_authority(session)?;
     let authority_now = authority.lease_now_ms;
     if !live_claim(row.as_ref(), &worker_id, fence, &authority.epoch, authority_now)? {
@@ -694,7 +725,7 @@ fn worker_job_claim_state(session: &Session<'_>, payload: &Payload) -> OpResult<
     let worker_id = required_text(payload, "worker_id", 256)?;
     let fence = integer(payload, "fencing_token", None, Some(1), None)?;
     job_now(payload)?;
-    let row = job_row(session, &task_id)?;
+    let row = scoped_job_row(session, &task_id, optional_job_owner(payload)?, false)?;
     let authority = lease_authority(session)?;
     if !live_claim(row.as_ref(), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
         return Ok(json!({"ok": false, "error": "stale_fence"}));
@@ -784,7 +815,7 @@ fn worker_job_complete(session: &Session<'_>, payload: &Payload) -> OpResult<Val
         return fail("storage_payload_too_large", format!("Worker job error exceeds {MAX_ERROR_BYTES} bytes"));
     }
     session.lock_key("worker_job", &task_id);
-    let row = job_row_for_update(session, &task_id)?;
+    let row = scoped_job_row(session, &task_id, optional_job_owner(payload)?, true)?;
     let authority = lease_authority(session)?;
     if !live_claim(row.as_ref(), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
         return Ok(json!({"ok": false, "error": "stale_fence_or_cancelled"}));

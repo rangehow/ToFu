@@ -8,18 +8,23 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest:
+          - Cargo.toml
+          - packages/tofu-server/Cargo.toml
+          - packages/tofu-execution-host/Cargo.toml
+          - packages/tofu-front-rs/host/Cargo.toml
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - name: Format
+        if: matrix.manifest == 'Cargo.toml'
         run: cargo fmt --all -- --check
-      - name: Workspace tests
-        run: cargo test --workspace --locked --offline
-      - name: Server composition tests
-        run: cargo test --locked --offline --manifest-path packages/tofu-server/Cargo.toml
-      - name: Resident execution host tests
-        run: cargo test --locked --offline --manifest-path packages/tofu-execution-host/Cargo.toml
-      - name: Front host tests
-        run: cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.toml
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked --manifest-path "${{ matrix.manifest }}"
+      - name: Run tests offline
+        run: cargo test --workspace --locked --offline --manifest-path "${{ matrix.manifest }}"

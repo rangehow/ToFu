@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -517,24 +517,59 @@ fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option
     })))
 }
 
-/// Wait for `tofu-db serve`'s readiness line in its dedicated log.
-fn await_storage_ready(log: &Path, deadline: Deadline) -> Result<Value, ServiceError> {
+struct StorageReady {
+    port: u16,
+    native_fastpath: Value,
+}
+
+impl StorageReady {
+    fn from_record(record: &Value) -> Result<Self, ServiceError> {
+        if record.get("protocol").and_then(Value::as_u64) != Some(2)
+            || record.get("backend").and_then(Value::as_str) != Some("tofudb")
+        {
+            return Err(ServiceError::Failed(
+                "storage.ready has an incompatible protocol or backend".into(),
+            ));
+        }
+        let port = record["port"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|&port| port != 0)
+            .ok_or_else(|| ServiceError::Failed("storage.ready has no valid port".into()))?;
+        Ok(Self {
+            port,
+            native_fastpath: record["nativeFastpath"].clone(),
+        })
+    }
+}
+
+/// Wait for the same structured readiness record during probe and live startup.
+fn await_storage_ready(
+    log: &Path,
+    timeout: f64,
+    mut try_exit: impl FnMut() -> Result<Option<String>, ServiceError>,
+) -> Result<StorageReady, ServiceError> {
+    let deadline = Deadline::after(timeout);
     loop {
+        if let Some(status) = try_exit()? {
+            return Err(ServiceError::Failed(format!(
+                "native storage service exited before readiness ({status}); see {}",
+                log.display()
+            )));
+        }
         if let Ok(text) = std::fs::read_to_string(log) {
-            if let Some(line) = text
+            if let Some(record) = text
                 .lines()
                 .rev()
-                .find(|line| line.contains("\"type\":\"storage.ready\""))
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|record| record.get("type").and_then(Value::as_str) == Some("storage.ready"))
             {
-                if let Ok(ready) = serde_json::from_str::<Value>(line) {
-                    return Ok(ready);
-                }
+                return StorageReady::from_record(&record);
             }
         }
         if deadline.expired() {
             return Err(ServiceError::Failed(format!(
-                "native storage service did not publish storage.ready within {:.0}s; see {}",
-                NATIVE_SERVICE_PREPARATION_SECONDS,
+                "native storage service did not publish storage.ready within {timeout:.0}s; see {}",
                 log.display()
             )));
         }
@@ -546,16 +581,11 @@ fn await_storage_ready(log: &Path, deadline: Deadline) -> Result<Value, ServiceE
 fn storage_connection_document(
     project: &Path,
     plan: &Value,
-    ready: &Value,
+    ready: &StorageReady,
     token: &str,
     pid: i64,
     service_id: &str,
 ) -> Result<Value, ServiceError> {
-    let port = ready
-        .get("port")
-        .and_then(Value::as_u64)
-        .filter(|port| (1..=65535).contains(port))
-        .ok_or_else(|| ServiceError::Failed("storage.ready has no valid port".into()))?;
     let process_start = procfs::start_ticks(pid).ok_or_else(|| {
         ServiceError::Failed("native storage process identity is unreadable".into())
     })?;
@@ -565,7 +595,7 @@ fn storage_connection_document(
         "protocol": 2,
         "backend": "tofudb",
         "host": "127.0.0.1",
-        "port": port,
+        "port": ready.port,
         "token": token,
         "ownerId": plan.get("ownerId").and_then(Value::as_u64).unwrap_or(1),
         "tenantId": plan.get("tenantId").cloned().unwrap_or(Value::Null),
@@ -576,7 +606,7 @@ fn storage_connection_document(
         "binarySha256": field("binarySha256"),
         "serviceId": service_id,
         "searchProjectionDirectory": field("searchProjectionDirectory"),
-        "nativeFastpath": ready.get("nativeFastpath").cloned().unwrap_or(Value::Null),
+        "nativeFastpath": ready.native_fastpath,
     }))
 }
 
@@ -1357,56 +1387,52 @@ impl ResidentService {
                     }
                 };
                 *self.process.lock().unwrap() = Some(ManagedChild::Pid(raw_pid));
-                let ready = match await_storage_ready(
-                    &log,
-                    Deadline::after(NATIVE_SERVICE_PREPARATION_SECONDS),
-                ) {
-                    Ok(ready) => ready,
-                    Err(error) => {
+                let publish_ready = || {
+                    let ready =
+                        await_storage_ready(&log, NATIVE_SERVICE_PREPARATION_SECONDS, || {
+                            Ok(self.try_reap_status())
+                        })?;
+                    let document = storage_connection_document(
+                        &self.project,
+                        plan,
+                        &ready,
+                        &token,
+                        raw_pid as i64,
+                        &service_id,
+                    )?;
+                    write_private_atomic(&self.connection_path(), &document).map_err(|error| {
+                        ServiceError::Failed(format!(
+                            "{} connection document could not be published: {error}",
+                            self.service_name()
+                        ))
+                    })?;
+                    let mut record = self.record();
+                    record.insert("state".into(), json!("ready"));
+                    record.insert(
+                        "connectionFile".into(),
+                        json!(self.connection_path().to_string_lossy()),
+                    );
+                    record.insert("port".into(), json!(ready.port));
+                    write_private_atomic(&self.state_path, &Value::Object(record)).map_err(
+                        |error| {
+                            ServiceError::Failed(format!(
+                                "{} ready record could not be published: {error}",
+                                self.service_name()
+                            ))
+                        },
+                    )
+                };
+                if let Err(error) = publish_ready() {
+                    if let Some(mut child) = self.process.lock().unwrap().take() {
                         unsafe {
                             libc::kill(raw_pid, libc::SIGKILL);
                         }
-                        self.reap_process();
-                        let _ = std::fs::remove_file(self.connection_path());
-                        return Err(error);
+                        child.wait_blocking();
                     }
-                };
-                let document = storage_connection_document(
-                    &self.project,
-                    plan,
-                    &ready,
-                    &token,
-                    raw_pid as i64,
-                    &service_id,
-                )?;
-                write_private_atomic(&self.connection_path(), &document).map_err(|error| {
-                    unsafe {
-                        libc::kill(raw_pid, libc::SIGKILL);
-                    }
-                    self.reap_process();
-                    ServiceError::Failed(format!(
-                        "{} connection document could not be published: {error}",
-                        self.service_name()
-                    ))
-                })?;
-                let mut record = self.record();
-                record.insert("state".into(), json!("ready"));
-                record.insert(
-                    "connectionFile".into(),
-                    json!(self.connection_path().to_string_lossy()),
-                );
-                record.insert(
-                    "port".into(),
-                    ready.get("port").cloned().unwrap_or(Value::Null),
-                );
-                write_private_atomic(&self.state_path, &Value::Object(record)).map_err(
-                    |error| {
-                        ServiceError::Failed(format!(
-                            "{} ready record could not be published: {error}",
-                            self.service_name()
-                        ))
-                    },
-                )?;
+                    let _ = std::fs::remove_file(self.connection_path());
+                    let _ = std::fs::remove_file(&self.state_path);
+                    return Err(error);
+                }
                 published = true;
                 return Ok(self.result_path());
             }
@@ -1909,10 +1935,13 @@ impl ResidentService {
         let root = std::env::temp_dir().join(format!(
             "tofu-engine-probe-{}-{}",
             std::process::id(),
-            (crate::timing::now() * 1e6) as u64
+            new_service_id()
         ));
         let authority = root.join("authority");
-        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|error| error.to_string())?;
         let result = (|| {
             let init = std::process::Command::new(binary)
                 .args(["init", "--data-dir", authority.to_string_lossy().as_ref()])
@@ -1955,47 +1984,22 @@ impl ResidentService {
                 .stderr(Stdio::from(log))
                 .spawn()
                 .map_err(|error| format!("candidate engine did not start: {error}"))?;
-            let deadline = Deadline::after(NATIVE_GENERATION_PROBE_SECONDS);
-            let mut readiness = None;
-            while !deadline.expired() {
-                if let Some(line) = std::fs::read_to_string(&log_path).ok().and_then(|text| {
-                    text.lines()
-                        .rev()
-                        .find(|line| line.contains("\"type\":\"storage.ready\""))
-                        .map(str::to_owned)
-                }) {
-                    readiness = Some(line);
-                    break;
-                }
-                if let Ok(Some(status)) = child.try_wait() {
-                    return Err(format!(
-                        "candidate engine exited before readiness ({status}); {}",
-                        std::fs::read_to_string(&log_path)
-                            .unwrap_or_default()
-                            .lines()
-                            .last()
-                            .unwrap_or("")
-                    ));
-                }
-                sleep(0.05);
-            }
-            unsafe {
-                libc::kill(child.id() as i32, libc::SIGTERM);
-            }
-            let _ = child.wait();
-            let line = readiness.ok_or_else(|| {
-                format!(
-                    "candidate engine did not publish storage.ready within {NATIVE_GENERATION_PROBE_SECONDS:.0}s"
-                )
-            })?;
-            let ready: Value = serde_json::from_str(&line)
-                .map_err(|error| format!("candidate readiness is not JSON: {error}"))?;
-            if ready.get("protocol").and_then(Value::as_u64) != Some(2)
-                || ready.get("backend").and_then(Value::as_str) != Some("tofudb")
-            {
-                return Err("candidate engine answered with a different storage protocol".into());
-            }
-            Ok(())
+            let readiness = await_storage_ready(&log_path, NATIVE_GENERATION_PROBE_SECONDS, || {
+                child
+                    .try_wait()
+                    .map(|status| status.map(|status| status.to_string()))
+                    .map_err(|error| {
+                        ServiceError::Failed(format!("candidate engine wait failed: {error}"))
+                    })
+            })
+            .map_err(|error| error.to_string());
+            // The probe owns only disposable data. Reap even a candidate that
+            // ignores graceful shutdown before removing its temporary authority.
+            let _ = child.kill();
+            let reaped = child
+                .wait()
+                .map_err(|error| format!("candidate engine could not be reaped: {error}"));
+            readiness.and(reaped).map(|_| ())
         })();
         let _ = std::fs::remove_dir_all(&root);
         result
@@ -2375,7 +2379,10 @@ else:
             "ownerId": 1,
             "tenantId": null,
         });
-        let ready = json!({"port": 41234, "nativeFastpath": null});
+        let ready = StorageReady::from_record(&json!({
+            "protocol": 2, "backend": "tofudb", "port": 41234,
+        }))
+        .unwrap();
         let pid = std::process::id() as i64;
         let document = storage_connection_document(
             &project,
@@ -2408,8 +2415,9 @@ else:
             &engine,
             concat!(
                 "#!/bin/sh\nif [ \"$1\" = init ]; then exit 0; fi\n",
-                "echo '{\"type\":\"storage.ready\",\"protocol\":2,\"backend\":\"tofudb\",\"port\":12345}'\n",
-                "sleep 30\n"
+                "echo '{ \"type\": \"storage.ready\", \"protocol\": 2, \"backend\": \"tofudb\", \"port\": 12345 }'\n",
+                "echo '{\"nested\":{\"type\":\"storage.ready\"}}'\n",
+                "exec /bin/cat >/dev/null\n"
             ),
         );
         let service = ResidentService::new(Kind::Storage, &project, "python3");
@@ -2423,4 +2431,36 @@ else:
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn probe_and_managed_start_reject_a_ready_record_without_a_listening_port() {
+        let root = temp_dir("engine-probe-invalid-port");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = root.join("tofu-db");
+        write_executable(
+            &engine,
+            concat!(
+                "#!/bin/sh\nif [ \"$1\" = init ]; then exit 0; fi\n",
+                "echo '{\"type\":\"storage.ready\",\"protocol\":2,\"backend\":\"tofudb\",\"port\":0}'\n",
+                "exec /bin/cat >/dev/null\n"
+            ),
+        );
+        let service = ResidentService::new(Kind::Storage, &project, "python3");
+        let plan = json!({
+            "implementation": "rust",
+            "binary": engine.to_string_lossy(),
+            "binarySha256": "a".repeat(64),
+            "dataDirectory": project.join("authority"),
+        });
+        let environment = Env::new();
+        let probe = service.probe_generation(Some(&plan), &environment);
+        let launch = service.ensure(&plan, &environment);
+        assert!(!service.connection_path().exists());
+        assert!(!service.state_path.exists());
+        assert!(!service.has_live_child());
+        let _ = std::fs::remove_dir_all(&root);
+        for error in [probe.unwrap_err(), launch.unwrap_err().to_string()] {
+            assert!(error.contains("storage.ready has no valid port"), "{error}");
+        }
+    }
 }

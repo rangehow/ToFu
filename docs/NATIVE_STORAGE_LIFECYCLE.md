@@ -26,6 +26,15 @@ No migration, fastpath activation or weaker durability is implicit.
 
 ## Identity and readiness
 
+The Rust lifecycle owner is `packages/tofu-manager/src/resident.rs`. The
+candidate smoke probe and managed startup consume the same top-level
+`storage.ready` JSON record and require protocol 2, backend `tofudb`, and
+a nonzero TCP port. The probe runs against a private disposable authority
+and reaps the candidate before removing that authority. For managed
+startup, daemon exit or a failure validating or publishing readiness ends
+startup and withdraws the private attachment. Only the managed start
+publishes a connection document.
+
 `contracts/native_storage_connection_v2.json` owns the private v2 connection
 document. The host publishes it atomically with mode 0600 only after a native
 health handshake. Attachment validates protocol, backend, owner/tenant, project/data root,

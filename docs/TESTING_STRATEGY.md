@@ -3,6 +3,15 @@
 Tests protect product behavior and architecture ownership. They are not an
 archive of incidents, implementation line numbers, or past migrations.
 
+## Rust verification entry points
+
+`make test` runs the root Cargo workspace offline. CI also runs the independent
+server, resident execution host, and HTTP front host test workspaces. Each CI
+job fetches the dependencies from its own committed lockfile before running
+tests offline, so a clean runner can use the same locked inputs as a local run.
+Use the owning manifest for focused checks. The deployment and production
+restart checks have separate evidence.
+
 ## Autonomous lead decision-quality controls
 
 The offline [autonomous lead owner-QA rubric](../tests/fixtures/autonomous_lead_quality/README.md)

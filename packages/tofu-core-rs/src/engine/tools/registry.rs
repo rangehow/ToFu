@@ -154,7 +154,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "delete_memory" | "merge_memories" | "schedule_create" | "schedule_list"
         | "schedule_manage" | "spawn_agents" | "spawn_subagent" | "get_agent_result"
         | "list_agents" | "subagent_status" | "manage_agents" | "terminate_subagent"
-        | "store_artifact" | "read_artifact" | "list_artifacts" | "resource_query" | "resource_change" => Some(ToolRoute::Storage),
+        | "store_artifact" | "read_artifact" | "list_artifacts" | "resource_query" | "resource_change" | "resource_execute" => Some(ToolRoute::Storage),
 
         // ── Interactive checklist & human gates ───────────────────────────────
         "todo_write" | "todo_list" | "ask_human" | "ask_user_question" | "request_approval" => {

@@ -7141,6 +7141,7 @@
   "devicesPage.resources.openInChat": "Im Chat öffnen",
   "devicesPage.resources.noMatches": "Keine Ressourcen passen zur Suche.",
   "devicesPage.resources.empty": "Füge eine Ressource hinzu, damit sie hier erscheint.",
+  "devicesPage.colab.chatUse": "Verwende meine genehmigte Colab-Zuweisung {id} für ",
   "devicesPage.colab.use": "Colab verwenden",
   "devicesPage.colab.offer": "Die Erstellung kann Colab-Kontingent verbrauchen oder Kosten verursachen.",
   "devicesPage.colab.failed": "Google meldet, dass die Erstellung fehlgeschlagen ist.",

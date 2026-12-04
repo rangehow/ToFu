@@ -392,12 +392,44 @@ or checking status resumes the persisted request. The server verifies the
 runtime by name and uses the saved Google operation when it has one. If the
 create reply went missing, a replay uses the same UUID and runtime name. A
 different Google grant requires a new review. Public receipts omit provider
-tokens and connection URLs. The assigned-runtime receipt is available to
-subsequent execution wiring.
+tokens and connection URLs. The assigned-runtime receipt authorizes Colab execution under the scope below.
 
-Isolated task sessions and file transfer still need runtime integration.
-[Colab runtime API](https://developers.google.com/colab/api/reference/rest)
-and [Google web OAuth](https://developers.google.com/identity/protocols/oauth2/web-server)
+### Colab execution receipts
+
+Ordinary owner conversations with a configured Colab client can invoke
+`resource_execute` with an approved Colab allocation and Python source.
+An allocation created in a conversation can run code only there. An
+owner-approved resource-page allocation can be named from an ordinary
+conversation belonging to that owner. The review links back to chat with the
+allocation ID prefilled. The resident rechecks the allocation's
+Google grant and refreshes its encrypted credentials through the shared
+outbound authority. Delegated roles do not receive the execution tool.
+
+Each run reserves one owner- and conversation-bound receipt before sending
+code. It uses a dedicated Google Jupyter kernel and a directory under
+`~/.tofu-colab/` named by the run ID. Google kernels on the same runtime
+share the runtime filesystem. The remote wrapper creates an exclusive
+receipt before entering the supplied Python and records terminal status with
+an atomic rename. Colab runs the supplied Python in its hosted kernel.
+
+A lost response settles the Tofu effect as unknown. Given the same run ID,
+the tool checks the stored result or reads the remote receipt. Recovery
+can confirm completed work with an unavailable output and never resends the
+original Python. The MCP transport disables SDK session-expiry replay.
+Confirmed executions attempt to close their dedicated kernel. A run whose
+state is still unknown can retain its kernel until its next receipt check.
+
+The storage record holds one identity, source digest, and settlement per
+run. The resident lost-reply fixture used 417 JSON bytes for its
+metadata-only settled run. Settled calls retain the provider's text result and truncation indicator
+when delivered. Reconciliation after a lost result retains only terminal
+metadata. The remote directory contains one receipt and the outputs the
+user's code writes. File transfer between Home and Colab still requires its
+own data path.
+
+[Colab runtime API](https://developers.google.com/colab/api/reference/rest),
+[Google web OAuth](https://developers.google.com/identity/protocols/oauth2/web-server)
+and [Colab MCP execution](https://developers.google.com/colab/api/reference/mcp/tools_list/execute_code)
 define the provider boundary.
 
 ## Verification and limits
@@ -406,6 +438,7 @@ define the provider boundary.
 cargo test --locked --offline -p tofu-resource-fabric
 cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.toml --test native_routes_wave7
 cargo check --locked --offline --manifest-path packages/tofu-execution-host/Cargo.toml
+cargo test --locked --offline --manifest-path packages/tofu-core-rs/Cargo.toml --test engine_resident_serve resident_colab_execution
 npm run test:unit -- frontend/src/features/devices
 npm run typecheck:modules
 ```

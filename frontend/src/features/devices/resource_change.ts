@@ -16,7 +16,9 @@ const settlementLabel = {
   colab_failed: 'devicesPage.colab.failed',
 } as const;
 
-export function openResourceChange(store: DevicesStore, id: string, closed: () => void): () => void {
+export function openResourceChange(
+  store: DevicesStore, id: string, closed: () => void, openColabInChat?: (allocationId: string) => void,
+): () => void {
   const body = el('div', 'ui-stack');
   const dialog = createDialog({ title: t('devicesPage.change.review'), body,
     actions: [{ id: 'close', label: t('common.close') }] });
@@ -93,7 +95,12 @@ export function openResourceChange(store: DevicesStore, id: string, closed: () =
     const status = el('p', 'devices-muted', t(statusKey));
     status.setAttribute('role', 'status');
     body.append(status);
-    if (!change.can_confirm && change.state !== 'applied' && change.state !== 'colab_failed') {
+    if (change.colab?.runtime && change.state === 'applied' && openColabInChat) {
+      body.append(createButton({
+        label: t('devicesPage.resources.openInChat'), variant: 'primary',
+        onClick: () => openColabInChat(change.id),
+      }));
+    } else if (!change.can_confirm && change.state !== 'applied' && change.state !== 'colab_failed') {
       body.append(el('p', 'devices-muted', t('devicesPage.change.adminOnly')));
     } else if (change.state === 'awaiting_confirmation' && error) {
       body.append(createButton({ label: t('devicesPage.retry'), onClick: () => void load() }));

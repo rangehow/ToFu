@@ -162,6 +162,16 @@ pub fn require_conversation_publication_claim(
     require_publication_claim(session, attempt_id, task_id, user_id, proof, terminal, drain_entered, false)
 }
 
+pub(crate) fn require_owner_publication_claim(
+    session: &Session<'_>,
+    attempt_id: &str,
+    task_id: &str,
+    user_id: i64,
+    proof: &Value,
+) -> OpResult<()> {
+    require_publication_claim(session, attempt_id, task_id, user_id, proof, false, false, true)
+}
+
 /// The typed SQL connection owns an owner-only worker session. Tenant jobs
 /// cannot publish through that session, even with their exact lease witness.
 #[allow(clippy::too_many_arguments)]

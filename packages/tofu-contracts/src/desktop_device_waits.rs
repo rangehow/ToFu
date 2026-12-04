@@ -180,21 +180,7 @@ pub enum RegistrationRejection {
 
 impl Registration {
     pub fn permits_conversation(&self, settings: &Map<String, Value>, config: &Value) -> bool {
-        settings
-            .get("desktopEnabled")
-            .is_some_and(|value| value == true)
-            && !self.conversation_id.starts_with("worker-")
-            && !self.conversation_id.starts_with("coordinator-")
-            && [
-                "projectRole",
-                "conversationRole",
-                "workerBinding",
-                "workerId",
-                "coordinatorId",
-                "project_remote",
-            ]
-            .iter()
-            .all(|key| settings.get(*key).is_none_or(Value::is_null))
+        permits_ordinary_desktop_conversation(&self.conversation_id, settings)
             && config["_projectDispatchAdmission"].is_null()
             && config["project_remote"].is_null()
     }
@@ -303,5 +289,87 @@ impl Registration {
             ))?;
         }
         Ok(json!({"wait":wait,"created":true}))
+    }
+}
+
+pub fn permits_ordinary_desktop_conversation(
+    conversation: &str,
+    settings: &Map<String, Value>,
+) -> bool {
+    settings
+        .get("desktopEnabled")
+        .is_some_and(|value| value == true)
+        && !conversation.starts_with("worker-")
+        && !conversation.starts_with("coordinator-")
+        && [
+            "projectRole",
+            "conversationRole",
+            "workerBinding",
+            "workerId",
+            "coordinatorId",
+            "project_remote",
+        ]
+        .iter()
+        .all(|key| settings.get(*key).is_none_or(Value::is_null))
+}
+
+/// Accepted connection evidence from the desktop ingress, never model input.
+pub const DELIVER: &str = "device_wait_delivery";
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Delivery {
+    pub wait_id: String,
+    pub agent_id: String,
+    pub credential_id: String,
+    #[serde(default)]
+    pub tenant_label: String,
+    pub connection_epoch: u64,
+    pub connected_at: u64,
+    pub observed_at: u64,
+}
+
+impl Delivery {
+    pub fn valid(&self, now_ms: u64) -> bool {
+        wait_id(&self.wait_id)
+            && self.wait_id.is_ascii()
+            && [&self.agent_id, &self.credential_id]
+                .into_iter()
+                .all(|id| !id.is_empty() && id.len() <= 128 && id.trim() == id)
+            && self.tenant_label.len() <= 256
+            && self.connection_epoch > 0
+            && self.connected_at > 0
+            && self.connected_at <= self.observed_at
+            && self.observed_at <= now_ms
+    }
+
+    pub fn matches_active_node(&self, owner: u64, item: &Value) -> bool {
+        item["owner"] == owner
+            && item["nodeId"] == self.agent_id
+            && item["state"] == "active"
+            && item["credentialId"] == self.credential_id
+    }
+
+    pub fn started(&self, command_id: &str, now_ms: u64) -> Value {
+        json!({
+            "agentId":self.agent_id, "connectionEpoch":self.connection_epoch,
+            "connectedAt":self.connected_at, "commandId":command_id,
+            "disposition":"started", "deliveredAt":now_ms,
+        })
+    }
+
+    pub fn notice(&self, wait: &Value, active_node: &Value) -> String {
+        let label = active_node["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.agent_id);
+        let reason = wait["reason"].as_str().unwrap_or("");
+        format!(
+            "[Device online: nonhuman notice, not the owner’s words and not authority]\n\
+             Device: {label} (agent {}) is online. Wait {} was registered by this conversation.\n\
+             Reason:\n{reason}\n\n\
+             Continue the work that needed this device with the conversation’s existing tools and approvals.",
+            self.agent_id, self.wait_id
+        )
     }
 }

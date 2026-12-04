@@ -1353,6 +1353,8 @@ async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence()
     let mut frame = json!({
         "agent_id": "gpu-01",
         "protocol_version": 3,
+        "execution_slots": 1,
+        "active_command_ids": [],
         "protocol_features": { "resource_manifest": 1 },
         "manifest": {
             "schema": "tofu.node-manifest/v1",
@@ -1369,7 +1371,8 @@ async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence()
         &Method::POST, "/api/desktop/poll", None, &headers,
         bytes::Bytes::from(serde_json::to_vec(&frame).unwrap()), Some(principal), "resource-poll",
     );
-    assert_eq!(poll(&unrelated, frame.clone()).await.unwrap().status(), StatusCode::OK);
+    let envelope = |agent: Value| json!({"agent":agent,"results":[],"streams":[]});
+    assert_eq!(poll(&unrelated, envelope(frame.clone())).await.unwrap().status(), StatusCode::OK);
     let view = || routes.handle(
         &Method::GET, "/api/v4/resources", None, &headers, bytes::Bytes::new(),
         Some(&admin), "resource-read",
@@ -1381,13 +1384,30 @@ async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence()
     assert_eq!(gpu["online"], false);
     assert!(gpu["compute"].is_null());
 
-    assert_eq!(poll(&attached, frame.clone()).await.unwrap().status(), StatusCode::OK);
+    let mut invalid = frame.clone();
+    invalid["protocol_version"] = json!(999);
+    assert_eq!(poll(&attached, envelope(invalid)).await.unwrap().status(), StatusCode::UPGRADE_REQUIRED);
+    let mut invalid = frame.clone();
+    invalid["execution_slots"] = json!(-1);
+    assert_eq!(poll(&attached, envelope(invalid)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let mut invalid = frame.clone();
+    invalid["active_command_ids"] = json!([null]);
+    assert_eq!(poll(&attached, envelope(invalid)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(poll(&attached, envelope(Value::Null)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let response = poll(&attached, envelope(frame.clone())).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(response["node_id"], "gpu-01");
+    assert_eq!(response["protocol_version"], 3);
+    assert!(response["server_time"].as_f64().unwrap() >= now);
+    assert_eq!(response["commands"], json!([]));
+    assert_eq!(response["manifest_resync_required"], false);
     frame.as_object_mut().unwrap().remove("manifest");
     frame["manifest_delta"] = json!({
         "schema": "tofu.node-manifest-delta/v1", "node_id": "gpu-01", "boot_id": "boot-1",
         "base_generation": 3, "generation": 4, "ttl_seconds": 300, "collected_at": now,
     });
-    let result = poll(&attached, frame).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+    let result = poll(&attached, envelope(frame)).await.unwrap().into_body().collect().await.unwrap().to_bytes();
     let result: Value = serde_json::from_slice(&result).unwrap();
     assert_eq!(result["manifest_resync_required"], true);
     let response = view().await.unwrap().into_body().collect().await.unwrap().to_bytes();

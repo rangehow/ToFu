@@ -187,6 +187,26 @@ fn plain_json_error(method: &Method, status: StatusCode, msg: &str) -> Response<
     raw_json_response(method, status, &json!({ "ok": false, "error": msg }))
 }
 
+fn desktop_poll_contract() -> (i64, usize, usize) {
+    static CONTRACT: OnceLock<(i64, usize, usize)> = OnceLock::new();
+    *CONTRACT.get_or_init(|| {
+        let wire: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/desktop_bridge_v3.schema.json"
+        ))
+        .expect("desktop bridge contract is valid JSON");
+        let version = wire["x-protocol-version"]
+            .as_i64()
+            .expect("desktop bridge protocol version is an integer");
+        let active_limit = wire["x-resource-limits"]["legacy_execution_ids"]
+            .as_u64()
+            .expect("desktop execution ID limit is present") as usize;
+        let id_limit = wire["$defs"]["Command"]["properties"]["id"]["maxLength"]
+            .as_u64()
+            .expect("desktop command ID length is present") as usize;
+        (version, active_limit, id_limit)
+    })
+}
+
 /// Pure-Rust stored (uncompressed method=0) ZIP archive writer (`unsafe_code = "forbid"`).
 pub(super) fn build_stored_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -982,39 +1002,72 @@ pub(crate) async fn handle(
                 Err(msg) => return Some(plain_json_error(method, StatusCode::BAD_REQUEST, &msg)),
             }
         };
-        if let Some(pv) = obj.get("protocol_version").and_then(Value::as_i64) {
-            if pv < 1 {
+        let (frame, negotiated_version) = if let Some(agent) = obj.get("agent") {
+            let Some(frame) = agent.as_object().filter(|frame| {
+                frame.get("agent_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+            }) else {
+                return Some(plain_json_error(
+                    method, StatusCode::BAD_REQUEST, "desktop_agent_identity_required",
+                ));
+            };
+            let (supported, active_limit, id_limit) = desktop_poll_contract();
+            let version = frame.get("protocol_version").filter(|value| !value.is_null());
+            if version.is_some_and(|version| version.as_i64() != Some(supported)) {
+                return Some(raw_json_response(method, StatusCode::UPGRADE_REQUIRED, &json!({
+                    "error": "desktop_protocol_upgrade_required",
+                    "supported_protocol_version": supported,
+                })));
+            }
+            if version.is_some() {
+                let slots = frame.get("execution_slots").and_then(Value::as_u64);
+                let valid_ids = frame.get("active_command_ids").and_then(Value::as_array)
+                    .is_some_and(|ids| {
+                        ids.len() <= active_limit && ids.iter().all(|id| {
+                            id.as_str().is_some_and(|id| !id.is_empty() && id.chars().count() <= id_limit)
+                        })
+                    });
+                if slots.is_none() || !valid_ids {
+                    return Some(plain_json_error(
+                        method, StatusCode::BAD_REQUEST, "desktop_admission_frame_invalid",
+                    ));
+                }
+            }
+            (frame, version.map(|_| supported))
+        } else {
+            if obj.get("protocol_version").and_then(Value::as_i64).is_some_and(|version| version < 1) {
                 return Some(plain_json_error(
                     method,
                     StatusCode::UPGRADE_REQUIRED,
                     "Desktop client protocol upgrade required",
                 ));
             }
-        }
-        let manifest_resync_required = match super::devices::observe_manifest(routes, principal, &obj).await {
+            (&obj, None)
+        };
+        let manifest_resync_required = match super::devices::observe_manifest(routes, principal, frame).await {
             Ok(value) => value,
             Err(_) => return Some(plain_json_error(
                 method, StatusCode::SERVICE_UNAVAILABLE, "Resource manifest could not be recorded",
             )),
         };
         routes.note_desktop_poll();
-        let node_id = obj
+        let node_id = frame
             .get("agent_id")
-            .or_else(|| obj.get("node_id"))
+            .or_else(|| frame.get("node_id"))
             .and_then(Value::as_str)
             .unwrap_or("desktop")
             .to_owned();
-        return Some(raw_json_response(
-            method,
-            StatusCode::OK,
-            &json!({
-                "ok": true,
-                "node_id": node_id,
-                "commands": [],
-                "manifest_resync_required": manifest_resync_required,
-                "server_time_ms": now_millis(),
-            }),
-        ));
+        let mut reply = json!({
+            "ok": true,
+            "node_id": node_id,
+            "commands": [],
+            "manifest_resync_required": manifest_resync_required,
+            "server_time_ms": now_millis(),
+        });
+        if let Some(version) = negotiated_version {
+            reply["protocol_version"] = json!(version);
+            reply["server_time"] = json!(now_seconds());
+        }
+        return Some(raw_json_response(method, StatusCode::OK, &reply));
     }
 
     // ── Non-v4 Images / Videos / PDF / Doc Parse ──────────────────────

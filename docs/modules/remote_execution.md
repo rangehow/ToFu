@@ -453,12 +453,16 @@ Decision: one node model.
   the caller's nodes (`NodeListing`): live registry entries with declared
   tiers, plus paired credentials no live node uses (offline). Tools address a
   node by `device` (node ID or name); with one online node it is the default.
-- `DELETE /api/v4/desktop/token/<id>` checks the caller's bridge credential
-  in the configured authority and revokes it in that owner and tenant.
-  The Home clears its resource presence and disconnects its command-engine
-  sessions. Pending commands receive a credential-revoked error, and the
-  node's next poll receives `401`. Removing the node's durable registration
-  is handled by `DELETE /api/v4/desktop/nodes/<node_id>`.
+- `DELETE /api/v4/desktop/token/<id>` revokes the bridge credential within
+  the caller's owner and tenant. SQLite and TofuDB use one storage transaction
+  to remove its binding and settle the node registration. Revoking the current
+  credential removes the node and its Home policy entries and rescinds a
+  pending replacement. Revoking the pending credential clears only the
+  replacement. The same operation can clear a retained binding for a credential
+  already revoked by older code. After commit, Home clears resource presence
+  and disconnects command-engine sessions for the withdrawn credentials.
+  Pending commands receive a credential-revoked error and later polls receive
+  `401`.
 
 Migration: a node config with the retired single `remote_server` is folded into
 `attachments` on first read (`migrate_attachments`), keeping its credential and

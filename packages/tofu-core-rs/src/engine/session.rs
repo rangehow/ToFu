@@ -897,9 +897,9 @@ impl Loop<'_> {
                                 None => {
                                     let tool_call_id = call.id.clone();
                                     let publish = std::sync::Arc::new(move |kind, fields: Value| {
-                                        let (complete, ack) = std::sync::mpsc::sync_channel(0);
-                                        events.send((kind, fields, tool_call_id.clone(), complete)).is_ok()
-                                            && ack.recv().unwrap_or(false)
+                                        let (complete, ack) = std::sync::mpsc::sync_channel(1);
+                                        events.send((kind, fields, tool_call_id.clone(), complete))
+                                            .ok().map(|()| ack)
                                     });
                                     tools.run_with_live_events(call, round, &effect.operation_id, publish, cancel)
                                 }

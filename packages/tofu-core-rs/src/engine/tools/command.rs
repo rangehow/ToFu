@@ -224,7 +224,7 @@ pub(super) struct CommandInputEvents<'a> {
     pub(super) registry: &'a Arc<super::command_stdin::CommandStdinRegistry>,
     pub(super) owner: u64,
     pub(super) operation_id: &'a str,
-    pub(super) publish: &'a dyn Fn(&'static str, Value) -> bool,
+    pub(super) publish: &'a dyn Fn(&'static str, Value) -> Option<std::sync::mpsc::Receiver<bool>>,
 }
 
 fn spawn_pipe_drainer<R: Read + Send + 'static>(
@@ -779,7 +779,10 @@ mod stdin_tests {
         }).unwrap();
         let (prompt, prompts) = mpsc::channel();
         let _events = registry.attach_command_events("t", "call", "op", Arc::new(move |kind, fields| {
-            prompt.send((kind, fields)).is_ok()
+            prompt.send((kind, fields)).ok()?;
+            let (confirmed, ack) = mpsc::sync_channel(1);
+            confirmed.send(true).ok()?;
+            Some(ack)
         })).unwrap();
         let spec = CommandSpec {
             command: "printf 'first prompt: '; IFS= read -r reply; printf 'accepted=<%s>\n' \"$reply\"; printf 'second prompt: '; if ! IFS= read -r more; then printf 'EOF received\n'; fi".into(),
@@ -821,7 +824,10 @@ mod stdin_tests {
         }).unwrap();
         let (prompt, prompts) = mpsc::channel();
         let _events = registry.attach_command_events("t", "call", "op", Arc::new(move |kind, fields| {
-            prompt.send((kind, fields)).is_ok()
+            prompt.send((kind, fields)).ok()?;
+            let (confirmed, ack) = mpsc::sync_channel(1);
+            confirmed.send(true).ok()?;
+            Some(ack)
         })).unwrap();
         let spec = CommandSpec {
             command: "IFS= read -r reply".into(), cwd: std::env::temp_dir(),

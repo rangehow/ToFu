@@ -274,6 +274,7 @@ mod linux {
         probe: Probe,
         next_id: u64,
         waiting: Option<StdinWaiter>,
+        confirmation: Option<mpsc::Receiver<bool>>,
         bytes: Vec<u8>,
         written: usize,
     }
@@ -296,6 +297,7 @@ mod linux {
                 probe,
                 next_id: 0,
                 waiting: None,
+                confirmation: None,
                 bytes: Vec::new(),
                 written: 0,
             })
@@ -320,6 +322,13 @@ mod linux {
             cancel: &CancelToken,
             interrupt: &CancelToken,
         ) -> bool {
+            if let Some(confirmation) = &self.confirmation {
+                match confirmation.try_recv() {
+                    Ok(true) => self.confirmation = None,
+                    Err(mpsc::TryRecvError::Empty) => return true,
+                    Ok(false) | Err(mpsc::TryRecvError::Disconnected) => return false,
+                }
+            }
             if let Some(waiter) = &self.waiting {
                 let reply = match waiter.receiver.try_recv() {
                     Ok(reply) => reply,
@@ -380,9 +389,12 @@ mod linux {
                     else {
                         return false;
                     };
-                    if !(events.publish)("stdin_request", serde_json::json!({"stdinId": id})) {
+                    let Some(confirmation) =
+                        (events.publish)("stdin_request", serde_json::json!({"stdinId": id}))
+                    else {
                         return false;
-                    }
+                    };
+                    self.confirmation = Some(confirmation);
                     self.waiting = Some(waiter);
                     true
                 }

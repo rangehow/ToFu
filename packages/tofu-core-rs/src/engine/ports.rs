@@ -48,7 +48,9 @@ pub struct PreparedHumanGuidance<'a> {
 
 /// Serializes a live tool event through the owning Session and acknowledges
 /// only events committed to the same stream as its tool intent.
-pub type ToolEventPublisher = std::sync::Arc<dyn Fn(&'static str, Value) -> bool + Send + Sync>;
+pub type ToolEventPublisher = std::sync::Arc<
+    dyn Fn(&'static str, Value) -> Option<std::sync::mpsc::Receiver<bool>> + Send + Sync,
+>;
 
 pub trait ToolPort: Send + Sync {
     fn run_with_live_events(

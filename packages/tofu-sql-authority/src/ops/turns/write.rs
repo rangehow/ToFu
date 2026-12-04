@@ -13,7 +13,7 @@ use super::core::{
     turn_identity, turn_public, upsert_turn_search_row, value_in, Obj,
 };
 use super::head::{advance_unchanged_revision, delete_checkpoint, projection_map};
-use super::lifecycle::{delete_turn_row_set, turn_deletion_closure, RowSet};
+use super::lifecycle::{delete_turn_row_set, turn_deletion_closure, turn_row_is_live, RowSet};
 use super::normalize::{background_command_completion, normalize_projection_document};
 use super::patch::build_projection_patch;
 use super::read::{conversation_revision, prune_turn_tombstones};
@@ -1388,6 +1388,25 @@ fn attended_discard_review(
     if acknowledged.is_some_and(|ids| ids.len() == rows.len() && ids.iter().all(|id| rows.contains_key(id)))
         && reviewed_revision == Some(current_revision)
     {
+        // The metadata row fences committed history changes. Lock the exact
+        // suffix too so a producer already touching a Turn must settle first.
+        for (id, reviewed) in rows {
+            let current = session.fetch_one_for_update(
+                "SELECT * FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND turn_id=?",
+                &params![target.text("conversation_id"), target.int("user_id")?, id.clone()],
+            )?;
+            let Some(current) = current else {
+                return fail("turn_later_turns_changed", "A reviewed Turn was removed during regeneration.");
+            };
+            if current.get("projection_revision") != reviewed.get("projection_revision")
+                || current.get("lane_id") != reviewed.get("lane_id")
+                || current.get("ordinal") != reviewed.get("ordinal")
+                || current.get("current_attempt_id") != reviewed.get("current_attempt_id")
+                || turn_row_is_live(session, &current)?
+            {
+                return fail("turn_later_turns_changed", "A reviewed Turn changed during regeneration.");
+            }
+        }
         return Ok(None);
     }
     later.sort_by_key(|(ordinal, _)| *ordinal);

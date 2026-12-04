@@ -114,13 +114,18 @@ pub(super) async fn submit(
     {
         return bad_request("expectedInputProjectionRevision requires an input edit");
     }
-    if parsed.iter().any(|(field, value)| match field.as_str() {
-        "commandId" | "operation" | "expectedProjectionRevision" | "config" | "resumeAnchor" => {
-            false
-        }
-        "discardLaterTurnIds" => false,
-        "inputUpdate" | "expectedInputProjectionRevision" => false,
-        _ => true,
+    if parsed.keys().any(|field| {
+        !matches!(
+            field.as_str(),
+            "commandId"
+                | "operation"
+                | "expectedProjectionRevision"
+                | "config"
+                | "resumeAnchor"
+                | "discardLaterTurnIds"
+                | "inputUpdate"
+                | "expectedInputProjectionRevision"
+        )
     }) || protected(conversation_id, config)
         || [
             "externalRuntime",

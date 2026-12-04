@@ -39,6 +39,15 @@ fn artifact_reads_filter_before_limiting_through_sqlite() {
         "UPDATE chat_artifacts SET meta='{}' WHERE id IN ('owner-artifact','foreign-artifact','unproven-artifact')",
     );
     verify_reads(root, owner, foreign);
+    verify_response_snapshot(&owner_storage, &foreign_storage);
+    // The historical producer supplied a task ID but left msg_id empty. Its
+    // business metadata alone cannot replace the SQLite authority's ownership marker.
+    sidecar.execute_fixture_sql(
+        "UPDATE chat_artifacts SET meta=json_remove(meta, '$._tofu_sql_artifact_owner_v1') \
+         WHERE id='legacy-response-image'",
+    );
+    assert_eq!(response_snapshot(&owner_storage), Value::Null);
+    assert_eq!(response_snapshot(&foreign_storage), Value::Null);
     let unproven = owner_storage
         .query(
             "artifact.get",
@@ -83,6 +92,58 @@ fn artifact_reads_filter_before_limiting_through_tofu_db() {
         assert_eq!(result["artifact"]["id"], id);
     }
     verify_reads(root, owner, foreign);
+    verify_response_snapshot(&owner_storage, &foreign_storage);
+}
+
+fn response_snapshot(storage: &StorageV2Client) -> Value {
+    storage
+        .query(
+            "artifact.get",
+            json!({
+                "artifact_id":"legacy-response-image","include_content":true,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap()
+}
+
+fn verify_response_snapshot(owner: &StorageV2Client, foreign: &StorageV2Client) {
+    // The deployed producer stores the encoded image as an immutable artifact
+    // blob. This is the same valid 1x1 PNG used by the front host image tests.
+    let content = json!({
+        "version":1,
+        "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR412P4z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC",
+    }).to_string();
+    let meta = json!({
+        "responseAsset": {
+            "version":1,"ownerUserId":1,"alt":"Historical response image",
+            "mime":"image/png","width":1,"height":1,"sizeBytes":69,
+            "sha256":"4baa48551652c78c81ac1ef6da7850670b04d5bf506d8ac2cba0fbffedebeb59",
+        },
+    });
+    let request = json!({
+        "user_id":1,"artifact_id":"legacy-response-image","conv_id":"owner-unrelated-conversation",
+        "task_id":"legacy-response-image-task","source":"response_asset","format":"markdown",
+        "title":"Response image","content":content,"meta":meta,"created_at":2500,
+    });
+    let receipt = owner
+        .command(
+            "artifact.create",
+            request.as_object(),
+            Some("native-response-image-storage-fixture"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(receipt["artifact"]["id"], "legacy-response-image");
+    let stored = response_snapshot(owner);
+    assert_eq!(stored["source"], "response_asset");
+    assert_eq!(stored["conv_id"], "owner-unrelated-conversation");
+    assert_eq!(stored["msg_id"], "");
+    assert_eq!(stored["content"], content);
+    assert_eq!(stored["meta"], meta);
+    assert_eq!(response_snapshot(foreign), Value::Null);
 }
 
 fn fixture_storage(root: &Path, owner: u64, connection: &Value) -> StorageV2Client {

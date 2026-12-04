@@ -43,6 +43,7 @@ export function openResourceChange(
       body.append(el('h3', '', t('devicesPage.change.registerWorkspace')));
       renderFacts([
         [t('devicesPage.wizard.name'), intent.name],
+        ...(intent.native ? [[t('devicesPage.drawer.colDevice'), intent.native.node_id] as [string, string]] : []),
         [t('devicesPage.fabric.sshRootPath'), intent.workspace_root],
       ]);
       renderApproval(current, t(intent.workspace_write ? 'devicesPage.change.readWrite' : 'devicesPage.change.readOnly'));

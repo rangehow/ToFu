@@ -14551,6 +14551,19 @@ pub(crate) fn attempt_start_with_automation(
         return encode_response(&json!({"entryRefused": "conversation_stop"}));
     }
     let mut attempt = loaded.document.clone();
+    let project_reservation = if attempt.get("_config")
+        .and_then(|config| config.get(project_birth::CONSULTATION))
+        .is_some_and(Value::is_string)
+    {
+        if worker_claim.is_none() {
+            return Err(conflict("Project model entry requires its durable worker fence"));
+        }
+        Some(project_birth::reserve_model(
+            database, transaction, &attempt, &loaded.conversation_id, task_id, now_ms,
+        )?)
+    } else {
+        None
+    };
     if let Some(witness) = witness {
         let config = attempt
             .get_mut("_config")
@@ -14617,7 +14630,11 @@ pub(crate) fn attempt_start_with_automation(
                 .ok_or_else(|| invalid_data("missing actual task start"))?,
         )?;
     }
-    encode_response(&public_attempt(&attempt)?)
+    let mut response = public_attempt(&attempt)?;
+    if let Some(reservation) = project_reservation {
+        response["projectModelReservation"] = reservation;
+    }
+    encode_response(&response)
 }
 
 /// The generic record read joins worker entry's OCC witness, including when

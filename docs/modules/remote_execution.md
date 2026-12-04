@@ -957,9 +957,8 @@ remote worktree) failed while that device was offline, and nothing continued it
 when the device returned; the owner had to notice the reconnect and ask again.
 
 Decision: `await_device(device, reason)` registers one durable wait for the
-current conversation and the model ends its turn. `lib/desktop/device_waits.py`
-owns the owner-scoped records in portable record CAS
-(`contracts/device_waits_v1.schema.json`): one record per wait for its whole
+current conversation and the model ends its turn. The owner-scoped records
+follow `contracts/device_waits_v1.schema.json`: one record per wait for its whole
 lifetime, plus a pending pointer `<owner>:<deviceKey>:<conversationId>` that
 exists only while the wait is pending, so a connection reads only the waits
 naming that device and a conversation holds one pending wait per device.
@@ -1022,10 +1021,15 @@ transaction, preserving a pointer that already names another wait. The Settings
 → Devices list left the UI with computer control on 2026-11-17. Deleting
 a conversation cancels its pending waits; restoring it does not revive them.
 Nothing is polled and nothing expires; closed records stay as owner history.
-Pointers are written before records, so a delivery keeps a pointer whose record
-does not exist yet: the registration still in progress delivers itself if the
-device is online by then, and an interrupted one is completed by registering
-again.
+The native SQLite owner operation, `record.put` with
+`device_wait_registration`, verifies the current conversation attempt and
+its live resident worker claim in the same transaction that writes the wait
+and its pending pointer. It handles active registered device IDs in ordinary
+conversations with desktop access saved in conversation settings. It derives
+continuation choices from the stored attempt and reuses an existing pending
+record. It can repair a legacy pointer left before its wait record was
+written. The native agent tool and v3 reconnect dispatch still need wiring,
+so the Rust model runtime does not advertise this tool.
 
 Alternatives considered:
 - A `timer_create` watcher polling device presence: adds a poll interval, a

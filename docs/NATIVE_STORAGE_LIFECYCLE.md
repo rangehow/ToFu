@@ -35,6 +35,11 @@ startup, daemon exit or a failure validating or publishing readiness ends
 startup and withdraws the private attachment. Only the managed start
 publishes a connection document.
 
+A process test in `packages/tofu-db/tests/online_backup_process.rs` kills
+a daemon after an acknowledged write, reopens the same authority, checks
+the recovered record and original command receipt, and requests a backup
+from the recovered generation.
+
 `contracts/native_storage_connection_v2.json` owns the private v2 connection
 document. The host publishes it atomically with mode 0600 only after a native
 health handshake. Attachment validates protocol, backend, owner/tenant, project/data root,

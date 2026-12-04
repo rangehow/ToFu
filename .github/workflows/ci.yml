@@ -44,3 +44,18 @@ jobs:
           --test engine_resident_serve
           --test engine_restart_projection
           --test engine_storage_v2
+
+  storage-recovery:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/tofu-db
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch locked storage dependencies
+        run: cargo fetch --locked
+      - name: Verify recovery after abrupt storage exit
+        run: >-
+          cargo test --locked --offline --test online_backup_process
+          restarted_daemon_recovers_an_acknowledged_write_and_can_back_it_up

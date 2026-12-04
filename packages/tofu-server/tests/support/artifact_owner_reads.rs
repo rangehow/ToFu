@@ -142,7 +142,7 @@ fn seed_artifacts(turns: &[String; 2]) -> [(Value, String); 2] {
             json!({
                 "artifact_id":id,"conv_id":conversation,"msg_id":turn,
                 "source":"inline_fence","format":"markdown","title":id,
-                "content":format!("# {id}"),"created_at":created_at,
+                "content":raw_fixture(id),"created_at":created_at,
             }),
             id.to_owned(),
         )
@@ -151,6 +151,10 @@ fn seed_artifacts(turns: &[String; 2]) -> [(Value, String); 2] {
         artifact("owner-artifact", "owner-conversation", &turns[0], 1000),
         artifact("foreign-artifact", "foreign-conversation", &turns[1], 2000),
     ]
+}
+
+fn raw_fixture(id: &str) -> String {
+    format!("# {id}\n\n产物原文 <b>retained source</b>\n")
 }
 
 fn verify_reads(root: PathBuf, owner: Value, foreign: Value) {
@@ -195,6 +199,29 @@ fn verify_reads(root: PathBuf, owner: Value, foreign: Value) {
         assert_eq!(detail["data"]["id"], artifact);
         assert_eq!(detail["data"]["conv_id"], conversation);
         assert!(detail["data"].get("content").is_none());
+        let raw = read(&format!("/api/artifacts/{artifact}/raw"));
+        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{raw}");
+        assert!(headers.contains("content-type: text/plain; charset=utf-8"));
+        assert!(headers.contains("cache-control: private, no-store"));
+        assert!(headers.contains("x-content-type-options: nosniff"));
+        let expected = raw_fixture(artifact);
+        assert_eq!(body, expected);
+
+        let head = request_with_token(
+            address,
+            "HEAD",
+            &format!("/api/artifacts/{artifact}/raw"),
+            token,
+        );
+        let (headers, body) = head.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{head}");
+        assert!(headers.contains(&format!("content-length: {}", expected.len())));
+        assert!(body.is_empty());
+        json_response(
+            &read(&format!("/api/artifacts/{foreign_artifact}/raw")),
+            404,
+        );
         json_response(&read(&format!("{ARTIFACTS}/{foreign_artifact}")), 404);
         json_response(
             &read(&format!("{ARTIFACTS}?conv={foreign_conversation}")),
@@ -291,6 +318,10 @@ fn sqlite_artifact_claim_survives_turn_removal_and_rejects_reused_conversations(
     assert_ne!(original, replacement, "dedup crossed artifact owners");
     let replacement_uri = format!("{ARTIFACTS}/{replacement}");
     json_response(&read_foreign(&previous_uri), 404);
+    json_response(
+        &read_foreign(&format!("/api/artifacts/{original}/raw")),
+        404,
+    );
     json_response(&read_foreign(&replacement_uri), 200);
     json_response(&get(server.address, &replacement_uri), 404);
     let hidden_content = foreign_storage
@@ -316,4 +347,53 @@ fn sqlite_artifact_claim_survives_turn_removal_and_rejects_reused_conversations(
     assert_eq!(wrong_scope.code, "database_forbidden");
     let library = json_response(&read_foreign(&format!("{ARTIFACTS}?limit=1")), 200);
     assert_eq!(library["data"]["artifacts"][0]["id"], replacement);
+}
+
+#[test]
+fn artifact_raw_requires_an_active_conversation_and_inline_text() {
+    let root = scratch("artifact-raw-tofudb");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let connection =
+        json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1});
+    let storage = fixture_storage(&root, 1, &connection);
+    seed_turn(
+        &storage,
+        1,
+        "valid-parent",
+        "valid-source",
+        "Artifact source",
+    );
+    for (id, conversation, source) in [
+        ("orphan-artifact", "unavailable-parent", "inline_fence"),
+        ("published-file-artifact", "valid-parent", "response_file"),
+        ("published-asset-artifact", "valid-parent", "response_asset"),
+    ] {
+        let receipt = storage
+            .command(
+                "artifact.create",
+                json!({
+                    "artifact_id":id,"conv_id":conversation,"source":source,"format":"markdown",
+                    "title":id,"content":raw_fixture(id),"created_at":1000,
+                })
+                .as_object(),
+                Some(id),
+                None,
+            )
+            .unwrap();
+        assert_eq!(receipt["artifact"]["id"], id);
+    }
+    let server = start_server_at_connection(root, connection, |_, _| {});
+    for id in [
+        "orphan-artifact",
+        "published-file-artifact",
+        "published-asset-artifact",
+    ] {
+        json_response(
+            &get(server.address, &format!("/api/artifacts/{id}/raw")),
+            404,
+        );
+    }
 }

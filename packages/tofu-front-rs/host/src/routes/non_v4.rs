@@ -432,6 +432,71 @@ async fn openapi_documents() -> Result<&'static OpenApiDocuments, ()> {
         .map_err(|_| ())
 }
 
+async fn handle_artifact_raw(
+    routes: &NativeRoutes,
+    method: &Method,
+    artifact_id: &str,
+    principal: Option<&AuthContext>,
+) -> Response<BoxBody> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return plain_json_error(method, StatusCode::UNAUTHORIZED, "Authentication required");
+    };
+    let missing = || plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
+    if artifact_id.is_empty() {
+        return missing();
+    }
+    let payload = Map::from_iter([
+        ("user_id".into(), json!(owner_id)),
+        ("artifact_id".into(), json!(artifact_id)),
+        ("include_content".into(), Value::Bool(true)),
+    ]);
+    let mut row = match routes.query("artifact.get", payload).await {
+        Ok(Value::Object(row)) => row,
+        Ok(_) => return missing(),
+        Err(error) => return plain_json_error(method, error.http_status(), &error.message),
+    };
+    if matches!(
+        row.get("source").and_then(Value::as_str),
+        Some("response_file" | "response_asset")
+    ) || !matches!(
+        row.get("format").and_then(Value::as_str),
+        Some("markdown" | "html" | "svg")
+    ) {
+        return missing();
+    }
+    let Some(conversation_id) = row
+        .get("conv_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return missing();
+    };
+    let payload = Map::from_iter([
+        ("user_id".into(), json!(owner_id)),
+        ("conv_id".into(), json!(conversation_id)),
+        ("include_messages".into(), Value::Bool(false)),
+    ]);
+    match routes.query("conversation.get", payload).await {
+        Ok(Value::Object(_)) => {}
+        Ok(_) => return missing(),
+        Err(error) => return plain_json_error(method, error.http_status(), &error.message),
+    }
+    let Some(Value::String(content)) = row.remove("content") else {
+        return missing();
+    };
+    let mut response = text_body_response(
+        method,
+        StatusCode::OK,
+        "text/plain; charset=utf-8",
+        "private, no-store",
+        content.into_bytes(),
+    );
+    response
+        .headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+}
+
 async fn handle_artifact_non_v4(
     routes: &NativeRoutes,
     method: &Method,
@@ -718,6 +783,9 @@ pub(crate) async fn handle(
             if let Some((raw_id, action)) = rest.split_once('/') {
                 if !raw_id.is_empty() && matches!(action, "view" | "raw" | "download" | "export") {
                     let id = percent_decode_segment(raw_id).unwrap_or_default();
+                    if action == "raw" {
+                        return Some(handle_artifact_raw(routes, method, &id, principal).await);
+                    }
                     return Some(
                         handle_artifact_non_v4(routes, method, headers, &id, action, principal)
                             .await,

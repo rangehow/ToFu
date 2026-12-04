@@ -77,9 +77,11 @@ receipt without creating a second job.
 
 A separate run-then-enqueue sequence would leave a pending run if the caller
 exited between the commands. The storage integration reopens the authority
-without a wake or launch from the admitting client. The resident must still
-bind the claim to the checkpoint and publish the orchestration outcome before
-the public route can admit model roles.
+without a wake or launch from the admitting client. Startup recovery preserves the queued role and its accepted checkpoint.
+Headless replay and checkpoint publication require the current worker lease.
+The task terminal checkpoint and its final replay event commit together.
+Dispatching the model request and publishing the orchestration outcome
+remain required before the public route can admit model roles.
 
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 

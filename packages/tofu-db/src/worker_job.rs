@@ -1197,6 +1197,49 @@ pub(crate) fn require_conversation_publication_claim(
     Ok(())
 }
 
+/// Bind role publication to the current worker epoch, before any result or event changes.
+pub(crate) fn require_orchestration_role_claim(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    task_id: &str,
+    proof: Option<&PublicationClaim>,
+    terminal: bool,
+) -> io::Result<Value> {
+    use crate::orchestration::text_role;
+    use crate::semantic_executor::conflict_fence;
+
+    let refused = || conflict_fence("Worker claim cannot publish this orchestration role");
+    let run_id = text_role::run_id(task_id).ok_or_else(refused)?;
+    let proof = proof.ok_or_else(refused)?;
+    proof.validate()?;
+    let job = read_job(database, tx, task_id)?.ok_or_else(refused)?;
+    if job.user_id != tx.owner_user_id()
+        || !job.tenant_id.is_empty()
+        || job.task_kind != text_role::TASK_KIND
+        || job.payload["contract"] != text_role::CONTRACT
+        || job.payload["runId"] != run_id
+        || !live_claim_matches(
+            database,
+            &job,
+            &proof.worker_id,
+            proof.fencing_token,
+            database.worker_lease_now_ms()?,
+        )
+        || (!terminal && job.cancel_requested_at_ms > 0)
+    {
+        return Err(refused());
+    }
+    let metadata =
+        crate::task_result::orchestration_role_metadata(database, tx, task_id, job.user_id)?
+            .ok_or_else(refused)?;
+    if metadata["orchestrationTextRole"]["runId"] != run_id
+        || metadata["orchestrationTextRole"]["nodeId"] != job.payload["nodeId"]
+    {
+        return Err(refused());
+    }
+    Ok(metadata)
+}
+
 pub(crate) struct HeartbeatRequest<'a> {
     pub task_id: &'a str,
     pub worker_id: &'a str,

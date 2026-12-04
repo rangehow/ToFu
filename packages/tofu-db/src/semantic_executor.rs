@@ -10265,6 +10265,7 @@ fn compile_task_result(
         }
     };
     let mut compact_checkpoint_outbox = None;
+    let mut role_terminal_receipt = false;
     let (steps, result) = match admitted.operation.name {
         "record.get" => (
             vec![TransactionIrStep::TaskResultRecordGet {
@@ -10306,11 +10307,13 @@ fn compile_task_result(
             if guarded && value.get("task_id").and_then(Value::as_str) != Some(task_id.as_str()) {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
+            let role = crate::orchestration::text_role::is_task_id(&task_id);
+            let status = value.get("status").and_then(Value::as_str);
             let headless_event = match payload.get("headless_event") {
-                None => None,
-                Some(event) if guarded && !require_parent && !payload.contains_key("worker_claim") => {
-                    let event_type = match (value.get("status").and_then(Value::as_str), expected_version) {
-                        (Some("running"), 0) => "start",
+                None if !role || status == Some("running") => None,
+                Some(event) if guarded && !require_parent && role == payload.contains_key("worker_claim") => {
+                    let event_type = match (status, expected_version) {
+                        (Some("running"), 0) if !role => "start",
                         (Some(status @ ("done" | "error" | "aborted")), 1..) => status,
                         _ => return Err(SemanticExecutionError::InvalidPayload),
                     };
@@ -10319,10 +10322,11 @@ fn compile_task_result(
                     {
                         return Err(SemanticExecutionError::InvalidPayload);
                     }
+                    role_terminal_receipt = role;
                     let append = json!({"task_id":task_id, "sequence":event["seq"], "event":event});
                     Some(compile_event_item(append.as_object().expect("appended event"), authority_now_ms)?)
                 }
-                Some(_) => return Err(SemanticExecutionError::InvalidPayload),
+                _ => return Err(SemanticExecutionError::InvalidPayload),
             };
             let cache_prefix_hwm = value
                 .get("cache_prefix_hwm")
@@ -10584,11 +10588,15 @@ fn compile_task_result(
         _ => return Err(SemanticExecutionError::UnsupportedOperation),
     };
     let command_effects = if admitted.operation.kind.mutates_state() {
-        Some(if let Some(outbox) = compact_checkpoint_outbox {
+        let mut effects = if let Some(outbox) = compact_checkpoint_outbox {
             command_effects_with_outbox(admitted, &payload, authority_now_ms, outbox)?
         } else {
             command_effects(admitted, &payload, authority_now_ms)?
-        })
+        };
+        // A completed role is immutable, so a lost terminal ACK must replay
+        // the receipt even after its worker lease has expired.
+        effects.store_receipt |= role_terminal_receipt;
+        Some(effects)
     } else {
         None
     };

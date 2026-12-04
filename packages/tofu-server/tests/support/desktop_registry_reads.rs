@@ -66,21 +66,25 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
     assert_eq!(list("/api/v4/desktop/status")["data"]["connected"], false);
 
     // A command-only v3 poll exercises the real bridge credential without an inventory update.
-    let mut stream = TcpStream::connect_timeout(&server.address, Duration::from_secs(5)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    let frame = json!({"agent":{"agent_id":"fixture-1","protocol_version":3,
-        "execution_slots":0,"active_command_ids":[]},"results":[],"streams":[]})
-    .to_string();
-    write!(
-        stream,
-        "POST /api/desktop/poll HTTP/1.1\r\nHost: test\r\nX-Bridge-Secret: {BRIDGE_TOKEN}_1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{frame}",
-        frame.len()
-    ).unwrap();
-    let mut poll = String::new();
-    stream.read_to_string(&mut poll).unwrap();
-    assert_eq!(json_response(&poll, 200)["protocol_version"], 3);
+    let poll = || {
+        let mut stream =
+            TcpStream::connect_timeout(&server.address, Duration::from_secs(5)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let frame = json!({"agent":{"agent_id":"fixture-1","protocol_version":3,
+            "execution_slots":0,"active_command_ids":[]},"results":[],"streams":[]})
+        .to_string();
+        write!(
+            stream,
+            "POST /api/desktop/poll HTTP/1.1\r\nHost: test\r\nX-Bridge-Secret: {BRIDGE_TOKEN}_1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{frame}",
+            frame.len()
+        ).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    };
+    assert_eq!(json_response(&poll(), 200)["protocol_version"], 3);
     let status = list("/api/v4/desktop/status");
     assert_eq!(status["data"]["connected"], true);
     assert_eq!(status["data"]["agents"][0]["agent_id"], "fixture-1");
@@ -144,4 +148,35 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
             "database_forbidden"
         );
     }
+
+    sidecar.seed(
+        "credential.create",
+        json!({
+            "owner_user_id":1,"credential_id":"regular-key","name":"Regular key","prefix":"fixture-regular",
+            "secret_hash":"b".repeat(64),"scopes":["conversations"],
+            "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":1,
+        }),
+        "seed-regular-key",
+    );
+    let revoke = |id| {
+        request(
+            server.address,
+            "DELETE",
+            &format!("/api/v4/desktop/token/{id}"),
+        )
+    };
+    json_response(&revoke("bridge-2"), 404);
+    json_response(&revoke("regular-key"), 404);
+    assert_eq!(
+        json_response(&revoke("bridge-1"), 200)["data"],
+        json!({"revoked":"bridge-1","disconnected":["fixture-1"]})
+    );
+    json_response(&poll(), 401);
+    json_response(&revoke("bridge-1"), 404);
+    let status = list("/api/v4/desktop/status");
+    assert_eq!(status["data"]["connected"], false);
+    assert_eq!(status["data"]["agents"], json!([]));
+    let remaining = query("credential.list", json!({"owner_user_id":1,"tenant_id":""})).unwrap();
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert_eq!(remaining[0]["id"], "regular-key");
 }

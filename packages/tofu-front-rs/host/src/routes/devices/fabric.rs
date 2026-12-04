@@ -39,6 +39,16 @@ struct ResourcePoll {
 }
 
 impl ResourcePresence {
+    pub(super) fn forget_credential(&self, owner: i64, credential_id: &str) {
+        let mut owners = self.owners.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(nodes) = owners.get_mut(&owner) {
+            nodes.retain(|_, entry| entry.credential_id != credential_id);
+            if nodes.is_empty() {
+                owners.remove(&owner);
+            }
+        }
+    }
+
     fn note(&self, owner: i64, node: &str, credential_id: &str, now_ms: i64) -> bool {
         let mut owners = self
             .owners

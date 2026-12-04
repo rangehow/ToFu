@@ -348,14 +348,13 @@ fn desktop_read_scope(
     operation: &str,
     payload: &Map<String, Value>,
 ) -> Option<bool> {
-    if !matches!(operation, "record.get" | "record.list" | "credential.list") {
+    if !matches!(operation, "record.get" | "record.list") {
         return None;
     }
     let namespace = payload.get("namespace");
     let registry = namespace.and_then(Value::as_str) == Some(tofu_db::desktop_pairing_contract::NODES);
     let policy = namespace == Some(crate::contract::desktop_device_policy_namespace());
     let in_partition = match operation {
-        "credential.list" => payload.get("owner_user_id").and_then(Value::as_u64) == Some(owner),
         "record.get" if policy => {
             payload.get("key").and_then(Value::as_str) == Some(owner.to_string().as_str())
         }
@@ -518,6 +517,17 @@ impl SessionTransport for SqlSession {
         if desktop_read == Some(false) {
             return Ok(refusal("database_forbidden", "Desktop query escaped the configured owner"));
         }
+        let owned_credential_operation = match operation {
+            "credential.get" | "credential.list" => Some("query"),
+            "credential.revoke" => Some("command"),
+            _ => None,
+        };
+        if owned_credential_operation.is_some()
+            && (payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
+        {
+            return Ok(refusal("database_forbidden", "Credential request escaped the configured owner"));
+        }
         let research_index = operation == "record.list"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);
         if research_index && !research_index_list(self.owner, payload) {
@@ -568,6 +578,8 @@ impl SessionTransport for SqlSession {
             Some(if operation == "record.put" { "command" } else { "query" })
         } else if research_index || desktop_read == Some(true) {
             Some("query")
+        } else if owned_credential_operation.is_some() {
+            owned_credential_operation
         } else if role_admission || discovery_publication || discovery_review || cached_discovery || survey_map {
             Some("command")
         } else if self.turn_event_owner_scope && operation == "turn.attempt.create"

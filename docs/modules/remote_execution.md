@@ -447,11 +447,12 @@ Decision: one node model.
   the caller's nodes (`NodeListing`): live registry entries with declared
   tiers, plus paired credentials no live node uses (offline). Tools address a
   node by `device` (node ID or name); with one online node it is the default.
-- Removing a node (`DELETE /api/v1/desktop/nodes/<node_id>`) or revoking its
-  credential (`DELETE /api/v1/desktop/token/<id>`) revokes the key and calls
-  `disconnect_credential`: the registry entry disappears at once and the
-  node's pending commands fail with a typed error; the node's next poll gets
-  Tofu's `401` and stops that link.
+- `DELETE /api/v4/desktop/token/<id>` checks the caller's bridge credential
+  in the configured authority and revokes it in that owner and tenant.
+  The Home clears its resource presence and disconnects its command-engine
+  sessions. Pending commands receive a credential-revoked error, and the
+  node's next poll receives `401`. Removing the node's durable registration
+  is handled by `DELETE /api/v4/desktop/nodes/<node_id>`.
 
 Migration: a node config with the retired single `remote_server` is folded into
 `attachments` on first read (`migrate_attachments`), keeping its credential and

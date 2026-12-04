@@ -252,7 +252,7 @@
     <div class="sidebar-header-actions">
       <!-- Calm sidebar header: Search and Settings only. Debug mode lives inside
            the Topbar System Status popover so everyday chrome stays quiet. -->
-      <button class="action-btn" id="sidebarSearchToggle" data-tofu-action="toggleSidebarSearch()" title="搜索对话" data-i18n-title="sidebar.search">
+      <button class="action-btn" id="sidebarSearchToggle" aria-controls="sidebarSearchWrapper" aria-expanded="false" data-tofu-action="toggleSidebarSearch()" title="搜索对话" data-i18n-title="sidebar.search">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>
       </button>
       <button class="action-btn" data-tofu-action="openSettings()" title="设置" data-i18n-title="sidebar.settings">
@@ -269,8 +269,8 @@
   <div class="sidebar-search-wrapper" id="sidebarSearchWrapper" style="display:none">
     <div class="sidebar-search-box">
       <span class="sidebar-search-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg></span>
-      <input type="text" class="sidebar-search-input" id="sidebarSearchInput" placeholder="Search conversations..." autocomplete="off" spellcheck="false">
-      <button class="sidebar-search-clear" id="sidebarSearchClear" data-tofu-action="closeSidebarSearch()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+      <input type="text" class="sidebar-search-input" id="sidebarSearchInput" data-i18n-aria-label="sidebar.search" aria-label="Search conversations" data-i18n-placeholder="sidebar.search" placeholder="Search conversations" autocomplete="off" spellcheck="false">
+      <button class="sidebar-search-clear" id="sidebarSearchClear" type="button" aria-label="Close" data-i18n-aria-label="settings.close" data-tofu-action="closeSidebarSearch()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
     <div class="sidebar-search-stats" id="sidebarSearchStats"></div>
   </div>
@@ -490,60 +490,8 @@
     <div class="chat-container" id="chatContainer">
       <div class="chat-inner" id="chatInner">
         <div class="welcome" id="welcome" data-surface="welcome" data-surface-owner="frontend/src/styles/application/39-shell-polish.css">
-          <div class="welcome-icon"><img src="static/icons/tofu-welcome.svg?v=0.19.3" data-brand-logo="1" alt="Tofu" width="64" height="64"></div>
+          <div class="welcome-icon" aria-hidden="true"><img src="static/icons/tofu-welcome.svg?v=0.19.3" data-brand-logo="1" alt="" width="64" height="64"></div>
           <h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2>
-          <div class="feature-pills"><span class="feature-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;vertical-align:-0.125em;flex-shrink:0"><path d="M12 18V5"/><path d="M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4"/><path d="M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5"/><path d="M17.997 5.125a4 4 0 0 1 2.526 5.77"/><path d="M18 18a4 4 0 0 0 2-7.464"/><path d="M19.967 17.483A4 4 0 1 1 12 18a4 4 0 1 1-7.967-.517"/><path d="M6 18a4 4 0 0 1-2-7.464"/><path d="M6.003 5.125a4 4 0 0 0-2.526 5.77"/></svg><span data-i18n="welcome.extendedThinking">深度思考</span></span><span class="feature-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;vertical-align:-0.125em;flex-shrink:0"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg><span data-i18n="welcome.search">搜索</span></span><span class="feature-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;vertical-align:-0.125em;flex-shrink:0"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg><span data-i18n="welcome.urlFetch">URL 抓取</span></span><span class="feature-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;vertical-align:-0.125em;flex-shrink:0"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg><span data-i18n="welcome.imageInput">图片输入</span></span><span class="feature-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;vertical-align:-0.125em;flex-shrink:0"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg><span data-i18n="welcome.coPilot">副驾驶</span></span><span class="feature-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;vertical-align:-0.125em;flex-shrink:0"><path d="m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z"/><circle cx="12" cy="12" r="10"/></svg><span data-i18n="welcome.browser">浏览器</span></span></div>
-          <div class="welcome-studio-wrap">
-            <div class="welcome-studio-grid" id="welcomeStudioLaunchpad" role="group">
-              <button type="button" class="welcome-studio-card" data-studio-card="office" data-tofu-action="launchStudioCard('office')">
-                <span class="welcome-studio-card__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:16px;height:16px"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
-                <span class="welcome-studio-card__body">
-                  <span class="welcome-studio-card__eyebrow">01 · OFFICE</span>
-                  <strong class="welcome-studio-card__title" data-i18n="welcome.studio.officeTitle">AI 虚拟办公室</strong>
-                  <span class="welcome-studio-card__desc" data-i18n="welcome.studio.officeDesc">看 AI 团队协作交付，支持微信 / 飞书遥控</span>
-                </span>
-                <span class="welcome-studio-card__arrow" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></span>
-              </button>
-              <button type="button" class="welcome-studio-card" data-studio-card="paper" data-tofu-action="launchStudioCard('paper')">
-                <span class="welcome-studio-card__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:16px;height:16px"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg></span>
-                <span class="welcome-studio-card__body">
-                  <span class="welcome-studio-card__eyebrow">02 · RESEARCH</span>
-                  <strong class="welcome-studio-card__title" data-i18n="welcome.studio.paperTitle">论文与科研工坊</strong>
-                  <span class="welcome-studio-card__desc" data-i18n="welcome.studio.paperDesc">零幻觉审稿、真引文核查、双栏精译、播客与宣讲视频</span>
-                </span>
-                <span class="welcome-studio-card__arrow" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></span>
-              </button>
-              <button type="button" class="welcome-studio-card" data-studio-card="deliverables" data-tofu-action="launchStudioCard('deliverables')">
-                <span class="welcome-studio-card__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:16px;height:16px"><path d="M2 3h20"/><path d="M21 3v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3"/><path d="m7 21 5-5 5 5"/></svg></span>
-                <span class="welcome-studio-card__body">
-                  <span class="welcome-studio-card__eyebrow">03 · DELIVER</span>
-                  <strong class="welcome-studio-card__title" data-i18n="welcome.studio.deliverableTitle">一键交付工坊</strong>
-                  <span class="welcome-studio-card__desc" data-i18n="welcome.studio.deliverableDesc">启动顶会论文精修、Morph PPT 或动画讲解视频</span>
-                </span>
-                <span class="welcome-studio-card__arrow" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></span>
-              </button>
-              <button type="button" class="welcome-studio-card" data-studio-card="subscriptions" data-tofu-action="launchStudioCard('subscriptions')">
-                <span class="welcome-studio-card__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:16px;height:16px"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg></span>
-                <span class="welcome-studio-card__body">
-                  <span class="welcome-studio-card__eyebrow">04 · FABRIC</span>
-                  <strong class="welcome-studio-card__title" data-i18n="welcome.studio.subsTitle">聚合订阅与多机</strong>
-                  <span class="welcome-studio-card__desc" data-i18n="welcome.studio.subsDesc">合体 ChatGPT / Claude / Gemini / Kimi 额度与多台电脑</span>
-                </span>
-                <span class="welcome-studio-card__arrow" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></span>
-              </button>
-            </div>
-            <div class="welcome-studio-edition-bar">
-              <span data-i18n="welcome.studio.editionBarNote">ToFu Studio · 本地优先离线 Ed25519 授权，自带订阅零算力加价</span>
-              <button type="button" class="welcome-studio-edition-link" data-i18n="welcome.studio.editionBarAction" data-tofu-action="jumpToSetting('edition')">管理版本与授权 →</button>
-            </div>
-          </div>
-          <div class="welcome-browser-install" id="welcomeBrowserInstall">
-            <div class="welcome-browser-install__copy">
-              <strong data-i18n="welcome.installBrowserTitle">推荐：安装浏览器扩展</strong>
-              <span data-i18n="welcome.installBrowserBody">在你已登录的网页里读取、点击和填表；只需安装一次。</span>
-            </div>
-            <button type="button" class="ui-btn ui-btn--primary welcome-browser-install__action" data-i18n="welcome.installBrowserAction" data-tofu-action="openBrowserExtensionModal()">安装浏览器扩展</button>
-          </div>
         </div>
       </div>
     </div>
@@ -621,7 +569,7 @@
             <nav class="turn-nav" id="turnNav" data-empty="true" data-i18n-aria-label="conversationBar.turns" aria-label="Turns"></nav>
           </div>
           <div class="input-row">
-            <textarea id="userInput" placeholder="Type your message..." data-i18n-placeholder="chat.messagePlaceholder" rows="1" data-tofu-action-keydown="handleKeyDown(event)"></textarea>
+            <textarea id="userInput" aria-label="Message" data-i18n-aria-label="chat.messagePlaceholder" placeholder="Type your message…" data-i18n-placeholder="chat.messagePlaceholder" rows="1" data-tofu-action-keydown="handleKeyDown(event)"></textarea>
           </div>
           <div class="input-actions">
             <!-- ★ Attach files — leftmost toolbar affordance (the conventional "+"
@@ -634,11 +582,11 @@
             <!-- ── Primary: Model & Depth ── -->
             <div class="input-group" id="modelGroup">
               <div class="preset-toggle-wrapper" id="presetWrapper">
-                <div class="preset-toggle" id="presetToggle" data-model="" data-tofu-action="togglePresetDropdown(event)" title="Select model">
+                <button type="button" class="preset-toggle" id="presetToggle" aria-controls="presetDropdown" aria-expanded="false" data-model="" data-tofu-action="togglePresetDropdown(event)" title="Select model">
                   <span class="ps-icon"></span>
                   <span class="ps-label">Model</span>
                   <span class="ps-arrow"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></span>
-                </div>
+                </button>
                 <div class="preset-dropdown" id="presetDropdown">
                   <!-- ★ Model search — lives OUTSIDE #presetDropdownList so it survives
                        list rebuilds; shown by _populateModelDropdown() only when the
@@ -748,11 +696,11 @@
             <button class="mic-btn" id="micBtn" data-tofu-action="toggleVoiceInput()" data-i18n-title="voice.tooltip" title="Voice input" style="display:none">
               <svg class="mic-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
             </button>
-            <div class="search-mode-toggle" id="searchModeToggle" data-mode="off" data-tofu-action="cycleSearchMode()" data-i18n-title="search.toggleTooltip" title="Web search — click to toggle on/off">
+            <button type="button" class="search-mode-toggle" id="searchModeToggle" aria-pressed="false" data-mode="off" data-tofu-action="cycleSearchMode()" data-i18n-title="search.toggleTooltip" title="Web search — click to toggle on/off">
               <span class="sm-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg></span>
               <span class="sm-label">Search</span>
               <span class="sm-mode-pill">OFF</span>
-            </div>
+            </button>
             <button class="send-btn" id="sendBtn" data-tofu-action="sendMessage()" title="Send (Enter)">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 12L20 12"/><path d="M13 5l7 7-7 7"/></svg>
             </button>
@@ -803,6 +751,10 @@
             </button>
           </div>
         </div>
+        <div class="welcome-shortcuts">
+          <div id="welcomeStudioLaunchpadHost"></div>
+          <button type="button" class="ui-btn ui-btn--ghost welcome-browser-install" id="welcomeBrowserInstall" data-i18n="welcome.installBrowserAction" data-tofu-action="openBrowserExtensionModal()">安装浏览器扩展</button>
+        </div>
         <div class="input-footer"><span class="input-hint" id="inputHint">Enter send · Ctrl+Enter / Shift+Enter newline · <svg class="input-hint-clip" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"/></svg> or drop files</span></div>
       </div>
     </div>
@@ -822,7 +774,8 @@
 
     <div class="settings-body">
       <!-- Tab Navigation (left sidebar) -->
-      <nav class="settings-tabs">
+      <nav class="settings-tabs" aria-label="Settings" data-i18n-aria-label="settings.title">
+        <select class="settings-tab-select" id="settingsTabSelect" aria-label="Settings" data-i18n-aria-label="settings.title"></select>
         <button class="settings-tab active" data-tab="general" data-tofu-action="switchSettingsTab('general')">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
           <span data-i18n="settings.tabGeneral">通用</span>

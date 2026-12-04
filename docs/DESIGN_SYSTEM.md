@@ -607,14 +607,13 @@ flat accent buttons; and visual iteration required booting the full backend.
   controls/workflows, update log/steps, preview/file-change/project modals, tool
   row/search/terminal/command styles, tooltips) to strict design tokens (raising
   strictly gated CSS files to 141 and dropping unchanged legacy copies to 46).
-- Align the welcome screen's Studio Launchpad, edition bar, browser-extension
-  card (de-escalating `.welcome-browser-install__action` to a calm tonal
-  secondary control so the Launchpad and primary Send CTA own focus), and
-  composer along one `--conversation-reading-measure` (800px) column; harmonize
-  mobile composer toolbar controls (`+`, model picker, `···`, search, send) to a
-  shared `--radius-sm` geometry; and tighten conversation turn action cadence
-  and Studio Launchpad card wrapping (`text-wrap: pretty`) in `39-shell-polish.css`
-  and `40-welcome-studio-launchpad.css`.
+- The new-chat shell centers the brand, composer and workspace shortcuts on
+  one reading measure. The shortcuts carry only destination labels. Extension
+  setup appears as a secondary action while the devices projection calls for it.
+  Existing conversations dock the composer along the transcript measure.
+- The Settings sidebar supplies labels and groups to a native section picker on
+  narrow screens. The active panel controls selection in both views, including
+  when a feature opens a specific Settings section directly.
 - Deepen Tofu `--info-text` to `#335E7A` (5.45:1 AA on `--info-bg`), finish
   dark-mode parity across Settings sub-panels, `.stg-field` inputs/labels, and
   the Log Clean banner (retiring 48 lines of Tofu-only `.log-clean-*` overrides

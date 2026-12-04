@@ -76,7 +76,7 @@ function harness(input = 'work', folder: { name: string; color: unknown } | null
     composerTranslationStatus: { refresh: noop },
     _purgeEmptyConvs: noop, renderComposerModelNotice: noop, renderConversationList: noop,
     _conversationDisplayTitle: (value: string) => value, t: (key: string) => key, escapeHtml: (value: string) => value,
-    brandLogoImgAttrs: () => '', _welcomePillsHtml: () => '', buildTurnNav: noop,
+    brandLogoImgAttrs: () => '', buildTurnNav: noop,
     renderPendingQueueUI: noop, updateSendButton: noop, _resetToolsToDefaults: noop,
     reconcileConversationCatalogMetadata: noop, _setComposerTaskUiHint: noop,
     captureActiveConversationSettings: noop, _showOptimisticUserTurn: () => ['user', 'assistant'], _removeOptimisticUserTurn: noop,
@@ -395,6 +395,6 @@ describe('actual newChat folder badge security', () => {
     const h = harness('', null); h.newChat();
     expect(document.getElementById('topbarTitle')?.textContent).toBe('New Chat');
     expect(document.querySelector('.topbar-folder-badge, .welcome-folder-badge')).toBeNull();
-    expect(document.querySelector('#welcome .feature-pills')).not.toBeNull();
+    expect(document.querySelector('#welcome .tofu-brand')).not.toBeNull();
   });
 });

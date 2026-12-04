@@ -1016,6 +1016,9 @@ impl MockValidator {
                 tenant_id: None,
             },
         );
+        let mut channel_admin = tokens["tofu_live_owner1"].clone();
+        channel_admin.scopes.insert("admin".to_owned());
+        tokens.insert("tofu_live_channel_admin".to_owned(), channel_admin);
         tokens.insert(
             "tofu_live_owner2".to_owned(),
             AuthContext {
@@ -3244,5 +3247,154 @@ async fn channel_approval_authenticates_owner_and_queues_once_without_proxying()
     assert_eq!(store.get_record(ns, new).unwrap().0["itemId"], "ob123");
     assert!(store.get_record(ns, old).is_none());
     assert_eq!(wake.0.load(Ordering::SeqCst), 2);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn github_settings_verifies_before_rotation_and_preserves_active_token_on_conflict() {
+    use sha2::{Digest, Sha256};
+    use tofu_front_host::routes::execution::{TaskExecutionFailure, TaskExecutionPort};
+
+    struct Probe {
+        requests: AtomicUsize,
+        store: Arc<Wave3MockStore>,
+    }
+
+    impl TaskExecutionPort for Probe {
+        fn start_task(&self, _: i64, _: &Value) -> Result<Value, TaskExecutionFailure> {
+            panic!("account update should not start a task")
+        }
+
+        fn abort_task(&self, _: i64, _: &str) -> Result<Value, TaskExecutionFailure> {
+            panic!("account update should not abort a task")
+        }
+
+        fn prepare_github_account(
+            &self,
+            owner: i64,
+            token: &str,
+            plan: &Value,
+        ) -> Result<Value, TaskExecutionFailure> {
+            assert_eq!(owner, 1);
+            assert_eq!(plan["api_base"], "https://api.github.com");
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            if token == "fixture-refused-token" {
+                return Ok(json!({"error":"auth_failed"}));
+            }
+            if token == "fixture-stale-token" {
+                let (mut account, version) = self
+                    .store
+                    .get_record("channels.v1", "u1/account/github")
+                    .unwrap();
+                account["winner"] = json!("concurrent update");
+                self.store
+                    .seed_record("channels.v1", "u1/account/github", account, version + 1);
+            }
+            let mut account = plan["current"].clone();
+            if let Some(enabled) = plan["update"]["enabled"].as_bool() {
+                account["enabled"] = json!(enabled);
+            }
+            account["identity"] = json!({"uid":"19","mis":"local-owner"});
+            account["credential"] = plan["credential"].clone();
+            account["credential"]["verifiedFingerprint"] =
+                json!(format!("{:x}", Sha256::digest(token)));
+            Ok(json!({"account":account}))
+        }
+    }
+
+    let store = Wave3MockStore::new();
+    let execution = Arc::new(Probe {
+        requests: AtomicUsize::new(0),
+        store: store.clone(),
+    });
+    let (server, data, _) =
+        start_wave3_server_with_execution(store.clone(), None, Some(execution.clone())).await;
+    let path = "/api/v4/channels/github";
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_channel_admin"),
+        ("Content-Type", "application/json"),
+    ];
+    let rejected = send_req(
+        server.addr,
+        "PUT",
+        path,
+        auth,
+        br#"{"enabled":true,"token":"fixture-refused-token"}"#,
+    )
+    .await;
+    assert_eq!(rejected.status, 400);
+    assert!(store
+        .get_record("channels.v1", "u1/account/github")
+        .is_none());
+    let vault_path = data.join("config/credentials_vault.json");
+    assert!(!vault_path.exists());
+
+    let enabled = send_req(
+        server.addr,
+        "PUT",
+        path,
+        auth,
+        br#"{"enabled":true,"token":"fixture-original-token"}"#,
+    )
+    .await;
+    assert_eq!(enabled.status, 200);
+    let public = enabled.json();
+    assert_eq!(public["data"]["enabled"], true);
+    assert_eq!(public["data"]["identity"]["uid"], "19");
+    assert!(public["data"]["credential"]
+        .get("verifiedFingerprint")
+        .is_none());
+    let name = public["data"]["credential"]["name"].as_str().unwrap();
+    assert!(name.starts_with("channel.u1.github.token."));
+    let vault = |path: &std::path::Path| {
+        serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap()
+    };
+
+    let conflicts = send_req(
+        server.addr,
+        "PUT",
+        path,
+        auth,
+        br#"{"token":"fixture-stale-token"}"#,
+    )
+    .await;
+    assert_eq!(conflicts.status, 409);
+    let active = store
+        .get_record("channels.v1", "u1/account/github")
+        .unwrap()
+        .0;
+    assert_eq!(active["winner"], "concurrent update");
+    assert_eq!(active["credential"]["name"], name);
+    assert_eq!(vault(&vault_path)["entries"].as_object().unwrap().len(), 1);
+    assert!(vault(&vault_path)["entries"][name].is_object());
+
+    let rotated = send_req(
+        server.addr,
+        "PUT",
+        path,
+        auth,
+        br#"{"token":"fixture-rotated-token"}"#,
+    )
+    .await;
+    assert_eq!(rotated.status, 200);
+    let rotated = rotated.json();
+    let new_name = rotated["data"]["credential"]["name"].as_str().unwrap();
+    assert_ne!(new_name, name);
+    assert!(vault(&vault_path)["entries"][name].is_null());
+    assert!(vault(&vault_path)["entries"][new_name].is_object());
+
+    let disabled = send_req(
+        server.addr,
+        "PUT",
+        path,
+        auth,
+        br#"{"enabled":false,"apiBaseUrl":"https://127.0.0.1:4443"}"#,
+    )
+    .await;
+    assert_eq!(disabled.status, 200);
+    assert!(disabled.json()["data"]["credential"].is_null());
+    assert!(disabled.json()["data"]["identity"].is_null());
+    assert!(vault(&vault_path)["entries"][new_name].is_null());
+    assert_eq!(execution.requests.load(Ordering::SeqCst), 4);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }

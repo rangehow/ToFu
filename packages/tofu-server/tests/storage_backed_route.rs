@@ -98,7 +98,7 @@ fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Op
             let response = Message::Response(Response {
                 correlation_id: request.correlation_id,
                 schema_id: request.schema_id,
-                payload, status, error_code, error_message: None, retryable: false,
+                payload, status, error_message: error_code.clone(), error_code, retryable: false,
             });
             if write_frame(&mut writer, &response).is_err() { return; }
             continue;

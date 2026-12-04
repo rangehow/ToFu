@@ -13,10 +13,27 @@ use sha2::{Digest, Sha256};
 
 use super::scene_publication::{self, Replacement, Source};
 use super::subtitle_publication::{recover_subtitle_publication, sync_directory};
-use super::subtitle_revision::{probe, verify_media};
-use super::{concat, engine_helpers, gates, runtime_assets, srt, storyboard, template, timeline};
+use super::subtitle_revision::{burn_verified_subtitles, probe, verify_media, SubtitleBurn};
+use super::{
+    concat, engine_helpers, gates, runtime_assets, srt, storyboard, subtitle, template, timeline,
+};
+
+#[path = "initial_sources.rs"]
+mod initial_sources;
+pub use initial_sources::{accept_initial_video_from_artifact, InitialVideoArtifact};
 
 pub const INITIAL_TASK_PREFIX: &str = "motion-initial-";
+/// Use this boundary before entering the native initial-motion job namespace.
+pub fn is_initial_task_id(task: &str) -> bool {
+    task.strip_prefix(INITIAL_TASK_PREFIX)
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
 const REQUEST: &str = "initial_request.json";
 const MANIFEST: &str = "job.json";
 const STAGE: &str = ".initial-render";
@@ -38,6 +55,17 @@ struct StoredRequest {
     tenant_id: u64,
     owner_user_id: u64,
     spec: InitialVideoSpec,
+    // Keep the original request encoding and task ID when burning is disabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    burn_in: bool,
+    #[serde(default, skip_serializing_if = "is_first_attempt")]
+    attempt: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    storyboard: Option<Vec<Value>>,
+}
+
+fn is_first_attempt(attempt: &u64) -> bool {
+    *attempt == 0
 }
 
 #[derive(Debug)]
@@ -64,63 +92,117 @@ pub struct InitialVideoResult {
     pub scenes: usize,
 }
 
-/// The scope and exact input identify a single durable job. Only the winning
-/// acceptance publishes its immutable request. Callers may re-submit an
-/// unfinished job to the renderer, which takes a separate nonblocking lock.
+/// The scope and exact input identify a durable sequence of attempts. Repeat
+/// submissions reuse an unfinished or successful attempt and open a new
+/// attempt after a durable failure or cancellation.
 pub fn accept_initial_video(
     data_dir: &Path,
     tenant_id: u64,
     owner_user_id: u64,
     spec: &InitialVideoSpec,
 ) -> io::Result<InitialVideoAcceptance> {
+    accept_initial_video_with_subtitles(data_dir, tenant_id, owner_user_id, spec, false)
+}
+
+pub fn accept_initial_video_with_subtitles(
+    data_dir: &Path,
+    tenant_id: u64,
+    owner_user_id: u64,
+    spec: &InitialVideoSpec,
+    burn_in: bool,
+) -> io::Result<InitialVideoAcceptance> {
+    admit_initial_video(data_dir, tenant_id, owner_user_id, spec, burn_in, None)
+}
+
+fn admit_initial_video(
+    data_dir: &Path,
+    tenant_id: u64,
+    owner_user_id: u64,
+    spec: &InitialVideoSpec,
+    burn_in: bool,
+    storyboard: Option<Vec<Value>>,
+) -> io::Result<InitialVideoAcceptance> {
     if tenant_id == 0 || owner_user_id == 0 {
         return Err(invalid(
             "motion production requires an owning tenant and user",
         ));
     }
-    storyboard_for(spec)?;
-    let request = StoredRequest {
+    let mut request = StoredRequest {
         version: 1,
         tenant_id,
         owner_user_id,
         spec: spec.clone(),
+        burn_in,
+        attempt: 0,
+        storyboard,
     };
-    let encoded = serde_json::to_vec(&request)?;
-    let task_id = format!("{INITIAL_TASK_PREFIX}{:x}", Sha256::digest(&encoded));
+    let (scenes, _) = storyboard_for(&request)?;
+    let mut encoded = serde_json::to_vec(&request)?;
+    let first_task_id = task_id_for(&encoded);
     let jobs = directory(
         &directory(&data_dir.canonicalize()?, "motion_video")?,
         "jobs",
     )?;
     let _lock = lock(&jobs.join(".initial-admission.lock"), false)?;
-    let workdir = jobs.join(&task_id);
-    if let Some(meta) = metadata(&workdir)? {
+    // The atomically admitted jobs are the lineage. Walking it under the
+    // admission lock avoids a separate head pointer that can lag on restart.
+    let (task_id, workdir) = loop {
+        let task_id = task_id_for(&encoded);
+        let workdir = jobs.join(&task_id);
+        let Some(meta) = metadata(&workdir)? else {
+            break (task_id, workdir);
+        };
         if !meta.is_dir()
             || serde_json::from_slice::<StoredRequest>(&read(&workdir.join(REQUEST))?)? != request
         {
             return Err(invalid("motion production request identity changed"));
         }
         let state = job_manifest(&workdir, tenant_id, owner_user_id)?;
-        return Ok(InitialVideoAcceptance {
-            task_id,
-            workdir,
-            deduped: true,
-            terminal: is_terminal(&state),
-        });
-    }
+        match state["state"].as_str() {
+            Some("queued" | "running" | "done") => {
+                return Ok(InitialVideoAcceptance {
+                    task_id,
+                    workdir,
+                    deduped: true,
+                    terminal: is_terminal(&state),
+                });
+            }
+            Some("failed" | "aborted") => {
+                request.attempt = request
+                    .attempt
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("motion production attempt number overflow"))?;
+                encoded = serde_json::to_vec(&request)?;
+            }
+            _ => return Err(invalid("invalid motion production state")),
+        }
+    };
     let staging_name = format!(".{task_id}.accept");
     clear_directory(&jobs.join(&staging_name))?;
     let staging = directory(&jobs, &staging_name)?;
     let result = (|| {
         write_new(&staging.join(REQUEST), &encoded)?;
-        write_new(&staging.join("transcription.srt"), spec.srt.as_bytes())?;
+        let storyboard_subtitles;
+        let source_subtitles = if request.storyboard.is_some() {
+            storyboard_subtitles = engine_helpers::build_sidecar_srt(&scenes);
+            &storyboard_subtitles
+        } else {
+            &spec.srt
+        };
         write_new(
-            &staging.join(MANIFEST),
-            &serde_json::to_vec(&json!({
-                "schema_version":1, "task_id":task_id, "user_id":owner_user_id, "tenant_id":tenant_id,
-                "source_kind":"scenes", "width":spec.width, "height":spec.height, "quality":spec.quality,
-                "narration":false, "burn_in":false, "state":"queued", "initial_production_version":1,
-            }))?,
+            &staging.join("transcription.srt"),
+            source_subtitles.as_bytes(),
         )?;
+        let mut manifest = json!({
+            "schema_version":1, "task_id":task_id, "user_id":owner_user_id, "tenant_id":tenant_id,
+            "source_kind":"scenes", "width":spec.width, "height":spec.height, "quality":spec.quality,
+            "narration":false, "burn_in":burn_in, "state":"queued", "initial_production_version":1,
+        });
+        if request.attempt > 0 {
+            manifest["initial_attempt"] = json!(request.attempt);
+            manifest["initial_request_task_id"] = json!(first_task_id);
+        }
+        write_new(&staging.join(MANIFEST), &serde_json::to_vec(&manifest)?)?;
         sync_directory(&staging)?;
         fs::rename(&staging, &workdir)?;
         sync_directory(&jobs)
@@ -135,6 +217,10 @@ pub fn accept_initial_video(
         deduped: false,
         terminal: false,
     })
+}
+
+fn task_id_for(encoded: &[u8]) -> String {
+    format!("{INITIAL_TASK_PREFIX}{:x}", Sha256::digest(encoded))
 }
 
 /// A second executor receives WouldBlock while the original worker holds the
@@ -164,11 +250,9 @@ pub fn render_initial_video(
         || manifest["width"] != stored.spec.width
         || manifest["height"] != stored.spec.height
         || manifest["quality"] != stored.spec.quality
-        || manifest["task_id"]
-            != format!(
-                "{INITIAL_TASK_PREFIX}{:x}",
-                Sha256::digest(serde_json::to_vec(&stored)?)
-            )
+        || manifest["burn_in"] != stored.burn_in
+        || manifest["initial_attempt"].as_u64().unwrap_or(0) != stored.attempt
+        || manifest["task_id"] != task_id_for(&serde_json::to_vec(&stored)?)
     {
         return Err(invalid("motion production inputs changed after admission"));
     }
@@ -182,7 +266,7 @@ pub fn render_initial_video(
         request,
         &job,
         &stage,
-        &stored.spec,
+        &stored,
         &manifest,
         &mut |command| {
             if is_cancelled() {
@@ -213,13 +297,17 @@ pub fn render_initial_video(
     result
 }
 
-fn storyboard_for(spec: &InitialVideoSpec) -> io::Result<(Vec<Value>, Value)> {
+fn storyboard_for(request: &StoredRequest) -> io::Result<(Vec<Value>, Value)> {
+    let spec = &request.spec;
     if !matches!(
         (spec.width, spec.height),
         (1080, 1440 | 1920 | 1080) | (1920, 1080)
     ) || !matches!(spec.quality.as_str(), "draft" | "standard" | "high")
     {
         return Err(invalid("invalid motion production aspect or quality"));
+    }
+    if let Some(saved) = &request.storyboard {
+        return Ok(with_timeline(saved.clone()));
     }
     let (entries, skipped) = srt::parse_srt(&spec.srt);
     if entries.is_empty() || skipped != 0 {
@@ -235,29 +323,34 @@ fn storyboard_for(spec: &InitialVideoSpec) -> io::Result<(Vec<Value>, Value)> {
     }
     let span = srt::total_span(&entries);
     // Original fallback storyboard defaults and template duration floor.
-    let mut scenes = storyboard::build_storyboard(&entries, 2.0, 6.0, 12.0);
+    let scenes = storyboard::build_storyboard(&entries, 2.0, 6.0, 12.0);
     let findings = gates::check_storyboard(&json!(scenes), [span.0, span.1], 0.1);
     if !findings.is_empty() {
         return Err(invalid(findings.join(" | ")));
     }
+    Ok(with_timeline(scenes))
+}
+
+fn with_timeline(mut scenes: Vec<Value>) -> (Vec<Value>, Value) {
     for scene in &mut scenes {
         let duration =
             scene["end"].as_f64().unwrap_or_default() - scene["start"].as_f64().unwrap_or_default();
         scene["content_duration_s"] = json!(duration.max(0.5));
     }
-    Ok(timeline::normalise_timeline_contract(&scenes, None, FPS))
+    timeline::normalise_timeline_contract(&scenes, None, FPS)
 }
 
 fn render_and_publish(
     request: &InitialVideoRender<'_>,
     job: &Path,
     stage: &Path,
-    spec: &InitialVideoSpec,
+    stored: &StoredRequest,
     manifest: &Value,
     run: &mut dyn FnMut(&mut Command) -> io::Result<Output>,
     begin_publication: impl FnOnce() -> bool,
 ) -> io::Result<InitialVideoResult> {
-    let (scenes, timeline) = storyboard_for(spec)?;
+    let spec = &stored.spec;
+    let (scenes, timeline) = storyboard_for(stored)?;
     if format!("{:x}", Sha256::digest(GSAP)) != runtime_assets::GSAP_SHA256 {
         return Err(invalid(
             "embedded GSAP does not match the verified runtime asset",
@@ -348,11 +441,48 @@ fn render_and_publish(
         .expect("generated film duration");
     verify_media(&info, spec.width, spec.height, expected, false)?;
     let duration = info["duration"].as_f64().expect("verified film duration");
-    fs::copy(master, stage.join("final.mp4"))?;
-    write_new(
-        &stage.join("final.srt"),
-        engine_helpers::build_sidecar_srt(&scenes).as_bytes(),
-    )?;
+    let sidecar = engine_helpers::build_sidecar_srt(&scenes);
+    write_new(&stage.join("final.srt"), sidecar.as_bytes())?;
+    let duration = if manifest["burn_in"] == true {
+        let (cues, skipped) = srt::parse_srt(&sidecar);
+        if cues.is_empty() || skipped != 0 {
+            return Err(invalid("the film has no valid timed subtitle sidecar"));
+        }
+        let style = subtitle::style_geometry(spec.width, spec.height, "", "");
+        let verified = burn_verified_subtitles(
+            &SubtitleBurn {
+                stage,
+                master: &master,
+                previous: None,
+                duration,
+                audio: false,
+                // Initial inline production uses the installed default fonts.
+                manifest: &Value::Null,
+                style: &style,
+                ffmpeg: request.ffmpeg,
+                ffprobe: request.ffprobe,
+            },
+            &cues,
+            run,
+        )?;
+        let style_snapshot = json!({"overrides": {
+            "font_name":style["font_name"], "font_px":style["font_px"],
+            "margin_v":style["margin_v"], "outline":style["outline"],
+        }});
+        write_new(
+            &stage.join("subtitle_style.json"),
+            &serde_json::to_vec(&style_snapshot)?,
+        )?;
+        replacements.push(replacement(
+            job,
+            stage,
+            PathBuf::from("subtitle_style.json"),
+        )?);
+        verified.duration
+    } else {
+        fs::copy(master, stage.join("final.mp4"))?;
+        duration
+    };
     write_new(&stage.join("scenes.json"), &serde_json::to_vec(&scenes)?)?;
     let mut final_manifest = manifest.clone();
     final_manifest["state"] = json!("done");
@@ -417,7 +547,7 @@ fn job_manifest(job: &Path, tenant_id: u64, owner_user_id: u64) -> io::Result<Va
         || state["tenant_id"] != tenant_id
         || state["user_id"] != owner_user_id
         || state["initial_production_version"] != 1
-        || !task.starts_with(INITIAL_TASK_PREFIX)
+        || !is_initial_task_id(task)
         || job.file_name().and_then(|name| name.to_str()) != Some(task)
     {
         return Err(missing("motion production job was not found"));

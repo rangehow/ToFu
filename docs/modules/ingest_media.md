@@ -433,13 +433,25 @@ process-local for the original one-hour retention window. The film and style
 use the durable recovery receipt independently of live replay.
 
 The Rust initial-production owner accepts inline SRT for a silent film with
-local template scenes and a separate subtitle track. It scopes its durable
-request and task ID to the authenticated tenant, user and exact inputs. A
-repeat submission returns the original ID. Each attempt takes a per-job lock,
-so an abandoned attempt can resume on resubmission while an active attempt
-keeps exclusive control. HyperFrames renders the scenes, FFmpeg assembles
+local template scenes and a separate subtitle track. When burn-in is requested,
+it verifies subtitle visibility with the shared subtitle codec and stores the
+initial style beside the final film and silent master. Requests without burn-in
+retain their existing task IDs and can resume from their original records.
+The authenticated tenant, user and exact inputs identify a sequence of
+attempts. Resubmission reuses the active or successful attempt. A failed or
+cancelled attempt retains its terminal record, and resubmission starts a new
+attempt with its own task ID. Each attempt takes a per-job lock, so an
+abandoned attempt can resume on resubmission while an active attempt keeps
+exclusive control. HyperFrames renders the scenes, FFmpeg assembles
 the film and FFprobe checks the scene and final video before the existing
 media publication receipt installs the artifacts and marks the job finished.
+
+The owner also accepts the saved `final.srt` or `scenes.json` from a
+completed native Motion job belonging to the same tenant and user. It reads
+the fixed artifact under the film publication lock and snapshots its contents
+at admission. Saved storyboards supply text, timing and transitions for the
+local template renderer. Each source uses the same 2 MiB text budget as
+inline Motion submissions.
 
 **Media toolchain — Problem:** rendering and frame extraction need FFmpeg with libx264 and libass, but a mandatory dependency taxes every chat-only install and adds a failure surface unrelated to chat. **Decision:** development and isolated verification resolve the declared persistent `ffmpeg` project toolchain, which tracks the current conda-forge release; released builds bootstrap a pinned `imageio-ffmpeg` wheel (`PINNED_IMAGEIO_FFMPEG`, bundled FFmpeg recorded beside it) on first use, so a future FFmpeg release cannot change shipped behavior by removing an option the code still passes. **Alternatives considered:** a mandatory `install.sh` dependency (larger install, new failure surface) and an unpinned `pip install imageio-ffmpeg` (the wheel already drifted to an FFmpeg release that removed `-vsync`, breaking real extraction until the code used `-fps_mode`).
 

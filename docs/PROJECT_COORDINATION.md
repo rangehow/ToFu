@@ -8248,3 +8248,11 @@ Batch dispatch validates the whole immutable manifest and every child owner
 before any child can enter the queue. It reports each child independently.
 A busy child can remain deferred while a sibling is durably queued. An
 unconfirmed queue response retains the existing association for an exact retry.
+
+The SQL Sidecar applies the same staged association check and one-request
+reservation in its record and Attempt transaction. An injected failure at
+worker entry rolls back the reservation together with the Attempt state.
+Settlement reuses the versioned dispatch record and command receipt.
+The HTTP and resident-worker path currently reads storage.v2. SQLite Sidecar
+execution through that path also requires an authenticated storage.v1 client
+integration.

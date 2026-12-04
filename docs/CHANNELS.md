@@ -1054,8 +1054,9 @@ written, and editable, by many people.
   origin for redirects and pagination. A proven failure before submission
   stays queued. An ambiguous POST is settled through exact-marker history. An
   explicit rate-limit refusal can retry after a complete history read.
-  The native Settings flow still requires the GitHub token verification
-  callback for newly enabled accounts.
+  GitHub Settings verifies credentials through the authenticated resident
+  owner and the same shared outbound policy. A provider rejection leaves
+  the current account and its vault entry available.
   The real-child regression uses TofuDB and a loopback HTTPS GitHub mock:
   `cargo test --locked --offline --manifest-path packages/tofu-mcp/Cargo.toml --test native_github_outbox`.
 - **Rate limits.** `retry-after`, else `x-ratelimit-remaining: 0` until
@@ -1066,7 +1067,14 @@ written, and editable, by many people.
 - **Token.** The notifications endpoints accept only a personal access token
   (classic) with `notifications` or `repo`. A token pasted in Settings is
   verified with `GET /user` and `GET /notifications` before it is stored, in
-  the owner-scoped vault entry `channel.u<owner>.github.token`. The vault
+  a unique owner-scoped vault entry under `channel.u<owner>.github.token.`.
+  The account pointer changes with one version-checked write. A conflict
+  retires the staged token, a lost response retains it, and a confirmed
+  rotation retires the previous managed entry. Existing unsuffixed keys
+  remain readable. The sender checks the verified token fingerprint from
+  the private account record against the current vault value. Changing the
+  GitHub API URL clears its old identity and requires an explicit credential
+  for the new URL. The vault
   reserves `channel.` entries from agents (vault index, `run_command`) and
   from the generic credential routes, so no agent can post outside the
   outbox and its reply policy; the owner may instead choose an existing

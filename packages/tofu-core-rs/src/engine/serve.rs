@@ -2887,6 +2887,17 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let browser = tofu_browser::bridge::BrowserBridge::new(config.data_root.join("config"));
     handler.bind_browser(Arc::clone(&browser));
     if let Some(ref mcp) = mcp_client {
+        let probe = Arc::clone(mcp);
+        let bound_owner = authority.owner_user_id;
+        handler.bind_github_account_probe(Arc::new(move |owner, mut params| {
+            if owner != bound_owner {
+                return Err("control_refused".into());
+            }
+            params["owner_user_id"] = json!(owner);
+            probe
+                .request("channel_github_account_probe", params, None)
+                .map_err(|_| "control_unavailable".to_owned())
+        }));
         let mcp_bg = Arc::clone(mcp);
         handler.set_mcp_reconcile_hook(Arc::new(move |owner, server, action| {
             let _ = mcp_bg.reconcile_server(owner, &server, &action);

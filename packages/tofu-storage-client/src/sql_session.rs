@@ -237,6 +237,7 @@ fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
         text("namespace"),
         Some(
             "project.coordination.binding.v1"
+                | "project.dispatch.v1"
                 | "project.dispatch.stop.v1"
                 | "conversation.pending_abort.v1"
         )

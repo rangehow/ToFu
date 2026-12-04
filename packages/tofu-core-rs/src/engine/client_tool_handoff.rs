@@ -280,3 +280,72 @@ mod tests {
         ));
     }
 }
+
+/// A headless request owns exactly its declared client tools.
+pub struct ClientOnlyToolPort {
+    registry: Arc<super::resident::ActiveTurnRegistry>,
+    owner: u64,
+    task: String,
+    tools: std::collections::HashMap<String, ClientTool>,
+}
+
+impl ClientOnlyToolPort {
+    pub fn new(
+        registry: Arc<super::resident::ActiveTurnRegistry>,
+        owner: u64,
+        task: &str,
+        provider_tools: &mut [Value],
+    ) -> Result<Self, String> {
+        if provider_tools.iter().any(|tool| tool["idempotent"] == true) {
+            return Err(
+                "Declared idempotent reuse is unavailable for headless client tools.".into(),
+            );
+        }
+        let tools = ClientTool::prepare(provider_tools, &Default::default())?;
+        if tools.is_empty() || tools.len() != provider_tools.len() {
+            return Err(
+                "Headless tool calls require a non-empty catalog of custom__ client tools.".into(),
+            );
+        }
+        Ok(Self {
+            registry,
+            owner,
+            task: task.to_owned(),
+            tools,
+        })
+    }
+}
+
+impl super::ports::ToolPort for ClientOnlyToolPort {
+    fn run_with_live_events(
+        &self,
+        call: &super::types::ToolCall,
+        _round: u32,
+        _operation_id: &str,
+        publish: super::ports::ToolEventPublisher,
+        cancel: &CancelToken,
+    ) -> super::types::ToolRun {
+        match self.tools.get(&call.name) {
+            Some(tool) => tool.invoke(&self.registry, self.owner, &self.task, call, publish),
+            None => self.run(call, cancel),
+        }
+    }
+
+    fn effect_class(&self, name: &str) -> super::types::EffectClass {
+        if self.tools.get(name).is_some_and(|tool| tool.write) {
+            super::types::EffectClass::Mutating
+        } else {
+            super::types::EffectClass::ReadOnly
+        }
+    }
+
+    fn requires_live_events(&self, _name: &str) -> bool {
+        true
+    }
+
+    fn run(&self, _call: &super::types::ToolCall, _cancel: &CancelToken) -> super::types::ToolRun {
+        super::types::ToolRun::RefusedBeforeEntry {
+            reason: "The task cannot run that tool outside its declared client handoff.".into(),
+        }
+    }
+}

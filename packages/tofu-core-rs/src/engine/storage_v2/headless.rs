@@ -1,0 +1,215 @@
+//! Storage.v2 binding for tasks with no saved conversation. The accepted
+//! task-result checkpoint owns the transcript and the indexed task stream owns
+//! its event ordering. Both settle in the same transaction.
+
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use tofu_storage_client::StorageV2Client;
+
+use crate::engine::ports::{DurableStore, StoreError};
+
+pub struct HeadlessTaskStore {
+    client: Arc<StorageV2Client>,
+    task_id: String,
+    state: Mutex<HeadlessState>,
+}
+
+struct HeadlessState {
+    record: Value,
+    version: u64,
+    next_sequence: u64,
+    terminal_at: Option<u64>,
+}
+
+impl HeadlessTaskStore {
+    pub fn new(
+        client: Arc<StorageV2Client>,
+        owner: u64,
+        task_id: &str,
+        record: Value,
+        version: u64,
+    ) -> Result<Self, StoreError> {
+        if owner == 0
+            || client.owner_id() != owner
+            || task_id.is_empty()
+            || version == 0
+            || record["task_id"] != task_id
+            || record["user_id"] != owner
+            || record["status"] != "running"
+        {
+            return Err(protocol(
+                "Headless checkpoint does not belong to the accepted task.",
+            ));
+        }
+        Ok(Self {
+            client,
+            task_id: task_id.to_owned(),
+            state: Mutex::new(HeadlessState {
+                record,
+                version,
+                next_sequence: 2,
+                terminal_at: None,
+            }),
+        })
+    }
+
+    fn event(&self, event: &Value, sequence: u64) -> Value {
+        let mut event = event.clone();
+        event["taskId"] = json!(self.task_id);
+        event["seq"] = json!(sequence);
+        event
+    }
+
+    fn checkpoint(
+        &self,
+        state: &mut HeadlessState,
+        record: Value,
+        event: Option<Value>,
+    ) -> Result<(), StoreError> {
+        let mut payload = json!({
+            "key": self.task_id, "user_id": self.client.owner_id(), "expected_version": state.version,
+            "guard_contract": "tofu.task-results.checkpoint.guard/v1", "value": record,
+        });
+        if let Some(event) = event {
+            payload["headless_event"] = event;
+        }
+        let id = format!(
+            "headless-task:{}:checkpoint:{}",
+            self.task_id, state.version
+        );
+        let ack = self.command("task_results.checkpoint", &payload, Some(&id))?;
+        let Some(next) = ack["version"]
+            .as_u64()
+            .filter(|next| *next >= state.version)
+            .filter(|_| ack["key"] == self.task_id && ack["owned"] == true)
+        else {
+            return Err(protocol("Storage did not confirm the headless checkpoint."));
+        };
+        state.record = record;
+        state.version = next;
+        Ok(())
+    }
+
+    fn command(&self, name: &str, payload: &Value, id: Option<&str>) -> Result<Value, StoreError> {
+        self.client
+            .command(name, payload.as_object(), id, None)
+            .map_err(|error| StoreError {
+                transient: error.is_transient(),
+                not_dispatched: error.request_not_dispatched,
+                code: error.code,
+                message: error.message,
+            })
+    }
+}
+
+impl DurableStore for HeadlessTaskStore {
+    fn commit_tool_intent(&self, intent: &Value) -> Result<(), StoreError> {
+        self.record_events(std::slice::from_ref(intent))
+    }
+
+    fn commit_tool_settlement(&self, settlement: &Value) -> Result<(), StoreError> {
+        self.record_events(std::slice::from_ref(settlement))
+    }
+
+    fn save_checkpoint(&self, checkpoint: &Value) -> Result<(), StoreError> {
+        let Some(messages) = checkpoint
+            .get("postMessages")
+            .filter(|value| value.is_array())
+        else {
+            return Err(protocol(
+                "Headless checkpoint requires a replayable message array.",
+            ));
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut record = state.record.clone();
+        record["messages_snapshot"] = messages.clone();
+        self.checkpoint(&mut state, record, None)
+    }
+
+    fn record_events(&self, events: &[Value]) -> Result<(), StoreError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let start = state.next_sequence;
+        let rows: Vec<_> = events.iter().enumerate().map(|(offset, event)| {
+            let sequence = start + offset as u64;
+            json!({
+                "task_id": self.task_id, "user_id": self.client.owner_id(), "sequence": sequence,
+                "event": self.event(event, sequence),
+            })
+        }).collect();
+        let reply = self.command("event.append_batch", &json!({"events": rows}), None)?;
+        let confirmed = reply["results"].as_array().is_some_and(|items| {
+            items.len() == events.len()
+                && items.iter().enumerate().all(|(offset, item)| {
+                    item["task_id"] == self.task_id
+                        && item["sequence"] == start + offset as u64
+                        && item["inserted"].is_boolean()
+                        && item.get("rejected").is_none()
+                })
+        });
+        if !confirmed {
+            return Err(protocol(
+                "Storage did not confirm the headless event batch.",
+            ));
+        }
+        state.next_sequence += events.len() as u64;
+        Ok(())
+    }
+
+    fn settle_terminal(&self, terminal: &Value, projection: &Value) -> Result<(), StoreError> {
+        let status = match projection["status"].as_str() {
+            Some("error" | "failed") => "error",
+            Some("aborted" | "interrupted") => "aborted",
+            _ if terminal["finishReason"] == "aborted" => "aborted",
+            _ => "done",
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let at = *state.terminal_at.get_or_insert_with(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+        });
+        let mut record = state.record.clone();
+        record["status"] = json!(status);
+        record["content"] = projection["content"].clone();
+        record["completed_at"] = json!(at);
+        record["metadata"]["finishReason"] = terminal["finishReason"].clone();
+        let error = &terminal["error"];
+        if let Some(message) = error
+            .as_str()
+            .or_else(|| error["message"].as_str())
+            .or_else(|| error["detail"].as_str())
+        {
+            record["error"] = json!(message);
+        }
+        let mut event = self.event(terminal, state.next_sequence);
+        event["type"] = json!(status);
+        event["status"] = json!(status);
+        event["content"] = projection["content"].clone();
+        self.checkpoint(&mut state, record, Some(event))
+    }
+
+    fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+        Ok(Vec::new())
+    }
+    fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+fn protocol(message: &str) -> StoreError {
+    StoreError {
+        code: "database_protocol_error".into(),
+        message: message.into(),
+        transient: false,
+        not_dispatched: false,
+    }
+}

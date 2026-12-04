@@ -17,6 +17,7 @@
 //!   and `store_artifact`.
 
 pub mod command;
+pub use super::client_tool_handoff::ClientOnlyToolPort;
 pub(crate) mod command_stdin;
 pub mod domain_cli;
 pub mod fs_ops;

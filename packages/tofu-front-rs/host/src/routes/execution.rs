@@ -62,6 +62,15 @@ pub const MAX_HUMAN_GATE_RESPONSE_LENGTH: usize = 8000;
 
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
+    fn start_headless_client_task(&self, _owner: i64, _request: &Value) -> Result<(), TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "execution_operation_unsupported",
+            "Execution operation unsupported",
+            "The execution owner cannot start a headless client-tool task.",
+        ))
+    }
+
     fn answer_client_tool(&self, _owner: i64, _task: &str, _body: &Value)
         -> Result<Value, TaskExecutionFailure>
     {

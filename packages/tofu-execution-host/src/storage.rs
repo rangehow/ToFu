@@ -39,6 +39,8 @@ use crate::engine::{EnginePorts, EnginePortsFactory};
 use crate::error::HostError;
 use crate::ops::StartRequest;
 
+mod headless;
+
 /// Composition defaults for the native engine factory.
 #[derive(Clone, Default)]
 pub struct NativeEngineConfig {
@@ -122,8 +124,23 @@ impl NativeEnginePortsFactory {
             .and_then(Value::as_u64)
             .filter(|value| *value > 0)
             .unwrap_or(4096);
+        let mut extra_headers = extra_headers;
+        let mut wire_model = task.model.clone();
+        if task.context.get("headlessCheckpoint").is_some() {
+            if let Some(model) = provider.get("wireModel").and_then(Value::as_str) {
+                wire_model = model.to_owned();
+            }
+            if let Some(headers) = provider.get("extraHeaders").and_then(|value| {
+                serde_json::from_value::<Vec<(String, String)>>(value.clone()).ok()
+            }) {
+                for (name, value) in headers {
+                    extra_headers.retain(|(key, _)| !key.eq_ignore_ascii_case(&name));
+                    extra_headers.push((name, value));
+                }
+            }
+        }
         let target = WireEndpointTarget {
-            wire_model_id: task.model.clone(),
+            wire_model_id: wire_model,
             base_url: base_url.clone(),
             api_key: api_key.clone(),
             protocol,
@@ -254,11 +271,17 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
     }
 
     fn validate(&self, task: &StartRequest) -> Result<(), HostError> {
+        if task.context.get("headlessCheckpoint").is_some() {
+            return self.headless_ports(task).map(|_| ());
+        }
         self.provider(task)?;
         self.store(task).map(|_| ())
     }
 
     fn ports(&self, task: &StartRequest) -> Result<EnginePorts, HostError> {
+        if task.context.get("headlessCheckpoint").is_some() {
+            return self.headless_ports(task);
+        }
         let provider = self.provider(task)?;
         let workspace = self.workspace(task);
         let mut tools = ProductionToolPort::new(

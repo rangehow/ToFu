@@ -127,6 +127,41 @@ navigation; matching only the URL or frame ID cannot distinguish same-URL
 replacement documents; assuming old receipts are current fabricates evidence;
 a new debugger session or permission is unnecessary for this result contract.
 
+### Single-document reads and compact snapshots
+
+The extension 5.9.3 observes a live tab with one Chrome script injection.
+`read_tab` captures the existing HTML payload and the bounded rendered text
+and records in the same isolated page invocation. Selector reads keep their
+element payload. Rendered extraction remains optional when the DOM walker
+fails, and an explicit frame still requires its authorized document ID.
+Combining the two observations avoids a Chrome round trip and prevents a
+navigation between them from producing a partial or mismatched receipt.
+Fetch and deep research reuse the corresponding extraction in their existing
+worlds and keep their document and origin checks.
+
+`page_snapshot` accepts `format: "compact"` for one line per heading or
+control, with names derived from the page's labels. Control lines carry
+the same refs used by page click, fill, press and select. Compact snapshots
+default to `scope: "viewport"`, which includes bounding rectangles that
+intersect the viewport. Request `scope: "document"` for controls outside
+it. The `truncated` flag marks when the existing element limit omitted
+eligible entries within the requested scope. Snapshot labels do not read
+the current value of editable fields. Refresh the snapshot after navigation
+or a material UI change.
+
+The default snapshot still returns the structured element list for the
+document. Both formats attach the Chrome document identity sampled by the
+same injection as the content. A snapshot of an embedded frame requires its
+explicit frame ID and authorization, with the frame URL in the receipt.
+Confirm the returned format and scope when talking to an older extension.
+The snapshot stays scoped to the selected document to honor that document's
+read authorization.
+
+Verify with `node --test tests/browser_observation.test.cjs` and the
+`page::tests` suite in the Rust browser crate. The compact format follows the
+observation and reference workflow in
+[Ego Lite's snapshot guide](https://www.egolite.app/document/en/docs/snapshot).
+
 ### Research origin continuity
 
 Problem: research checked the initial and final tab origins but could collect a

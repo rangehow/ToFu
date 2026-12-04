@@ -22,9 +22,22 @@ module.exports = async function frameAuthorityProbe({context, chrome, vm}) {
     const documentId = activeDocument;
     if (emptyRead) return [];
     const foreign = documentId !== 'document-child';
-    const result = {text: foreign ? 'FOREIGN_PRIVATE_CONTENT' : 'Child content',
+    let result = {text: foreign ? 'FOREIGN_PRIVATE_CONTENT' : 'Child content',
       url: foreign ? 'https://denied.test/private' : child, title: 'Child',
       found: true, success: true, clicked: true, elements: []};
+    if (details.func.name === '_extractContent') {
+      const text = {nodeType: 3, nodeValue: 'Document contents'};
+      const body = {nodeType: 1, tagName: 'BODY', firstChild: text, innerText: text.nodeValue};
+      const document = {
+        title: result.title, body,
+        documentElement: {outerHTML: '<body>Document contents</body>'},
+        querySelector: () => body,
+        querySelectorAll: () => [],
+      };
+      const page = vm.createContext({document, location: new URL(result.url),
+        getComputedStyle: () => ({display: 'block', visibility: 'visible'}), args: details.args});
+      result = vm.runInContext('(' + details.func.toString() + ')(...args)', page);
+    }
     if (replaceAfterRead && details.func.name === '_extractContent') activeDocument = 'document-foreign';
     return [{frameId: 3, documentId, result}];
   };
@@ -39,7 +52,9 @@ module.exports = async function frameAuthorityProbe({context, chrome, vm}) {
     catch (error) { return {error: error.message}; }
   }
   const state = await call('cmdPageState', params);
-  const read = await call('cmdReadTab', params);
+  const readParams = {...params, selector: undefined};
+  const read = await call('cmdReadTab', readParams);
+  const readInjections = injections.length;
   const commands = ['cmdPageSnapshot', 'cmdPageClick', 'cmdPageFill', 'cmdPagePress',
     'cmdPageSelect', 'cmdScrollPage', 'cmdWaitForElement', 'cmdPageExecute'];
   const actions = [];
@@ -60,6 +75,6 @@ module.exports = async function frameAuthorityProbe({context, chrome, vm}) {
   const empty = await call('cmdReadTab', params);
   emptyRead = false;
   replaceAfterRead = true;
-  const duringRead = await call('cmdReadTab', params);
-  return {state, read, actions, authorizedTargets, unpinned, stale, interruptedWait, empty, duringRead};
+  const duringRead = await call('cmdReadTab', readParams);
+  return {state, read, readInjections, actions, authorizedTargets, unpinned, stale, interruptedWait, empty, duringRead};
 };

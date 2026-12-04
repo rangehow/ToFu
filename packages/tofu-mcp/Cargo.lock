@@ -1970,6 +1970,7 @@ dependencies = [
  "tofu-browser",
  "tofu-contracts",
  "tofu-db",
+ "tofu-orchestration",
  "tofu-project",
  "tofu-resource-fabric",
  "tofu-storage-client",
@@ -2038,6 +2039,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-orchestration"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
+ "tofu-swarm",
+ "tofu-tasks-core",
+]
+
+[[package]]
 name = "tofu-project"
 version = "0.1.0"
 dependencies = [
@@ -2075,6 +2088,29 @@ dependencies = [
  "sha2 0.10.9",
  "tofu-db",
  "uuid",
+]
+
+[[package]]
+name = "tofu-swarm"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
+]
+
+[[package]]
+name = "tofu-tasks-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

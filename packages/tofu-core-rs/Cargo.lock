@@ -2655,6 +2655,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tofu-browser",
  "tofu-business-domains",
  "tofu-compaction",

@@ -178,7 +178,8 @@ pub fn compose_with_resident(
         config.data_dir.join("config"),
     ));
     let routes = routes.with_colab_transport(resource_network.clone())
-        .with_resource_endpoint_probe(resource_network);
+        .with_resource_endpoint_probe(resource_network)
+        .with_resource_oci_runtime(Arc::new(crate::oci_runtime::DockerRuntime::default()));
     let front_config = FrontConfig {
         listen: config.listen,
         upstream: config.placeholder_upstream(),

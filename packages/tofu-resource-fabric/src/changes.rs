@@ -7,6 +7,7 @@ use crate::{
     colab::{Runtime, RuntimeRequirement, RuntimeSpec},
     migration::{TreeVersion, WorkspaceMove},
     model_cutover::ModelCutover,
+    oci_service::{OciService, OciServiceSpec},
     path::RootPath,
     service_cutover::{service_endpoint, ServiceCutover, ServiceTarget},
     ResourceId, ServiceId, WorkspaceId,
@@ -67,6 +68,9 @@ pub enum ChangeIntent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         health_endpoint: Option<String>,
     },
+    DeployOciService {
+        spec: OciServiceSpec,
+    },
     RegisterService {
         name: String,
         endpoint: String,
@@ -118,6 +122,35 @@ pub enum Settlement {
     },
     ModelEndpoint {
         change: ModelEndpointChange,
+    },
+    OciService {
+        deployment: OciDeployment,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "phase", deny_unknown_fields)]
+pub enum OciDeployment {
+    Launching {
+        approver: String,
+        service: Option<OciService>,
+    },
+    Registering {
+        approver: String,
+        service: OciService,
+        resource_id: String,
+        config: Map<String, Value>,
+    },
+    Ready {
+        approver: String,
+        service: OciService,
+        resource_id: String,
+        revision: i64,
+    },
+    Failed {
+        approver: String,
+        service: Option<OciService>,
+        reason: String,
     },
 }
 
@@ -297,6 +330,9 @@ impl ChangeIntent {
             Self::MoveWorkspace { .. } | Self::RollbackWorkspace { .. } => {
                 Err("Workspace migration uses the workspace authority.".into())
             }
+            Self::DeployOciService { .. } => {
+                Err("An OCI deployment uses the container runtime authority.".into())
+            }
             Self::MoveModelEndpoint { .. } | Self::RollbackModelEndpoint { .. } => {
                 Err("A model endpoint cutover uses the model routing authority.".into())
             }
@@ -382,6 +418,11 @@ impl ChangeIntent {
             return Ok(json!({"intent": self}));
         }
         match self {
+            Self::DeployOciService { spec } => {
+                return Ok(
+                    json!({"intent":{"operation":"deploy_oci_service","spec":spec.normalize()?}}),
+                );
+            }
             Self::MoveModelEndpoint {
                 deployment_id,
                 target_connection_id,
@@ -473,7 +514,8 @@ impl ChangeIntent {
             | Self::MoveService { .. }
             | Self::RollbackService { .. }
             | Self::MoveModelEndpoint { .. }
-            | Self::RollbackModelEndpoint { .. } => unreachable!("handled before registration"),
+            | Self::RollbackModelEndpoint { .. }
+            | Self::DeployOciService { .. } => unreachable!("handled before registration"),
             Self::RegisterService { .. } => json!({
                 "operation": "register_service", "name": registration.value["name"],
                 "endpoint": registration.value["services"][0]["endpoint_ref"],
@@ -552,6 +594,13 @@ impl ChangeRecord {
                 }
                 WorkspaceMigration::Applied { revision, .. } => ("applied", Some(revision)),
                 WorkspaceMigration::Conflict { .. } => ("needs_reconciliation", None),
+            },
+            Settlement::OciService { deployment } => match deployment {
+                OciDeployment::Launching { .. } | OciDeployment::Registering { .. } => {
+                    ("applying", None)
+                }
+                OciDeployment::Ready { revision, .. } => ("applied", Some(revision)),
+                OciDeployment::Failed { .. } => ("needs_reconciliation", None),
             },
             Settlement::ModelEndpoint { change } => match change {
                 ModelEndpointChange::Reviewed { .. } => ("model_endpoint_reviewed", None),
@@ -642,6 +691,30 @@ impl ChangeRecord {
                 | ModelEndpointChange::Conflict { cutover, .. } => cutover,
             };
             response["model_endpoint"] = json!(cutover);
+        }
+        if let Settlement::OciService { deployment } = &self.settlement {
+            let (service, resource_id, reason) = match deployment {
+                OciDeployment::Launching { service, .. } => (service.as_ref(), None, None),
+                OciDeployment::Registering {
+                    service,
+                    resource_id,
+                    ..
+                }
+                | OciDeployment::Ready {
+                    service,
+                    resource_id,
+                    ..
+                } => (Some(service), Some(resource_id), None),
+                OciDeployment::Failed {
+                    service, reason, ..
+                } => (service.as_ref(), None, Some(reason)),
+            };
+            response["oci_service"] = json!({
+                "container_id":service.map(|service| &service.container_id),
+                "endpoint":service.map(OciService::endpoint),
+                "resource_id":resource_id,
+                "reason":reason,
+            });
         }
         Ok(response)
     }

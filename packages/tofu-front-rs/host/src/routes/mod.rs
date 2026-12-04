@@ -36,6 +36,7 @@ pub mod channels;
 pub mod client_support;
 pub mod colab;
 pub mod resource_endpoint_probe;
+pub mod resource_oci_runtime;
 pub mod compat_llm;
 pub mod config_surface;
 pub mod conversations;
@@ -288,6 +289,7 @@ pub struct NativeRoutes {
     resource_presence: devices::ResourcePresence,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
+    resource_oci_runtime: Option<Arc<dyn resource_oci_runtime::OciRuntime>>,
     last_mcp_activity_ms: AtomicU64,
     last_daily_report_generate_ms: AtomicU64,
     myday_decompositions: myday::decomposition::Flights,
@@ -393,6 +395,7 @@ impl NativeRoutes {
             resource_presence: devices::ResourcePresence::default(),
             colab_transport: None,
             resource_endpoint_probe: None,
+            resource_oci_runtime: None,
             last_mcp_activity_ms: AtomicU64::new(0),
             last_daily_report_generate_ms: AtomicU64::new(0),
             myday_decompositions: myday::decomposition::Flights::default(),
@@ -475,6 +478,16 @@ impl NativeRoutes {
         Arc::get_mut(&mut self)
             .expect("resource probe attaches before routes are shared")
             .resource_endpoint_probe = Some(transport);
+        self
+    }
+
+    pub fn with_resource_oci_runtime(
+        mut self: Arc<Self>,
+        runtime: Arc<dyn resource_oci_runtime::OciRuntime>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("OCI runtime attaches before routes are shared")
+            .resource_oci_runtime = Some(runtime);
         self
     }
 

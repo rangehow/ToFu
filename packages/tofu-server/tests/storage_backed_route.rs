@@ -367,12 +367,18 @@ fn uploads_and_reads_a_native_composer_document_from_tofu_db() {
     let server = start_server_in(root, authority.port, |_, _| {});
     assert_document_attachment_lifecycle(&server);
     let seen = authority.seen.lock().unwrap();
-    let writes: Vec<&Value> = seen.iter().filter(|(operation, _)| {
-        operation == "knowledge.document.create"
-    }).map(|(_, payload)| payload).collect();
-    assert!((1..=2).contains(&writes.len()));
-    assert_eq!(writes[0]["document"]["scope"], "draft");
-    assert_eq!(writes[0]["document"]["chunks"][0]["content"], "Durable attachment text.");
+    let (plain_text, word): (Vec<&Value>, Vec<&Value>) = seen
+        .iter()
+        .filter(|(operation, _)| operation == "knowledge.document.create")
+        .map(|(_, payload)| &payload["document"])
+        .partition(|document| document["kind"] == "txt");
+    assert!((1..=2).contains(&plain_text.len()));
+    assert_eq!(plain_text[0]["scope"], "draft");
+    assert_eq!(plain_text[0]["chunks"][0]["content"], "Durable attachment text.");
+    assert_eq!(word.len(), 1);
+    assert_eq!(word[0]["scope"], "draft");
+    assert_eq!(word[0]["kind"], "docx");
+    assert_eq!(word[0]["chunks"][0]["content"], "Quarterly revenue & operating costs");
 }
 
 #[test]
@@ -391,26 +397,29 @@ fn uploads_and_reads_a_native_composer_document_from_the_sqlite_sidecar() {
 }
 
 fn assert_document_attachment_lifecycle(server: &RunningServer) {
-    let upload = |name: &str, contents: &str| {
-        let body = format!(
-            "--tofu-upload-fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\r\n{contents}\r\n--tofu-upload-fixture--\r\n"
-        );
+    let upload = |name: &str, contents: &[u8]| {
+        let mut body = format!(
+            "--tofu-upload-fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\r\n"
+        ).into_bytes();
+        body.extend_from_slice(contents);
+        body.extend_from_slice(b"\r\n--tofu-upload-fixture--\r\n");
         let mut socket = TcpStream::connect(server.address).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         write!(
             socket,
-            "POST /api/v4/media/attachments HTTP/1.1\r\nHost: test\r\nContent-Type: multipart/form-data; boundary=tofu-upload-fixture\r\nIdempotency-Key: composer-source-fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /api/v4/media/attachments HTTP/1.1\r\nHost: test\r\nContent-Type: multipart/form-data; boundary=tofu-upload-fixture\r\nIdempotency-Key: composer-source-fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         ).unwrap();
+        socket.write_all(&body).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         response
     };
-    let unsupported = upload("opaque.pdf", "%PDF-1.7");
+    let unsupported = upload("opaque.pdf", b"%PDF-1.7");
     assert!(unsupported.starts_with("HTTP/1.1 415 "), "{unsupported}");
     let original = "Durable attachment text.\n";
     let send = || {
-        let response = upload("source.txt", original);
+        let response = upload("source.txt", original.as_bytes());
         assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
@@ -440,6 +449,24 @@ fn assert_document_attachment_lifecycle(server: &RunningServer) {
     let removed = request(server.address, "DELETE", &format!("/api/v4/media/attachments/{id}?draft=1"));
     assert!(removed.starts_with("HTTP/1.1 200 "), "{removed}");
     assert!(get(server.address, source).starts_with("HTTP/1.1 404 "));
+
+    let word_document = include_bytes!("fixtures/composer-document.docx");
+    let uploaded = upload("quarterly-budget.docx", word_document);
+    assert!(uploaded.starts_with("HTTP/1.1 200 "), "{uploaded}");
+    let (_, uploaded_json) = uploaded.split_once("\r\n\r\n").unwrap();
+    let document: Value = serde_json::from_str(uploaded_json).unwrap();
+    assert_eq!(document["data"]["method"], "docx-local");
+    let source_url = document["data"]["attachment"]["sourceUrl"].as_str().unwrap();
+    let mut socket = TcpStream::connect(server.address).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(socket, "GET {source_url} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n").unwrap();
+    let mut response = Vec::new();
+    socket.read_to_end(&mut response).unwrap();
+    let end_of_headers = response.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap();
+    let headers = std::str::from_utf8(&response[..end_of_headers]).unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
+    assert!(headers.contains("application/vnd.openxmlformats-officedocument.wordprocessingml.document"), "{headers}");
+    assert_eq!(&response[end_of_headers + 4..], word_document);
 }
 
 #[test]

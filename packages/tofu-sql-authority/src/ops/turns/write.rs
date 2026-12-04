@@ -436,7 +436,13 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         value @ Value::Object(_) => value.clone(),
         _ => json!({"content": ""}),
     };
-    let input_projection = normalize_projection_document(&input_projection)?;
+    let mut input_projection = normalize_projection_document(&input_projection)?;
+    if dispatch_principal.is_some() {
+        if let Some(attachments) = input_projection.get("attachments") {
+            let retained = crate::ops::knowledge::retain_turn_documents(session, user_id, attachments)?;
+            input_projection.insert("attachments".into(), Value::Array(retained));
+        }
+    }
     session.fetch_one(
         "SELECT 1 AS present FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND lane_id=? LIMIT 1",
         &params![conv_id.clone(), user_id, lane_id.clone()],
@@ -1733,9 +1739,13 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
             || truthy(&public["runId"]) || !parent.text("run_id").is_empty()
             || !get(&projection, "content").as_str().is_some_and(|text| {
                 !text.trim().is_empty() || has_conversation_references(get(&projection, "convRefs"))
+                    || get(&projection, "attachments").as_array().is_some_and(|entries| !entries.is_empty())
             })
-            || ["images", "attachments", "videos", "pdfTexts"].iter()
+            || ["images", "videos", "pdfTexts"].iter()
                 .any(|key| truthy(get(&projection, key)))
+            || (!get(&projection, "attachments").is_null()
+                && (operation != "regenerate"
+                    || !tofu_conversation_sync::document_attachments::valid_retained_documents(get(&projection, "attachments"))))
             || projection.get("convRefs").is_some_and(|refs| {
                 truthy(refs) && (operation != "regenerate" || !valid_conversation_references(refs))
             })

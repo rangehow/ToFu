@@ -408,12 +408,16 @@ pub(crate) async fn delete_knowledge_document_and_files(
     routes: &NativeRoutes,
     owner_id: i64,
     doc_id: &str,
+    expected_scope: Option<&str>,
     headers: &HeaderMap,
     request_id: &str,
 ) -> Result<bool, crate::routes::RouteStorageError> {
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner_id));
     payload.insert("document_id".to_owned(), Value::String(doc_id.to_owned()));
+    if let Some(scope) = expected_scope {
+        payload.insert("expected_scope".into(), Value::String(scope.to_owned()));
+    }
     let cmd_id = http_idempotency_command_id(
         "knowledge.document.delete",
         owner_id,
@@ -424,6 +428,11 @@ pub(crate) async fn delete_knowledge_document_and_files(
     let result = routes
         .command("knowledge.document.delete", payload, Some(cmd_id))
         .await?;
+    if result["scope_mismatch"] == true {
+        return Err(crate::routes::RouteStorageError::new(
+            "database_conflict", "Attachment is already retained", false, None, None,
+        ));
+    }
     let Some(deleted) = result.get("document").and_then(Value::as_object) else {
         return Ok(false);
     };
@@ -674,6 +683,7 @@ pub(crate) async fn handle(
                     routes,
                     owner_id,
                     &attachment_id,
+                    Some("draft"),
                     headers,
                     request_id,
                 )
@@ -753,6 +763,7 @@ pub(crate) async fn handle(
                 routes,
                 owner_id,
                 &attachment_id,
+                None,
                 headers,
                 request_id,
             )

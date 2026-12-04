@@ -5655,6 +5655,15 @@ pub(crate) fn create_pair(
             },
         )?;
     }
+    let mut input_projection = request.input_projection.clone();
+    if request.dispatch_principal.is_some() {
+        if let Some(attachments) = input_projection.get("attachments") {
+            let retained = crate::knowledge::retain_turn_documents(
+                database, transaction, attachments, request.committed_at_ms,
+            )?;
+            input_projection.insert("attachments".into(), Value::Array(retained));
+        }
+    }
     let output_ordinal = input_ordinal
         .checked_add(1)
         .ok_or_else(|| invalid_data("turn lane ordinal overflow"))?;
@@ -5710,7 +5719,7 @@ pub(crate) fn create_pair(
         ),
         (
             "projection".into(),
-            Value::Object(request.input_projection.clone()),
+            Value::Object(input_projection.clone()),
         ),
         ("projectionRevision".into(), json!(1)),
         ("settlement".into(), submitted_settlement.clone()),
@@ -5784,7 +5793,7 @@ pub(crate) fn create_pair(
             input_attempt,
             // Byte counting only: a serialization failure must not panic the
             // commit path; a failed count records zero for the metric.
-            serde_json::to_vec(&request.input_projection).map_or(0, |bytes| bytes.len()),
+            serde_json::to_vec(&input_projection).map_or(0, |bytes| bytes.len()),
             request.committed_at_ms,
         )?;
         append_attempt_event(
@@ -5796,7 +5805,7 @@ pub(crate) fn create_pair(
                 attempt_id: request.input_attempt_id.as_deref().unwrap(),
                 projection_revision: 1,
                 event_type: "terminal_settlement",
-                payload: json!({"status":"completed", "settlement":submitted_settlement, "projection":request.input_projection}),
+                payload: json!({"status":"completed", "settlement":submitted_settlement, "projection":input_projection}),
                 occurred_at_ms: request.created_at_ms,
                 publish_conversation_sync: false,
             },
@@ -13977,9 +13986,13 @@ pub(crate) fn attempt_create(
             || json_truthy(&public["runId"]) || json_truthy(&parent["runId"])
             || !parent["projection"]["content"].as_str().is_some_and(|text| {
                 !text.trim().is_empty() || has_conversation_references(&parent["projection"]["convRefs"])
+                    || (&parent["projection"]["attachments"]).as_array().is_some_and(|entries| !entries.is_empty())
             })
-            || ["images", "attachments", "videos", "pdfTexts"].iter()
+            || ["images", "videos", "pdfTexts"].iter()
                 .any(|key| json_truthy(&parent["projection"][*key]))
+            || (!(&parent["projection"]["attachments"]).is_null()
+                && (request.operation != "regenerate"
+                    || !tofu_conversation_sync::document_attachments::valid_retained_documents(&parent["projection"]["attachments"])))
             || parent["projection"].get("convRefs").is_some_and(|refs| {
                 json_truthy(refs) && (request.operation != "regenerate" || !valid_conversation_references(refs))
             })

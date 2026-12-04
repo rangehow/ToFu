@@ -13,6 +13,7 @@ pub mod broker_state;
 pub mod command_policy;
 pub mod derived_rows;
 pub mod dispatch_contract;
+pub mod document_attachments;
 pub mod execution_identity;
 pub mod resume_plan;
 pub mod rpc;

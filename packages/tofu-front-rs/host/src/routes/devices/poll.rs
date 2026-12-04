@@ -1,27 +1,12 @@
 //! Authenticated desktop poll transport for the Home command engine.
 
+use super::dispatch::CommandBinding;
 use super::{
     ceiling_tiers, fabric::observe_manifest, read_device_policy, read_node_row, require_owner_id,
-    sha256_hex, tenant_id_str, AuthContext, NativeRoutes, RouteStorageError,
+    tenant_id_str, AuthContext, NativeRoutes, RouteStorageError,
 };
 use serde_json::{json, Map, Value};
 use tofu_desktop::state::AgentRegistration;
-
-struct CommandBinding {
-    owner_scope: String,
-    agent_key: String,
-}
-
-impl CommandBinding {
-    fn new(owner: i64, tenant: &str, node_id: &str, credential_id: &str) -> Self {
-        let owner_scope = json!([owner, tenant]).to_string();
-        let key = json!([owner, tenant, node_id, credential_id]).to_string();
-        Self {
-            owner_scope,
-            agent_key: sha256_hex(key.as_bytes()),
-        }
-    }
-}
 
 pub(in crate::routes) async fn poll_device(
     routes: &NativeRoutes,
@@ -54,7 +39,7 @@ pub(in crate::routes) async fn poll_device(
         node_id,
         &principal.key_id,
     );
-    let engine = &routes.desktop_engine;
+    let engine = &routes.desktop_commands.engine;
     let engine_unavailable = |_| {
         RouteStorageError::new(
             "desktop_engine_unavailable",
@@ -81,7 +66,10 @@ pub(in crate::routes) async fn poll_device(
             .map_err(engine_unavailable)?;
     }
     if !results.is_empty() {
-        engine.resolve_results(results, &binding.agent_key, &binding.owner_scope);
+        let settled = engine.resolve_results(results, &binding.agent_key, &binding.owner_scope);
+        if settled["count"].as_u64().is_some_and(|count| count > 0) {
+            routes.desktop_commands.completed.notify_waiters();
+        }
     }
     let mut commands = engine
         .take_pending_commands(
@@ -199,7 +187,7 @@ mod tests {
         });
         let routes = NativeRoutes::with_store(store.clone());
         let binding = CommandBinding::new(1, "tenant-1", "gpu-01", "bridge-1");
-        let engine = &routes.desktop_engine;
+        let engine = &routes.desktop_commands.engine;
         for (id, cmd_type) in [
             ("cmd-1", "project_run_command"),
             ("cmd-2", "codex_login_read"),

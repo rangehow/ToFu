@@ -7133,6 +7133,7 @@
   "devicesPage.change.serviceReadiness": "Bereitschafts-URL",
   "devicesPage.change.serviceMoveId": "Beleg zum Endpunktwechsel",
   "devicesPage.change.serviceMoveReview": "Der Dienst verwendet den angegebenen Endpunkt, sobald dieser die Bereitschaftsprüfung bestanden hat.",
+  "devicesPage.change.registerWorkspace": "Arbeitsbereich registrieren",
   "devicesPage.change.moveWorkspace": "Arbeitsbereich verschieben",
   "devicesPage.change.rollbackWorkspace": "Verschiebung rückgängig machen",
   "devicesPage.change.workspaceBinding": "Arbeitsbereichszuordnung",

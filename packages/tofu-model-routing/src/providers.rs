@@ -601,6 +601,44 @@ pub fn remove_provider_resources_in_place(document: &mut Value, provider_id: &st
                 .collect()
         })
         .unwrap_or_default();
+    if let Some(arr) = doc.get_mut("providers").and_then(Value::as_array_mut) {
+        arr.retain(|r| r.get("provider_id").and_then(Value::as_str) != Some(provider_id));
+    }
+    if let Some(arr) = doc.get_mut("provider_accesses").and_then(Value::as_array_mut) {
+        arr.retain(|r| r.get("provider_id").and_then(Value::as_str) != Some(provider_id));
+    }
+    remove_access_dependents(doc, &access_ids)
+}
+
+/// Retire exact provider accesses while preserving any neighboring accesses.
+pub fn remove_provider_accesses(
+    doc: &mut Map<String, Value>,
+    provider_id: &str,
+    access_ids: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut provider_has_access = false;
+    if let Some(accesses) = doc.get_mut("provider_accesses").and_then(Value::as_array_mut) {
+        accesses.retain(|row| {
+            if row["provider_id"] != provider_id {
+                return true;
+            }
+            let retained = !row["provider_access_id"].as_str().is_some_and(|id| access_ids.contains(id));
+            provider_has_access |= retained;
+            retained
+        });
+    }
+    if !provider_has_access {
+        if let Some(providers) = doc.get_mut("providers").and_then(Value::as_array_mut) {
+            providers.retain(|row| row["provider_id"] != provider_id);
+        }
+    }
+    remove_access_dependents(doc, access_ids)
+}
+
+fn remove_access_dependents(
+    doc: &mut Map<String, Value>,
+    access_ids: &BTreeSet<String>,
+) -> Vec<String> {
     let connection_ids: BTreeSet<String> = doc
         .get("connections")
         .and_then(Value::as_array)
@@ -649,15 +687,6 @@ pub fn remove_provider_resources_in_place(document: &mut Value, provider_id: &st
         })
         .unwrap_or_default();
 
-    if let Some(arr) = doc.get_mut("providers").and_then(Value::as_array_mut) {
-        arr.retain(|r| r.get("provider_id").and_then(Value::as_str) != Some(provider_id));
-    }
-    if let Some(arr) = doc
-        .get_mut("provider_accesses")
-        .and_then(Value::as_array_mut)
-    {
-        arr.retain(|r| r.get("provider_id").and_then(Value::as_str) != Some(provider_id));
-    }
     if let Some(arr) = doc.get_mut("connections").and_then(Value::as_array_mut) {
         arr.retain(|r| {
             !r.get("connection_id")

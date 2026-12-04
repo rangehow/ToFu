@@ -15,6 +15,8 @@ use tokio::time::{timeout_at, Instant};
 const CODEX_LOGIN_DEADLINE: Duration = Duration::from_secs(5);
 // Preserve the subscription-adapter status command's reply deadline.
 const ADAPTER_STATUS_DEADLINE: Duration = Duration::from_secs(12);
+// The existing adapter stop protocol allows receipt of the process exit for 15 seconds.
+const ADAPTER_STOP_DEADLINE: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct CommandBinding {
@@ -61,6 +63,30 @@ impl DesktopCommands {
         node: &str,
         credential: &str,
     ) -> Option<Value> {
+        self.request_adapter(owner, tenant, node, credential, "adapter_status", ADAPTER_STATUS_DEADLINE)
+            .await
+    }
+
+    pub(in crate::routes) async fn stop_adapter(
+        &self,
+        owner: i64,
+        tenant: &str,
+        node: &str,
+        credential: &str,
+    ) -> Option<Value> {
+        self.request_adapter(owner, tenant, node, credential, "adapter_stop", ADAPTER_STOP_DEADLINE)
+            .await
+    }
+
+    async fn request_adapter(
+        &self,
+        owner: i64,
+        tenant: &str,
+        node: &str,
+        credential: &str,
+        command_type: &str,
+        deadline: Duration,
+    ) -> Option<Value> {
         let binding = CommandBinding::new(owner, tenant, node, credential);
         if self.engine.online_connection(&binding.agent_key, &binding.owner_scope, now_seconds()).is_null() {
             return None;
@@ -68,17 +94,17 @@ impl DesktopCommands {
         let nonce = random_hex(16).ok()?;
         self.run_command(
             NewCommand {
-                cmd_type: "adapter_status".to_owned(),
+                cmd_type: command_type.to_owned(),
                 params: json!({}),
                 target_agent_id: Some(binding.agent_key),
                 user_id: binding.owner_scope,
-                cmd_id: format!("adapter-status:{nonce}"),
+                cmd_id: format!("{command_type}:{nonce}"),
                 ttl: Some(tofu_desktop::config::command_ttl_s()),
                 stream_limits: None,
                 fire_and_forget: false,
                 now: now_seconds(),
             },
-            ADAPTER_STATUS_DEADLINE,
+            deadline,
         )
         .await
     }

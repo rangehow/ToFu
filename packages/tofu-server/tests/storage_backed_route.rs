@@ -1085,6 +1085,10 @@ fn ordinary_browser_regenerate_persists_one_attempt_on_the_existing_reply() {
         "conversation_id":conversation,"user_id":1,"command_id":"answer","turn_id":"original-answer",
         "actor":"assistant","kind":"reply","projection":{"content":"Previous response"},
     }));
+    let tail = store("turn.append_settled", "later-fixture", json!({
+        "conversation_id":conversation,"user_id":1,"command_id":"later","turn_id":"original-later",
+        "actor":"human","kind":"input","projection":{"content":"Text to keep until reviewed"},
+    }));
     let server = start_server_in(root, authority.port, |_, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
     });
@@ -1109,12 +1113,30 @@ fn ordinary_browser_regenerate_persists_one_attempt_on_the_existing_reply() {
     editing["expectedInputProjectionRevision"] = original["turn"]["projectionRevision"].clone();
     let mut deleting = editing.clone();
     deleting["discardLaterTurnIds"] = json!(["unsafe-delete"]);
-    assert_eq!(submit(&deleting, 501)["code"], "execution_operation_unsupported");
+    assert_eq!(submit(&deleting, 400)["code"], "bad_request");
+    let review = submit(&editing, 409);
+    assert_eq!(review["error"]["kind"], "later_turns_unacknowledged");
+    assert_eq!(review["laterTurns"]["turnIds"], json!(["original-later"]));
+    assert_eq!(review["laterTurns"]["turns"][0]["preview"], "Text to keep until reviewed");
+    editing["discardLaterTurnIds"] = review["laterTurns"]["turnIds"].clone();
+    editing["config"]["discardLaterTurnsReviewRevision"] = review["laterTurnsReviewRevision"].clone();
+    store("turn.projection.update", "same-id-change", json!({
+        "conversation_id":conversation,"user_id":1,"turn_id":"original-later",
+        "expected_projection_revision":tail["turn"]["projectionRevision"],
+        "projection":{"content":"The same Turn changed after review"},
+    }));
+    let renewed = submit(&editing, 409);
+    assert_eq!(renewed["error"]["kind"], "later_turns_changed");
+    assert_eq!(renewed["laterTurns"]["turnIds"], json!(["original-later"]));
+    assert_eq!(renewed["laterTurns"]["turns"][0]["preview"], "The same Turn changed after review");
+    assert_ne!(renewed["laterTurnsReviewRevision"], review["laterTurnsReviewRevision"]);
+    editing["config"]["discardLaterTurnsReviewRevision"] = renewed["laterTurnsReviewRevision"].clone();
     let result = submit(&editing, 200)["data"].clone();
     assert_eq!(result["conversationId"], conversation);
     assert_eq!(result["turn"]["turnId"], "original-answer");
     assert_eq!(result["turn"]["status"], "pending");
     assert_eq!(result["attempt"]["operation"], "regenerate");
+    assert_eq!(result["deletedTurnIds"], json!(["original-later"]));
     assert_eq!(result["submittedTurn"]["turnId"], "original-input");
     assert_eq!(result["submittedTurn"]["projection"]["content"], "Edited input");
     assert_eq!(result["submittedTurn"]["projection"]["segments"][0]["text"], "Edited input");

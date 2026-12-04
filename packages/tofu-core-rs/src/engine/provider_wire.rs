@@ -671,6 +671,11 @@ pub struct StreamingHttpBody {
 /// EOF. Production callers inject the shared network authority (`docs/NETWORK.md`);
 /// ambiguous delivery/read failures must never cause a blind resend.
 pub trait StreamingTransportPort: Send + Sync {
+    /// Whether provider policy may issue a new request after a transient HTTP response.
+    fn allows_response_retry(&self) -> bool {
+        true
+    }
+
     fn open_stream(
         &self,
         request: &SealedRequest,
@@ -1506,6 +1511,10 @@ impl<T: StreamingTransportPort> ProviderPort for StreamingWireProvider<'_, T> {
 }
 
 impl<T: StreamingTransportPort + ?Sized> StreamingTransportPort for Arc<T> {
+    fn allows_response_retry(&self) -> bool {
+        (**self).allows_response_retry()
+    }
+
     fn open_stream(
         &self,
         request: &SealedRequest,
@@ -1993,7 +2002,8 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 status,
                                 partial_text,
                                 ..
-                            } if !emitted_any
+                            } if self.transport.allows_response_retry()
+                                && !emitted_any
                                 && partial_text.is_empty()
                                 && is_transient_http_status(*status) =>
                             {

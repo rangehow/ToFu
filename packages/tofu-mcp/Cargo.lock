@@ -1497,12 +1497,13 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -1898,6 +1899,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
+name = "tofu-browser"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "hmac",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "tofu-channels-router"
 version = "0.1.0"
 dependencies = [
@@ -1909,6 +1926,14 @@ dependencies = [
  "sha2 0.10.9",
  "tofu-storage-client",
  "url",
+]
+
+[[package]]
+name = "tofu-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1929,6 +1954,28 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "url",
+]
+
+[[package]]
+name = "tofu-core-rs"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "libc",
+ "rustls",
+ "serde_json",
+ "sha1_smol",
+ "sha2 0.10.9",
+ "tofu-browser",
+ "tofu-contracts",
+ "tofu-db",
+ "tofu-project",
+ "tofu-resource-fabric",
+ "tofu-storage-client",
+ "tofu-tools",
+ "url",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1981,12 +2028,38 @@ dependencies = [
  "tempfile",
  "tofu-channels-router",
  "tofu-core-lib",
+ "tofu-core-rs",
  "tofu-db",
  "tofu-storage-client",
  "tofu-turn-lifecycle",
  "tokio",
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "tofu-project"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "fs2",
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
+]
+
+[[package]]
+name = "tofu-resource-fabric"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]
@@ -2002,6 +2075,19 @@ dependencies = [
  "sha2 0.10.9",
  "tofu-db",
  "uuid",
+]
+
+[[package]]
+name = "tofu-tools"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "percent-encoding",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
+ "unicode-general-category",
 ]
 
 [[package]]
@@ -2438,6 +2524,15 @@ name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7dcd9d09a39985f5344844e66b0c530a33843579125f23e21e9f0f220850f22a"
 dependencies = [
  "rustls-pki-types",
 ]

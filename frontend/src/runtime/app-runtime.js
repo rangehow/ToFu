@@ -10370,6 +10370,7 @@ async function _operateWithLaterTurnsReview(conv, resolved, turnId, operation, c
           ...current,
           commandId: laterTurnsDiscardCommandId(options.commandId, []),
           discardLaterTurnIds: undefined,
+          discardLaterTurnsReviewRevision: undefined,
         };
         continue;
       }
@@ -10379,8 +10380,9 @@ async function _operateWithLaterTurnsReview(conv, resolved, turnId, operation, c
       if (!acknowledged) return null;
       current = {
         ...current,
-        commandId: laterTurnsDiscardCommandId(options.commandId, acknowledged),
+        commandId: laterTurnsDiscardCommandId(options.commandId, acknowledged, refusal.reviewRevision),
         discardLaterTurnIds: acknowledged,
+        discardLaterTurnsReviewRevision: refusal.reviewRevision,
       };
     }
   }

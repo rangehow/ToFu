@@ -137,6 +137,7 @@ fn open_file_without_links(path: &Path) -> io::Result<File> {
 fn same_snapshot(first: &Metadata, second: &Metadata) -> bool {
     first.dev() == second.dev()
         && first.ino() == second.ino()
+        && first.nlink() == second.nlink()
         && first.len() == second.len()
         && (first.mtime(), first.mtime_nsec()) == (second.mtime(), second.mtime_nsec())
         && (first.ctime(), first.ctime_nsec()) == (second.ctime(), second.ctime_nsec())
@@ -145,7 +146,8 @@ fn same_snapshot(first: &Metadata, second: &Metadata) -> bool {
 fn read_snapshot(path: &Path, cancel: &CancelToken) -> io::Result<Vec<u8>> {
     let mut source = open_file_without_links(path)?;
     let original = source.metadata()?;
-    if !original.is_file() {
+    // A second name may refer to an inode outside the verified workspace.
+    if !original.is_file() || original.nlink() != 1 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut bytes = Vec::new();

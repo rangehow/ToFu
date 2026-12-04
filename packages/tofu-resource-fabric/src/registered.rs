@@ -7,9 +7,59 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 pub const CONFIG_NAMESPACE: &str = "resource_fabric_config";
+pub const SSH_OBSERVATION_NAMESPACE: &str = "resource_fabric.ssh_observation.v1";
+pub const OBSERVATION_PAGE_SIZE: usize = 1000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshObservation {
+    registration: String,
+    pub manifest: NodeManifest,
+}
+
+impl SshObservation {
+    pub fn new(host: &inventory::SshHostProjection, manifest: NodeManifest) -> Self {
+        Self {
+            registration: ssh_registration(host),
+            manifest,
+        }
+    }
+
+    pub fn key(owner: i64, node: &NodeId) -> String {
+        format!("{owner}:{node}")
+    }
+
+    pub fn page_query(owner: i64, after_key: &str) -> Map<String, Value> {
+        json!({
+            "namespace": SSH_OBSERVATION_NAMESPACE,
+            "user_id": owner,
+            "prefix": format!("{owner}:"),
+            "after_key": after_key,
+            "limit": OBSERVATION_PAGE_SIZE,
+        })
+        .as_object()
+        .expect("SSH observation query")
+        .clone()
+    }
+
+    pub fn decode_row(owner: i64, row: &Value) -> Result<Self, String> {
+        let record: Self = serde_json::from_value(row["value"].clone())
+            .map_err(|_| "A registered SSH observation could not be read.")?;
+        if row["key"] != Self::key(owner, &record.manifest.node.id) {
+            return Err("A registered SSH observation does not match its owner and node.".into());
+        }
+        Ok(record)
+    }
+}
+
+fn ssh_registration(host: &inventory::SshHostProjection) -> String {
+    let facts = json!([host.node_id, host.ssh, host.roots]);
+    format!("{:x}", Sha256::digest(facts.to_string()))
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -40,13 +90,33 @@ pub fn config_list<T: serde::de::DeserializeOwned>(
 /// Add the Home's registered resources and observations to the live node projection.
 pub fn project(
     config: &Map<String, Value>,
+    native_nodes: Vec<inventory::NativeNodeProjection>,
+    native_manifests: Vec<NodeManifest>,
+    now: f64,
+) -> Result<Inventory, String> {
+    project_with_ssh_observations(config, native_nodes, native_manifests, Vec::new(), now)
+}
+
+pub fn project_with_ssh_observations(
+    config: &Map<String, Value>,
     mut native_nodes: Vec<inventory::NativeNodeProjection>,
     native_manifests: Vec<NodeManifest>,
+    ssh_observations: Vec<SshObservation>,
     now: f64,
 ) -> Result<Inventory, String> {
     let mut manifests: Vec<NodeManifest> = config_list(config, "ssh_manifests")?;
     let mut ssh_hosts: Vec<inventory::SshHostProjection> = config_list(config, "ssh_hosts")?;
+    let mut fresh = std::collections::BTreeMap::new();
+    for observation in ssh_observations {
+        fresh.insert(observation.manifest.node.id.clone(), observation);
+    }
+    manifests.retain(|manifest| !fresh.contains_key(&manifest.node.id));
     for host in &mut ssh_hosts {
+        if let Some(observation) = fresh.remove(&host.node_id) {
+            if observation.registration == ssh_registration(host) {
+                manifests.push(observation.manifest);
+            }
+        }
         host.online = manifests
             .iter()
             .any(|manifest| manifest.node.id == host.node_id && !manifest.is_expired(now));
@@ -144,4 +214,53 @@ pub fn project(
         }
     }
     Ok(inventory)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::ssh::parse_discovery_output;
+
+    #[test]
+    fn observation_from_a_replaced_ssh_registration_cannot_reuse_legacy_evidence() {
+        let manifest = parse_discovery_output(
+            NodeId::parse("ssh-sample").unwrap(),
+            "Storage",
+            "os=linux\ncpu=4\n",
+            1.0,
+            300.0,
+        )
+        .unwrap();
+        let mut config = json!({
+            "ssh_hosts":[{
+                "node_id":"ssh-sample", "name":"Storage", "online":false, "roots":[],
+                "ssh":{"host":"example.test","user":"owner","known_hosts":"/old/trust","host_key_sha256":"SHA256:knownfingerprint"}
+            }],
+            "ssh_manifests":[manifest.clone()]
+        });
+        let mut host: inventory::SshHostProjection =
+            serde_json::from_value(config["ssh_hosts"][0].clone()).unwrap();
+        let observation = SshObservation::new(&host, manifest);
+        let fresh = project_with_ssh_observations(
+            config.as_object().unwrap(),
+            vec![],
+            vec![],
+            vec![observation.clone()],
+            2.0,
+        )
+        .unwrap();
+        assert!(fresh.node(&host.node_id).unwrap().is_reachable());
+        host.ssh.known_hosts = "/new/trust".into();
+        config["ssh_hosts"][0] = json!(host);
+        let replaced = project_with_ssh_observations(
+            config.as_object().unwrap(),
+            vec![],
+            vec![],
+            vec![observation],
+            2.0,
+        )
+        .unwrap();
+        assert!(!replaced.node(&host.node_id).unwrap().is_reachable());
+        assert!(replaced.manifest(&host.node_id).is_none());
+    }
 }

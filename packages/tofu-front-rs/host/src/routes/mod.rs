@@ -1007,6 +1007,13 @@ impl NativeRoutes {
         principal: Option<&AuthContext>,
         request_id: &str,
     ) -> Option<Response<BoxBody>> {
+        // A model-role checkpoint is owner-only, including when reached by
+        // the ordinary task inspection and control paths.
+        if principal.is_some_and(|auth| auth.tenant_id.is_some())
+            && orchestrations_ext::is_text_role_task_alias(path)
+        {
+            return Some(v4_not_found(method, "Task not found", path, request_id));
+        }
         if let Some(response) = pages::handle(self, method, path, headers, request_id).await {
             return Some(response);
         }
@@ -1139,7 +1146,7 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) =
-            orchestrations_ext::poll_completed(self, method, path, query, principal, request_id)
+            orchestrations_ext::poll_completed(self, method, path, query, principal, request_id).await
         {
             return Some(response);
         }

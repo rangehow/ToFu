@@ -22,6 +22,21 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 mod control_start;
 mod live_replay;
+mod text_role;
+
+pub(super) fn is_text_role_task_alias(path: &str) -> bool {
+    [
+        "/api/v4/tasks/",
+        "/api/v4/chat/abort/",
+        "/api/v4/chat/interrupt-command/",
+        "/api/v4/chat/background-command/",
+    ]
+    .iter()
+    .find_map(|prefix| path.strip_prefix(prefix))
+    .and_then(|tail| percent_decode_segment(tail.split('/').next()?))
+    .is_some_and(|task| task.starts_with(text_role::ID_PREFIX))
+}
+
 
 pub(super) use live_replay::{poll_completed, CompletedReplays};
 

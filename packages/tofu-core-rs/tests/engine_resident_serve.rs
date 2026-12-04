@@ -2959,13 +2959,13 @@ const SQL_FOREIGN_TOKEN: &str = "tofu_live_sql_project_foreign_test_credential";
 const SQL_TENANT_TOKEN: &str = "tofu_live_sql_project_tenant_test_credential";
 const SQL_PROJECT_BATCH: &str = "64d8102b-0f79-44e5-a911-69af6ad32f12";
 
-struct ProjectDispatchHttp {
+struct ComposedHttp {
     address: std::net::SocketAddr,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     server: Option<JoinHandle<()>>,
 }
 
-impl ProjectDispatchHttp {
+impl ComposedHttp {
     fn start(root: &Path, storage: &Path) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
@@ -3023,28 +3023,246 @@ impl ProjectDispatchHttp {
         } else {
             "batchId"
         };
-        let body = json!({"projectPath":project,field:id}).to_string();
+        self.request(
+            "POST", &format!("/api/v4/project/coordination/{kind}/dispatch"), token,
+            Some(json!({"projectPath":project,field:id})), status,
+        )
+    }
+
+    fn request(&self, method: &str, path: &str, token: &str, body: Option<Value>, status: u16) -> Value {
+        let body = body.map(|json| json.to_string()).unwrap_or_default();
         let mut socket = TcpStream::connect(self.address).unwrap();
         socket.set_read_timeout(Some(WATCHDOG)).unwrap();
         write!(socket,
-            "POST /api/v4/project/coordination/{kind}/dispatch HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             self.address, body.len()
         ).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         assert!(
             response.starts_with(&format!("HTTP/1.1 {status} ")),
-            "{kind} {id}: expected {status}, received {response}"
+            "{method} {path}: expected {status}, received {response}"
         );
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     }
 }
 
-impl Drop for ProjectDispatchHttp {
+impl Drop for ComposedHttp {
     fn drop(&mut self) {
         let _ = self.shutdown.take().unwrap().send(());
         self.server.take().unwrap().join().unwrap();
     }
+}
+
+#[test]
+fn public_ephemeral_orchestration_uses_owned_headless_execution_and_replays_usage() {
+    let root = unique_test_dir("http-orchestration-role");
+    let storage = root.join("storage.json");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    db.write_storage_config(&storage);
+    let client = db.client();
+    let token = "tofu_live_owned_orchestration_fixture_token";
+    let tenant_token = "tofu_live_tenant_orchestration_fixture_token";
+    for (name, tenant, token) in [
+        ("orch-owner", "", token),
+        ("orch-tenant", "tenant-fixture", tenant_token),
+    ] {
+        client.command("credential.create", json!({
+            "owner_user_id":OWNER_ID,"tenant_id":tenant,"credential_id":name,"name":name,
+            "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+        }).as_object(), Some(name), None).unwrap();
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let (cancel_entered, entered) = mpsc::channel();
+    let (release, cancel_released) = mpsc::channel();
+    let cancel_released = Mutex::new(cancel_released);
+    let provider = MockHttpServer::start(move |mut socket| {
+        count.fetch_add(1, Ordering::Relaxed);
+        let (headers, request) = read_http_post_with_headers(&mut socket);
+        assert_eq!(request["model"], "gpt-4.1-wire-routed");
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("authorization")
+                && value == "Bearer orchestration-loopback-test-key"));
+        assert!(request["tools"].is_null() || request["tools"] == json!([]));
+        assert!(request["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("You are a versatile assistant"));
+        if request["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("Cancel this draft")
+        {
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+            cancel_entered.send(()).unwrap();
+            cancel_released
+                .lock()
+                .unwrap()
+                .recv_timeout(WATCHDOG)
+                .unwrap();
+            let _ = sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n"));
+            let _ = socket.write_all(b"0\r\n\r\n");
+            return;
+        }
+        assert_eq!(
+            request["messages"][1]["content"],
+            "Summarize the draft\n\n## Context\nOwner's draft"
+        );
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &sse_text("A concise summary")).unwrap();
+        sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
+        sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let fernet_key = URL_SAFE.encode([0x67u8; 32]).into_bytes();
+    fs::write(root.join(".secret_encryption.key"), &fernet_key).unwrap();
+    let secret_reference = "sec-orch-route";
+    let envelope =
+        json!({"format":"tofu.credential-secret/v1","api_key":"orchestration-loopback-test-key"})
+            .to_string();
+    let encrypted = seal_secret(
+        &envelope,
+        OWNER_ID,
+        secret_reference,
+        &fernet_key,
+        [0x12; 16],
+        1_700_000_000,
+    )
+    .unwrap();
+    client.command("model_routing.secret.put", json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","secret_reference":secret_reference,"ciphertext":encrypted,"updated_at":10.0,
+    }).as_object(), Some("test-orch-route-key"), None).unwrap();
+    client.command("model_routing.commit", json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","expected_revision":0,
+        "document":fixture_model_routing(&provider.base_url(), secret_reference),"updated_at":11.0,
+    }).as_object(), Some("test-orch-route"), None).unwrap();
+
+    let server = ComposedHttp::start(&root, &storage);
+    let definition = json!({
+        "name":"Summarize a draft",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"summarize","type":"role","role":"general",
+             "params":{"objective":"Summarize the draft","model_override":"gpt-4.1","tools":[]}},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[{"from":"start","to":"summarize"},{"from":"summarize","to":"stop"}]
+    });
+    let run = "/api/v4/orchestrations/run";
+    let request = json!({"definition":definition,"input":"Owner's draft"});
+    let mut unsupported = request.clone();
+    unsupported["definition"]["nodes"][1]["params"]["tools"] = json!(["write_file"]);
+    let denied = server.request("POST", run, token, Some(unsupported), 501);
+    assert_eq!(denied["code"], "execution_operation_unsupported");
+    server.request(
+        "POST",
+        "/api/v4/orchestrations/tasks",
+        token,
+        Some(request.clone()),
+        501,
+    );
+    server.request("POST", run, tenant_token, Some(request.clone()), 501);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let reply = server.request("POST", run, token, Some(request.clone()), 200);
+    let id = reply["data"]["start"]["id"]
+        .as_str()
+        .expect("runtime start ID");
+    let poll = format!("{run}/poll/{id}");
+    let abort = format!("{run}/abort/{id}");
+    server.request("GET", &poll, tenant_token, None, 404);
+    server.request("POST", &abort, tenant_token, None, 404);
+    server.request(
+        "GET",
+        &format!("/api/v4/tasks/{id}/events"),
+        tenant_token,
+        None,
+        404,
+    );
+    server.request(
+        "POST",
+        &format!("/api/v4/chat/abort/{id}"),
+        tenant_token,
+        None,
+        404,
+    );
+    let terminal = wait_until("owned workflow result", || {
+        let data = server.request("GET", &poll, token, None, 200)["data"].clone();
+        (data["done"] == true).then_some(data)
+    });
+    assert_eq!(terminal["status"], "done", "{terminal}");
+    assert_eq!(terminal["result"]["agents_run"], 1);
+    assert_eq!(
+        terminal["result"]["trace"][0]["output"],
+        "A concise summary"
+    );
+    assert_eq!(
+        terminal["result"]["final"],
+        "Owner's draft\n\n[general]\nA concise summary"
+    );
+    let replay = terminal["events"].as_array().unwrap();
+    assert_eq!(replay[0]["type"], "flow_start");
+    assert_eq!(replay[1]["type"], "step_start");
+    let step = replay
+        .iter()
+        .find(|event| event["type"] == "step_complete")
+        .unwrap();
+    assert_eq!(step["output"], "A concise summary");
+    assert_eq!(step["outputProjection"]["usage"]["total_tokens"], 16);
+    assert_eq!(
+        terminal["result"]["usageAccounting"]["recordedApiRoundCount"],
+        1
+    );
+    assert_eq!(replay.last().unwrap()["type"], "done");
+    let next = terminal["next_cursor"].as_i64().unwrap();
+    let repeated = server.request("GET", &format!("{poll}?cursor={next}"), token, None, 200);
+    assert_eq!(repeated["data"]["events"], json!([]));
+    assert_eq!(repeated["data"]["result"], terminal["result"]);
+    server.request("POST", &abort, token, None, 409);
+    let checkpoint = client
+        .query(
+            "task_results.replay_get",
+            json!({
+                "key":id,"user_id":OWNER_ID,"include_terminal_payload":true,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(checkpoint["status"], "done");
+    assert_eq!(checkpoint["content"], "A concise summary");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    let mut cancellation = request;
+    cancellation["input"] = json!("Cancel this draft");
+    let reply = server.request("POST", run, token, Some(cancellation), 200);
+    let id = reply["data"]["start"]["id"].as_str().unwrap();
+    let poll = format!("{run}/poll/{id}");
+    let abort = format!("{run}/abort/{id}");
+    entered.recv_timeout(WATCHDOG).unwrap();
+    let active = server.request("GET", &poll, token, None, 200);
+    assert_eq!(active["data"]["workerActive"], true);
+    let accepted = server.request("POST", &abort, token, None, 200);
+    assert_eq!(accepted["mutation"]["resource_status"], "aborting");
+    release.send(()).unwrap();
+    let stopped = wait_until("cancelled workflow result", || {
+        let data = server.request("GET", &poll, token, None, 200)["data"].clone();
+        (data["done"] == true).then_some(data)
+    });
+    assert_eq!(stopped["status"], "aborted", "{stopped}");
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    drop(server);
+    let reopened = ComposedHttp::start(&root, &storage);
+    reopened.request("GET", &poll, token, None, 404);
+    drop(reopened);
+    drop(provider);
+    db.shutdown();
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn exercise_fenced_project_consultation(
@@ -3214,7 +3432,7 @@ fn exercise_fenced_project_consultation(
         storage_cfg, &root.join("data"), &root.join("control.json"), provider_override,
         "worker-bounded-project", root.join("engine.stderr"),
     );
-    let http = sql_backend.map(|_| ProjectDispatchHttp::start(root, storage_cfg));
+    let http = sql_backend.map(|_| ComposedHttp::start(root, storage_cfg));
     if let Some(http) = &http {
         let dispatch = |kind, id, status| http.dispatch(SQL_PROJECT_TOKEN, project, kind, id, status);
         let response = dispatch("assignments", "unsupported", 501);

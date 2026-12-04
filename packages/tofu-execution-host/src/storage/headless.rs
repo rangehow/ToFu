@@ -1,4 +1,4 @@
-//! Headless client tools use the resident Session with the task-result store.
+//! Headless text and client tools share the resident Session and task-result store.
 //! There is no saved-conversation or built-in-tool authority in these ports.
 
 use super::*;
@@ -33,16 +33,15 @@ impl NativeEnginePortsFactory {
                 field: "tools",
                 detail: "Expected a client tool array.".into(),
             })?;
-        let tools = ClientOnlyToolPort::new(
-            Arc::clone(&self.command_registry),
-            task.identity.owner_user_id,
-            &task.identity.task_id,
-            specs,
-        )
-        .map_err(|detail| HostError::InvalidRequest {
-            field: "tools",
-            detail,
-        })?;
+        let registry = Arc::clone(&self.command_registry);
+        let owner = task.identity.owner_user_id;
+        let id = &task.identity.task_id;
+        let tools = if specs.is_empty() {
+            ClientOnlyToolPort::text_only(registry, owner, id)
+        } else {
+            ClientOnlyToolPort::new(registry, owner, id, specs)
+                .map_err(|detail| HostError::InvalidRequest { field: "tools", detail })?
+        };
         Ok(self.headless_engine_ports(self.provider(&routed)?, Arc::new(tools), Arc::new(store)))
     }
 

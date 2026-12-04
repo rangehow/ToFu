@@ -28,6 +28,8 @@ fs2 = "0.4"
 http = "1"
 serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tofu-core-rs = { path = "../tofu-core-rs" }
+tofu-browser = { path = "../tofu-browser" }
 
 [dev-dependencies]
 # The black-box storage-backed route test speaks the same storage.v2 framing

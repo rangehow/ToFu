@@ -458,6 +458,67 @@ pub fn device_policy_commit(session: &Session<'_>, payload: &Payload) -> OpResul
     record_put_owned(session, &put_payload)
 }
 
+fn record_approve_channel_item(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload
+        .keys()
+        .any(|key| !matches!(key.as_str(), "namespace" | "user_id" | "channels_approval"))
+    {
+        return protocol("Invalid channel approval request");
+    }
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    let Some(approval) = payload["channels_approval"].as_object() else {
+        return protocol("Invalid channel approval");
+    };
+    let item_id = required_text_512(approval, "item_id")?;
+    let Some(item) = approval.get("item").and_then(Value::as_object) else {
+        return protocol("Invalid outbox item");
+    };
+    let Some(thread) = approval.get("thread").and_then(Value::as_object) else {
+        return protocol("Invalid outbox thread");
+    };
+    let thread_id = required_text_512(item, "thread")?;
+    let previous = integer(approval, "previous_queue_seq", None, Some(0), None)?;
+    let item_version = integer(approval, "item_version", None, Some(1), None)?;
+    let position = integer(item, "queueSeq", None, Some(1), None)?;
+    if item_id.contains('/')
+        || position <= previous
+        || item.get("id").and_then(Value::as_str) != Some(&item_id)
+        || item.get("state").and_then(Value::as_str) != Some("queued")
+        || thread.get("key").and_then(Value::as_str) != Some(&thread_id)
+        || thread.get("outboxSeq").and_then(Value::as_i64) != Some(position)
+    {
+        return protocol("Invalid queued channel approval");
+    }
+    let namespace = "channels.v1";
+    let base = format!("u{owner}");
+    let index_key = |sequence| format!("{base}/outbox-active/{thread_id}/{sequence:020}-{item_id}");
+    let put = |key: String, value: Value, version: i64| {
+        let payload =
+            json!({"namespace":namespace,"key":key,"value":value,"expected_version":version});
+        record_put_owned(
+            session,
+            payload.as_object().expect("record mutation is an object"),
+        )
+    };
+    put(
+        format!("{base}/thread/{thread_id}"),
+        Value::Object(thread.clone()),
+        integer(approval, "thread_version", None, Some(0), None)?,
+    )?;
+    let receipt = put(
+        format!("{base}/outbox/{item_id}"),
+        Value::Object(item.clone()),
+        item_version,
+    )?;
+    put(index_key(position), json!({"itemId":item_id}), 0)?;
+    let old_index = json!({"namespace":namespace,"key":index_key(previous)});
+    record_delete_owned(
+        session,
+        old_index.as_object().expect("record mutation is an object"),
+    )?;
+    Ok(receipt)
+}
+
 fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let owner = crate::payload::integer(payload, "user_id", None, Some(1), None)?;
     let key = required_text_512(payload, "key")?;
@@ -505,6 +566,9 @@ pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         return put_research_resume(session, payload);
     }
     let namespace = payload.get("namespace").unwrap_or(&Value::Null);
+    if eq_str(namespace, "channels.v1") && payload.contains_key("channels_approval") {
+        return record_approve_channel_item(session, payload);
+    }
     if eq_str(namespace, SWARM_MAILBOX_NAMESPACE) {
         return crate::ops::workflows::swarm_teardown::put_mailbox(session, payload);
     }

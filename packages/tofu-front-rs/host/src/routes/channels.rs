@@ -7,7 +7,7 @@
 //! - `PUT` `/api/v4/channels/{dx,github,wecom,qq,wechat}/threads/{thread_key}`
 //!   (multi-segment `<path:thread_key>` for GitHub `owner/repo#number`)
 //! - `GET` / `HEAD` `/api/v4/channels/outbox`
-//! - `POST` `/api/v4/channels/outbox/{item_id}/discard`
+//! - `POST` `/api/v4/channels/outbox/{item_id}/{approve,discard}`
 //! - `GET` / `HEAD` `/api/v4/channels/audit`
 //!
 //! Intentionally kept proxied to Python:
@@ -15,8 +15,7 @@
 //!   (out-of-tree Meituan dx adapter).
 //! - `PUT /api/v4/channels/{github,wecom,qq,wechat}` (live GitHub/QQ/WeChat
 //!   network probes, encrypted vault writes, and supervisor session notifications).
-//! - `POST /api/v4/channels/outbox/{id}/approve` (wakes resident channel outbox
-//!   executors) and `GET /api/v4/channels/outbox/{id}/attachments/{idx}`.
+//! - `GET /api/v4/channels/outbox/{id}/attachments/{idx}`.
 
 use crate::auth::AuthContext;
 use crate::routes::router::global_router_conversation_id;
@@ -35,6 +34,8 @@ use http::header::{
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+
+mod outbox_approval;
 
 const CHANNELS_NAMESPACE: &str = "channels.v1";
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
@@ -355,6 +356,9 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
+            if routes.task_execution().is_some() {
+                return Some(outbox_approval::approve(routes, &item_id, method, path, principal, request_id).await);
+            }
             handle_approve_outbox(routes, &item_id, method, path, principal, request_id).await
         }
         ChannelRoute::OutboxDiscard(item_id) => {
@@ -463,7 +467,7 @@ const INVALID_THREAD_KEY_DETAIL: &str =
 fn parse_thread_key(raw: &str) -> Result<ThreadKey, &'static str> {
     let trimmed = raw.trim();
     // Fold `github:` prefix case-insensitively to lowercase (mirrors ThreadKey.parse).
-    let normalized = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("github:") {
+    let normalized = if trimmed.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("github:")) {
         trimmed.to_ascii_lowercase()
     } else {
         trimmed.to_owned()

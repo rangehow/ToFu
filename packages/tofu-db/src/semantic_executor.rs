@@ -3760,6 +3760,103 @@ fn compile_device_policy_commit(
     })
 }
 
+fn compile_channel_approval_records(
+    payload: &Map<String, Value>,
+    tenant_id: u64,
+    owner: u64,
+    now_ms: u64,
+) -> Result<(Vec<TransactionIrStep>, TransactionIrResult), SemanticExecutionError> {
+    let invalid = SemanticExecutionError::InvalidPayload;
+    if payload.get("user_id").and_then(Value::as_u64) != Some(owner)
+        || payload
+            .keys()
+            .any(|key| !matches!(key.as_str(), "namespace" | "user_id" | "channels_approval"))
+    {
+        return Err(invalid);
+    }
+    let approval = payload["channels_approval"]
+        .as_object()
+        .ok_or_else(|| invalid.clone())?;
+    let item_id = required_text(approval, "item_id", 512)?;
+    if item_id.contains('/') {
+        return Err(invalid);
+    }
+    let item = approval
+        .get("item")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid.clone())?;
+    let thread = approval
+        .get("thread")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid.clone())?;
+    let thread_id = required_text(item, "thread", 512)?;
+    let number = |key| {
+        approval
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid.clone())
+    };
+    let previous = number("previous_queue_seq")?;
+    let item_version = number("item_version")?;
+    let position = item
+        .get("queueSeq")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > previous)
+        .ok_or_else(|| invalid.clone())?;
+    if item_version == 0
+        || item.get("id").and_then(Value::as_str) != Some(item_id)
+        || item.get("state").and_then(Value::as_str) != Some("queued")
+        || thread.get("key").and_then(Value::as_str) != Some(thread_id)
+        || thread.get("outboxSeq").and_then(Value::as_u64) != Some(position)
+    {
+        return Err(invalid);
+    }
+    let namespace = "channels.v1";
+    let base = format!("u{owner}");
+    let index_key = |sequence| format!("{base}/outbox-active/{thread_id}/{sequence:020}-{item_id}");
+    let put = |logical_key: String, value: Value, version, slot| {
+        let key = record_key(tenant_id, owner, namespace, &logical_key)?;
+        Ok(TransactionIrStep::VersionedDocumentPut {
+            key,
+            namespace: namespace.into(),
+            logical_key,
+            value_json: canonical_json(&value)?,
+            expected_version: Some(version),
+            updated_at_ms: now_ms,
+            slot,
+        })
+    };
+    let old_key = index_key(previous);
+    Ok((
+        vec![
+            put(
+                format!("{base}/thread/{thread_id}"),
+                Value::Object(thread.clone()),
+                number("thread_version")?,
+                0,
+            )?,
+            put(
+                format!("{base}/outbox/{item_id}"),
+                Value::Object(item.clone()),
+                item_version,
+                1,
+            )?,
+            put(index_key(position), json!({"itemId":item_id}), 0, 2)?,
+            TransactionIrStep::VersionedDocumentDelete {
+                key: record_key(tenant_id, owner, namespace, &old_key)?,
+                namespace: namespace.into(),
+                logical_key: old_key,
+                expected_version: None,
+                slot: 3,
+            },
+        ],
+        TransactionIrResult::SlotOrLiteral {
+            slot: 1,
+            missing: Vec::new(),
+        },
+    ))
+}
+
 fn research_resume_index(
     payload: &Map<String, Value>,
     namespace: &str,
@@ -3937,6 +4034,9 @@ fn compile_record(
                     missing: b"[]".to_vec(),
                 },
             )
+        }
+        "record.put" if namespace == "channels.v1" && payload.contains_key("channels_approval") => {
+            compile_channel_approval_records(&payload, tenant_id, owner_user_id, now_unix_ms)?
         }
         "record.put" => {
             let logical_key = required_text(&payload, "key", 512)?.to_owned();

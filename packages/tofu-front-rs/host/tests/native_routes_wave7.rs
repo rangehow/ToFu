@@ -1603,3 +1603,215 @@ async fn resource_change_refuses_a_stale_review_and_keeps_observation_separate()
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(!error.to_string().contains("person:credential"));
 }
+
+#[tokio::test]
+async fn colab_authorization_is_owner_bound_and_refreshes_after_api_restart() {
+    use http_body_util::BodyExt;
+    use std::{future::Future, pin::Pin};
+    use tofu_front_host::routes::colab::{
+        ColabBody, ColabNetworkError, ColabReply, ColabRequest, ColabTransport,
+    };
+
+    #[derive(Default)]
+    struct Provider {
+        exchanges: AtomicUsize,
+        refreshes: AtomicUsize,
+        lists: AtomicUsize,
+    }
+
+    impl ColabTransport for Provider {
+        fn send<'a>(
+            &'a self,
+            owner: u64,
+            request: ColabRequest,
+            bearer: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<ColabReply, ColabNetworkError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                assert_eq!(owner, 1);
+                let spec =
+                    json!({"variant":"VARIANT_GPU","accelerator":"T4","shape":"SHAPE_STANDARD"});
+                let body = match request.url.as_str() {
+                    "https://oauth2.googleapis.com/token" => {
+                        assert!(bearer.is_none());
+                        let ColabBody::Form(body) = request.body else {
+                            panic!("expected OAuth form")
+                        };
+                        let fields: HashMap<_, _> = url::form_urlencoded::parse(body.as_bytes())
+                            .into_owned()
+                            .collect();
+                        assert_eq!(fields["client_id"], "oauth-client");
+                        assert_eq!(fields["client_secret"], "oauth-secret");
+                        match fields["grant_type"].as_str() {
+                            "authorization_code" => {
+                                assert_eq!(fields["code"], "google-code");
+                                assert_eq!(fields["code_verifier"].len(), 64);
+                                assert_eq!(fields["redirect_uri"],
+                                    "https://tofu.example/proxy/15000/api/v4/resources/colab/oauth/callback");
+                                self.exchanges.fetch_add(1, Ordering::SeqCst);
+                                json!({"access_token":"short-token", "refresh_token":"persistent-refresh", "expires_in":1,
+                                    "token_type":"Bearer", "scope":"https://www.googleapis.com/auth/colaboratory"})
+                            }
+                            "refresh_token" => {
+                                assert_eq!(fields["refresh_token"], "persistent-refresh");
+                                self.refreshes.fetch_add(1, Ordering::SeqCst);
+                                json!({"access_token":"fresh-token", "expires_in":3600, "token_type":"Bearer"})
+                            }
+                            _ => panic!("unexpected grant type"),
+                        }
+                    }
+                    "https://colaboratory.googleapis.com/v1beta/runtimes" => {
+                        assert_eq!(bearer, Some("fresh-token"));
+                        self.lists.fetch_add(1, Ordering::SeqCst);
+                        json!({"runtimes":[{"name":"runtimes/t4","runtimeSpec":spec,
+                            "connectionInfo":{"url":"https://opaque.invalid", "token":"runtime-secret"}}]})
+                    }
+                    "https://colaboratory.googleapis.com/v1beta/runtimespecs" => {
+                        assert_eq!(bearer, Some("fresh-token"));
+                        json!({"runtimeSpecs":[{"key":spec,"eligible":true}]})
+                    }
+                    origin => panic!("unexpected provider URL {origin}"),
+                };
+                Ok(ColabReply {
+                    status: StatusCode::OK,
+                    body,
+                })
+            })
+        }
+    }
+
+    let directory = new_temp_dir("colab");
+    let data_dir = directory.0.clone();
+    std::fs::create_dir_all(data_dir.join("config")).unwrap();
+    std::fs::write(
+        data_dir.join("config/colab-oauth.json"),
+        json!({
+            "client_id":"oauth-client", "client_secret":"oauth-secret",
+            "redirect_uri":"https://tofu.example/proxy/15000/api/v4/resources/colab/oauth/callback",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let store = Wave7MockStore::new();
+    let provider = Arc::new(Provider::default());
+    let make_routes = || {
+        NativeRoutes::with_store(store.clone())
+            .with_data_dir(data_dir.clone())
+            .with_colab_transport(provider.clone())
+    };
+    let admin = make_principal(1, "admin", &["admin"], false);
+    let outside = make_principal(2, "outside", &["admin"], false);
+    let reader = make_principal(1, "reader", &["capabilities"], false);
+    let collection = "/api/v4/resources/colab";
+    let authorize = "/api/v4/resources/colab/oauth/authorize";
+    let callback = "/api/v4/resources/colab/oauth/callback";
+    let routes = make_routes();
+    assert_eq!(
+        resource_change_request(&routes, Method::POST, authorize, &reader, json!({}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let (status, payload) =
+        resource_change_request(&routes, Method::POST, authorize, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    let auth_url = url::Url::parse(payload["data"]["authorization_url"].as_str().unwrap()).unwrap();
+    assert_eq!(auth_url.host_str(), Some("accounts.google.com"));
+    let state = auth_url
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1;
+    let query = format!("state={state}&code=google-code");
+    let headers = HeaderMap::new();
+    let return_from_google = |principal| {
+        routes.handle(
+            &Method::GET,
+            callback,
+            Some(&query),
+            &headers,
+            bytes::Bytes::new(),
+            Some(principal),
+            "colab-callback",
+        )
+    };
+    let outside_response = return_from_google(&outside).await.unwrap();
+    assert_eq!(outside_response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        outside_response.headers()[http::header::LOCATION],
+        "/proxy/15000/#/devices/colab/authorization-failed"
+    );
+    assert_eq!(provider.exchanges.load(Ordering::SeqCst), 0);
+    let response = return_from_google(&admin).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()[http::header::LOCATION],
+        "/proxy/15000/#/devices/colab"
+    );
+    assert_eq!(
+        response.headers()[http::header::REFERRER_POLICY],
+        "no-referrer"
+    );
+    assert_eq!(
+        return_from_google(&admin).await.unwrap().headers()[http::header::LOCATION],
+        "/proxy/15000/#/devices/colab/authorization-failed"
+    );
+    assert_eq!(provider.exchanges.load(Ordering::SeqCst), 1);
+    {
+        let records = store.records.lock().unwrap();
+        let (value, _) = records
+            .get(&("resource_fabric.colab.authorization.v1".into(), "1".into()))
+            .unwrap();
+        assert!(!value.to_string().contains("persistent-refresh"));
+        assert!(!value.to_string().contains("short-token"));
+        assert!(!value.to_string().contains(&*state));
+        assert!(value["grant"]["sealed_tokens"].is_string());
+    }
+    drop(routes);
+
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let restarted = make_routes();
+    let response = restarted
+        .handle(
+            &Method::GET,
+            collection,
+            None,
+            &headers,
+            bytes::Bytes::new(),
+            Some(&admin),
+            "colab-list",
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-store");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["data"]["runtimes"][0]["name"], "runtimes/t4");
+    assert_eq!(body["data"]["runtime_specs"][0]["eligible"], true);
+    assert!(!body.to_string().contains("runtime-secret"));
+    assert!(!body.to_string().contains("opaque.invalid"));
+    assert_eq!(provider.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.lists.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        resource_change_request(&restarted, Method::GET, collection, &outside, json!(null))
+            .await
+            .1["data"]["connected"],
+        false
+    );
+    assert_eq!(provider.lists.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        resource_change_request(&restarted, Method::DELETE, collection, &admin, json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        resource_change_request(&restarted, Method::GET, collection, &admin, json!(null))
+            .await
+            .1["data"]["connected"],
+        false
+    );
+    assert_eq!(provider.lists.load(Ordering::SeqCst), 1);
+}

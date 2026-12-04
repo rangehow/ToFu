@@ -174,6 +174,9 @@ pub fn compose_with_resident(
         config.data_dir.clone(), Arc::clone(&push_hub), model_factory, storage.client.clone(),
     ));
     let routes = routes.with_data_dir(config.data_dir.clone()).with_browser_bridge(browser).with_motion_subtitle_tasks(motion);
+    let routes = routes.with_colab_transport(Arc::new(crate::colab_network::ColabNetwork::new(
+        config.data_dir.join("config"),
+    )));
     let front_config = FrontConfig {
         listen: config.listen,
         upstream: config.placeholder_upstream(),

@@ -34,6 +34,7 @@ pub mod browser;
 pub mod capabilities;
 pub mod channels;
 pub mod client_support;
+pub mod colab;
 pub mod compat_llm;
 pub mod config_surface;
 pub mod conversations;
@@ -271,6 +272,7 @@ pub struct NativeRoutes {
     project_root_override: Option<PathBuf>,
     last_desktop_poll_ms: AtomicU64,
     resource_presence: devices::ResourcePresence,
+    colab_transport: Option<Arc<dyn colab::ColabTransport>>,
     last_mcp_activity_ms: AtomicU64,
     last_daily_report_generate_ms: AtomicU64,
     last_probe_cells_start_ms: AtomicU64,
@@ -319,6 +321,7 @@ impl NativeRoutes {
             project_root_override: None,
             last_desktop_poll_ms: AtomicU64::new(0),
             resource_presence: devices::ResourcePresence::default(),
+            colab_transport: None,
             last_mcp_activity_ms: AtomicU64::new(0),
             last_daily_report_generate_ms: AtomicU64::new(0),
             last_probe_cells_start_ms: AtomicU64::new(0),
@@ -384,6 +387,12 @@ impl NativeRoutes {
 
     pub fn with_browser_bridge(mut self: Arc<Self>, bridge: Arc<dyn tofu_browser::bridge::BridgePort>) -> Arc<Self> {
         Arc::get_mut(&mut self).expect("browser bridge attaches before routes are shared").browser_bridge = Some(bridge);
+        self
+    }
+
+    pub fn with_colab_transport(mut self: Arc<Self>, transport: Arc<dyn colab::ColabTransport>) -> Arc<Self> {
+        Arc::get_mut(&mut self).expect("Colab transport attaches before routes are shared")
+            .colab_transport = Some(transport);
         self
     }
 
@@ -940,6 +949,7 @@ impl NativeRoutes {
             || billing::claims_mutation(method, path)
             || pricing::claims_mutation(method, path)
             || licensing::claims_mutation(method, path)
+            || colab::claims_mutation(method, path)
             || devices::claims_mutation(method, path)
             || channels::claims_mutation(method, path)
             || automations::claims_mutation(method, path)
@@ -1161,6 +1171,9 @@ impl NativeRoutes {
         )
         .await
         {
+            return Some(response);
+        }
+        if let Some(response) = colab::handle(self, method, path, query, principal, request_id).await {
             return Some(response);
         }
         if let Some(response) = devices::handle(

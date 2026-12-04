@@ -776,6 +776,9 @@ pub(crate) fn checkpoint(
     guard: Option<&CheckpointGuard>,
     worker_claim: Option<&crate::worker_job::PublicationClaim>,
 ) -> io::Result<Vec<u8>> {
+    if crate::orchestration::text_role::is_task_id(task_id) {
+        return Err(invalid_input("orchestration role checkpoints require the role authority"));
+    }
     let worker_root = worker_root_for_task(database, transaction, task_id)?;
     let intent = guard.and_then(|guard| guard.tool_effect_intent.as_deref());
     if intent.is_some() && (worker_root.is_none() || worker_root.as_deref() == Some(task_id)) {
@@ -815,6 +818,24 @@ pub(crate) fn checkpoint(
         guard,
         false,
     )
+}
+
+/// Initial headless result owned by the same transaction that admits its run and job.
+pub(crate) fn create_orchestration_role_checkpoint(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_id: &str,
+    value_json: Vec<u8>,
+    updated_at_ms: u64,
+) -> io::Result<Vec<u8>> {
+    let guard = CheckpointGuard {
+        tool_effect_intent: None,
+        require_parent: false,
+        cache_prefix_hwm: None,
+        last_turn_cache_read: None,
+        cache_baseline: None,
+    };
+    checkpoint_inner(database, transaction, task_id, value_json, 0, updated_at_ms, Some(&guard), false)
 }
 
 /// The one legitimate birth path for a child invocation record. The caller

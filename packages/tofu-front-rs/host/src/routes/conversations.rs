@@ -8945,25 +8945,23 @@ async fn handle_compact_conversation(
         }
     }
 
-    let msg_count = conv_obj
-        .get("metadata")
-        .and_then(|metadata| metadata.get("msg_count"))
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            conv_obj
-                .get("msgCount")
-                .or_else(|| conv_obj.get("msg_count"))
-                .and_then(Value::as_i64)
-        });
-    if protection.is_none() && msg_count == Some(0) {
-        return Some(v4_problem_with_code(
+    let nothing_to_compact = || {
+        v4_problem_with_code(
             method,
             StatusCode::UNPROCESSABLE_ENTITY,
             "nothing_to_compact",
             "nothing_to_compact",
             path,
             request_id,
-        ));
+        )
+    };
+    // This authoritative count can be handled locally in split execution.
+    let metadata_count = conv_obj
+        .get("metadata")
+        .and_then(|metadata| metadata.get("msg_count"))
+        .and_then(Value::as_i64);
+    if protection.is_none() && metadata_count == Some(0) {
+        return Some(nothing_to_compact());
     }
 
     if let Some((reason, prot_label)) = protection {
@@ -9081,6 +9079,16 @@ async fn handle_compact_conversation(
         || conversation_has_active_worker_job(routes, owner_id, conv_id).await
     {
         return None;
+    }
+    // Older projection adapters provide the count at the top level.
+    let msg_count = metadata_count.or_else(|| {
+        conv_obj
+            .get("msgCount")
+            .or_else(|| conv_obj.get("msg_count"))
+            .and_then(Value::as_i64)
+    });
+    if msg_count == Some(0) {
+        return Some(nothing_to_compact());
     }
     // Non-empty ordinary idle conversation calls LLM summarizer -> fall through.
     None

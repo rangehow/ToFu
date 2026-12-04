@@ -75,3 +75,10 @@ pub fn valid_retained_documents(attachments: &Value) -> bool {
                 .all(|entry| retained_document_digest(entry).is_some())
         })
 }
+
+/// A regenerate request may echo the observed IDs. The Turn keeps the stored
+/// projection and only accepts an echo of the same document list.
+pub fn matches_document_echo(echo: &Value, retained: &Value) -> bool {
+    submitted_document_ids(echo)
+        .is_ok_and(|ids| submitted_document_ids(retained).is_ok_and(|stored| ids == stored))
+}

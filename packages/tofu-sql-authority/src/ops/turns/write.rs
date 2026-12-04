@@ -1593,11 +1593,14 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         if !update.is_null() {
             let valid = update.as_object().is_some_and(|fields| {
                 if regenerate {
-                    fields.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs"))
+                    let attachments = tofu_contracts::document_attachments::submitted_document_ids(&update["attachments"]);
+                    fields.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs" | "attachments"))
+                        && attachments.is_ok()
                         && fields.get("replyQuotes").is_none_or(valid_reply_quotes)
                         && fields.get("convRefs").is_none_or(valid_conversation_references)
                         && update["content"].as_str().is_some_and(|text| {
                             !text.trim().is_empty() || has_conversation_references(&update["convRefs"])
+                                || attachments.is_ok_and(|ids| !ids.is_empty())
                         })
                         && fields.get("contextSnapshot").is_none_or(|context| {
                             context.is_null() || context.get("snapshot").is_some_and(Value::is_object)
@@ -1754,6 +1757,11 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
             })
         {
             return fail("turn_parent_invalid", "Only ordinary submitted text can regenerate here");
+        }
+        if let Some(echo) = get(payload, "input_update").get("attachments") {
+            if !tofu_contracts::document_attachments::matches_document_echo(echo, get(&projection, "attachments")) {
+                return fail("turn_parent_invalid", "Regenerate cannot replace submitted documents");
+            }
         }
         if !get(payload, "input_update").is_null()
             && (parent.text("status") != "completed" || parent.get("lane_id") != turn.get("lane_id")

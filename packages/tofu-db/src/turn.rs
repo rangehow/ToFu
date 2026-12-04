@@ -464,11 +464,16 @@ pub(crate) fn valid_resume_input_update(update: &Map<String, Value>) -> bool {
 }
 
 pub(crate) fn valid_attended_input_edit(update: &Map<String, Value>) -> bool {
-    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs"))
+    use tofu_contracts::document_attachments::submitted_document_ids;
+
+    let attachments = submitted_document_ids(update.get("attachments").unwrap_or(&Value::Null));
+    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs" | "attachments"))
+        && attachments.is_ok()
         && update.get("replyQuotes").is_none_or(valid_reply_quotes)
         && update.get("convRefs").is_none_or(valid_conversation_references)
         && update.get("content").and_then(Value::as_str).is_some_and(|text| {
             !text.trim().is_empty() || update.get("convRefs").is_some_and(has_conversation_references)
+                || attachments.is_ok_and(|ids| !ids.is_empty())
         })
         && update.get("contextSnapshot").is_none_or(|context| {
             valid_resume_input_update(&Map::from_iter([("contextSnapshot".into(), context.clone())]))
@@ -14026,6 +14031,11 @@ pub(crate) fn attempt_create(
             })
         {
             return Err(typed_conflict(TurnConflictKind::ParentInvalid));
+        }
+        if let Some(echo) = request.input_update.as_ref().and_then(|update| update.get("attachments")) {
+            if !tofu_contracts::document_attachments::matches_document_echo(echo, &parent["projection"]["attachments"]) {
+                return Err(typed_conflict(TurnConflictKind::ParentInvalid));
+            }
         }
         if request.input_update.is_some() && (parent["status"] != "completed"
             || parent["laneId"] != public["laneId"]

@@ -277,12 +277,20 @@ fn check_submission(root: &Path, connection: Value) {
         assert_eq!(state["turnId"], turn);
         if round == 0 {
             let finished = read_turn_record(&client, 1, "owned-source", turn).unwrap();
-            let next = post(
-                &server,
-                &format!("{route}/{turn}/attempts"),
-                json!({"operation":"regenerate","commandId":"again","expectedProjectionRevision":finished["projectionRevision"],"config":{"model":"gpt-4.1"}}),
-                200,
-            );
+            let mut input = admitted["data"]["submittedTurn"]["projection"].clone();
+            input["attachments"][0]["name"] = json!("FORGED_ECHO");
+            let next = json!({
+                "operation":"regenerate","commandId":"again","config":{"model":"gpt-4.1"},
+                "expectedProjectionRevision":finished["projectionRevision"],
+                "expectedInputProjectionRevision":admitted["data"]["submittedTurn"]["projectionRevision"],
+                "inputUpdate":input,
+            });
+            let regenerate = format!("{route}/{turn}/attempts");
+            let mut forged = next.clone();
+            forged["commandId"] = json!("forged-again");
+            forged["inputUpdate"]["attachments"][0]["attachmentId"] = json!("foreign-document");
+            post(&server, &regenerate, forged, 409);
+            let next = post(&server, &regenerate, next, 200);
             attempt = next["data"]["attempt"]["attemptId"]
                 .as_str()
                 .unwrap()

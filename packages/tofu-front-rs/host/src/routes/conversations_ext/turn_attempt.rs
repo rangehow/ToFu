@@ -4,6 +4,8 @@ use tofu_conversation_sync::command_policy::{
     validate_create_attempt_request, ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
 };
 
+use tofu_contracts::document_attachments::submitted_document_ids;
+
 use super::turn_references::owned_references;
 use super::turn_submit::{meaningful, ordinary_config, protected, attended_tenant, valid_reply_quotes, AdmissionError};
 use super::*;
@@ -103,7 +105,6 @@ pub(super) async fn submit(
         Some(Value::Object(input)) => {
             if [
                 "images",
-                "attachments",
                 "videos",
                 "pdfTexts",
             ]
@@ -112,17 +113,32 @@ pub(super) async fn submit(
             {
                 return unsupported();
             }
+            let attachments = if let Some(attachments) = input.get("attachments") {
+                match submitted_document_ids(attachments) {
+                    Ok(ids) => Some(ids),
+                    Err(_) => return unsupported(),
+                }
+            } else {
+                None
+            };
             let references = match owned_references(routes, principal, owner, conversation_id, input.get("convRefs")).await {
                 Ok(references) => references,
                 Err(error) => return error.response(method, path, request_id),
             };
             let Some(content) = input.get("content").and_then(Value::as_str) else {
-                return bad_request("Edited input must contain text or a conversation reference");
+                return bad_request("Edited input must contain text, a document attachment or a conversation reference");
             };
-            if content.trim().is_empty() && references.as_ref().is_none_or(Vec::is_empty) {
-                return bad_request("Edited input must contain text or a conversation reference");
+            if content.trim().is_empty() && references.as_ref().is_none_or(Vec::is_empty)
+                && attachments.as_ref().is_none_or(Vec::is_empty)
+            {
+                return bad_request("Edited input must contain text, a document attachment or a conversation reference");
             }
             let mut projection = Map::from_iter([("content".into(), json!(content))]);
+            if let Some(attachments) = attachments {
+                projection.insert("attachments".into(), Value::Array(attachments.into_iter().map(|id| {
+                    json!({"kind":"document", "attachmentId":id})
+                }).collect()));
+            }
             if let Some(references) = references {
                 projection.insert("convRefs".into(), Value::Array(references));
             }

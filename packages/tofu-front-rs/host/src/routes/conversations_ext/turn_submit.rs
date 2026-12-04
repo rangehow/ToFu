@@ -297,7 +297,7 @@ pub(super) fn ordinary_config(
     };
     let tenant_root = root
         .join("conversation-tenants")
-        .join(sha256_hex(tenant.as_bytes()));
+        .join(sha256_hex(tenant.unwrap_or_default().as_bytes()));
     let resolved = match resolve_workspace_config(
         &identity,
         conversation_id,

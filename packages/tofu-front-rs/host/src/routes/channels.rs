@@ -13,9 +13,10 @@
 //! Intentionally kept proxied to Python:
 //! - `GET`/`PUT /api/v4/channels/dx` and `POST /api/v4/channels/dx/command-chat`
 //!   (out-of-tree Meituan dx adapter).
-//! - `PUT /api/v4/channels/{github,wecom,qq,wechat}` (live GitHub/QQ/WeChat
+//! - `PUT /api/v4/channels/{wecom,qq,wechat}` (live QQ/WeChat
 //!   network probes, encrypted vault writes, and supervisor session notifications).
 //! - `GET /api/v4/channels/outbox/{id}/attachments/{idx}`.
+//! GitHub Settings updates use the authenticated resident execution port.
 
 use crate::auth::AuthContext;
 use crate::routes::router::global_router_conversation_id;
@@ -2665,7 +2666,7 @@ async fn handle_github_account_update(
     };
 
     let key = format!("u{owner_id}/account/github");
-    let (account_opt, _) = match store_get(routes, &key).await {
+    let (account_opt, account_version) = match store_get(routes, &key).await {
         Ok(pair) => pair,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
@@ -2681,6 +2682,7 @@ async fn handle_github_account_update(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_GITHUB_API_BASE)
         .to_owned();
+    let previous_api_base = api_base.clone();
     if let Some(raw_base) = parsed.get("apiBaseUrl") {
         if was_enabled && enabled_opt != Some(false) {
             return Some(channel_error(
@@ -2753,6 +2755,11 @@ async fn handle_github_account_update(
             };
             if (entry.starts_with("skill.") || entry.starts_with("channel."))
                 && entry != own_vault_name
+                && !(github_managed_entry(&own_vault_name, &entry)
+                    && account
+                        .get("credential")
+                        .and_then(|credential| credential["name"].as_str())
+                        == Some(entry.as_str()))
             {
                 return Some(channel_error(
                     method,
@@ -2762,16 +2769,7 @@ async fn handle_github_account_update(
                     request_id,
                 ));
             }
-            let cfg = routes.config_dir();
-            let entry_clone = entry.clone();
-            let tok_opt = tokio::task::spawn_blocking(move || {
-                crate::routes::fernet::vault_get_entry(&cfg, &entry_clone)
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten();
-            let Some(t) = tok_opt.filter(|s| !s.is_empty()) else {
+            let Some(t) = read_github_credential(routes, &entry).await else {
                 return Some(channel_error(
                     method,
                     "credential_missing",
@@ -2781,7 +2779,7 @@ async fn handle_github_account_update(
                 ));
             };
             token = Some(t);
-            let managed = entry == own_vault_name;
+            let managed = github_managed_entry(&own_vault_name, &entry);
             cred_update = Some(Some((entry, managed)));
         }
     }
@@ -2797,25 +2795,71 @@ async fn handle_github_account_update(
     }
 
     let current_cred = account.get("credential").and_then(Value::as_object);
+    let current_name = current_cred
+        .and_then(|credential| credential.get("name"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty());
+    if let Some(execution) = routes.task_execution().cloned() {
+        let changed_base = api_base != previous_api_base;
+        if changed_base && cred_update.is_none() {
+            if enabled_opt == Some(true) {
+                return Some(channel_error(
+                    method,
+                    "credential_missing",
+                    "Select a credential for the new GitHub API URL",
+                    path,
+                    request_id,
+                ));
+            }
+            // A stored token was verified for the previous API URL.
+            cred_update = Some(None);
+        }
+        if token.is_none() && enabled_opt == Some(true) {
+            if let Some(name) = current_name {
+                token = read_github_credential(routes, name).await;
+            }
+            if token.is_none() {
+                return Some(channel_error(
+                    method,
+                    "credential_missing",
+                    "Add a GitHub token before enabling the account",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        if enabled_opt.is_none() && !changed_base && cred_update.is_none() {
+            let view = render_github_account_view(routes, owner_id, &account).await;
+            return Some(v4_json_response(method, StatusCode::OK, &view, request_id));
+        }
+        return Some(
+            commit_github_account_update(
+                routes,
+                method,
+                path,
+                request_id,
+                owner_id,
+                &key,
+                account_version,
+                account,
+                enabled_opt,
+                changed_base,
+                parsed.contains_key("token"),
+                api_base,
+                cred_update,
+                token,
+                execution,
+            )
+            .await,
+        );
+    }
+
     if token.is_none()
         && (enabled_opt == Some(true) || parsed.contains_key("apiBaseUrl"))
         && cred_update.is_none()
     {
-        if let Some(cur_name) = current_cred
-            .and_then(|c| c.get("name"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            let cfg = routes.config_dir();
-            let cur_owned = cur_name.to_owned();
-            token = tokio::task::spawn_blocking(move || {
-                crate::routes::fernet::vault_get_entry(&cfg, &cur_owned)
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
-            .filter(|s| !s.is_empty());
+        if let Some(cur_name) = current_name {
+            token = read_github_credential(routes, cur_name).await;
         }
         if enabled_opt == Some(true) && token.is_none() {
             return Some(channel_error(
@@ -2914,6 +2958,243 @@ async fn handle_github_account_update(
 
     let view = render_github_account_view(routes, owner_id, &saved_account).await;
     Some(v4_json_response(method, StatusCode::OK, &view, request_id))
+}
+
+async fn read_github_credential(routes: &NativeRoutes, name: &str) -> Option<String> {
+    let config_dir = routes.config_dir();
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || crate::routes::fernet::vault_get_entry(&config_dir, &name))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .filter(|token| !token.is_empty())
+}
+
+fn github_managed_entry(base: &str, name: &str) -> bool {
+    name == base
+        || name
+            .strip_prefix(base)
+            .and_then(|suffix| suffix.strip_prefix('.'))
+            .is_some_and(|version| {
+                version.len() == 24
+                    && version
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_github_account_update(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    owner: i64,
+    key: &str,
+    version: i64,
+    account: Map<String, Value>,
+    enabled: Option<bool>,
+    change_base: bool,
+    pasted: bool,
+    base: String,
+    credential_update: Option<Option<(String, bool)>>,
+    token: Option<String>,
+    execution: crate::routes::execution::SharedTaskExecutionPort,
+) -> Response<BoxBody> {
+    let unavailable = || {
+        channel_error(
+            method,
+            "github_unavailable",
+            "The GitHub account update could not be verified or committed",
+            path,
+            request_id,
+        )
+    };
+    let mut account = account;
+    let previous = account.get("credential").cloned().unwrap_or(Value::Null);
+    if change_base {
+        account.remove("identity");
+        account.remove("frontierAtMs");
+        account.remove("poll");
+    }
+    let previous_name = previous["name"].as_str().unwrap_or("");
+    let managed_base = github_vault_entry_name(owner);
+    let staged = if pasted {
+        let Ok(suffix) = random_hex(12) else {
+            return unavailable();
+        };
+        Some(format!("{managed_base}.{suffix}"))
+    } else {
+        None
+    };
+    let credential = if let Some(staged) = staged.as_ref() {
+        json!({"name": staged, "managed": true})
+    } else if let Some(update) = credential_update.as_ref() {
+        match update {
+            Some((name, managed)) => {
+                // A reserved managed entry can only be selected while it is
+                // the current account pointer. After rotation it can be retired safely.
+                if *managed && name != previous_name {
+                    return channel_error(
+                        method,
+                        "invalid_update",
+                        "That credential vault entry is reserved",
+                        path,
+                        request_id,
+                    );
+                }
+                json!({"name": name, "managed": managed})
+            }
+            None => Value::Null,
+        }
+    } else {
+        previous.clone()
+    };
+    let moment = now_millis();
+    let must_write_credential = credential_update.is_some();
+    let next = if let Some(token) = token.as_ref() {
+        let mut update = Map::new();
+        if let Some(enabled) = enabled {
+            update.insert("enabled".into(), json!(enabled));
+        }
+        if change_base {
+            update.insert("apiBaseUrl".into(), Value::Null);
+        }
+        let active_identity = account
+            .get("identity")
+            .and_then(|identity| identity["uid"].as_str())
+            .filter(|_| account.get("enabled").and_then(Value::as_bool) == Some(true)
+                && enabled != Some(false))
+            .map(str::to_owned);
+        let plan = json!({
+            "current": account, "update": update, "api_base": base,
+            "has_credential": true, "credential": credential, "moment_ms": moment,
+        });
+        let probe_token = token.clone();
+        let verified = tokio::task::spawn_blocking(move || {
+            execution.prepare_github_account(owner, &probe_token, &plan)
+        })
+        .await;
+        let Ok(Ok(value)) = verified else {
+            return unavailable();
+        };
+        if let Some(code) = value["error"].as_str() {
+            let detail = match code {
+                "auth_failed" => "GitHub rejected the token",
+                "token_unsupported" => "GitHub notifications require a personal access token (classic) with repo or notifications scope",
+                "identity_unavailable" => "GitHub GET /user did not return an account identity",
+                "rate_limited" => "GitHub rate limited the account verification",
+                "invalid_update" => "The GitHub account update is invalid",
+                _ => return unavailable(),
+            };
+            return channel_error(method, code, detail, path, request_id);
+        }
+        let Some(next) = value["account"].as_object().cloned() else {
+            return unavailable();
+        };
+        let identity = next.get("identity").and_then(|identity| identity["uid"].as_str());
+        if identity.is_none_or(str::is_empty) {
+            return unavailable();
+        }
+        if active_identity.is_some() && active_identity.as_deref() != identity {
+            return channel_error(
+                method, "invalid_update", "Disable the GitHub account before changing its identity",
+                path, request_id,
+            );
+        }
+        let verified = next.get("credential").unwrap_or(&Value::Null);
+        if verified["name"] != credential["name"]
+            || verified["managed"] != credential["managed"]
+            || verified["verifiedFingerprint"] != sha256_hex(token.as_bytes())
+        {
+            return unavailable();
+        }
+        if let Some(staged) = staged.as_ref() {
+            let cfg = routes.config_dir();
+            let staged = staged.clone();
+            let token = token.clone();
+            let created = tokio::task::spawn_blocking(move || {
+                crate::routes::fernet::vault_create_entry_unique(
+                    &cfg,
+                    &staged,
+                    &token,
+                    Some("GitHub channel token"),
+                )
+            })
+            .await;
+            if !matches!(created, Ok(Ok(_))) {
+                return unavailable();
+            }
+        }
+        next
+    } else {
+        // Disabling and clearing need no credential verification and work even
+        // while the provider is offline.
+        let mut next = account;
+        if change_base {
+            next.insert(
+                "apiBaseUrl".into(),
+                if base == DEFAULT_GITHUB_API_BASE {
+                    Value::Null
+                } else {
+                    json!(base)
+                },
+            );
+        }
+        if must_write_credential {
+            next.insert("credential".into(), credential);
+        }
+        if enabled == Some(false) || (must_write_credential && next["credential"].is_null()) {
+            next.insert("enabled".into(), json!(false));
+            next.insert(
+                "status".into(),
+                json!({"state":"disabled","detail":"",
+                "updatedAtMs":moment,"connectedAtMs":null}),
+            );
+        }
+        next
+    };
+    let put = store_put(routes, key, next.clone(), version).await;
+    if let Err(error) = put {
+        if error.code == "database_conflict" {
+            if let Some(staged) = staged {
+                retire_github_credential(routes, staged).await;
+            }
+            return v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "database_conflict",
+                "GitHub settings changed while this update was being verified",
+                path,
+                request_id,
+            );
+        }
+        // A lost response can hide a successful CAS. Keep the uniquely staged
+        // credential available until a later update proves it is retired.
+        return v4_storage_problem(method, &error, path, request_id, false);
+    }
+    if previous["managed"] == true
+        && github_managed_entry(&managed_base, previous_name)
+        && next
+            .get("credential")
+            .and_then(|credential| credential["name"].as_str())
+            != Some(previous_name)
+    {
+        retire_github_credential(routes, previous_name.into()).await;
+    }
+    if let Some(execution) = routes.task_execution().cloned() {
+        let _ = tokio::task::spawn_blocking(move || execution.wake_channel_outbox(owner)).await;
+    }
+    let view = render_github_account_view(routes, owner, &next).await;
+    v4_json_response(method, StatusCode::OK, &view, request_id)
+}
+
+async fn retire_github_credential(routes: &NativeRoutes, name: String) {
+    let cfg = routes.config_dir();
+    let _ =
+        tokio::task::spawn_blocking(move || crate::routes::fernet::vault_delete_entry(&cfg, &name))
+            .await;
 }
 
 #[cfg(test)]

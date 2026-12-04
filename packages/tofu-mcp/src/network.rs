@@ -25,6 +25,8 @@
 //! closed rather than bypassing the authority's proxy policy.
 
 #[cfg(feature = "native-network")]
+pub(crate) mod github_account;
+#[cfg(feature = "native-network")]
 pub(crate) mod github_outbox;
 #[cfg(feature = "native-network")]
 pub mod native;

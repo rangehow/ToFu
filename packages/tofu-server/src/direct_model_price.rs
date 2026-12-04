@@ -3,9 +3,9 @@
 use serde_json::{json, Value};
 use tofu_business_domains::billing::core_ops::cost_breakdown_op;
 use tofu_core_lib::cost_engine::{
-    billable_usage_evidence, normalize_usage, observed_usage_totals, split_input_tokens,
-    usage_cache_convention, validate_reported_usage_counters,
+    billable_usage_evidence, normalize_usage, validate_reported_usage_counters,
 };
+use tofu_core_rs::engine::provider_routing::ProviderDialect;
 
 pub(crate) struct DirectModelPrice {
     rates: [f64; 4],
@@ -56,6 +56,7 @@ impl DirectModelPrice {
         provider: &str,
         usage: &Value,
         margin: f64,
+        dialect: ProviderDialect,
     ) -> Option<Value> {
         validate_reported_usage_counters(usage).ok()?;
         let counts = normalize_usage(usage);
@@ -73,13 +74,16 @@ impl DirectModelPrice {
             .checked_add(read)?
             .checked_add(write)?
             .checked_add(thinking)?;
-        if usage_cache_convention(usage) != "anthropic" && read.checked_add(write)? > input {
+        // The resolved provider protocol decides cache accounting. Inference
+        // from the counters alone can misclassify impossible Chat counters.
+        let uncached = if dialect == ProviderDialect::Anthropic {
+            usage["input_tokens"].as_i64().unwrap_or(input)
+        } else {
+            input.checked_sub(read)?.checked_sub(write)?
+        };
+        if uncached < 0 {
             return None;
         }
-        if !observed_usage_totals(usage, true).1 {
-            return None;
-        }
-        let uncached = split_input_tokens(usage).0;
         let output = if output == 0 { thinking } else { output };
         let [input_rate, output_rate, read_rate, write_rate] = self.rates;
         let usd = |tokens: i64, rate: f64| -> Option<f64> {
@@ -117,15 +121,23 @@ mod tests {
         let usage = json!({
             "prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":40},
         });
-        let quote = prices.quote("model", "provider", &usage, 0.2).unwrap();
+        let quote = prices
+            .quote("model", "provider", &usage, 0.2, ProviderDialect::Chat)
+            .unwrap();
         assert_eq!(quote["cost_micro"], 252);
         assert_eq!(quote["snapshot"]["componentsMicro"]["cache_read"], 10);
         assert!(prices
-            .quote("model", "provider", &json!({"prompt_tokens":100}), 0.2)
+            .quote(
+                "model",
+                "provider",
+                &json!({"prompt_tokens":100}),
+                0.2,
+                ProviderDialect::Chat
+            )
             .is_none());
         assert!(prices.quote("model","provider",&json!({
             "prompt_tokens":3,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":4},
-        }),0.2).is_none());
+        }),0.2, ProviderDialect::Chat).is_none());
         assert_eq!(prices.reserve(100, 10, 0.2), Some(458));
     }
 }

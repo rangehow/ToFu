@@ -435,6 +435,7 @@ pub(crate) fn compact(
     let archive_id = format!("manual-{request_id}");
     let model = route.logical_model_id.clone();
     let provider_id = route.provider_id.clone();
+    let dialect = route.dialect;
     let route_revision = route.revision;
     let offering_id = route.offering_id.clone();
     let deployment_id = route.deployment_id.clone();
@@ -528,6 +529,7 @@ pub(crate) fn compact(
             &provider_id,
             usage,
             account.map_or(0.0, |account| account.margin),
+            dialect,
         )
         .ok_or_else(unknown_usage)?;
     let billable = settle(Some(&quote))?;

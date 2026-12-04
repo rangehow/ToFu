@@ -138,9 +138,36 @@ pub trait RuntimeRecovery: Send + Sync {
     fn resolve(&self, pause: Duration) -> StorageResult<Arc<StorageV2Client>>;
 }
 
+/// The authenticated protocol of the already-selected authority.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StorageBackend {
+    #[default]
+    TofuDb,
+    Sqlite,
+    Postgres,
+}
+
+impl StorageBackend {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::TofuDb => "tofudb",
+            Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
+        }
+    }
+
+    fn protocol(self) -> &'static str {
+        match self {
+            Self::TofuDb => "storage.v2",
+            Self::Sqlite | Self::Postgres => crate::sql_session::protocol(),
+        }
+    }
+}
+
 /// Construction parameters (`StorageV2Client.__init__`).
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
+    pub backend: StorageBackend,
     pub host: String,
     pub port: u16,
     pub secret: Vec<u8>,
@@ -162,6 +189,7 @@ impl ClientConfig {
         tenant_id: Option<u64>,
     ) -> Self {
         Self {
+            backend: StorageBackend::TofuDb,
             host: host.to_owned(),
             port,
             secret: secret.to_vec(),
@@ -211,7 +239,7 @@ fn pool_size_from_budget(budget: &Map<String, Value>) -> usize {
     }
 }
 
-fn unix_ms_after(timeout: Duration) -> u64 {
+pub(crate) fn unix_ms_after(timeout: Duration) -> u64 {
     ((now_seconds() + timeout.as_secs_f64()) * 1000.0) as u64
 }
 
@@ -290,6 +318,7 @@ fn decode_response(response: WireResponse, operation: &str) -> Decoded<Value> {
 }
 
 pub struct StorageV2Client {
+    backend: StorageBackend,
     host: String,
     port: u16,
     owner_id: u64,
@@ -325,13 +354,18 @@ pub(crate) fn validate_config(config: &ClientConfig) -> StorageResult<()> {
 impl StorageV2Client {
     pub fn new(config: ClientConfig) -> StorageResult<Self> {
         validate_config(&config)?;
-        let connector = Arc::new(TcpConnector {
-            host: config.host.clone(),
-            port: config.port,
-            secret: config.secret.clone(),
-            owner_id: config.owner_id,
-            tenant_id: config.tenant_id,
-        });
+        let connector: Arc<dyn SessionConnector> = match config.backend {
+            StorageBackend::TofuDb => Arc::new(TcpConnector {
+                host: config.host.clone(),
+                port: config.port,
+                secret: config.secret.clone(),
+                owner_id: config.owner_id,
+                tenant_id: config.tenant_id,
+            }),
+            StorageBackend::Sqlite | StorageBackend::Postgres => {
+                Arc::new(crate::sql_session::SqlConnector::new(&config)?)
+            }
+        };
         Ok(Self::with_connector(config, connector))
     }
 
@@ -346,6 +380,7 @@ impl StorageV2Client {
             .unwrap_or(POOL_SIZE_LEAN_FALLBACK)
             .max(1);
         Self {
+            backend: config.backend,
             host: config.host,
             port: config.port,
             owner_id: config.owner_id,
@@ -1117,8 +1152,8 @@ impl StorageV2Client {
             Some(Value::Object(reported)) => reported,
             _ => Map::new(),
         };
-        metrics.insert("backend".to_owned(), Value::from("tofudb"));
-        metrics.insert("protocol".to_owned(), Value::from("storage.v2"));
+        metrics.insert("backend".to_owned(), Value::from(self.backend.name()));
+        metrics.insert("protocol".to_owned(), Value::from(self.backend.protocol()));
         if !budget.is_empty() && !metrics.contains_key("resourceBudget") {
             metrics.insert("resourceBudget".to_owned(), Value::Object(budget));
         }
@@ -1132,8 +1167,8 @@ impl StorageV2Client {
         let deadline = Some(deadline.unwrap_or(Duration::from_secs(2)));
         let identity = |result: &mut Map<String, Value>, ready: bool| {
             result.insert("ready".to_owned(), Value::from(ready));
-            result.insert("backend".to_owned(), Value::from("tofudb"));
-            result.insert("protocol".to_owned(), Value::from("storage.v2"));
+            result.insert("backend".to_owned(), Value::from(self.backend.name()));
+            result.insert("protocol".to_owned(), Value::from(self.backend.protocol()));
             result.insert("owner_id".to_owned(), Value::from(self.owner_id));
             result.insert(
                 "tenant_id".to_owned(),

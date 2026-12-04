@@ -1,0 +1,5 @@
+{
+  "format": "tofu.storage-rpc.v1",
+  "protocol": "storage.v1",
+  "maximumFrameBytes": 67108864
+}

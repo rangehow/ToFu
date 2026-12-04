@@ -397,6 +397,137 @@ fn parse_curl_headers(raw: &[u8]) -> (u16, HashMap<String, String>) {
     (status, headers)
 }
 
+struct CurlFiles {
+    directory: tempfile::TempDir,
+    #[cfg(target_os = "linux")]
+    _request_headers: std::fs::File,
+}
+
+impl CurlFiles {
+    fn configure(cmd: &mut Command, headers: &[(String, String)]) -> Result<Self, OutboundError> {
+        let setup_error = |_| OutboundError::network("Could not prepare private HTTPS headers");
+        let directory = tempfile::tempdir().map_err(setup_error)?;
+        cmd.arg("--dump-header")
+            .arg(directory.path().join("response"));
+
+        #[cfg(target_os = "linux")]
+        let (mut file, path) = {
+            use std::os::fd::AsRawFd;
+
+            let fd = rustix::fs::memfd_create("tofu-http-headers", rustix::fs::MemfdFlags::CLOEXEC)
+                .map_err(|_| OutboundError::network("Could not open private HTTPS headers"))?;
+            let path = std::path::PathBuf::from(format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                fd.as_raw_fd()
+            ));
+            (std::fs::File::from(fd), path)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (mut file, path) = {
+            let path = directory.path().join("request");
+            (std::fs::File::create(&path).map_err(setup_error)?, path)
+        };
+
+        for (name, value) in headers {
+            HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| OutboundError::network("Invalid HTTPS header name"))?;
+            HeaderValue::from_str(value)
+                .map_err(|_| OutboundError::network("Invalid HTTPS header value"))?;
+            writeln!(file, "{name}: {value}").map_err(setup_error)?;
+        }
+        let mut input = std::ffi::OsString::from("@");
+        input.push(path);
+        cmd.arg("--header").arg(input);
+        Ok(Self {
+            directory,
+            #[cfg(target_os = "linux")]
+            _request_headers: file,
+        })
+    }
+
+    fn response_headers(&self) -> Vec<u8> {
+        std::fs::read(self.directory.path().join("response")).unwrap_or_default()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn curl_sends_authorization_without_exposing_it_in_process_arguments() {
+    use std::io::BufRead;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/private-headers", listener.local_addr().unwrap());
+    let authorization = "Bearer local-test-secret";
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| {
+            request_https_curl(
+                "POST",
+                &url,
+                &[("Authorization".into(), authorization.into())],
+                Some(b"{}"),
+                5,
+                false,
+                1024,
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut connection = loop {
+            match listener.accept() {
+                Ok((connection, _)) => break connection,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("curl did not connect: {error}"),
+            }
+        };
+        connection
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut connection);
+        let mut header_block = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            header_block.push_str(&line);
+        }
+        let mut body = [0; 2];
+        reader.read_exact(&mut body).unwrap();
+
+        let curl_arguments = std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|thread| std::fs::read_to_string(thread.path().join("children")).ok())
+            .flat_map(|children| {
+                children
+                    .split_whitespace()
+                    .filter_map(|pid| std::fs::read_to_string(format!("/proc/{pid}/cmdline")).ok())
+                    .collect::<Vec<_>>()
+            })
+            .find(|args| args.split('\0').any(|arg| arg == url));
+        connection
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+        let response = request.join().unwrap().unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(body, *b"{}");
+        assert!(header_block.contains(&format!("Authorization: {authorization}\r\n")));
+        let arguments = curl_arguments.expect("the live curl child was visible");
+        assert!(
+            !arguments.contains(authorization),
+            "a credential was visible in curl arguments"
+        );
+    });
+}
+
 fn request_https_curl(
     method: &str,
     raw_url: &str,
@@ -406,13 +537,9 @@ fn request_https_curl(
     follow_redirects: bool,
     max_response_bytes: usize,
 ) -> Result<OutboundResponse, OutboundError> {
-    let tmp_hdr = std::env::temp_dir().join(format!(
-        "tofu-curl-hdr-{}-{}.txt",
-        std::process::id(),
-        crate::routes::random_hex(8).unwrap_or_else(|_| "0".to_owned())
-    ));
     let mut cmd = Command::new("curl");
     cmd.args([
+        "--disable",
         "-sS",
         "--max-time",
         &timeout_secs.max(1).to_string(),
@@ -420,16 +547,11 @@ fn request_https_curl(
         &timeout_secs.clamp(1, 15).to_string(),
         "-X",
         method,
-        "-D",
     ]);
-    cmd.arg(&tmp_hdr);
     if follow_redirects {
         cmd.args(["-L", "--max-redirs", "5"]);
     }
-    for (k, v) in headers {
-        cmd.arg("-H");
-        cmd.arg(format!("{k}: {v}"));
-    }
+    let files = CurlFiles::configure(&mut cmd, headers)?;
     let has_body = body.is_some_and(|b| !b.is_empty());
     if has_body {
         cmd.args(["--data-binary", "@-"]);
@@ -474,8 +596,7 @@ fn request_https_curl(
         let _ = stderr.read_to_string(&mut stderr_str);
     }
     let exit = child.wait();
-    let hdr_bytes = std::fs::read(&tmp_hdr).unwrap_or_default();
-    let _ = std::fs::remove_file(&tmp_hdr);
+    let hdr_bytes = files.response_headers();
 
     if exceeded {
         return Err(OutboundError::network(format!(
@@ -570,13 +691,9 @@ pub(crate) async fn stream_post_lines(
     let url_owned = raw_url.to_owned();
     let headers_owned = headers.to_vec();
     tokio::task::spawn_blocking(move || {
-        let tmp_hdr = std::env::temp_dir().join(format!(
-            "tofu-curl-sse-{}-{}.txt",
-            std::process::id(),
-            crate::routes::random_hex(8).unwrap_or_else(|_| "0".to_owned())
-        ));
         let mut cmd = Command::new("curl");
         cmd.args([
+            "--disable",
             "-sS",
             "-N",
             "--no-buffer",
@@ -586,13 +703,8 @@ pub(crate) async fn stream_post_lines(
             &timeout_secs.clamp(1, 15).to_string(),
             "-X",
             "POST",
-            "-D",
         ]);
-        cmd.arg(&tmp_hdr);
-        for (k, v) in &headers_owned {
-            cmd.arg("-H");
-            cmd.arg(format!("{k}: {v}"));
-        }
+        let files = CurlFiles::configure(&mut cmd, &headers_owned)?;
         cmd.args(["--data-binary", "@-", "--", &url_owned]);
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
@@ -614,8 +726,7 @@ pub(crate) async fn stream_post_lines(
             }
         }
         let exit = child.wait();
-        let hdr_bytes = std::fs::read(&tmp_hdr).unwrap_or_default();
-        let _ = std::fs::remove_file(&tmp_hdr);
+        let hdr_bytes = files.response_headers();
         let (status, _) = parse_curl_headers(&hdr_bytes);
         let exit_code = exit.ok().and_then(|s| s.code()).unwrap_or(-1);
         if status == 0 {

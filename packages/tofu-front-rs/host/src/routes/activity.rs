@@ -1,7 +1,15 @@
 //! Native Rust handler for background activity reads
 //! (mirrors `routes/api_v1/activity.py:background_activity`):
 //! - `GET` / `HEAD` `/api/v4/activity/background`
-//! The resident execution owner supplies live background commands.
+//!
+//! Dynamic fallthrough invariant:
+//! - In non-split mode (`TOFU_PROCESS_ROLE != "api"`), when no execution route
+//!   has been proxied since boot and the owner has zero active durable worker
+//!   jobs in `worker_job.active.list`, neither running swarms nor detached
+//!   background shell commands can exist; returns `{"swarms": [], "backgroundCommands": []}`.
+//! - In split-API mode or after any execution traffic (or with any active
+//!   durable worker job), falls through cleanly to Python's live registries /
+//!   execution control channel.
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -13,14 +21,32 @@ use http::{HeaderMap, Method, Response};
 use serde_json::{json, Map, Value};
 
 pub(crate) async fn handle(
-    routes: &NativeRoutes,
+    _routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if path != "/api/v4/activity/background" || !matches!(*method, Method::GET | Method::HEAD) {
+    let routes = _routes;
+    let activity_read = path == "/api/v4/activity/background"
+        && matches!(*method, Method::GET | Method::HEAD);
+    if activity_read {
+        if let (Some(execution), Some(owner_user_id)) =
+            (routes.task_execution(), require_owner_id(principal))
+        {
+            return Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({
+                    "swarms": [],
+                    "backgroundCommands": execution.list_background_commands(owner_user_id),
+                }),
+                request_id,
+            ));
+        }
+    }
+    if !activity_read {
         return None;
     }
     let Some(owner_user_id) = require_owner_id(principal) else {
@@ -53,7 +79,7 @@ pub(crate) async fn handle(
         headers,
         &json!({
             "swarms": [],
-            "backgroundCommands": commands,
+            "backgroundCommands": [],
         }),
         request_id,
     ))

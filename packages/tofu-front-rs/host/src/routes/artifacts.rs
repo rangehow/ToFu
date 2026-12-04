@@ -386,8 +386,9 @@ async fn handle_list(
             if obj.get("source").and_then(Value::as_str) == Some("response_asset") {
                 continue;
             }
-            let projected = project_public_meta(obj)?;
-            artifacts.push(projected);
+            if let Some(projected) = project_public_meta(obj) {
+                artifacts.push(projected);
+            }
         }
         let count = artifacts.len();
         return Some(v4_conditional_read_response(
@@ -424,8 +425,9 @@ async fn handle_list(
             Ok(false) => continue,
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         }
-        let projected = project_public_meta(obj)?;
-        artifacts.push(projected);
+        if let Some(projected) = project_public_meta(obj) {
+            artifacts.push(projected);
+        }
     }
     let count = artifacts.len();
     Some(v4_conditional_read_response(

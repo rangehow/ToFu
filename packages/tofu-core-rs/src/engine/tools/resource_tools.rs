@@ -1,5 +1,7 @@
 //! Resource lookup and unapproved registration drafts for ordinary chat.
 
+pub(super) mod colab;
+
 use super::storage_tools::{storage_err_run, StorageToolContext};
 use super::ProductionToolPort;
 use crate::engine::types::ToolRun;
@@ -13,6 +15,18 @@ use tofu_resource_fabric::{inventory::NativeNodeProjection, registered, NodeId};
 const DESCRIPTION: &str =
     "Find a registered Tofu resource by name or stable ID. Returns registration facts.";
 
+fn execution_schema() -> Value {
+    json!({
+        "type":"object",
+        "properties":{
+            "allocation_id":{"type":"string","description":"The approved Colab change ID."},
+            "code":{"type":"string","description":"Python source for one cell. Print results you want to see."},
+            "run_id":{"type":"string","description":"An existing Colab run to reconcile. Omit allocation_id and code."}
+        },
+        "additionalProperties":false
+    })
+}
+
 fn query_schema() -> Value {
     json!({
         "type": "object",
@@ -22,6 +36,49 @@ fn query_schema() -> Value {
 }
 
 impl ProductionToolPort {
+    pub fn with_resource_execution(
+        mut self,
+        config_dir: std::path::PathBuf,
+        host: std::sync::Arc<super::McpHostClient>,
+    ) -> Self {
+        self.tool_schemas
+            .insert("resource_execute".into(), execution_schema());
+        self.colab_execution = Some((config_dir, host));
+        self
+    }
+
+    pub fn permits_resource_execution(context: &Map<String, Value>) -> bool {
+        Self::permits_conversation_input(Some(context))
+            && context
+                .get("sessionRole")
+                .or_else(|| context.get("session_role"))
+                .and_then(Value::as_str)
+                .is_none_or(|role| {
+                    role.trim().is_empty() || role.eq_ignore_ascii_case("unspecified")
+                })
+    }
+
+    pub fn resource_execute_spec() -> Value {
+        json!({"type":"function", "function":{
+            "name":"resource_execute",
+            "description":"Run one Python cell on an approved Colab allocation. Use resource_change to request one. Print desired outputs. If a run's outcome is unconfirmed, check run_id without supplying any code. Each run uses its own kernel and directory.",
+            "parameters": execution_schema()
+        }})
+    }
+
+    pub fn advertise_resources(specs: &mut Vec<Value>, execution: bool) {
+        let execute = execution.then(Self::resource_execute_spec);
+        for spec in Self::resource_specs().into_iter().chain(execute) {
+            let name = &spec["function"]["name"];
+            if !specs
+                .iter()
+                .any(|item| item["function"]["name"] == *name || item["name"] == *name)
+            {
+                specs.push(spec);
+            }
+        }
+    }
+
     pub fn with_resource_tools(mut self) -> Self {
         self.tool_schemas
             .insert("resource_query".into(), query_schema());

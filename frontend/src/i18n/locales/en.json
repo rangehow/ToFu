@@ -7141,6 +7141,7 @@
   "devicesPage.resources.openInChat": "Open in chat",
   "devicesPage.resources.noMatches": "No resources match your search.",
   "devicesPage.resources.empty": "Add a resource to see it here.",
+  "devicesPage.colab.chatUse": "Use my approved Colab allocation {id} to ",
   "devicesPage.colab.use": "Use Colab",
   "devicesPage.colab.offer": "Creating this runtime may use Colab quota or incur charges.",
   "devicesPage.colab.failed": "Google reported that creation failed.",

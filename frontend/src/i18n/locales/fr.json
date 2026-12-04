@@ -7141,6 +7141,7 @@
   "devicesPage.resources.openInChat": "Ouvrir dans la conversation",
   "devicesPage.resources.noMatches": "Aucune ressource ne correspond à votre recherche.",
   "devicesPage.resources.empty": "Ajoutez une ressource pour la voir ici.",
+  "devicesPage.colab.chatUse": "Utilise mon environnement Colab approuvé {id} pour ",
   "devicesPage.colab.use": "Utiliser Colab",
   "devicesPage.colab.offer": "La création peut consommer le quota Colab ou entraîner des frais.",
   "devicesPage.colab.failed": "Google indique que la création a échoué.",

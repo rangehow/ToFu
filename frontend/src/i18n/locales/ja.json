@@ -7141,6 +7141,7 @@
   "devicesPage.resources.openInChat": "チャットで開く",
   "devicesPage.resources.noMatches": "一致するリソースはありません。",
   "devicesPage.resources.empty": "追加したリソースがここに表示されます。",
+  "devicesPage.colab.chatUse": "承認済みの Colab 割り当て {id} を使って、",
   "devicesPage.colab.use": "Colab を使用",
   "devicesPage.colab.offer": "作成すると、Colab の割り当てを消費したり、料金が発生したりする場合があります。",
   "devicesPage.colab.failed": "Google から作成失敗が報告されました。",

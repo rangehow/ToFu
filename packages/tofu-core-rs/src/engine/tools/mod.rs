@@ -82,6 +82,7 @@ pub struct ProductionToolPort {
     pub file_mutex: Arc<FileEditMutex>,
     pub mcp_client: Option<Arc<McpHostClient>>,
     pub storage_client: Option<Arc<StorageV2Client>>,
+    colab_execution: Option<(PathBuf, Arc<McpHostClient>)>,
     pub web_config: WebToolConfig,
     managed_search_host: Option<Arc<McpHostClient>>,
     pub search_cli: Option<Arc<SearchCliClient>>,
@@ -114,6 +115,7 @@ impl ProductionToolPort {
             file_mutex: Arc::clone(FileEditMutex::global()),
             mcp_client,
             storage_client: None,
+            colab_execution: None,
             web_config: WebToolConfig::default(),
             managed_search_host: None,
             search_cli: None,
@@ -537,6 +539,12 @@ impl ToolPort for ProductionToolPort {
                 },
             },
             ToolRoute::Storage => match call.name.as_str() {
+                "resource_execute" => match &self.colab_execution {
+                    Some((config, host)) => self.run_storage_tool(call, |ctx| {
+                        resource_tools::colab::execute(ctx, host, config, &args, cancel)
+                    }),
+                    None => ToolRun::RefusedBeforeEntry { reason: "Colab execution is unavailable for this Turn.".into() },
+                },
                 "resource_query" if self.tool_schemas.contains_key("resource_query") => {
                     self.run_storage_tool(call, |ctx| resource_tools::query(ctx, &args))
                 }

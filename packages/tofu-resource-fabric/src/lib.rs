@@ -25,6 +25,7 @@ pub mod adapters;
 pub mod capability;
 pub mod changes;
 pub mod colab;
+pub mod colab_execution;
 pub mod discovery;
 pub mod domain;
 pub mod error;

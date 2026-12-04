@@ -47,7 +47,7 @@ impl rmcp::ClientHandler for ServerMessages {
 
 /// The oracle's `Client(mode='auto')`: `server/discover` for 2026-07-28, else
 /// the legacy `initialize` (a compatibility notice, never a refusal).
-fn auto_lifecycle() -> ClientLifecycleMode {
+pub(crate) fn auto_lifecycle() -> ClientLifecycleMode {
     ClientLifecycleMode::Auto {
         preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
         legacy_version: None,

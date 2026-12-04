@@ -367,12 +367,18 @@ fn uploads_and_reads_a_native_composer_document_from_tofu_db() {
     let server = start_server_in(root, authority.port, |_, _| {});
     assert_document_attachment_lifecycle(&server);
     let seen = authority.seen.lock().unwrap();
-    let writes: Vec<&Value> = seen.iter().filter(|(operation, _)| {
-        operation == "knowledge.document.create"
-    }).map(|(_, payload)| payload).collect();
-    assert!((1..=2).contains(&writes.len()));
-    assert_eq!(writes[0]["document"]["scope"], "draft");
-    assert_eq!(writes[0]["document"]["chunks"][0]["content"], "Durable attachment text.");
+    let (plain_text, word): (Vec<&Value>, Vec<&Value>) = seen
+        .iter()
+        .filter(|(operation, _)| operation == "knowledge.document.create")
+        .map(|(_, payload)| &payload["document"])
+        .partition(|document| document["kind"] == "txt");
+    assert!((1..=2).contains(&plain_text.len()));
+    assert_eq!(plain_text[0]["scope"], "draft");
+    assert_eq!(plain_text[0]["chunks"][0]["content"], "Durable attachment text.");
+    assert_eq!(word.len(), 1);
+    assert_eq!(word[0]["scope"], "draft");
+    assert_eq!(word[0]["kind"], "docx");
+    assert_eq!(word[0]["chunks"][0]["content"], "Quarterly revenue & operating costs");
 }
 
 #[test]

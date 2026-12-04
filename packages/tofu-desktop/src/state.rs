@@ -100,6 +100,7 @@ impl Command {
 
 #[derive(Debug, Clone)]
 struct StreamRecord {
+    owner_scope: String,
     chunks: BTreeMap<i64, (String, String)>,
     done: bool,
     done_seq: Option<i64>,
@@ -109,8 +110,9 @@ struct StreamRecord {
 }
 
 impl StreamRecord {
-    fn new(updated_at: f64) -> Self {
+    fn new(updated_at: f64, owner_scope: &str) -> Self {
         Self {
+            owner_scope: owner_scope.to_owned(),
             chunks: BTreeMap::new(),
             done: false,
             done_seq: None,
@@ -498,7 +500,15 @@ impl DesktopEngine {
             device_lost: false,
             settled: false,
         };
-        self.lock().commands.insert(cmd_id.clone(), command);
+        let mut inner = self.lock();
+        if inner
+            .streams
+            .get(&cmd_id)
+            .is_some_and(|entry| entry.owner_scope != command.user_id)
+        {
+            inner.streams.remove(&cmd_id);
+        }
+        inner.commands.insert(cmd_id.clone(), command);
         Ok(Value::String(cmd_id))
     }
 
@@ -864,7 +874,7 @@ impl DesktopEngine {
                 let entry = inner
                     .streams
                     .entry(cid.clone())
-                    .or_insert_with(|| StreamRecord::new(now));
+                    .or_insert_with(|| StreamRecord::new(now, user_id));
                 entry.updated_at = mutation
                     .get("updated_at")
                     .and_then(Value::as_f64)
@@ -953,9 +963,40 @@ impl DesktopEngine {
     }
 
     pub fn stream_frames(&self, cmd_id: &str, since_seq: i64, now: f64) -> DesktopResult<Value> {
+        self.read_stream_frames(cmd_id, since_seq, now, None)
+    }
+
+    pub fn owned_command_stream(
+        &self,
+        cmd_id: &str,
+        owner_scope: &str,
+        now: f64,
+    ) -> DesktopResult<Value> {
+        let frames = self.read_stream_frames(cmd_id, 0, now, Some(owner_scope))?;
+        if frames.is_null() {
+            return Ok(Value::Null);
+        }
+        bridge_op(
+            "desktop_bridge_reassemble_stream",
+            &json!({"frames":frames[0],"done":frames[1]}),
+        )
+        .map_err(DesktopError::from)
+    }
+
+    fn read_stream_frames(
+        &self,
+        cmd_id: &str,
+        since_seq: i64,
+        now: f64,
+        owner_scope: Option<&str>,
+    ) -> DesktopResult<Value> {
         self.sweep_streams(now)?;
         let inner = self.lock();
-        let Some(entry) = inner.streams.get(cmd_id) else {
+        let Some(entry) = inner
+            .streams
+            .get(cmd_id)
+            .filter(|entry| owner_scope.is_none_or(|owner| owner == entry.owner_scope))
+        else {
             return Ok(Value::Null);
         };
         let frames: Vec<Value> = entry

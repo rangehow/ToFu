@@ -308,7 +308,7 @@ pub(in crate::routes::devices) async fn confirm(
                     path,
                     request_id,
                 },
-                &principal.key_id,
+                principal,
                 record,
             )
             .await;

@@ -8,6 +8,10 @@ use crate::permissions::Permissions;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
+pub(crate) fn share_id(node: &str, name: &str) -> String {
+    sanitize_id(&format!("{node}.{name}"))
+}
+
 fn sanitize_id(raw: &str) -> String {
     let mut out: String = raw
         .chars()
@@ -80,8 +84,8 @@ pub fn storage_facts(agent_id: &str, share_roots: &[Value], writable: bool) -> V
         let read_only = entry
             .get("read_only")
             .and_then(Value::as_bool)
-            .unwrap_or(!writable);
-        let id = sanitize_id(&format!("{agent_id}.{name}"));
+            .unwrap_or(false) || !writable;
+        let id = share_id(agent_id, name);
         let mut obj = Map::new();
         obj.insert("id".into(), json!(id));
         obj.insert("name".into(), json!(crate::util::truncate_chars(name, 128)));

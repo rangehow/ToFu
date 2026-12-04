@@ -244,6 +244,24 @@ fn verify_reads(root: PathBuf, owner: Value, foreign: Value) {
         let expected = raw_fixture(artifact);
         assert_eq!(body, expected);
 
+        let export = format!("/api/artifacts/{artifact}/export");
+        for path in [export.clone(), format!("{export}?format=pdf")] {
+            let error = json_response(&read(&path), 503);
+            assert_eq!(error["error"], "pdf_render_failed");
+        }
+        let unsupported = json_response(&read(&format!("{export}?format=json")), 400);
+        assert_eq!(unsupported["error"], "unsupported export format: json");
+        let head = request_with_token(address, "HEAD", &export, token);
+        let (headers, body) = head.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 503 "), "{head}");
+        assert!(body.is_empty());
+        json_response(
+            &read(&format!(
+                "/api/artifacts/{foreign_artifact}/export?format=pdf"
+            )),
+            404,
+        );
+
         let download_path = format!("/api/artifacts/{artifact}/download");
         let download = read(&download_path);
         let (headers, body) = download.split_once("\r\n\r\n").unwrap();
@@ -390,7 +408,7 @@ fn sqlite_artifact_claim_survives_turn_removal_and_rejects_reused_conversations(
     assert_ne!(original, replacement, "dedup crossed artifact owners");
     let replacement_uri = format!("{ARTIFACTS}/{replacement}");
     json_response(&read_foreign(&previous_uri), 404);
-    for action in ["raw", "view", "download"] {
+    for action in ["raw", "view", "download", "export"] {
         json_response(
             &read_foreign(&format!("/api/artifacts/{original}/{action}")),
             404,
@@ -477,7 +495,7 @@ fn artifact_text_delivery_requires_an_active_conversation_and_inline_text() {
         "published-file-artifact",
         "published-asset-artifact",
     ] {
-        for action in ["raw", "view", "download"] {
+        for action in ["raw", "view", "download", "export"] {
             json_response(
                 &get(server.address, &format!("/api/artifacts/{id}/{action}")),
                 404,

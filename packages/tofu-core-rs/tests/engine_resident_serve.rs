@@ -3444,6 +3444,106 @@ fn orchestration_role_resident_uses_owner_model_and_recovers_without_reissuing()
 }
 
 #[test]
+fn public_browser_references_reach_the_model_from_owner_storage() {
+    let root = unique_test_dir("browser-conversation-references");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let token = "tofu_live_reference_reader";
+    let chat_only = "tofu_live_reference_chat_only";
+    for (id, key, scopes) in [
+        ("reference-owner", token, json!(["chat","conversations"])),
+        ("reference-chat-only", chat_only, json!(["chat"])),
+    ] {
+        client.command(
+            "credential.create",
+            json!({
+                "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":id,"name":id,
+                "prefix":"tofu_live_","scopes":scopes,"rate_limit_rpm":0,"rate_limit_tpd":0,
+                "created_at":now_unix_ms() as f64 / 1000.0,
+                "secret_hash":format!("{:x}", sha2::Sha256::digest(key)),
+            }).as_object(), Some(id), None,
+        ).unwrap();
+    }
+    let command = |operation, id, body: Value| {
+        client.command(operation, body.as_object(), Some(id), None).unwrap()
+    };
+    command("conversation.create", "reference-source", json!({
+        "conv_id":"reference-source","user_id":OWNER_ID,"title":"Owned source",
+    }));
+    command("turn.append_settled", "reference-content", json!({
+        "conversation_id":"reference-source","user_id":OWNER_ID,"command_id":"reference-content",
+        "turn_id":"reference-content","actor":"human","kind":"input","projection":{"content":"Stored source bytes"},
+    }));
+    let (sent, requests) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        sent.send(read_http_post_json(&mut socket)).unwrap();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        let events = sse_text("Read the reference.") + &sse_finish("stop") + "data: [DONE]\n\n";
+        sse_chunk(&mut socket, &events).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    seed_orchestration_role_model_route(&client, &data, &provider.base_url());
+    let api = ComposedHttp::start(&root, &storage);
+    let path = "/api/v4/conversations/browser-reference-target/turns";
+    let body = json!({
+        "commandId":"reference-send","message":{"text":"","convRefs":[{
+            "id":"reference-source","title":"Forged title","text":"Forged transcript",
+        }]},
+        "config":{"model":"gpt-4.1"},"conversation":{"allowCreate":true},
+    });
+    api.request("POST", path, chat_only, Some(body.clone()), 403);
+    let mut missing = body.clone();
+    missing["message"]["convRefs"][0]["id"] = json!("not-owned-or-absent");
+    api.request("POST", path, token, Some(missing), 404);
+    let accepted = api.request("POST", path, token, Some(body), 200)["data"].clone();
+    let original = &accepted["submittedTurn"];
+    assert_eq!(original["projection"]["content"], "");
+    assert_eq!(original["projection"]["convRefs"], json!([{"id":"reference-source","title":"Owned source"}]));
+    assert!(original["projection"].get("convRefTexts").is_none());
+    let child = ResidentChild::spawn(
+        &storage, &data, &root.join("control.json"), "", "browser-references", root.join("engine.stderr"),
+    );
+    let request = requests.recv_timeout(WATCHDOG).unwrap().to_string();
+    for expected in ["[REFERENCED_CONVERSATION", "Owned source", "Stored source bytes"] {
+        assert!(request.contains(expected), "{request}");
+    }
+    assert!(!request.contains("Forged"), "{request}");
+    let turn_id = accepted["turn"]["turnId"].as_str().unwrap();
+    let completed = wait_until("referenced Turn completion", || {
+        let turn = read_turn_record(&client, OWNER_ID, "browser-reference-target", turn_id).ok()?;
+        (turn["status"] == "completed").then_some(turn)
+    });
+    let input_id = original["turnId"].as_str().unwrap();
+    let latest_input = read_turn_record(&client, OWNER_ID, "browser-reference-target", input_id).unwrap();
+    let updated = api.request(
+        "POST", &format!("{path}/{turn_id}/attempts"), token, Some(json!({
+            "commandId":"reference-remove","operation":"regenerate",
+            "expectedProjectionRevision":completed["projectionRevision"],
+            "expectedInputProjectionRevision":latest_input["projectionRevision"],
+            "config":{"model":"gpt-4.1"},
+            "inputUpdate":{"content":"Use only the new prompt", "convRefs":[]},
+        })), 200,
+    );
+    assert_eq!(updated["data"]["submittedTurn"]["projection"]["convRefs"], json!([]));
+    let corrected = requests.recv_timeout(WATCHDOG).unwrap().to_string();
+    assert!(corrected.contains("Use only the new prompt"));
+    assert!(!corrected.contains("Stored source bytes"), "{corrected}");
+    let task = updated["data"]["attempt"]["taskId"].as_str().unwrap();
+    wait_until("regenerated reference Turn completion", || {
+        (read_worker_job(&client, task)["status"] == "succeeded").then_some(())
+    });
+    assert!(requests.try_recv().is_err());
+    child.terminate_and_expect_clean_exit();
+    drop(api);
+    db.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn public_browser_reply_quotes_reach_the_resident_model_and_regenerate() {
     let root = unique_test_dir("browser-reply-quotes");
     let data = root.join("data");

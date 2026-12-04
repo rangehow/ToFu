@@ -1,0 +1,118 @@
+//! Admit explicit conversation references through the current owner's conversation scope.
+
+use super::turn_submit::{scoped_tenant, AdmissionError};
+use super::{AuthContext, NativeRoutes};
+use crate::routes::{
+    v4_bad_request, v4_forbidden, v4_not_found, v4_storage_problem, RouteStorageError,
+};
+use crate::BoxBody;
+use http::{Method, Response};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+pub(super) enum ReferenceError {
+    Invalid,
+    Forbidden,
+    Missing,
+    Storage(RouteStorageError),
+    Scope(AdmissionError),
+}
+
+impl ReferenceError {
+    pub(super) fn response(
+        self,
+        method: &Method,
+        path: &str,
+        request_id: &str,
+    ) -> Response<BoxBody> {
+        match self {
+            Self::Invalid => {
+                v4_bad_request(method, "Invalid conversation reference", path, request_id)
+            }
+            Self::Forbidden => v4_forbidden(
+                method,
+                "Missing required scope: conversations",
+                path,
+                request_id,
+            ),
+            Self::Missing => v4_not_found(
+                method,
+                "Referenced conversation not found",
+                path,
+                request_id,
+            ),
+            Self::Storage(error) => v4_storage_problem(method, &error, path, request_id, false),
+            Self::Scope(error) => error.response(method, path, request_id),
+        }
+    }
+}
+
+pub(super) async fn owned_references(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    owner: i64,
+    current: &str,
+    references: Option<&Value>,
+) -> Result<Option<Vec<Value>>, ReferenceError> {
+    let Some(references) = references.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let refs = references.as_array().ok_or(ReferenceError::Invalid)?;
+    if !refs.is_empty() {
+        if !principal.has_scope("conversations") {
+            return Err(ReferenceError::Forbidden);
+        }
+        scoped_tenant(routes, principal).map_err(ReferenceError::Scope)?;
+    }
+    let mut seen = BTreeSet::new();
+    let ids: Vec<&str> = refs
+        .iter()
+        .map(|reference| {
+            reference["id"]
+                .as_str()
+                .filter(|id| {
+                    !id.is_empty()
+                        && *id == id.trim()
+                        && *id != current
+                        && id.chars().count() <= 256
+                        && seen.insert(*id)
+                })
+                .ok_or(ReferenceError::Invalid)
+        })
+        .collect::<Result<_, _>>()?;
+    let mut owned = Vec::with_capacity(ids.len());
+    for id in ids {
+        let payload = json!({"conv_id":id,"user_id":owner,"derive_messages":false});
+        let doc = routes
+            .query(
+                "conversation.get",
+                payload.as_object().expect("reference lookup").clone(),
+            )
+            .await
+            .map_err(|error| match error.code.as_str() {
+                "database_forbidden" | "database_not_found" => ReferenceError::Missing,
+                _ => ReferenceError::Storage(error),
+            })?;
+        if doc.is_null() {
+            return Err(ReferenceError::Missing);
+        }
+        let doc = doc.as_object().ok_or_else(|| {
+            ReferenceError::Storage(RouteStorageError::new(
+                "database_protocol_error",
+                "conversation metadata is malformed",
+                false,
+                None,
+                Some("conversation.get".into()),
+            ))
+        })?;
+        let title = doc
+            .get("metadata")
+            .and_then(|meta| meta.get("title"))
+            .or_else(|| doc.get("title"))
+            .and_then(Value::as_str)
+            .filter(|title| !title.is_empty())
+            .unwrap_or("(untitled)");
+        owned.push(json!({"id":id,"title":title}));
+    }
+    Ok(Some(owned))
+}

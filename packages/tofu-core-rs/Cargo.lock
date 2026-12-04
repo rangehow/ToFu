@@ -2184,6 +2184,7 @@ dependencies = [
  "sha1_smol",
  "sha2 0.10.9",
  "tofu-browser",
+ "tofu-business-domains",
  "tofu-contracts",
  "tofu-db",
  "tofu-front-host",
@@ -2267,6 +2268,7 @@ name = "tofu-front-host"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "fs2",
  "hex",
  "hmac",
  "http",

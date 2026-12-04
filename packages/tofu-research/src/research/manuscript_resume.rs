@@ -9,7 +9,7 @@ use crate::json_util::{canonical_digest, decode_strict_json, sha256_hex, StrictJ
 
 use super::program::readiness;
 use super::records_action::{
-    apply_action_result_core, normalize_workspace, research_direction_hash,
+    apply_action_result_core, binding_applies, normalize_workspace, research_direction_hash,
 };
 
 const JOURNAL_PART_CHARS: usize = 30_000;
@@ -284,12 +284,15 @@ pub(super) fn verify_first_answer<'a>(
         return Err(Unsupported);
     }
 
-    if !workspace["capability_bindings"].is_null()
-        && !workspace["capability_bindings"]
-            .as_array()
-            .is_some_and(Vec::is_empty)
-    {
-        return Err(Unsupported);
+    if let Some(bindings) = workspace.get("capability_bindings").filter(|value| !value.is_null()) {
+        let bindings = bindings.as_array().ok_or(InvalidJournal)?;
+        for binding in bindings {
+            let capability = binding["capability"].as_str().ok_or(InvalidJournal)?;
+            let enabled = binding["enabled"].as_bool().ok_or(InvalidJournal)?;
+            if enabled && binding_applies(action, capability) {
+                return Err(Unsupported);
+            }
+        }
     }
     let mut current_basis =
         json!({"hypothesis":workspace["hypothesis"],"protocol":workspace["protocol"]});
@@ -526,6 +529,24 @@ mod tests {
         assert_eq!(proposed["usage_snapshot"]["agent_tokens"], 47);
         assert_eq!(proposed["tool_receipts"], json!([]));
         assert!(!proposed.to_string().contains("rs_fixture"));
+
+        let mut with_other_tools = workspace.clone();
+        with_other_tools["capability_bindings"] = json!([{
+            "capability":"compute.submit","provider":"retained","tool":"mcp__retained__submit",
+            "schema_hash":"schema","enabled":true,"argument_defaults":{},"notes":"",
+        }]);
+        let recovered = verify(11, &with_other_tools, &response_parts).unwrap();
+        assert_eq!(
+            recovered["workspace"]["capability_bindings"],
+            with_other_tools["capability_bindings"]
+        );
+        with_other_tools["capability_bindings"][0]["capability"] = json!("literature.search");
+        assert!(matches!(
+            verify(11, &with_other_tools, &response_parts),
+            Err(ManuscriptResumeError::Unsupported)
+        ));
+        with_other_tools["capability_bindings"][0]["enabled"] = json!(false);
+        assert!(verify(11, &with_other_tools, &response_parts).is_ok());
 
         assert!(matches!(
             verify(12, &workspace, &response_parts),

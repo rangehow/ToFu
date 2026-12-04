@@ -144,3 +144,124 @@ async fn exact_requests_refuse_missing_malformed_or_mismatched_authority() {
         Err(NetworkError::Authority(_))
     ));
 }
+
+#[test]
+fn owner_pinned_child_serves_network_locally_and_failed_policy_never_hits_loopback() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let config = tempfile::tempdir().unwrap();
+    let settings = config.path().join("server_config.json");
+    std::fs::write(&settings, "{}").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-mcp-host"))
+        .args(["--native-network-owner", "7", "--native-network-config"])
+        .arg(config.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let output = child.stdout.take().unwrap();
+    let (sender, replies) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            if let Ok(Value::Object(message)) =
+                line.map(|line| serde_json::from_str(&line).unwrap())
+            {
+                if sender.send(Value::Object(message)).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let fixture = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("expected one approved local request: {error}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut request = String::new();
+        socket.read_line(&mut request).unwrap();
+        assert!(request.starts_with("GET /approved HTTP/1.1"));
+        let mut rest = [0; 1];
+        socket.read_exact(&mut rest).unwrap();
+        write!(
+            socket.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nyes"
+        )
+        .unwrap();
+        listener
+    });
+
+    let request = |input: &mut std::process::ChildStdin, id, method, params: Value| {
+        writeln!(
+            input,
+            "{}",
+            json!({"id": id, "method": method, "params": params})
+        )
+        .unwrap();
+        input.flush().unwrap();
+        replies.recv_timeout(Duration::from_secs(3)).unwrap()
+    };
+    let wrong_owner = request(
+        &mut input,
+        1,
+        "network_get",
+        json!({"owner_user_id": 8, "url": format!("http://{address}/forbidden")}),
+    );
+    assert_eq!(wrong_owner["error"]["kind"], "invalid");
+
+    let private = request(
+        &mut input,
+        2,
+        "ask_binding",
+        json!({"method": "network.route_candidates", "params": {"url": format!("http://{address}")}}),
+    );
+    assert_eq!(private["error"]["kind"], "invalid");
+
+    let healthy = request(
+        &mut input,
+        3,
+        "network_get",
+        json!({"owner_user_id": 7, "url": format!("http://{address}/approved")}),
+    );
+    assert_eq!(healthy["result"], json!({"status":200,"body":"yes"}));
+    let listener = fixture.join().unwrap();
+
+    std::fs::remove_file(settings).unwrap();
+    let unavailable = request(
+        &mut input,
+        4,
+        "network_get",
+        json!({"owner_user_id": 7, "url": format!("http://{address}/unapproved")}),
+    );
+    assert_eq!(unavailable["error"]["kind"], "error");
+    assert!(unavailable["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("policy"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    reader.join().unwrap();
+}

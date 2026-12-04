@@ -63,7 +63,7 @@ through the production Rust stdio client. The recorded session checks the
 committed golden results and catalog. The deadline tests check handshake and
 call budgets against separate recorded delays.
 
-Verify the opt-in native binding with `cargo test --locked --offline --features native-network`.
+The default build includes `native-network`. The resident launch binds its owner and Settings directory before the child accepts requests. The native child proof is joined into the default offline suite.
 
 Use `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`
 for additional local checks.

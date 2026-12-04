@@ -13,10 +13,23 @@ use sha2::{Digest, Sha256};
 
 use super::scene_publication::{self, Replacement, Source};
 use super::subtitle_publication::{recover_subtitle_publication, sync_directory};
-use super::subtitle_revision::{probe, verify_media};
-use super::{concat, engine_helpers, gates, runtime_assets, srt, storyboard, template, timeline};
+use super::subtitle_revision::{burn_verified_subtitles, probe, verify_media, SubtitleBurn};
+use super::{
+    concat, engine_helpers, gates, runtime_assets, srt, storyboard, subtitle, template, timeline,
+};
 
 pub const INITIAL_TASK_PREFIX: &str = "motion-initial-";
+/// Use this boundary before entering the native initial-motion job namespace.
+pub fn is_initial_task_id(task: &str) -> bool {
+    task.strip_prefix(INITIAL_TASK_PREFIX)
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
 const REQUEST: &str = "initial_request.json";
 const MANIFEST: &str = "job.json";
 const STAGE: &str = ".initial-render";
@@ -38,6 +51,9 @@ struct StoredRequest {
     tenant_id: u64,
     owner_user_id: u64,
     spec: InitialVideoSpec,
+    // Keep the original request encoding and task ID when burning is disabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    burn_in: bool,
 }
 
 #[derive(Debug)]
@@ -73,6 +89,16 @@ pub fn accept_initial_video(
     owner_user_id: u64,
     spec: &InitialVideoSpec,
 ) -> io::Result<InitialVideoAcceptance> {
+    accept_initial_video_with_subtitles(data_dir, tenant_id, owner_user_id, spec, false)
+}
+
+pub fn accept_initial_video_with_subtitles(
+    data_dir: &Path,
+    tenant_id: u64,
+    owner_user_id: u64,
+    spec: &InitialVideoSpec,
+    burn_in: bool,
+) -> io::Result<InitialVideoAcceptance> {
     if tenant_id == 0 || owner_user_id == 0 {
         return Err(invalid(
             "motion production requires an owning tenant and user",
@@ -84,6 +110,7 @@ pub fn accept_initial_video(
         tenant_id,
         owner_user_id,
         spec: spec.clone(),
+        burn_in,
     };
     let encoded = serde_json::to_vec(&request)?;
     let task_id = format!("{INITIAL_TASK_PREFIX}{:x}", Sha256::digest(&encoded));
@@ -118,7 +145,7 @@ pub fn accept_initial_video(
             &serde_json::to_vec(&json!({
                 "schema_version":1, "task_id":task_id, "user_id":owner_user_id, "tenant_id":tenant_id,
                 "source_kind":"scenes", "width":spec.width, "height":spec.height, "quality":spec.quality,
-                "narration":false, "burn_in":false, "state":"queued", "initial_production_version":1,
+            "narration":false, "burn_in":burn_in, "state":"queued", "initial_production_version":1,
             }))?,
         )?;
         sync_directory(&staging)?;
@@ -164,6 +191,7 @@ pub fn render_initial_video(
         || manifest["width"] != stored.spec.width
         || manifest["height"] != stored.spec.height
         || manifest["quality"] != stored.spec.quality
+        || manifest["burn_in"] != stored.burn_in
         || manifest["task_id"]
             != format!(
                 "{INITIAL_TASK_PREFIX}{:x}",
@@ -348,11 +376,48 @@ fn render_and_publish(
         .expect("generated film duration");
     verify_media(&info, spec.width, spec.height, expected, false)?;
     let duration = info["duration"].as_f64().expect("verified film duration");
-    fs::copy(master, stage.join("final.mp4"))?;
-    write_new(
-        &stage.join("final.srt"),
-        engine_helpers::build_sidecar_srt(&scenes).as_bytes(),
-    )?;
+    let sidecar = engine_helpers::build_sidecar_srt(&scenes);
+    write_new(&stage.join("final.srt"), sidecar.as_bytes())?;
+    let duration = if manifest["burn_in"] == true {
+        let (cues, skipped) = srt::parse_srt(&sidecar);
+        if cues.is_empty() || skipped != 0 {
+            return Err(invalid("the film has no valid timed subtitle sidecar"));
+        }
+        let style = subtitle::style_geometry(spec.width, spec.height, "", "");
+        let verified = burn_verified_subtitles(
+            &SubtitleBurn {
+                stage,
+                master: &master,
+                previous: None,
+                duration,
+                audio: false,
+                // Initial inline production uses the installed default fonts.
+                manifest: &Value::Null,
+                style: &style,
+                ffmpeg: request.ffmpeg,
+                ffprobe: request.ffprobe,
+            },
+            &cues,
+            run,
+        )?;
+        let style_snapshot = json!({"overrides": {
+            "font_name":style["font_name"], "font_px":style["font_px"],
+            "margin_v":style["margin_v"], "outline":style["outline"],
+        }});
+        write_new(
+            &stage.join("subtitle_style.json"),
+            &serde_json::to_vec(&style_snapshot)?,
+        )?;
+        replacements.push(replacement(
+            job,
+            stage,
+            PathBuf::from("subtitle_style.json"),
+        )?);
+        verified.duration
+    } else {
+        fs::copy(master, stage.join("final.mp4"))?;
+        duration
+    };
     write_new(&stage.join("scenes.json"), &serde_json::to_vec(&scenes)?)?;
     let mut final_manifest = manifest.clone();
     final_manifest["state"] = json!("done");
@@ -417,7 +482,7 @@ fn job_manifest(job: &Path, tenant_id: u64, owner_user_id: u64) -> io::Result<Va
         || state["tenant_id"] != tenant_id
         || state["user_id"] != owner_user_id
         || state["initial_production_version"] != 1
-        || !task.starts_with(INITIAL_TASK_PREFIX)
+        || !is_initial_task_id(task)
         || job.file_name().and_then(|name| name.to_str()) != Some(task)
     {
         return Err(missing("motion production job was not found"));

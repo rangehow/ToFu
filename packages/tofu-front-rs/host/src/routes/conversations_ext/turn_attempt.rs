@@ -4,7 +4,7 @@ use tofu_conversation_sync::command_policy::{
     validate_create_attempt_request, ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
 };
 
-use super::turn_submit::{meaningful, ordinary_config, protected, scoped_tenant, AdmissionError};
+use super::turn_submit::{meaningful, ordinary_config, protected, scoped_tenant, valid_reply_quotes, AdmissionError};
 use super::*;
 use crate::routes::{raw_json_response, sha256_hex, v4_json_response, v4_problem_with_code};
 
@@ -106,7 +106,6 @@ pub(super) async fn submit(
                 "videos",
                 "pdfTexts",
                 "convRefs",
-                "replyQuotes",
             ]
             .iter()
             .any(|key| input.get(*key).is_some_and(meaningful))
@@ -121,6 +120,12 @@ pub(super) async fn submit(
                 return bad_request("Edited input must contain text");
             };
             let mut projection = Map::from_iter([("content".into(), json!(content))]);
+            if let Some(quotes) = input.get("replyQuotes").filter(|quotes| !quotes.is_null()) {
+                if !valid_reply_quotes(quotes) {
+                    return bad_request("replyQuotes must be an array of strings");
+                }
+                projection.insert("replyQuotes".into(), quotes.clone());
+            }
             if let Some(context) = input.get("contextSnapshot") {
                 if !context.is_null() && !context.get("snapshot").is_some_and(Value::is_object) {
                     return bad_request("contextSnapshot must contain a snapshot object");

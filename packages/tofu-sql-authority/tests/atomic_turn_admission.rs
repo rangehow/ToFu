@@ -109,7 +109,7 @@ fn attended_sql_regenerate_rolls_back_the_attempt_if_worker_queueing_fails() {
     })).unwrap();
     let original = invoke(&backend, "turn.append_settled", "input", json!({
         "conversation_id":conversation,"user_id":11,"command_id":"input","turn_id":"input",
-        "actor":"human","kind":"input","projection":{"content":"Original text","timestamp":123,
+        "actor":"human","kind":"input","projection":{"content":"Original text","replyQuotes":["Original quote"],"timestamp":123,
             "originalContent":"old translated source","translatedContent":"old translation"},
     })).unwrap();
     let source = invoke(&backend, "turn.append_settled", "reply", json!({
@@ -130,7 +130,7 @@ fn attended_sql_regenerate_rolls_back_the_attempt_if_worker_queueing_fails() {
         "expected_conversation_revision":source["conversationRevision"],
         "expected_projection_revision":source["turn"]["projectionRevision"],
         "expected_input_projection_revision":original["turn"]["projectionRevision"],
-        "input_update":{"content":"Edited text","contextSnapshot":{"snapshot":{"model":"fixture"}}},
+        "input_update":{"content":"Edited text","replyQuotes":["Corrected quote"],"contextSnapshot":{"snapshot":{"model":"fixture"}}},
         "operation":"regenerate","dispatch_mode":"conversation_executor",
         "target_actor":"assistant","target_kind":"reply","dispatch_principal":principal,
         "config":{"model":"fixture","_dispatchRequestStartedAtMs":cutoff + 1,
@@ -170,6 +170,7 @@ fn attended_sql_regenerate_rolls_back_the_attempt_if_worker_queueing_fails() {
     let edited = &accepted["submittedTurn"];
     assert_eq!(edited["turnId"], "input");
     assert_eq!(edited["projection"]["content"], "Edited text");
+    assert_eq!(edited["projection"]["replyQuotes"], json!(["Corrected quote"]));
     assert_eq!(edited["projection"]["segments"][0]["text"], "Edited text");
     assert_eq!(edited["projection"]["timestamp"], 123);
     assert_eq!(edited["projection"]["contextSnapshot"]["snapshot"]["model"], "fixture");

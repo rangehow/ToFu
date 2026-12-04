@@ -60,11 +60,17 @@ struct LiveProcess {
     closed: Arc<AtomicBool>,
 }
 
+struct NativeNetworkLaunch {
+    owner: u64,
+    config_dir: PathBuf,
+    storage_config: Option<PathBuf>,
+}
+
 /// Thread-safe, demand-spawned JSON-lines client to `tofu-mcp-host`.
 /// Supports unlimited concurrent in-flight MCP calls and cooperative cancellation.
 pub struct McpHostClient {
     binary: PathBuf,
-    native_network: Option<(u64, PathBuf)>,
+    native_network: Option<NativeNetworkLaunch>,
     next_id: AtomicU64,
     process: Mutex<Option<Arc<LiveProcess>>>,
     /// Per-owner cached set of explicitly verified read-only MCP tool names.
@@ -78,10 +84,33 @@ impl McpHostClient {
     }
 
     pub fn with_native_network(binary: PathBuf, owner: u64, config_dir: PathBuf) -> Arc<Self> {
-        Self::with_launch(binary, Some((owner, config_dir)))
+        Self::with_launch(
+            binary,
+            Some(NativeNetworkLaunch {
+                owner,
+                config_dir,
+                storage_config: None,
+            }),
+        )
     }
 
-    fn with_launch(binary: PathBuf, native_network: Option<(u64, PathBuf)>) -> Arc<Self> {
+    pub fn with_native_channels(
+        binary: PathBuf,
+        owner: u64,
+        config_dir: PathBuf,
+        storage_config: PathBuf,
+    ) -> Arc<Self> {
+        Self::with_launch(
+            binary,
+            Some(NativeNetworkLaunch {
+                owner,
+                config_dir,
+                storage_config: Some(storage_config),
+            }),
+        )
+    }
+
+    fn with_launch(binary: PathBuf, native_network: Option<NativeNetworkLaunch>) -> Arc<Self> {
         Arc::new(Self {
             binary,
             native_network,
@@ -154,11 +183,14 @@ impl McpHostClient {
         }
 
         let mut cmd = Command::new(&self.binary);
-        if let Some((owner, config_dir)) = &self.native_network {
+        if let Some(launch) = &self.native_network {
             cmd.arg("--native-network-owner")
-                .arg(owner.to_string())
+                .arg(launch.owner.to_string())
                 .arg("--native-network-config")
-                .arg(config_dir);
+                .arg(&launch.config_dir);
+            if let Some(storage_config) = &launch.storage_config {
+                cmd.arg("--channel-storage-config").arg(storage_config);
+            }
         }
         cmd.env_clear()
             .envs(scrubbed_child_environment())

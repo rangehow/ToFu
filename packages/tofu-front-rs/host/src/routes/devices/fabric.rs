@@ -1,0 +1,581 @@
+//! Native Resource Fabric HTTP and desktop inventory boundary.
+//!
+//! The front host supplies owner-scoped records and transport evidence.
+//! Resource validation, inventory construction and graph projection belong to
+//! tofu-resource-fabric. A manifest never enables any operation by itself.
+
+use super::{
+    ceiling_tiers, integrity_err, list_node_records, read_device_policy, read_node_row,
+    BRIDGE_SCOPE, LIVENESS_WINDOW_S,
+};
+use crate::auth::AuthContext;
+use crate::routes::{
+    now_millis, parse_json_body, random_hex, require_owner_id, v4_bad_request,
+    v4_conditional_read_response, v4_json_response, v4_not_found, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+};
+use crate::BoxBody;
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
+use tofu_resource_fabric::{
+    apply_delta, inventory, resource_center, Inventory, InventoryDelta, ManifestMergeOutcome,
+    NodeId, NodeManifest, ResourceGraph,
+};
+
+use tofu_resource_fabric::discovery::DiscoveryState;
+
+#[derive(Default)]
+pub(in crate::routes) struct ResourcePresence {
+    owners: Mutex<HashMap<i64, HashMap<String, ResourcePoll>>>,
+}
+
+struct ResourcePoll {
+    credential_id: String,
+    received_at_ms: i64,
+}
+
+impl ResourcePresence {
+    fn note(&self, owner: i64, node: &str, credential_id: &str, now_ms: i64) -> bool {
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let nodes = owners.entry(owner).or_default();
+        let was_online = Self::recent(nodes.get(node), credential_id, now_ms);
+        nodes.insert(
+            node.to_owned(),
+            ResourcePoll {
+                credential_id: credential_id.into(),
+                received_at_ms: now_ms,
+            },
+        );
+        !was_online
+    }
+
+    pub(in crate::routes) fn last_seen(
+        &self,
+        owner: i64,
+        node: &str,
+        credential_id: &str,
+    ) -> Option<i64> {
+        let owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        owners
+            .get(&owner)?
+            .get(node)
+            .filter(|record| record.credential_id == credential_id)
+            .map(|record| record.received_at_ms)
+    }
+
+    fn recent(poll: Option<&ResourcePoll>, credential_id: &str, now_ms: i64) -> bool {
+        poll.is_some_and(|poll| {
+            poll.credential_id == credential_id
+                && now_ms - poll.received_at_ms < LIVENESS_WINDOW_S * 1000
+        })
+    }
+}
+
+use tofu_resource_fabric::registered::{self, config_list, CONFIG_NAMESPACE};
+const MANIFEST_NAMESPACE: &str = "desktop.resource_manifest.v1";
+const CONFIG_FIELDS: &[&str] = &[
+    "home_roots",
+    "ssh_hosts",
+    "service_nodes",
+    "grants",
+    "workspaces",
+    "services",
+    "network_exports",
+    "task_network_grants",
+    "ssh_manifests",
+];
+
+fn owner(principal: Option<&AuthContext>) -> Option<i64> {
+    require_owner_id(principal.filter(|principal| principal.has_scope("admin")))
+}
+
+async fn load_config(
+    routes: &NativeRoutes,
+    owner: i64,
+) -> Result<(Map<String, Value>, i64), RouteStorageError> {
+    let record = routes
+        .query(
+            "record.get",
+            json!({"namespace": CONFIG_NAMESPACE, "key": owner.to_string(), "user_id": owner})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .await?;
+    let (saved, rev) = if record.is_null() {
+        (Map::new(), 0)
+    } else {
+        let config = record["value"]
+            .as_object()
+            .ok_or_else(|| integrity_err("Invalid resource configuration record"))?;
+        let rev = record["version"]
+            .as_i64()
+            .filter(|version| *version > 0)
+            .ok_or_else(|| integrity_err("Invalid resource configuration revision"))?;
+        (config.clone(), rev)
+    };
+    let mut config = saved;
+    for &field in CONFIG_FIELDS {
+        config.entry(field.to_owned()).or_insert_with(|| json!([]));
+    }
+    Ok((config, rev))
+}
+
+async fn write_config(
+    routes: &NativeRoutes,
+    owner: i64,
+    config: &Map<String, Value>,
+    expected_version: i64,
+) -> Result<i64, RouteStorageError> {
+    let command_id = random_hex(16).map_err(integrity_err)?;
+    let receipt = routes
+        .command(
+            "record.put",
+            json!({
+                "namespace": CONFIG_NAMESPACE,
+                "key": owner.to_string(), "user_id": owner,
+                "value": config,
+                "expected_version": expected_version,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            Some(format!("resource-config:{command_id}")),
+        )
+        .await?;
+    let rev = receipt["version"]
+        .as_i64()
+        .ok_or_else(|| integrity_err("Invalid resource configuration receipt"))?;
+    routes.notify_devices_changed(owner);
+    Ok(rev)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ManifestObservation {
+    credential_id: String,
+    received_at_ms: i64,
+    manifest: NodeManifest,
+}
+
+fn manifest_key(owner: i64, node: &str) -> String {
+    format!("{owner}:{node}")
+}
+
+async fn read_observation(
+    routes: &NativeRoutes,
+    owner: i64,
+    node: &str,
+) -> Result<Option<(ManifestObservation, i64)>, RouteStorageError> {
+    let record = routes.query(
+        "record.get",
+        json!({"namespace": MANIFEST_NAMESPACE, "key": manifest_key(owner, node), "user_id": owner})
+            .as_object().unwrap().clone(),
+    ).await?;
+    if record.is_null() {
+        return Ok(None);
+    }
+    let version = record["version"]
+        .as_i64()
+        .ok_or_else(|| integrity_err("Invalid manifest observation revision"))?;
+    let value = serde_json::from_value(record["value"].clone())
+        .map_err(|_| integrity_err("Invalid manifest observation"))?;
+    Ok(Some((value, version)))
+}
+
+/// Settle an observation only for the credential bound to the active node.
+/// Returning true requests a full refresh on the next poll.
+pub(in crate::routes) async fn observe_manifest(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    frame: &Map<String, Value>,
+) -> Result<bool, RouteStorageError> {
+    if !principal.scopes.contains(BRIDGE_SCOPE) {
+        return Ok(false);
+    }
+    let Some(owner) = require_owner_id(Some(principal)) else {
+        return Ok(false);
+    };
+    let Some(id) = frame.get("agent_id").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    if NodeId::parse(id).is_err() || !frame.contains_key("protocol_features") {
+        return Ok(false);
+    }
+    let Some((node, _)) = read_node_row(routes, owner, id).await? else {
+        return Ok(false);
+    };
+    if node["state"] != "active" || node["credentialId"].as_str() != Some(&principal.key_id) {
+        return Ok(false);
+    }
+    let now = now_millis();
+    if routes
+        .resource_presence
+        .note(owner, id, &principal.key_id, now)
+    {
+        routes.notify_devices_changed(owner);
+    }
+    let raw = read_observation(routes, owner, id).await?;
+    let version = raw.as_ref().map_or(0, |(_, version)| *version);
+    let previous = raw
+        .map(|(observation, _)| observation)
+        .filter(|observation| observation.credential_id == principal.key_id);
+    let updated = if let Some(full) = frame.get("manifest") {
+        let Ok(full) = serde_json::from_value::<NodeManifest>(full.clone()) else {
+            return Ok(true);
+        };
+        if full.node.id.as_str() != id
+            || full.validate().is_err()
+            || full.network.as_ref().is_some_and(|network| {
+                network
+                    .reachability
+                    .iter()
+                    .any(|obs| obs.source_node_id != full.node.id)
+            })
+        {
+            return Ok(true);
+        }
+        if previous.as_ref().is_some_and(|current| {
+            full.inventory.collected_at < current.manifest.inventory.collected_at
+                || (full.node.boot_id == current.manifest.node.boot_id
+                    && full.inventory.generation < current.manifest.inventory.generation)
+        }) {
+            return Ok(true);
+        }
+        full
+    } else if let Some(delta) = frame.get("manifest_delta") {
+        let Some(previous) = &previous else {
+            return Ok(true);
+        };
+        let Ok(delta) = serde_json::from_value::<InventoryDelta>(delta.clone()) else {
+            return Ok(true);
+        };
+        if delta
+            .network_observations
+            .iter()
+            .any(|obs| obs.source_node_id != delta.node_id)
+        {
+            return Ok(true);
+        }
+        match apply_delta(&previous.manifest, &delta, now as f64 / 1000.0) {
+            Ok(ManifestMergeOutcome::Applied { manifest }) => *manifest,
+            _ => return Ok(true),
+        }
+    } else {
+        return Ok(
+            previous.is_none_or(|observation| observation.manifest.is_expired(now as f64 / 1000.0))
+        );
+    };
+    let observation = ManifestObservation {
+        credential_id: principal.key_id.clone(),
+        received_at_ms: now,
+        manifest: updated,
+    };
+    let command_id = random_hex(16).map_err(integrity_err)?;
+    routes
+        .command(
+            "record.put",
+            json!({
+                "namespace": MANIFEST_NAMESPACE, "key": manifest_key(owner, id), "user_id": owner,
+                "expected_version": version, "value": observation,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            Some(format!("resource-manifest:{command_id}")),
+        )
+        .await?;
+    routes.notify_devices_changed(owner);
+    Ok(false)
+}
+
+async fn build_inventory(
+    routes: &NativeRoutes,
+    owner: i64,
+    config: &Map<String, Value>,
+) -> Result<Result<Inventory, String>, RouteStorageError> {
+    let (records, policy) = tokio::try_join!(
+        list_node_records(routes, owner),
+        read_device_policy(routes, owner),
+    )?;
+    let policy = policy.0;
+    let now_ms = now_millis();
+    let now = now_ms as f64 / 1000.0;
+    let mut native_nodes = Vec::new();
+    let mut native_manifests = Vec::new();
+    for node in records.iter().filter(|node| node["state"] == "active") {
+        let id = node["nodeId"].as_str().unwrap();
+        let Ok(node_id) = NodeId::parse(id) else {
+            continue;
+        };
+        let name = node["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(id);
+        let observation = read_observation(routes, owner, id)
+            .await?
+            .map(|(observation, _)| observation)
+            .filter(|observation| {
+                node["credentialId"].as_str() == Some(&observation.credential_id)
+            });
+        let online = node["credentialId"].as_str().is_some_and(|credential| {
+            routes
+                .resource_presence
+                .last_seen(owner, id, credential)
+                .is_some_and(|seen| now_ms - seen < LIVENESS_WINDOW_S * 1000)
+        });
+        if let Some(mut obs) = observation {
+            if obs.manifest.is_expired(now) {
+                obs.manifest.inventory.discovery_state = DiscoveryState::Partial;
+            }
+            native_manifests.push(obs.manifest);
+        }
+        let tiers = ceiling_tiers(&policy, id);
+        let tiers = tiers
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, allowed)| allowed.as_bool() == Some(true))
+            .map(|(tier, _)| tier.clone())
+            .collect();
+        native_nodes.push(inventory::NativeNodeProjection {
+            node_id,
+            name: name.into(),
+            online,
+            tiers,
+            // Manifest declarations are observational; durable roots/grants
+            // alone can authorize file and command operations.
+            labels: BTreeSet::new(),
+            roots: Vec::new(),
+            model_services: Vec::new(),
+            compute: Vec::new(),
+            read_write: false,
+        });
+    }
+    Ok(registered::project(
+        config,
+        native_nodes,
+        native_manifests,
+        now,
+    ))
+}
+
+fn snapshot(config: &Map<String, Value>, rev: i64, inventory: &Inventory) -> Result<Value, String> {
+    let now = now_millis() as f64 / 1000.0;
+    let center = resource_center(inventory, now);
+    let graph = ResourceGraph::project(inventory, now).map_err(|error| error.message)?;
+    Ok(json!({
+        "available": true, "rev": rev, "config": config,
+        "resource_center": center, "graph": graph,
+    }))
+}
+
+pub(super) async fn get(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) =
+        require_owner_id(principal.filter(|principal| principal.has_scope("capabilities")))
+    else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let (config, rev) = match load_config(routes, owner).await {
+        Ok(result) => result,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let result = match build_inventory(routes, owner, &config).await {
+        Ok(result) => result.and_then(|inventory| snapshot(&config, rev, &inventory)),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    match result {
+        Ok(mut value) => {
+            let can_manage = principal.is_some_and(|principal| principal.has_scope("admin"));
+            value["can_manage"] = Value::Bool(can_manage);
+            if path == "/api/v4/resources" || !can_manage {
+                value.as_object_mut().unwrap().remove("config");
+            }
+            v4_conditional_read_response(method, headers, &value, request_id)
+        }
+        Err(message) => {
+            v4_storage_problem(method, &integrity_err(message), path, request_id, false)
+        }
+    }
+}
+
+pub(super) async fn put(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = owner(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let mut allowed = CONFIG_FIELDS.to_vec();
+    allowed.push("expected_version");
+    let mut patch = match parse_json_body(body, headers, true, true, Some(&allowed)) {
+        Ok(patch) => patch,
+        Err(message) => return v4_bad_request(method, &message, path, request_id),
+    };
+    let expected = match patch.remove("expected_version") {
+        Some(value) => match value.as_i64().filter(|version| *version >= 0) {
+            Some(version) => Some(version),
+            None => {
+                return v4_bad_request(
+                    method,
+                    "expected_version must be a nonnegative integer",
+                    path,
+                    request_id,
+                )
+            }
+        },
+        None => None,
+    };
+    let (mut config, rev) = match load_config(routes, owner).await {
+        Ok(result) => result,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    if expected.is_some_and(|version| version != rev) {
+        return v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "fabric_config_conflict",
+            "The resource configuration changed. Refresh it and review the change again.",
+            path,
+            request_id,
+        );
+    }
+    // Old clients echo these observation fields with the configuration.
+    // Preserve the authoritative values, including when a client omits them.
+    patch.remove("ssh_manifests");
+    patch.remove("task_network_grants");
+    if let Some(next_hosts) = patch.get_mut("ssh_hosts").and_then(Value::as_array_mut) {
+        for host in next_hosts {
+            if host["ssh"]["known_hosts"] == "~/.ssh/known_hosts" {
+                let trust_file = std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .and_then(|path| {
+                        path.join(".ssh/known_hosts")
+                            .into_os_string()
+                            .into_string()
+                            .ok()
+                    });
+                let Some(trust_file) = trust_file else {
+                    return v4_bad_request(
+                        method,
+                        "Provide an absolute path to the Home's SSH trust file.",
+                        path,
+                        request_id,
+                    );
+                };
+                host["ssh"]["known_hosts"] = Value::String(trust_file);
+            }
+        }
+    }
+    if let Some(next_hosts) = patch.get("ssh_hosts") {
+        let previous = config["ssh_hosts"].as_array().cloned().unwrap_or_default();
+        let next = next_hosts.as_array().cloned().unwrap_or_default();
+        if let Some(observations) = config
+            .get_mut("ssh_manifests")
+            .and_then(Value::as_array_mut)
+        {
+            observations.retain(|manifest| {
+                previous
+                    .iter()
+                    .any(|host| host["node_id"] == manifest["node"]["id"] && next.contains(host))
+            });
+        }
+    }
+    config.extend(patch);
+    let inventory = match build_inventory(routes, owner, &config).await {
+        Ok(Ok(inventory)) => inventory,
+        Ok(Err(message)) => return v4_bad_request(method, &message, path, request_id),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let value = match snapshot(&config, rev + 1, &inventory) {
+        Ok(value) => value,
+        Err(message) => return v4_bad_request(method, &message, path, request_id),
+    };
+    match write_config(routes, owner, &config, rev).await {
+        Ok(_) => v4_json_response(method, StatusCode::OK, &value, request_id),
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+pub(super) async fn discover_ssh(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    node_id: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = owner(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let (mut config, rev) = match load_config(routes, owner).await {
+        Ok(result) => result,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let hosts: Vec<inventory::SshHostProjection> = match config_list(&config, "ssh_hosts") {
+        Ok(hosts) => hosts,
+        Err(message) => {
+            return v4_storage_problem(method, &integrity_err(message), path, request_id, false)
+        }
+    };
+    let Some(host) = hosts
+        .into_iter()
+        .find(|host| host.node_id.as_str() == node_id)
+    else {
+        return v4_not_found(method, "SSH node is not registered", path, request_id);
+    };
+    let probe = tokio::task::spawn_blocking(move || {
+        tofu_resource_fabric::adapters::ssh::discover_host(host.ssh, host.node_id, &host.name)
+    })
+    .await;
+    let manifest = match probe {
+        Ok(Ok(manifest)) => manifest,
+        Ok(Err(_)) | Err(_) => return v4_problem_with_code(
+            method,
+            StatusCode::BAD_GATEWAY,
+            "resource_probe_failed",
+            "The SSH discovery did not complete. Check the registered host, pinned key and access.",
+            path,
+            request_id,
+        ),
+    };
+    let mut observations: Vec<NodeManifest> = match config_list(&config, "ssh_manifests") {
+        Ok(observations) => observations,
+        Err(message) => {
+            return v4_storage_problem(method, &integrity_err(message), path, request_id, false)
+        }
+    };
+    observations.retain(|old| old.node.id != manifest.node.id);
+    observations.push(manifest.clone());
+    config.insert("ssh_manifests".into(), json!(observations));
+    match write_config(routes, owner, &config, rev).await {
+        Ok(rev) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({ "rev": rev, "manifest": manifest }),
+            request_id,
+        ),
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}

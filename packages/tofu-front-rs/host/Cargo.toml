@@ -26,6 +26,7 @@ tofu-research = { path = "../../tofu-research" }
 tofu-licensing = { path = "../../tofu-licensing" }
 tofu-orchestration = { path = "../../tofu-orchestration" }
 tofu-browser = { path = "../../tofu-browser" }
+tofu-resource-fabric = { path = "../../tofu-resource-fabric" }
 tofu-storage-client = { path = "../../tofu-storage-client" }
 tokio = { version = "1.51", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util", "fs", "signal"] }
 hyper = { version = "1.12", features = ["server", "http1", "client"] }
@@ -33,6 +34,7 @@ hyper-util = { version = "0.1.21", features = ["tokio", "server-auto", "client-l
 http-body-util = "0.1.5"
 bytes = "1"
 http = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 url = "2"

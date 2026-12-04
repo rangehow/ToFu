@@ -77,6 +77,9 @@ impl ApiStoragePort for Wave7MockStore {
                         items.push(json!({ "key": rkey, "value": val, "version": ver }));
                     }
                 }
+                if ns == "desktop.node.v1" {
+                    return Ok(json!(items));
+                }
                 Ok(json!({ "items": items, "next_cursor": null }))
             }
             "model_routing.get" | "model_routing.secret.get" | "tenant_user.get" => Ok(Value::Null),
@@ -1018,6 +1021,7 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
         "/api/v4/database/paths",
         "/api/v4/motion/status",
         "/api/v4/devices/fabric",
+        "/api/v4/resources",
         "/api/v4/router/office",
         "/api/v4/providers/templates",
         "/api/v4/conversations/pending-resume",
@@ -1229,4 +1233,114 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
 
     let _ = shutdown_tx.send(());
     server_task.abort();
+}
+
+#[tokio::test]
+async fn resource_routes_publish_owner_scoped_graph_and_reject_stale_configuration() {
+    use http_body_util::BodyExt;
+
+    let store = Wave7MockStore::new();
+    let routes = NativeRoutes::with_store(store);
+    let admin = make_principal(1, "admin-1", &["admin"], false);
+    let another = make_principal(2, "admin-2", &["admin"], false);
+    let bridge = make_principal(1, "bridge-1", &["agents:bridge"], false);
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+    let configuration = json!({
+        "expected_version": 0,
+        "home_roots": [{
+            "resource_id": "project-files", "name": "project-files", "path": "/srv/work",
+            "filesystem_id": "persistent-volume", "read_only": true
+        }]
+    });
+    let body = bytes::Bytes::from(serde_json::to_vec(&configuration).unwrap());
+    let change = |principal| routes.handle(
+        &Method::PUT, "/api/v4/devices/fabric/config", None, &headers, body.clone(),
+        Some(principal), "resource-write",
+    );
+    let ok = change(&admin).await.unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let view = |principal| routes.handle(
+        &Method::GET, "/api/v4/resources", None, &headers, bytes::Bytes::new(),
+        Some(principal), "resource-read",
+    );
+    let first = view(&admin).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+    let first: Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(first["data"]["rev"], 1);
+    assert!(first["data"].get("config").is_none());
+    assert_eq!(first["data"]["resource_center"]["nodes"][0]["resources"][0]["id"], "project-files");
+    let other = view(&another).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+    let other: Value = serde_json::from_slice(&other).unwrap();
+    assert_eq!(other["data"]["rev"], 0);
+    assert_eq!(other["data"]["resource_center"]["counts"]["resources"], 0);
+    assert_eq!(change(&admin).await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(change(&bridge).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence() {
+    use http_body_util::BodyExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let store = Wave7MockStore::new();
+    store.records.lock().unwrap().insert(
+        ("desktop.node.v1".into(), "1:gpu-01".into()),
+        (json!({
+            "version": 1, "owner": 1, "nodeId": "gpu-01", "state": "active",
+            "credentialId": "bridge-1", "name": "GPU"
+        }), 1),
+    );
+    let routes = NativeRoutes::with_store(store);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+    let admin = make_principal(1, "admin", &["admin"], false);
+    let attached = make_principal(1, "bridge-1", &["agents:bridge"], false);
+    let unrelated = make_principal(1, "bridge-2", &["agents:bridge"], false);
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+    let mut frame = json!({
+        "agent_id": "gpu-01",
+        "protocol_version": 3,
+        "protocol_features": { "resource_manifest": 1 },
+        "manifest": {
+            "schema": "tofu.node-manifest/v1",
+            "node": { "id": "gpu-01", "name": "GPU", "kind": "server", "platform": "linux",
+                "architecture": "x86_64", "boot_id": "boot-1" },
+            "inventory": {
+                "generation": 1, "discovery_state": "complete", "discovery_source": "native",
+                "collected_at": now, "ttl_seconds": 300
+            },
+            "compute": { "cpu_cores": 32, "accelerators": [] }
+        }
+    });
+    let poll = |principal, frame: Value| routes.handle(
+        &Method::POST, "/api/desktop/poll", None, &headers,
+        bytes::Bytes::from(serde_json::to_vec(&frame).unwrap()), Some(principal), "resource-poll",
+    );
+    assert_eq!(poll(&unrelated, frame.clone()).await.unwrap().status(), StatusCode::OK);
+    let view = || routes.handle(
+        &Method::GET, "/api/v4/resources", None, &headers, bytes::Bytes::new(),
+        Some(&admin), "resource-read",
+    );
+    let response = view().await.unwrap().into_body().collect().await.unwrap().to_bytes();
+    let response: Value = serde_json::from_slice(&response).unwrap();
+    let nodes = response["data"]["resource_center"]["nodes"].as_array().unwrap();
+    let gpu = nodes.iter().find(|node| node["id"] == "gpu-01").unwrap();
+    assert_eq!(gpu["online"], false);
+    assert!(gpu["compute"].is_null());
+
+    assert_eq!(poll(&attached, frame.clone()).await.unwrap().status(), StatusCode::OK);
+    frame.as_object_mut().unwrap().remove("manifest");
+    frame["manifest_delta"] = json!({
+        "schema": "tofu.node-manifest-delta/v1", "node_id": "gpu-01", "boot_id": "boot-1",
+        "base_generation": 3, "generation": 4, "ttl_seconds": 300, "collected_at": now,
+    });
+    let result = poll(&attached, frame).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+    let result: Value = serde_json::from_slice(&result).unwrap();
+    assert_eq!(result["manifest_resync_required"], true);
+    let response = view().await.unwrap().into_body().collect().await.unwrap().to_bytes();
+    let response: Value = serde_json::from_slice(&response).unwrap();
+    let nodes = response["data"]["resource_center"]["nodes"].as_array().unwrap();
+    let gpu = nodes.iter().find(|node| node["id"] == "gpu-01").unwrap();
+    assert_eq!(gpu["online"], true);
+    assert_eq!(gpu["compute"]["cpu_cores"], 32);
 }

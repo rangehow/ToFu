@@ -4,6 +4,8 @@ import '../styles/application/38-devices.css';
  * shared live store. Entry point: _mountDevicesPage (the workspace loader in application.ts).
  * Dependencies: page-host mount lifetime, the devices feature modules.
  */
+import { t } from '../i18n';
+import { prefillWorkUnitComposer } from '../conversation/ui/work-unit/composer';
 import { featureRegistry } from '../feature-registry';
 import { invokeFeatureEntry, type FeatureCallable } from '../runtime-bridge';
 import {
@@ -77,6 +79,13 @@ export function _mountDevicesPage(): void {
   };
   const page = mountDevicesPage(root, store, {
     backToChat: () => goToWorkspace('chat'),
+    askResources: resource => {
+      goToWorkspace('chat');
+      const message = resource
+        ? t('devicesPage.resources.chatAbout', { name: resource.name, id: resource.id })
+        : t('devicesPage.resources.chatAdd');
+      prefillWorkUnitComposer(document, message, () => {});
+    },
     openDevice: key => openChild(`devices/${encodeURIComponent(key)}`, `open:${key}`),
     openWizard: (nodeId, focusKey) => openChild(nodeId ? `devices/add/${encodeURIComponent(nodeId)}` : 'devices/add', focusKey),
     ensureRelay: () => ensureRelay(),

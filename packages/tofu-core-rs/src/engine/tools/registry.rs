@@ -100,6 +100,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "subagent_status"
         | "read_artifact"
         | "list_artifacts"
+        | "resource_query"
         | "read_tool_artifact"
         // Checklist read-only
         | "todo_list"
@@ -153,7 +154,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "delete_memory" | "merge_memories" | "schedule_create" | "schedule_list"
         | "schedule_manage" | "spawn_agents" | "spawn_subagent" | "get_agent_result"
         | "list_agents" | "subagent_status" | "manage_agents" | "terminate_subagent"
-        | "store_artifact" | "read_artifact" | "list_artifacts" => Some(ToolRoute::Storage),
+        | "store_artifact" | "read_artifact" | "list_artifacts" | "resource_query" => Some(ToolRoute::Storage),
 
         // ── Interactive checklist & human gates ───────────────────────────────
         "todo_write" | "todo_list" | "ask_human" | "ask_user_question" | "request_approval" => {

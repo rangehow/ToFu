@@ -34,6 +34,7 @@ pub struct SceneRevisionRequest<'a> {
 }
 
 pub struct SceneRevisionResult {
+    pub applied: bool,
     pub path: PathBuf,
     pub duration: f64,
     pub version: Option<u64>,
@@ -56,7 +57,7 @@ pub fn admit_scene_revision(
     if !valid_id(scene_id) {
         return Err(missing("motion scene not found"));
     }
-    let job = workdir.canonicalize()?;
+    let job = owned_job_path(workdir)?;
     let manifest = finished_manifest(&job, owner)?;
     let scenes: Vec<Value> = serde_json::from_slice(&read(&job, Path::new("scenes.json"))?)?;
     if !scenes.iter().any(|scene| scene["id"] == scene_id) {
@@ -103,7 +104,7 @@ pub fn revise_scene_controlled(
     if cancelled() {
         return Err(stopped());
     }
-    let job = request.workdir.canonicalize()?;
+    let job = owned_job_path(request.workdir)?;
     recover_subtitle_publication(&job, request.owner_user_id)?;
     let stage = job.join(format!(".scene-revision-{}", request.attempt_id));
     fs::create_dir(&stage)?;
@@ -122,6 +123,13 @@ pub fn revise_scene_controlled(
     );
     let _ = fs::remove_dir_all(stage);
     result
+}
+
+fn owned_job_path(workdir: &Path) -> io::Result<PathBuf> {
+    if !fs::symlink_metadata(workdir)?.is_dir() {
+        return Err(missing("motion job not found"));
+    }
+    workdir.canonicalize()
 }
 
 fn render_and_publish(
@@ -200,6 +208,20 @@ fn render_and_publish(
                 current_html: &current,
                 instruction,
             })?;
+            if revised.trim() == current.trim() {
+                let published = artifact(job, Path::new("final.mp4"))?;
+                let contents = probe(request.ffprobe, &published, run)?;
+                let duration = contents["duration"]
+                    .as_f64()
+                    .filter(|duration| duration.is_finite() && *duration > 0.0)
+                    .ok_or_else(|| invalid("published film has no duration"))?;
+                return Ok(SceneRevisionResult {
+                    applied: false,
+                    path: published,
+                    duration,
+                    version: None,
+                });
+            }
             let findings = gates::check_composition_html(&revised);
             if !findings.is_empty() {
                 return Err(invalid(findings.join(" | ")));
@@ -209,9 +231,6 @@ fn render_and_publish(
             new_errors.retain(|error| !prior_errors.contains(error));
             if !new_errors.is_empty() {
                 return Err(invalid(new_errors.join(" | ")));
-            }
-            if revised == current {
-                return Err(invalid("scene author returned the current composition"));
             }
             fs::write(candidate_scene.join("index.html"), revised)?;
             replacements.push(Replacement::prepare(
@@ -339,6 +358,7 @@ fn render_and_publish(
         let _ = fs::remove_file(path);
     }
     Ok(SceneRevisionResult {
+        applied: true,
         path: published,
         duration: final_probe["duration"].as_f64().unwrap_or(duration),
         version,

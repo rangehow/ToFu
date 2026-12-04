@@ -28,6 +28,7 @@ pub mod pyhost;
 pub mod registry;
 pub mod search;
 pub mod storage_tools;
+mod resource_tools;
 pub mod web;
 
 use std::collections::HashMap;
@@ -514,6 +515,9 @@ impl ToolPort for ProductionToolPort {
                 },
             },
             ToolRoute::Storage => match call.name.as_str() {
+                "resource_query" if self.tool_schemas.contains_key("resource_query") => {
+                    self.run_storage_tool(call, |ctx| resource_tools::query(ctx, &args))
+                }
                 "search_memories" | "recall_memory" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_search_memories(ctx, &args, cancel)
                 }),

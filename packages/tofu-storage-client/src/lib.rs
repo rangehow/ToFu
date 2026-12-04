@@ -28,6 +28,7 @@
 mod cancel;
 mod checkpoint;
 mod client;
+mod connection_file;
 pub mod contract;
 mod error;
 mod model_routing_secrets;
@@ -45,6 +46,7 @@ pub use client::{
     ClientConfig, RetryNotice, RuntimeRecovery, StorageObserver, StorageV2Client, WriteRedactor,
     SLOW_RPC_WARN,
 };
+pub use connection_file::read_connection_file;
 pub use error::{StorageError, StorageResult};
 pub use model_routing_secrets::ModelRoutingKnownSecrets;
 pub use policy::{

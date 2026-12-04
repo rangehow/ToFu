@@ -14435,6 +14435,13 @@
     }
 
     fn seeded_turn_compaction_database(vfs: std::sync::Arc<DeterministicVfs>) -> AuthorityDatabase {
+        seeded_turn_compaction_database_with_settings(vfs, json!({}))
+    }
+
+    fn seeded_turn_compaction_database_with_settings(
+        vfs: std::sync::Arc<DeterministicVfs>,
+        settings: Value,
+    ) -> AuthorityDatabase {
         let mut database = simulated_database(vfs.clone());
         for (ordinal, turn_id) in [
             (0_u64, "fault-compact-t0"),
@@ -14456,7 +14463,7 @@
                         "conversation_defaults": {
                             "allowCreate": true,
                             "title": "Fault Compact",
-                            "settings": {}
+                            "settings": settings
                         }
                     }),
                     Some(&format!("fault-compact-append-{ordinal}")),
@@ -15866,6 +15873,84 @@
             assert!(turn["projection"]["content"].as_str() == Some(content.as_str()),
                 "compaction must preserve complete summary and retained Turn content");
         }
+    }
+
+    #[test]
+    fn turn_compaction_rechecks_project_binding_after_the_planned_revision() {
+        use sha2::{Digest, Sha256};
+
+        let project = "/fixture/compaction/project";
+        let vfs = prepared_vfs();
+        let mut database = seeded_turn_compaction_database_with_settings(
+            vfs.clone(),
+            json!({"projectPath": format!("{project}/")}),
+        );
+        let view = request(
+            "conversation.get",
+            11,
+            json!({"conv_id": "fault-compact-conversation", "user_id": 11}),
+            None,
+        );
+        let before = execute(&mut database, &view, 1_500).unwrap();
+        assert_eq!(before["metadata"]["rev"], 3);
+        let compact = turn_compaction_fault_request();
+        let admitted = admit_request(
+            &compact,
+            NegotiatedProtocol {
+                protocol_version: PROTOCOL_VERSION,
+                schema_id: STORAGE_SCHEMA_VERSION,
+            },
+            AuthenticatedScope {
+                owner_id: 11,
+                tenant_id: Some(7),
+            },
+            1_550,
+        )
+        .unwrap();
+        let compiled = compile_turn(admitted, 1_550).unwrap();
+        let [TransactionIrStep::TurnCompact { request: prepared, .. }] = compiled.steps.as_slice()
+        else {
+            panic!("expected a single compact step");
+        };
+        let mut pending = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+        let response = crate::turn::compact(&database, &mut pending, prepared).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&response).unwrap()["applied"], true);
+
+        let key = format!("11:{:x}", Sha256::digest(project.as_bytes()));
+        let binding = |version, target| {
+            request(
+                "record.put",
+                11,
+                json!({
+                    "namespace": "project.coordination.binding.v1",
+                    "key": key,
+                    "expected_version": version,
+                    "value": {"user_id": 11, "projectPath": project, "conversationId": target}
+                }),
+                Some(&format!("compaction-binding-{version}")),
+            )
+        };
+        execute(&mut database, &binding(0, "project-router"), 1_600).unwrap();
+        // A binding committed after compaction staged its rewrite. The
+        // earlier miss must remain a commit witness.
+        assert_eq!(
+            database.commit(pending).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            execute(&mut database, &compact, 2_000).unwrap_err().code(),
+            "database_conflict"
+        );
+        assert_eq!(execute(&mut database, &view, 2_001).unwrap(), before);
+        execute(&mut database, &binding(1, ""), 3_000).unwrap();
+        assert_eq!(
+            execute(&mut database, &compact, 3_001).unwrap_err().code(),
+            "database_conflict"
+        );
+        drop(database);
+        let mut database =
+            AuthorityDatabase::open_with_vfs(std::path::Path::new("/data"), vfs).unwrap();
+        assert_eq!(execute(&mut database, &view, 4_000).unwrap(), before);
     }
 
     #[test]

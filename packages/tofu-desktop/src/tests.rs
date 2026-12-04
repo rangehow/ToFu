@@ -4,6 +4,36 @@ use serde_json::{json, Value};
 
 use crate::rpc::RpcEngine;
 
+#[test]
+fn pending_count_is_scoped_to_the_current_agent_bindings() {
+    use crate::state::{DesktopEngine, NewCommand};
+
+    let engine = DesktopEngine::default();
+    for (id, owner, agent) in [
+        ("current", "owner-tenant", Some("binding")),
+        ("retired", "owner-tenant", Some("old-binding")),
+        ("foreign", "other-owner-tenant", Some("binding")),
+        ("unclaimed", "owner-tenant", None),
+    ] {
+        engine.enqueue_command(NewCommand {
+            cmd_type: "desktop_read_file".into(),
+            params: json!({}),
+            target_agent_id: agent.map(str::to_owned),
+            user_id: owner.into(),
+            cmd_id: id.into(),
+            ttl: None,
+            stream_limits: None,
+            fire_and_forget: false,
+            now: 1.0,
+        }).unwrap();
+    }
+    let bindings = ["binding".to_owned()].into_iter().collect();
+    assert_eq!(engine.pending_commands_count(), 4);
+    assert_eq!(engine.pending_commands_for_agents("owner-tenant", &bindings), 1);
+    engine.retire_command("current");
+    assert_eq!(engine.pending_commands_for_agents("owner-tenant", &bindings), 0);
+}
+
 fn engine() -> RpcEngine {
     RpcEngine::new()
 }

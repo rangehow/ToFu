@@ -7,7 +7,7 @@
 //! applies their plans to owned state and passes caller-provided wall-clock
 //! timestamps so tests can advance time deterministically.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use serde_json::{json, Map, Value};
@@ -574,6 +574,22 @@ impl DesktopEngine {
             .commands
             .values()
             .filter(|command| !command.settled)
+            .count()
+    }
+
+    pub fn pending_commands_for_agents(&self, user_id: &str, agents: &HashSet<String>) -> usize {
+        self.lock()
+            .commands
+            .values()
+            .filter(|command| {
+                !command.settled
+                    && command.user_id == user_id
+                    && command
+                        .target_agent_id
+                        .as_ref()
+                        .or(command.claimed_agent_id.as_ref())
+                        .is_some_and(|agent| agents.contains(agent))
+            })
             .count()
     }
 

@@ -204,7 +204,34 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |time| time.as_secs_f64());
-    let inventory = match registered::project(config, native_nodes, vec![], now) {
+    let mut ssh_observations = Vec::new();
+    if config.get("ssh_hosts").and_then(Value::as_array).is_some_and(|hosts| !hosts.is_empty()) {
+        let Ok(owner) = i64::try_from(ctx.owner_user_id) else {
+            return invalid_registration();
+        };
+        let mut after = String::new();
+        loop {
+            let payload = registered::SshObservation::page_query(owner, &after);
+            let page = match ctx.client.query("record.list", Some(&payload), None, None) {
+                Ok(page) => page,
+                Err(error) => return storage_err_run("resource_query", error),
+            };
+            let Some(rows) = page.as_array() else {
+                return invalid_registration();
+            };
+            for row in rows {
+                let Ok(observation) = registered::SshObservation::decode_row(owner, row) else {
+                    return invalid_registration();
+                };
+                after = registered::SshObservation::key(owner, &observation.manifest.node.id);
+                ssh_observations.push(observation);
+            }
+            if rows.len() < registered::OBSERVATION_PAGE_SIZE {
+                break;
+            }
+        }
+    }
+    let inventory = match registered::project_with_ssh_observations(config, native_nodes, vec![], ssh_observations, now) {
         Ok(inventory) => inventory,
         Err(_) => return invalid_registration(),
     };

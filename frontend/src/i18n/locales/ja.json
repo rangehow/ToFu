@@ -7206,6 +7206,7 @@
   "devicesPage.fabric.tab.network": "ネットワークとサービス",
   "devicesPage.fabric.cpu": "CPUコア",
   "devicesPage.fabric.ram": "メモリ",
+  "devicesPage.fabric.storageAvailable": "ストレージ空き容量（全 {total} GiB）",
   "devicesPage.fabric.gpu": "アクセラレーター",
   "devicesPage.fabric.discovered": "自動検出されたリソース",
   "devicesPage.fabric.runtimes": "ランタイムとツールチェーン",

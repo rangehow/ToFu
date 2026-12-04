@@ -61,6 +61,13 @@ pub struct ResourceSummary {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct StorageCapacitySummary {
+    pub disk_total_gib: f64,
+    pub disk_free_gib: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeSummary {
     pub id: crate::ids::NodeId,
     pub name: String,
@@ -71,6 +78,8 @@ pub struct NodeSummary {
     pub resources: Vec<ResourceSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute: Option<ComputeFacts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageCapacitySummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runtimes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -191,6 +200,15 @@ pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
         }
         let manifest = inventory.manifest(&node.id);
         let compute = manifest.and_then(|m| m.compute.clone());
+        let storage = manifest
+            .filter(|manifest| !manifest.is_expired(now))
+            .and_then(|manifest| manifest.storage.as_ref())
+            .and_then(|storage| {
+                Some(StorageCapacitySummary {
+                    disk_total_gib: storage.disk_total_gib?,
+                    disk_free_gib: storage.disk_free_gib?,
+                })
+            });
         let runtimes = manifest
             .and_then(|m| m.runtime.as_ref())
             .map(|rt| {
@@ -223,6 +241,7 @@ pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
             access: node.access.iter().map(|access| access.kind).collect(),
             resources: rows,
             compute,
+            storage,
             runtimes,
             reachability,
             shared_resources,

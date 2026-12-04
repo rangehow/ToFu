@@ -1803,7 +1803,7 @@ fn native_patch_git_todo_and_domain_cli_pool_dispatch() {
     // Fake domain CLI speaking `<bin> jsonl`.
     let fake_project = dir.join("fake-project-cli.sh");
     fs::write(
-        &fake_browser,
+        &fake_project,
         r#"#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -1812,10 +1812,10 @@ done
 "#,
     )
     .unwrap();
-    fs::set_permissions(&fake_browser, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&fake_project, fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut bins = HashMap::new();
-    bins.insert(DomainKind::Browser, fake_browser);
+    bins.insert(DomainKind::Project, fake_project);
     let pool = DomainCliPool::new(bins, Vec::new());
 
     let port = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-nat", None, None)

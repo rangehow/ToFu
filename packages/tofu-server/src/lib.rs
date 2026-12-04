@@ -29,7 +29,6 @@
 //! fan-out, the WS `/api/push` socket door, manager-owned restart/rollback,
 //! and TLS termination.
 
-mod browser_bridge;
 pub mod composition;
 pub mod config;
 pub mod engine;
@@ -41,6 +40,8 @@ pub mod manager;
 pub mod native_execution;
 pub mod server;
 pub mod storage;
+
+mod browser_bridge;
 
 pub use composition::{compose, BootReport, Composition};
 pub use config::{ConfigError, ServerConfig, StorageConfig};

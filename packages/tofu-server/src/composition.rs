@@ -148,8 +148,9 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
         None => NativeRoutes::with_store(Arc::new(UnconfiguredStorage))
             .with_push_hub(Arc::clone(&push_hub))
             .with_task_execution(Arc::clone(&task_execution)),
-    }.with_data_dir(config.data_dir.clone()).with_browser_bridge(browser);
+    };
 
+    let routes = routes.with_data_dir(config.data_dir.clone()).with_browser_bridge(browser);
     let front_config = FrontConfig {
         listen: config.listen,
         upstream: config.placeholder_upstream(),

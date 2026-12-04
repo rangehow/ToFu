@@ -8,11 +8,12 @@ use crate::versioned_document;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_contracts::research_discovery::{
     PublicationEvidence, BUDGETS, EVIDENCE_PAGE_ROWS, JOURNAL, OWNERS, RUNS,
 };
 
-use tofu_contracts::research_review_dispatch::{DispatchCommand, ReviewedRun, STATE};
+use tofu_contracts::research_review_dispatch::{DispatchCommand, ReviewedRun, Transition, STATE};
 
 pub(crate) fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -127,7 +128,7 @@ pub(crate) fn transition_review(
     transaction: &mut AuthorityTransaction,
     task: &str,
     command: &DispatchCommand,
-    now_ms: u64,
+    updated_at_ms: u64,
 ) -> io::Result<Vec<u8>> {
     let owner = transaction.owner_user_id();
     let tenant = transaction.tenant_id();
@@ -162,8 +163,17 @@ pub(crate) fn transition_review(
     .ok_or_else(rejected)?;
     let prefix = review.key_prefix().to_owned();
     read_journal(database, transaction, &prefix, |row| review.observe(row))?;
+    let admission_time_ms = match &command.transition {
+        Transition::Reserve(_) => {
+            let elapsed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(io::Error::other)?;
+            u64::try_from(elapsed.as_millis()).map_err(io::Error::other)?
+        }
+        Transition::Settle(_) => updated_at_ms,
+    };
     let (state, write) = review
-        .transition(command.transition.clone(), now_ms)
+        .transition(command.transition.clone(), admission_time_ms)
         .map_err(|error| conflict(&format!("Research review: {error:?}")))?;
     let Some(write) = write else {
         return serde_json::to_vec(&json!({"version":version,"changed":false}))
@@ -183,7 +193,7 @@ pub(crate) fn transition_review(
                 logical_key: logical_key.to_owned(),
                 value_json: serde_json::to_vec(value).map_err(io::Error::other)?,
                 expected_version: Some(expected_version),
-                updated_at_ms: now_ms,
+                updated_at_ms,
             },
         )
     };

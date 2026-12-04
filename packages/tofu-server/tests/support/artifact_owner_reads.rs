@@ -1,0 +1,319 @@
+//! The public artifact library pages only over rows with durable owner evidence.
+use super::knowledge_batch_upload::{json_response, seed_other, OTHER_KEY};
+use super::*;
+use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
+
+const ARTIFACTS: &str = "/api/v4/artifacts";
+
+#[test]
+fn artifact_reads_filter_before_limiting_through_sqlite() {
+    let root = scratch("artifact-owner-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    seed_other(|op, body, id| sidecar.seed(op, body, id));
+    let owner = json!({
+        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    });
+    let mut foreign = owner.clone();
+    foreign["ownerId"] = json!(2);
+    let owner_storage = fixture_storage(&root, 1, &owner);
+    let foreign_storage = fixture_storage(&root, 2, &foreign);
+    let turns = seed_conversations(&owner_storage, &foreign_storage);
+    for (index, (mut body, id)) in seed_artifacts(&turns).into_iter().enumerate() {
+        body["user_id"] = json!(index + 1);
+        let result = sidecar.seed("artifact.create", body, &id);
+        assert_eq!(result["artifact"]["id"], id);
+    }
+    let unproven = sidecar.seed(
+        "artifact.create",
+        json!({
+            "user_id":1,"artifact_id":"unproven-artifact","conv_id":"owner-conversation",
+            "source":"inline_fence","format":"markdown","title":"Unproven",
+            "content":"# Missing durable origin","created_at":3000,
+        }),
+        "seed-unproven-artifact",
+    );
+    assert_eq!(unproven["artifact"]["id"], "unproven-artifact");
+    // Recreate metadata from before the authority persisted the artifact owner.
+    sidecar.execute_fixture_sql(
+        "UPDATE chat_artifacts SET meta='{}' WHERE id IN ('owner-artifact','foreign-artifact','unproven-artifact')",
+    );
+    verify_reads(root, owner, foreign);
+    let unproven = owner_storage
+        .query(
+            "artifact.get",
+            json!({
+                "artifact_id":"unproven-artifact","include_content":true,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(unproven, Value::Null);
+}
+
+#[test]
+fn artifact_reads_filter_before_limiting_through_tofu_db() {
+    let root = scratch("artifact-owner-tofudb");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database.clone()));
+    let other = authority_with_owner(Some(database), 2);
+    let owner =
+        json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1});
+    let foreign =
+        json!({"host":"127.0.0.1","port":other.port,"token":TOKEN,"ownerId":2,"tenantId":1});
+    let owner_storage = fixture_storage(&root, 1, &owner);
+    let foreign_storage = fixture_storage(&root, 2, &foreign);
+    seed_other(|op, body, id| {
+        foreign_storage
+            .command(op, body.as_object(), Some(id), None)
+            .unwrap()
+    });
+    let turns = seed_conversations(&owner_storage, &foreign_storage);
+    for ((body, id), storage) in seed_artifacts(&turns)
+        .into_iter()
+        .zip([&owner_storage, &foreign_storage])
+    {
+        let result = storage
+            .command("artifact.create", body.as_object(), Some(&id), None)
+            .unwrap();
+        assert_eq!(result["artifact"]["id"], id);
+    }
+    verify_reads(root, owner, foreign);
+}
+
+fn fixture_storage(root: &Path, owner: u64, connection: &Value) -> StorageV2Client {
+    let file = root.join(format!("artifact-storage-{owner}.json"));
+    std::fs::write(&file, connection.to_string()).unwrap();
+    let storage = StorageV2Client::new(read_connection_file(&file).unwrap()).unwrap();
+    storage.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    storage
+}
+
+fn seed_turn(
+    storage: &StorageV2Client,
+    owner: u64,
+    conversation: &str,
+    turn: &str,
+    content: &str,
+) -> String {
+    let result = storage
+        .command(
+            "turn.append_settled",
+            json!({
+                "user_id":owner,"conversation_id":conversation,"command_id":turn,"turn_id":turn,
+                "actor":"assistant","projection":{"content":content},
+                "conversation_defaults":{"allowCreate":true},
+            })
+            .as_object(),
+            Some(turn),
+            None,
+        )
+        .unwrap();
+    assert_eq!(result["turn"]["turnId"], turn);
+    turn.to_owned()
+}
+
+fn seed_conversations(owner: &StorageV2Client, foreign: &StorageV2Client) -> [String; 2] {
+    [
+        seed_turn(
+            owner,
+            1,
+            "owner-conversation",
+            "owner-source",
+            "Durable artifact source",
+        ),
+        seed_turn(
+            foreign,
+            2,
+            "foreign-conversation",
+            "foreign-source",
+            "Durable artifact source",
+        ),
+    ]
+}
+
+fn seed_artifacts(turns: &[String; 2]) -> [(Value, String); 2] {
+    let artifact = |id: &str, conversation: &str, turn: &str, created_at: u64| {
+        (
+            json!({
+                "artifact_id":id,"conv_id":conversation,"msg_id":turn,
+                "source":"inline_fence","format":"markdown","title":id,
+                "content":format!("# {id}"),"created_at":created_at,
+            }),
+            id.to_owned(),
+        )
+    };
+    [
+        artifact("owner-artifact", "owner-conversation", &turns[0], 1000),
+        artifact("foreign-artifact", "foreign-conversation", &turns[1], 2000),
+    ]
+}
+
+fn verify_reads(root: PathBuf, owner: Value, foreign: Value) {
+    let server = start_server_at_connection(root, owner, |_, _| {});
+    let other = start_server_at_connection(
+        scratch(&format!("{}-foreign-artifacts", server.address.port())),
+        foreign,
+        |_, cmd| {
+            cmd.env("TOFUDB_OWNER_ID", "2")
+                .env("TOFU_AUTH_MODE", "multi-user");
+        },
+    );
+    for (address, token, conversation, artifact, foreign_conversation, foreign_artifact) in [
+        (
+            server.address,
+            None,
+            "owner-conversation",
+            "owner-artifact",
+            "foreign-conversation",
+            "foreign-artifact",
+        ),
+        (
+            other.address,
+            Some(OTHER_KEY),
+            "foreign-conversation",
+            "foreign-artifact",
+            "owner-conversation",
+            "owner-artifact",
+        ),
+    ] {
+        let read = |path: &str| request_with_token(address, "GET", path, token);
+        for path in [
+            format!("{ARTIFACTS}?limit=1"),
+            format!("{ARTIFACTS}?conv={conversation}"),
+        ] {
+            let listing = json_response(&read(&path), 200);
+            assert_eq!(listing["data"]["count"], 1, "{listing}");
+            assert_eq!(listing["data"]["artifacts"][0]["id"], artifact);
+            assert!(listing["data"]["artifacts"][0].get("content").is_none());
+        }
+        let detail = json_response(&read(&format!("{ARTIFACTS}/{artifact}")), 200);
+        assert_eq!(detail["data"]["id"], artifact);
+        assert_eq!(detail["data"]["conv_id"], conversation);
+        assert!(detail["data"].get("content").is_none());
+        json_response(&read(&format!("{ARTIFACTS}/{foreign_artifact}")), 404);
+        json_response(
+            &read(&format!("{ARTIFACTS}?conv={foreign_conversation}")),
+            404,
+        );
+    }
+}
+
+#[test]
+fn sqlite_artifact_claim_survives_turn_removal_and_rejects_reused_conversations() {
+    let root = scratch("artifact-owner-reused-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    seed_other(|op, body, id| sidecar.seed(op, body, id));
+    let owner = json!({
+        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    });
+    let mut foreign = owner.clone();
+    foreign["ownerId"] = json!(2);
+    let owner_storage = fixture_storage(&root, 1, &owner);
+    let foreign_storage = fixture_storage(&root, 2, &foreign);
+    let conversation = "shared-historical-conversation-id";
+    let markdown = format!(
+        "```markdown\n# Same source title\n{}```",
+        "Retained artifact body.\n".repeat(90)
+    );
+    seed_turn(
+        &owner_storage,
+        1,
+        conversation,
+        "previous-owner-source",
+        &markdown,
+    );
+
+    let server = start_server_at_connection(root, owner, |_, _| {});
+    let other = start_server_at_connection(
+        scratch(&format!(
+            "{}-reused-artifact-conversation",
+            server.address.port()
+        )),
+        foreign,
+        |_, cmd| {
+            cmd.env("TOFUDB_OWNER_ID", "2")
+                .env("TOFU_AUTH_MODE", "multi-user");
+        },
+    );
+    let scan = |address, token| {
+        let response = request_with_body(
+            address,
+            "POST",
+            &format!("{ARTIFACTS}/scan"),
+            token,
+            &json!({"conv_id":conversation}).to_string(),
+        );
+        let data = json_response(&response, 200)["data"].clone();
+        assert_eq!(data["created"], 1, "{data}");
+        data["artifacts"][0]["id"].as_str().unwrap().to_owned()
+    };
+    let original = scan(server.address, None);
+    assert_eq!(scan(server.address, None), original);
+
+    let previous_uri = format!("{ARTIFACTS}/{original}");
+    let read_foreign = |uri: &str| request_with_token(other.address, "GET", uri, Some(OTHER_KEY));
+    json_response(&read_foreign(&previous_uri), 404);
+
+    let deleted = sidecar.seed(
+        "turn.delete",
+        json!({
+            "user_id":1,"conversation_id":conversation,"turn_ids":["previous-owner-source"],
+        }),
+        "delete-original-artifact-source",
+    );
+    assert_eq!(deleted["deletedTurnIds"], json!(["previous-owner-source"]));
+    json_response(&get(server.address, &previous_uri), 200);
+
+    let purged = sidecar.seed(
+        "conversation.purge",
+        json!({
+            "user_id":1,"conv_id":conversation
+        }),
+        "purge-original-artifact-conversation",
+    );
+    assert_eq!(purged["purged"], true);
+    json_response(&get(server.address, &previous_uri), 404);
+
+    seed_turn(
+        &foreign_storage,
+        2,
+        conversation,
+        "replacement-owner-source",
+        &markdown,
+    );
+    let replacement = scan(other.address, Some(OTHER_KEY));
+    assert_ne!(original, replacement, "dedup crossed artifact owners");
+    let replacement_uri = format!("{ARTIFACTS}/{replacement}");
+    json_response(&read_foreign(&previous_uri), 404);
+    json_response(&read_foreign(&replacement_uri), 200);
+    json_response(&get(server.address, &replacement_uri), 404);
+    let hidden_content = foreign_storage
+        .query(
+            "artifact.get",
+            json!({
+                "artifact_id":original,"include_content":true,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(hidden_content, Value::Null);
+    let wrong_scope = foreign_storage
+        .query(
+            "artifact.get",
+            json!({"user_id":1,"artifact_id":original,"include_content":true}).as_object(),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(wrong_scope.code, "database_forbidden");
+    let library = json_response(&read_foreign(&format!("{ARTIFACTS}?limit=1")), 200);
+    assert_eq!(library["data"]["artifacts"][0]["id"], replacement);
+}

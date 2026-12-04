@@ -166,20 +166,22 @@ impl ResidentChild {
         stderr_path: PathBuf,
     ) -> Self {
         let stderr_file = File::create(&stderr_path).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-engine"))
-            .args([
-                "serve",
-                "--storage-config",
-                storage_config.to_str().unwrap(),
-                "--data-root",
-                data_root.to_str().unwrap(),
-                "--control-file",
-                control_file.to_str().unwrap(),
-                "--provider-base-url",
-                provider_base_url,
-                "--worker-id",
-                worker_id,
-            ])
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tofu-engine"));
+        command.args([
+            "serve",
+            "--storage-config",
+            storage_config.to_str().unwrap(),
+            "--data-root",
+            data_root.to_str().unwrap(),
+            "--control-file",
+            control_file.to_str().unwrap(),
+            "--worker-id",
+            worker_id,
+        ]);
+        if !provider_base_url.is_empty() {
+            command.args(["--provider-base-url", provider_base_url]);
+        }
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr_file))
@@ -1786,6 +1788,73 @@ fn resident_serve_manager_supervision_state_file_lease_and_pipe_eof_drain() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn fixture_model_routing(provider_url: &str, secret_reference: &str) -> Value {
+    json!({
+        "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+        "revision": 1,
+        "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+        "models": [{
+            "creator_id": "openai",
+            "model_id": "gpt-4.1",
+            "display_name": "GPT-4.1",
+            "capabilities": ["text"],
+            "context_window": 128000,
+            "quality_rank": 90.0,
+        }],
+        "providers": [{"provider_id": "local_mock", "name": "Local Mock", "scope": "public"}],
+        "provider_accesses": [{
+            "provider_access_id": "acc-1",
+            "provider_id": "local_mock",
+            "enabled": true,
+            "quota_policy": {},
+        }],
+        "connections": [{
+            "connection_id": "conn-1",
+            "provider_access_id": "acc-1",
+            "base_url": provider_url,
+            "protocol": "openai",
+            "priority": 10,
+            "enabled": true,
+            "extra_headers": {"X-Conn-Tag": "conn-ok", "X-Precedence": "conn"},
+        }],
+        "credentials": [{
+            "credential_id": "cred-1",
+            "provider_access_id": "acc-1",
+            "kind": "api_key",
+            "enabled": true,
+            "secret_reference": secret_reference,
+            "authorization": {
+                "connection_ids": ["conn-1"],
+                "models": [{"creator_id": "openai", "model_id": "gpt-4.1"}],
+            },
+            "quota_policy": {},
+        }],
+        "offerings": [{
+            "offering_id": "off-1",
+            "provider_access_id": "acc-1",
+            "identity_state": "confirmed",
+            "model": {"creator_id": "openai", "model_id": "gpt-4.1"},
+            "capabilities": ["text"],
+            "context_window": 128000,
+            "enabled": true,
+            "stale": false,
+            "priority": 10,
+        }],
+        "deployments": [{
+            "deployment_id": "dep-1",
+            "offering_id": "off-1",
+            "connection_id": "conn-1",
+            "wire_model_id": "gpt-4.1-wire-routed",
+            "priority": 10,
+            "max_output_tokens": 4096,
+            "extra_headers": {"X-Dep-Tag": "dep-ok", "X-Precedence": "dep"},
+            "identity_confidence": "high",
+            "probe_status": "passed",
+        }],
+        "revocation_history": [],
+    })
+}
+
 #[test]
 fn resident_serve_storage_provider_routing_and_credential_redaction() {
     let root = unique_test_dir("storage-routing");
@@ -1880,70 +1949,7 @@ fn resident_serve_storage_provider_routing_and_credential_redaction() {
         )
         .unwrap();
 
-    let routing_doc = json!({
-        "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
-        "revision": 1,
-        "creators": [{"creator_id": "openai", "name": "OpenAI"}],
-        "models": [{
-            "creator_id": "openai",
-            "model_id": "gpt-4.1",
-            "display_name": "GPT-4.1",
-            "capabilities": ["text"],
-            "context_window": 128000,
-            "quality_rank": 90.0,
-        }],
-        "providers": [{"provider_id": "local_mock", "name": "Local Mock", "scope": "public"}],
-        "provider_accesses": [{
-            "provider_access_id": "acc-1",
-            "provider_id": "local_mock",
-            "enabled": true,
-            "quota_policy": {},
-        }],
-        "connections": [{
-            "connection_id": "conn-1",
-            "provider_access_id": "acc-1",
-            "base_url": provider.base_url(),
-            "protocol": "openai",
-            "priority": 10,
-            "enabled": true,
-            "extra_headers": {"X-Conn-Tag": "conn-ok", "X-Precedence": "conn"},
-        }],
-        "credentials": [{
-            "credential_id": "cred-1",
-            "provider_access_id": "acc-1",
-            "kind": "api_key",
-            "enabled": true,
-            "secret_reference": "sec-live-1",
-            "authorization": {
-                "connection_ids": ["conn-1"],
-                "models": [{"creator_id": "openai", "model_id": "gpt-4.1"}],
-            },
-            "quota_policy": {},
-        }],
-        "offerings": [{
-            "offering_id": "off-1",
-            "provider_access_id": "acc-1",
-            "identity_state": "confirmed",
-            "model": {"creator_id": "openai", "model_id": "gpt-4.1"},
-            "capabilities": ["text"],
-            "context_window": 128000,
-            "enabled": true,
-            "stale": false,
-            "priority": 10,
-        }],
-        "deployments": [{
-            "deployment_id": "dep-1",
-            "offering_id": "off-1",
-            "connection_id": "conn-1",
-            "wire_model_id": "gpt-4.1-wire-routed",
-            "priority": 10,
-            "max_output_tokens": 4096,
-            "extra_headers": {"X-Dep-Tag": "dep-ok", "X-Precedence": "dep"},
-            "identity_confidence": "high",
-            "probe_status": "passed",
-        }],
-        "revocation_history": [],
-    });
+    let routing_doc = fixture_model_routing(&provider.base_url(), "sec-live-1");
 
     client
         .command(
@@ -2803,7 +2809,7 @@ fn resident_serve_executes_only_one_fenced_project_consultation_request() {
     db.write_storage_config(&storage_cfg);
     let client = db.client();
 
-    let _ = exercise_fenced_project_consultation(&root, &storage_cfg, client.clone(), |binding| {
+    let _ = exercise_fenced_project_consultation(&root, &storage_cfg, client.clone(), None, |binding| {
         client.command("record.put", binding.as_object(), Some("project-binding"), None).unwrap();
     });
     db.shutdown();
@@ -2853,14 +2859,11 @@ fn resident_serve_executes_and_settles_one_sql_project_consultation_request() {
     let client = Arc::new(StorageV2Client::new(config).unwrap());
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     assert_eq!(client.health(None)["ownerScopedTurnEvents"], 1);
-    let execution = exercise_fenced_project_consultation(&root, &storage_cfg, client.clone(), |binding| {
-        let spec = &tofu_sql_authority::ops::registry()["record.put"];
-        sidecar.backend.command(
-            "record.put", &format!("{:x}", sha2::Sha256::digest(binding.to_string())), Some("project-binding"),
-            &|session| (spec.handler)(session, binding.as_object().unwrap()),
-            Instant::now() + WATCHDOG, spec.receipt_required, spec.transaction_timeout_s,
-        ).unwrap();
-    });
+    let execution = exercise_fenced_project_consultation(
+        &root, &storage_cfg, client.clone(), Some(&sidecar.backend), |binding| {
+            sqlite_fixture_command(&sidecar.backend, "record.put", "project-binding", binding);
+        },
+    );
     // A successfully completed tool-free run needs no recovery checkpoint.
     // Exercise the existing archive lifecycle independently for this owned Turn.
     let attempt = execution["attemptId"].as_str().unwrap();
@@ -2893,6 +2896,16 @@ fn resident_serve_executes_and_settles_one_sql_project_consultation_request() {
     other_config.owner_id = OWNER_ID + 1;
     let other = StorageV2Client::new(other_config).unwrap();
     other.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let route = other.query("model_routing.get", json!({}).as_object(), None, None).unwrap();
+    assert!(route.is_null());
+    let key = other.query("model_routing.secret.get", json!({
+        "secret_reference":"sec-sql-route",
+    }).as_object(), None, None).unwrap();
+    assert!(key.is_null());
+    let tenant = client.query("model_routing.get", json!({
+        "tenant_id":"other-tenant",
+    }).as_object(), None, None).unwrap_err();
+    assert_eq!(tenant.code, "database_forbidden");
     let read = other.query("compaction_archive.get", json!({
         "conversation_id":"consult","archive_id":archive_id,
     }).as_object(), None, None).unwrap_err();
@@ -2905,10 +2918,47 @@ fn resident_serve_executes_and_settles_one_sql_project_consultation_request() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn sqlite_fixture_command(
+    backend: &tofu_sql_authority::backend::Backend,
+    operation: &str,
+    command: &str,
+    payload: Value,
+) {
+    let spec = &tofu_sql_authority::ops::registry()[operation];
+    backend.command(
+        operation, &format!("{:x}", sha2::Sha256::digest(payload.to_string())), Some(command),
+        &|session| (spec.handler)(session, payload.as_object().unwrap()),
+        Instant::now() + WATCHDOG, spec.receipt_required, spec.transaction_timeout_s,
+    ).unwrap();
+}
+
+const SQL_MOCK_API_KEY: &str = "sql-mock-catalog-fixture-key-only";
+
+fn seed_sql_fixture_model_route(
+    backend: &tofu_sql_authority::backend::Backend,
+    data: &Path,
+    provider_url: &str,
+) {
+    fs::create_dir_all(data).unwrap();
+    let fernet_key = URL_SAFE.encode([0x44u8; 32]).into_bytes();
+    fs::write(data.join(".secret_encryption.key"), &fernet_key).unwrap();
+    let secret_reference = "sec-sql-route";
+    let envelope = json!({"format":"tofu.credential-secret/v1","api_key":SQL_MOCK_API_KEY}).to_string();
+    let secret = seal_secret(&envelope, OWNER_ID, secret_reference, &fernet_key, [0x12; 16], 1_700_000_000).unwrap();
+    sqlite_fixture_command(backend, "model_routing.secret.put", "test-sql-route-key", json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","secret_reference":secret_reference,"ciphertext":secret,"updated_at":10.0,
+    }));
+    sqlite_fixture_command(backend, "model_routing.commit", "test-sql-route", json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","expected_revision":0,
+        "document":fixture_model_routing(provider_url, secret_reference),"updated_at":11.0,
+    }));
+}
+
 fn exercise_fenced_project_consultation(
     root: &Path,
     storage_cfg: &Path,
     client: Arc<StorageV2Client>,
+    sql_backend: Option<&tofu_sql_authority::backend::Backend>,
     put_binding: impl FnOnce(Value),
 ) -> Value {
     let project = "/project";
@@ -2958,7 +3008,9 @@ fn exercise_fenced_project_consultation(
         }).as_object(), Some(&command), None).unwrap();
         let attempt = birth["projectExecution"]["attemptId"].as_str().unwrap().to_owned();
         let task = format!("conversation-attempt:{attempt}");
-        dispatch_attempt_worker(&client, OWNER_ID, &attempt, now_unix_ms(), &format!("enqueue:{id}")).unwrap();
+        if sql_backend.is_none() || id == "revoked" {
+            dispatch_attempt_worker(&client, OWNER_ID, &attempt, now_unix_ms(), &format!("enqueue:{id}")).unwrap();
+        }
         staged.insert(id, task);
     }
     let revoked = read_assignment(&client, "revoked");
@@ -2971,8 +3023,13 @@ fn exercise_fenced_project_consultation(
     let calls = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&calls);
     let authority = Arc::clone(&client);
+    let stored_provider_route = sql_backend.is_some();
     let provider = MockHttpServer::start(move |mut socket| {
-        let request = read_http_post_json(&mut socket);
+        let (headers, request) = read_http_post_with_headers(&mut socket);
+        if stored_provider_route {
+            assert_eq!(request["model"], "gpt-4.1-wire-routed");
+            assert!(headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == &format!("Bearer {SQL_MOCK_API_KEY}")));
+        }
         let id = request["messages"][0]["content"].as_str().unwrap();
         seen.lock().unwrap().push(id.to_owned());
         assert_eq!(request["messages"].as_array().unwrap().len(), 1);
@@ -2991,10 +3048,31 @@ fn exercise_fenced_project_consultation(
         sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
     });
+    let provider_base_url = provider.base_url();
+    let provider_override = if let Some(backend) = sql_backend {
+        seed_sql_fixture_model_route(backend, &root.join("data"), &provider_base_url);
+        ""
+    } else {
+        &provider_base_url
+    };
     let child = ResidentChild::spawn(
-        &storage_cfg, &root.join("data"), &root.join("control.json"), &provider.base_url(),
+        storage_cfg, &root.join("data"), &root.join("control.json"), provider_override,
         "worker-bounded-project", root.join("engine.stderr"),
     );
+    // The live SQL worker starts idle for supported grants. Queue them through
+    // the scoped production operation after it has reported readiness.
+    if sql_backend.is_some() {
+        for id in ["consult", "rejected"] {
+            let task = &staged[id];
+            let attempt = task.strip_prefix("conversation-attempt:").unwrap();
+            let admitted = client.command("turn.attempt.dispatch_worker", json!({
+                "attempt_id":attempt,"project_assignment":id,
+                "principal":{"kind":"user","subject_id":OWNER_ID.to_string(),
+                    "owner_user_id":OWNER_ID,"tenant_id":null,"scopes":[]},
+            }).as_object(), Some(&format!("enqueue:{id}")), None).unwrap();
+            assert_eq!(admitted["attempt"]["taskId"], task.as_str());
+        }
+    }
     for (id, expected) in [("consult","succeeded"),("rejected","failed"),("revoked","cancelled")] {
         let job = wait_until(id, || {
             let job = read_worker_job(&client, &staged[id]);

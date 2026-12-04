@@ -173,6 +173,8 @@ fn supported_kind(
         | "conversation.list"
         | "compaction_archive.get"
         | "compaction_archive.list"
+        | "model_routing.get"
+        | "model_routing.secret.get"
         | "turn.get"
         | "turn.attempt.get"
         | "worker_job.get"
@@ -281,6 +283,13 @@ impl SessionTransport for SqlSession {
                 "SQL Sidecar request escaped the configured owner",
             ));
         }
+        let model_routing = matches!(operation, "model_routing.get" | "model_routing.secret.get");
+        if model_routing && payload.get("tenant_id").is_some_and(|tenant| tenant != "") {
+            return Ok(refusal(
+                "database_forbidden",
+                "SQL Sidecar model routing escaped the owner-only session",
+            ));
+        }
         let mut body = payload.clone();
         if matches!(operation, "turn.event.record" | "turn.event.record_batch") {
             body.insert("_nativeOwnerScope".into(), Value::Bool(true));
@@ -289,7 +298,7 @@ impl SessionTransport for SqlSession {
             // A lost response must replay this claim, never consume another job.
             body.insert("retain_claim".into(), Value::Bool(true));
         }
-        if matches!(operation, "credential.exists" | "credential.touch") {
+        if model_routing || matches!(operation, "credential.exists" | "credential.touch") {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
         if !matches!(

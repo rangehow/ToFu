@@ -2078,7 +2078,12 @@ send attempt.
 A bot platform account (C12) holds `appId`, its credential's vault entry name,
 the bound `identity`, the command chat, a pending `pairing` code, and for 微信
 the pending `login` (QR code), the long-poll `cursor` and an `apiBaseUrl`
-only when 微信 named another trusted host. A bot thread record keeps its
+only when 微信 named another trusted host. The Rust Settings route can
+disable a retained QQ, 企业微信 or 微信 account and cancel pending pairing
+or QR login using the shared account transition. These controls acknowledge
+an accepted storage version and leave existing credentials untouched.
+Starting or reconnecting an account requires the resident platform runtime.
+A bot thread record keeps its
 latest reply context (`botReply`: QQ message ID, time and replies used;
 微信 context token). Each bot platform adds one alias record per received
 message, `msgid/<channel>/<digest>`. It holds the message's external ID, for

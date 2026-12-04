@@ -6,7 +6,7 @@
 //! `core/events.rs`, recent projects and relink in `core/project.rs`.
 
 pub(crate) mod codecs;
-mod events;
+pub(crate) mod events;
 mod invocations;
 mod project;
 mod py;

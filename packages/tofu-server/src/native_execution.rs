@@ -593,7 +593,16 @@ impl TaskExecutionPort for NativeExecution {
         ) else {
             return false;
         };
-        if client.owner_id() != owner || client.backend() != tofu_storage_client::StorageBackend::TofuDb {
+        if client.owner_id() != owner {
+            return false;
+        }
+        use tofu_storage_client::StorageBackend;
+        let authority_supports_roles = match client.backend() {
+            StorageBackend::TofuDb => true,
+            StorageBackend::Sqlite => client.health(None)["ownerScopedOrchestrationRoleExecution"] == 1,
+            StorageBackend::Postgres => false,
+        };
+        if !authority_supports_roles {
             return false;
         }
         let Ok(endpoint) = ControlEndpoint::from_current_service_state(path) else {

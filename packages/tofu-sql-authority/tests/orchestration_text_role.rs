@@ -84,7 +84,7 @@ fn role_admission_rolls_back_with_final_enqueue_and_replays_after_reopen() {
     execute("CREATE TRIGGER fail_role_enqueue BEFORE INSERT ON storage_worker_jobs WHEN NEW.task_kind='orchestration-text-role' BEGIN SELECT RAISE(ABORT, 'injected role enqueue failure'); END");
     assert!(create(&backend).is_err());
     assert_eq!(counts(&backend), json!([0, 0, 0, 0]));
-    assert_eq!(query(&backend, "event.list", json!({"task_id":task,"after_sequence":0,"limit":5})), json!([]));
+    assert_eq!(query(&backend, "event.list", json!({"task_id":task,"user_id":11,"after_sequence":0,"limit":5})), json!([]));
     execute("DROP TRIGGER fail_role_enqueue");
     let mut invalid = payload.clone();
     invalid["native_text_role"]["definition"]["nodes"][1]["params"]["tools"] = json!(["write_file"]);
@@ -118,7 +118,7 @@ fn role_admission_rolls_back_with_final_enqueue_and_replays_after_reopen() {
     );
     let doc = query(&backend, "orchestration.run.get", json!({"run_id":run_id,"user_id":11}));
     assert_eq!(doc["status"], "pending");
-    let replay = query(&backend, "event.list", json!({"task_id":task,"after_sequence":0,"limit":5}));
+    let replay = query(&backend, "event.list", json!({"task_id":task,"user_id":11,"after_sequence":0,"limit":5}));
     assert_eq!(replay.as_array().unwrap().len(), 1);
     assert_eq!(replay[0]["event"]["type"], "start");
     let checkpoint =
@@ -191,7 +191,7 @@ fn role_admission_rolls_back_with_final_enqueue_and_replays_after_reopen() {
     let active = json!({"worker_id":"replacement-role-worker","fencing_token":replacement["fencingToken"]});
     assert!(entry(&backend, "old-lease-after-reopen", &stale).is_err());
     assert_eq!(entry(&backend, "replacement-role-entry", &active).unwrap()["entered"], false);
-    let record = query(&backend, "record.get", json!({"namespace":"task_results","key":task}));
+    let record = query(&backend, "record.get", json!({"namespace":"task_results","key":task,"user_id":11}));
     let mut terminal = record["value"].clone();
     terminal["status"] = json!("error");
     terminal["content"] = json!("");

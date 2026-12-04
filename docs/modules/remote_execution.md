@@ -416,6 +416,14 @@ state remains owned until settlement; only terminal status uses the TTL cache. C
 event-driven; fresh quota headers trigger a TTL-throttled (1 h) re-sync only when
 the upstream model set changed.
 
+The native subscription-adapter status route reads through the current v3
+connection after checking the caller's tenant, active node credential and Home
+egress ceiling. The running node reads its local CLIProxyAPI account inventory
+and returns the public account projection. Home reports registration readiness
+from its scoped model-routing catalog and the connection for that exact node.
+The read leaves the catalog unchanged. Native automatic provider registration
+and provisioning task status still require a provisioning owner.
+
 ## Nodes and pairing
 
 Problem: the desktop product shipped two artifacts. The full app bundled a
@@ -836,6 +844,9 @@ Decision:
   transaction. Older authorities reject the new command rather than fall back
   to unchecked writes. A second owner read outside the write or a process-local
   mutex cannot order independent clients against the durable commit.
+- Renaming a pending or active node uses its current registry version and
+  preserves the policy revision. SQLite verifies that the proposed registry
+  record changes only the name before applying the witnessed commit.
 - Permissions (`lib/desktop/device_policy.py`): one owner-scoped record in
   portable record CAS (`desktop.device_policy.v1`) holds per-node ceilings and
   per-kind defaults; its version is the `rev`. A node without a stored ceiling

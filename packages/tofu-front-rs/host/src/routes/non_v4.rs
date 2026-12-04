@@ -439,6 +439,7 @@ async fn owned_inline_artifact(
     artifact_id: &str,
     expected_origin: Option<&str>,
     include_content: bool,
+    allow_published_text: bool,
 ) -> Result<Map<String, Value>, Response<BoxBody>> {
     let missing = || plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
     if artifact_id.is_empty() {
@@ -460,13 +461,14 @@ async fn owned_inline_artifact(
             ))
         }
     };
-    if matches!(
-        row.get("source").and_then(Value::as_str),
-        Some("response_file" | "response_asset")
-    ) || !matches!(
-        row.get("format").and_then(Value::as_str),
-        Some("markdown" | "html" | "svg")
-    ) {
+    let recognized = match row["source"].as_str() {
+        Some("response_file") => {
+            allow_published_text && published_text_info(&row, owner_id).is_some()
+        }
+        Some("response_asset") => false,
+        _ => matches!(row["format"].as_str(), Some("markdown" | "html" | "svg")),
+    };
+    if !recognized {
         return Err(missing());
     }
     let Some(conversation_id) = row
@@ -523,11 +525,23 @@ async fn handle_inline_artifact(
             );
         }
     }
-    let mut row =
-        match owned_inline_artifact(routes, method, owner_id, artifact_id, None, true).await {
-            Ok(row) => row,
-            Err(response) => return response,
-        };
+    let mut row = match owned_inline_artifact(
+        routes,
+        method,
+        owner_id,
+        artifact_id,
+        None,
+        true,
+        matches!(action, "download" | "raw"),
+    )
+    .await
+    {
+        Ok(row) => row,
+        Err(response) => return response,
+    };
+    if row["source"] == "response_file" {
+        return published_text_artifact(method, owner_id, row, action == "download");
+    }
     let format = row["format"].clone();
     let Some(Value::String(mut content)) = row.remove("content") else {
         return plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
@@ -643,6 +657,65 @@ async fn inline_artifact_pdf(
     response
 }
 
+fn published_text_info(row: &Map<String, Value>, owner_id: i64) -> Option<Value> {
+    let info = &row.get("meta")?["responseFile"];
+    if info["ownerUserId"] != owner_id
+        || row.get("format")?.as_str() != Some("markdown")
+        || info["kind"] != "document"
+        || !matches!(info["mime"].as_str(), Some("text/plain" | "text/markdown"))
+    {
+        return None;
+    }
+    tofu_core_utils::artifacts::dispatch(
+        &mut tofu_core_utils::rpc::RpcState,
+        "art_public_file_info",
+        &json!({"info":info}),
+    )
+    .ok()
+}
+
+fn published_text_artifact(
+    method: &Method,
+    owner_id: i64,
+    mut row: Map<String, Value>,
+    download: bool,
+) -> Response<BoxBody> {
+    let missing = || plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
+    row.insert("expected_user_id".into(), json!(owner_id));
+    let mut snapshot = Value::Object(row);
+    let Ok(decoded) = tofu_core_utils::artifacts::dispatch(
+        &mut tofu_core_utils::rpc::RpcState,
+        "art_decode_file_row",
+        &snapshot,
+    ) else {
+        return missing();
+    };
+    let Value::String(content) = snapshot["content"].take() else {
+        return missing();
+    };
+    if download {
+        let Ok(metadata) = tofu_core_utils::artifacts::dispatch(
+            &mut tofu_core_utils::rpc::RpcState,
+            "art_download_metadata",
+            &json!({"source":"response_file","info":decoded["info"]}),
+        ) else {
+            return missing();
+        };
+        return artifact_download_response(method, &metadata, content);
+    }
+    let mut response = text_body_response(
+        method,
+        StatusCode::OK,
+        "text/plain; charset=utf-8",
+        "private, no-store",
+        content.into_bytes(),
+    );
+    response
+        .headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+}
+
 fn inline_artifact_download(
     method: &Method,
     artifact_id: &str,
@@ -650,13 +723,6 @@ fn inline_artifact_download(
     content: String,
     interactive: bool,
 ) -> Response<BoxBody> {
-    let metadata_unavailable = || {
-        plain_json_error(
-            method,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Artifact download failed",
-        )
-    };
     let Ok(metadata) = tofu_core_utils::artifacts::dispatch(
         &mut tofu_core_utils::rpc::RpcState,
         "art_download_metadata",
@@ -667,7 +733,25 @@ fn inline_artifact_download(
             "interactive": interactive,
         }),
     ) else {
-        return metadata_unavailable();
+        return plain_json_error(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Artifact download failed",
+        );
+    };
+    artifact_download_response(method, &metadata, content)
+}
+fn artifact_download_response(
+    method: &Method,
+    metadata: &Value,
+    content: String,
+) -> Response<BoxBody> {
+    let metadata_unavailable = || {
+        plain_json_error(
+            method,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Artifact download failed",
+        )
     };
     let Some(filename) = metadata["filename"].as_str() else {
         return metadata_unavailable();
@@ -734,12 +818,16 @@ async fn handle_response_artifact(
         artifact_id,
         Some(&origin),
         download,
+        true,
     )
     .await
     {
         Ok(row) => row,
         Err(response) => return response,
     };
+    if download && row["source"] == "response_file" {
+        return published_text_artifact(method, owner_id, row, true);
+    }
     if download {
         let Some(Value::String(content)) = row.remove("content") else {
             return missing();

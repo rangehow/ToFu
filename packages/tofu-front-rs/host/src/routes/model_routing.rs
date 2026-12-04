@@ -152,7 +152,7 @@ fn model_routing_unavailable_response(
     response
 }
 
-fn validate_stored_document(row: &Value) -> Option<(i64, &Map<String, Value>)> {
+pub(super) fn validate_stored_document(row: &Value) -> Option<(i64, &Map<String, Value>)> {
     let obj = row.as_object()?;
     let revision = obj.get("revision").and_then(Value::as_i64)?;
     let doc = obj.get("document").and_then(Value::as_object)?;

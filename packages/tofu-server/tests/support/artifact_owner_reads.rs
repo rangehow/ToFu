@@ -50,6 +50,7 @@ fn verify_artifacts_through_sqlite(browser: Option<&Path>) {
     sidecar.execute_fixture_sql(
         "UPDATE chat_artifacts SET meta='{}' WHERE id IN ('owner-artifact','foreign-artifact','unproven-artifact')",
     );
+    persist_response_text_fixture(&owner_storage);
     verify_reads(root, owner, foreign, browser);
     verify_response_snapshot(&owner_storage, &foreign_storage);
     // The historical producer supplied a task ID but left msg_id empty. Its
@@ -115,6 +116,7 @@ fn verify_artifacts_through_tofu_db(browser: Option<&Path>) {
             .unwrap();
         assert_eq!(result["artifact"]["id"], id);
     }
+    persist_response_text_fixture(&owner_storage);
     verify_reads(root, owner, foreign, browser);
     verify_response_snapshot(&owner_storage, &foreign_storage);
 }
@@ -168,6 +170,65 @@ fn verify_response_snapshot(owner: &StorageV2Client, foreign: &StorageV2Client) 
     assert_eq!(stored["content"], content);
     assert_eq!(stored["meta"], meta);
     assert_eq!(response_snapshot(foreign), Value::Null);
+}
+
+const RESPONSE_TEXT: &str = "发布产物原文\nplain text from the persisted snapshot\n";
+
+fn persist_response_text_fixture(storage: &StorageV2Client) {
+    use sha2::{Digest, Sha256};
+    for (id, origin, filename, mime, data, receipt_owner) in [
+        (
+            "issued-text-file",
+            "owner-unrelated-conversation",
+            "retained.txt",
+            "text/plain",
+            RESPONSE_TEXT,
+            1,
+        ),
+        (
+            "issued-markdown-file",
+            "owner-unrelated-conversation",
+            "retained.md",
+            "text/markdown",
+            "# Retained Markdown\n",
+            1,
+        ),
+        (
+            "corrupt-text-file",
+            "owner-conversation",
+            "retained.txt",
+            "text/plain",
+            RESPONSE_TEXT,
+            1,
+        ),
+        (
+            "foreign-receipt-text",
+            "owner-unrelated-conversation",
+            "retained.txt",
+            "text/plain",
+            "different immutable bytes",
+            2,
+        ),
+    ] {
+        let sha256 = if id == "corrupt-text-file" {
+            "c".repeat(64)
+        } else {
+            format!("{:x}", Sha256::digest(data.as_bytes()))
+        };
+        let request = json!({
+            "user_id":1,"artifact_id":id,"conv_id":origin,"task_id":"file-publication",
+            "source":"response_file","format":"markdown","title":"Published response file",
+            "content":data,"created_at":25,
+            "meta":{"responseFile":{
+                "version":1,"kind":"document","filename":filename,"mime":mime,
+                "sizeBytes":data.len(),"sha256":sha256,"scriptRisk":false,"ownerUserId":receipt_owner,
+            }},
+        });
+        let response = storage
+            .command("artifact.create", request.as_object(), Some(id), None)
+            .unwrap();
+        assert_eq!(response["artifact"]["id"], id);
+    }
 }
 
 fn fixture_storage(root: &Path, owner: u64, connection: &Value) -> StorageV2Client {
@@ -302,6 +363,61 @@ fn verify_reads(root: PathBuf, owner: Value, foreign: Value, browser: Option<&Pa
                 .env("TOFU_AUTH_MODE", "multi-user");
         },
     );
+    let private_files = json_response(
+        &get(
+            server.address,
+            "/api/v4/artifacts?conv=owner-unrelated-conversation",
+        ),
+        200,
+    );
+    assert_eq!(private_files["data"]["count"], 0);
+    assert_eq!(private_files["data"]["artifacts"], json!([]));
+    let published = "/api/artifacts/issued-text-file";
+    let origin = "/api/response-assets/artifacts/issued-text-file?conversationId=owner-unrelated-conversation";
+    assert_eq!(
+        json_response(&get(server.address, origin), 200),
+        json!({"artifactId":"issued-text-file"})
+    );
+    for path in [
+        format!("{published}/download"),
+        format!("{origin}&download=1"),
+    ] {
+        let response = get(server.address, &path);
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{response}");
+        assert!(headers.contains("content-type: text/plain"));
+        assert!(headers.contains("content-disposition: attachment; filename=\"retained.txt\""));
+        assert!(headers.contains("cache-control: private, no-store"));
+        assert!(headers.contains("x-content-type-options: nosniff"));
+        assert_eq!(body, RESPONSE_TEXT);
+        let head = request_with_token(server.address, "HEAD", &path, None);
+        let (headers, body) = head.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{head}");
+        assert!(headers.contains(&format!("content-length: {}", RESPONSE_TEXT.len())));
+        assert!(body.is_empty());
+        json_response(
+            &request_with_token(other.address, "GET", &path, Some(OTHER_KEY)),
+            404,
+        );
+    }
+    let markdown = get(
+        server.address,
+        "/api/artifacts/issued-markdown-file/download",
+    );
+    let (headers, body) = markdown.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 "), "{markdown}");
+    assert!(headers.contains("content-type: text/markdown"));
+    assert_eq!(body, "# Retained Markdown\n");
+    let raw = get(server.address, &format!("{published}/raw"));
+    assert_eq!(raw.split_once("\r\n\r\n").unwrap().1, RESPONSE_TEXT);
+    for path in [
+        "/api/artifacts/corrupt-text-file/download",
+        "/api/artifacts/corrupt-text-file/raw",
+        "/api/artifacts/foreign-receipt-text/download",
+        "/api/response-assets/artifacts/issued-text-file?conversationId=owner-conversation&download=1",
+    ] {
+        json_response(&get(server.address, path), 404);
+    }
     for (address, token, conversation, artifact, foreign_conversation, foreign_artifact) in [
         (
             server.address,

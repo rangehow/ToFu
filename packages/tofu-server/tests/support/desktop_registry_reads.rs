@@ -1,4 +1,4 @@
-//! SQLite device reads through the composed server and owner-scoped SQL client.
+//! Desktop registry HTTP and storage coverage through the composed server.
 
 use super::knowledge_batch_upload::json_response;
 use super::*;
@@ -271,6 +271,126 @@ fn desktop_token_revoke_disconnects_a_paired_sqlite_node() {
             )
         },
     );
+}
+
+#[test]
+fn desktop_patch_persists_a_paired_sqlite_node_name() {
+    let root = scratch("desktop-rename-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let server = start_server_at_connection(
+        root.clone(),
+        json!({
+            "host":"127.0.0.1", "port":sidecar.authority.port, "token":TOKEN,
+            "backend":"sqlite", "protocol":"storage.v1", "ownerId":1,
+        }),
+        |_, _| {},
+    );
+    let node = "rename-fixture";
+    let code = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/desktop/pair-code",
+            None,
+            "{}",
+        ),
+        201,
+    );
+    let paired = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            "/api/desktop/pair",
+            None,
+            &json!({"code":code["data"]["code"], "node_id":node, "name":"Before"}).to_string(),
+        ),
+        201,
+    );
+    let read = || {
+        sidecar.query_fixture(
+            "record.get",
+            json!({
+                "namespace":"desktop.node.v1", "key":format!("1:{node}"),
+            }),
+        )
+    };
+    let read_policy = || {
+        sidecar.query_fixture(
+            "record.get",
+            json!({
+                "namespace":"desktop.device_policy.v1", "key":"1",
+            }),
+        )
+    };
+    for (name, state) in [("Pending name", "pending"), ("Confirmed name", "active")] {
+        if state == "active" {
+            json_response(
+                &request_with_body(
+                    server.address,
+                    "POST",
+                    &format!("/api/v4/desktop/nodes/{node}/confirm"),
+                    None,
+                    "{}",
+                ),
+                200,
+            );
+        }
+        let before = read();
+        let policy = read_policy();
+        assert_eq!(
+            json_response(
+                &request_with_body(
+                    server.address,
+                    "PATCH",
+                    &format!("/api/v4/desktop/nodes/{node}"),
+                    None,
+                    &json!({"name":format!(" {name} ")}).to_string(),
+                ),
+                200
+            )["data"],
+            json!({"node_id":node, "state":state})
+        );
+        let after = read();
+        let mut expected = before["value"].clone();
+        expected["name"] = json!(name);
+        assert_eq!(after["value"], expected);
+        assert_eq!(
+            after["version"].as_u64(),
+            before["version"].as_u64().map(|v| v + 1)
+        );
+        assert_eq!(read_policy(), policy);
+    }
+    let before = read();
+    let policy = read_policy();
+    let client =
+        StorageV2Client::new(read_connection_file(&root.join("storage-connection.json")).unwrap())
+            .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let mut forged = before["value"].clone();
+    forged["name"] = json!("Forged");
+    forged["kind"] = json!("server");
+    let request = json!({
+        "namespace":"desktop.device_policy.v1", "key":"1", "owner":1,
+        "check_only":true, "expected_version":policy["version"], "value":policy["value"],
+        "nodes":[{"id":node, "active":true, "credential":paired["data"]["id"],
+            "version":before["version"], "next":forged}],
+    });
+    assert_eq!(
+        client
+            .command(
+                "record.device_policy_commit",
+                request.as_object(),
+                Some("forged-rename"),
+                None
+            )
+            .unwrap_err()
+            .code,
+        "database_conflict",
+    );
+    assert_eq!(read(), before);
+    assert_eq!(read_policy(), policy);
+    let token = paired["data"]["token"].as_str().unwrap();
+    json_response(&desktop_poll(server.address, token, node), 200);
 }
 
 fn verify_paired_revocation(

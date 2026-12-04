@@ -627,10 +627,8 @@ mod tests {
     }
 
     #[test]
-    fn stale_dependency_evidence_defers_and_recorded_execution_does_not_rebirth() {
+    fn dependency_readiness_only_defers_unborn_assignments_but_withdrawal_applies_to_both() {
         let mut fixture = Fixture::new();
-        fixture.assignment["execution"] =
-            json!({"turnId":"settled-turn","attemptId":"old-attempt"});
         let exact = json!({"assignmentId":"prerequisite","grantRevision":1,"resultRevision":3});
         fixture.assignment["request"]["dependencies"] = json!([exact]);
         let stale = [
@@ -642,11 +640,18 @@ mod tests {
             plan_assignment_retry(owner(), PROJECT, &target),
             Ok(RetryPlan::Deferred)
         );
-        let ready = [json!({"reference":exact,"status":"ready"})];
-        target.evidence.dependencies = &ready;
+        fixture.assignment["execution"] = json!({"turnId":"settled-turn","attemptId":"old-attempt"});
+        let mut target = fixture.candidate();
+        target.evidence.dependencies = &stale;
         assert_eq!(
             plan_assignment_retry(owner(), PROJECT, &target),
             Ok(RetryPlan::Existing(fixture.assignment["execution"].clone()))
+        );
+        let withdrawn = [json!({"reference":exact,"status":"invalid","reason":"stopped"})];
+        target.evidence.dependencies = &withdrawn;
+        assert_eq!(
+            plan_assignment_retry(owner(), PROJECT, &target),
+            Err(RetryRefusal::Stopped)
         );
         fixture.assignment["grant"]["revoked"] = json!(true);
         assert_eq!(

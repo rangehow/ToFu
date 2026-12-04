@@ -6222,6 +6222,7 @@ fn compile_knowledge(
         }
         "knowledge.document.delete" => crate::knowledge::KnowledgeRequest::DocumentDelete {
             document_id: document_id()?,
+            now_unix_ms,
             expected_scope: match payload.get("expected_scope") {
                 None => None,
                 Some(Value::String(scope)) => Some(scope.clone()),

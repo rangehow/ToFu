@@ -15,7 +15,7 @@ use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Row, Session};
 
-const HEADER_PAGE_ROWS: i64 = 1000;
+use super::HEADER_PAGE_ROWS;
 const HEADER_COLUMNS: &str =
     "turn_id,parent_turn_id,status,current_attempt_id,projection_revision,model_context_display_offset,ordinal";
 const CURSOR_OUTSIDE: &str = "context page cursor is outside the selected suffix";

@@ -1128,13 +1128,14 @@ grounded spans with the existing Paper planner. The selected authority checks
 the frozen source list, budget binding, current worker claim and empty physical
 journal when it records the model intent. The worker sends one metered Chat
 Completions request for that intent. The raw response, admitted summary and
-provider token receipt commit together. A repeated resume returns the retained
-map or holds an unconfirmed intent without replay. When that metered map covers
+provider token receipt commit together. A repeated resume holds an unconfirmed
+intent without replay. When the retained metered map covers
 every frozen source and already fits the hierarchy, another resume may enqueue
 a single synthesis call. The same authority matches the two map journal rows,
 reserves against the original budget after the settled map charge, and commits
-the synthesis response with its own physical usage receipt. In the local
-fixture the map reports 178 tokens and synthesis reports 94. A synthesis with
+the synthesis response with its own physical usage receipt. This adds one
+retained response and two physical journal rows per run. In the local fixture
+the map reports 178 tokens and synthesis reports 94. A synthesis with
 unconfirmed usage retains its intent and cannot be replayed. The candidate
 survey and gap map retain original paper IDs, method rows and counterevidence.
 Survey remains open for evidence verification. Multi-batch maps and inputs

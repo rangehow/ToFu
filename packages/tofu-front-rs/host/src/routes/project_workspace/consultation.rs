@@ -1,7 +1,7 @@
 //! Public dispatch for existing, finite tool-free project consultation grants.
 
 mod history;
-pub(in crate::routes) use history::read_assignment_history;
+pub(in crate::routes) use history::{read_assignment_history, read_batch_receipt};
 
 use super::*;
 use crate::routes::{now_millis, RouteStorageError};

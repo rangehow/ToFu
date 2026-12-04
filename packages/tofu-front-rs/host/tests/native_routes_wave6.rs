@@ -1232,9 +1232,12 @@ async fn standalone_push_authenticates_subscribes_and_delivers_native_events() {
     }
     async fn read_frame(socket: &mut TcpStream) -> (u8, Vec<u8>) {
         let kind = socket.read_u8().await.unwrap();
-        let length = socket.read_u8().await.unwrap();
-        assert!(length < 126, "short unmasked server frame");
-        let mut data = vec![0; length.into()];
+        let length = match socket.read_u8().await.unwrap() {
+            126 => usize::from(socket.read_u16().await.unwrap()),
+            length if length < 126 => usize::from(length),
+            length => panic!("expected an unmasked short or extended frame, got {length}"),
+        };
+        let mut data = vec![0; length];
         socket.read_exact(&mut data).await.unwrap();
         (kind, data)
     }
@@ -1301,6 +1304,37 @@ async fn standalone_push_authenticates_subscribes_and_delivers_native_events() {
         let rpc_response: Value = serde_json::from_slice(&rpc_response).unwrap();
         assert_eq!(rpc_response["error"]["code"], -32601);
         assert_eq!(rpc_response["id"], 1);
+        send_frame(
+            &mut socket,
+            r#"{"jsonrpc":"2.0","id":"browse","method":"project.browse","params":{"path":"/","showHidden":true}}"#,
+        )
+        .await;
+        let (_, rpc_response) = read_frame(&mut socket).await;
+        let rpc_response: Value = serde_json::from_slice(&rpc_response).unwrap();
+        let http_response = send_body(
+            addr,
+            "POST",
+            "/api/v4/project/browse",
+            &[
+                ("Authorization", "Bearer tofu_admin_1"),
+                ("Content-Type", "application/json"),
+            ],
+            br#"{"path":"/","showHidden":true}"#,
+        )
+        .await;
+        assert_eq!(http_response.status, 200);
+        let mut expected = http_response.json()["data"].clone();
+        expected["ok"] = json!(true);
+        assert_eq!(rpc_response["id"], "browse");
+        assert_eq!(rpc_response["result"], expected);
+        send_frame(
+            &mut socket,
+            r#"{"jsonrpc":"2.0","id":"invalid","method":"project.browse","params":{"path":3}}"#,
+        )
+        .await;
+        let (_, rpc_response) = read_frame(&mut socket).await;
+        let rpc_response: Value = serde_json::from_slice(&rpc_response).unwrap();
+        assert_eq!(rpc_response["error"]["code"], -32602);
         shutdown.send(()).unwrap();
         assert_eq!(read_frame(&mut socket).await, (0x88, 1001u16.to_be_bytes().to_vec()));
         serving.await.unwrap().unwrap();

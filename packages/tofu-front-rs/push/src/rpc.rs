@@ -85,26 +85,3 @@ impl RpcLane for BridgeRpcLane {
         // The bridge `close` op already ends the Python session of the socket.
     }
 }
-
-/// Reject RPC requests until a native session is composed. Notifications
-/// have no response, as required by JSON-RPC.
-pub(crate) struct UnavailableRpcLane;
-
-impl RpcLane for UnavailableRpcLane {
-    fn receive(&self, socket: &SocketHandle, frame: &Value) -> bool {
-        if frame.get("jsonrpc").is_none() {
-            return false;
-        }
-        if let Some(id) = frame.get("id") {
-            socket.enqueue_rpc(Arc::from(
-                json!({"jsonrpc":"2.0", "id":id, "error":{
-                    "code":-32601, "message":"Method not found"
-                }})
-                .to_string(),
-            ));
-        }
-        true
-    }
-
-    fn close(&self, _socket: &SocketHandle) {}
-}

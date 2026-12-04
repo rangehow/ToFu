@@ -21,6 +21,7 @@ pub mod auth;
 pub mod auth_mode;
 pub mod authz;
 pub mod conversation_sse;
+mod control_rpc;
 pub mod credential;
 pub mod proxy_identity;
 pub mod routes;
@@ -335,7 +336,10 @@ impl FrontHost {
                         });
                     let request_id = resolve_request_id(request.headers(), request.uri().query());
                     return push
-                        .handle_native(request, owner_id, request_id, abort)
+                        .handle_native(
+                            request, owner_id, request_id, abort,
+                            Arc::new(control_rpc::ControlRpc::default()),
+                        )
                         .map(|body| body.map_err(BoxError::from).boxed());
                 }
                 StatusCode::UNAUTHORIZED

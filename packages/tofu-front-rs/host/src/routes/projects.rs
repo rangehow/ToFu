@@ -3623,33 +3623,46 @@ async fn handle_browse(
         Ok(m) => m,
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
     };
-    let req_path: Option<String> = match parsed.get("path") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
-            if s.chars().count() > BROWSE_PATH_MAX_CHARS || s.contains('\0') {
-                return v4_bad_request(
-                    method,
-                    "path exceeds the project browse limit",
-                    path,
-                    request_id,
-                );
-            }
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_owned())
-            }
-        }
-        _ => return v4_bad_request(method, "path must be a string", path, request_id),
+    let (path_arg, show_hidden) = match parse_browse_request(&parsed) {
+        Ok(params) => params,
+        Err(detail) => return v4_bad_request(method, detail, path, request_id),
     };
-    let show_hidden = match parsed.get("showHidden") {
-        None => false,
-        Some(Value::Bool(b)) => *b,
-        _ => return v4_bad_request(method, "showHidden must be a boolean", path, request_id),
-    };
+    match browse_directory(path_arg, show_hidden).await {
+        Ok(value) => v4_json_response(method, StatusCode::OK, &value, request_id),
+        Err(detail) => v4_bad_request(method, &detail, path, request_id),
+    }
+}
 
-    let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+pub(crate) fn parse_browse_request(
+    params: &Map<String, Value>,
+) -> Result<(Option<String>, bool), &'static str> {
+    if params.keys().any(|key| !matches!(key.as_str(), "path" | "showHidden")) {
+        return Err("Unknown project browse parameter");
+    }
+    let path = match params.get("path") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(path)) => {
+            if path.chars().count() > BROWSE_PATH_MAX_CHARS || path.contains('\0') {
+                return Err("path exceeds the project browse limit");
+            }
+            let path = path.trim();
+            (!path.is_empty()).then(|| path.to_owned())
+        }
+        _ => return Err("path must be a string"),
+    };
+    let show_hidden = match params.get("showHidden") {
+        None => false,
+        Some(Value::Bool(show_hidden)) => *show_hidden,
+        _ => return Err("showHidden must be a boolean"),
+    };
+    Ok((path, show_hidden))
+}
+
+pub(crate) async fn browse_directory(
+    req_path: Option<String>,
+    show_hidden: bool,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let raw_target = match req_path.as_deref() {
             None | Some("~") => std::env::var("HOME").unwrap_or_else(|_| "/".to_owned()),
             Some(s) => s.to_owned(),
@@ -3733,12 +3746,7 @@ async fn handle_browse(
         }))
     })
     .await
-    .unwrap_or_else(|_| Err("Unable to browse directory".to_owned()));
-
-    match result {
-        Ok(val) => v4_json_response(method, StatusCode::OK, &val, request_id),
-        Err(msg) => v4_bad_request(method, &msg, path, request_id),
-    }
+    .unwrap_or_else(|_| Err("Unable to browse directory".to_owned()))
 }
 
 // ── Wave 5.2: POST /api/v4/project/mkdir ─────────────────────────────

@@ -31,8 +31,8 @@ use tofu_core_rs::engine::provider_routing::{seal_secret, MODEL_ROUTING_CONTRACT
 use tofu_core_rs::engine::resident::{CommandControlClient, ControlEndpoint, FORMAT};
 use tofu_core_rs::engine::serve::EXECUTION_SERVICE_FORMAT;
 use tofu_core_rs::engine::storage_v2::{
-    dispatch_attempt_worker, read_all_task_events, read_attempt, read_checkpoint_archive,
-    read_turn_record,
+    claim_next_worker_job, dispatch_attempt_worker, read_all_task_events, read_attempt,
+    read_checkpoint_archive, read_turn_record, start_attempt, WorkerClaim,
 };
 use tofu_db::daemon::{serve_supervised, DaemonConfig};
 use tofu_db::engine::Engine;
@@ -2792,6 +2792,69 @@ fn atomic_turn_admission_survives_caller_loss_and_replay() {
     child.terminate_and_expect_clean_exit();
     drop(db);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn resident_serve_preserves_the_bound_attempt_on_legacy_project_takeover() {
+    let root = unique_test_dir("project-dispatch-takeover");
+    let storage_cfg = root.join("storage.json");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let conversation = "project-dispatch-takeover";
+    let (turn_id, attempt_id, task_id) = enqueue_turn(
+        &client,
+        conversation,
+        "Preserve the original project association",
+        json!({
+            "model":"gpt-4.1",
+            "_projectDispatchAdmission":{"assignmentId":"old-grant","revision":1},
+        }),
+        conversation,
+    );
+    let legacy_worker = "legacy-project-worker";
+    let job = claim_next_worker_job(
+        &client, legacy_worker, &["conversation-attempt"], now_unix_ms(), 60_000,
+        "claim-legacy-project-worker",
+    ).unwrap();
+    assert_eq!(job["taskId"], task_id);
+    let claim = WorkerClaim::from_job_document(&job, legacy_worker).unwrap();
+    let started = start_attempt(
+        &client, OWNER_ID, &attempt_id, &task_id, &claim, None, "start-legacy-project-worker",
+    ).unwrap();
+    assert_eq!(started["status"], "running");
+    client.close();
+    let db = IsolatedTofuDb::open_or_init(db.shutdown());
+    db.write_storage_config(&storage_cfg);
+    let client = db.client();
+    let provider_calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&provider_calls);
+    let provider = MockHttpServer::start(move |_| {
+        observed.fetch_add(1, Ordering::Relaxed);
+    });
+    let child = ResidentChild::spawn(
+        &storage_cfg,
+        &root.join("data"),
+        &root.join("control.json"),
+        &provider.base_url(),
+        "worker-project-dispatch-takeover",
+        root.join("engine.stderr"),
+    );
+    let closed = wait_until("legacy project job retirement", || {
+        let job = read_worker_job(&client, &task_id);
+        matches!(job["status"].as_str(), Some("cancelled" | "failed" | "succeeded")).then_some(job)
+    });
+    child.terminate_and_expect_clean_exit();
+    let turn = read_turn_record(&client, OWNER_ID, conversation, &turn_id).unwrap();
+    assert_eq!(turn["currentAttemptId"], attempt_id);
+    assert_eq!(turn["status"], "interrupted");
+    assert_eq!(turn["settlement"]["cause"], "server_restart");
+    assert_eq!(read_attempt(&client, OWNER_ID, &attempt_id, false).unwrap()["status"], "interrupted");
+    assert_eq!(closed["status"], "cancelled");
+    assert_eq!(closed["error"]["code"], "project_dispatch_runtime_unavailable");
+    assert_eq!(provider_calls.load(Ordering::Relaxed), 0);
+    drop(provider);
+    db.shutdown();
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

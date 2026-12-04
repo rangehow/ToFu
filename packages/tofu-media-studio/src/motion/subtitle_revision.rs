@@ -209,7 +209,7 @@ pub fn prepare_subtitle_revision(
     result
 }
 
-fn stage_subtitle_filter(stage: &Path, manifest: &Value) -> io::Result<&'static str> {
+pub(super) fn stage_subtitle_filter(stage: &Path, manifest: &Value) -> io::Result<&'static str> {
     let fontsdir = match manifest.get("burn_in_fontsdir") {
         None | Some(Value::Null) => "",
         Some(Value::String(path)) => path.trim(),
@@ -260,7 +260,7 @@ fn owned_input(job: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn verify_media(
+pub(super) fn verify_media(
     probe: &Value,
     width: i64,
     height: i64,
@@ -286,7 +286,7 @@ fn verify_media(
     }
 }
 
-fn probe(
+pub(super) fn probe(
     ffprobe: &Path,
     input: &Path,
     run: &mut dyn FnMut(&mut Command) -> io::Result<Output>,

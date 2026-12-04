@@ -1052,7 +1052,8 @@ written, and editable, by many people.
   admission, immediately before each exact request. `GitHubVault` uses the
   same Rust vault reader as Settings and verifies account identity and API
   origin for redirects and pagination. A proven failure before submission
-  stays queued. An ambiguous POST is settled through exact-marker history.
+  stays queued. An ambiguous POST is settled through exact-marker history. An
+  explicit rate-limit refusal can retry after a complete history read.
   The native Settings flow still requires the GitHub token verification
   callback for newly enabled accounts.
   The real-child regression uses TofuDB and a loopback HTTPS GitHub mock:

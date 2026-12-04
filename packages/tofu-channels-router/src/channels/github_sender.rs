@@ -569,7 +569,7 @@ impl GitHubOutbox {
             let next = github::parse_link_rel(response.header("link"), "next");
             // A definitive rate-limit response permits retry after complete
             // reconciliation. A timeout or interrupted send has no such evidence.
-            if next.is_empty() && item["error"] == "rate_limited" {
+            if next.is_empty() && item["state"] == "unknown" && item["error"] == "rate_limited" {
                 let now = now_ms();
                 let mut queued = transition(
                     "channels.outbox.reconcile_text",

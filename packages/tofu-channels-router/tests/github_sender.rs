@@ -511,6 +511,10 @@ fn a_proven_unsent_request_stays_queued_until_the_shared_recovery_time() {
 fn a_rate_limit_refusal_can_retry_only_after_complete_history() {
     let store = Store::new();
     store.queue(FIRST, THREAD, 1, "unknown");
+    store.queue(SECOND, "github:foo/bar#13", 1, "sending");
+    let mut interrupted = item(&store.client, SECOND);
+    interrupted["error"] = json!("rate_limited");
+    put(&store.client, &format!("u7/outbox/{SECOND}"), interrupted);
     let mut paused = item(&store.client, FIRST);
     paused["error"] = json!("rate_limited");
     put(&store.client, &format!("u7/outbox/{FIRST}"), paused);
@@ -529,9 +533,14 @@ fn a_rate_limit_refusal_can_retry_only_after_complete_history() {
     })
     .run_pass()
     .unwrap();
+    assert_eq!(item(&store.client, SECOND)["state"], "sending");
     assert_eq!(item(&store.client, FIRST)["state"], "queued");
     assert!(report.retry_at_ms.is_some());
     executor(&store.client, |request| {
+        if request.url.path().ends_with("/13/comments") {
+            assert!(request.body.is_none());
+            return Ok(response(200, json!([]), &[]));
+        }
         assert!(request.body.is_some());
         Ok(response(201, comment(111, 19, FIRST), &[]))
     })
